@@ -1,5 +1,5 @@
 /**
- * PR2 live-transcript-projection contract tests (Tern Surface Protocol).
+ * Live transcript projection contract tests (Tern Surface Protocol).
  *
  * The chain under test is the PRODUCTION one:
  *
@@ -8,16 +8,14 @@
  *       -> ONE real `TranscriptFolder` + `TranscriptWindowController`
  *       -> the REAL `SurfaceRuntime.repaintTarget()` projection glue
  *       -> the real mounted `TuiApp` (VirtualTerminal) committed the SAME array
- *       -> the optional read-only observer (`onTranscriptProjected`)
- *       -> the production transcript mapper -> the real `@stencil-hq/tern` SDK surface
+ *       -> the production display seam's opaque projection-source identity
  *
  * STANDS-IN (never claimed as production): the runner-owned routing source
  * (the fold/window instances, the session facts and the status/preview sinks)
  * is a test fixture, exactly like `transcript-history-extension.test.ts`; the
- * TSP pane is a scripted tty that answers the official handshake and acks
- * frames under credit flow control. The two terminals are DIFFERENT objects:
- * PiTui never shares stdin with the SDK. Nothing here is L5 (real Host wire) or
- * L6 (a real pane running the app); see `docs/tsp/overview.md`.
+ * TSP panes are scripted ttys that answer the official handshake and ack
+ * frames under credit flow control. Nothing here is L5 (real Host wire) or L6
+ * (a real pane running the app); see `docs/tsp/overview.md`.
  *
  * @module @xmoon76/dsh-pi-tui/tern-tsp-live-projection.test
  */
@@ -32,7 +30,6 @@ import {
   concatBytes,
   connect,
   type Op,
-  type Renderable,
   type SessionInput,
   type TermInput,
   type TermOutput,
@@ -43,7 +40,6 @@ import type { TuiApp } from '../../src/tui-app.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import type { TranscriptMessage } from '../../src/domain/transcript/types.ts'
-import { projectTranscriptStructure } from '../../src/tui/transcript/structure.ts'
 import { toolSummaryKeys } from '../../src/tui/transcript/tool-presentation.ts'
 import {
   createSessionPresentation,
@@ -62,13 +58,11 @@ import {
   createSurfaceRuntime,
   type SurfaceRendererMount,
   type SurfaceRuntime,
-  type TranscriptProjectionFrame,
 } from '../../src/app/surface/runtime.ts'
 import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-routing.ts'
 import type { AssistantLiveInput } from '../../src/runtime/assistant-stream-port.ts'
 import type { SubmissionPresentationItem } from '../../src/app/submission/presentation.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
-import { TranscriptNodeKeys, transcriptView } from '../../src/tui/tsp/transcript-view.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -160,6 +154,13 @@ const nullPresentation = {
 
 // ── The real mounted surface over a virtual PiTui terminal ──────────────────
 
+interface ProjectionCommit {
+  /** The exact array the production display seam handed to the renderer. */
+  readonly messages: readonly TranscriptMessage[]
+  /** The opaque production projection-source identity for that commit. */
+  readonly sourceIdentity: object | undefined
+}
+
 interface Harness {
   readonly surface: SurfaceRuntime<SessionEvent>
   readonly app: TuiApp
@@ -168,8 +169,8 @@ interface Harness {
   readonly folder: TranscriptFolder
   /** The ONE retained main window controller (`session-presentation.ts`). */
   readonly window: TranscriptWindowController
-  /** Every frame the surface published, in order. */
-  readonly frames: TranscriptProjectionFrame[]
+  /** Every commit the production display seam received, in order. */
+  readonly commits: ProjectionCommit[]
   /** Every message array the mounted app was asked to commit, in order. */
   readonly committed: Array<readonly TranscriptMessage[]>
   viewChild(): TranscriptFolder
@@ -177,23 +178,15 @@ interface Harness {
   /** Replace the main fold under the SAME session id and re-bind the retained
    *  window controller (the session commit / cold rehydrate shape). */
   replaceMain(): void
-  /** Hand the session over to another id WITHOUT touching the fold/window —
-   *  the pre-hydration window of a session switch inside a commit. */
-  handoverOwner(sessionId: string): void
-  /** Install/replace the hook that runs inside the patched `setTranscript()`. */
-  armCommitHook(fn: (() => void) | undefined): void
   dispose(): void
 }
 
 /**
  * Mount the REAL `SurfaceRuntime` + `TuiApp` (over a `VirtualTerminal`) with the
- * PR2 observer attached, and route through the real application routing bodies.
- * `duringCommit` runs inside the patched `setTranscript()`, so a test can make
- * the commit itself switch the active subject (the re-entrancy case).
+ * production display seam recorded, and route through the real application
+ * routing bodies.
  */
 function mountHarness(options: {
-  readonly onTranscriptProjected: (frame: TranscriptProjectionFrame) => void
-  readonly duringCommit?: () => void
   /** PR3-A F10: a controllable pending subject (the own-input scroll guard). */
   readonly pending?: {
     readonly subjectId: string
@@ -205,12 +198,10 @@ function mountHarness(options: {
   const restoreTerminal = installVirtualProcessTerminal(vt)
   let folder = new TranscriptFolder()
   const controller = new TranscriptWindowController({ windowTurns: 20, stepTurns: 10 })
-  const frames: TranscriptProjectionFrame[] = []
+  const commits: ProjectionCommit[] = []
   const committed: Array<readonly TranscriptMessage[]> = []
   let viewed: { id: string; folder: TranscriptFolder; window: TranscriptWindowController } | undefined
   let attached = true
-  let ownerSessionId = SESSION_ID
-  let commitHook = options.duringCommit
   let currentAgent: object | undefined
   const agents = new Map<string, object>()
   const previews = new Map()
@@ -243,8 +234,8 @@ function mountHarness(options: {
   const source: SurfaceEventRoutingSource<SessionEvent> = {
     isCleanedUp: () => false,
     isAttachedSession: session => attached
-      && (session.id === ownerSessionId || (viewed !== undefined && session.id === viewed.id)),
-    currentSessionId: () => ownerSessionId,
+      && (session.id === SESSION_ID || (viewed !== undefined && session.id === viewed.id)),
+    currentSessionId: () => SESSION_ID,
     hasLiveAgent: () => true,
     completionOwnerId: () => undefined,
     observeMainEvent: () => ({ refreshAgents: false }),
@@ -291,10 +282,6 @@ function mountHarness(options: {
     notificationMethod: undefined,
     terminalProgress: undefined,
     createPluginManagerPanel: createPluginManagerWorkspacePanel,
-    onTranscriptProjected: frame => {
-      frames.push(frame)
-      options.onTranscriptProjected(frame)
-    },
   })
   surface.attachEventRouting(source)
   surface.start({
@@ -316,16 +303,24 @@ function mountHarness(options: {
     imageFallbackColor: text => text,
   })
 
+  // Instrument the PRODUCTION display seam at its own boundary: this is the
+  // opaque source token the renderer is scoped by, captured before the PiTui
+  // adapter (which ignores it) forwards the messages to the mounted app.
+  const display = surface.display
+  const originalSeamSetTranscript = display.setTranscript
+  display.setTranscript = (...args: Parameters<typeof originalSeamSetTranscript>) => {
+    commits.push({ messages: args[0], sourceIdentity: args[5] })
+    return originalSeamSetTranscript.apply(display, args)
+  }
+
   // Instrument the MOUNTED production method (never a reimplementation): the
-  // observer must carry the exact array this call received.
+  // seam's messages must be the exact array this call received.
   const app = surface.app
   const prototype = Object.getPrototypeOf(app) as { setTranscript: TuiApp['setTranscript'] }
   const originalSetTranscript = prototype.setTranscript
   app.setTranscript = (...args: Parameters<TuiApp['setTranscript']>) => {
     committed.push(args[0])
-    const result = originalSetTranscript.call(app, ...args)
-    commitHook?.()
-    return result
+    return originalSetTranscript.call(app, ...args)
   }
 
   return {
@@ -334,7 +329,7 @@ function mountHarness(options: {
     vt,
     get folder() { return folder },
     get window() { return controller },
-    frames,
+    commits,
     committed,
     viewChild() {
       const child = new TranscriptFolder()
@@ -349,9 +344,8 @@ function mountHarness(options: {
       folder = new TranscriptFolder()
       controller.setTurns(folder.groupedTurns())
     },
-    handoverOwner(sessionId) { ownerSessionId = sessionId },
-    armCommitHook(fn) { commitHook = fn },
     dispose() {
+      display.setTranscript = originalSeamSetTranscript
       surface.dispose()
       restoreTerminal()
     },
@@ -478,26 +472,6 @@ async function openTern(tern: ScriptedTern) {
   return { session, surface: session.open({ mode: 'inline' }) }
 }
 
-/**
- * The dev/test TSP bridge: the ONLY consumer of the PR2 frame. It re-scopes its
- * replay-local node keys per projection SOURCE (never across subjects) and
- * renders through the REAL SDK surface. It reads no Host, fold or window state.
- */
-function createBridge(surface: { render(view: Renderable): void }) {
-  const state = { keys: undefined as TranscriptNodeKeys | undefined, scope: undefined as object | undefined, renders: 0 }
-  return {
-    state,
-    project(frame: TranscriptProjectionFrame): void {
-      if (frame.sourceIdentity !== state.scope) {
-        state.scope = frame.sourceIdentity
-        state.keys = new TranscriptNodeKeys()
-      }
-      state.renders += 1
-      surface.render({ main: transcriptView(projectTranscriptStructure(frame.messages), state.keys!) })
-    },
-  }
-}
-
 /** Let queued input (handshake, acks) and the SDK's pumps settle. */
 async function settle(): Promise<void> {
   for (let index = 0; index < 8; index += 1) await new Promise(resolve => setTimeout(resolve, 2))
@@ -508,117 +482,14 @@ async function flush(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 80))
 }
 
-// ── P2-01 / P2-02: the real application event chain reaches the real sink ──
-
-test('a routed durable tool call reaches the real SDK sink through the live projection', async () => {
-  const tern = new ScriptedTern()
-  const { session, surface: sdk } = await openTern(tern)
-  const bridge = createBridge(sdk)
-  const harness = mountHarness({ onTranscriptProjected: frame => bridge.project(frame) })
-  try {
-    route(harness, ev('turn/start', { turn: 1 }, 0))
-    route(harness, userMessage(1, 'user-1', 'Inspect the transcript projector boundary.'))
-    harness.surface.paintNow()
-    route(harness, toolCall(2, 'call-read-1', 'read', { file_path: 'src/tui/transcript/structure.ts' }))
-    harness.surface.paintNow()
-    const beforeResult = tern.frames.length
-
-    route(harness, toolResult(3, 'call-read-1', 'file content'))
-    harness.surface.paintNow()
-    await settle()
-
-    // The observer received exactly the arrays the mounted app committed.
-    assert.ok(harness.frames.length >= 3, 'every commit published one frame')
-    assert.equal(harness.frames.length, harness.committed.length)
-    for (const [index, frame] of harness.frames.entries()) {
-      assert.equal(frame.messages, harness.committed[index], `frame ${index} carries the committed array itself`)
-    }
-    assert.deepEqual(
-      harness.frames.map(frame => [frame.subjectKind, frame.subjectId]),
-      harness.frames.map(() => ['main', SESSION_ID]),
-      'every frame is scoped to the live main session, never inferred from a row',
-    )
-    assert.equal(harness.frames[0]!.sourceIdentity, harness.frames[1]!.sourceIdentity,
-      'one projection source keeps one identity across frames')
-    assert.notEqual(harness.frames[0]!.sourceIdentity, harness.folder,
-      'the observer never receives the mutable fold instance')
-
-    // The REAL SDK surface rendered those frames on the wire: the settled tool
-    // card is a small delta on a retained node (no delete, no move).
-    assert.ok(tern.frames.length > beforeResult, 'the settled result reached the wire as a new frame')
-    const settled = tern.frames[tern.frames.length - 1]!
-    const ops = settled.ops
-    assert.equal(ops.filter(op => op[0] === 'del').length, 0, 'the settled update deletes nothing')
-    assert.equal(ops.filter(op => op[0] === 'move').length, 0, 'the settled update moves nothing')
-    const statusSets = ops.filter(op => op[0] === 'set'
-      && (op[2] as { readonly status?: unknown }).status === 'done')
-    assert.equal(statusSets.length, 1, 'exactly one retained tool node is settled to done')
-    assert.ok(tern.output.text().includes('"k":"tool"'), 'the wire carries the native tool node')
-    assert.deepEqual(tern.input.raw, [true], 'the SDK owns raw mode on its own tty while connected')
-
-    // The SDK session releases the tty it took (the product never does this on
-    // the PiTui terminal).
-    await sdk.close({ keep: false })
-    await session.close()
-    assert.deepEqual(tern.input.raw, [true, false], 'the SDK restored raw mode on its own tty')
-    assert.ok(tern.output.text().includes('\u001b_tsp;x;'), 'the surface closed with `x`')
-  } finally {
-    harness.dispose()
-  }
-})
-
-// ── P2-03: the live assistant input path ────────────────────────────────────
-
-test('a live assistant delta routed by the real input path updates the same projection', async () => {
-  const tern = new ScriptedTern()
-  const { session, surface: sdk } = await openTern(tern)
-  const bridge = createBridge(sdk)
-  const harness = mountHarness({ onTranscriptProjected: frame => bridge.project(frame) })
-  try {
-    route(harness, ev('turn/start', { turn: 1 }, 0))
-    route(harness, userMessage(1, 'user-1', 'Explain the boundary.'))
-    harness.surface.paintNow()
-
-    // The identity fence the Direct install consults before routing a stream.
-    const agent = { session: { id: SESSION_ID } }
-    assert.equal(harness.surface.isCurrentAssistantAgent(agent), false, 'an unregistered Agent is never current')
-    const framesBefore = harness.frames.length
-    harness.surface.applyAssistantInput(liveChunk({ type: 'block-start', index: 0, blockType: 'text' }))
-    harness.surface.applyAssistantInput(liveChunk({ type: 'text-delta', index: 0, text: 'the projector' }))
-    harness.surface.paintNow()
-    assert.equal(harness.frames.length, framesBefore + 1, 'the live start and delta coalesced into the ONE commit')
-
-    harness.surface.applyAssistantInput(liveChunk({ type: 'text-delta', index: 0, text: ' boundary' }))
-    harness.surface.paintNow()
-    await settle()
-
-    assert.equal(harness.frames.length, framesBefore + 2, 'the second commit grew the same streaming card')
-    const frame = harness.frames[harness.frames.length - 1]!
-    const streaming = frame.messages.find(message => message.kind === 'assistant')
-    assert.ok(streaming !== undefined, 'the streaming assistant row is in the projection')
-    assert.equal(streaming.text, 'the projector boundary')
-
-    const last = tern.frames[tern.frames.length - 1]!
-    const textOps = last.ops.filter(op => op[0] === 'text')
-    assert.ok(textOps.length >= 1, 'the growing text rides an SDK text op on the retained card')
-    assert.equal(last.ops.filter(op => op[0] === 'del').length, 0, 'the stream never rebuilds the card')
-    assert.equal(last.ops.filter(op => op[0] === 'move').length, 0, 'the stream never moves the card')
-  } finally {
-    harness.dispose()
-    await sdk.close({ keep: false })
-    await session.close()
-  }
-})
-
 // ── P2-04: the existing fences still decide ─────────────────────────────────
 
-test('an event from a session the surface is not attached to publishes nothing', async () => {
-  const seen: TranscriptProjectionFrame[] = []
-  const harness = mountHarness({ onTranscriptProjected: frame => void seen.push(frame) })
+test('an event from a session the surface is not attached to commits nothing', async () => {
+  const harness = mountHarness({})
   try {
     route(harness, ev('turn/start', { turn: 1 }, 0))
     harness.surface.paintNow()
-    const baseline = seen.length
+    const baseline = harness.commits.length
     assert.equal(baseline, 1)
 
     // A stale/late event for another Session never reaches the fold AND never
@@ -628,7 +499,7 @@ test('an event from a session the surface is not attached to publishes nothing',
     // A live delta for another Session is dropped by the neutral routing too.
     harness.surface.applyAssistantInput(liveChunk({ type: 'text-delta', index: 0, text: 'stale' }, 'session-other'))
     await flush()
-    assert.equal(seen.length, baseline, 'neither the foreign durable event nor its stream repaints the surface')
+    assert.equal(harness.commits.length, baseline, 'neither the foreign durable event nor its stream commits a projection')
     assert.equal(hasUserText(harness.folder.messages(), 'stale'), false, 'the foreign content never entered the fold')
   } finally {
     harness.dispose()
@@ -637,32 +508,29 @@ test('an event from a session the surface is not attached to publishes nothing',
 
 // ── P2-05: main <-> viewed child ────────────────────────────────────────────
 
-test('the viewed child and the main session each publish their own scope', () => {
-  const seen: TranscriptProjectionFrame[] = []
-  const harness = mountHarness({ onTranscriptProjected: frame => void seen.push(frame) })
+test('the viewed child and the main session each commit their own projection scope', () => {
+  const harness = mountHarness({})
   try {
     route(harness, ev('turn/start', { turn: 1 }, 0))
     route(harness, userMessage(1, 'user-1', 'main prompt'))
     harness.surface.paintNow()
-    assert.equal(seen.length, 1)
-    assert.equal(seen[0]!.subjectKind, 'main')
-    const mainIdentity = seen[0]!.sourceIdentity
+    assert.equal(harness.commits.length, 1)
+    const mainIdentity = harness.commits[0]!.sourceIdentity
+    assert.ok(mainIdentity !== undefined, 'the production seam carries an opaque source token')
 
     const child = harness.viewChild()
     harness.surface.routeSessionEvent(CHILD_SESSION, ev('turn/start', { turn: 1 }, 0))
     harness.surface.routeSessionEvent(CHILD_SESSION, userMessage(1, 'child-1', 'child prompt'))
     harness.surface.routeSessionEvent(CHILD_SESSION, ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 2))
 
-    const childFrames = seen.slice(1)
-    assert.ok(childFrames.length > 0, 'the viewed child published while mounted')
-    for (const frame of childFrames) {
-      assert.equal(frame.subjectKind, 'viewed-child')
-      assert.equal(frame.subjectId, CHILD_ID)
-      assert.equal(frame.sourceIdentity, childFrames[0]!.sourceIdentity, 'the child keeps one identity')
-      assert.notEqual(frame.sourceIdentity, mainIdentity, 'the child scope is not the main scope')
-      assert.notEqual(frame.sourceIdentity, child, 'the child fold itself is never handed out')
+    const childCommits = harness.commits.slice(1)
+    assert.ok(childCommits.length > 0, 'the viewed child committed while mounted')
+    for (const commit of childCommits) {
+      assert.equal(commit.sourceIdentity, childCommits[0]!.sourceIdentity, 'the child keeps one identity')
+      assert.notEqual(commit.sourceIdentity, mainIdentity, 'the child scope is not the main scope')
+      assert.notEqual(commit.sourceIdentity, child, 'the child fold itself is never the source token')
     }
-    assert.ok(childFrames.some(frame => hasUserText(frame.messages, 'child prompt')))
+    assert.ok(childCommits.some(commit => hasUserText(commit.messages, 'child prompt')))
 
     // A main-session event still folds into the MAIN transcript while the child
     // is displayed; the ACTIVE projection stays the child's (the displayed
@@ -671,92 +539,14 @@ test('the viewed child and the main session each publish their own scope', () =>
     harness.surface.paintNow()
     assert.ok(hasUserText(harness.folder.messages(), 'main continues'),
       'the main fold kept updating behind the viewer')
-    assert.equal(seen[seen.length - 1]!.subjectKind, 'viewed-child', 'the displayed subject still owns the pane')
+    assert.equal(harness.commits.at(-1)!.sourceIdentity, childCommits[0]!.sourceIdentity,
+      'the displayed subject still owns the pane')
 
     harness.exitChild()
     harness.surface.paintNow()
-    const back = seen[seen.length - 1]!
-    assert.equal(back.subjectKind, 'main', 'leaving the viewer republishes the main subject')
+    const back = harness.commits.at(-1)!
     assert.equal(back.sourceIdentity, mainIdentity, 'the main fold keeps its identity across the viewer round trip')
     assert.ok(hasUserText(back.messages, 'main continues'), 'the main projection carries the hidden update')
-  } finally {
-    harness.dispose()
-  }
-})
-
-// ── P2-10: a commit that switches the subject drops the stale frame ─────────
-
-test('a subject switch performed synchronously inside setTranscript drops the stale frame', () => {
-  const seen: TranscriptProjectionFrame[] = []
-  let child: TranscriptFolder | undefined
-  const harness = mountHarness({
-    onTranscriptProjected: frame => void seen.push(frame),
-    duringCommit: () => {
-      // The commit runs plugin/modal callbacks: entering the viewer here must
-      // discard the frame that was projected for the OLD target.
-      child ??= harness.viewChild()
-    },
-  })
-  try {
-    route(harness, ev('turn/start', { turn: 1 }, 0))
-    route(harness, userMessage(1, 'user-1', 'main prompt'))
-    assert.equal(seen.length, 0, 'nothing is published before the mounted app committed')
-    harness.surface.paintNow()
-    assert.equal(seen.length, 0, 'the main frame was dropped: the surface had already left the main subject')
-
-    // The next commit projects the CHILD (the viewer is mounted now).
-    harness.surface.routeSessionEvent(CHILD_SESSION, ev('turn/start', { turn: 1 }, 0))
-    harness.surface.routeSessionEvent(CHILD_SESSION, userMessage(1, 'child-1', 'child prompt'))
-    harness.surface.routeSessionEvent(CHILD_SESSION, ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 2))
-    assert.ok(seen.length > 0, 'the child projection is published')
-    assert.equal(seen[seen.length - 1]!.subjectKind, 'viewed-child')
-    assert.notEqual(seen[seen.length - 1]!.sourceIdentity, child, 'the child fold itself is never handed out')
-  } finally {
-    harness.dispose()
-  }
-})
-
-// ── P2-10: a synchronous OWNER change never relabels the stale frame ────────
-
-/**
- * SCOPE of this case: it proves that a frame whose commit is INTERRUPTED by a
- * subject handover is DROPPED (the captured, still-displayed fold is never
- * relabelled with the new subject's id), and that a later repaint publishes
- * under the CURRENT subject.
- *
- * It does NOT prove that the new subject has its own hydrated transcript: this
- * fixture deliberately keeps A's fold and window mounted (no B hydration), and
- * because the fold is not replaced the source identity is unchanged. Fold
- * replacement and source re-scoping are covered by P2-06/P2-07 (and the real
- * hydration paths by P2-01/P2-07).
- */
-test('an owner handover under the SAME fold/window drops the interrupted frame', () => {
-  const seen: TranscriptProjectionFrame[] = []
-  const harness = mountHarness({ onTranscriptProjected: frame => void seen.push(frame) })
-  try {
-    route(harness, ev('turn/start', { turn: 1 }, 0))
-    route(harness, userMessage(1, 'user-1', 'owner A prompt'))
-    harness.surface.paintNow()
-    assert.equal(seen.length, 1)
-    assert.equal(seen[0]!.subjectId, SESSION_ID)
-
-    // The commit's synchronous callback hands the session over to B while A's
-    // fold AND window are still mounted (B is not hydrated yet): the source
-    // objects are unchanged, only the SUBJECT identity moved.
-    harness.armCommitHook(() => harness.handoverOwner('session-owner-b'))
-    harness.surface.paintNow()
-    assert.equal(seen.length, 1, 'the interrupted frame is dropped: A\'s messages are never relabelled with B\'s subject id')
-    harness.armCommitHook(undefined)
-
-    // A later repaint publishes again, under the CURRENT subject. The fold is
-    // still A's (B was never hydrated in this fixture), so the identity token is
-    // unchanged — that is the low-level contract this case covers, not a claim
-    // that B's own transcript exists.
-    harness.surface.paintNow()
-    assert.equal(seen.length, 2, 'the current subject publishes normally')
-    assert.equal(seen[1]!.subjectId, 'session-owner-b')
-    assert.equal(seen[0]!.sourceIdentity, seen[1]!.sourceIdentity,
-      'the same (still-mounted) fold keeps its identity: only the subject identity moved')
   } finally {
     harness.dispose()
   }
@@ -765,14 +555,12 @@ test('an owner handover under the SAME fold/window drops the interrupted frame',
 // ── P2-06 / P2-07: a replaced fold under the SAME session id ────────────────
 
 test('a replaced fold under the SAME session id is a new projection scope', () => {
-  const seen: TranscriptProjectionFrame[] = []
-  const harness = mountHarness({ onTranscriptProjected: frame => void seen.push(frame) })
+  const harness = mountHarness({})
   try {
     route(harness, ev('turn/start', { turn: 1 }, 0))
     route(harness, userMessage(1, 'user-1', 'before the replacement'))
     harness.surface.paintNow()
-    const before = seen[seen.length - 1]!
-    assert.equal(before.subjectId, SESSION_ID)
+    const before = harness.commits.at(-1)!
     const stale = harness.folder
 
     // A session commit / cold rehydrate replaces the fold while the Session id
@@ -782,17 +570,16 @@ test('a replaced fold under the SAME session id is a new projection scope', () =
 
     route(harness, userMessage(1, 'user-1', 'after the replacement'))
     harness.surface.paintNow()
-    const after = seen[seen.length - 1]!
-    assert.equal(after.subjectId, SESSION_ID, 'the Session id did NOT change')
+    const after = harness.commits.at(-1)!
     assert.notEqual(after.sourceIdentity, before.sourceIdentity,
-      'the replaced source is a NEW scope: the same id is never the same view')
-    assert.ok(hasUserText(after.messages, 'after the replacement'), 'the new fold projects its own window')
+      'the replaced source is a NEW scope: the same Session id is never the same view')
+    assert.ok(hasUserText(after.messages, 'after the replacement'), 'the new fold commits its own window')
     assert.ok(!hasUserText(after.messages, 'before the replacement'), 'the new fold does not inherit the old window')
 
     // The replacement is stable and the stale fold receives nothing afterwards.
     route(harness, userMessage(2, 'user-2', 'later'))
     harness.surface.paintNow()
-    assert.equal(seen[seen.length - 1]!.sourceIdentity, after.sourceIdentity, 'the new source keeps one identity')
+    assert.equal(harness.commits.at(-1)!.sourceIdentity, after.sourceIdentity, 'the new source keeps one identity')
     assert.equal(hasUserText(stale.messages(), 'later'), false, 'the replaced fold is no longer the projection source')
   } finally {
     harness.dispose()
@@ -801,18 +588,13 @@ test('a replaced fold under the SAME session id is a new projection scope', () =
 
 // ── P2-09: coalescing and the unchanged projection ──────────────────────────
 
-test('coalesced repaints keep one commit per flush, and an unchanged projection sends no ops', async () => {
-  const tern = new ScriptedTern()
-  const { session, surface: sdk } = await openTern(tern)
-  const bridge = createBridge(sdk)
-  const harness = mountHarness({ onTranscriptProjected: frame => bridge.project(frame) })
+test('coalesced repaints keep one commit per flush', async () => {
+  const harness = mountHarness({})
   try {
     route(harness, ev('turn/start', { turn: 1 }, 0))
     route(harness, userMessage(1, 'user-1', 'one'))
     harness.surface.paintNow()
     assert.equal(harness.committed.length, 1)
-    await settle()
-    const wireBefore = tern.frames.length
 
     // Three durable events inside one flush window: the surface still commits
     // ONCE (the production 50 ms coalescing owns the schedule).
@@ -821,79 +603,22 @@ test('coalesced repaints keep one commit per flush, and an unchanged projection 
     route(harness, toolResult(6, 'call-bash-1', 'ok'))
     await flush()
     assert.equal(harness.committed.length, 2, 'the three events coalesced into one commit')
+    assert.equal(harness.commits.length, 2, 'the production seam received exactly that one commit')
 
-    // An extra repaint of the unchanged projection publishes a frame but the
-    // SDK sends NO ops for it: the wire grows by nothing.
-    const framesBeforeRepaint = tern.frames.length
+    // An explicit repaint of the unchanged projection is still ONE commit to
+    // the mounted app (no second fold/window or hidden projection).
     harness.surface.paintNow()
     await flush()
     assert.equal(harness.committed.length, 3, 'the repaint committed again')
-    assert.equal(tern.frames.length, framesBeforeRepaint, 'an identical view is zero ops on the wire')
-    assert.ok(tern.frames.length > wireBefore)
-  } finally {
-    harness.dispose()
-    await sdk.close({ keep: false })
-    await session.close()
-  }
-})
-
-// ── P2-11: dispose releases the observer ────────────────────────────────────
-
-test('dispose releases the read-only observer, so no later projection reaches the sink', async () => {
-  const seen: TranscriptProjectionFrame[] = []
-  const harness = mountHarness({ onTranscriptProjected: frame => void seen.push(frame) })
-  try {
-    route(harness, ev('turn/start', { turn: 1 }, 0))
-    harness.surface.paintNow()
-    assert.equal(seen.length, 1)
-
-    harness.surface.dispose()
-    const before = harness.committed.length
-    harness.surface.routeSessionEvent(SESSION, userMessage(2, 'user-2', 'late'))
-    // The routing still schedules a repaint for the late event, so wait past
-    // the coalescing window: the frame must be dropped by the released
-    // observer, not merely by the timer never firing.
-    await flush()
-    assert.equal(seen.length, 1, 'no frame is published after dispose')
-    assert.ok(harness.committed.length >= before)
+    assert.equal(harness.commits.length, 3, 'the repaint reached the production seam exactly once')
   } finally {
     harness.dispose()
   }
 })
 
-// ── P2-12 / P2-14: tty isolation and the product boundary ───────────────────
+// ── P2-14: the product module boundary ──────────────────────────────────────
 
-test('the TSP sink owns its own tty and no product source imports the SDK', async () => {
-  const tern = new ScriptedTern()
-  const { session, surface: sdk } = await openTern(tern)
-  const bridge = createBridge(sdk)
-  const harness = mountHarness({ onTranscriptProjected: frame => bridge.project(frame) })
-  try {
-    route(harness, ev('turn/start', { turn: 1 }, 0))
-    route(harness, userMessage(1, 'user-1', 'hello'))
-    harness.surface.paintNow()
-    await settle()
-
-    assert.notEqual(harness.vt, tern.input, 'PiTui and the SDK never share one input')
-    assert.notEqual(harness.vt, tern.output, 'PiTui and the SDK never share one output')
-    assert.ok(harness.vt.getViewport().some(line => line.length > 0), 'PiTui still renders to its own terminal')
-    const wire = tern.frames.length
-    const delivered = tern.input.received.length
-    harness.vt.sendInput('x')
-    await settle()
-    assert.equal(tern.frames.length, wire, 'a PiTui keystroke never reaches the TSP session')
-    assert.equal(tern.input.received.length, delivered, 'the SDK tty received nothing from the PiTui terminal')
-    await sdk.close({ keep: false })
-    await session.close()
-    assert.deepEqual(tern.input.raw, [true, false], 'only the SDK tty entered and left raw mode')
-  } finally {
-    harness.dispose()
-  }
-
-  // PR3-A: the SDK now legitimately lives in the product graph, but ONLY in
-  // the TSP renderer module (src/tui/tsp/**); everywhere else in src/** the
-  // specifier stays forbidden, and the production composition still never
-  // injects the PR2 observer.
+test('no product source outside the TSP renderer imports the TSP SDK', () => {
   const sources: string[] = []
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -906,10 +631,9 @@ test('the TSP sink owns its own tty and no product source imports the SDK', asyn
   assert.ok(sources.length > 0)
   for (const path of sources) {
     if (relative(ROOT, path).replaceAll('\\', '/').startsWith('src/tui/tsp/')) continue
-    assert.doesNotMatch(readFileSync(path, 'utf8'), /@stencil-hq\/tern/u, `${relative(ROOT, path)} must not import the TSP SDK`)
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /@stencil-hq\/tern/u,
+      `${relative(ROOT, path)} must not import the TSP SDK`)
   }
-  const bootstrap = readFileSync(join(ROOT, 'src', 'app', 'bootstrap.ts'), 'utf8')
-  assert.doesNotMatch(bootstrap, /onTranscriptProjected/u, 'the production composition never injects the PR2 observer')
 })
 
 // ── P2-01 / P2-07: the REAL SessionPresentation hydration paths ─────────────
@@ -919,7 +643,7 @@ interface PresentationHarness {
   readonly presentation: SessionPresentation<SessionEvent>
   readonly app: TuiApp
   readonly vt: VirtualTerminal
-  readonly frames: TranscriptProjectionFrame[]
+  readonly commits: ProjectionCommit[]
   readonly committed: Array<readonly TranscriptMessage[]>
   /** Replace the Remote reader's CURRENT window with its real event range. */
   setWindow(events: readonly SessionEvent[], hasMore: boolean): void
@@ -936,7 +660,7 @@ interface PresentationHarness {
   mainFolder(): TranscriptFolder
   mainWindow(): TranscriptWindowController
   /** How many times the production fold was asked for a window (the ONE
-   *  projection call of each repaint; the observer must add none). */
+   *  projection call of each repaint; no second projection may be added). */
   windowCalls(): number
   dispose(): void
 }
@@ -944,24 +668,23 @@ interface PresentationHarness {
 /**
  * Mount the REAL `SurfaceRuntime` + `TuiApp` over a REAL `SessionPresentation`:
  * the production hydration owns the main transcript fold and its repaint goes
- * through the same `repaintTarget()` the observer hangs off. Only the runners'
+ * through the same `repaintTarget()`/display seam. Only the runners'
  * capabilities (status/history/commands/viewer/diagnostics) and the Remote
  * reader snapshot are stand-ins.
  */
 function mountPresentationHarness(options: {
   readonly sessionId: string
-  readonly onTranscriptProjected: (frame: TranscriptProjectionFrame) => void
 }): PresentationHarness {
   const vt = new VirtualTerminal(100, 30)
   const restoreTerminal = installVirtualProcessTerminal(vt)
-  const frames: TranscriptProjectionFrame[] = []
+  const commits: ProjectionCommit[] = []
   const committed: Array<readonly TranscriptMessage[]> = []
   let window: PresentationReadSnapshot | undefined
   let current = true
   let midRead: (() => void) | undefined
   const liveTransportToken: unknown = { generation: 1 }
   // Count the production fold's projection calls: every repaint projects ONCE
-  // through `folder.window()`, and the observer must never add another.
+  // through `folder.window()`, and no second projection may be added.
   const folderPrototype = TranscriptFolder.prototype as unknown as {
     window: (...args: never[]) => unknown
   }
@@ -980,10 +703,6 @@ function mountPresentationHarness(options: {
     notificationMethod: undefined,
     terminalProgress: undefined,
     createPluginManagerPanel: createPluginManagerWorkspacePanel,
-    onTranscriptProjected: frame => {
-      frames.push(frame)
-      options.onTranscriptProjected(frame)
-    },
   })
 
   const noop = (): void => {}
@@ -1107,6 +826,15 @@ function mountPresentationHarness(options: {
     imageFallbackColor: text => text,
   })
 
+  // The PRODUCTION display seam boundary: the source token the renderer is
+  // scoped by, captured before the PiTui adapter forwards the messages.
+  const display = surface.display
+  const originalSeamSetTranscript = display.setTranscript
+  display.setTranscript = (...args: Parameters<typeof originalSeamSetTranscript>) => {
+    commits.push({ messages: args[0], sourceIdentity: args[5] })
+    return originalSeamSetTranscript.apply(display, args)
+  }
+
   const app = surface.app
   const prototype = Object.getPrototypeOf(app) as { setTranscript: TuiApp['setTranscript'] }
   const originalSetTranscript = prototype.setTranscript
@@ -1120,7 +848,7 @@ function mountPresentationHarness(options: {
     presentation,
     app,
     vt,
-    frames,
+    commits,
     committed,
     setWindow(events, hasMore) {
       window = Object.freeze({
@@ -1147,6 +875,7 @@ function mountPresentationHarness(options: {
     mainWindow: () => presentation.mainWindow(),
     windowCalls: () => windowCalls,
     dispose() {
+      display.setTranscript = originalSeamSetTranscript
       folderPrototype.window = originalFolderWindow
       surface.dispose()
       restoreTerminal()
@@ -1154,14 +883,8 @@ function mountPresentationHarness(options: {
   }
 }
 
-test('the production Direct cold hydration publishes the first projection', async () => {
-  const tern = new ScriptedTern()
-  const { session, surface: sdk } = await openTern(tern)
-  const bridge = createBridge(sdk)
-  const harness = mountPresentationHarness({
-    sessionId: SESSION_ID,
-    onTranscriptProjected: frame => bridge.project(frame),
-  })
+test('the production Direct cold hydration commits the first projection', async () => {
+  const harness = mountPresentationHarness({ sessionId: SESSION_ID })
   try {
     const hydrated = [
       ev('turn/start', { turn: 1 }, 0),
@@ -1169,36 +892,25 @@ test('the production Direct cold hydration publishes the first projection', asyn
       assistantMessage(2, 'assistant-1', 'cold hydrated answer'),
     ]
     await harness.initDirect(hydrated)
-    await settle()
 
     assert.equal(harness.committed.length, 1, 'the hydration commit is the ONLY commit')
-    assert.equal(harness.frames.length, 1, 'the cold hydration published exactly one frame')
-    const frame = harness.frames[0]!
-    assert.equal(frame.subjectKind, 'main')
-    assert.equal(frame.subjectId, SESSION_ID)
-    assert.equal(frame.messages, harness.committed[0], 'the frame carries the committed array itself')
-    assert.ok(hasUserText(frame.messages, 'cold hydrated prompt'), 'the hydrated prompt is in the first projection')
-    assert.ok(frame.messages.some(message => message.kind === 'assistant'), 'the hydrated answer is in the first projection')
+    assert.equal(harness.commits.length, 1, 'the production display seam received exactly one projection')
+    const commit = harness.commits[0]!
+    assert.ok(commit.sourceIdentity !== undefined, 'the projection carries the production source token')
+    assert.equal(commit.messages, harness.committed[0], 'the seam carries the committed array itself')
+    assert.ok(hasUserText(commit.messages, 'cold hydrated prompt'), 'the hydrated prompt is in the first projection')
+    assert.ok(commit.messages.some(message => message.kind === 'assistant'), 'the hydrated answer is in the first projection')
     assert.equal(harness.windowCalls(), 1,
-      'the first projection asked the fold for a window exactly once: the observer added no second projection')
-    assert.equal(harness.mainFolder().messages().length, frame.messages.length,
-      'the observed projection is the fold the production hydration installed')
-    assert.ok(tern.frames.length > 0, 'the hydrated first projection rendered through the real SDK')
+      'the first projection asked the fold for a window exactly once: no second projection was added')
+    assert.equal(harness.mainFolder().messages().length, commit.messages.length,
+      'the committed projection is the fold the production hydration installed')
   } finally {
     harness.dispose()
-    await sdk.close({ keep: false })
-    await session.close()
   }
 })
 
-test('the production Remote rehydrate publishes the widened window as a new scope', async () => {
-  const tern = new ScriptedTern()
-  const { session, surface: sdk } = await openTern(tern)
-  const bridge = createBridge(sdk)
-  const harness = mountPresentationHarness({
-    sessionId: REMOTE_ID,
-    onTranscriptProjected: frame => bridge.project(frame),
-  })
+test('the production Remote rehydrate commits the widened window as a new scope', async () => {
+  const harness = mountPresentationHarness({ sessionId: REMOTE_ID })
   try {
     const tail = [
       ev('turn/start', { turn: 2 }, 8),
@@ -1215,10 +927,9 @@ test('the production Remote rehydrate publishes the widened window as a new scop
     // The FIRST bounded window: the newer tail only, older history unpaged.
     harness.setWindow(tail, true)
     await harness.initRemote()
-    await settle()
-    assert.equal(harness.frames.length, 1)
-    const first = harness.frames[0]!
-    assert.equal(first.subjectId, REMOTE_ID)
+    assert.equal(harness.commits.length, 1)
+    const first = harness.commits[0]!
+    assert.ok(first.sourceIdentity !== undefined, 'the first window carries a production source token')
     assert.ok(hasUserText(first.messages, 'tail prompt'), 'the window tail is projected')
     assert.equal(hasUserText(first.messages, 'older prompt'), false, 'the unpaged history is not projected')
     const controllerBefore = harness.mainWindow()
@@ -1229,36 +940,28 @@ test('the production Remote rehydrate publishes the widened window as a new scop
     // the fold itself.
     harness.setWindow([...older, ...tail], false)
     await harness.rehydrate()
-    await settle()
-    assert.equal(harness.frames.length, 2, 'the widened window published')
+    assert.equal(harness.commits.length, 2, 'the widened window committed')
     assert.equal(harness.windowCalls(), projectionsBefore + 1,
       'the widened window projected exactly once: no extra re-fold from the seam')
-    const second = harness.frames[1]!
-    assert.equal(second.subjectId, REMOTE_ID, 'the Session id did not change')
+    const second = harness.commits[1]!
     assert.notEqual(second.sourceIdentity, first.sourceIdentity, 'the widened window is a NEW fold scope')
     assert.notEqual(harness.mainFolder(), staleFolder, 'the production rehydrate installed a new fold')
     assert.equal(harness.mainWindow(), controllerBefore, 'the ONE window controller is retained and re-bound')
     assert.ok(hasUserText(second.messages, 'older prompt'), 'the widened window projects the earlier history')
     assert.ok(hasUserText(second.messages, 'tail prompt'), 'the newer tail is preserved')
-    assert.equal(second.messages, harness.committed[1], 'the frame carries the committed array itself')
+    assert.equal(second.messages, harness.committed[1], 'the seam carries the committed array itself')
 
     // A later ordinary repaint stays on the new scope.
     harness.surface.paintNow()
-    assert.equal(harness.frames[2]!.sourceIdentity, second.sourceIdentity, 'the new source keeps one identity')
-    assert.ok(hasUserText(harness.frames[2]!.messages, 'older prompt'))
+    assert.equal(harness.commits[2]!.sourceIdentity, second.sourceIdentity, 'the new source keeps one identity')
+    assert.ok(hasUserText(harness.commits[2]!.messages, 'older prompt'))
   } finally {
     harness.dispose()
-    await sdk.close({ keep: false })
-    await session.close()
   }
 })
 
-test('a stale Remote read installs no fold and publishes nothing', async () => {
-  const seen: TranscriptProjectionFrame[] = []
-  const harness = mountPresentationHarness({
-    sessionId: REMOTE_ID,
-    onTranscriptProjected: frame => void seen.push(frame),
-  })
+test('a stale Remote read installs no fold and commits nothing', async () => {
+  const harness = mountPresentationHarness({ sessionId: REMOTE_ID })
   try {
     const tail = [
       ev('turn/start', { turn: 2 }, 8),
@@ -1271,7 +974,7 @@ test('a stale Remote read installs no fold and publishes nothing', async () => {
     ]
     harness.setWindow(tail, true)
     await harness.initRemote()
-    assert.equal(seen.length, 1)
+    assert.equal(harness.commits.length, 1)
     const installed = harness.mainFolder()
 
     // The ownership generation moves (a session switch/rollover) while the
@@ -1279,14 +982,14 @@ test('a stale Remote read installs no fold and publishes nothing', async () => {
     harness.setWindow([...older, ...tail], false)
     harness.onMidRead(() => harness.setCurrent(false))
     await harness.rehydrate()
-    assert.equal(seen.length, 1, 'the stale widening published nothing')
+    assert.equal(harness.commits.length, 1, 'the stale widening committed nothing')
     assert.equal(harness.mainFolder(), installed, 'the stale read installed no new fold')
 
     // A current read still commits.
     harness.setCurrent(true)
     await harness.rehydrate()
-    assert.equal(seen.length, 2, 'the current widening commits')
-    assert.ok(hasUserText(seen[1]!.messages, 'older prompt'))
+    assert.equal(harness.commits.length, 2, 'the current widening commits')
+    assert.ok(hasUserText(harness.commits[1]!.messages, 'older prompt'))
   } finally {
     harness.dispose()
   }
@@ -1306,7 +1009,6 @@ test('a background pending refresh never yanks the reader; a new own echo does',
   let echoes: readonly SubmissionPresentationItem[] | undefined
   let snapshot: { readonly running: boolean; readonly items: readonly unknown[] } | undefined
   const harness = mountHarness({
-    onTranscriptProjected: () => {},
     pending: {
       subjectId: SESSION_ID,
       echoes: () => echoes,
@@ -1353,7 +1055,7 @@ test('a background pending refresh never yanks the reader; a new own echo does',
 // ── R2-2: ONE atomic display-subject commit on the PiTui branch ─────────────
 
 test('surface.commitStatus publishes ONE atomic store transaction on PiTui', async () => {
-  const harness = mountHarness({ onTranscriptProjected: () => {} })
+  const harness = mountHarness({})
   try {
     // A MAIN commit first, so the store starts from a known subject.
     harness.surface.commitStatus({ workspace: { cwd: '/w' } } as never, {}, undefined)

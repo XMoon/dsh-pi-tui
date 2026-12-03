@@ -5078,6 +5078,27 @@ const r13FooterCwd = (harness: Harness): string | undefined => {
   return node === undefined ? undefined : nodeText(node)
 }
 
+/** Every op since `frameMark` that would REMOUNT the retained User root: it or
+ *  one of its ancestors is deleted/moved, or a subtree carrying it is added
+ *  again. A status-only commit must never reset the mounted transcript. */
+function r13UserRootRemountOps(harness: Harness, frameMark: number, rootId: string): string[] {
+  const touches = (id: string): boolean => id === rootId || rootId.startsWith(`${id}.`)
+  const containsRoot = (node: unknown): boolean => {
+    if (node === null || typeof node !== 'object') return false
+    const current = node as { readonly id?: unknown; readonly c?: unknown }
+    if (typeof current.id === 'string' && touches(current.id)) return true
+    return Array.isArray(current.c) && current.c.some(containsRoot)
+  }
+  const found: string[] = []
+  for (const frame of harness.tern.frames.slice(frameMark)) {
+    for (const op of frame.ops) {
+      if ((op[0] === 'del' || op[0] === 'move') && touches(String(op[1]))) found.push(`${op[0]} ${String(op[1])}`)
+      if (op[0] === 'add' && containsRoot(op[4])) found.push(`add ${String(op[1])}`)
+    }
+  }
+  return found
+}
+
 /** One FORMAL display commit of a workspace fact (the production
  *  `SurfaceRuntime.commitStatus` path: store write + display commit). */
 async function r13CommitWorkspace(
@@ -5140,6 +5161,12 @@ test('R13 L4-B: a status-only workspace change repaints the SAME tool card witho
     const userBefore = before.find(node => node.k === 'message' && node.p['role'] === 'dsh.transcript.user')
     const toolBefore = before.find(node => node.k === 'tool')
     assert.ok(userBefore !== undefined && toolBefore !== undefined)
+    const userRootId = userBefore.id
+    const frameMark = harness.tern.frames.length
+    const assertUserRootRetained = (step: string): void => {
+      assert.deepEqual(r13UserRootRemountOps(harness, frameMark, userRootId), [],
+        `${step} never deletes, moves or re-adds the retained User root or an ancestor`)
+    }
 
     // B → C: NO tool/call, NO tool/result, NO Folder rebuild, NO scope change.
     await r13CommitWorkspace(harness, { cwd: R13_WORKSPACE_C })
@@ -5151,14 +5178,21 @@ test('R13 L4-B: a status-only workspace change repaints the SAME tool card witho
     assert.equal(String(toolC.p['target']), R13_ABS_B, 'the C root keeps B\'s absolute path')
     assert.equal(userC.id, userBefore.id, 'the unrelated User node identity is untouched')
     assert.deepEqual(userC.p, userBefore.p, 'the unrelated User node content is untouched')
+    assertUserRootRetained('B → C')
 
     // C → B: the SAME card re-states the relative path.
     await r13CommitWorkspace(harness, { cwd: R13_WORKSPACE_B })
     assert.deepEqual(r13Targets(harness), ['src/a.ts'], 'B re-relativizes the same card')
+    assertUserRootRetained('C → B')
 
     // B → unavailable: a stated unknown root keeps the absolute path.
     await r13CommitWorkspace(harness, { cwd: '', cwdUnavailable: true })
     assert.deepEqual(r13Targets(harness), [R13_ABS_B], 'an unknown root keeps the absolute path')
+    const userUnavailable = mountedNodes(harness)
+      .find(node => node.k === 'message' && node.p['role'] === 'dsh.transcript.user')
+    assert.equal(userUnavailable?.id, userRootId, 'the unavailable-root commit keeps the User node identity')
+    assert.deepEqual(userUnavailable?.p, userBefore.p, 'the unavailable-root commit keeps the User node content')
+    assertUserRootRetained('B → unavailable')
     const footer = r13FooterCwd(harness)
     assert.ok(footer?.includes('Unavailable') === true, `the Footer states the unknown workspace (got ${String(footer)})`)
   } finally {
