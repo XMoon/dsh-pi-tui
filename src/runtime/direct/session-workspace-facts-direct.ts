@@ -58,6 +58,10 @@ export interface DirectFactsAgentLike {
  *  arrays, never increments. */
 export interface DirectWorkspaceRegistryFactsLike {
   list(): readonly WorkspaceFactEntityLike[]
+  /** The exact official entity by id. A `domain/changed` singleton order can
+   *  name a Workspace whose table record event has not reached this fold yet;
+   *  the SAME registry remains the authority for that entity. */
+  get?(id: string): WorkspaceFactEntityLike | undefined
   readonly archivedSessionIds: readonly string[]
   readonly pinnedSessionIds: readonly string[]
 }
@@ -458,13 +462,22 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
     const order = completeIdList(change.value.workspaceIds, 'the Host Workspace order')
     const archived = completeIdList(change.value.archivedSessionIds, 'the Host Workspace archive set')
     const pinned = completeIdList(change.value.pinnedSessionIds, 'the Host Workspace pin set')
-    const items = order.map(workspaceId => this.items.get(workspaceId))
-    const missing = items.findIndex(item => item === undefined)
-    if (missing !== -1) {
-      // The complete order proves the Workspace exists; an item map that never
-      // received its record is a protocol violation, never an empty Folder.
-      throw new Error(`the Host Workspace order names an unreceived Workspace '${order[missing]}'`)
-    }
+    const registry = this.registry()
+    if (registry === undefined) throw new Error('the Host Workspace registry is unavailable')
+    const items = order.map(workspaceId => {
+      const existing = this.items.get(workspaceId)
+      if (existing !== undefined) return existing
+      // The complete order proves the Workspace exists; a missing table-record
+      // event is filled from the SAME official registry entity, never from a
+      // late global getter or a fabricated empty Folder.
+      const entity = registry.get?.(workspaceId)
+      if (entity === undefined) {
+        throw new Error(`the Host Workspace order names an unreceived Workspace '${workspaceId}'`)
+      }
+      const fact = workspaceFactOf(entity)
+      this.items.set(workspaceId, fact)
+      return fact
+    })
     this.order = order
     this.archived = archived
     this.pinned = pinned

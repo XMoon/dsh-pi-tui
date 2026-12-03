@@ -65,6 +65,7 @@ function directHarness(options: {
   const agentListeners = new Map<string, Array<(payload: { readonly agent: { readonly id: string } }) => void>>()
   const registry = {
     list: () => rows,
+    get: (id: string) => rows.find(row => String(row.id) === id),
     get archivedSessionIds() { return archived },
     get pinnedSessionIds() { return pinned },
   }
@@ -329,6 +330,47 @@ test('UA-07 a committed registry write folds its payload, never the stale getter
   const after = iterator.next()
   handle.dispose()
   assert.deepEqual(await after, { done: true, value: undefined }, 'an unrelated domain frame is never published')
+})
+
+test('a singleton order fills a missing record from the same official registry', async () => {
+  const h = directHarness({
+    workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: ['s1'] }],
+  })
+  const handle = h.facts.followWorkspaces()
+  const iterator = handle[Symbol.asyncIterator]()
+  await iterator.next()
+  // The registry already holds ws-b, but its table-record event never reached
+  // the fold; the singleton order is the first proof of membership.
+  h.setRegistry([
+    { id: 'ws-a', path: '/host/a', title: 'A', sessionIds: ['s1'] },
+    { id: 'ws-b', path: '/host/b', title: 'B', sessionIds: [] },
+  ])
+  const next = iterator.next()
+  h.emitGlobalChange({ workspaceIds: ['ws-a', 'ws-b'] })
+  const frame = await next
+  assert.deepEqual(frame.done === true ? undefined : frame.value, {
+    type: 'replace',
+    items: [
+      { workspaceId: 'ws-a', path: '/host/a', title: 'A', sessionIds: ['s1'] },
+      { workspaceId: 'ws-b', path: '/host/b', title: 'B', sessionIds: [] },
+    ],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  handle.dispose()
+})
+
+test('a singleton order with no official entity stays failing closed', async () => {
+  const h = directHarness({
+    workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }],
+  })
+  const handle = h.facts.followWorkspaces()
+  const iterator = handle[Symbol.asyncIterator]()
+  await iterator.next()
+  const next = iterator.next()
+  h.emitGlobalChange({ workspaceIds: ['ws-a', 'ws-missing'] })
+  await assert.rejects(next, /names an unreceived Workspace 'ws-missing'/u)
+  assert.equal(handle.isCurrent(), false, 'an unresolvable order ends the generation as unknown')
 })
 
 test('UA-09 an unavailable Host Workspace registry fails instead of publishing an empty set', () => {
