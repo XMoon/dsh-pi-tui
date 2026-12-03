@@ -11814,6 +11814,10 @@ async function handleObserveUiStoppedHost(message) {
   return facts
 }
 
+/**
+ * Wait for one START_PROCESS_CLIENT handler to reach its own settlement.
+ * A closing lifecycle aborts its record waits, so this is bounded.
+ */
 async function settleProcessClientHandler(handle, reason, timeoutMs = 120_000) {
   const settlement = handle.settlement
   if (settlement === undefined) return

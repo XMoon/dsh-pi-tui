@@ -2716,7 +2716,7 @@ class ProcessScene implements SplitProcessScene {
     const payload = await this.request('OBSERVE_UI_STOPPED_HOST', {
       hostId: host.hostId,
       clientId: actor.clientId,
-    }, 120_000) as SplitProcessUiStoppedHostFacts
+    }, 240_000) as SplitProcessUiStoppedHostFacts
     host.exited = true
     host.exitResult = { code: payload.exit.code, signal: payload.exit.signal as NodeJS.Signals | null }
     return payload

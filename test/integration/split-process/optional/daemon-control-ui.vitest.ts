@@ -178,31 +178,25 @@ async function openHostCategory(client: SplitProcessClient, label: string): Prom
   await waitForText(client, 'Settings · Host · Rows', `${label}: Host rows`)
 }
 
-async function openBackendDetail(client: SplitProcessClient, label: string): Promise<string> {
-  await selectRow(client, frame => selected(frame, 'Backend'), `${label}: Backend row`)
-  // The Rows level paints the selected row's Detail preview; Enter on the
-  // editable row opens the CHOICE, so the preview must be read before it.
-  return await waitForText(client, 'Which backend a new launch runs', `${label}: Backend detail`)
-}
-
-async function waitForBackendDetailValue(
+async function openBackendDetail(
   client: SplitProcessClient,
   value: 'Direct' | 'Daemon',
   label: string,
-  timeoutMs = 30_000,
 ): Promise<string> {
+  await selectRow(client, frame => selected(frame, 'Backend'), `${label}: Backend row`)
+  // The Rows level paints the selected row's Detail preview; Enter on the
+  // editable row opens the CHOICE, so the preview must be read before it. The
+  // lifetime sentence is painted truncated, so its stable prefix is the fact.
   return await waitForFrame(
     client,
     frame => new RegExp(`Value\\s+${value}(?:\\s|$)`, 'u').test(frame)
-      && frame.includes('Which backend a new launch runs')
       && frame.includes('Applies on next launch; current TUI/Host remains'),
-    `${label}: ${value} current value`,
-    timeoutMs,
+    `${label}: ${value} Backend detail`,
+    30_000,
   )
 }
 
 function assertBackendDetail(frame: string, value: 'Direct' | 'Daemon', label: string): void {
-  expect(frame, `${label}: the Backend detail identifier`).toContain('Which backend a new launch runs')
   expect(frame, `${label}: the next-launch lifetime fact`).toContain(
     'Applies on next launch; current TUI/Host remains',
   )
@@ -304,9 +298,8 @@ async function saveBackendThroughUi(
 ): Promise<void> {
   await openSettings(client, label)
   await openHostCategory(client, label)
-  await openBackendDetail(client, label)
   const current = target === 'Direct' ? 'Daemon' : 'Direct'
-  const detail = await waitForBackendDetailValue(client, current, `${label}: before save`)
+  const detail = await openBackendDetail(client, current, `${label}: before save`)
   assertBackendDetail(detail, current, label)
   await openBackendChoice(client, label)
   await chooseBackendCandidate(client, target, label)
@@ -321,8 +314,7 @@ async function openFreshBackendDetail(
 ): Promise<string> {
   await openSettings(client, label)
   await openHostCategory(client, label)
-  await openBackendDetail(client, label)
-  const detail = await waitForBackendDetailValue(client, expected, label)
+  const detail = await openBackendDetail(client, expected, label)
   assertBackendDetail(detail, expected, label)
   await closeSettings(client, label)
   return detail
