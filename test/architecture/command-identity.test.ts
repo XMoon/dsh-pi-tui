@@ -306,7 +306,7 @@ test('a dispatched permission write keeps its settlement; the refusal text never
   )
   // Pre-dispatch staleness proves nothing ran; a dispatched write keeps what the
   // port settled (the two axes of `src/runtime/write-outcome.ts` stay independent).
-  assert.ok(provider.includes("if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const }"),
+  assert.ok(provider.includes("if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }"),
     'a stale scope before the dispatch is REFUSED (nothing ran)')
   assert.ok(provider.includes("return { ownership: 'superseded' as const, outcome }"),
     'a dispatched write PRESERVES its settlement when the surface moves on')

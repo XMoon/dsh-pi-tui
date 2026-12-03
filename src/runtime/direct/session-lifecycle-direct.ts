@@ -19,6 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { SessionArchiveEligibility } from '../session-workspace-facts-port.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
@@ -164,15 +165,21 @@ export class DirectSessionLifecycle implements SessionLifecycle {
   private readonly ctx: HostContextLike
   private readonly compose: (presetId?: string) => Promise<CompositionLike>
   private readonly ownerPool: DirectOwnerPoolLike | undefined
+  private readonly archiveEligibility: (sessionId: string) => SessionArchiveEligibility
 
   constructor(
     ctx: HostContextLike,
     compose: (presetId?: string) => Promise<CompositionLike>,
     ownerPool?: DirectOwnerPoolLike,
+    /** SB-3: the Client-root archive fact. The Direct composition always
+     *  supplies it; an omitted capability admits (no archive feature exists
+     *  without the root observation). */
+    archiveEligibility?: (sessionId: string) => SessionArchiveEligibility,
   ) {
     this.ctx = ctx
     this.compose = compose
     this.ownerPool = ownerPool
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
   }
 
   /** The in-process activation fallback: the COMPLETE Host global default,
@@ -381,6 +388,19 @@ export class DirectSessionLifecycle implements SessionLifecycle {
 
   /** Release a published-but-unadoptable Direct owner. Returns a secondary
    *  cleanup failure message, or undefined when the handoff succeeded. */
+  private archiveOpenRefusal(sessionId: string): OpenResult {
+    const archive = this.archiveEligibility(sessionId)
+    return {
+      ownership: 'current',
+      outcome: {
+        kind: 'unavailable',
+        message: archive === 'archived'
+          ? `session "${sessionId}" is archived; unarchive it before opening`
+          : `session "${sessionId}" cannot be opened: the archive state is unknown`,
+      },
+    }
+  }
+
   private async releasePublishedOwner(handle: AgentHandle): Promise<string | undefined> {
     if (this.ownerPool !== undefined) {
       this.ownerPool.park(handle)
@@ -422,15 +442,38 @@ export class DirectSessionLifecycle implements SessionLifecycle {
 
   async open(request: OpenSessionRequest): Promise<OpenResult> {
     if (Boolean(request.signal?.aborted)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+    // SB-3: an archived (or unprovable) target is refused BEFORE a parked owner
+    // is claimed or `agents.resume` runs. Nothing is acquired, so there is
+    // nothing to release and no retry to schedule.
+    const archive = this.archiveEligibility(request.sessionId)
+    if (archive !== 'current') {
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: archive === 'archived'
+            ? `session "${request.sessionId}" is archived; unarchive it before opening`
+            : `session "${request.sessionId}" cannot be opened: the archive state is unknown`,
+        },
+      }
+    }
     // A successful Direct fork whose navigation was superseded already owns a
     // live Agent and SessionWriteLease. Claim it before any cold observation or
     // `agents.resume()` so opening the parked child never creates a second
     // writer for the same Session.
+    const archiveCurrent = (): boolean => this.archiveEligibility(request.sessionId) === 'current'
     const parked = this.ownerPool?.claim(request.sessionId)
     if (parked !== undefined) {
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: String(parked.agent.session.id) }, direct: { agent: parked.agent, ownerHandle: parked } } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: String(parked.agent.session.id) },
+            direct: { agent: parked.agent, ownerHandle: parked },
+            archiveCurrent,
+          },
+        },
       }
     }
     const agents = this.ctx.get('agents') as AgentsServiceLike | undefined
@@ -450,12 +493,20 @@ export class DirectSessionLifecycle implements SessionLifecycle {
     if (!await this.waitForReleaseOrAbort(request.sessionId, request.signal)) {
       return { ownership: 'current', outcome: { kind: 'cancelled' } }
     }
+    if (this.archiveEligibility(request.sessionId) !== 'current') {
+      return this.archiveOpenRefusal(request.sessionId)
+    }
     try {
       // The Direct adapter owns the persisted-preset lookup the official open
       // semantic needs in-process: the recorded preset wins (a session that
       // switched while blank ran every turn under the newer composition).
       const recorded = await recordedSessionPreset(this.ctx, request.sessionId, request.signal)
       const composition = await this.compose(recorded)
+      // The archive fact can change during the persisted-preset/compose awaits.
+      // The SAME target must still be current before the resume acquires it.
+      if (this.archiveEligibility(request.sessionId) !== 'current') {
+        return this.archiveOpenRefusal(request.sessionId)
+      }
       // `resume` is deliberately the Direct service call; `open` is the
       // transport-neutral semantic exposed to the runner and future clients.
       const handle = await agents.resume({
@@ -464,9 +515,32 @@ export class DirectSessionLifecycle implements SessionLifecycle {
         setup: composition.setup,
         signal: request.signal,
       })
+      // Post-acquire cut: an archive/unknown fact observed while the resume
+      // was in flight never publishes an opened target. The fresh handle is
+      // parked (or disposed without an owner pool), never silently leaked.
+      if (this.archiveEligibility(request.sessionId) !== 'current') {
+        const cleanup = await this.releasePublishedOwner(handle)
+        if (cleanup !== undefined) {
+          return {
+            ownership: 'current',
+            outcome: {
+              kind: 'unavailable',
+              message: `session "${request.sessionId}" is no longer openable and its owner cleanup failed: ${cleanup}`,
+            },
+          }
+        }
+        return this.archiveOpenRefusal(request.sessionId)
+      }
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: String(handle.agent.session.id) }, direct: { agent: handle.agent, ownerHandle: handle } } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: String(handle.agent.session.id) },
+            direct: { agent: handle.agent, ownerHandle: handle },
+            archiveCurrent,
+          },
+        },
       }
     } catch (error) {
       // A mid-open abort is a client-local cancellation, not an unavailable
@@ -481,6 +555,7 @@ export class DirectSessionLifecycle implements SessionLifecycle {
    * OFFICIAL `buildForkSeed()` called here, immediately next to
    * `agents.create`; commands and the semantic port see only the source id and
    * optional exact event cut. */
+
   async fork(request: { readonly sourceSessionId: string; readonly atSeq?: number }): Promise<ForkResult> {
     // The semantic port supplies a canonical event sequence; reject forged
     // non-canonical values consistently with the Remote adapter.

@@ -25,16 +25,28 @@ function unconfigured(): never {
   throw new Error('the official Session Workspace facts port is not configured for this test')
 }
 
-/** The narrow fail-fast fake: never a fabricated Workspace fact. */
+/** The narrow fail-fast fake: never a fabricated Workspace fact.
+ *
+ * `followWorkspaces` is the ONE exception: the Client root opens the
+ * archive/membership observation at startup, so the fake must publish the
+ * truthful EMPTY composition baseline (no Workspace rows, nothing archived)
+ * instead of failing every open admission. A suite that asserts real Workspace
+ * facts supplies its OWN source; `readActivity` stays fail-fast. */
 export function unconfiguredSessionWorkspaceFacts(): SessionWorkspaceFactsPort {
   return {
     readActivity: async () => unconfigured(),
-    // The Session Browser always opens ONE observation: without a configured
-    // source it publishes the truthful unknown facts instead of failing the
-    // whole open. `readActivity`/`followWorkspaces` remain fail-fast because a
-    // suite that reaches them asked for real Host facts.
     observeActivity: () => inertActivityObservation(),
-    followWorkspaces: () => unconfigured(),
+    followWorkspaces: (signal) => ({
+      isCurrent: () => signal?.aborted !== true,
+      dispose: () => {},
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline', items: [], archivedSessionIds: [], pinnedSessionIds: [] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => {
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+    }),
   }
 }
 

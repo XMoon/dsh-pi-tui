@@ -94,14 +94,28 @@ interface OpenArm {
   fail?: boolean
 }
 
-function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {}) {
+function harness(options: {
+  retirement?: Partial<SessionOwnerRetirement>
+  /** A probe run at the START of every retirement call, before the backend
+   *  retirement runs: the gate-workflow membership proof. */
+  onRetire?: (gateBusy: boolean) => void
+  /** SB-3: the Client-root archive fact for the open admission. */
+  archive?: (sessionId: string) => import('../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+} = {}) {
   const events: string[] = []
   const diagnostics: Array<{ readonly message: string; readonly fields?: Record<string, unknown> }> = []
   const diag: Diag = {
     ...fakeDiag,
     error: (message, fields) => { diagnostics.push({ message, fields }) },
   }
-  const calls = { forks: 0, opens: [] as string[], creates: 0, fromHandle: 0, openings: 0, openingIds: [] as string[] }
+  const calls = {
+    forks: 0,
+    opens: [] as string[],
+    creates: 0,
+    fromHandle: 0,
+    openings: 0,
+    openingIds: [] as string[],
+  }
   const live = new Map<string, { binding: FakeBinding; refs: number }>()
   const arms = new Map<string, OpenArm>()
   let forkHook: (() => void) | undefined
@@ -120,9 +134,10 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     return wrapOwner(sessionId, existing.binding)
   }
 
+  const lastWrapperBySession = new Map<string, ClientSessionOwner>()
   const wrapOwner = (sessionId: string, binding: FakeBinding): ClientSessionOwner => {
     let released = false
-    return {
+    const wrapper: ClientSessionOwner = {
       bindingIdentity: binding,
       release: (): void => {
         if (released) return
@@ -137,6 +152,8 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
         if (entry.refs <= 0) live.delete(sessionId)
       },
     }
+    lastWrapperBySession.set(sessionId, wrapper)
+    return wrapper
   }
 
   let generationState: { id: number } | undefined = { id: 1 }
@@ -222,7 +239,15 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
       }
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: request.sessionId }, client: wrapper } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: request.sessionId },
+            client: wrapper,
+            // The adapter-owned open-operation currentness read.
+            archiveCurrent: () => (options.archive ?? (() => 'current'))(request.sessionId) === 'current',
+          },
+        },
       }
     },
     fork: async (request): Promise<ForkResult> => {
@@ -314,13 +339,22 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     },
   })
   const controller = new AbortController()
+  const retirement: SessionOwnerRetirement = { ...services.retirement, ...options.retirement }
+  if (options.onRetire !== undefined) {
+    const retire = retirement.retire.bind(retirement)
+    retirement.retire = async (owner, mode) => {
+      options.onRetire!(core.gate.busy)
+      return retire(owner, mode)
+    }
+  }
   const runtime = bindSessionRuntime(core, {
     owners: countingOwners.owners,
-    retirement: { ...services.retirement, ...options.retirement },
+    retirement,
     lifecycle,
     lifecycleSignal: controller.signal,
     surface,
     isScopeCurrent: (scope) => scopeAuthority?.isCurrent(scope) ?? currentScope,
+    archiveEligibility: options.archive ?? (() => 'current'),
     captureScope: () => scopeAuthority?.capture() ?? ({ sessionId: core.currentSessionId() } as SessionScope),
     diag,
   })
@@ -385,6 +419,7 @@ function harness(options: { retirement?: Partial<SessionOwnerRetirement> } = {})
     publishRetained,
     retain,
     bindingOf: (id: string): FakeBinding | undefined => live.get(id)?.binding,
+    lastWrapper: (id: string): ClientSessionOwner | undefined => lastWrapperBySession.get(id),
     isLive: (id: string): boolean => live.has(id),
     countRefs: (id: string): number => live.get(id)?.refs ?? 0,
     disposeSurface: (): void => { disposed = true },
@@ -858,6 +893,47 @@ test('a Remote fork adopts the published child through exactly one open and rele
   assert.ok(h.events.includes(`init:${h.core.currentSessionId()!}`), 'the child surface init ran')
 })
 
+test('an archived/unknown fork source is refused BEFORE the epoch claim, source pin and Host fork', async () => {
+  let archive: 'current' | 'archived' | 'unknown' = 'archived'
+  const h = harness({ archive: () => archive })
+  h.publishRetained('session-a')
+  const epochBefore = h.core.navigationEpoch()
+  const originalPin = h.core.beginForkSourcePin
+  let pins = 0
+  // The REAL ownership core is observed (not replaced): a fork-source pin is
+  // the retirement-visible commitment this admission must not acquire.
+  h.core.beginForkSourcePin = (sessionId) => {
+    pins += 1
+    return originalPin.call(h.core, sessionId)
+  }
+  const archived = await h.runtime.forkSession('session-a')
+  assert.equal(archived.kind, 'error')
+  if (archived.kind === 'error') {
+    assert.equal(archived.reason, 'archive-refused')
+    assert.match(archived.text, /Session archived — resolve or unarchive/u)
+  }
+  assert.equal(h.calls.forks, 0, 'an archived source admits zero Host fork dispatch')
+  assert.equal(h.core.navigationEpoch(), epochBefore, 'no operation epoch was consumed')
+  assert.equal(pins, 0, 'no fork-source pin was acquired')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the source stays current')
+  archive = 'unknown'
+  const unknown = await h.runtime.forkSession('session-a')
+  assert.equal(unknown.kind, 'error')
+  if (unknown.kind === 'error') {
+    assert.equal(unknown.reason, 'archive-refused')
+    assert.match(unknown.text, /archive state is unknown/u)
+  }
+  assert.equal(h.calls.forks, 0, 'an unprovable source admits zero Host fork dispatch')
+  assert.equal(h.core.navigationEpoch(), epochBefore, 'an unprovable source consumes no epoch')
+  assert.equal(pins, 0, 'an unprovable source acquires no pin')
+  archive = 'current'
+  const accepted = await h.runtime.forkSession('session-a')
+  assert.equal(accepted.kind, 'success', 'unarchive restores the ordinary fork path')
+  assert.equal(h.calls.forks, 1, 'the unarchived source forks exactly once')
+  assert.ok(h.core.navigationEpoch() > epochBefore, 'the admitted fork claims its epoch')
+  assert.equal(pins, 1, 'the admitted fork pins the source exactly once')
+})
+
 test('a THROWING drop seam fails the adoption pre-publication — source/draft stand', async () => {
   // The fork-adoption sibling of the ordinary-switch atomicity probe: the
   // drop rides the adoption's publication seam too, so a synchronous throw
@@ -1069,6 +1145,7 @@ test('a Direct-shaped owned fork handle adopts directly without any lifecycle op
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -1227,6 +1304,7 @@ test('a Direct pre-publication commit throw releases the child once and never re
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -1369,6 +1447,7 @@ test('a Direct fork post-publication completion-seam throw never rolls back or r
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -1464,6 +1543,7 @@ test('the ordinary pre-publication release is AWAITED: a slow Direct retire keep
       resetOpening: () => {},
     } satisfies SessionRuntimeSurface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag: fakeDiag,
   })
@@ -2286,6 +2366,131 @@ test('a stale captured switch scope never opens the target or stops the new owne
   assert.equal(h.core.currentSessionId(), 'session-c', 'the new owner stays current')
 })
 
+test('a switch to an archived target is refused before the navigation stops the old owner', async () => {
+  const h = harness({ archive: id => (id === 'session-b' ? 'archived' : 'current') })
+  h.publishRetained('session-a')
+  const opensBefore = h.calls.opens.length
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(h.calls.opens.length, opensBefore, 'the archived target is never opened')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the current Session stays untouched')
+})
+
+test('a stop-and-quiesce switch refuses an unprovable archive state before any open', async () => {
+  // Direct owns the old owner's Host lifecycle, so it cannot dispatch an async
+  // archive proof before the stop: unknown fails closed here. A detach-client
+  // backend instead lets its ONE lifecycle open wait on the SAME root
+  // readmission and refuse an unknown view; it opens no second follow.
+  const h = harness({
+    archive: id => (id === 'session-b' ? 'unknown' : 'current'),
+    retirement: { navigationKind: 'stop-and-quiesce' },
+  })
+  h.publishRetained('session-a')
+  const opensBefore = h.calls.opens.length
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archive state is unknown/u)
+  assert.equal(h.calls.opens.length, opensBefore, 'the unprovable target is never opened')
+  assert.equal(h.core.currentSessionId(), 'session-a')
+})
+
+test('an archived current owner with no unresolved content publishes live→none and releases one exact reference', async () => {
+  let gateBusyAtRelease: boolean | undefined
+  const h = harness({
+    archive: () => 'archived',
+    onRetire: (busy) => { gateBusyAtRelease = busy },
+  })
+  h.publishRetained('session-a')
+  const binding = h.bindingOf('session-a')!
+  const cancelBefore = binding.cancelCalls()
+  h.events.length = 0
+  const generation = h.core.generation()
+  const outcome = await h.runtime.detachArchivedCurrent('session-a')
+  assert.deepEqual(outcome, { kind: 'detached', sessionId: 'session-a' })
+  assert.equal(h.core.currentSessionId(), undefined, 'the owner publication is sessionless')
+  assert.ok(h.core.generation() > generation, 'the generation reset ran in the same commit')
+  assert.equal(h.countRefs('session-a'), 0, 'the exact Client reference is released once')
+  assert.ok(h.events.includes('release:session-a@current=(none)'),
+    'the reference release happens AFTER live→none is published')
+  assert.equal(gateBusyAtRelease, true,
+    'the exact reference release is joined inside the SAME gate workflow')
+  assert.ok(h.events.includes('inputHistoryScope:undefined'), 'the editor recall scope is unbound')
+  assert.ok(h.events.includes('completion:undefined'), 'the completion owner is cleared')
+  assert.ok(h.events.includes('withdrawReplacedPresentation'), 'the actionable presentation is withdrawn')
+  assert.equal(binding.cancelCalls(), cancelBefore, 'a Client detach dispatches no Host stop')
+  assert.equal(h.isLive('session-a'), false)
+})
+
+test('a post-publication renderer seam never strands the archived reference or the committed recall', async () => {
+  let gateBusyAtRelease: boolean | undefined
+  const h = harness({
+    archive: () => 'archived',
+    onRetire: (busy) => { gateBusyAtRelease = busy },
+  })
+  h.publishRetained('session-a')
+  const recallLog: string[] = []
+  h.queueRecalls.deferQueueRecall({
+    commit: () => recallLog.push('commit'),
+    abort: () => recallLog.push('abort'),
+  })
+  const drop = h.failNextDropWithSideEffect()
+  await assert.rejects(h.runtime.detachArchivedCurrent('session-a'), /drop seam exploded/u)
+  assert.equal(drop.droppedBeforeThrow(), true, 'the renderer seam really threw after the publication')
+  assert.equal(h.core.currentSessionId(), undefined, 'the committed none publication is not rolled back')
+  assert.equal(h.countRefs('session-a'), 0, 'the exact reference is released once despite the seam failure')
+  assert.ok(h.events.includes('release:session-a@current=(none)'))
+  assert.deepEqual(recallLog, ['commit'], 'the publication commits the deferred recall even when the seam throws')
+  assert.equal(gateBusyAtRelease, true, 'the release still joins inside the SAME gate workflow')
+  assert.ok(h.diagnostics.some(entry => entry.message === 'archive detach commit seam failed after publication'),
+    'the contained post-publication failure is reported without rolling none back')
+})
+
+test('the archived-current clear drains an admitted writer before publishing none', async () => {
+  let archived = false
+  const h = harness({ archive: () => (archived ? 'archived' : 'current') })
+  h.publishRetained('session-a')
+  const authority = installScope(h)
+  const scope = authority.captureLive()
+  assert.ok(scope !== undefined, 'the fixture publishes a live scope')
+  let releaseWriter!: () => void
+  const writer = h.runtime.withWriter(scope, () => new Promise<void>((resolve) => { releaseWriter = resolve }))
+  assert.equal(h.core.barrier.activeWriters, 1, 'the admitted writer owns the barrier')
+  archived = true
+  const detaching = h.runtime.detachArchivedCurrent('session-a')
+  for (let step = 0; step < 50 && !h.core.barrier.inTransition; step += 1) await Promise.resolve()
+  assert.equal(h.core.barrier.inTransition, true, 'the clear reached the barrier and is draining the writer')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the writer keeps the none publication blocked')
+  assert.equal(h.countRefs('session-a'), 1, 'no reference is released before the admitted writer settles')
+  releaseWriter()
+  await writer
+  assert.deepEqual(await detaching, { kind: 'detached', sessionId: 'session-a' })
+  assert.equal(h.countRefs('session-a'), 0, 'the exact reference is released once after the writer settles')
+})
+
+test('archive detach is skipped when the exact current archive fact is not archived', async () => {
+  const current = harness({ archive: () => 'current' })
+  current.publishRetained('session-a')
+  assert.deepEqual(await current.runtime.detachArchivedCurrent('session-a'), {
+    kind: 'skipped', reason: 'not-archived',
+  })
+  assert.equal(current.core.currentSessionId(), 'session-a', 'a non-archived owner is never detached')
+  assert.equal(current.countRefs('session-a'), 1)
+})
+
+test('only a detach-client backend may publish archive live→none', async () => {
+  const h = harness({
+    archive: () => 'archived',
+    retirement: { navigationKind: 'stop-and-quiesce' },
+  })
+  h.publishRetained('session-a')
+  assert.deepEqual(await h.runtime.detachArchivedCurrent('session-a'), {
+    kind: 'skipped', reason: 'unsupported',
+  })
+  assert.equal(h.core.currentSessionId(), 'session-a', 'a Direct-shaped owner is never auto-detached')
+  assert.equal(h.countRefs('session-a'), 1)
+})
+
 test('the tracked switch outcome distinguishes committed, already-current, failed, and superseded', async () => {
   const h = harness()
   h.publishRetained('session-a')
@@ -2615,6 +2820,7 @@ function firstActivationHarness(options: {
     lifecycleSignal: lifecycleController.signal,
     surface,
     isScopeCurrent: (scope) => scopes.isCurrent(scope),
+    archiveEligibility: () => 'current',
     captureScope: () => scopes.capture(),
     captureLiveScope: () => scopes.captureLive(),
     isConnectionGenerationCurrent: (gen) => gen !== undefined && Object.is(connectionGen, gen),
@@ -2910,4 +3116,126 @@ test('RBS-2 F3/F4: disconnected admission never late-captures a reconnect, and r
   const recovered = await h.runtime.activateFirstSession('input').promise
   assert.equal(recovered.kind, 'ready')
   assert.equal(h.creates(), 2)
+})
+
+test('an archive detach for A never re-targets a later current B', async () => {
+  const h = harness({ archive: () => 'archived' })
+  h.publishRetained('session-a')
+  const outcome = await h.runtime.detachArchivedCurrent('session-b')
+  assert.deepEqual(outcome, { kind: 'skipped', reason: 'not-current' })
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the mismatched task touches no owner')
+  assert.equal(h.countRefs('session-a'), 1)
+})
+
+test('a post-publication cleanup throw still releases the exact retired reference once', async () => {
+  const h = harness({ archive: () => 'archived' })
+  h.publishRetained('session-a')
+  h.failNextCompletionOwnerAfterPublication()
+  await assert.rejects(
+    h.runtime.detachArchivedCurrent('session-a'),
+    /completion seam exploded after publication/u,
+  )
+  assert.equal(h.core.currentSessionId(), undefined, 'the publication happened and is never rolled back')
+  assert.equal(h.countRefs('session-a'), 0, 'the old exact reference is still released exactly once')
+  assert.ok(h.events.includes('release:session-a@current=(none)'))
+})
+
+test('a target archived while its open was in flight releases ONLY the acquired reference', async () => {
+  let archive: 'current' | 'archived' = 'current'
+  const h = harness({ archive: () => archive })
+  h.publishRetained('session-a')
+  const before = h.core.generation()
+  // An independent live reference on the SAME binding: the refusal must release
+  // only the wrapper this open acquired, never the peer's reference.
+  const peer = h.retain('session-b')
+  assert.equal(h.countRefs('session-b'), 1)
+  h.arms.set('session-b', { duringOpen: async () => { archive = 'archived' } })
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the old owner stays current after the pre-commit refusal')
+  assert.equal(h.core.generation(), before, 'a never-published target does not bump the surface generation')
+  assert.equal(h.countRefs('session-b'), 1,
+    'only the reference acquired by this open is released; the independent peer survives')
+  assert.ok(h.bindingOf('session-b') !== undefined, 'the B binding is still live through its peer')
+  const acquired = h.lastWrapper('session-b')!
+  assert.notEqual(acquired, peer, 'the refusal released the acquired wrapper, not the peer')
+  assert.equal(h.services.owners.fromHandle({ session: { id: 'session-b' }, client: acquired }),
+    undefined, 'the registry refuses the already-released wrapper as a dead ownership claim')
+  // A later NEW retain mints a fresh wrapper for the same live binding and is
+  // accepted normally.
+  const fresh = h.retain('session-b')
+  assert.ok(h.services.owners.fromHandle({ session: { id: 'session-b' }, client: fresh }) !== undefined,
+    'a fresh retain still maps to a live owner')
+  assert.equal(h.countRefs('session-b'), 2)
+})
+
+test('a Direct stop-and-quiesce final cut parks the EXACT acquired owner without stopping it', async () => {
+  let archive: 'current' | 'archived' = 'current'
+  const parks: SessionOwnerRef[] = []
+  const cancelled: string[] = []
+  const h = harness({
+    archive: () => archive,
+    retirement: {
+      navigationKind: 'stop-and-quiesce',
+      park: (owner) => { parks.push(owner) },
+      cancelForNavigation: async (owner) => {
+        cancelled.push(h.services.owners.sessionId(owner))
+        return { kind: 'committed' as const }
+      },
+    },
+  })
+  h.publishRetained('session-a')
+  h.arms.set('session-b', { duringOpen: async () => { archive = 'archived' } })
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(h.core.currentSessionId(), 'session-a')
+  assert.equal(parks.length, 1, 'the backend policy parks exactly the acquired owner')
+  assert.equal(h.services.owners.sessionId(parks[0]!), 'session-b', 'the parked owner is the exact target')
+  assert.ok(!cancelled.includes('session-b'), 'the never-published target is never stopped')
+})
+
+test('an archived Direct target is refused BEFORE the navigation stop', async () => {
+  let stops = 0
+  const h = harness({
+    archive: () => 'archived',
+    retirement: {
+      navigationKind: 'stop-and-quiesce',
+      cancelForNavigation: async () => { stops += 1; return { kind: 'committed' as const } },
+    },
+  })
+  h.publishRetained('session-a')
+  const outcome = await h.runtime.switchSessionOutcome('session-b')
+  assert.equal(outcome.kind, 'failed')
+  assert.match(outcome.kind === 'failed' ? outcome.message : '', /archived/u)
+  assert.equal(stops, 0, 'the already-proven archived target never stops the current owner')
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the current owner and its draft stay live')
+  assert.deepEqual(h.calls.opens, [], 'no open was attempted')
+  assert.equal(h.countRefs('session-a'), 1)
+})
+
+test('a held navigation gate never lets a stale archive detach re-target the new owner', async () => {
+  // A is the archived current owner; the switch target B is admissible, so the
+  // switch really enters the gate/barrier and waits inside its open.
+  const h = harness({ archive: id => (id === 'session-a' ? 'archived' : 'current') })
+  h.publishRetained('session-a')
+  let beginOpen: () => void = () => {}
+  const opening = new Promise<void>(resolve => { beginOpen = resolve })
+  let releaseOpen: () => void = () => {}
+  const release = new Promise<void>(resolve => { releaseOpen = resolve })
+  h.arms.set('session-b', {
+    duringOpen: async () => { beginOpen(); await release },
+  })
+  const switching = h.runtime.switchSessionOutcome('session-b')
+  await opening
+  // The switch owns the gate/barrier and is waiting inside its open. The
+  // archive task for A is queued behind it.
+  const detaching = h.runtime.detachArchivedCurrent('session-a')
+  releaseOpen()
+  assert.equal((await switching).kind, 'committed')
+  assert.deepEqual(await detaching, { kind: 'skipped', reason: 'superseded' },
+    'the queued A task observes the replaced owner before entering the barrier')
+  assert.equal(h.core.currentSessionId(), 'session-b')
+  assert.equal(h.countRefs('session-b'), 1, 'the new owner reference is untouched')
 })

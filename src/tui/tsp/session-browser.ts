@@ -4,6 +4,8 @@ import type { PickerAction, PickerGroup, PickerItem, PickerProps } from '@stenci
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
+  type SessionBrowserArchiveFact,
+  type SessionBrowserArchiveFilter,
   type SessionBrowserPanelHandle,
   type SessionBrowserPanelRequest,
   type SessionBrowserPresentation,
@@ -11,11 +13,15 @@ import {
   type SessionBrowserRow,
   type SessionBrowserSearchResult,
 } from '../../app/command/session-browser-presentation.ts'
+import {
+  SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
+  type SessionArchiveActionOutcome,
+} from '../../app/command/session-archive-action.ts'
+import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
 import {
   buildSessionWorkspaceView,
-  SESSION_PENDING_LABEL,
-  SESSION_SOURCE_LABEL,
   visibleWorkspaceBrowserRows,
   workspaceRowStatusLabel,
   type SessionWorkspaceRowFact,
@@ -30,11 +36,71 @@ import { formatSessionAge, sanitizeTerminalText, shortSessionId, workspaceKey } 
 import { SESSION_WORKSPACE_CHORDS, matchesKeyId } from '../keybindings/hints.ts'
 
 const DETAILS_BODY_KEY_PREFIX = 'session-browser-details-body-'
-const BROWSE_ACTIONS = ['close', 'details', 'use-directory', 'new-session', 'add-directory', 'resume'] as const
 
-type BrowseAction = typeof BROWSE_ACTIONS[number] | 'confirm-directory'
-type BrowserPage = 'browse' | 'details'
-type BrowserZone = 'list' | 'actions'
+type BrowserPage = 'browse' | 'details' | 'actions' | 'view' | 'confirm'
+type BrowserZone = 'list' | 'footer'
+
+/** The SB-3-only archive view filter, in display order. */
+const ARCHIVE_FILTERS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
+const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
+  hide: 'Hide',
+  show: 'Show',
+  only: 'Only',
+}
+/** The exact non-default filter name the Browse identity carries. */
+function archiveFilterLabel(filter: SessionBrowserArchiveFilter | undefined): string | undefined {
+  return filter === 'only' ? 'Archived only' : filter === 'show' ? 'Archived shown' : undefined
+}
+
+/** One footer slot. `close` stays un-tokened like the PiTUI panel; every
+ *  page/primary slot carries the frame revision that painted it. */
+type FooterBase =
+  | 'close'
+  | 'actions'
+  | 'resume'
+  | 'unarchive'
+  | 'new-session'
+  | 'use-directory'
+  | 'confirm-directory'
+  | 'back'
+  | 'select'
+
+/** The same-layer Actions menu items. Only navigation/read-only items may be
+ *  opened by a row activation; every operation needs the explicit `Select`. */
+type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
+const NAVIGATION_MENU_ITEMS: ReadonlySet<ActionMenuItem> = new Set<ActionMenuItem>(['details', 'view', 'add-directory'])
+
+/** The exact painted row an Actions page was opened for. `viewRevision` is the
+ *  SAME `snapshot.workspace.revision` the PiTUI panel captures: a newer accepted
+ *  view makes the gesture stale before any dispatch. */
+interface SessionMenuTarget {
+  readonly sessionId?: string
+  readonly title?: string
+  readonly archive: SessionBrowserArchiveFact
+  readonly folderWorkspaceId?: string
+  readonly viewRevision: number
+}
+
+interface ActionsPage {
+  readonly target: SessionMenuTarget
+  readonly items: readonly ActionMenuItem[]
+  index: number
+  busy: boolean
+}
+
+interface ViewPage {
+  index: number
+}
+
+interface ConfirmPage {
+  readonly sessionId: string
+  readonly title: string | undefined
+  readonly viewRevision: number
+  readonly activity: readonly SessionArchiveActivity[]
+  index: 0 | 1
+  busy: boolean
+}
+
 type BrowserIntent =
   | { readonly kind: 'directory-edit'; readonly text: string; readonly cursor: number }
   | { readonly kind: 'directory-submit' }
@@ -53,8 +119,18 @@ type BrowserIntent =
   | { readonly kind: 'reader-scroll'; readonly step: ScrollTo }
   | { readonly kind: 'query'; readonly query: string; readonly cursor: number }
   | { readonly kind: 'zone'; readonly zone: BrowserZone }
-  | { readonly kind: 'action-focus'; readonly delta: -1 | 1 }
-  | { readonly kind: 'activate-action' }
+  | { readonly kind: 'footer-focus'; readonly delta: -1 | 1 }
+  | { readonly kind: 'footer-activate' }
+  | { readonly kind: 'open-actions' }
+  | { readonly kind: 'open-view' }
+  | { readonly kind: 'menu-highlight'; readonly index: number }
+  | { readonly kind: 'menu-activate'; readonly index: number }
+  | { readonly kind: 'menu-commit'; readonly index: number }
+  | { readonly kind: 'menu-back' }
+  | { readonly kind: 'view-apply'; readonly filter: SessionBrowserArchiveFilter }
+  | { readonly kind: 'confirm-focus'; readonly index: 0 | 1 }
+  | { readonly kind: 'confirm-cancel' }
+  | { readonly kind: 'confirm-stop' }
 
 interface SessionBrowserPanel {
   readonly serial: number
@@ -64,9 +140,12 @@ interface SessionBrowserPanel {
   disposed: boolean
   page: BrowserPage
   zone: BrowserZone
+  footerFocus: FooterBase
+  /** The page-visit identity of the Actions/View/Confirm page: a node/action id
+   *  minted for an earlier visit can never address a later one. */
+  pageVisit: number
   selected: string | undefined
   selectedItem: string | undefined
-  actionFocus: BrowseAction
   query: string
   cursor: number
   queryEdited: boolean
@@ -78,10 +157,16 @@ interface SessionBrowserPanel {
   directoryPath: string
   directoryCursor: number
   directorySubmitting: boolean
+  /** The footer Unarchive dispatch latch: a second gesture while the first is
+   *  in flight would be a second mutation. */
+  unarchivePending: boolean
+  actionsPage: ActionsPage | undefined
+  viewPage: ViewPage | undefined
+  confirmPage: ConfirmPage | undefined
   readonly expandedWorkspaces: Map<string, boolean>
   readonly historyLimits: Map<string, number>}
 
-type TargetKind = 'picker' | 'back' | 'other'
+type TargetKind = 'picker' | 'menu' | 'back' | 'confirm-cancel' | 'confirm-stop' | 'other'
 interface EventTarget {
   readonly panel: SessionBrowserPanel
   readonly revision: number
@@ -143,6 +228,7 @@ function workspaceModel(panel: SessionBrowserPanel) {
   if (snapshot === undefined) return undefined
   return buildSessionWorkspaceView({
     rows: panel.snapshot.rows,
+    archiveFilter: panel.snapshot.archiveFilter,
     activity: snapshot.activity,
     answerEligibility: snapshot.answerEligibility,
     status: panel.snapshot.status?.rows,
@@ -165,7 +251,7 @@ function eligibleBrowseRows(panel: SessionBrowserPanel): readonly SessionBrowser
   return snapshot.rows.filter(row =>
     classifySessionBrowserRow(
       row, activityById.get(row.id), snapshot.workspace?.answerEligibility,
-      snapshot.status?.rows.get(row.id),
+      snapshot.status?.rows.get(row.id), snapshot.archiveFilter,
     ).browseEligible)
 }
 
@@ -245,6 +331,7 @@ function rowFor(panel: SessionBrowserPanel, id: string | undefined): SessionBrow
 /** The selected Folder is an OFFICIAL Host Workspace, not the synthetic
  *  Unassigned/Membership-ambiguous projection group. */
 function officialWorkspaceSelected(panel: SessionBrowserPanel): boolean {
+  if (knownOnlyEmpty(panel)) return false
   if (queryMode(panel)) return false
   const item = panel.selectedItem
   if (item === undefined || !item.startsWith('workspace:')) return false
@@ -331,55 +418,220 @@ function previewLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   )
 }
 
-function actionDisabledReason(panel: SessionBrowserPanel, base: BrowseAction): string | undefined {
-  if (base === 'confirm-directory') {
-    if (panel.directorySubmitting) return 'Directory verification is in progress.'
-    if (panel.request.onAddDirectory === undefined) return 'Directory verification is unavailable.'
-    if (!panel.directoryPath.trim().startsWith('/')) return 'Enter an absolute Host path.'
-    return undefined
+// ── SB-3: compact footer, same-layer Actions / View / danger pages ──────────
+
+function actionId(panel: SessionBrowserPanel, base: FooterBase): string {
+  return `${base}#${panel.revision}`
+}
+
+/** Whether the Folder has a legal New-session primary; the sessionless Welcome
+ *  chooser keeps its original `Use directory` primary instead. */
+function folderPrimary(panel: SessionBrowserPanel): 'use-directory' | 'new-session' | undefined {
+  if (!officialWorkspaceSelected(panel)) return undefined
+  const sessionless = panel.request.subject.currentSessionId === undefined
+  if (sessionless && panel.request.initialDirectoryChooser === true && panel.request.onUseDirectory !== undefined) {
+    return 'use-directory'
   }
-  if (base === 'close' && panel.directoryEntry && panel.directorySubmitting) return 'Wait for directory verification to finish.'
-  if (base === 'use-directory') {
-    return panel.request.subject.currentSessionId === undefined && officialWorkspaceSelected(panel)
-      ? undefined
-      : 'Select an official Workspace while sessionless.'
-  }
-  if (base === 'new-session') {
-    if (panel.request.onNewSession === undefined) return 'Session creation is unavailable.'
-    return officialWorkspaceSelected(panel) ? undefined : 'Select an official Workspace folder first.'
-  }
-  if (base === 'add-directory') return panel.request.onAddDirectory === undefined ? 'Directory entry is unavailable.' : undefined
-  if (base === 'details' && selectedSessionRow(panel) === undefined) return 'Select a session to read its details.'
-  if (base === 'resume') {
-    if (panel.snapshot.resumePending) return 'Switching sessions…'
-    const row = selectedSessionRow(panel)
-    if (row === undefined) return panel.snapshot.listState === 'loading' ? 'Sessions are still loading.' : 'Select a session to resume.'
-    if (row.id === panel.request.subject.currentSessionId) return 'The current session is already active.'
-  }
+  if (panel.request.onNewSession !== undefined) return 'new-session'
+  if (sessionless && panel.request.onUseDirectory !== undefined) return 'use-directory'
   return undefined
 }
 
-function browseActions(panel: SessionBrowserPanel): readonly BrowseAction[] {
-  if (panel.directoryEntry) return ['confirm-directory', 'close']
-  // Add directory is a directory operation that never needs a Workspace
-  // baseline; every unavailable action carries its own disabled reason.
-  return BROWSE_ACTIONS
+/** The ONE known-empty Only predicate shared by the picker selection, footer
+ *  primary and dispatch: a ready, proven archived-only corpus with no eligible
+ *  row. A collapsed non-empty Folder never satisfies it; unknown never does. */
+function knownOnlyEmpty(panel: SessionBrowserPanel): boolean {
+  return !panel.directoryEntry
+    && !queryMode(panel)
+    && panel.snapshot.archiveFilter === 'only'
+    && (panel.snapshot.listState === 'ready' || panel.snapshot.listState === 'empty')
+    && panel.snapshot.workspace?.state === 'ready'
+    && panel.snapshot.workspace.baselineProven
+    && eligibleBrowseRows(panel).length === 0
 }
 
-function enabledActions(panel: SessionBrowserPanel): BrowseAction[] {
-  return browseActions(panel).filter((base) => actionDisabledReason(panel, base) === undefined)
+/** The ONE applicable Browse primary. A current Session, a Show-more row or no
+ *  target has NO primary; a disabled Resume placeholder is never painted. */
+function browsePrimary(panel: SessionBrowserPanel): FooterBase | undefined {
+  if (knownOnlyEmpty(panel)) return undefined
+  if (panel.page !== 'browse' || panel.directoryEntry) return undefined
+  if (panel.snapshot.resumePending || panel.unarchivePending) return undefined
+  const row = selectedSessionRow(panel)
+  if (row !== undefined) {
+    const archive = row.archive ?? 'current'
+    if (archive === 'archived') return panel.request.onUnarchiveSession === undefined ? undefined : 'unarchive'
+    // An unprovable archive fact is never permission to Open: no primary is
+    // painted, and the Enter/activate admission refuses with a truthful notice.
+    if (archive !== 'current') return undefined
+    if (row.id === panel.request.subject.currentSessionId) return undefined
+    return 'resume'
+  }
+  return folderPrimary(panel)
 }
 
-function focusedAction(panel: SessionBrowserPanel): BrowseAction {
-  const enabled = enabledActions(panel)
-  return enabled.includes(panel.actionFocus) ? panel.actionFocus : enabled[0]!
+function currentQuietBlankWorkspaceId(panel: SessionBrowserPanel): string | undefined {
+  return officialWorkspaceSelected(panel) ? workspaceModel(panel)?.currentQuietBlankWorkspaceId : undefined
 }
 
-function stepActionFocus(panel: SessionBrowserPanel, delta: -1 | 1): BrowseAction {
-  const enabled = enabledActions(panel)
-  if (enabled.length === 0) return panel.actionFocus
-  const at = enabled.indexOf(focusedAction(panel))
-  return enabled[(at + delta + enabled.length) % enabled.length]!
+function footerLabel(panel: SessionBrowserPanel, base: FooterBase): string {
+  switch (base) {
+    case 'close': return panel.directoryEntry ? 'Cancel' : 'Close'
+    case 'actions': return `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`
+    case 'resume': return 'Resume'
+    case 'unarchive': return 'Unarchive'
+    case 'use-directory': return 'Use directory'
+    case 'confirm-directory': return 'Use directory'
+    case 'new-session': {
+      const blank = currentQuietBlankWorkspaceId(panel)
+      return blank !== undefined && panel.selectedItem === `workspace:${blank}` ? 'New session · Current' : 'New session'
+    }
+    case 'back': return 'Back'
+    case 'select': return 'Select'
+  }
+}
+
+interface FooterAction {
+  readonly base: FooterBase
+  readonly id: string
+  readonly label: string
+  readonly primary?: true
+}
+
+function footerActions(panel: SessionBrowserPanel): FooterAction[] {
+  if (panel.page === 'actions' || panel.page === 'view') {
+    return [
+      { base: 'back', id: actionId(panel, 'back'), label: footerLabel(panel, 'back') },
+      { base: 'select', id: actionId(panel, 'select'), label: footerLabel(panel, 'select'), primary: true },
+    ]
+  }
+  if (panel.page !== 'browse') return []
+  if (panel.directoryEntry) {
+    // The inline Host path editor keeps its original Use directory/Cancel pair.
+    // `Use directory` stays the first focus ring entry so Tab+Enter still
+    // submits; the client still packs the `primary` action on the right.
+    const out: FooterAction[] = []
+    if (!panel.directorySubmitting && panel.request.onAddDirectory !== undefined) {
+      out.push({ base: 'confirm-directory', id: actionId(panel, 'confirm-directory'), label: footerLabel(panel, 'confirm-directory'), primary: true })
+    }
+    out.push({ base: 'close', id: 'close', label: footerLabel(panel, 'close') })
+    return out
+  }
+  const out: FooterAction[] = [{ base: 'close', id: 'close', label: footerLabel(panel, 'close') }]
+  if (actionMenuItems(panel, captureMenuTarget(panel)).length > 0) {
+    out.push({ base: 'actions', id: actionId(panel, 'actions'), label: footerLabel(panel, 'actions') })
+  }
+  const primary = browsePrimary(panel)
+  if (primary !== undefined) {
+    out.push({ base: primary, id: actionId(panel, primary), label: footerLabel(panel, primary), primary: true })
+  }
+  return out
+}
+
+function focusedFooter(panel: SessionBrowserPanel): FooterBase | undefined {
+  const actions = footerActions(panel)
+  return actions.some(action => action.base === panel.footerFocus) ? panel.footerFocus : actions[0]?.base
+}
+
+function stepFooterFocus(panel: SessionBrowserPanel, delta: -1 | 1): void {
+  const actions = footerActions(panel)
+  if (actions.length === 0) return
+  const current = focusedFooter(panel)
+  const at = Math.max(0, actions.findIndex(action => action.base === current))
+  panel.footerFocus = actions[(at + delta + actions.length) % actions.length]!.base
+}
+
+/** The exact painted target of one Actions page. It uses the SAME typed
+ *  selection the resume/details admission uses and the SAME view revision the
+ *  PiTUI panel captures, never a live re-read. */
+function captureMenuTarget(panel: SessionBrowserPanel): SessionMenuTarget {
+  const row = selectedSessionRow(panel)
+  const folderSelected = officialWorkspaceSelected(panel)
+  const folderId = folderSelected && panel.selectedItem?.startsWith('workspace:')
+    ? panel.selectedItem.slice('workspace:'.length)
+    : undefined
+  return {
+    archive: row?.archive ?? 'current',
+    ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row) }),
+    ...(folderId === undefined ? {} : { folderWorkspaceId: folderId }),
+    viewRevision: panel.snapshot.workspace?.revision ?? 0,
+  }
+}
+
+function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget): readonly ActionMenuItem[] {
+  const items: ActionMenuItem[] = []
+  if (target.sessionId !== undefined) {
+    // Read-only reading stays available for every Session row, archived or not.
+    items.push('details')
+    if (panel.request.onCopySessionId !== undefined) items.push('copy')
+    if (target.archive === 'archived') {
+      if (panel.request.onUnarchiveSession !== undefined) items.push('unarchive')
+    } else if (target.archive === 'current' && panel.request.onArchiveSession !== undefined
+      && (panel.request.archiveCurrentSupported !== false
+        || target.sessionId !== panel.request.subject.currentSessionId)) {
+      // An unprovable archive fact offers neither write: only Details/Copy.
+      items.push('archive')
+    }
+  } else if (target.folderWorkspaceId !== undefined) {
+    // The applicable Folder secondary: the legal action that is NOT the ONE
+    // primary already painted by the compact footer.
+    const primary = folderPrimary(panel)
+    if (primary === 'use-directory') {
+      if (panel.request.onNewSession !== undefined) items.push('new-session')
+    } else if (primary === 'new-session') {
+      if (panel.request.subject.currentSessionId === undefined && panel.request.onUseDirectory !== undefined) {
+        items.push('use-directory')
+      }
+    }
+  }
+  if (panel.request.onSetArchiveFilter !== undefined) items.push('view')
+  if (panel.request.onAddDirectory !== undefined) items.push('add-directory')
+  return items
+}
+
+function actionMenuItemLabel(item: ActionMenuItem): string {
+  switch (item) {
+    case 'details': return `Read-only Details [${SESSION_WORKSPACE_CHORDS.inspect.label}]`
+    case 'copy': return 'Copy Session ID'
+    case 'archive': return 'Archive session'
+    case 'unarchive': return 'Unarchive'
+    case 'use-directory': return 'Use directory'
+    case 'new-session': return 'New session'
+    case 'view': return `View Options [${SESSION_WORKSPACE_CHORDS.view.label}]`
+    case 'add-directory': return 'Add directory'
+  }
+}
+
+function actionMenuItemId(item: ActionMenuItem): string {
+  return `action:${item}`
+}
+
+function archiveActivitySummary(activity: readonly SessionArchiveActivity[]): string {
+  if (activity.length === 0) return 'Host reports active work.'
+  const families = activity.map((entry) => {
+    const count = entry.items?.length ?? 0
+    switch (entry.kind) {
+      case 'turn':
+        return 'Running turn'
+      case 'subagent':
+      case 'subagents':
+        return count <= 1 ? 'Active subagent' : `${count} active subagents`
+      case 'job':
+      case 'jobs':
+        return count <= 1 ? 'Running job' : `${count} running jobs`
+      default: {
+        const label = entry.kind.replaceAll('_', ' ')
+        return count === 0 ? `Active ${label}` : `${count} ${label}`
+      }
+    }
+  })
+  return `Host reports: ${families.join(' · ')}`
+}
+
+/** Whether the danger page can still paint its exact target. When the target
+ *  left the accepted Browse/Search corpus nothing may be committed for it; the
+ *  commit control is withheld instead of a blind write. */
+function confirmTargetPainted(panel: SessionBrowserPanel, confirm: ConfirmPage): boolean {
+  return visibleRows(panel).some(row => row.id === confirm.sessionId)
 }
 
 /** Re-anchor the ONE typed selection after an accepted state change. The
@@ -387,6 +639,11 @@ function stepActionFocus(panel: SessionBrowserPanel, delta: -1 | 1): BrowseActio
  *  `session:<old>` item beside a new `selected` id would make Enter/Footer act
  *  on a row the frame never selected. */
 function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
+  if (knownOnlyEmpty(panel)) {
+    panel.selected = undefined
+    panel.selectedItem = undefined
+    return
+  }
   const current = panel.request.subject.currentSessionId
   const rows = visibleRows(panel)
   if (rows.some((row) => row.id === current)) {
@@ -415,7 +672,36 @@ function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
   panel.selectedItem = next === undefined ? undefined : `session:${next}`
 }
 
+/** The ONE current visible-Folder decision shared by the Actions-page
+ *  reconciliation and the New/Use dispatch. A captured Folder target is valid
+ *  only while the current accepted Browse corpus still exposes that official
+ *  Workspace and the view is not a known Only-empty. */
+function folderTargetVisible(panel: SessionBrowserPanel, workspaceId: string | undefined): boolean {
+  if (workspaceId === undefined || knownOnlyEmpty(panel) || queryMode(panel) || panel.directoryEntry) return false
+  return panel.snapshot.workspace?.state === 'ready'
+    && panel.snapshot.workspace.facts.some(fact => fact.workspaceId === workspaceId)
+}
+
 function normalize(panel: SessionBrowserPanel): void {
+  if (panel.page === 'actions'
+    && panel.actionsPage !== undefined
+    && panel.actionsPage.target.folderWorkspaceId !== undefined
+    && !folderTargetVisible(panel, panel.actionsPage.target.folderWorkspaceId)) {
+    // The captured Folder page is a snapshot of an earlier Browse corpus. If
+    // that exact target left the current visible corpus, retire the page to
+    // the existing Browse state with no retained target; never auto-retarget
+    // another Folder's secondary. An already-dispatched operation keeps its
+    // own settlement.
+    panel.page = 'browse'
+    panel.actionsPage = undefined
+    panel.viewPage = undefined
+    panel.confirmPage = undefined
+    panel.zone = 'list'
+    panel.footerFocus = 'close'
+    panel.pageVisit += 1
+    panel.selected = undefined
+    panel.selectedItem = undefined
+  }
   if (panel.page === 'details') {
     if (rowFor(panel, panel.selected) === undefined) {
       // A Details target that left the accepted roster/search state exits its
@@ -429,76 +715,24 @@ function normalize(panel: SessionBrowserPanel): void {
       return
     }
   }
-  const folderOrMore = panel.selectedItem?.startsWith('workspace:') === true || panel.selectedItem?.startsWith('more:') === true
-  if (folderOrMore) {
+  const folderOrMore = !knownOnlyEmpty(panel)
+    && (panel.selectedItem?.startsWith('workspace:') === true || panel.selectedItem?.startsWith('more:') === true)
+  if (knownOnlyEmpty(panel)) {
+    panel.selected = undefined
+    panel.selectedItem = undefined
+  } else if (folderOrMore) {
     panel.selected = undefined
   } else if (panel.selected === undefined || rowFor(panel, panel.selected) === undefined) {
     selectFirstVisibleSession(panel)
   }
-  if (panel.zone === 'actions') panel.actionFocus = focusedAction(panel)
-}
-
-function actionId(panel: SessionBrowserPanel, action: BrowseAction): string {
-  return `${action}#${panel.revision}`
-}
-
-function actionLabel(action: BrowseAction): string {
-  switch (action) {
-    case 'close': return 'Close'
-    case 'details': return 'Details'
-    case 'use-directory': return 'Use directory'
-    case 'new-session': return 'New session'
-    case 'add-directory': return 'Add directory'
-    case 'confirm-directory': return 'Use directory'
-    case 'resume': return 'Resume'
+  if (panel.zone === 'footer') {
+    const actions = footerActions(panel)
+    if (!actions.some(action => action.base === panel.footerFocus)) {
+      panel.footerFocus = actions[0]?.base ?? 'close'
+    }
   }
 }
 
-function actionList(panel: SessionBrowserPanel): PickerAction[] {
-  const focus = panel.zone === 'actions' ? focusedAction(panel) : undefined
-  const folderSelected = !queryMode(panel) && panel.selectedItem?.startsWith('workspace:') === true
-  // The ONLY Current marker the native bar may carry is the existing New
-  // action of the SAME proved hidden-current Workspace. It adds no action id,
-  // event, item row or badge capability.
-  const currentBlankWorkspaceId = folderSelected
-    ? workspaceModel(panel)?.currentQuietBlankWorkspaceId
-    : undefined
-  // A Folder-only action is offered only while a Folder is selected: the
-  // native bar has no whole-segment drop of its own, and an inapplicable
-  // button is what pushes the enabled primary action out of a narrow pane.
-  return browseActions(panel).filter((base) => {
-    if (base === 'use-directory') return panel.request.subject.currentSessionId === undefined && folderSelected
-    if (base === 'new-session') return folderSelected
-    // With a Folder selected there is no Session target: Details and Resume are
-    // necessarily disabled. Painting those disabled session buttons beside the
-    // longer Current marker pushes the enabled Add action out of a 400-wide
-    // action bar. Keep the existing Close/New/Add order and labels; only omit
-    // the inapplicable session actions in this state.
-    if (folderSelected && (base === 'details' || base === 'resume')) return false
-    return true
-  }).map((base) => {
-    const disabled = actionDisabledReason(panel, base)
-    const focused = base === focus
-    const currentMarker = base === 'new-session'
-      && disabled === undefined
-      && currentBlankWorkspaceId !== undefined
-      && panel.selectedItem === `workspace:${currentBlankWorkspaceId}`
-      ? ' · Current'
-      : ''
-    // The local F2 chord is advertised only on a REAL enabled Details offer;
-    // a disabled Details stays the plain existing label.
-    const chord = base === 'details' && disabled === undefined ? ' [F2]' : ''
-    return {
-      id: base === 'close' ? base : actionId(panel, base),
-      label: `${panel.directoryEntry && base === 'close' ? 'Cancel' : actionLabel(base)}${chord}${currentMarker}${focused ? ' [Enter]' : ''}`,
-      ...(base === 'resume' ? { primary: true } : {}),
-      ...(disabled === undefined ? {} : { disabled }),
-    }
-  })
-}
-
-/** The visible title identity of one row: the sanitized title, or the canonical
- *  short id when the title has no usable content. */
 function titleIdentity(row: SessionBrowserRow): string {
   const sanitized = row.title === undefined ? undefined : sanitizeTerminalText(row.title)
   return sanitized === undefined || sanitized.trim() === '' ? shortSessionId(row.id) : sanitized
@@ -534,7 +768,9 @@ function rowItem(
 ): PickerItem {
   const title = titleIdentity(row)
   const shortId = sanitizeTerminalText(shortSessionId(row.id))
-  const label = showId ? `${title} · ${shortId}` : title
+  // SB-3: the explicit shared marker; an archived row is read-only.
+  const archivePrefix = row.archive === 'archived' ? 'Archived · ' : ''
+  const label = `${archivePrefix}${showId ? `${title} · ${shortId}` : title}`
   // Host-authoritative on-disk format state: a read-only label with no new
   // control. `current` and absent add nothing.
   const migration = row.formatStatus === 'migration-required' ? 'Migration required' : undefined
@@ -619,6 +855,15 @@ function emptyText(panel: SessionBrowserPanel): string {
   if (snapshot.listState === 'loading') return 'Loading persisted sessions…'
   if (snapshot.listState === 'unavailable') return 'No session listing capability is available.'
   if (snapshot.listState === 'error') return 'The session list could not be loaded.'
+  // SB-3: ONLY a proven-ready filtered view may claim there are no archived
+  // Sessions. An unknown/loading/failed archive view never fakes an empty one.
+  if (snapshot.archiveFilter === 'only'
+    && (snapshot.listState === 'ready' || snapshot.listState === 'empty')
+    && snapshot.workspace?.state === 'ready'
+    && snapshot.workspace.baselineProven
+    && (!queryMode(panel) || snapshot.searchState === 'ready')) {
+    return 'No archived sessions'
+  }
   if (!queryMode(panel)) return snapshot.listState === 'empty'
     ? 'No persisted sessions are available.'
     : eligibleBrowseRows(panel).length === 0 ? 'No visible sessions' : 'No sessions are available.'
@@ -631,9 +876,11 @@ function emptyText(panel: SessionBrowserPanel): string {
 function pickerSubtitle(panel: SessionBrowserPanel): string {
   const currentId = panel.request.subject.currentSessionId
   const current = currentId === undefined ? 'No current session' : `Current ${sanitizeTerminalText(shortSessionId(currentId))}`
+  const filter = archiveFilterLabel(panel.snapshot.archiveFilter)
+  const filterPart = filter === undefined ? '' : ` · ${filter}`
   return queryMode(panel)
-    ? `${panel.snapshot.searchResults.length} global matches · ${current}`
-    : `All workspaces · ${current}`
+    ? `${panel.snapshot.searchResults.length} global matches${filterPart} · ${current}`
+    : `All workspaces${filterPart} · ${current}`
 }
 
 function workspaceItem(group: {
@@ -707,6 +954,9 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   })
 }
 function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
+  // ONE visible projection: a proven Only-empty view has no picker item, so
+  // keyboard/native navigation can never reach a hidden Folder/row.
+  if (knownOnlyEmpty(panel)) return []
   if (panel.snapshot.workspace?.baselineProven === true) return visibleBrowseItems(panel)
   const rows = eligibleBrowseRows(panel)
   const duplicates = duplicateTitleIds(rows)
@@ -723,13 +973,32 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   const rows: readonly PickerItem[] = pathEntry ? [] : searching
     ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id), false, searchDuplicates.has(result.row.id)))
     : pickerLayerItems(panel)
-  const selected = pathEntry ? undefined : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
+  // ONLY a proven-ready archived view with no archived Session is the exact
+  // empty result. The tree layout otherwise keeps its Folder ITEMS (which are
+  // not archived Sessions), so the client would paint `0 sessions` Folders and
+  // never the required `No archived sessions` empty state. The empty corpus is
+  // the ONE truthful presentation of that view; an unknown/failed archive view
+  // never takes this branch.
+  // The Picker's `empty` text is NOT a zero-row proof, and the VISIBLE tree is
+  // not the archive corpus either: an archived Session may sit in a collapsed
+  // Folder (a non-current Workspace without needs/working/unread). Only the
+  // complete filtered corpus decides the archived-only empty state; otherwise
+  // the real Folder/selection/expansion stays intact and expandable.
+  const onlyEmpty = knownOnlyEmpty(panel)
+  const visibleItems: readonly PickerItem[] = onlyEmpty ? [] : rows
+  const selected = pathEntry || onlyEmpty
+    ? undefined
+    : panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
   const currentId = panel.request.subject.currentSessionId
   const currentItem = currentId === undefined ? undefined : `session:${currentId}`
-  const current = currentItem !== undefined && rows.some((item) => item.id === currentItem) ? [currentItem] : []
-  const order: Array<string | PickerGroup> = rows.map(item => item.id)
+  const current = currentItem !== undefined && visibleItems.some((item) => item.id === currentItem) ? [currentItem] : []
+  const order: Array<string | PickerGroup> = visibleItems.map(item => item.id)
   const pickerKey = `session-browser-picker-${panel.serial}`
-  const actions = actionList(panel)
+  const actions = footerActions(panel).map((action): PickerAction => ({
+    id: action.id,
+    label: action.base === focusedFooter(panel) && panel.zone === 'footer' ? `${action.label} [Enter]` : action.label,
+    ...(action.primary === true ? { primary: true } : {}),
+  }))
   const props: PickerProps & { readonly key: string } = {
     key: pickerKey,
     title: pathEntry ? 'Add directory' : 'Sessions',
@@ -743,7 +1012,7 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
     cursor: pathEntry ? panel.directoryCursor : panel.cursor,
     placeholder: pathEntry ? '/path/to/project' : 'Search sessions and messages…',
     noun: 'sessions',
-    focus: pathEntry ? panel.zone === 'actions' ? undefined : 'list' : panel.zone === 'list' ? 'list' : undefined,
+    focus: pathEntry ? panel.zone === 'footer' ? undefined : 'list' : panel.zone === 'list' ? 'list' : undefined,
     state: pathEntry ? 'ready' : panel.snapshot.listState === 'error' || panel.snapshot.listState === 'unavailable'
       ? 'error'
       : panel.snapshot.listState === 'loading' || (searching && panel.snapshot.searchState === 'loading')
@@ -753,10 +1022,10 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
           : 'ready',
     ...(pathEntry ? { message: 'Enter an absolute Host path to add a directory.' } : statusText(panel) === undefined ? {} : { message: statusText(panel) }),
     empty: pathEntry ? 'Enter the Host absolute path, then press Enter.' : emptyText(panel),
-    total: rows.length,
-    items: rows,
+    total: visibleItems.length,
+    items: visibleItems,
     order,
-    ...(selected === undefined || !rows.some((item) => item.id === selected) ? {} : { selected }),
+    ...(selected === undefined || !visibleItems.some((item) => item.id === selected) ? {} : { selected }),
     current,
     actions,
   }
@@ -766,16 +1035,125 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   )
 }
 
-/**
- * The read-only Session Details Reader, built from the SAME shared display
- * groups as the PiTUI Inspector. Identity stays its own first group; every
- * short-fact group paints as ONE native `kv` grid when the pane negotiated it,
- * and the complete per-fact text rows otherwise (the client owns value wrapping,
- * so an unbroken ID or long cwd stays whole). The Host Search excerpt is Host
- * content read as prose and therefore always keeps a complete wrapped `ui.text`.
+/** The same-layer Actions picker: the exact painted Session/Folder subject,
+ *  every applicable SB-3 action, and the explicit `Select` footer. `select`
+ *  only highlights; `Select`/the row activation of a read-only item opens. */
+function actionsLayer(panel: SessionBrowserPanel): Node {
+  const page = panel.actionsPage
+  if (page === undefined) return ui.col({ key: `session-browser-actions-empty-${panel.serial}` })
+  const target = page.target
+  const title = target.sessionId === undefined
+    ? target.folderWorkspaceId === undefined ? 'Actions' : 'Folder Actions'
+    : 'Session Actions'
+  const folder = target.folderWorkspaceId === undefined
+    ? undefined
+    : panel.snapshot.workspace?.facts.find(fact => fact.workspaceId === target.folderWorkspaceId)
+  const subtitle = target.sessionId === undefined
+    ? folder === undefined
+      ? 'No Session target'
+      : `${sanitizeTerminalText(folder.title)} · ${sanitizeTerminalText(folder.path)}`
+    : `${sanitizeTerminalText(target.title ?? shortSessionId(target.sessionId))} · ${sanitizeTerminalText(target.sessionId)}`
+  const rows: PickerItem[] = page.items.map((item) => {
+    const detail = item === 'copy'
+      ? sanitizeTerminalText(target.sessionId ?? '')
+      : item === 'archive'
+        ? 'Archive this Session; history is retained. Active work asks for Stop & Archive first.'
+        : item === 'unarchive'
+          ? 'Restore this Session to ordinary Browse. The old pin is not restored.'
+          : item === 'view'
+            ? 'Archived sessions Hide / Show / Only. Applies locally and returns to Browse.'
+            : item === 'add-directory'
+              ? 'Open the Host absolute-path directory chooser.'
+              : item === 'use-directory'
+                ? 'Use the selected official Workspace for the next Session.'
+                : item === 'new-session'
+                  ? 'Create a new Session in the selected official Workspace.'
+                  : 'Open the read-only Session details.'
+    return {
+      id: actionMenuItemId(item),
+      label: actionMenuItemLabel(item),
+      detail,
+      ...(item === 'copy' || item === 'details' ? { badges: [{ text: 'read-only', tone: 'muted' as const }] } : {}),
+    }
+  })
+  const selected = page.items[page.index]
+  const actions = footerActions(panel).map((action): PickerAction => ({
+    id: action.id,
+    label: action.base === focusedFooter(panel) && panel.zone === 'footer' ? `${action.label} [Enter]` : action.label,
+    ...(action.primary === true ? { primary: true } : {}),
+  }))
+  const props: PickerProps & { readonly key: string } = {
+    key: `session-browser-menu-${panel.serial}-${panel.pageVisit}`,
+    title,
+    subtitle,
+    layout: 'rows',
+    size: 'md',
+    preview: 'none',
+    placeholder: 'Choose an action',
+    noun: 'actions',
+    focus: panel.zone === 'list' ? 'list' : undefined,
+    state: 'ready',
+    ...(page.busy ? { message: target.archive === 'archived' ? 'Unarchiving…' : 'Archiving…' } : {}),
+    empty: 'No action is available for this selection.',
+    total: rows.length,
+    items: rows,
+    order: rows.map((item) => item.id),
+    ...(selected === undefined ? {} : { selected: actionMenuItemId(selected) }),
+    actions,
+  }
+  return ui.col({ key: `session-browser-actions-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
+}
+
+/** The same-layer Archived-sessions view page. A selection applies immediately
+ *  through the ONE Client-root view owner and returns to the SAME Browse view. */
+function viewLayer(panel: SessionBrowserPanel): Node {
+  const page = panel.viewPage
+  if (page === undefined) return ui.col({ key: `session-browser-view-empty-${panel.serial}` })
+  const active = panel.snapshot.archiveFilter ?? 'hide'
+  const rows: PickerItem[] = ARCHIVE_FILTERS.map((filter) => ({
+    id: `filter:${filter}`,
+    label: ARCHIVE_FILTER_LABELS[filter],
+    detail: filter === 'hide'
+      ? 'Keep archived Sessions out of ordinary Browse and Search.'
+      : filter === 'show'
+        ? 'List archived and unarchived rows; archived rows stay read-only.'
+        : 'List only proven archived rows. A proven empty result states it.',
+  }))
+  const actions = footerActions(panel).map((action): PickerAction => ({
+    id: action.id,
+    label: action.base === focusedFooter(panel) && panel.zone === 'footer' ? `${action.label} [Enter]` : action.label,
+    ...(action.primary === true ? { primary: true } : {}),
+  }))
+  const props: PickerProps & { readonly key: string } = {
+    key: `session-browser-menu-${panel.serial}-${panel.pageVisit}`,
+    title: 'View Options',
+    subtitle: 'Archived sessions · local filter',
+    layout: 'rows',
+    size: 'md',
+    preview: 'none',
+    placeholder: 'Choose the archived-session view',
+    noun: 'options',
+    focus: panel.zone === 'list' ? 'list' : undefined,
+    state: 'ready',
+    total: rows.length,
+    items: rows,
+    order: rows.map((item) => item.id),
+    selected: `filter:${ARCHIVE_FILTERS[page.index] ?? active}`,
+    current: [`filter:${active}`],
+    actions,
+  }
+  return ui.col({ key: `session-browser-view-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
+}
+
+/** The read-only Session Details Reader, built from the SAME shared display
+ *  groups as the PiTUI Inspector. Identity stays its own first group; every
+ *  short-fact group paints as ONE native `kv` grid when the pane negotiated it,
+ *  and the complete per-fact text rows otherwise (the client owns value wrapping,
+ *  so an unbroken ID or long cwd stays whole). The Host Search excerpt is Host
+ *  content read as prose and therefore always keeps a complete wrapped `ui.text`.
  *
- * Same-id Inspector data updates the SAME reading identity (same overlay/body/
- * scroll key); only a real page/selection change opens a new reading.
+ *  Same-id Inspector data updates the SAME reading identity (same overlay/body/
+ *  scroll key); only a real page/selection change opens a new reading.
  */
 function detailReader(
   panel: SessionBrowserPanel,
@@ -840,12 +1218,67 @@ function detailReader(
   )
 }
 
+/** The Stop-and-Archive danger page: the SAME layer, the exact target, the real
+ *  Host activity families and both risks before any control. Cancel is the
+ *  initial focus; `Stop & Archive` is committed only while the exact decision
+ *  (including the still-painted target) can be read in THIS frame. */
+const CONFIRM_CANCEL_ACTION = 'session-browser-confirm-cancel'
+const CONFIRM_STOP_ACTION = 'session-browser-confirm-stop'
+
+function confirmLayer(panel: SessionBrowserPanel): Node {
+  const confirm = panel.confirmPage
+  if (confirm === undefined) return ui.col({ key: `session-browser-confirm-empty-${panel.serial}` })
+  const scope = `${panel.serial}-${panel.pageVisit}`
+  const identity = confirm.title === undefined
+    ? sanitizeTerminalText(confirm.sessionId)
+    : `${sanitizeTerminalText(confirm.title)} · ${sanitizeTerminalText(confirm.sessionId)}`
+  const stopPainted = confirmTargetPainted(panel, confirm) && panel.request.onConfirmArchiveStop !== undefined
+  return ui.col(
+    { key: `session-browser-confirm-layer-${scope}` },
+    ui.overlay(
+      { key: `session-browser-confirm-${scope}`, head: 'Stop and archive?', size: 'lg', modal: true },
+      ui.col(
+        { key: `session-browser-confirm-body-${scope}`, gap: 'xs' },
+        ui.text({ wrap: 'word' }, span(`Target: ${identity}`, 'accent')),
+        ui.text({ wrap: 'word' }, span(sanitizeTerminalText(archiveActivitySummary(confirm.activity)), 'muted')),
+        ui.text({ wrap: 'word' }, span('Work will be requested to stop. Queued input may be discarded.', 'muted')),
+        ui.text({ wrap: 'word' }, span('Session history will be retained.', 'muted')),
+        ...(stopPainted ? [] : [ui.text({ wrap: 'word' }, span('The selected session is no longer in this view; stopping is unavailable.', 'error'))]),
+        ...(confirm.busy
+          ? [ui.text(span('Requesting stop and archive…', 'muted'))]
+          : [
+              ui.button({
+                key: `session-browser-confirm-cancel-${scope}`,
+                text: `Cancel${confirm.index === 0 ? ' [Enter]' : ''}`,
+                ...(confirm.index === 0 ? { variant: 'primary' as const } : {}),
+                actions: { click: CONFIRM_CANCEL_ACTION },
+              }),
+              ...(stopPainted
+                ? [ui.button({
+                    key: `session-browser-confirm-stop-${scope}`,
+                    text: `Stop & Archive${confirm.index === 1 ? ' [Enter]' : ''}`,
+                    variant: 'danger' as const,
+                    actions: { click: CONFIRM_STOP_ACTION },
+                  })]
+                : []),
+            ]),
+      ),
+    ),
+  )
+}
+
 function layer(
   panel: SessionBrowserPanel,
   bind: (intent: BrowserIntent) => () => void,
   nativeKv: boolean,
 ): Node {
-  return panel.page === 'details' ? detailReader(panel, bind, nativeKv) : pickerLayer(panel, nativeKv)
+  switch (panel.page) {
+    case 'details': return detailReader(panel, bind, nativeKv)
+    case 'actions': return actionsLayer(panel)
+    case 'view': return viewLayer(panel)
+    case 'confirm': return confirmLayer(panel)
+    case 'browse': return pickerLayer(panel, nativeKv)
+  }
 }
 
 export class TspSessionBrowser {
@@ -908,13 +1341,18 @@ export class TspSessionBrowser {
       disposed: false,
       page: 'browse',
       zone: 'list',
+      footerFocus: 'close',
+      pageVisit: 0,
       selected: undefined,
       selectedItem: undefined,
       directoryEntry: request.initialDirectoryEntry === true,
       directoryPath: request.initialDirectoryPath ?? '',
       directoryCursor: request.initialDirectoryPath?.length ?? 0,
       directorySubmitting: false,
-      actionFocus: 'details',
+      unarchivePending: false,
+      actionsPage: undefined,
+      viewPage: undefined,
+      confirmPage: undefined,
       query: '',
       cursor: 0,
       queryEdited: false,
@@ -922,8 +1360,8 @@ export class TspSessionBrowser {
       readerEpoch: 0,
       snapshot: EMPTY_SNAPSHOT,
       previousBrowse: undefined,
-       expandedWorkspaces: new Map(),
-       historyLimits: new Map(),
+      expandedWorkspaces: new Map(),
+      historyLimits: new Map(),
     }
     this.panel = panel
     this.change(panel)
@@ -962,6 +1400,9 @@ export class TspSessionBrowser {
     panel.snapshot = EMPTY_SNAPSHOT
     panel.query = ''
     panel.selected = undefined
+    panel.actionsPage = undefined
+    panel.viewPage = undefined
+    panel.confirmPage = undefined
     if (this.panel === panel) {
       this.panel = undefined
       this.targets.clear()
@@ -1037,30 +1478,466 @@ export class TspSessionBrowser {
     if (panel.revision === revision) this.change(panel)
   }
 
-  private visibleActionIntent(panel: SessionBrowserPanel, base: string): BrowserIntent | undefined {
-    if (panel.page !== 'browse') return undefined
-    if (base === 'close') return panel.directoryEntry
-      ? panel.directorySubmitting ? undefined : { kind: 'directory-cancel' }
-      : { kind: 'close' }
-    if (base === 'confirm-directory' && actionDisabledReason(panel, base) === undefined) return { kind: 'directory-submit' }
-    if (base === 'add-directory' && actionDisabledReason(panel, base) === undefined) return { kind: 'add-directory' }
-    if (base === 'use-directory' && actionDisabledReason(panel, base) === undefined && panel.selectedItem?.startsWith('workspace:')) {
-      return { kind: 'use-directory', workspaceId: panel.selectedItem.slice('workspace:'.length) }
+  // ── same-layer page transitions ──────────────────────────────────────────
+
+  private openActions(panel: SessionBrowserPanel): void {
+    if (this.current() !== panel) return
+    const target = captureMenuTarget(panel)
+    const items = actionMenuItems(panel, target)
+    if (items.length === 0) return
+    panel.actionsPage = { target, items, index: 0, busy: false }
+    panel.page = 'actions'
+    panel.pageVisit += 1
+    panel.zone = 'list'
+    panel.footerFocus = 'back'
+    this.change(panel)
+  }
+
+  private openView(panel: SessionBrowserPanel): void {
+    if (this.current() !== panel) return
+    if (panel.request.onSetArchiveFilter === undefined) return
+    const active = panel.snapshot.archiveFilter ?? 'hide'
+    panel.viewPage = { index: Math.max(0, ARCHIVE_FILTERS.indexOf(active)) }
+    panel.page = 'view'
+    panel.pageVisit += 1
+    panel.zone = 'list'
+    panel.footerFocus = 'back'
+    this.change(panel)
+  }
+
+  private closeMenuPage(panel: SessionBrowserPanel): void {
+    panel.page = 'browse'
+    panel.actionsPage = undefined
+    panel.viewPage = undefined
+    panel.confirmPage = undefined
+    panel.zone = 'list'
+    panel.footerFocus = 'close'
+    this.change(panel)
+  }
+
+  private openConfirm(panel: SessionBrowserPanel, page: ActionsPage, activity: readonly SessionArchiveActivity[]): void {
+    if (page.target.sessionId === undefined) return
+    panel.confirmPage = {
+      sessionId: page.target.sessionId,
+      title: page.target.title,
+      viewRevision: page.target.viewRevision,
+      activity,
+      index: 0,
+      busy: false,
     }
-    if (base === 'new-session' && actionDisabledReason(panel, base) === undefined) return { kind: 'new-session' }
-    if (base === 'details' && selectedSessionRow(panel) !== undefined) return { kind: 'details' }
-    if (base === 'resume' && actionDisabledReason(panel, 'resume') === undefined) {
-      const session = selectedSessionRow(panel)
-      return session === undefined ? undefined : { kind: 'resume', sessionId: session.id, source: 'footer' }
+    panel.page = 'confirm'
+    panel.pageVisit += 1
+    panel.zone = 'list'
+    this.change(panel)
+  }
+
+  private closeConfirm(panel: SessionBrowserPanel): void {
+    const actions = panel.actionsPage
+    panel.confirmPage = undefined
+    if (actions !== undefined) {
+      panel.page = 'actions'
+      panel.zone = 'list'
+      panel.footerFocus = 'back'
+    } else {
+      panel.page = 'browse'
+      panel.zone = 'list'
+      panel.footerFocus = 'close'
     }
-    return undefined
+    this.change(panel)
+  }
+
+  /** Finish an Actions-page operation: return to Browse and report the ONE
+   *  operation result. The page state is committed BEFORE any notice sink. */
+  private finishMenuPage(panel: SessionBrowserPanel, notice: string | undefined, kind: 'info' | 'error' = 'info'): void {
+    panel.page = 'browse'
+    panel.actionsPage = undefined
+    panel.viewPage = undefined
+    panel.confirmPage = undefined
+    panel.zone = 'list'
+    panel.footerFocus = 'close'
+    this.change(panel)
+    if (notice !== undefined) this.notify(notice, kind)
+  }
+
+  private settleArchiveOutcome(panel: SessionBrowserPanel, page: ActionsPage, outcome: SessionArchiveActionOutcome): void {
+    if (this.current() !== panel || panel.actionsPage !== page) return
+    page.busy = false
+    if (outcome.kind === 'needs-confirmation') {
+      this.openConfirm(panel, page, outcome.activity)
+      return
+    }
+    this.finishMenuPage(
+      panel,
+      outcome.kind === 'stale' ? 'Archive unavailable — view changed' : outcome.notice,
+      outcome.kind === 'stale' || outcome.kind === 'refused' || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
+        ? 'error'
+        : 'info',
+    )
+  }
+
+  private failMenuPage(panel: SessionBrowserPanel, page: ActionsPage, error: unknown): void {
+    if (this.current() !== panel || panel.actionsPage !== page) return
+    page.busy = false
+    this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
+  }
+
+  private runArchiveItem(panel: SessionBrowserPanel, page: ActionsPage, item: 'archive' | 'unarchive'): void {
+    if (page.busy || page.target.sessionId === undefined) return
+    const run = item === 'archive' ? panel.request.onArchiveSession : panel.request.onUnarchiveSession
+    if (run === undefined) return
+    page.busy = true
+    this.change(panel)
+    let pending: Promise<SessionArchiveActionOutcome>
+    try {
+      pending = run(page.target.sessionId, page.target.viewRevision)
+    } catch (error) {
+      this.failMenuPage(panel, page, error)
+      return
+    }
+    pending.then(
+      (outcome) => this.settleArchiveOutcome(panel, page, outcome),
+      (error: unknown) => this.failMenuPage(panel, page, error),
+    )
+  }
+
+  private runCopyItem(panel: SessionBrowserPanel, page: ActionsPage): void {
+    if (page.busy || page.target.sessionId === undefined) return
+    const copy = panel.request.onCopySessionId
+    if (copy === undefined) return
+    const sessionId = page.target.sessionId
+    page.busy = true
+    this.change(panel)
+    let pending: Promise<boolean>
+    try {
+      pending = copy(sessionId)
+    } catch (error) {
+      this.failMenuPage(panel, page, error)
+      return
+    }
+    pending.then(
+      (delivered) => {
+        if (this.current() !== panel || panel.actionsPage !== page) return
+        page.busy = false
+        this.finishMenuPage(panel, delivered ? 'Session ID copied' : 'Copy failed', delivered ? 'info' : 'error')
+      },
+      (error: unknown) => this.failMenuPage(panel, page, error),
+    )
+  }
+
+  /** The footer's ONE direct Unarchive gesture: one dispatch, one settlement,
+   *  and no second dispatch while the first is in flight. */
+  private runUnarchivePrimary(panel: SessionBrowserPanel): void {
+    const row = selectedSessionRow(panel)
+    if (row === undefined || row.archive !== 'archived' || panel.unarchivePending) return
+    const run = panel.request.onUnarchiveSession
+    if (run === undefined) return
+    const viewRevision = panel.snapshot.workspace?.revision ?? 0
+    panel.unarchivePending = true
+    this.change(panel)
+    let pending: Promise<SessionArchiveActionOutcome>
+    try {
+      pending = run(row.id, viewRevision)
+    } catch (error) {
+      panel.unarchivePending = false
+      this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
+      return
+    }
+    pending.then(
+      (outcome) => {
+        if (this.current() !== panel) return
+        panel.unarchivePending = false
+        this.change(panel)
+        this.notify(
+          outcome.kind === 'stale'
+            ? 'Archive unavailable — view changed'
+            : outcome.kind === 'needs-confirmation'
+              ? 'Not archived · Session is still active'
+              : outcome.notice,
+          outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
+            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
+            ? 'error'
+            : 'info',
+        )
+      },
+      (error: unknown) => {
+        if (this.current() !== panel) return
+        panel.unarchivePending = false
+        this.change(panel)
+        this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+      },
+    )
+  }
+
+  private runConfirmStop(panel: SessionBrowserPanel): void {
+    const confirm = panel.confirmPage
+    if (panel.page !== 'confirm' || confirm === undefined || confirm.busy) return
+    if (!confirmTargetPainted(panel, confirm)) return
+    const run = panel.request.onConfirmArchiveStop
+    if (run === undefined) return
+    confirm.busy = true
+    confirm.index = 1
+    this.change(panel)
+    let pending: Promise<SessionArchiveActionOutcome>
+    try {
+      pending = run(confirm.sessionId, confirm.viewRevision)
+    } catch (error) {
+      this.failConfirm(panel, confirm, error)
+      return
+    }
+    pending.then(
+      (outcome) => {
+        if (this.current() !== panel || panel.confirmPage !== confirm) return
+        const notice = outcome.kind === 'stale'
+          ? 'Archive unavailable — view changed'
+          : outcome.kind === 'needs-confirmation'
+            ? 'Not archived · Session is still active'
+            : outcome.notice
+        this.finishMenuPage(panel, notice,
+          outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
+            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
+            ? 'error'
+            : 'info')
+      },
+      (error: unknown) => this.failConfirm(panel, confirm, error),
+    )
+  }
+
+  private failConfirm(panel: SessionBrowserPanel, confirm: ConfirmPage, error: unknown): void {
+    if (this.current() !== panel || panel.confirmPage !== confirm) return
+    confirm.busy = false
+    this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
+  }
+
+  private applyViewFilter(panel: SessionBrowserPanel, filter: SessionBrowserArchiveFilter): void {
+    const set = panel.request.onSetArchiveFilter
+    if (set === undefined) return
+    // The page state is committed BEFORE the shared owner notifies subscribers.
+    panel.page = 'browse'
+    panel.viewPage = undefined
+    panel.zone = 'list'
+    panel.footerFocus = 'close'
+    this.change(panel)
+    set(filter)
+  }
+
+  /** One Actions-page item commit. `navigation` is true only for the read-only
+   *  opening items a row activation is allowed to run. */
+  private commitMenuItem(panel: SessionBrowserPanel, index: number, navigation: boolean): void {
+    const page = panel.actionsPage
+    if (panel.page !== 'actions' || page === undefined || page.busy) return
+    const item = page.items[Math.min(index, page.items.length - 1)]
+    if (item === undefined) return
+    if (navigation && !NAVIGATION_MENU_ITEMS.has(item)) return
+    page.index = Math.min(index, page.items.length - 1)
+    switch (item) {
+      case 'details': {
+        if (page.target.sessionId === undefined) return
+        if (!visibleRows(panel).some(row => row.id === page.target.sessionId)) {
+          this.finishMenuPage(panel, 'The selected session is no longer available.', 'error')
+          return
+        }
+        panel.page = 'details'
+        panel.readerEpoch++
+        panel.zone = 'list'
+        this.change(panel)
+        return
+      }
+      case 'copy':
+        this.runCopyItem(panel, page)
+        return
+      case 'archive':
+      case 'unarchive':
+        this.runArchiveItem(panel, page, item)
+        return
+      case 'view':
+        this.openView(panel)
+        return
+      case 'add-directory':
+        panel.page = 'browse'
+        panel.directoryEntry = true
+        panel.directoryPath = ''
+        panel.directoryCursor = 0
+        panel.zone = 'list'
+        panel.footerFocus = 'confirm-directory'
+        this.change(panel)
+        return
+      case 'use-directory':
+        this.useDirectory(panel, page.target.folderWorkspaceId)
+        return
+      case 'new-session':
+        this.newSession(panel, page.target.folderWorkspaceId)
+        return
+    }
+  }
+
+  private useDirectory(panel: SessionBrowserPanel, workspaceId: string | undefined): void {
+    if (workspaceId === undefined || !folderTargetVisible(panel, workspaceId)) return
+    const workspace = panel.snapshot.workspace?.facts.find(fact => fact.workspaceId === workspaceId)
+    if (workspace === undefined) return
+    panel.request.onUseDirectory?.(workspaceId, workspace.path)
+    this.close(panel, true)
+  }
+
+  private newSession(panel: SessionBrowserPanel, workspaceId: string | undefined): void {
+    if (workspaceId === undefined || !folderTargetVisible(panel, workspaceId)) return
+    panel.request.onNewSession?.(workspaceId)
+  }
+
+  private menuIndex(panel: SessionBrowserPanel): number {
+    return panel.actionsPage?.index ?? 0
+  }
+
+  private menuItemIndex(panel: SessionBrowserPanel, item: string): number {
+    const items = panel.actionsPage?.items ?? []
+    return items.findIndex(candidate => actionMenuItemId(candidate) === item)
+  }
+
+  private footerActivate(panel: SessionBrowserPanel): void {
+    const base = focusedFooter(panel)
+    if (base === undefined) return
+    this.footerIntent(panel, base)
+  }
+
+  private footerIntent(panel: SessionBrowserPanel, base: FooterBase): void {
+    if (panel.page === 'actions' || panel.page === 'view') {
+      if (base === 'back') {
+        this.closeMenuPage(panel)
+        return
+      }
+      if (base === 'select') {
+        if (panel.page === 'view' && panel.viewPage !== undefined) {
+          const filter = ARCHIVE_FILTERS[Math.min(panel.viewPage.index, ARCHIVE_FILTERS.length - 1)]
+          if (filter !== undefined) this.applyViewFilter(panel, filter)
+          return
+        }
+        this.commitMenuItem(panel, this.menuIndex(panel), false)
+        return
+      }
+      return
+    }
+    if (panel.page !== 'browse') return
+    if (knownOnlyEmpty(panel) && base !== 'close' && base !== 'actions') return
+    if (base === 'close') {
+      if (panel.directoryEntry) {
+        if (!panel.directorySubmitting) this.act(panel, panel.revision, { kind: 'directory-cancel' })
+        return
+      }
+      this.act(panel, panel.revision, { kind: 'close' })
+      return
+    }
+    if (base === 'actions') {
+      this.openActions(panel)
+      return
+    }
+    if (base === 'confirm-directory') {
+      if (!panel.directorySubmitting && panel.request.onAddDirectory !== undefined) {
+        this.act(panel, panel.revision, { kind: 'directory-submit' })
+      }
+      return
+    }
+    // The ONE applicable primary of the current typed target.
+    if (base === 'resume') {
+      const row = selectedSessionRow(panel)
+      if (row !== undefined && row.id !== panel.request.subject.currentSessionId
+        && (row.archive ?? 'current') === 'current') {
+        this.act(panel, panel.revision, { kind: 'resume', sessionId: row.id, source: 'footer' })
+      }
+      return
+    }
+    if (base === 'unarchive') {
+      this.runUnarchivePrimary(panel)
+      return
+    }
+    if (base === 'use-directory') {
+      const item = panel.selectedItem
+      if (item?.startsWith('workspace:')) this.act(panel, panel.revision, { kind: 'use-directory', workspaceId: item.slice('workspace:'.length) })
+      return
+    }
+    if (base === 'new-session') {
+      const item = panel.selectedItem
+      if (item?.startsWith('workspace:')) this.act(panel, panel.revision, { kind: 'new-session' })
+    }
   }
 
   private act(panel: SessionBrowserPanel, revision: number, intent: BrowserIntent): void {
     if (!this.canInteract() || this.current() !== panel || panel.revision !== revision) return
-    if (intent.kind === 'close') {
-      this.close(panel, true)
-      return
+    switch (intent.kind) {
+      case 'close':
+        this.close(panel, true)
+        return
+      case 'zone':
+        panel.zone = intent.zone
+        if (intent.zone === 'footer') panel.footerFocus = footerActions(panel)[0]?.base ?? panel.footerFocus
+        this.change(panel)
+        return
+      case 'footer-focus':
+        stepFooterFocus(panel, intent.delta)
+        this.change(panel)
+        return
+      case 'footer-activate':
+        this.footerActivate(panel)
+        return
+      case 'open-actions':
+        this.openActions(panel)
+        return
+      case 'open-view':
+        this.openView(panel)
+        return
+      case 'menu-highlight': {
+        if (panel.page === 'view') {
+          if (panel.viewPage !== undefined) {
+            panel.viewPage.index = Math.min(Math.max(0, intent.index), ARCHIVE_FILTERS.length - 1)
+            this.change(panel)
+          }
+          return
+        }
+        const page = panel.actionsPage
+        if (panel.page !== 'actions' || page === undefined) return
+        page.index = Math.min(Math.max(0, intent.index), page.items.length - 1)
+        this.change(panel)
+        return
+      }
+      case 'menu-activate':
+        if (panel.page === 'view') {
+          if (panel.viewPage !== undefined) {
+            const filter = ARCHIVE_FILTERS[Math.min(intent.index, ARCHIVE_FILTERS.length - 1)]
+            if (filter !== undefined) this.applyViewFilter(panel, filter)
+          }
+          return
+        }
+        this.commitMenuItem(panel, intent.index, true)
+        return
+      case 'menu-commit':
+        if (panel.page === 'view') {
+          if (panel.viewPage !== undefined) {
+            const filter = ARCHIVE_FILTERS[Math.min(intent.index, ARCHIVE_FILTERS.length - 1)]
+            if (filter !== undefined) this.applyViewFilter(panel, filter)
+          }
+          return
+        }
+        this.commitMenuItem(panel, intent.index, false)
+        return
+      case 'menu-back':
+        this.closeMenuPage(panel)
+        return
+      case 'view-apply':
+        this.applyViewFilter(panel, intent.filter)
+        return
+      case 'confirm-focus': {
+        const confirm = panel.confirmPage
+        if (panel.page !== 'confirm' || confirm === undefined || confirm.busy) return
+        confirm.index = intent.index === 1 && confirmTargetPainted(panel, confirm) ? 1 : 0
+        this.change(panel)
+        return
+      }
+      case 'confirm-cancel':
+        if (panel.page === 'confirm' && panel.confirmPage?.busy !== true) this.closeConfirm(panel)
+        return
+      case 'confirm-stop':
+        this.runConfirmStop(panel)
+        return
+      default:
+        break
     }
     if (panel.page === 'details') {
       if (intent.kind === 'back') {
@@ -1108,10 +1985,7 @@ export class TspSessionBrowser {
         this.change(panel)
         return
       case 'use-directory': {
-        const workspace = panel.snapshot.workspace?.facts.find(fact => fact.workspaceId === intent.workspaceId)
-        if (workspace === undefined) return
-        panel.request.onUseDirectory?.(intent.workspaceId, workspace.path)
-        this.close(panel, true)
+        this.useDirectory(panel, intent.workspaceId)
         return
       }
       case 'directory-edit':
@@ -1185,10 +2059,21 @@ export class TspSessionBrowser {
       case 'resume': {
         if (panel.snapshot.resumePending || !visibleRows(panel).some((row) => row.id === intent.sessionId)) return
         // Activating the Session this Browser was opened from closes it: it is
-        // a return to the same Session, never a Resume intent. The native
-        // Footer Resume stays disabled for that row with its existing reason.
+        // a return to the same Session, never a Resume intent. The current row
+        // keeps this Return path even when its own archive fact is restricted.
         if (intent.sessionId === panel.request.subject.currentSessionId) {
           this.close(panel, true)
+          return
+        }
+        // SB-3: an archived row is READ-ONLY and an unprovable archive fact is
+        // never permission to Open. Both are refused before any intent reaches
+        // the application; the notice names the real reason.
+        const archive = visibleRows(panel).find(row => row.id === intent.sessionId)?.archive ?? 'current'
+        if (archive !== 'current') {
+          this.notify(
+            archive === 'archived' ? 'Session archived — resolve or unarchive' : SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
+            'error',
+          )
           return
         }
         panel.selected = intent.sessionId
@@ -1212,31 +2097,6 @@ export class TspSessionBrowser {
       case 'query':
         this.updateQuery(panel, intent.query, intent.cursor)
         return
-      case 'zone':
-        panel.zone = intent.zone
-        this.change(panel)
-        return
-      case 'action-focus':
-        panel.actionFocus = stepActionFocus(panel, intent.delta)
-        this.change(panel)
-        return
-       case 'activate-action': {
-         if (panel.actionFocus === 'use-directory') {
-          this.act(panel, panel.revision, { kind: 'use-directory', workspaceId: panel.selectedItem!.slice('workspace:'.length) })
-          return
-        }
-        if (panel.actionFocus === 'new-session') {
-           if (panel.selectedItem?.startsWith('workspace:')) this.act(panel, panel.revision, { kind: 'new-session' })
-           return
-         }
-         if (panel.actionFocus === 'add-directory') {
-           this.act(panel, panel.revision, { kind: 'add-directory' })
-           return
-         }
-         const next = this.visibleActionIntent(panel, panel.actionFocus)
-         if (next !== undefined) this.act(panel, panel.revision, next)
-         return
-       }
       default:
         return
     }
@@ -1258,19 +2118,59 @@ export class TspSessionBrowser {
     }
     return undefined
   }
+
+  private menuKeyIntent(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
+    if (key.name === 'escape') return { kind: 'menu-back' }
+    if (key.name === 'tab') return { kind: 'zone', zone: panel.zone === 'footer' ? 'list' : 'footer' }
+    if (panel.zone === 'footer') {
+      if (key.name === 'left' || key.name === 'up') return { kind: 'footer-focus', delta: -1 }
+      if (key.name === 'right' || key.name === 'down') return { kind: 'footer-focus', delta: 1 }
+      if (key.name === 'enter') return { kind: 'footer-activate' }
+      return undefined
+    }
+    const count = panel.page === 'view'
+      ? ARCHIVE_FILTERS.length
+      : panel.actionsPage?.items.length ?? 0
+    const at = panel.page === 'view'
+      ? panel.viewPage?.index ?? 0
+      : panel.actionsPage?.index ?? 0
+    if (key.name === 'up' || key.name === 'home') {
+      return { kind: 'menu-highlight', index: key.name === 'home' ? 0 : Math.max(0, at - 1) }
+    }
+    if (key.name === 'down' || key.name === 'end') {
+      return { kind: 'menu-highlight', index: key.name === 'end' ? count - 1 : Math.min(count - 1, at + 1) }
+    }
+    if (key.name === 'enter') return { kind: 'menu-activate', index: at }
+    return undefined
+  }
+
+  private confirmKeyIntent(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
+    const confirm = panel.confirmPage
+    if (confirm === undefined || confirm.busy) return undefined
+    if (key.name === 'escape') return { kind: 'confirm-cancel' }
+    const stopPainted = confirmTargetPainted(panel, confirm) && panel.request.onConfirmArchiveStop !== undefined
+    if (key.name === 'tab' || key.name === 'left' || key.name === 'right' || key.name === 'up' || key.name === 'down') {
+      return { kind: 'confirm-focus', index: stopPainted && confirm.index === 0 ? 1 : 0 }
+    }
+    if (key.name === 'enter') return { kind: confirm.index === 1 ? 'confirm-stop' : 'confirm-cancel' }
+    return undefined
+  }
+
   private keyIntent(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
+    if (panel.page === 'actions' || panel.page === 'view') return this.menuKeyIntent(panel, key)
+    if (panel.page === 'confirm') return this.confirmKeyIntent(panel, key)
     if (panel.directoryEntry) {
       // The Host path submode owns its keys: Cancel always leaves the submode
       // (never the whole Browser), Tab moves between its editor and its
       // Use directory/Cancel actions, and verification fences every key.
       if (panel.directorySubmitting) return undefined
       if (key.name === 'escape') return { kind: 'directory-cancel' }
-      if (key.name === 'tab') return { kind: 'zone', zone: panel.zone === 'actions' ? 'list' : 'actions' }
-      if (panel.zone === 'actions') {
+      if (key.name === 'tab') return { kind: 'zone', zone: panel.zone === 'footer' ? 'list' : 'footer' }
+      if (panel.zone === 'footer') {
         if (key.name === 'left' || key.name === 'right' || key.name === 'up' || key.name === 'down') {
-          return { kind: 'action-focus', delta: key.name === 'left' || key.name === 'up' ? -1 : 1 }
+          return { kind: 'footer-focus', delta: key.name === 'left' || key.name === 'up' ? -1 : 1 }
         }
-        if (key.name === 'enter' || key.name === 'return') return { kind: 'activate-action' }
+        if (key.name === 'enter' || key.name === 'return') return { kind: 'footer-activate' }
         return undefined
       }
       return this.directoryKeyIntent(panel, key)
@@ -1294,7 +2194,15 @@ export class TspSessionBrowser {
     // gate this read-only page: the existing Details admission is the sole gate,
     // and `act` still re-proves canInteract/currentness/target.
     if (matchesKeyId(key, SESSION_WORKSPACE_CHORDS.inspect.keys[0])) {
-      return this.visibleActionIntent(panel, 'details')
+      return { kind: 'details' }
+    }
+    // F3/F4 are root list/result chords: the Details Reader, the inline path
+    // editor, a suspended modal and the page seats keep their own keyboard.
+    if (panel.zone === 'list' && matchesKeyId(key, SESSION_WORKSPACE_CHORDS.actions.keys[0])) {
+      return selectedSessionRow(panel) === undefined ? undefined : { kind: 'open-actions' }
+    }
+    if (panel.zone === 'list' && matchesKeyId(key, SESSION_WORKSPACE_CHORDS.view.keys[0])) {
+      return panel.request.onSetArchiveFilter === undefined ? undefined : { kind: 'open-view' }
     }
     if (key.name === 'escape') {
       if (panel.query !== '') return { kind: 'query', query: '', cursor: 0 }
@@ -1302,15 +2210,15 @@ export class TspSessionBrowser {
     }
     if (key.name === 'tab') {
       const searching = queryMode(panel)
-      const ring: readonly BrowserZone[] = ['list', 'actions']
+      const ring: readonly BrowserZone[] = ['list', 'footer']
       const at = Math.max(ring.indexOf(panel.zone), 0)
       return { kind: 'zone', zone: ring[(at + (key.shift === true ? -1 : 1) + ring.length) % ring.length]! }
     }
-    if (panel.zone === 'actions') {
+    if (panel.zone === 'footer') {
       if (key.name === 'left' || key.name === 'right' || key.name === 'up' || key.name === 'down') {
-        return { kind: 'action-focus', delta: key.name === 'left' || key.name === 'up' ? -1 : 1 }
+        return { kind: 'footer-focus', delta: key.name === 'left' || key.name === 'up' ? -1 : 1 }
       }
-      if (key.name === 'enter') return { kind: 'activate-action' }
+      if (key.name === 'enter') return { kind: 'footer-activate' }
       const edited = editQuery(panel, key)
       return edited === undefined ? undefined : { kind: 'query', ...edited }
     }
@@ -1329,16 +2237,16 @@ export class TspSessionBrowser {
       const session = selectedSessionRow(panel)
       return session === undefined ? undefined : { kind: 'resume', sessionId: session.id, source: 'enter' }
     }
-    const items = pickerLayerItems(panel)
-    const index = Math.max(0, items.findIndex(item => item.id === selectedId))
+    const pickerItems = pickerLayerItems(panel)
+    const index = Math.max(0, pickerItems.findIndex(item => item.id === selectedId))
     const targetIndex = key.name === 'home' ? 0
-      : key.name === 'end' ? items.length - 1
+      : key.name === 'end' ? pickerItems.length - 1
         : key.name === 'up' ? Math.max(0, index - 1)
-          : key.name === 'down' ? Math.min(items.length - 1, index + 1)
+          : key.name === 'down' ? Math.min(pickerItems.length - 1, index + 1)
             : key.name === 'page_up' ? Math.max(0, index - 5)
-              : key.name === 'page_down' ? Math.min(items.length - 1, index + 5)
+              : key.name === 'page_down' ? Math.min(pickerItems.length - 1, index + 5)
                 : undefined
-    const target = targetIndex === undefined ? undefined : items[targetIndex]
+    const target = targetIndex === undefined ? undefined : pickerItems[targetIndex]
     if (target !== undefined && target.id !== selectedId) {
       if (target.id.startsWith('workspace:')) return { kind: 'browse-workspace', workspaceId: target.id.slice('workspace:'.length), toggle: false }
       if (target.id.startsWith('more:')) return { kind: 'browse-more', workspaceId: target.id.slice('more:'.length), reveal: false }
@@ -1360,6 +2268,7 @@ export class TspSessionBrowser {
   }
 
   private rowIntent(panel: SessionBrowserPanel, item: string, kind: 'select' | 'activate'): BrowserIntent | undefined {
+    if (knownOnlyEmpty(panel)) return undefined
     if (item.startsWith('workspace:')) return kind === 'select'
       ? { kind: 'browse-workspace', workspaceId: item.slice('workspace:'.length), toggle: false }
       : { kind: 'browse-workspace', workspaceId: item.slice('workspace:'.length), toggle: true }
@@ -1375,20 +2284,47 @@ export class TspSessionBrowser {
 
   private eventIntent(panel: SessionBrowserPanel, event: TspEvent, target: EventTarget): BrowserIntent | undefined {
     if (panel.directorySubmitting) return undefined
+    if (panel.page === 'confirm') {
+      if (event.ev !== 'action') return undefined
+      if (target.kind === 'confirm-cancel' && event.act === CONFIRM_CANCEL_ACTION) {
+        return { kind: 'confirm-cancel' }
+      }
+      if (target.kind === 'confirm-stop' && event.act === CONFIRM_STOP_ACTION
+        && panel.confirmPage !== undefined
+        && confirmTargetPainted(panel, panel.confirmPage)) return { kind: 'confirm-stop' }
+      return undefined
+    }
+    if (panel.page === 'actions' || panel.page === 'view') {
+      if (event.ev === 'select' || event.ev === 'activate') {
+        if (target.kind !== 'menu' || event.item === undefined) return undefined
+        const index = panel.page === 'view'
+          ? ARCHIVE_FILTERS.findIndex(filter => `filter:${filter}` === event.item)
+          : this.menuItemIndex(panel, event.item)
+        if (index < 0) return undefined
+        return event.ev === 'select' ? { kind: 'menu-highlight', index } : { kind: 'menu-activate', index }
+      }
+      if (event.ev === 'action' && target.kind === 'menu') {
+        const match = /^(back|select)#(\d+)$/u.exec(event.act ?? '')
+        if (match === null || Number(match[2]) !== panel.revision) return undefined
+        if (match[1] === 'back') return { kind: 'menu-back' }
+        return panel.page === 'view'
+          ? { kind: 'menu-commit', index: panel.viewPage?.index ?? 0 }
+          : { kind: 'menu-commit', index: this.menuIndex(panel) }
+      }
+      return undefined
+    }
     if (event.ev === 'edit') {
       if (target.kind !== 'picker' || !panel.directoryEntry) return undefined
       const text = panel.directoryPath.slice(0, event.from) + event.text + panel.directoryPath.slice(event.to)
       return { kind: 'directory-edit', text, cursor: event.cursor }
     }
     if (event.ev === 'toggle') {
+      if (knownOnlyEmpty(panel)) return undefined
       if (target.kind !== 'picker' || event.item === undefined || !event.item.startsWith('workspace:')) return undefined
       return { kind: 'workspace-toggle', workspaceId: event.item }
     }
     if (event.ev === 'select' || event.ev === 'activate') {
       if (target.kind !== 'picker' || event.item === undefined) return undefined
-      if (event.item.startsWith('workspace:') || event.item.startsWith('more:')) {
-        return this.rowIntent(panel, event.item, event.ev)
-      }
       return this.rowIntent(panel, event.item, event.ev)
     }
     if (event.ev !== 'action') return undefined
@@ -1398,9 +2334,7 @@ export class TspSessionBrowser {
     }
     if (target.kind !== 'picker' || panel.page !== 'browse') return undefined
     if (event.act === 'close') return panel.directoryEntry ? { kind: 'directory-cancel' } : { kind: 'close' }
-    const match = /^(details|resume|use-directory|new-session|add-directory|confirm-directory)#(\d+)$/u.exec(event.act)
-    if (match === null || Number(match[2]) !== panel.revision) return undefined
-    return this.visibleActionIntent(panel, match[1]!)
+    return undefined
   }
 
   handleEvent(event: TspEvent): boolean {
@@ -1411,6 +2345,13 @@ export class TspSessionBrowser {
     const panel = this.current()
     if (panel === undefined || target.panel !== panel || target.revision !== panel.revision || target.page !== panel.page) return false
     if (!this.canInteract()) return false
+    if (event.ev === 'action' && target.kind === 'picker' && panel.page === 'browse' && event.act !== 'close') {
+      const match = /^(actions|resume|unarchive|new-session|use-directory|confirm-directory)#(\d+)$/u.exec(event.act ?? '')
+      if (match !== null && Number(match[2]) === panel.revision) {
+        this.footerIntent(panel, match[1] as FooterBase)
+        return true
+      }
+    }
     const intent = this.eventIntent(panel, event, target)
     if (intent !== undefined) this.act(panel, target.revision, intent)
     return true
@@ -1428,12 +2369,20 @@ export class TspSessionBrowser {
     const revision = panel.revision
     const node = layer(panel, (intent) => () => this.act(panel, revision, intent), this.nativeKv)
     const pickerKey = `session-browser-picker-${panel.serial}`
+    const menuKey = `session-browser-menu-${panel.serial}-${panel.pageVisit}`
     const backKey = `session-browser-back-${panel.serial}-${panel.readerEpoch}`
+    const confirmCancelKey = `session-browser-confirm-cancel-${panel.serial}-${panel.pageVisit}`
+    const confirmStopKey = `session-browser-confirm-stop-${panel.serial}-${panel.pageVisit}`
     for (const root of View.from({ layer: node }).regions) {
       const visit = (candidate: typeof root): void => {
         if (candidate === undefined) return
         const key = candidate.props['key']
-        const kind: TargetKind = key === pickerKey ? 'picker' : key === backKey ? 'back' : 'other'
+        const kind: TargetKind = key === pickerKey ? 'picker'
+          : key === menuKey ? 'menu'
+            : key === backKey ? 'back'
+              : key === confirmCancelKey ? 'confirm-cancel'
+                : key === confirmStopKey ? 'confirm-stop'
+                  : 'other'
         this.targets.set(candidate.id, { panel, revision, page: panel.page, readerEpoch: panel.readerEpoch, kind })
         if (typeof key === 'string' && key.startsWith(DETAILS_BODY_KEY_PREFIX)) this.readerBodyId = candidate.id
         for (const child of candidate.children) visit(child)

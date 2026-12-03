@@ -23,6 +23,7 @@ import type {
 } from '../../app/command/session-browser-presentation.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError, type SessionScope } from '../../app/session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../../app/session/archive-admission.ts'
 import { SessionNavigationStopError, type NavigationIntent, type TransitionOutcome } from '../../app/session/transition.ts'
 import type { SessionSwitchOutcome } from '../../app/session/runtime.ts'
 import { cancellationError, isCancellation, runOwned } from '../../runtime/process/tasks.ts'
@@ -55,6 +56,7 @@ type SessionCommandRunner = Pick<
   | 'awaitWorkspacePreflight'
   | 'captureSessionScope'
   | 'catalog'
+  | 'copyToClipboard'
   | 'currentSessionId'
   | 'cwd'
   | 'diag'
@@ -73,8 +75,11 @@ type SessionCommandRunner = Pick<
   | 'sessionMarkdown'
   | 'sessionWorkspaceFacts'
   | 'sessionBrowserStatus'
+  | 'workspaceArchive'
+  | 'sessionBrowserView'
   | 'hostDirectoryBrowse'
   | 'sessionBrowserPresentation'
+  | 'sessionArchiveAction'
   | 'sessionWriter'
   | 'signal'
   | 'supersedeFirstActivation'
@@ -361,6 +366,22 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         // PR3: the optional Host browse read crosses only when this request
         // really carries it; a missing capability stays missing.
         ...(request.onListDirectory === undefined ? {} : { onListDirectory: request.onListDirectory }),
+        // SB-3: the ONE archive action owner and the Client-root view filter
+        // cross ONLY when this composition really installed them. The panel
+        // paints no action whose owner could not settle it.
+        ...(runner.sessionArchiveAction === undefined ? {} : {
+          onArchiveSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+          archiveCurrentSupported: runner.sessionArchiveAction!.archiveCurrentSupported,
+          onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
+          onUnarchiveSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+        }),
+        onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
+        ...(runner.sessionBrowserView === undefined ? {} : {
+          onSetArchiveFilter: (filter) => runner.sessionBrowserView!.setFilter(filter),
+        }),
         initialMode: intent?.searchRequested === true ? 'search' : 'browse',
         initialBrowseScope: intent?.scope === 'all' || subject.currentSessionId === undefined ? 'all' : 'current',
        initialDirectoryChooser: request.initialDirectoryChooser,
@@ -453,6 +474,21 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       diag: runner.diag,
       sessionId: () => runner.currentSessionId,
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
+      ...(runner.workspaceArchive === undefined ? {} : { workspaceArchive: runner.workspaceArchive }),
+      ...(runner.sessionBrowserView === undefined ? {} : { sessionBrowserView: runner.sessionBrowserView }),
+      // SB-3: the ONE archive action owner and the ONE shared clipboard policy
+      // cross ONLY when this composition really installed them. The TSP native
+      // presenter paints no action whose owner could not settle it.
+      ...(runner.sessionArchiveAction === undefined ? {} : {
+        onArchiveSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+        archiveCurrentSupported: runner.sessionArchiveAction!.archiveCurrentSupported,
+        onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
+        onUnarchiveSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+      }),
+      onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
       sessionBrowserStatus: runner.sessionBrowserStatus,
        forwardedAnswerEligibility: runner.forwardedAnswerEligibility,
        subscribeForwardedAnswerEligibility: runner.subscribeForwardedAnswerEligibility,
@@ -867,6 +903,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return { kind: 'error', text: message }
         }
       } catch (error) {
+        if (error instanceof SessionArchivedAdmissionError) {
+          const text = sessionArchivedAdmissionNotice(error)
+          notifyTitleRefusal(text)
+          return { kind: 'error', text }
+        }
         if (error instanceof TransitionInProgressError) return transitioning()
         if (error instanceof SessionScopeSupersededError) return stale()
         if (isCancellation(error)) throw error
@@ -894,6 +935,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       notify(`title regenerated: ${outcome.title}`, 'info')
       return { kind: 'success' }
     } catch (error) {
+      if (error instanceof SessionArchivedAdmissionError) {
+        const text = sessionArchivedAdmissionNotice(error)
+        notifyTitleRefusal(text)
+        return { kind: 'error', text }
+      }
       if (error instanceof TransitionInProgressError) return transitioning()
       if (error instanceof SessionScopeSupersededError) return stale()
       if (isCancellation(error)) throw error

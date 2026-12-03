@@ -3389,6 +3389,7 @@ test('a reopen of the Session a /new command replaced waits for its deferred rel
     lifecycleSignal: new AbortController().signal,
     surface,
     isScopeCurrent: () => true,
+    archiveEligibility: () => 'current',
     captureScope: () => ({ sessionId: core.currentSessionId() }) as SessionScope,
     diag,
   })

@@ -1761,32 +1761,51 @@ workspace/question/approval store and keeps no cross-session cache.
   superseded generation is never published as the current one. The Remote
   adapter bounds per-Session passive reads (six concurrent reads) as
   backpressure; the bound never truncates the roster.
-- **Workspaces.** `followWorkspaces(signal, mode)` is one caller-owned per-open
-  observation over the official `workspace.follow` stream (Remote) or the
-  official Host `workspaceRegistry` plus `domain/changed` re-reads (Direct). The
-  forwarded frames are `baseline`/`replace`/`upsert`/`remove`/`order` plus
-  `invalidated` (the current generation's membership is no longer proven); the
-  registry-global `archived`/`pinned` sets are not Workspace membership and are
-  ignored. Every generation starts with exactly one baseline, and a baseline is
-  validated against the current Connection generation and the physical stream
-  item before it is accepted; a missing baseline is an unknown Workspace state,
-  never an empty one. The `single-generation` mode (the `-c` startup pairing
-  and explicit one-shot probes) ends the observation on a generation
-  replacement and never stitches old membership onto a new roster. The
-  `recovering` mode (the Browser) uses the official reconnecting Gateway
-  `$stream`: a physical carrier loss or a Connection loss emits `invalidated`
-  and the SAME logical handle consumes a fresh baseline from the replacement
-  generation. A resumed stream that does not prove a fresh baseline within its
+- **Workspaces.** ONE Client-root archive/membership observation is opened
+  before the first guarded open and lives for the Client-process lifetime. It
+  consumes the official `workspace.follow` stream (Remote) or the official Host
+  `workspaceRegistry` plus its committed `domain/changed` payloads (Direct), and
+  folds membership, the registry-global archive set and the pin set into ONE
+  snapshot for every consumer. A lost carrier makes the whole view `unknown`,
+  never an empty set; a later generation's baseline replaces it. The Browser
+  borrows that snapshot and subscribes; it opens no second follow. A ready
+  proof is bound to the transport generation that delivered its baseline: a
+  synchronous archive admission on a replaced generation reports `unknown`
+  until the recovering follow proves a fresh baseline, never the old view. A Direct
+  global event is read from its committed payload, never from a re-read of the
+  lagging registry getter. `followWorkspaces(signal, mode)` remains the
+  caller-owned ONE-shot read for `-c`, explicit probes and suites that must
+  prove a single generation. Every generation starts with exactly one
+  validated baseline; a missing baseline is an unknown Workspace state, never
+  an empty one. The `single-generation` mode ends the observation on a
+  generation replacement and never stitches old membership onto a new roster.
+  The `recovering` mode uses the official reconnecting Gateway `$stream`: a
+  physical carrier loss or a Connection loss emits `invalidated` and the SAME
+  logical handle consumes a fresh baseline from the replacement generation. A resumed stream that does not prove a fresh baseline within its
   bounded resume window fails truthfully instead of waiting forever; a terminal
   (non-carrier) failure ends the handle and is never retried on the same
   generation — only a NEW Connection generation may open ONE new logical
-  handle. The Browser installs its ONE per-open generation observation from the
-  moment it opens, so even an open with no usable generation rebinds when a real
-  one arrives; a duplicate opening baseline inside one physical generation is a
-  protocol error. The handle is disposed exactly once and its asynchronous SDK
-  quiescence is observed, never left floating. Workspace
+  handle. The root observation is installed before the first guarded open; a
+  Browser open only subscribes to its snapshot, and the observation rebinds when
+  a real generation arrives; a duplicate opening baseline inside one physical
+  generation is a protocol error. The handle is disposed exactly once with the
+  Client root and its asynchronous SDK quiescence is observed, never left
+  floating. Workspace
   identity/path/title/membership are the Host's values; the Client cwd, HOME or
   PATH is never a membership input.
+- **Archive mutation.** The official registry's archive/unarchive methods are
+  the only archive write authority. The Client reaches them through ONE
+  semantic mutation port (Direct calls `ctx.workspaceRegistry`, Remote calls the
+  generated `workspace` namespace) and reports only that operation's outcome:
+  a durable `archived`/`unarchived` ACK, a typed `workspace/session-active`
+  refusal carrying the Host's real activity, a proved refusal, or
+  `indeterminate` after a dispatched call. An archive ACK is never a stop
+  receipt, a client-visible stop failure does not exist in the supported
+  release, and an `indeterminate` result is never retried. The Client-root
+  observation, not the mutation reply, remains the archive fact for every
+  later admission. A dispatched reply is classified against the generation
+  captured before dispatch: an old-carrier success or refusal is
+  `indeterminate`, never a current-page authorization or a definite refusal.
 - **Direct parity.** Direct reads the exact live Agent status and the official
   `workspaceRegistry` it already owns; it fabricates no cross-Session pending
   fact (`attention: 'unknown'`) because it owns no Gateway forwarded-event truth

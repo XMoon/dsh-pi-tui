@@ -45,7 +45,13 @@ function directFacts(options: {
   workspaces?: readonly WorkspaceFactEntityLike[]
 }): DirectSessionWorkspaceFacts {
   const ctx = {
-    get: (name: string) => (name === 'workspaceRegistry' ? { list: () => options.workspaces ?? [] } : undefined),
+    get: (name: string) => (name === 'workspaceRegistry'
+      ? {
+          list: () => options.workspaces ?? [],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        }
+      : undefined),
     on: () => () => true,
   } as unknown as DirectFactsContextLike
   return new DirectSessionWorkspaceFacts(ctx, id => options.agents?.[id], id => options.agents?.[id])
@@ -116,6 +122,8 @@ test('L4 both adapters project the SAME detached Workspace facts from the offici
       { workspaceId: 'ws-a', path: '/host/a', title: 'Alpha', sessionIds: ['s1', 's2'] },
       { workspaceId: 'ws-b', path: '/host/b', title: 'Beta', sessionIds: [] },
     ],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
   }])
 
   const remote = remoteFacts({
@@ -126,9 +134,13 @@ test('L4 both adapters project the SAME detached Workspace facts from the offici
         let disposed = false
         return {
           [Symbol.asyncIterator]: async function* () {
-            yield { type: 'baseline', value: { items: workspaceRows.map(view => ({
-              workspaceId: view.id, path: view.path, title: view.title, sessionIds: view.sessionIds,
-            })) } }
+            yield { type: 'baseline', value: {
+              items: workspaceRows.map(view => ({
+                workspaceId: view.id, path: view.path, title: view.title, sessionIds: view.sessionIds,
+              })),
+              archivedSessionIds: [],
+              pinnedSessionIds: [],
+            } }
           },
           dispose: () => { if (disposed) return; disposed = true },
         }

@@ -317,11 +317,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   because a classification is a fact and not a deferred animation.
 - **Workspace baseline is the membership authority.** Browse folders use official
   `workspaceId`/`sessionIds` in follow order, and every generation starts with a
-  validated baseline. The Browser consumes the official RECONNECTING follow: a
-  lost carrier invalidates membership immediately (flat fallback) and the same
-  panel restores it from the next fresh baseline without closing or reopening
-  the surface; a terminal failure is stated truthfully and is never retried on
-  the same Connection generation. cwd never proves membership. Ambiguous and
+  validated baseline. The Browser borrows the ONE Client-root observation of the
+  official RECONNECTING follow: a lost carrier invalidates membership
+  immediately (flat fallback) and the same panel restores it from the next fresh
+  baseline without closing or reopening the surface; a terminal failure is
+  stated truthfully and is never retried on the same Connection generation. cwd never proves membership. Ambiguous and
   unassigned rows are explicit only after a valid baseline. There is no `w` key
   that changes a scope selector.
 - **Attention stays inside its Workspace.** Needs/Working are row priorities inside each official Workspace folder, never a cross-folder section or a reason to filter out sibling folders. Browse scope is not narrowed, so the header paints no outside-attention count.
@@ -418,6 +418,47 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   the Inspector changes no Current marker, typed selection, query, Resume or
   Return authority. Its presentation and lifecycle are owned here (PiTUI) and
   in [tsp/session-browser.md](../tsp/session-browser.md) (native).
+- **Archive/Unarchive is a read-only row state with ONE explicit recovery.**
+  The official Workspace registry is the only archive authority; the Browser
+  borrows the Client-root observation and never keeps a second archive set. Hide
+  is the default filter; Show and Only present archived rows read-only and Only
+  with a ready empty result paints `No archived sessions` (an unknown archive
+  view never claims empty). A non-default filter is named in the header. Every
+  archived row carries the shared marker (`Archived · ` in the native label,
+  the shared archived state in PiTUI rows) and stays readable, inspectable,
+  copyable and searchable, but never Open/Resume/Return, Rename, Fork or prompt;
+  `Unarchive` is its only recovery action and never restores the pin or replays
+  an earlier intent. `F3` opens the same-lease Actions page for the painted
+  selected Session row (`Copy Session ID` plus `Archive session` or `Unarchive`);
+  `F4` opens the same-lease Archived-sessions view (Hide/Show/Only) and a
+  selection applies immediately with no Host write. Archive first performs a
+  normal write; only the Host's typed active refusal offers the explicit
+  Stop-and-Archive page, which defaults to Cancel and shows the real activity,
+  the queued-input risk and the retained history. A successful archive notice
+  distinguishes the durable archive from the requested stop, and no outcome is
+  reported as quiesced.
+- **An archived current Session keeps its exact owner until a proved exit.**
+  The same synchronous admission fence refuses NEW writes and answers before
+  the human commit. A committed Question/Approval decision is never refused
+  afterwards: its real outcome is preserved, and the official invocation is
+  never settled as cancelled. A confirmed Stop-and-Archive is a FINAL
+  admission: it re-reads the exact current target at the later dispatch, so
+  the earlier danger page's registry revision alone can never authorize a
+  stale stop. Direct keeps the exact restricted owner/handle/generation and
+  never auto-detaches, and its ACTUAL current-Session Archive action is
+  unavailable with the truthful
+  `Leave the current session before archiving (Direct mode)` notice; an
+  external archive paints one posture notice (`Archived · resolve draft`
+  otherwise `Archived · resolve`). Remote publishes the ordinary live→none
+  from the confirmed archive fact through the existing transition gate and
+  commit order: it freezes NEW writers and drains the writers already admitted
+  through the barrier, but does not wait for drafts, forwarded forms, pending
+  queue state or an outer submission aggregate. The ordinary commit drops the
+  outgoing renderer draft, commits an empty sessionless presentation (PiTUI
+  main draft retained; TSP committed clear), retires the replaced live surface
+  and its scoped catalog claims, and releases this Client's exact reference
+  once with zero Host stop. A stale owner or newer generation is never
+  touched, and Unarchive affects only the still-exact same owner.
 - **The Inspector is ONE read-only reading of the SAME admitted target.** The
   wide/mid right pane is a PASSIVE compact Overview of the same selected id;
   `F2` (the painted `Inspect [F2]` verb) opens the SAME id's full-width complete
@@ -535,9 +576,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   expands or writes. The leased root consumes every wheel, so an inert wheel never scrolls
   the background Transcript; a real navigation hit retires an old press while
   an inert wheel leaves a legal press intact.
-- **One lifecycle.** Each open keeps exactly one Workspace follow, one roster
-  read owner, one incremental Activity observation and one fullscreen lease. The
-  close path aborts list/search, disposes the observation and the follow once,
+- **One lifecycle.** The Client-root archive/membership observation outlives an
+  open; each open borrows its snapshot through ONE subscription and keeps
+  exactly one roster read owner, one incremental Activity observation and one
+  fullscreen lease. The close path aborts list/search, releases that
+  subscription (never the root follow), disposes the Activity observation once,
   stops the screen once and restores the return surface once; a late result from
   any source can never paint into a newer open. An Activity update never moves
   the cursor to another Session: the selection is preserved by Session id and

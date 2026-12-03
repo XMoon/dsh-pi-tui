@@ -16,6 +16,7 @@ import type { TuiApp } from '../../tui-app.ts'
 import type { SessionScope } from '../../app/session/scope.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError } from '../../app/session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice, SESSION_ARCHIVED_NOTICE, SESSION_ARCHIVE_UNKNOWN_NOTICE } from '../../app/session/archive-admission.ts'
 import { isCancellation, runOwned, type OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type {
@@ -71,6 +72,7 @@ type ModelCommandRunner = Pick<
   | 'updateWelcomeCard'
   | 'withSessionTransition'
   | 'withWriter'
+  | 'workspaceArchive'
 >
 
 export interface ModelCommandDeps {
@@ -382,6 +384,15 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             // presenter retires its exact panel instead of stranding it.
             if (ownerLost()) return 'superseded'
             runner.setModelSelectionPending(undefined, token)
+            if (error instanceof SessionArchivedAdmissionError) {
+              // SB-3: a proven pre-dispatch archive refusal. Nothing was
+              // written; the notice states the archive fact and no retry is
+              // scheduled.
+              presentation.notify(sessionArchivedAdmissionNotice(error), 'info')
+              runner.refreshStatus()
+              runner.updateWelcomeCard()
+              return 'cancelled'
+            }
             // A transition fence is a proven pre-dispatch refusal; the write
             // may still be retried, so it must not surface as a failure.
             if (!(error instanceof TransitionInProgressError)) {
@@ -530,7 +541,10 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
                         () => teamModePort.setEnabled(sessionId, enabled, runner.signal),
                       )
                     } catch (error) {
-                      // Both refusals are proven pre-dispatch: nothing was sent.
+                      // All three refusals are proven pre-dispatch: nothing was sent.
+                      if (error instanceof SessionArchivedAdmissionError) {
+                        return { kind: 'cancelled', reason: sessionArchivedAdmissionNotice(error) }
+                      }
                       if (error instanceof TransitionInProgressError) {
                         return { kind: 'cancelled', reason: 'another Session operation is in progress; try again' }
                       }
@@ -670,6 +684,17 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
       description: 'Switch to danger-full-access (alias of /permission danger-full-access)',
       handler: async () => {
         const scope = await runner.requireLiveSessionScope()
+        // SB-3: the permission switch is a targeted Host write; an archived or
+        // unprovable Session refuses it before any dispatch.
+        const archive = runner.workspaceArchive?.archiveState(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            kind: 'error' as const,
+            text: archive === 'archived'
+              ? 'Session archived — resolve or unarchive'
+              : 'Session archive state is unknown — reopen the Session to continue',
+          }
+        }
         // The permission switch is a CONFIG semantic operation (migration
         // M1.9): the Direct adapter still executes the OFFICIAL command line
         // (sandbox + live approval writer + the injected policy-change model
@@ -683,6 +708,10 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // error branches keep their existing owner (the Direct command card)
         // and add no second Dock line.
         if (outcome.ownership === 'refused') {
+          // The pre-dispatch refusal carries its REAL reason: an archive
+          // admission refusal must not be reported as a moved Session.
+          if (outcome.reason === 'archived') return { kind: 'error', text: SESSION_ARCHIVED_NOTICE }
+          if (outcome.reason === 'archive-unknown') return { kind: 'error', text: SESSION_ARCHIVE_UNKNOWN_NOTICE }
           return { kind: 'error', text: 'the session changed before the permission preset could be applied — try again' }
         }
         if (outcome.ownership === 'superseded') {
@@ -959,6 +988,26 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               return Promise.resolve<OperationResult<{ readonly preset: string }>>({
                 ownership: 'superseded',
                 outcome: { kind: 'cancelled' },
+              })
+            }
+            // SB-3: the preset switch is a targeted Host write, so the archive
+            // fact is re-read INSIDE the transition gate and in the SAME
+            // synchronous stack as the real select dispatch. The gate may wait
+            // behind a transition, during which an exact-scope archive arrives
+            // (Direct especially); a pre-gate read would admit the dispatch to
+            // an archived owner. A refusal is a PROVEN no-dispatch, so it is
+            // not marked dispatched.
+            const archive = runner.workspaceArchive?.archiveState(sessionId) ?? 'current'
+            if (archive !== 'current') {
+              return Promise.resolve<OperationResult<{ readonly preset: string }>>({
+                ownership: 'current',
+                outcome: {
+                  kind: 'rejected',
+                  error: {
+                    code: 'session/archive-admission',
+                    message: sessionArchivedAdmissionNotice(new SessionArchivedAdmissionError(sessionId, archive)),
+                  },
+                },
               })
             }
             dispatched = true

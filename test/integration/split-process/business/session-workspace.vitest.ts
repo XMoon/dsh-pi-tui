@@ -314,9 +314,13 @@ async function leaveSearchToBrowse(client: SplitProcessClient, label: string): P
     frame => frame.includes('Search all workspaces') && frame.includes('Results [Enter]'),
     `${label}: search editor regained focus`, 30_000)
   await client.press('Shift+Tab')
+  // SB-3: the Session-row bar is the compact Close + Actions + primary shape;
+  // the old Move// search hints are not painted beside the management entry.
+  // The Browse root is identified by its Folder/New tree and Close verb (the
+  // result list keeps Back instead).
   await waitFramePredicate(client,
-    frame => frame.includes('Up/Down move') && frame.includes('/ search')
-      && frame.includes('Close [Esc]'),
+    frame => (frame.includes('▾') || frame.includes('▸'))
+      && frame.includes('Close [Esc]') && frame.includes('Sessions ·'),
     `${label}: Shift+Tab restored the browse list`, 30_000)
 }
 
@@ -735,5 +739,260 @@ test('paints a real running subagent as a parent Working count without a child r
     throw error
   } finally {
     await disposeScene(scene, primary, 'real running child count')
+  }
+})
+
+test('archives a sibling Session through the real Actions page, shows it only under Only, and unarchives it', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-archive-a', ...clientDirectories(scene, 'workspace-archive-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'archive A empty Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'archive A seed')
+    const clientB = await scene.startClient({ label: 'workspace-archive-b', ...clientDirectories(scene, 'workspace-archive-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'archive B own Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'archive B seed')
+
+    await openWorkspace(clientA, 'A opens the Workspace to archive the sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the sibling to archive')
+    const eventsBefore = durableEvents(scene, sessionX)
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'the real Actions page is open', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session archived', 'the official archive mutation succeeded', 60_000)
+    const hidden = await clientA.text()
+    expect(sessionRow(hidden, sessionX), 'the archived row stayed visible under Hide').toBeUndefined()
+
+    // The archived row is reachable only under the real View filter; its Enter
+    // verb is the explicit Unarchive, not Open.
+    await clientA.press('F4')
+    await waitFrame(clientA, 'View Options', 'the real View page is open', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    const only = await waitFramePredicate(clientA, frame =>
+      frame.includes('Archived only') && frame.includes('Archived ·'),
+    'Only paints the archived sibling', 60_000)
+    expect(only).toContain('Unarchive [Enter]')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session unarchived', 'the real Unarchive succeeded', 60_000)
+    expect(durableEvents(scene, sessionX), 'archive/unarchive mutated no Session history').toEqual(eventsBefore)
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientA, 'workspace archive A')
+    await exitClientNormally(clientB, 'workspace archive B')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace archive')
+  }
+})
+
+test('an external archive publishes the ordinary clear for a current draft and keeps the PiTUI draft', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-external-a', ...clientDirectories(scene, 'workspace-external-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'external archive A Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'external archive A seed')
+    const clientB = await scene.startClient({ label: 'workspace-external-b', ...clientDirectories(scene, 'workspace-external-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'external archive B Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'external archive B seed')
+
+    await clientA.type('keep this draft through the external archive')
+    await waitForComposerPrefix(clientA, 'keep this draft', 'A holds a real draft')
+    // The pre-archive durable cut. `makeSessionNonblank` may seed more than one
+    // durable user row; the contract here is that the archive + ordinary clear
+    // submit NOTHING new, so compare the post-clear log against this cut.
+    const archiveCut = durableEvents(scene, sessionY).length
+    await openWorkspace(clientB, 'B opens the Workspace to archive A\'s Session')
+    await focusSearchResult(clientB, sessionY, 'B selects A\'s Session')
+    await clientB.press('F3')
+    await waitFrame(clientB, 'Session Actions', 'B Actions page', 30_000)
+    await clientB.press('Down')
+    await clientB.press('Enter')
+    await waitFrame(clientB, 'Session archived', 'B archives A\'s current Session', 60_000)
+
+    // The ordinary Remote clear publishes none immediately for A's archived
+    // current Session. It does not wait for the PiTUI main draft, and the
+    // draft stays editable in the sessionless composer; no restricted
+    // owner/hold is retained and nothing is auto-submitted to A.
+    await clientA.waitForSurfaceStatus(record => record.sessionOpen === false,
+      'A publishes the ordinary sessionless clear', 60_000)
+    expect((await clientA.text()).includes('keep this draft'),
+      'the PiTUI main draft stays editable in sessionless state').toBe(true)
+    expect(lastSurfaceStatus(clientA)?.openSessionId,
+      'the archived current owner is no longer retained').toBeUndefined()
+    expect(durableEvents(scene, sessionY).slice(archiveCut).filter(event => event.type === 'user/message'),
+      'the external archive and ordinary clear submitted no draft message').toHaveLength(0)
+    const clearCut = durableEvents(scene, sessionY).length
+    await clientA.press('Ctrl+U')
+    await sleep(250)
+    expect(durableEvents(scene, sessionY).slice(clearCut).some(event => event.type === 'user/message'),
+      'clearing the sessionless draft writes nothing to the archived Session').toBe(false)
+    await clientB.press('Backspace')
+    await waitFrame(clientB, 'Search all workspaces', 'B returns to the search editor', 30_000)
+    await clientB.press('Shift+Tab')
+    await waitFrameGone(clientB, 'Search all workspaces', 'B returns to browse', 30_000)
+    for (let step = 0; step < 3 && (await clientB.text()).includes('Sessions ·'); step += 1) {
+      await clientB.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientB, 'Sessions ·', 'B closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientA, 'external archive A')
+    await exitClientNormally(clientB, 'external archive B')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace external archive')
+  }
+})
+
+test('an active sibling offers the explicit Stop and archive confirmation in the real UI', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-active-a', ...clientDirectories(scene, 'workspace-active-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'active archive A Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'active archive A seed')
+    const clientB = await scene.startClient({ label: 'workspace-active-b', ...clientDirectories(scene, 'workspace-active-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'active archive B Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'active archive B seed')
+    await triggerQuestion(scene, host, clientB, sessionX,
+      'active archive question seed', 'active archive pending Question')
+
+    await openWorkspace(clientA, 'A opens the Workspace to archive the active sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the active sibling')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A Actions page', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    const confirm = await waitFrame(clientA, 'Stop and archive?', 'the Host active refusal offers the explicit confirmation', 60_000)
+    expect(confirm).toContain('Cancel')
+    expect(confirm).toContain('Stop & Archive')
+    expect(confirm).toContain('Work will be requested to stop')
+    expect(confirm).toContain('Session history will be retained')
+    expect(confirm).toMatch(/Running turn|Queued|active work/u)
+    // Cancel is the default and dispatches NOTHING: no archive was written and
+    // the active Question kept its real lifetime. The Archive row stays
+    // selected on the SAME Actions page, so the explicit confirmation is
+    // re-dispatched immediately (no window for a different local seat to land).
+    const cancelCut = durableEvents(scene, sessionX).length
+    const settledBefore = workEvents(host).filter(event =>
+      event.kind === 'question-settled' && event.sessionId === sessionX).length
+    await clientA.press('Escape')
+    await waitFrame(clientA, 'Session Actions', 'Cancel returns to the Actions page')
+    expect(durableEvents(scene, sessionX).slice(cancelCut).some(event =>
+      event.type === 'approval/decided' || event.type === 'turn/end'),
+    'Cancel settled no Host work').toBe(false)
+    expect(workEvents(host).filter(event =>
+      event.kind === 'question-settled' && event.sessionId === sessionX)).toHaveLength(settledBefore)
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Stop and archive?', 'the explicit confirmation is offered again')
+    // Down selects the explicit stop.
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Archived · Stop requested', 'the explicit stop-and-archive request was accepted', 60_000)
+    await waitFrameGone(clientB, '[1] Proceed', 'the stopped child Question left the other Client', 60_000)
+
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientA, 'active archive A')
+    await sleep(500)
+    await clientB.press('Escape')
+    await clientB.exitGracefully()
+    const exitB = await clientB.close()
+    expect(exitB.code, 'active archive B: native exit code').toBe(0)
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace active archive')
+  }
+})
+
+test('an archived sibling stays archived and read-only after a real Host restart', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  let clientA: SplitProcessClient | undefined
+  let clientB: SplitProcessClient | undefined
+  try {
+    let host = await scene.startHost({ scenario: 'question' })
+    clientA = await scene.startClient({ label: 'workspace-restart-a', ...clientDirectories(scene, 'workspace-restart-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'restart A own Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'restart A seed')
+    clientB = await scene.startClient({ label: 'workspace-restart-b', ...clientDirectories(scene, 'workspace-restart-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'restart B sibling Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'restart B seed')
+
+    await openWorkspace(clientA, 'A opens the Workspace to archive the sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the sibling')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A Actions page')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session archived', 'the Host durably archived the sibling')
+    const archivedCut = durableEvents(scene, sessionX)
+
+    // Leave both Clients and restart the real Host process on the SAME
+    // DSH_HOME: the archive fact is Host-owned, so a fresh Client must read it.
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace')
+    await exitClientNormally(clientA, 'restart A')
+    clientA = undefined
+    await exitClientNormally(clientB, 'restart B')
+    clientB = undefined
+    await scene.stopHost(host)
+    host = await scene.startHost({ scenario: 'question' })
+
+    const clientC = await scene.startClient({ label: 'workspace-restart-c', ...clientDirectories(scene, 'workspace-restart-c') })
+    clientA = clientC
+    await openEmptySession(scene, clientC, 'restart C own Session')
+    await openWorkspace(clientC, 'the fresh Client opens the Workspace after the restart')
+    await waitFramePredicate(clientC, frame => frame.includes('Sessions ·') && frame.includes('▾'),
+      'the fresh Client reads the restored membership', 60_000)
+    const hidden = await clientC.text()
+    expect(sessionRow(hidden, sessionX), 'the archived sibling is still hidden under Hide').toBeUndefined()
+    await clientC.press('F4')
+    await waitFrame(clientC, 'View Options', 'the fresh Client opens View')
+    await clientC.press('Down')
+    await clientC.press('Down')
+    await clientC.press('Enter')
+    const only = await waitFramePredicate(clientC, frame =>
+      frame.includes('Archived only') && /Archived · restart B seed/u.test(frame),
+    'the archived sibling is still listed under Only after the restart', 60_000)
+    expect(only).toContain('Archived ·')
+    expect(durableEvents(scene, sessionX), 'archive read-back never mutates Session history').toEqual(archivedCut)
+    for (let step = 0; step < 3 && (await clientC.text()).includes('Sessions ·'); step += 1) {
+      await clientC.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientC, 'Sessions ·', 'C closes the Workspace before exit', 30_000)
+    await exitClientNormally(clientC, 'restart C')
+    clientA = undefined
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace durable archive restart')
   }
 })

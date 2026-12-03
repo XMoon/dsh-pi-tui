@@ -149,6 +149,17 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The Client-root status view, read live; absent in fixtures/compositions
    *  that never installed one. Never disposed or written by this surface. */
   readonly sessionBrowserStatus?: () => import('../../runtime/session-browser-status.ts').SessionBrowserStatusView | undefined
+  /** SB-3: the Client-root archive/membership observation, read live. It is
+   *  the ONE local archive fact the Session Browser borrows and every guarded
+   *  admission reads; the surface never writes or disposes it. */
+  readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
+  /** SB-3: the Client-local Session Browser view preference, read live. */
+  readonly sessionBrowserView?: () => import('./session-browser-view-owner.ts').SessionBrowserViewOwner | undefined
+  /** SB-3: the ONE archive/unarchive action owner, read live. */
+  readonly sessionArchiveAction?: () => import('./session-archive-action.ts').SessionArchiveActionOwner | undefined
+  /** SB-3: the Client-root archive fact for the write bypasses that do not run
+   *  through the session writer barrier (approval policy / permission preset). */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -1339,26 +1350,39 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           const location: StandingSkillLocation = { kind: 'host-workspace', workspaceId }
           return deps.catalog.skills.standing(presetId, location, readSignal)
         },
-        // §2.2/§16 final-install fence: the Remote target's admission
-        // transport identity (captured ONCE at refresh admission, only ever
-        // COMPARED before installSnapshot — a same-id binding rollover in
-        // the settle→install gap must not commit the retired read; review
-        // round 2's final-gap finding). The Direct agent-scoped target has
-        // no transport identity here — its reader owns the checks.
+        // §2.2/§16 final-install fence: the target's admission identity is
+        // captured ONCE at refresh admission and only ever COMPARED before
+        // installSnapshot. A live Session target is fenced by its transport
+        // token; a sessionless (standing) target is fenced by the exact none
+        // scope + generation, so a late standing read can never install under
+        // a Session published while it was in flight. The Direct agent-scoped
+        // target has no transport identity here — its reader owns the checks.
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            if (sessionId === undefined) return undefined
+            if (sessionId === undefined) {
+              return { kind: 'sessionless', generation: deps.ownership.generation() }
+            }
             const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
             if (connectionGeneration === undefined) return undefined
             return {
+              kind: 'session',
               transportToken: deps.remoteCommandSource!.captureTransportToken(sessionId),
               connectionGeneration,
             }
           },
           isTargetCurrent: (identity: unknown) => {
+            const captured = identity as {
+              readonly kind?: 'session' | 'sessionless'
+              readonly generation?: number
+              readonly transportToken?: unknown
+              readonly connectionGeneration?: unknown
+            } | undefined
+            if (captured?.kind === 'sessionless') {
+              return deps.ownership.currentSessionId() === undefined
+                && deps.ownership.generation() === captured.generation
+            }
             const sessionId = deps.ownership.currentSessionId()
-            const captured = identity as { readonly transportToken?: unknown; readonly connectionGeneration?: unknown } | undefined
             if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
             return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
               && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)
@@ -1572,6 +1596,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       app: deps.app(),
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
+      get workspaceArchive() { return deps.workspaceArchive?.() },
+      get sessionBrowserView() { return deps.sessionBrowserView?.() },
+      get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
@@ -1766,8 +1793,20 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
        * preset applies. */
       get effectivePresetId() { return deps.presets.pending() ?? deps.presets.launch },
       applyPermissionPreset: async (scope, presetId, presetSignal) => {
-        // A stale scope BEFORE the dispatch proves nothing ran: report `refused`.
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const }
+        // A stale scope BEFORE the dispatch proves nothing ran: report `refused`
+        // with the REAL stale reason.
+        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }
+        // SB-3: an archived/unprovable Session admits NO targeted Host write,
+        // even though this bypasses the ordinary writer barrier. Preserve the
+        // real archive view: a proven archive and an unprovable state are
+        // distinct refusals, never one generic "session changed" claim.
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            ownership: 'refused' as const,
+            reason: archive === 'archived' ? 'archived' as const : 'archive-unknown' as const,
+          }
+        }
         // PR5 v2 §1D: NO Direct-Agent prerequisite — the permission preset
         // apply is transport-neutral (ConfigPort → the official
         // /permission path); a Remote session must reach it without any
@@ -1795,6 +1834,19 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // Remote session reaches the SAME semantic through
         // `piTuiSessionPolicy/setApproval`.
         if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome: undefined }
+        // SB-3: the same bypass admission as the permission preset, AFTER the
+        // original scope check. The real archive view is preserved: a proven
+        // archive and an unprovable state are distinct refusals.
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            ownership: 'current' as const,
+            outcome: {
+              kind: 'refused' as const,
+              reason: archive === 'archived' ? 'archived' as const : 'archive-unknown' as const,
+            },
+          }
+        }
         const outcome = await deps.backend.sessionPolicy.setApproval(
           scope.sessionId,
           value,

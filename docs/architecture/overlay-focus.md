@@ -1229,13 +1229,14 @@ through the ONE record `close()`.
   teardown still notifies the owner exactly once. The retirement callback can
   therefore never re-enter the owner that triggered it.
 - **The lease is latched before any read.** A refused lease throws before the
-  per-open official Workspace follow or the Session listing starts, and the
-  command returns one error instead of leaving a hidden reader.
-- **The per-open Workspace follow is caller-owned.** On close the token is
-  retired FIRST, then its `AbortController` is aborted, then its handle is
-  disposed exactly once, then the lease closes; every later frame is fenced by
-  the token and the captured subject, so a late baseline can never repaint a
-  replacement screen.
+  Session listing starts, and the command returns one error instead of leaving
+  a hidden reader.
+- **The archive/membership observation is Client-root, not per-open.** The
+  lease subscribes to the root snapshot and releases only its subscription; the
+  observation and its official stream outlive every Browser open. The open
+  token and captured subject still fence every frame, so a late publication can
+  never repaint a replacement screen, and the one-shot `-c`/probe read remains a
+  separate caller-owned observation.
 
 ### 10.6 Schedule workspace: the fifth leased screen
 

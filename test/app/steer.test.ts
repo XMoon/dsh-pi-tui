@@ -12,6 +12,7 @@ import { hasParkedSteering, mergeDraft, PARKED_STEERING_NOTICE, refuseByTransiti
 import { SessionOperationBarrier, TransitionInProgressError } from '../../src/app/session/operation-barrier.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
+import { SessionArchivedAdmissionError } from '../../src/app/session/archive-admission.ts'
 import type { PendingInputReader } from '../../src/runtime/pending-input-reader-port.ts'
 
 interface FakeAgent extends SteerSubjectLike {
@@ -148,13 +149,15 @@ function makeDeps(options: {
   notices?: string[]
   restored?: string[]
   writerSection?: <T>(task: () => Promise<T>) => Promise<T>
+  dispatchAdmission?: () => void
 }): SteerDeps {
   return {
     currentSubject: options.agent,
     currentGeneration: options.generation ?? (() => 1),
     pendingInputReader: pendingReaderFor(options.agent),
     writer: writerFor(options.agent),
-     writerSection: options.writerSection,
+    writerSection: options.writerSection,
+    dispatchAdmission: options.dispatchAdmission,
     notify: (message, kind) => options.notices?.push(`${kind}: ${message}`),
     restoreDraft: (text) => { options.restored?.push(text); return true },
     createDraft: (text) => ({ id: `draft:${text}`, text }),
@@ -1137,4 +1140,57 @@ test('a queue-occurrence rejection carries the steered count to the owner seam',
   assert.deepEqual(rejected, [{ code: 'session/writer-held', count: 1 }],
     'the owner learns how many occurrences were steered before the refusal')
   assert.deepEqual(notices, [], 'the helper emits no generic queue-stopped notice')
+})
+test('a child-archive dispatch refusal mutates no queue occurrence and states the archive fact', async () => {
+  const agent = fakeAgent(['m1', 'm2'])
+  const notices: string[] = []
+  const restored: string[] = []
+  let admitted = 0
+  const deps = makeDeps({
+    agent: () => agent,
+    notices,
+    restored,
+    dispatchAdmission: () => {
+      admitted += 1
+      throw new SessionArchivedAdmissionError('session-child', 'archived')
+    },
+  })
+  const outcome = await steerAll(deps, '', { draftHasPayload: false })
+  assert.equal(outcome, 'stale')
+  assert.equal(admitted, 1, 'the admission runs immediately before the first dispatch')
+  assert.deepEqual(agent.steered, [], 'no child inbox occurrence was committed')
+  assert.deepEqual(agent.state.nextTurn, [{ id: 'm1' }, { id: 'm2' }], 'the child queue stays intact')
+  assert.ok(notices.some(notice => notice.includes('Session archived — resolve or unarchive')),
+    `the archive fact is stated: ${JSON.stringify(notices)}`)
+})
+
+test('an admitted sweep keeps its later occurrences after a later archive observation', async () => {
+  const agent = fakeAgent(['m1', 'm2'])
+  const notices: string[] = []
+  let admitted = 0
+  let archiveObserved = false
+  const deps = makeDeps({
+    agent: () => agent,
+    notices,
+    dispatchAdmission: () => {
+      admitted += 1
+      if (archiveObserved) throw new SessionArchivedAdmissionError('session-child', 'archived')
+    },
+  })
+  const baseWriter = deps.writer
+  deps.writer = {
+    prompt: baseWriter.prompt,
+    updateQueue: async (sessionId, itemId, action) => {
+      const outcome = await baseWriter.updateQueue(sessionId, itemId, action)
+      // The archive fact is observed only AFTER the first occurrence's Host
+      // outcome: the admitted sweep must still settle the second occurrence.
+      archiveObserved = true
+      return outcome
+    },
+  }
+  const outcome = await steerAll(deps, '', { draftHasPayload: false })
+  assert.equal(outcome, 'ok')
+  assert.equal(admitted, 1, 'ONE admission for the admitted sweep, never per occurrence')
+  assert.deepEqual(agent.state.nextTurn, [], 'both admitted occurrences were steered')
+  assert.ok(!notices.some(notice => notice.includes('archived')), 'no stale archive refusal for the admitted sweep')
 })

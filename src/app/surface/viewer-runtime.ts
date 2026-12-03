@@ -42,6 +42,7 @@ import type {
   SubagentViewerSubmitRequest,
 } from '../../runtime/subagent-port.ts'
 import { mergeDraft } from '../submission/steer.ts'
+import { SESSION_ARCHIVED_NOTICE, SESSION_ARCHIVE_UNKNOWN_NOTICE } from '../session/archive-admission.ts'
 import type { ViewerAccess } from '../../domain/task/browser.ts'
 import type { SurfaceRuntime, SurfaceViewedChildPresentation } from './runtime.ts'
 import {
@@ -853,6 +854,12 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
       case 'parent-unavailable': return 'Cannot send: parent session is no longer active'
       case 'stale-child': return 'Cannot continue this subagent'
       case 'unauthorized': return 'Cannot send: subagent ownership changed'
+      case 'archived':
+        // The rejection carries the REAL archive view: an unprovable state is
+        // never reported as a proven archive.
+        return reason.reason === 'archived'
+          ? SESSION_ARCHIVED_NOTICE
+          : SESSION_ARCHIVE_UNKNOWN_NOTICE
       case 'unavailable': return 'Subagent continuation is temporarily unavailable'
       case 'error': return `could not send to ${label}: ${reason.message}`
       case 'cancelled': return 'send cancelled — draft restored'

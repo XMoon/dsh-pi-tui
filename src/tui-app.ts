@@ -200,6 +200,7 @@ import type {
   SessionBrowserSubject,
   SessionInspectorSelection,
 } from './app/command/session-browser-presentation.ts'
+import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
 import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
@@ -1651,6 +1652,14 @@ export interface TuiQuestionStatus {
   /** Local progress to seed the flow with (reopening the SAME parked call). */
   initialDraft?: QuestionFlowDraft
   /**
+   * SB-3: the LIVE invocation's human-commit admission. Called in the SAME
+   * synchronous stack as this flow's `settled` latch, BEFORE any reentrant
+   * presentation callback. `false` refuses the human decision: the flow stays
+   * unsettled and the invocation ends through its own official lifetime —
+   * never a fabricated answer, never a Deny/answer on its behalf.
+   */
+  commit?: () => boolean
+  /**
    * The OFFICIAL Question's owning Session identity (presentation-only). A
    * plan-review inspection compares it with the CURRENT display subject before
    * locating a tool card, so a question of another Session can never navigate
@@ -2217,6 +2226,17 @@ export interface SessionWorkspaceOpenOptions {
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Installed on the panel ONLY when this open really carries it. */
   readonly onListDirectory?: SessionWorkspacePanelHost['onListDirectory']
+  /** SB-3: the ONE archive action owner behind the same-lease Actions page. */
+  readonly onArchiveSession?: SessionWorkspacePanelHost['onArchiveSession']
+  /** SB-3: the explicitly confirmed Stop-and-Archive follow-up. */
+  readonly archiveCurrentSupported?: SessionWorkspacePanelHost['archiveCurrentSupported']
+  readonly onConfirmArchiveStop?: SessionWorkspacePanelHost['onConfirmArchiveStop']
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: SessionWorkspacePanelHost['onUnarchiveSession']
+  /** SB-3: copy the complete canonical Session id through the shared policy. */
+  readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
+  /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
+  readonly onSetArchiveFilter?: SessionWorkspacePanelHost['onSetArchiveFilter']
   /** The physical lease's ONE close notification (user Esc, blocking-owner
    *  pre-emption or surface teardown). An owner-origin `close()` suppresses it. */
   readonly onClose: () => void
@@ -3948,6 +3968,7 @@ export class TuiApp {
     cancelLeader: () => this.keybindings.cancelLeader(),
     projectActivity: () => this.projectActivity(),
     requestRender: () => this.requestRender(),
+    notify: (message, kind) => this.notify(message, kind),
     terminalSize: () => ({ columns: this.terminal.columns, rows: this.terminal.rows }),
     mountApprovalFrame: (pending) => this.mountApprovalSeat(pending),
     releaseApprovalFrame: (pending) => this.releaseApprovalSeat(pending),
@@ -25963,6 +25984,16 @@ export class TuiApp {
    * restores, re-entry seed); the visible text is the CURRENT-session
    * truth. A one-shot viewer returns the preserved main draft (already
    * the wire form). */
+  mainDraft(): string {
+    // The MAIN Session's draft. While an interactive viewer owns the visible
+    // editor, `getDraft()` is the CHILD's draft and the main draft is the
+    // parked slot this same owner keeps; the archive posture must not mistake
+    // an empty child draft for an empty main A.
+    return this.viewerMode === undefined
+      ? this.expandedSeatWireDraft()
+      : (this.mainDraftBeforeViewer ?? '')
+  }
+
   getDraft(): string {
     const target = this.viewerMode
     if (target === undefined) return this.expandedSeatWireDraft()
@@ -29472,6 +29503,43 @@ export class TuiApp {
           return options.onListDirectory!(path, signal)
         },
       }),
+      ...(options.onArchiveSession === undefined ? {} : {
+        onArchiveSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onArchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
+      ...(options.onConfirmArchiveStop === undefined ? {} : {
+        onConfirmArchiveStop: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onConfirmArchiveStop!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onUnarchiveSession === undefined ? {} : {
+        onUnarchiveSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onUnarchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onCopySessionId === undefined ? {} : {
+        onCopySessionId: (sessionId: string) => {
+          if (this.disposed || this.workspaceLease !== record) return Promise.resolve(false)
+          return options.onCopySessionId!(sessionId)
+        },
+      }),
+      ...(options.onSetArchiveFilter === undefined ? {} : {
+        onSetArchiveFilter: (filter) => {
+          if (this.disposed || this.workspaceLease !== record) return
+          options.onSetArchiveFilter!(filter)
+        },
+      }),
     }
     const panel = new SessionWorkspacePanel(panelHost, {
       initialMode: options.initialMode,
@@ -31619,6 +31687,13 @@ export class TuiApp {
   /** Resolve the question flow with its answers, or reject on cancel/abort. */
   private settleQuestions(state: QuestionState, answers: TuiQuestionAnswer[] | undefined): void {
     if (this.activeQuestions !== state || state.settled === true) return
+    // SB-3: a HUMAN answer must pass the invocation's commit admission in this
+    // exact synchronous stack. A refusal is not a user settlement: nothing is
+    // latched, nothing is answered, and the flow is left to its own lifetime.
+    if (answers !== undefined && state.status?.commit !== undefined && !state.status.commit()) {
+      this.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
+      return
+    }
     state.settled = true
     // The successor the LIVE queue yielded, recorded BEFORE the handover runs.
     let handover: QuestionState | undefined

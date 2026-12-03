@@ -334,6 +334,12 @@ export interface SplitClientInteractionDeliveryControl {
   /** Observe eligibility add/remove. A UI invalidation notification, never a
    *  Host event subscription: it never answers and never creates a request. */
   subscribeEligibility(listener: () => void): () => void
+  /** SB-3: bind the Client-root archive fact; the root delivery refuses to
+   *  PRESENT a forwarded request for an archived/unknown Session. Rebinding
+   *  wakes every held admission. */
+  bindArchiveEligibility(
+    eligibility: (sessionId: string) => import('../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ): void
   /**
    * Bind the ONE committed-Session authority of the application hosting the
    * current surface revision. A replacement revision replaces the binding; the
@@ -383,6 +389,18 @@ export interface RemoteApplicationOverride {
    * disposal. The runner binds its committed current Session through this seam.
    */
   readonly sessionBrowserStatus?: import('../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /**
+   * Split-Client only (SB-3): the ONE Client-root archive/membership
+   * observation. Every surface revision borrows it; the Client root owns its
+   * lifetime and disposal, and it starts before the first guarded open.
+   */
+  readonly workspaceArchive?: import('./session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /**
+   * Split-Client only (SB-3): the ONE Client-local Session Browser view
+   * preference (archive filter). Every surface revision borrows it; it holds
+   * no Host fact and is never persisted.
+   */
+  readonly sessionBrowserView?: import('./command/session-browser-view-owner.ts').SessionBrowserViewOwner
   /** Split-Client only: the Client-root interaction delivery owner. */
   readonly interactionDelivery?: SplitClientInteractionDeliveryControl
   /**

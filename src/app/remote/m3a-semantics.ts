@@ -54,6 +54,10 @@ import { RemoteDeliveredFileReadPort } from '../../runtime/remote/deliverables-r
 import type { RemoteWorkspaceFilesNamespace } from '../../runtime/remote/deliverables-remote.ts'
 import type { SessionWorkspaceFactsPort } from '../../runtime/session-workspace-facts-port.ts'
 import {
+  RemoteSessionArchiveMutation,
+  type RemoteWorkspaceArchiveNamespaceLike,
+} from '../../runtime/remote/session-archive-mutation-remote.ts'
+import {
   RemoteSessionWorkspaceFacts,
   type RemoteSessionFactsRemotes,
   type RemoteSessionStatusEventsLike,
@@ -122,6 +126,9 @@ export interface RemoteM3ASemantics {
   /** The UI-neutral read-authority port (M5-U-A): passive Session activity
    *  facts and the official Workspace follow stream. Read-only. */
   readonly sessionWorkspaceFacts: SessionWorkspaceFactsPort
+  /** SB-3: the official generated Workspace archive/unarchive mutation over
+   *  the SAME authenticated Connection and generation. */
+  readonly sessionArchiveMutation: import('../../runtime/session-archive-mutation-port.ts').SessionArchiveMutationPort
   /** The Host Schedule management port (S5-PR4): the official generated
    *  `schedule` namespace over the SAME authenticated Connection. */
   readonly schedule: SchedulePort
@@ -150,6 +157,13 @@ export interface RemoteM3ASemanticsOptions {
   readonly surfaceRevision?: number
   /** SB-2: the root-lifetime status view, borrowed by this adapter. */
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** SB-3: the Client-root archive fact for the open admission (late-bound by
+   *  the Client composition; absent only in fixtures without an archive view). */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the ONE root observation change subscription for an unknown open. */
+  readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable. */
+  readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
 }
@@ -329,6 +343,10 @@ export function createRemoteM3ASemantics(
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
   })
   const presetCatalog = new RemotePresetCatalog(remote.agentPresets, generation)
+  const sessionArchiveMutation = new RemoteSessionArchiveMutation(
+    remote.workspace as unknown as RemoteWorkspaceArchiveNamespaceLike,
+    generation,
+  )
   const sessionWorkspaceFacts = new RemoteSessionWorkspaceFacts({
     sessions,
     remote: { session: remote.session, workspace: remote.workspace },
@@ -365,8 +383,11 @@ export function createRemoteM3ASemantics(
       generation,
       remote.workspace,
       remote.session,
+      options.archiveEligibility,
+      options.archiveSubscribe,
+      options.archiveTerminal,
     ),
-    subagent: new RemoteSubagentPort(remote.subagents),
+    subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility),
     catalog: {
       models: modelCatalog,
       presets: presetCatalog,
@@ -386,6 +407,7 @@ export function createRemoteM3ASemantics(
     // generated namespace and the official `workspace.follow` stream. Its
     // adapter lifetime owns only its own subscriptions and queued reads.
     sessionWorkspaceFacts,
+    sessionArchiveMutation,
     // S5-PR4: the official generated `schedule` namespace over the SAME
     // Client Remote and the SAME Connection generation; a missing namespace is
     // a truthful unavailable, never a Direct fallback.

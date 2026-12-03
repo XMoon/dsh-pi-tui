@@ -40,10 +40,12 @@ function port(
   services: Record<string, unknown>,
   agentFor?: (sessionId: string) => unknown,
   events: Array<string | RegisteredListener> = [],
+  archiveEligibility?: (sessionId: string) => import('../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility,
 ) {
   return new DirectInteractionPort(
     host(services, events),
     (agentFor ?? (() => undefined)) as never,
+    archiveEligibility,
   )
 }
 
@@ -65,7 +67,7 @@ test('questions.onRequest reports absent service', () => {
 test('questions.onRequest resolves the Session identity and NEVER leaks the Agent', async () => {
   const events: Array<string | RegisteredListener> = []
   const p = port({ userQuestions: {} }, undefined, events)
-  const seen: unknown[] = []
+  const seen: Array<import('../../src/runtime/interaction-port.ts').QuestionRequestView> = []
   p.questions.onRequest(async (request) => {
     seen.push(request)
     return { answers: [] }
@@ -78,13 +80,18 @@ test('questions.onRequest resolves the Session identity and NEVER leaks the Agen
     questions: [{ id: 'q1', question: 'Pick' }],
     signal,
   }, async () => ({ answers: [] }))
-  assert.deepEqual(seen, [{
+  const [request] = seen
+  assert.ok(request !== undefined)
+  assert.deepEqual({ ...request, commit: undefined }, {
     sessionId: 'session-a',
     callId: 'call-1',
     timed: true,
     questions: [{ id: 'q1', question: 'Pick' }],
     signal,
-  }])
+    commit: undefined,
+  })
+  assert.equal(request.commit?.commit(), true, 'a current Session admits the human commit')
+  assert.equal(request.commit?.commit(), true, 'the Direct capability is a read, not a one-shot latch')
 })
 
 test('questions.onRequest delegates an agentless request to the next answerer', async () => {
@@ -216,7 +223,7 @@ test('onApprovalRequest subscribes to the approval/request event', () => {
 })
 
 test('onApprovalRequest adapts the official ApprovalRequest onto the Session-identified, Agent-free Like shape', () => {
-  const received: Array<{ signal?: AbortSignal; callId?: string; sessionId?: string; toolName: string; reason?: string }> = []
+  const received: Array<{ signal?: AbortSignal; callId?: string; sessionId?: string; toolName: string; reason?: string; commit?: { commit(): boolean } }> = []
   const events: Array<string | RegisteredListener> = []
   const p = port({}, undefined, events)
   p.onApprovalRequest((req) => { received.push(req); return 'ok' })
@@ -227,8 +234,23 @@ test('onApprovalRequest adapts the official ApprovalRequest onto the Session-ide
   // Session IDENTITY it derived (B3 findings C/F6 — a published replacement
   // retires the presentation with it).
   handler({ agent: { session: { id: 'x' } }, toolName: 'bash', reason: 'r', callId: 'call-1', signal: undefined }, () => {})
-  assert.deepEqual(received, [{ toolName: 'bash', reason: 'r', callId: 'call-1', sessionId: 'x' }])
-  assert.equal('agent' in (received[0] as object), false, 'no same-process Agent crosses the port')
+  const [approval] = received
+  assert.ok(approval !== undefined)
+  assert.deepEqual({ ...approval, commit: undefined }, {
+    toolName: 'bash', reason: 'r', callId: 'call-1', sessionId: 'x', commit: undefined,
+  })
+  assert.equal(approval.commit?.commit(), true, 'a current Session admits the human allow/deny')
+  assert.equal('agent' in (approval as object), false, 'no same-process Agent crosses the port')
+})
+
+test('the Direct commit admission refuses an archived Session without touching the probe', () => {
+  const events: Array<string | RegisteredListener> = []
+  const p = port({ userQuestions: {} }, undefined, events, () => 'archived')
+  const seen: Array<import('../../src/runtime/interaction-port.ts').QuestionRequestView> = []
+  p.questions.onRequest(async (request) => { seen.push(request); return { answers: [] } })
+  const handler = events[1]! as RegisteredListener
+  handler({ agent: { session: { id: 'session-a' } }, questions: [{ id: 'q1', question: 'Pick' }] }, async () => ({ answers: [] }))
+  assert.equal(seen[0]?.commit?.commit(), false, 'an archived Session cannot latch a human answer')
 })
 
 test('the session-policy port resolves the session id to the live Agent internally and delegates (M6-1 F8)', async () => {

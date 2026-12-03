@@ -38,6 +38,7 @@ import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult, CommandDescriptor, CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { TransitionInProgressError } from './app/session/operation-barrier.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from './app/session/archive-admission.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './app/session/scope.ts'
 import type { WorkspaceNextIntentOwner } from './app/session/workspace-next-intent.ts'
 import type { SessionSwitchOutcome } from './app/session/runtime.ts'
@@ -299,7 +300,11 @@ export type PermissionPresetOutcome =
  * dispatched operation may already have applied to the previous owner.
  */
 export type PermissionPresetResult =
-  | { readonly ownership: 'refused' }
+  /** Nothing was dispatched. `reason` keeps the REAL pre-dispatch refusal:
+   *  `stale` is a moved scope; `archived`/`archive-unknown` are the Client's
+   *  archive admission (a proven archive is never reported as unknown and
+   *  vice versa). */
+  | { readonly ownership: 'refused'; readonly reason: 'stale' | 'archived' | 'archive-unknown' }
   | { readonly ownership: OperationOwnership; readonly outcome: PermissionPresetOutcome }
 
 /**
@@ -327,6 +332,16 @@ export interface TuiCommandRunner {  ctx: Context
   /** The Client-root read-only Session Browser status view, when the composition
    *  installed one. Never a second Session owner or a Host fact store. */
   readonly sessionBrowserStatus?: import('./runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** The Client-root archive/membership observation (SB-3). The Browser borrows
+   *  its snapshot; the writer/answer admission reads it as the ONE local
+   *  archive fact. Never a second registry or a Host write. */
+  readonly workspaceArchive?: import('./app/session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /** The Client-local Session Browser view preference (archive filter). */
+  readonly sessionBrowserView?: import('./app/command/session-browser-view-owner.ts').SessionBrowserViewOwner
+  /** The ONE archive/unarchive action owner (SB-3). It captures the painted
+   *  target, applies the current-Session content pre-check and dispatches the
+   *  ONE official mutation; absent = this composition cannot mutate. */
+  readonly sessionArchiveAction?: import('./app/command/session-archive-action.ts').SessionArchiveActionOwner
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation
@@ -2442,6 +2457,15 @@ export function registerTuiCommands(
           return { kind: 'error', text: message }
         }
       } catch (error) {
+        if (error instanceof SessionArchivedAdmissionError) {
+          // SB-3: nothing was written. Restore the exact invocation line and
+          // state the archive fact; no retry is scheduled.
+          const liveApp = app as TuiApp
+          const merged = mergeDraft(liveApp.getDraft(), line)
+          liveApp.setEditorText(merged)
+          recordCommandDraftDisposition(commandId, 'restored')
+          return { kind: 'error', text: sessionArchivedAdmissionNotice(error) }
+        }
         if (error instanceof TransitionInProgressError) {
           const liveApp = app as TuiApp
           const merged = mergeDraft(liveApp.getDraft(), line)

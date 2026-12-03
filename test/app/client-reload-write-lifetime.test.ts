@@ -86,7 +86,9 @@ function startHarness(): Harness {
   const scopeAuthority = createSessionScopeAuthority({
     current: () => {
       const subject = core.subject()
-      if (subject === undefined) throw new Error('fixture: the owner is not published')
+      if (subject === undefined) {
+        return { subject: undefined, sessionId: undefined, generation: core.generation() }
+      }
       return { sessionId: 'session-a', generation: core.generation(), subject }
     },
     isSubjectCurrent: (subject) => core.isSubjectCurrent(subject),
@@ -257,6 +259,49 @@ test('a submitted prompt keeps the Client write unsettled until its writer settl
     'the committed write releases the lifetime exactly once')
 })
 
+test('a submitted prompt whose exact Session clears during ensureSession restores the text instead of ending sessionless', async () => {
+  const harness = startShellHarness()
+  harness.armEnsureGate()
+  harness.controller.submit('legacy text')
+  await drainMicrotasks()
+  assert.equal(harness.writes.length, 0, 'the held create has not resolved yet')
+  harness.clearCurrentOwner()
+  harness.releaseEnsureGate()
+  await drainMicrotasks()
+  assert.equal(harness.writes.length, 0, 'the cleared exact Session never writes through a successor')
+  assert.equal(harness.draft(), 'legacy text', 'the stale restore returns the original text to the composer')
+  assert.ok(harness.notices.some(text => text.includes('session changed while waiting for submission')),
+    'the attempt takes the exact stale notice')
+})
+
+test('a submitted prompt cleared in the resolve-return gap still restores the text', async () => {
+  const harness = startShellHarness()
+  harness.armEnsureGate()
+  harness.controller.submit('legacy text')
+  await drainMicrotasks()
+  harness.clearAfterNextLiveAgentRead()
+  harness.releaseEnsureGate()
+  await drainMicrotasks()
+  assert.equal(harness.writes.length, 0, 'no write is dispatched after the final outer stale cut')
+  assert.equal(harness.draft(), 'legacy text', 'the outer cut restores the original text')
+  assert.ok(harness.notices.some(text => text.includes('session changed while waiting for submission')),
+    `the outer cut takes the stale notice (got: ${harness.notices.join(' | ')})`)
+})
+
+test('a shell gesture whose exact Session clears during ensureSession restores its line and never creates', async () => {
+  const harness = startShellHarness()
+  harness.armEnsureGate()
+  harness.controller.submit('!echo hi')
+  await drainMicrotasks()
+  harness.clearCurrentOwner()
+  harness.releaseEnsureGate()
+  await drainMicrotasks()
+  assert.equal(harness.executions, 0, 'a stale captured Session never executes the shell')
+  assert.equal(harness.draft(), '!echo hi', 'the stale restore returns the original shell line')
+  assert.ok(harness.notices.some(text => text.includes('session changed before running the shell command')),
+    `the shell takes the exact stale notice (got: ${harness.notices.join(' | ')})`)
+})
+
 test('a steered draft keeps the Client write unsettled until its writer settles', async () => {
   const harness = startHarness()
   harness.agent.status = 'running'
@@ -295,6 +340,15 @@ interface ShellHarness {
   finishShell(result: HostUserShellResult): void
   failShell(error: unknown): void
   readonly agent: AgentLike
+  /** The live composer draft (stale-restore witness). */
+  readonly draft: () => string
+  /** Every notice the controller/composer observed. */
+  readonly notices: string[]
+  /** Publish the sessionless state after the exact owner is cleared. */
+  clearCurrentOwner(): void
+  /** Clear the exact owner right after the next live-Agent read returns (the
+   *  resolveSession-return -> outer-continuation window). */
+  clearAfterNextLiveAgentRead(): void
   readonly card: () => { readonly result?: string; readonly status?: string } | undefined
   /** Every currently owned local card (identity-targeted removal witness). */
   readonly cards: () => { readonly args?: string; readonly result?: string; readonly status?: string; readonly submission?: { readonly kind: string; readonly reason: string } }[]
@@ -378,12 +432,29 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     },
   }
   const agent: AgentLike = { status: 'idle', session: { id: 'session-a' }, options: {}, cancel: () => {} }
+  let liveAgentValue: AgentLike | undefined = agent
+  let clearAfterLiveAgentRead = false
+  const readLiveAgent = (): AgentLike | undefined => {
+    const value = liveAgentValue
+    if (clearAfterLiveAgentRead) {
+      clearAfterLiveAgentRead = false
+      // Clear in the microtask AFTER this read returns but BEFORE the caller's
+      // `await resolveSession()` continuation: the final outer cut's window.
+      queueMicrotask(() => {
+        core.setCurrentOwner(undefined, undefined)
+        liveAgentValue = undefined
+      })
+    }
+    return value
+  }
   const core = createSessionOwnershipCore({ isSurfaceDisposed: () => false, resetForGeneration: () => {} })
   core.setCurrentOwner({} as never, 'session-a')
   const scopeAuthority = createSessionScopeAuthority({
     current: () => {
       const subject = core.subject()
-      if (subject === undefined) throw new Error('fixture: the owner is not published')
+      if (subject === undefined) {
+        return { subject: undefined, sessionId: undefined, generation: core.generation() }
+      }
       return { sessionId: 'session-a', generation: core.generation(), subject }
     },
     isSubjectCurrent: (subject) => core.isSubjectCurrent(subject),
@@ -486,7 +557,7 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     signal: new AbortController().signal,
     isCleanedUp: () => false,
     logError: () => {},
-    liveAgent: () => agent,
+    liveAgent: () => readLiveAgent(),
     ownership: {
       generation: () => core.generation(),
       captureSubject: () => core.subject(),
@@ -576,6 +647,8 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
       reject(error)
     },
     agent,
+    draft: () => draft,
+    notices,
     card: () => lastCard,
     cards: () => cards,
     queuePlacements: values => { queuedPlacements = [...values] },
@@ -588,6 +661,13 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
       releaseEnsure?.()
       releaseEnsure = undefined
       ensureGate = undefined
+    },
+    clearCurrentOwner: () => {
+      core.setCurrentOwner(undefined, undefined)
+      liveAgentValue = undefined
+    },
+    clearAfterNextLiveAgentRead: () => {
+      clearAfterLiveAgentRead = true
     },
     get executions() { return executions },
     ackReasons,

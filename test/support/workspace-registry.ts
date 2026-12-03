@@ -20,11 +20,17 @@ export interface FakeHostWorkspace {
   attachSession(sessionId: unknown): Promise<void>
 }
 
-/** The official Host registry subset the Direct lifecycle consumes. */
+/** The official Host registry subset the Direct lifecycle and the archive
+ *  facts/mutation adapters consume. The registry-global Session sets are
+ *  complete arrays, never increments. */
 export interface FakeHostWorkspaceRegistry {
   create(path: string): Promise<FakeHostWorkspace>
   get(id: string): FakeHostWorkspace | undefined
   list(): readonly FakeHostWorkspace[]
+  readonly archivedSessionIds: readonly string[]
+  readonly pinnedSessionIds: readonly string[]
+  archiveSession(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
+  unarchiveSession(sessionId: string): Promise<void>
 }
 
 /**
@@ -34,8 +40,16 @@ export interface FakeHostWorkspaceRegistry {
  */
 export function createFakeHostWorkspaceRegistry(options: {
   readonly canonical?: (path: string) => string
-} = {}): { registry: FakeHostWorkspaceRegistry; workspaces: FakeHostWorkspace[] } {
+} = {}): {
+  registry: FakeHostWorkspaceRegistry
+  workspaces: FakeHostWorkspace[]
+  /** The fake's live archive/pin sets (the registry owns them). */
+  archived: string[]
+  pinned: string[]
+} {
   const workspaces: FakeHostWorkspace[] = []
+  const archived: string[] = []
+  const pinned: string[] = []
   const make = (id: string, path: string): FakeHostWorkspace => ({
     id,
     path,
@@ -57,8 +71,23 @@ export function createFakeHostWorkspaceRegistry(options: {
     },
     get: (id) => workspaces.find(workspace => workspace.id === id),
     list: () => workspaces,
+    get archivedSessionIds() { return [...archived] },
+    get pinnedSessionIds() { return [...pinned] },
+    async archiveSession(sessionId, options) {
+      void options
+      const text = String(sessionId)
+      if (archived.includes(text)) return
+      archived.push(text)
+      const pinnedAt = pinned.indexOf(text)
+      if (pinnedAt !== -1) pinned.splice(pinnedAt, 1)
+    },
+    async unarchiveSession(sessionId) {
+      const text = String(sessionId)
+      const at = archived.indexOf(text)
+      if (at !== -1) archived.splice(at, 1)
+    },
   }
-  return { registry, workspaces }
+  return { registry, workspaces, archived, pinned }
 }
 
 /** Provide the fake under the official Cordis service key. */

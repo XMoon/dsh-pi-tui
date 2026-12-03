@@ -74,6 +74,24 @@ test('re-entering the gate from inside a transition is refused loudly', async ()
   await assert.rejects(nested, /re-entered/)
 })
 
+test('a notification microtask inside a transition enters the FIFO only through runOutside', async () => {
+  const gate = new SessionTransitionGate()
+  const order: string[] = []
+  let external: Promise<void> | undefined
+  const first = gate.run(async () => {
+    // The ownership core schedules its scope-invalidation listeners as a
+    // microtask. AsyncLocalStorage follows that microtask, so a listener runs
+    // with this transition's store and a direct `run` is the loud re-entry.
+    await new Promise<void>(resolve => { queueMicrotask(resolve) })
+    assert.throws(() => gate.run(async () => {}), /re-entered/u,
+      'the inherited transition context refuses a direct nested run')
+    external = gate.runOutside(() => gate.run(async () => { order.push('external') }))
+  })
+  await first
+  await external
+  assert.deepEqual(order, ['external'], 'the external clear enters the FIFO after the publishing transition')
+})
+
 test('busy reports whether a transition is in flight (across awaits)', async () => {
   const gate = new SessionTransitionGate()
   assert.equal(gate.busy, false)

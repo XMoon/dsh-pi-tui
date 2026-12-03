@@ -355,6 +355,15 @@ is the pointer equivalent of the same action.
     [surface-session.md](./surface-session.md#session-workspace). There is
     no bindable action for it, and `app.session.open` remains reserved and
     unbindable.
+15. **The Session Workspace's local chords are component logic, not
+    configurable action ids.** `Tab`/`Shift+Tab` cycle Workspace Folder titles,
+    and the exact unmodified `F2`/`F3`/`F4` open the read-only Inspector, the
+    same-lease Actions page and the Archived-sessions View page. The panel
+    consumes them before generic typing/search, and they never fire from the
+    search editor, Reader/Inspector pages, the inline path editor, a suspended
+    modal or an illegal selection. `SESSION_WORKSPACE_CHORDS` is the ONE source
+    for both their labels and handlers; a user remap does not apply to these
+    surface-local chords.
 
 ## User configuration
 

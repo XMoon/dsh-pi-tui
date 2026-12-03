@@ -35,10 +35,12 @@ import type {
   NavigationStopReceipt,
   SessionOwnerAccess,
   SessionOwnerRetirement,
+  SessionRetirementFailure,
   SessionRetirementReport,
 } from './owner-access.ts'
 import type { ForkSourcePin, SessionOwnershipCore } from './ownership-core.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from './archive-admission.ts'
 import type { SessionOwnerRef } from './subject.ts'
 import {
   runTransitionTo,
@@ -105,6 +107,8 @@ export interface SessionRuntimeSurface {
    * post-commit await.
    */
   withdrawReplacedPresentation(): void
+  /** Commit the empty sessionless presentation after a live->none publication. */
+  commitSessionlessPresentation?(): void
   /**
    * Bind the Split Client's ONE recall root to the owner this commit section is
    * publishing (or creating), together with the authenticated carrier identity.
@@ -126,9 +130,10 @@ export interface SessionRuntimeSurface {
    * owner's entries with them, and ADOPTS the sessionless pool's entries for
    * the first Session. State-only and synchronous: called INSIDE the commit
    * section, right after `setCurrentOwner`, before any post-commit await.
-   * @param owner - the published Session's id.
+   * @param owner - the published Session's id, or undefined when the archive
+   *   posture publishes live→none.
    */
-  beginInputHistoryScope(owner: string): void
+  beginInputHistoryScope(owner: string | undefined): void
   /**
    * Phase 3B / B3-B: physically close a mounted History editor-seat tenant whose
    * captured Session scope is no longer current. Called at the SAME synchronous
@@ -198,6 +203,12 @@ export interface SessionRuntimeDeps {
   readonly surface: SessionRuntimeSurface
   /** Synchronous scope-currentness read (the runner's scope authority). */
   isScopeCurrent(scope: SessionScope): boolean
+  /** The ONE Client-local archive fact for a write admission (SB-3): `current`
+   *  admits, `archived`/`unknown` refuse the new intent. It is read in the SAME
+   *  synchronous stack as the scope check and the barrier occupancy, and it is
+   *  never re-read after dispatch. The composition always supplies it; a
+   *  sessionless surface never reaches `withWriter`. */
+  archiveEligibility(sessionId: string): 'current' | 'archived' | 'unknown'
   /** ONE synchronous scope capture over the same authority (a navigation
    *  intent pins the owner/generation it is leaving BEFORE its first await). */
   captureScope(): SessionScope
@@ -272,6 +283,7 @@ export interface FirstSessionActivationAttempt {
  */
 export type SessionForkErrorReason =
   | 'navigation-changed-before-dispatch'
+  | 'archive-refused'
   | 'host-refused'
   | 'adoption-failed'
   | 'fork-failed'
@@ -329,6 +341,15 @@ export type SessionSwitchOutcome =
   | { readonly kind: 'indeterminate'; readonly message: string }
   | { readonly kind: 'cancelled' }
 
+/** SB-3 Remote archive detach: the terminal answer of ONE live→none attempt. */
+export type ArchiveDetachOutcome =
+  | { readonly kind: 'detached'; readonly sessionId: string }
+  /** The preconditions were not (or no longer) true; nothing was published. */
+  | { readonly kind: 'skipped'; readonly reason: 'unsupported' | 'no-owner' | 'not-current' | 'not-archived' | 'superseded' | 'disposed' }
+  /** The live→none publication committed but releasing its exact reference
+   *  reported contained failures. */
+  | { readonly kind: 'released-with-failures'; readonly sessionId: string; readonly failures: readonly SessionRetirementFailure[] }
+
 export interface SessionRuntime {
   /**
    * Run one scope-bound TUI writer. The admission is a NO-YIELD section:
@@ -360,6 +381,16 @@ export interface SessionRuntime {
    * a backend refusal/unknown carrier result keeps its typed settlement.
    */
   interrupt(scope: LiveSessionScope): Promise<WriteOutcome<undefined>>
+  /**
+   * SB-3 Remote archive detach: when the current owner's archive fact is
+   * `archived`, no unresolved local content remains and the admitted writers
+   * have settled, publish live→none through the SAME transition gate/barrier
+   * and the fixed ordinary-commit order. Only a `detach-client` backend may
+   * do this (Remote); Direct keeps its exact restricted owner and never calls
+   * it. The exact owner reference is released once AFTER the commit, never
+   * with a Host stop.
+   */
+  detachArchivedCurrent(targetSessionId: string): Promise<ArchiveDetachOutcome>
   /** Run one ordinary session transition/switch (plan §4A). */
   transitionTo<T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>>
   /**
@@ -463,6 +494,10 @@ export interface SessionRuntime {
     handle: SessionHandle | undefined,
     preMountQuiesce: (owner: SessionOwnerRef) => Promise<unknown> | undefined,
   ): Promise<unknown> | undefined
+  /** SB-3: retire ONE owner acquired by an open that will never be published
+   *  (the open operation's own archive cut refused it). Exactly one durable
+   *  release/retire through the ordinary retirement owner. */
+  releaseUnpublishedOwner(handle: SessionHandle): Promise<void>
   // retirement coordination (§4.1)
   retireOwnedSession(): Promise<SessionRetirementReport>
   preCancelOwnedSession(): void
@@ -480,6 +515,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    */
   const withWriter = <T>(scope: LiveSessionScope, task: () => Promise<T> | T): Promise<T> => {
     if (!deps.isScopeCurrent(scope)) return Promise.reject(new SessionScopeSupersededError())
+    // The archive fact is read in the SAME synchronous stack as the scope check
+    // and the barrier occupancy: a transition or an archive arriving right
+    // after this writer returns must wait for it, and a stale archive view
+    // refuses the intent BEFORE any dispatch.
+    const archive = deps.archiveEligibility(scope.sessionId)
+    if (archive !== 'current') {
+      return Promise.reject(new SessionArchivedAdmissionError(scope.sessionId, archive))
+    }
     return core.barrier.runWriter(scope.sessionId, async () => task())
   }
 
@@ -782,6 +825,34 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // the original operation still owns the captured scope/lifetime.
           const nextOwner = deps.owners.fromHandle(next as SessionHandle)
           if (nextOwner === undefined) throw new Error('transition published a handle without an owned Session generation')
+          // The FINAL synchronous target cut: the OPEN OPERATION's own
+          // archive currentness read (owned by the adapter that admitted it) is
+          // asked once, immediately before publication. A newer archived fact
+          // or a replaced transport refuses here; a never-published acquired
+          // owner is released exactly once.
+          const acquiredArchiveCurrent = (next as SessionHandle).archiveCurrent
+          if (steps.target.id !== undefined
+            && acquiredArchiveCurrent !== undefined
+            && !acquiredArchiveCurrent()) {
+            if (nextOwner !== oldOwner) {
+              // The backend's existing ownership policy on the EXACT resolved
+              // owner: Direct parks it for a later claim, Remote retires its
+              // registry entry exactly once. Never ordinary retirement on
+              // Direct.
+              preCommitRelease = releaseUnpublishedResolvedOwner(nextOwner).then(
+                () => {},
+                (error) => {
+                  deps.diag.error('archived target pre-commit release failed', {
+                    session: nextHandle.session.id,
+                    error: safeErrorMessage(error),
+                  })
+                },
+              )
+            }
+            throw new LifecycleError('unavailable', 'current',
+              `session "${steps.target.id}" is archived or its archive state is unknown; it was not opened`,
+              undefined, steps.target.id)
+          }
           if (actualId && !commitCurrent()) {
             if (nextOwner === oldOwner) {
               // `fromHandle` transferred the wrapper to the still-current
@@ -1185,9 +1256,28 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * generation. A refused or unproven stop keeps the CURRENT session live and
    * says why.
    */
+  /** SB-3: the archive admission of ONE navigation target. It runs BEFORE the
+   *  barrier's navigation stop, so a target the Client already proves
+   *  archived/unknown never stops the current owner. A `detach-client` backend
+   *  sends no Host stop and delegates an unknown view to the ONE lifecycle
+   *  open's bounded authoritative proof. */
+  const archiveNavigationRefusal = (targetSessionId: string): SessionSwitchOutcome | undefined => {
+    const state = deps.archiveEligibility(targetSessionId)
+    const refusesUnknown = deps.retirement.navigationKind !== 'detach-client'
+    if (state !== 'archived' && !(state === 'unknown' && refusesUnknown)) return undefined
+    deps.surface.settlePendingQueueRecalls(false)
+    return {
+      kind: 'failed',
+      message: state === 'archived'
+        ? `session "${targetSessionId}" is archived; unarchive it before opening`
+        : `session "${targetSessionId}" cannot be opened: the archive state is unknown`,
+    }
+  }
   const switchSessionOutcome = (sessionId: string, expectedScope?: SessionScope): Promise<SessionSwitchOutcome> => {
     /** The barrier half of this switch (the gate wrapper is added below). */
     const runLocked = (scope: SessionScope): Promise<SessionSwitchOutcome> => {
+      const refused = archiveNavigationRefusal(sessionId)
+      if (refused !== undefined) return Promise.resolve(refused)
       const intent: NavigationIntent = { scope, admission: { oldStopAccepted: false } }
       return runNavigationTransition(intent, async () => {
         try {
@@ -1283,6 +1373,16 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     let oldOwnerQuiesced = false
     try {
       if (deps.lifecycleSignal.aborted) return { kind: 'cancelled' }
+      // The SAME admission applies again at this later synchronous cut: a
+      // target archived between the pre-stop check and the body never reaches
+      // an open. A stop that was already legally accepted keeps its truthful
+      // phase note — the refusal never hides it.
+      const refusedNow = archiveNavigationRefusal(sessionId)
+      if (refusedNow !== undefined) {
+        return refusedNow.kind === 'failed'
+          ? { kind: 'failed', message: `${refusedNow.message}${stopNote(oldOwnerQuiesced)}` }
+          : refusedNow
+      }
       const result = await transitionTo({
         target: { id: sessionId },
         // The quiesce callback is the ONLY proof that the old Turn reached
@@ -1523,6 +1623,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           if (nextOwner === undefined) {
             throw new Error(`forked session "${handle.session.id}" has no owned Session generation after adoption open`)
           }
+          // SB-3: the adoption open's own final archive cut. The published
+          // child identity stays; this Client never acquires/publishes it.
+          if (commitHandle.archiveCurrent !== undefined && !commitHandle.archiveCurrent()) {
+            await releaseUnpublishedResolvedOwner(nextOwner)
+            return
+          }
           // Re-check the fence AFTER the await: the navigation (or the runner
           // lifecycle) may have moved while the adoption retain was in flight.
           // Release the NEW owner exactly once and keep OLD current; the child
@@ -1734,6 +1840,22 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         notificationNavigation: before,
       }
     }
+    // SB-3: a fork/rewind creates a NEW child Session — it is a new write
+    // intent, not a read-only view. Read the ONE root archive fact in the SAME
+    // synchronous stack as this identity admission and BEFORE claiming an
+    // epoch, pinning the source or dispatching the Host fork: an archived or
+    // unprovable source admits zero Host fork, child publication or owner
+    // mutation. The notification fence is the identity still current now (the
+    // claim's own epoch bump has not happened).
+    const sourceArchive = deps.archiveEligibility(sourceSessionId)
+    if (sourceArchive !== 'current') {
+      return {
+        kind: 'error' as const,
+        text: sessionArchivedAdmissionNotice(new SessionArchivedAdmissionError(sourceSessionId, sourceArchive)),
+        reason: 'archive-refused' as const,
+        notificationNavigation: before,
+      }
+    }
     const claimedEpoch = core.bumpNavigationEpoch()
     const expected: RewindNavigationIdentity = {
       sessionId: expectedSessionId,
@@ -1861,6 +1983,31 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * runner's `preMountQuiesce` hook is consulted only once an owner exists —
    * a sessionless (deferred) startup therefore gains no microtask yield here.
    */
+  /**
+   * SB-3: dispose of ONE resolved owner acquired by an open that will never be
+   * published, through the backend's EXISTING ownership policy: Direct parks
+   * the owner for a later claim (never a cancel/dispose of a not-yet-current
+   * owner), Remote runs its registry retirement (clear + release exactly once).
+   */
+  const releaseUnpublishedResolvedOwner = async (owner: SessionOwnerRef): Promise<void> => {
+    if (deps.retirement.navigationKind !== 'detach-client') {
+      deps.retirement.park(owner)
+      return
+    }
+    const report = await deps.retirement.retire(owner, 'transition')
+    for (const failure of report.failures) {
+      deps.diag.error('unpublished owner registry retirement failed', {
+        phase: failure.phase,
+        error: failure.error,
+      })
+    }
+  }
+  const releaseUnpublishedOwner = async (handle: SessionHandle): Promise<void> => {
+    const owner = deps.owners.fromHandle(handle)
+    if (owner === undefined) return
+    await releaseUnpublishedResolvedOwner(owner)
+  }
+
   const publishResumedOwner = (
     handle: SessionHandle | undefined,
     preMountQuiesce: (owner: SessionOwnerRef) => Promise<unknown> | undefined,
@@ -2942,10 +3089,207 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     creating = self
     return promise
   }
+  /**
+   * SB-3 live→none publication for an archived current owner (Remote only).
+   *
+   * The gate/barrier admission freezes a concurrent transition and drains the
+   * admitted writers. Every proof (exact owner, exact scope, archive fact and
+   * the caller's unresolved-content read) happens synchronously immediately
+   * before `runOrdinaryCommit`; there is no await between the last proof and
+   * the publication. The retirement release runs AFTER the commit and never
+   * waits for Host idle: `detach-client` releases this Client's exact
+   * reference only.
+   */
+  const detachArchivedCurrent = async (
+    targetSessionId: string,
+  ): Promise<ArchiveDetachOutcome> => {
+    if (deps.retirement.navigationKind !== 'detach-client') {
+      return { kind: 'skipped', reason: 'unsupported' }
+    }
+    if (deps.lifecycleSignal.aborted) return { kind: 'skipped', reason: 'superseded' }
+    // Capture the EXACT owner/scope/generation at enqueue time. The archive
+    // task for A must never re-target a later B that happens to be current
+    // when the gate admits it.
+    const capturedOwner = core.owner()
+    const capturedSessionId = core.currentSessionId()
+    const capturedGeneration = core.generation()
+    const capturedScope = deps.captureScope()
+    if (capturedOwner === undefined || capturedSessionId !== targetSessionId
+      || capturedScope.sessionId !== targetSessionId || !deps.isScopeCurrent(capturedScope)) {
+      return { kind: 'skipped', reason: 'not-current' }
+    }
+    let outcome: ArchiveDetachOutcome = { kind: 'skipped', reason: 'no-owner' }
+    let retiredOwner: SessionOwnerRef | undefined
+    let retiredSessionId: string | undefined
+    /** The synchronous none publication committed: from here the exact owner
+     *  release is an OBLIGATION that must survive any throwing renderer seam. */
+    let publicationCommitted = false
+    let commitError: unknown
+    let releaseReport: SessionRetirementReport | undefined
+    let releaseError: unknown
+    try {
+      await core.gate.run(async () => {
+      try {
+      // The CHEAP exact-capture cut at the gate head: a task that already lost
+      // its owner/generation must never freeze the barrier or wait on a newer
+      // owner's admitted writers.
+      if (core.owner() !== capturedOwner || core.currentSessionId() !== targetSessionId
+        || core.generation() !== capturedGeneration
+        || !deps.isScopeCurrent(capturedScope)) {
+        outcome = { kind: 'skipped', reason: 'superseded' }
+        return
+      }
+      await core.barrier.runTransition(async () => {
+      if (deps.surface.isSurfaceDisposed()) {
+        outcome = { kind: 'skipped', reason: 'disposed' }
+        return
+      }
+      const owner = core.owner()
+      const sessionId = core.currentSessionId()
+      if (owner === undefined || sessionId === undefined) {
+        outcome = { kind: 'skipped', reason: 'no-owner' }
+        return
+      }
+      if (owner !== capturedOwner || sessionId !== targetSessionId
+        || core.generation() !== capturedGeneration) {
+        outcome = { kind: 'skipped', reason: 'superseded' }
+        return
+      }
+      const scope = deps.captureScope()
+      if (scope.sessionId !== sessionId || !deps.isScopeCurrent(scope)
+        || !deps.isScopeCurrent(capturedScope)) {
+        outcome = { kind: 'skipped', reason: 'not-current' }
+        return
+      }
+      if (deps.archiveEligibility(sessionId) !== 'archived') {
+        outcome = { kind: 'skipped', reason: 'not-archived' }
+        return
+      }
+      // The commit point re-proves every captured fact in the SAME synchronous
+      // stack (no await after the barrier admission): a switch, a newer
+      // generation or a revoked archive fact refuses before any publication.
+      if (core.owner() !== owner
+        || core.currentSessionId() !== sessionId
+        || deps.captureScope().sessionId !== sessionId
+        || !deps.isScopeCurrent(scope)
+        || deps.archiveEligibility(sessionId) !== 'archived') {
+        outcome = { kind: 'skipped', reason: 'superseded' }
+        return
+      }
+      try {
+        runOrdinaryCommit({
+          isSurfaceDisposed: deps.surface.isSurfaceDisposed,
+          settlePendingQueueRecalls: deps.surface.settlePendingQueueRecalls,
+          settleLocalSubmitAck: deps.surface.settleLocalSubmitAck,
+          resetSubmitLatency: deps.surface.resetSubmitLatency,
+          bumpGeneration: core.bumpGeneration,
+          publishOwner: () => {
+            core.setCurrentOwner(undefined, undefined)
+            // The publication point IS the release obligation: record it
+            // before any renderer seam that may throw.
+            publicationCommitted = true
+            retiredOwner = owner
+            retiredSessionId = sessionId
+            deps.surface.dropOutgoingActiveDraft()
+            deps.surface.bindInputRecallScope(undefined)
+            deps.surface.beginInputHistoryScope(undefined)
+            deps.surface.retireStaleHistorySeat()
+            deps.surface.retireStaleModelPicker()
+            return undefined
+          },
+          setCompletionOwner: deps.surface.setCompletionOwner,
+        }, undefined)
+      } catch (error) {
+        // A PRE-publication seam leaves A exactly as it was. A POST-publication
+        // seam does not roll the committed none back: contain it, settle the
+        // recalls as committed (the splice is idempotent on the normal path),
+        // and keep the release obligation recorded above.
+        if (!publicationCommitted) throw error
+        commitError = error
+        deps.surface.settlePendingQueueRecalls(true)
+        deps.diag.error('archive detach commit seam failed after publication', {
+          session: sessionId,
+          error: safeErrorMessage(error),
+        })
+      }
+      if (!publicationCommitted) return
+      // The publication is synchronous and committed; withdrawing the
+      // presentation and committing the empty sessionless projection stay in
+      // the same state-only section. Each failure is contained: the none
+      // publication already stands and the exact release below still runs.
+      try {
+        deps.surface.withdrawReplacedPresentation()
+      } catch (error) {
+        commitError ??= error
+        deps.diag.error('archive detach presentation withdrawal failed after publication', {
+          session: sessionId,
+          error: safeErrorMessage(error),
+        })
+      }
+      try {
+        deps.surface.commitSessionlessPresentation?.()
+      } catch (error) {
+        commitError ??= error
+        deps.diag.error('archive detach sessionless presentation failed after publication', {
+          session: sessionId,
+          error: safeErrorMessage(error),
+        })
+      }
+      outcome = { kind: 'detached', sessionId }
+      })
+      } finally {
+        // The transaction-finally owns the ordinary recall settlement and the
+        // exact A release, INSIDE the same gate workflow: a queued transition
+        // never starts between the none commit and its reference release.
+        if (!publicationCommitted) deps.surface.settlePendingQueueRecalls(false)
+        if (publicationCommitted && retiredOwner !== undefined && retiredSessionId !== undefined) {
+          try {
+            releaseReport = await deps.retirement.retire(retiredOwner, 'transition')
+          } catch (error) {
+            releaseError = error
+          }
+        }
+      }
+      })
+    } catch (error) {
+      // A pre-publication/superseded exit (or a throwing gate/barrier seam):
+      // keep the original failure. The finally above already settled recalls
+      // aborted and released nothing.
+      commitError = error
+    }
+    if (!publicationCommitted) {
+      if (commitError !== undefined) throw commitError
+      return outcome
+    }
+    // The exact owner release was joined in the gate finally above. Report a
+    // commit failure and the release outcome together; never roll none back.
+    if (commitError !== undefined) {
+      for (const failure of releaseReport?.failures ?? []) {
+        deps.diag.error('archived Session reference release failed (none committed)', {
+          session: retiredSessionId,
+          phase: failure.phase,
+          error: failure.error,
+        })
+      }
+      if (releaseError !== undefined) {
+        deps.diag.error('archived Session reference release threw (none committed)', {
+          session: retiredSessionId,
+          error: safeErrorMessage(releaseError),
+        })
+      }
+      throw commitError
+    }
+    if (releaseError !== undefined) throw releaseError
+    if (retiredSessionId === undefined) throw new Error('archive detach committed none without a captured owner')
+    if (releaseReport === undefined || releaseReport.failures.length === 0) return outcome
+    return { kind: 'released-with-failures', sessionId: retiredSessionId, failures: releaseReport.failures }
+  }
+
   return {
     withWriter,
     withControl,
     interrupt,
+    detachArchivedCurrent,
     withNavigation,
     transitionTo,
     switchSession,
@@ -2973,6 +3317,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     awaitWorkspacePreflight,
     isAutoWorkspaceCurrent: autoWorkspaceEvidenceCurrent,
     publishResumedOwner,
+    releaseUnpublishedOwner,
     retireOwnedSession,
     preCancelOwnedSession,
   }

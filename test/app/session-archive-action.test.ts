@@ -1,0 +1,387 @@
+/**
+ * SB-3: the Session Browser archive action owner.
+ *
+ * One gesture, one dispatch. These cases prove the frozen target admission
+ * (view revision + proven archive state), the current-A unresolved-content
+ * pre-check, the single confirmed Stop-and-Archive path, the operation-scoped
+ * notices, and that a stale or unprovable target dispatches nothing.
+ *
+ * @module @xmoon76/dsh-pi-tui/session-archive-action.test
+ */
+
+import assert from 'node:assert/strict'
+import test, { afterEach } from 'node:test'
+import {
+  SESSION_ARCHIVED_NOTICE,
+  SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE,
+  SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
+  SESSION_ARCHIVE_STOP_REQUESTED_NOTICE,
+  SESSION_ARCHIVE_UNKNOWN_NOTICE,
+  SESSION_ARCHIVE_UNAVAILABLE_NOTICE,
+  SESSION_UNARCHIVED_NOTICE,
+  SessionArchiveActionOwner,
+} from '../../src/app/command/session-archive-action.ts'
+import type { SessionArchiveMutationPort, SessionArchiveMutationResult } from '../../src/runtime/session-archive-mutation-port.ts'
+import { SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE } from '../../src/app/command/session-archive-action.ts'
+import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
+import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import type {
+  SessionWorkspaceFactsPort,
+  WorkspaceFactsFrame,
+  WorkspaceFactsHandle,
+} from '../../src/runtime/session-workspace-facts-port.ts'
+
+const TARGET = 'session-archive-target'
+const CURRENT = 'session-current'
+const cleanups: Array<() => void> = []
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup()
+})
+
+interface Scripted {
+  readonly port: SessionWorkspaceFactsPort
+  readonly handle: () => WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void }
+}
+
+/** The root observation needs ONE follow; the archive view it publishes is
+ *  driven explicitly by each case. */
+function scriptedFacts(): Scripted {
+  const queue: WorkspaceFactsFrame[] = []
+  let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
+  let ended = false
+  let disposed = false
+  const end = (): void => {
+    if (ended) return
+    ended = true
+    queue.length = 0
+    const resolve = resolveNext
+    resolveNext = undefined
+    resolve?.({ done: true, value: undefined })
+  }
+  const handle: WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void } = {
+    push: (frame) => {
+      if (ended) return
+      const resolve = resolveNext
+      if (resolve !== undefined) {
+        // A waiting consumer receives this frame exactly once; it must not
+        // also remain queued for the next iterator turn.
+        resolveNext = undefined
+        resolve({ done: false, value: frame })
+        return
+      }
+      queue.push(frame)
+    },
+    isCurrent: () => !ended && !disposed,
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      end()
+    },
+    async *[Symbol.asyncIterator](): AsyncIterator<WorkspaceFactsFrame> {
+      while (!ended) {
+        const queued = queue.shift()
+        if (queued !== undefined) {
+          yield queued
+          continue
+        }
+        const next = await new Promise<IteratorResult<WorkspaceFactsFrame>>((resolve) => { resolveNext = resolve })
+        if (ended || next.done === true) return
+        yield next.value
+      }
+    },
+  }
+  return {
+    handle: () => handle,
+    port: {
+      readActivity: async () => [],
+      observeActivity: () => ({
+        setRoster: () => {},
+        getSnapshot: () => ({ rosterRevision: 0, revision: 0, facts: [] }),
+        subscribe: () => () => {},
+        dispose: () => {},
+      }),
+      followWorkspaces: () => handle,
+    },
+  }
+}
+
+interface Harness {
+  readonly owner: SessionArchiveActionOwner
+  readonly observation: WorkspaceArchiveObservation
+  readonly calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }>
+  readonly revision: () => number
+  readonly publish: (archive: readonly string[]) => Promise<void>
+}
+
+function harness(options: {
+  readonly mutation?: SessionArchiveMutationPort
+  readonly unresolved?: (sessionId: string) => boolean
+  readonly current?: () => string | undefined
+} = {}): Harness {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  let pending: Array<() => void> = []
+  observation.subscribe(() => {
+    const release = pending
+    pending = []
+    for (const resolve of release) resolve()
+  })
+  observation.start()
+  cleanups.push(() => {
+    controller.abort()
+    observation.dispose()
+    diag.dispose()
+  })
+  const calls: Harness['calls'] = []
+  const mutation: SessionArchiveMutationPort | undefined = options.mutation ?? {
+    archiveCurrentSupported: true,
+    archive: async (sessionId, archiveOptions) => {
+      calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
+      return { kind: 'archived', stopRequested: archiveOptions?.stopActivity === true }
+    },
+    unarchive: async (sessionId) => {
+      calls.push({ op: 'unarchive', sessionId, stopActivity: false })
+      return { kind: 'unarchived' }
+    },
+  }
+  const owner = new SessionArchiveActionOwner({
+    mutation: options.mutation ?? mutation,
+    observation,
+    hasUnresolvedContent: options.unresolved ?? (() => false),
+    currentSessionId: options.current ?? (() => CURRENT),
+    diag,
+  })
+  const publish = async (archived: readonly string[]): Promise<void> => {
+    const changed = new Promise<void>(resolve => { pending.push(resolve) })
+    facts.handle().push({
+      type: 'baseline',
+      items: [{ workspaceId: 'ws-a', path: '/ws', title: 'A', sessionIds: [TARGET, CURRENT] }],
+      archivedSessionIds: archived,
+      pinnedSessionIds: [],
+    })
+    await changed
+  }
+  return {
+    owner,
+    observation,
+    calls,
+    revision: () => observation.revision(),
+    publish,
+  }
+}
+
+test('one normal archive dispatches once and reports the plain notice', async () => {
+  const h = harness()
+  await h.publish([])
+  const outcome = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(outcome, { kind: 'archived', stopRequested: false, notice: SESSION_ARCHIVED_NOTICE })
+  assert.deepEqual(h.calls, [{ op: 'archive', sessionId: TARGET, stopActivity: false }])
+})
+
+test('the current Session with unresolved content is blocked before any dispatch', async () => {
+  const h = harness({ unresolved: sessionId => sessionId === CURRENT })
+  await h.publish([])
+  const outcome = await h.owner.archive({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.deepEqual(outcome, { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE })
+  assert.deepEqual(h.calls, [], 'the draft pre-check dispatches nothing')
+})
+
+test('a non-current target keeps its archive right even when the current Session has a draft', async () => {
+  const h = harness({ unresolved: () => true })
+  await h.publish([])
+  const outcome = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.equal(outcome.kind, 'archived')
+  assert.equal(h.calls.length, 1)
+})
+
+test('Direct refuses the actual current archive and stop; a sibling still archives and Unarchive stays free', async () => {
+  const calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }> = []
+  const directMutation: SessionArchiveMutationPort = {
+    archiveCurrentSupported: false,
+    archive: async (sessionId, archiveOptions): Promise<SessionArchiveMutationResult> => {
+      calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
+      return { kind: 'archived', stopRequested: archiveOptions?.stopActivity === true }
+    },
+    unarchive: async (sessionId): Promise<SessionArchiveMutationResult> => {
+      calls.push({ op: 'unarchive', sessionId, stopActivity: false })
+      return { kind: 'unarchived' }
+    },
+  }
+  const h = harness({ mutation: directMutation, current: () => CURRENT })
+  await h.publish([])
+  const archive = await h.owner.archive({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.deepEqual(archive, { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE })
+  const stop = await h.owner.confirmStop({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.deepEqual(stop, { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE })
+  assert.deepEqual(calls, [], 'Direct current archive and its confirmed stop write nothing')
+
+  const sibling = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.equal(sibling.kind, 'archived', 'a non-current sibling keeps its archive right')
+  assert.deepEqual(calls, [{ op: 'archive', sessionId: TARGET, stopActivity: false }])
+
+  await h.publish([CURRENT])
+  const unarchive = await h.owner.unarchive({ sessionId: CURRENT, viewRevision: h.revision() })
+  assert.equal(unarchive.kind, 'unarchived', 'Unarchive is not restricted by the Direct current capability')
+  assert.deepEqual(calls.at(-1), { op: 'unarchive', sessionId: CURRENT, stopActivity: false })
+})
+
+test('a stale painted revision and an unprovable archive view dispatch nothing', async () => {
+  const h = harness()
+  await h.publish([])
+  const paintedRevision = h.revision()
+  await h.publish([]) // a newer accepted view invalidates the painted frame
+  assert.deepEqual(await h.owner.archive({ sessionId: TARGET, viewRevision: paintedRevision }), { kind: 'stale' })
+
+  const unknown = harness()
+  const outcome = await unknown.owner.archive({ sessionId: TARGET, viewRevision: unknown.revision() })
+  assert.deepEqual(outcome, { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE })
+  assert.deepEqual(unknown.calls, [])
+})
+
+test('a typed active refusal offers the confirmation and the confirmed call is ONE stop dispatch', async () => {
+  const dispatches: Array<{ readonly sessionId: string; readonly stopActivity: boolean }> = []
+  const h = harness({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async (sessionId, archiveOptions) => {
+        dispatches.push({ sessionId, stopActivity: archiveOptions?.stopActivity === true })
+        return archiveOptions?.stopActivity === true
+          ? { kind: 'archived' as const, stopRequested: true }
+          : { kind: 'active-refusal' as const, activity: [{ kind: 'turn' }] }
+      },
+      unarchive: async () => ({ kind: 'unarchived' as const }),
+    },
+  })
+  await h.publish([])
+  const first = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(first, { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
+  assert.deepEqual(dispatches, [{ sessionId: TARGET, stopActivity: false }],
+    'the typed active refusal is the result of exactly ONE normal (no-stop) request')
+  // Cancel/back is a ZERO-dispatch path: no confirmation reaches the mutation
+  // owner. A stale painted target is the same proof at the admission layer.
+  const paintedRevision = h.revision()
+  await h.publish([]) // a dismissed confirmation: the painted frame is superseded
+  assert.deepEqual(
+    await h.owner.confirmStop({ sessionId: TARGET, viewRevision: paintedRevision }),
+    { kind: 'stale' },
+  )
+  assert.deepEqual(dispatches, [{ sessionId: TARGET, stopActivity: false }],
+    'a cancelled/stale confirmation dispatches zero additional stop')
+  const confirmed = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(confirmed, {
+    kind: 'archived',
+    stopRequested: true,
+    notice: SESSION_ARCHIVE_STOP_REQUESTED_NOTICE,
+  })
+  assert.deepEqual(dispatches, [
+    { sessionId: TARGET, stopActivity: false },
+    { sessionId: TARGET, stopActivity: true },
+  ], 'the explicit confirmation is exactly ONE stopActivity dispatch, and the ACK notice never claims "stopped"')
+})
+
+test('unarchive requires a proven archived target and reports the unarchive notice', async () => {
+  const h = harness()
+  await h.publish([])
+  assert.deepEqual(await h.owner.unarchive({ sessionId: TARGET, viewRevision: h.revision() }), { kind: 'stale' })
+  await h.publish([TARGET])
+  const outcome = await h.owner.unarchive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(outcome, { kind: 'unarchived', notice: SESSION_UNARCHIVED_NOTICE })
+  assert.deepEqual(h.calls, [{ op: 'unarchive', sessionId: TARGET, stopActivity: false }])
+})
+
+test('refused and indeterminate settlements keep operation-scoped truthful notices', async () => {
+  const refused = harness({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
+      unarchive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
+    },
+  })
+  await refused.publish([])
+  assert.deepEqual(await refused.owner.archive({ sessionId: TARGET, viewRevision: refused.revision() }), {
+    kind: 'refused',
+    notice: 'Not archived · gone',
+  })
+
+  const unarchiveRefused = harness({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async () => ({ kind: 'archived' as const, stopRequested: false }),
+      unarchive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
+    },
+  })
+  await unarchiveRefused.publish([TARGET])
+  assert.deepEqual(await unarchiveRefused.owner.unarchive({ sessionId: TARGET, viewRevision: unarchiveRefused.revision() }), {
+    kind: 'refused',
+    notice: 'Not unarchived · gone',
+  })
+
+  const unknown = harness({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async () => ({ kind: 'indeterminate' as const, message: 'transport lost' }),
+      unarchive: async () => ({ kind: 'indeterminate' as const, message: 'transport lost' }),
+    },
+  })
+  await unknown.publish([])
+  assert.deepEqual(await unknown.owner.archive({ sessionId: TARGET, viewRevision: unknown.revision() }), {
+    kind: 'indeterminate',
+    notice: SESSION_ARCHIVE_UNKNOWN_NOTICE,
+  })
+})
+
+test('an absent mutation capability stays unavailable instead of faking a result', async () => {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  observation.start()
+  cleanups.push(() => { controller.abort(); observation.dispose(); diag.dispose() })
+  const owner = new SessionArchiveActionOwner({
+    mutation: undefined,
+    observation,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => CURRENT,
+    diag,
+  })
+  assert.deepEqual(await owner.archive({ sessionId: TARGET, viewRevision: 0 }), {
+    kind: 'unavailable',
+    notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE,
+  })
+  assert.equal((await owner.unarchive({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
+})
+
+test('the confirmed stop re-reads the exact current target and unresolved content before dispatch', async () => {
+  let unresolved = false
+  let stopDispatches = 0
+  const h = harness({
+    current: () => TARGET,
+    unresolved: sessionId => sessionId === TARGET && unresolved,
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async (_sessionId, archiveOptions) => {
+        if (archiveOptions?.stopActivity !== true) {
+          return { kind: 'active-refusal' as const, activity: [{ kind: 'turn' }] }
+        }
+        stopDispatches += 1
+        return { kind: 'archived' as const, stopRequested: true }
+      },
+      unarchive: async () => ({ kind: 'unarchived' as const }),
+    },
+  })
+  await h.publish([])
+  const first = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(first, { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
+
+  unresolved = true
+  const refused = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(refused, { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE })
+  assert.equal(stopDispatches, 0, 'a late draft refuses the confirm with zero stop dispatch')
+
+  unresolved = false
+  const confirmed = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.equal(confirmed.kind, 'archived')
+  assert.equal(stopDispatches, 1, 'the cleared target dispatches the ONE explicit stop')
+})

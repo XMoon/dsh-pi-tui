@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  allContinueCandidatesArchived,
   canonicalFullSessionId,
   chooseContinueSession,
   chooseListedSession,
@@ -102,6 +103,19 @@ test('-c takes the FIRST roster row in the confirmed Workspace membership', () =
   assert.equal(chooseContinueSession(listed, ['s-old', 's-new']), 's-new',
     'the official roster order is kept; a workspace-foreign newest row is never chosen')
   assert.equal(chooseContinueSession(listed, ['s-old']), 's-old')
+})
+
+test('-c never chooses an archived member and all-archived is a distinct fact', () => {
+  const listed = rows('s-new', 's-old', 's-foreign')
+  assert.equal(chooseContinueSession(listed, ['s-new', 's-old'], ['s-new']), 's-old',
+    'an archived newest member is skipped for the next eligible member')
+  assert.equal(chooseContinueSession(listed, ['s-new'], ['s-new']), undefined,
+    'an all-archived membership has no continue target')
+  assert.equal(allContinueCandidatesArchived(listed, ['s-new'], ['s-new']), true)
+  assert.equal(allContinueCandidatesArchived(listed, ['s-new', 's-old'], ['s-new']), false)
+  assert.equal(allContinueCandidatesArchived(listed, [], ['s-foreign']), false,
+    'no member candidate (a foreign row) never claims "all archived"')
+  assert.equal(allContinueCandidatesArchived([], ['s-new'], ['s-new']), false)
 })
 
 test('-c never chooses a subagent child or a non-member', () => {

@@ -20,6 +20,7 @@ import type {
 } from '../../src/app/command/session-browser-presentation.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { RemoteSessionReader } from '../../src/runtime/remote/session-reader-remote.ts'
 import { RemoteSessionWorkspaceFacts } from '../../src/runtime/remote/session-workspace-facts-remote.ts'
 import { createRemoteApplicationHostFixture, testLifecycle } from '../support/remote-application-fixture.ts'
@@ -83,6 +84,19 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
   const presentation = new ProbePresentation()
   const diag = createDiag({ stderrLevel: 'off' })
   t.after(() => { diag.dispose() })
+  // SB-3: the ONE Client-root archive/membership observation. The Browser
+  // borrows it instead of opening a per-open follow.
+  const archiveController = new AbortController()
+  const workspaceArchive = new WorkspaceArchiveObservation({
+    facts,
+    signal: archiveController.signal,
+    diag,
+  })
+  workspaceArchive.start()
+  t.after(() => {
+    archiveController.abort()
+    workspaceArchive.dispose()
+  })
   const owner = createSessionBrowserReadOwner({
     reader,
     presentation,
@@ -93,6 +107,7 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
     diag,
     sessionId: () => CURRENT,
     sessionWorkspaceFacts: facts,
+    workspaceArchive,
   })
   t.after(() => { owner.dispose() })
   owner.open()

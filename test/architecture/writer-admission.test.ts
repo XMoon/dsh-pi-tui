@@ -58,7 +58,7 @@ function bind(isScopeCurrent: (scope: LiveSessionScope) => boolean) {
   const barrier = new SessionOperationBarrier()
   const runtime = bindSessionRuntime(
     { barrier } as unknown as SessionOwnershipCore,
-    { isScopeCurrent } as unknown as SessionRuntimeDeps,
+    { isScopeCurrent, archiveEligibility: () => 'current' } as unknown as SessionRuntimeDeps,
   )
   return { runtime, barrier }
 }

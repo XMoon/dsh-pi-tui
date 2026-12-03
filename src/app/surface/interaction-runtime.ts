@@ -82,6 +82,8 @@ export interface InteractionRuntimeOptions {
    * is forwarded to the app exactly as before this slice.
    */
   readonly isAdmissibleSession: (sessionId: string) => boolean
+  /** SB-3: the Client-root archive fact for the continued late answer. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** The surface coalesced repaint (the controller asks for it after a mutation). */
   readonly schedulePaint: () => void
   /** The attached Task Center's diagnostics channel (late-bound: the Task Center
@@ -494,7 +496,9 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
             ? Promise.resolve<ApprovalOutcome>('cancelled')
             : waitForLifetime(lifetime, release)
         }
-        if (sessionId !== undefined) liveApprovals.set(lifetime, { sessionId, retire })
+        if (sessionId !== undefined) {
+          liveApprovals.set(lifetime, { sessionId, retire })
+        }
         // TSP-7 PR-B (F4): the presented facts are read AFTER the presenter
         // call takes (or queues) the seat — a FIFO-queued approval behind a
         // Question is alive but NOT presented, so the phase stays with the
@@ -506,6 +510,7 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
           signal: lifetime,
           ...args === undefined ? {} : { arguments: args },
           ...args !== undefined && req.toolName === 'bash' && deps.dangerCommand(args) ? { danger: true } : {},
+          ...(req.commit === undefined ? {} : { commit: req.commit }),
         }, true)
         // The synchronous admission already ran (TSP: enqueue→activate→render);
         // publish the post-admission truth. A presenter that defers its mount
@@ -555,6 +560,7 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
         repaint: () => options.schedulePaint(),
         currentSessionId: () => options.currentSessionId(),
         isAdmissibleSession: sessionId => options.isAdmissibleSession(sessionId),
+        archiveEligibility: sessionId => options.archiveEligibility?.(sessionId) ?? 'current',
         diag: options.diag(),
       })
       controller.attach()

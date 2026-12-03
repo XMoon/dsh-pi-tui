@@ -21,6 +21,7 @@ import { parseGitAttributionMode } from '../../domain/communication/git-attribut
 import { parseNotificationMethod, parseNotificationMode } from '../../domain/notification/settings.ts'
 import { parseTerminalProgressMode } from '../../domain/terminal-progress/settings.ts'
 import { localShellSandboxPreferenceOf } from '../../app/submission/shell-context.ts'
+import { SESSION_ARCHIVED_NOTICE, SESSION_ARCHIVE_UNKNOWN_NOTICE } from '../../app/session/archive-admission.ts'
 import { WHEEL_SCROLL_LINE_VALUES, wheelScrollLinesOf } from '../../domain/display/wheel-scroll.ts'
 import { iconStyleOf } from '../../domain/display/icons.ts'
 import { parseUserKeybindings } from '../keybindings/config.ts'
@@ -3386,6 +3387,14 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       }
     }
     if (result.outcome.kind === 'refused') {
+      // The refusal carries the REAL pre-dispatch reason: an unprovable archive
+      // is never displayed as a proven archive.
+      if (result.outcome.reason === 'archived') {
+        return { outcome: 'not-saved', reason: SESSION_ARCHIVED_NOTICE }
+      }
+      if (result.outcome.reason === 'archive-unknown') {
+        return { outcome: 'not-saved', reason: SESSION_ARCHIVE_UNKNOWN_NOTICE }
+      }
       return { outcome: 'not-saved', reason: `the Host refused the approval policy write (${result.outcome.reason})` }
     }
     if (result.outcome.kind === 'unconfirmed') {

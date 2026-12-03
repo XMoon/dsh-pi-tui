@@ -74,12 +74,17 @@ function classifyInterruptFailure(error: unknown): SubagentInterruptOutcome {
 /** The Direct backend's subagent port. */
 export class DirectSubagentPort implements SubagentPort {
   private readonly ctx: HostContextLike
+  private readonly archiveEligibility: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
   /** Canonicalization is async, so serialize calls per parent/child target
    * before the official prompt admission can observe them. */
   private readonly promptTails = new Map<string, Promise<void>>()
 
-  constructor(ctx: HostContextLike) {
+  constructor(
+    ctx: HostContextLike,
+    archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ) {
     this.ctx = ctx
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
   }
 
   prompt(
@@ -107,6 +112,7 @@ export class DirectSubagentPort implements SubagentPort {
           // call (a retry that represents a NEW submit mints a new id).
           mintRequestId: () => randomUUID(),
           canonicalizeText: context.canonicalizeText,
+          archiveEligibility: this.archiveEligibility,
           // The Client-local zone of THIS follow-up, sampled by the caller at
           // delivery time (the official request-field semantics).
           clientTimeZone: context.clientTimeZone,
@@ -174,6 +180,8 @@ export interface SubagentViewerSubmitDeps {
    * `clientTimeZone` request field). Called once, after the async
    * canonicalization and cancellation checks, immediately before dispatch. */
   clientTimeZone(): string
+  /** SB-3: the Client-root archive fact for the real child/ancestor chain. */
+  archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
 }
 
 /**
@@ -230,6 +238,19 @@ export async function submitSubagentPrompt(
       }
     }
     if (signal.aborted) return { kind: 'rejected', reason: { kind: 'cancelled' } }
+    // SB-3: the viewer admits only a depth-1 interactive DIRECT child
+    // (depth>1 is `readonly-nested`), so the child and its immediate parent
+    // are the COMPLETE reachable human-prompt chain from the root owner. Both
+    // must be archive-eligible before the child inbox accepts anything. A
+    // proven refusal is a known non-dispatch (the draft restores).
+    const childArchive = deps.archiveEligibility?.(request.childSessionId) ?? 'current'
+    const parentArchive = deps.archiveEligibility?.(request.parentSessionId) ?? 'current'
+    const blockingArchive = childArchive !== 'current' ? childArchive : parentArchive
+    if (blockingArchive !== 'current') {
+      // Carry the REAL blocking reason: an unprovable state must not be
+      // reported as a proven archive.
+      return { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } }
+    }
     // 3. Sample the Client-local request zone ONCE for this follow-up: after
     //    the async canonicalization and the cancellation check, immediately
     //    before the dispatch. A throw here is still a known non-dispatch

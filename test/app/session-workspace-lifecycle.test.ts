@@ -22,6 +22,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createSessionCommands } from '../../src/tui/commands/sessions.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 import { TuiApp, type EditorWorkspaceEntryControl, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
@@ -65,8 +66,12 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 const { started, disposeAll } = createAppLifecycleGuard<TuiApp>()
+/** The Client-root archive observations created by each harness. They own the
+ *  ONE process-lifetime follow, so the suite releases them explicitly. */
+const archiveCleanups: Array<() => void> = []
 afterEach(() => {
   disposeAll()
+  for (const cleanup of archiveCleanups.splice(0)) cleanup()
 })
 
 const CURRENT = 'session-current-session'
@@ -101,13 +106,19 @@ class ControlledFactsHandle implements WorkspaceFactsHandle {
 
   push(frame: WorkspaceFactsFrame): void {
     if (this.done || this.signal?.aborted === true) return
+    // The producer stamps the PHYSICAL attempt generation at the yield; the
+    // scripted handle models that with its current attempt identity (a
+    // replacement attempt is set by the case before its fresh baseline).
+    const stamped = frame.transportGeneration === undefined && frame.type !== 'invalidated'
+      ? { ...frame, transportGeneration: this.attempted }
+      : frame
     const resolve = this.resolveNext
     if (resolve !== undefined) {
       this.resolveNext = undefined
-      resolve({ done: false, value: frame })
+      resolve({ done: false, value: stamped })
       return
     }
-    this.queue.push(frame)
+    this.queue.push(stamped)
   }
 
   /** The official stream ENDS normally (no error): the membership proof is
@@ -418,6 +429,9 @@ function harness(options: {
    *  the Direct/TSP composition. */
   readonly eligibility?: () => readonly SessionBrowserAnswerEligibility[]
   readonly initialFacts?: readonly SessionActivityFact[]
+  /** Start the Client-root archive observation while the Connection has no
+   *  generation (the rebind cases then notify a real one). */
+  readonly disconnectedArchive?: boolean
   /** Replace the one projection batch reader (the default resolves titles). */
   readonly projection?: () => Promise<Map<string, { readonly title?: string; readonly preset?: string }>>
   /** The real `/sessions` registration's own availability fact (E-L9). */
@@ -491,6 +505,20 @@ function harness(options: {
   app.start()
   started.add(app)
   const facts = factsSource(options.initialFacts ?? [], options.inspector === true)
+  // The Client-root archive/membership observation: the Browser borrows it and
+  // never opens a per-open follow (SB-3). It lives for this harness only.
+  const archiveController = new AbortController()
+  if (options.disconnectedArchive === true) facts.requireGeneration()
+  const workspaceArchive = new WorkspaceArchiveObservation({
+    facts: facts.port,
+    signal: archiveController.signal,
+    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+  })
+  workspaceArchive.start()
+  archiveCleanups.push(() => {
+    archiveController.abort()
+    workspaceArchive.dispose()
+  })
   const eligibilityListeners = new Set<() => void>()
   const notices: Array<{ text: string; kind: string }> = []
   const originalNotify = app.notify.bind(app)
@@ -588,6 +616,7 @@ function harness(options: {
     },
     policy: unconfiguredPolicyObservation(),
     sessionWorkspaceFacts: facts.port,
+    workspaceArchive,
     ...(options.hostDirectoryBrowse === undefined ? {} : { hostDirectoryBrowse: options.hostDirectoryBrowse }),
     ...(options.workspaceNextIntent === undefined ? {} : { workspaceNextIntent: options.workspaceNextIntent }),
     ...(options.validateAutoWorkspace === undefined ? {} : { validateAutoWorkspace: options.validateAutoWorkspace }),
@@ -757,7 +786,7 @@ function harness(options: {
   }
 }
 
-const baseline = (...items: readonly SessionWorkspaceFact[]): WorkspaceFactsFrame => ({ type: 'baseline', items })
+const baseline = (...items: readonly SessionWorkspaceFact[]): WorkspaceFactsFrame => ({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items })
 
 test('R2-13: the real /sessions command, TuiApp lease, same backend Markdown Port and Reader sink stay connected', async () => {
   const h = harness({
@@ -874,7 +903,7 @@ test('an interactive resume is successful only on the runtime committed outcome 
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), 'the workspace closes exactly once on the real committed outcome')
   assert.equal(h.switchCalls.length, 1, 'a committed switch is never retried')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open Workspace follow is disposed once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'closing the Browser never disposes the Client-root archive observation')
 })
 test('the current Session Return closes the real lease once with zero switch and an untouched draft', async () => {
   const h = harness({ currentSessionId: CURRENT })
@@ -893,7 +922,7 @@ test('the current Session Return closes the real lease once with zero switch and
   await h.vt.waitForRender()
   assert.equal(h.app.isFullscreen(), false, 'the ONE fullscreen lease is gone')
   assert.deepEqual(h.switchCalls, [], 'Return never starts a Session switch')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open Workspace follow is disposed exactly once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'the Client-root archive observation outlives the closed Browser')
   assert.equal(h.app.getDraft(), 'draft stays byte-identical', 'the draft is byte-identical after Return')
   assert.equal(h.runner.currentSessionId, CURRENT, 'the current Agent/Session identity is unchanged')
   assert.equal(h.listCalls, 1, 'Return performs no second roster read')
@@ -907,19 +936,25 @@ test('the current Session Return closes the real lease once with zero switch and
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), 'the retired open cannot paint a late frame')
 
-  // Reopening starts ONE fresh Workspace follow; the old identity stays inert.
+  // Reopening borrows the SAME Client-root observation: the open adds no second
+  // follow. The ended stream is still a lost proof, so a NEW Connection
+  // generation reopens the ONE logical handle and its baseline repaints.
   await h.runSessions('')
   await h.vt.waitForRender()
-  assert.equal(h.facts.followCalls, 2, 'the new open owns its own per-open follow')
+  assert.equal(h.facts.followCalls, 1, 'the reopen borrows the ONE Client-root observation')
+  assert.ok(h.view().includes('Workspace membership unavailable'),
+    `the ended stream is a truthful unavailable fact:\n${h.view()}`)
+  h.facts.notifyGeneration()
+  await waitUntil(() => h.facts.handles.length === 2, 'the new generation opens ONE new logical handle')
   h.facts.handles[1]!.push(baseline(
     { workspaceId: 'ws-a', path: '/ws', title: 'project-a', sessionIds: [CURRENT] },
   ))
-  await waitUntil(() => h.view().includes('project-a · 1'), 'the newer Browser proves its own baseline')
+  await waitUntil(() => h.view().includes('project-a · 1'), 'the fresh baseline paints in the SAME observation')
   assert.equal(h.facts.handles[1]!.disposed, 0, 'the newer follow stays live')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the old follow is still disposed exactly once')
+  assert.equal(h.facts.handles[0]!.disposed, 1, 'the ended follow is still released exactly once')
   h.vt.sendInput('\r')
   await waitUntil(() => !h.view().includes('Sessions'), 'the newer Browser has its own Return')
-  assert.equal(h.facts.handles[1]!.disposed, 1, 'the newer follow retires once with its own Return')
+  assert.equal(h.facts.handles[1]!.disposed, 0, 'Return never disposes the Client-root observation')
   assert.deepEqual(h.switchCalls, [], 'neither Return starts a Session switch')
 })
 
@@ -1004,7 +1039,7 @@ test('the Folder New row hands the official workspaceId to the real command tran
   assert.ok(h.view().includes('Starting session…'), 'the pending state is painted until the real commit')
   resolveCreate({ session: { id: creates[0]!.sessionId } })
   await waitUntil(() => !h.view().includes('Sessions'), 'the committed switch retires the Browser')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open Workspace follow is disposed once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'closing the Browser never disposes the Client-root archive observation')
   assert.equal(creates.length, 1, 'a committed Folder New is never retried')
 })
 
@@ -1308,7 +1343,7 @@ test('a blocking Question pre-empts the workspace, and a refused lease leaves no
   await h.vt.waitForRender()
   assert.ok(h.view().includes('proceed?'), 'the blocking owner mounts on the restored surface')
   assert.ok(!h.view().includes('Sessions'), 'the workspace is closed BEFORE the question claims the seat')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open follow is released exactly once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'a refused lease never disposes the Client-root archive observation')
 
   const refused = await h.runSessions('')
   assert.equal(refused.kind, 'error', 'a new lease while a blocking owner owns the seat is refused')
@@ -1465,7 +1500,7 @@ test('an active close owns the stream end and paints no stale scope failure', as
   await waitUntil(() => h.view().includes('a · 1'), 'the official baseline is proved')
   h.vt.sendInput('\x1b') // the user closes the workspace
   await h.vt.waitForRender()
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the active close disposes the follow exactly once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'an active Browser close leaves the Client-root observation live')
   h.facts.handles[0]!.finish() // a late normal end after the close
   await h.vt.waitForRender()
   assert.equal(
@@ -1482,7 +1517,7 @@ test('stop/dispose closes the lease and the Workspace stream exactly once', asyn
   assert.ok(h.view().includes('Sessions'))
   h.app.stop()
   await new Promise<void>(resolve => setImmediate(resolve))
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'stopping the surface disposes the follow exactly once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'surface teardown unsubscribes; the Client root owns the observation')
 })
 
 test('the native TSP presenter consumes the shared Browser Workspace facts once', async () => {
@@ -1685,7 +1720,7 @@ test('closing the workspace disposes the ONE Activity observation and publishes 
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
   assert.equal(observation.disposeCount(), 1, 'the physical lease close disposes the observation once')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open Workspace follow is disposed once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'closing the Browser never disposes the Client-root archive observation')
   observation.publish([questionFact(CURRENT)])
   await new Promise<void>(resolve => setImmediate(resolve))
   await h.vt.waitForRender()
@@ -1695,6 +1730,16 @@ test('closing the workspace disposes the ONE Activity observation and publishes 
 test('a failed Activity observation is ONE nonfatal line and keeps the roster and a Resume usable', async () => {
   const h = harness({ currentSessionId: CURRENT })
   await h.runSessions('')
+  await h.vt.waitForRender()
+  // SB-3: Resume requires a PROVEN archive state. Publish the truthful
+  // official baseline for this roster; an unpushed observation stays `unknown`
+  // and must fail closed.
+  h.facts.handles[0]!.push(baseline({
+    workspaceId: 'ws-live',
+    path: '/ws',
+    title: 'Live',
+    sessionIds: [CURRENT, OTHER, THIRD],
+  }))
   await h.vt.waitForRender()
   h.facts.observations[0]!.fail('activity read exploded')
   await waitUntil(() => h.view().includes('Activity unavailable: activity read exploded'),
@@ -1886,10 +1931,11 @@ function saveLocationDeps(): import('../../src/tui/interaction/save-location.ts'
 
 test('E-L1: the FIRST unclaimed Left is delivered to the host editor and opens nothing', async () => {
   const h = harness({ currentSessionId: CURRENT })
+  const followsBefore = h.facts.followCalls
   h.pressLeft()
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), `a single Left never opens the workspace:\n${h.view()}`)
-  assert.equal(h.facts.followCalls, 0, 'no Workspace follow starts')
+  assert.equal(h.facts.followCalls, followsBefore, 'a single Left starts no Workspace observation')
   assert.equal(h.listCalls, 0, 'no roster read starts')
   assert.equal(h.pickerCalls, 0, 'the retired picker never opens')
   assert.equal(h.app.getDraft(), '')
@@ -1900,7 +1946,7 @@ test('E-L2: the second Left within the window opens the ONE All-scope workspace;
   const h = harness({ currentSessionId: CURRENT })
   h.pressLeft()
   h.pressLeft()
-  await waitUntil(() => h.facts.followCalls === 1, 'the second Left opens the ONE physical workspace')
+  await waitUntil(() => h.view().includes('Sessions'), 'the second Left opens the ONE physical workspace')
   await h.vt.waitForRender()
   assert.ok(h.view().includes('Sessions'), `the fullscreen workspace owns the screen:\n${h.view()}`)
   assert.equal(h.listCalls, 1, 'exactly ONE roster read owner')
@@ -1922,7 +1968,7 @@ test('E-L2: the second Left within the window opens the ONE All-scope workspace;
   assert.equal(h.app.focusSeatForTest(), 'editor', 'the editor owns the seat again')
   assert.equal(h.app.isFullscreen(), false)
   assert.deepEqual(h.switchCalls, [], 'closing never switches, stops or submits')
-  assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open follow is disposed once')
+  assert.equal(h.facts.handles[0]!.disposed, 0, 'Esc leaves the Client-root observation live')
   assert.equal(h.listCalls, 1)
 })
 
@@ -2317,7 +2363,7 @@ test('E-L9: an unavailable entry or a Host user remap never gets pre-empted', as
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), 'an unavailable entry opens nothing')
   assert.equal(h.listCalls, 0)
-  assert.equal(h.facts.followCalls, 0)
+  assert.equal(h.facts.followCalls, 1, 'only the Client-root observation opened a follow')
   assert.equal(h.pickerCalls, 0)
   assert.equal(h.notices.length, 0, 'no fake availability prompt')
   h.close()
@@ -2447,7 +2493,7 @@ test('E-L12: a refused open leaves no hidden reader and consumes only that secon
     'the refusal reaches the existing notice sink')
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), 'a refused lease paints no workspace')
-  assert.equal(h.facts.followCalls, 0, 'a refused lease starts no Workspace follow')
+  assert.equal(h.facts.followCalls, 1, 'a refused lease starts no new Workspace follow')
   assert.equal(h.listCalls, 0, 'a refused lease starts no roster read')
   assert.equal(h.notices.filter(notice => notice.text.includes('session workspace unavailable')).length, 1,
     'the refusal is reported exactly once')
@@ -2465,7 +2511,7 @@ test('E-L12: a refused open leaves no hidden reader and consumes only that secon
   await waitUntil(() => h.notices.some(notice => notice.text.includes('Could not open sessions')),
     'a synchronous control failure is reported once')
   assert.ok(!h.view().includes('Sessions'))
-  assert.equal(h.facts.followCalls, 0)
+  assert.equal(h.facts.followCalls, 1, 'only the Client-root observation opened a follow')
 
   // The refused second press was CONSUMED (never typed into the draft), and
   // the NEXT pair starts from a clean latch and opens the real workspace.
@@ -2870,7 +2916,7 @@ test('a Browse full-tree /new recovery creates exactly one Session on the chosen
     assert.equal(creates[0]!.workspaceId, 'ws-a', 'the Host receives the official Workspace id')
     await waitUntil(() => !h.view().includes('Sessions ·'), 'the committed create retires the Browser')
     assert.equal(opens, 1, 'the refusal opened the Browser exactly once; Folder New does not open a second one')
-    assert.equal(h.facts.handles[0]!.disposed, 1, 'the per-open Workspace follow is released exactly once')
+    assert.equal(h.facts.handles[0]!.disposed, 0, 'the Client-root archive observation survives the Browser transaction')
   } finally {
     TuiApp.prototype.openSessionWorkspace = originalOpen
     h.close()
@@ -3055,7 +3101,7 @@ test('a blocking owner refuses the /new recovery Browser without starting a hidd
     assert.match(result.kind === 'error' ? result.text : '', /session workspace unavailable/u)
     await h.vt.waitForRender()
     assert.ok(!h.view().includes('Sessions ·'), 'the blocking owner keeps the seat')
-    assert.equal(h.facts.followCalls, 0, 'a refused lease starts no Workspace follow')
+    assert.equal(h.facts.followCalls, 1, 'a refused lease starts no new Workspace follow')
     h.vt.sendInput('\x1b')
     await questions.catch(() => {})
   } finally {
@@ -3520,8 +3566,7 @@ test('R11 a status-only roster push never erases the accepted title/preset enric
 })
 
 test('R12 an open with no Connection generation installs the ONE generation observation and rebinds when it arrives', async () => {
-  const h = harness({ currentSessionId: CURRENT })
-  h.facts.requireGeneration()
+  const h = harness({ currentSessionId: CURRENT, disconnectedArchive: true })
   await h.runSessions('')
   await h.vt.waitForRender()
   assert.equal(h.facts.followCalls, 0, 'no Workspace handle can be opened while disconnected')
@@ -3729,7 +3774,7 @@ test('RBS-2: chooser explicit Use and Verify activate once on no-owner Remote, w
     // 2. Chooser mode (`addDirectory: true`): Add & Verify succeeds -> activates once and closes chooser.
     await h.openSessionBrowser({ scope: 'all', addDirectory: true })
     await h.vt.waitForRender()
-    h.facts.handles[1]!.push(baseline(
+    h.facts.handles[0]!.push(baseline(
       { workspaceId: 'ws-a', path: '/ws/a', title: 'alpha', sessionIds: [] },
     ))
     await waitUntil(() => h.view().includes('Add directory'), 'chooser renders Add directory')
@@ -3748,7 +3793,7 @@ test('RBS-2: chooser explicit Use and Verify activate once on no-owner Remote, w
     // 3. Ordinary Browser mode: Add & Verify and Close trigger zero activations.
     await h.openSessionBrowser({ scope: 'all' })
     await h.vt.waitForRender()
-    h.facts.handles[2]!.push(baseline(
+    h.facts.handles[0]!.push(baseline(
       { workspaceId: 'ws-a', path: '/ws/a', title: 'alpha', sessionIds: [] },
     ))
     await waitUntil(() => h.view().includes('Add directory'), 'ordinary Browser renders Add directory')

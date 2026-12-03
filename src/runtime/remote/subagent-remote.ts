@@ -100,8 +100,14 @@ export class RemoteSubagentPort implements SubagentPort {
    * invariant the Direct adapter preserves. */
   private readonly promptTails = new Map<string, Promise<void>>()
 
-  constructor(subagents: RemoteSubagentSource) {
+  private readonly archiveEligibility: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
+
+  constructor(
+    subagents: RemoteSubagentSource,
+    archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ) {
     this.subagents = subagents
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
   }
 
   prompt(
@@ -156,6 +162,15 @@ export class RemoteSubagentPort implements SubagentPort {
         }
       }
       if (signal.aborted) return { kind: 'rejected', reason: { kind: 'cancelled' } }
+      // SB-3: the viewer route admits only a depth-1 interactive direct child,
+      // so child+parent is the complete reachable chain; both must be current
+      // before the official Client prompt dispatch.
+      const childArchive = this.archiveEligibility(request.childSessionId)
+      const parentArchive = this.archiveEligibility(request.parentSessionId)
+      const blockingArchive = childArchive !== 'current' ? childArchive : parentArchive
+      if (blockingArchive !== 'current') {
+        return { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } }
+      }
       // The Client-local request zone is sampled ONCE here: after the async
       // canonicalization and the cancellation check, immediately before the
       // dispatch. A throw is still a known non-dispatch (never indeterminate).

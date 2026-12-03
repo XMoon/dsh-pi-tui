@@ -2403,6 +2403,10 @@ test('a sessionless extension command cannot settle the queue recall owned by a 
     },
     get: (id: string) => id === workspace.id ? workspace : undefined,
     list: () => [workspace],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    archiveSession: async () => {},
+    unarchiveSession: async () => {},
   }
   let extensionRuns = 0
   const { harness, mounted } = await bootCommandHarness(t, {

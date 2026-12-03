@@ -1006,7 +1006,9 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
    * frame through the `onChanged` sink.
    */
   const composer: TspComposer = createTspComposer({
-    onChanged: () => render(),
+    onChanged: () => {
+      render()
+    },
     setSubmitPending: (detail) => {
       pendingSubmit = detail
       render()

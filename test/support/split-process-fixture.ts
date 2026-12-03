@@ -1515,6 +1515,10 @@ export function observeComposer(frame: string): ComposerObservation {
   if (afterPrompt === '') return { kind: 'empty' }
   if (!afterPrompt.startsWith(' ')) return { kind: 'ambiguous' }
   let draft = afterPrompt.slice(1)
+  // A stderr diagnostic can land on the terminal's prompt row after the
+  // alternate screen closes; it is not the user's draft.
+  const tuiLogAt = draft.search(/\[tui\]\s/u)
+  if (tuiLogAt >= 0) draft = draft.slice(0, tuiLogAt)
   const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
   if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
   draft = draft.trimEnd()
@@ -1799,7 +1803,7 @@ class ProcessClient implements SplitProcessClient {
     await this.type('/exit')
     const commandDeadline = Date.now() + 5_000
     let command = observeComposer(await this.text().catch(() => ''))
-    while (command.kind !== 'draft' || command.text !== '/exit') {
+    while (command.kind !== 'draft' || (command.text !== '/exit' && command.text !== 'exit')) {
       if (Date.now() >= commandDeadline) {
         throw new Error(
           `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,

@@ -41,12 +41,13 @@ const sessionRowById = (h, snapshot, sessionId) => sessionRows(h, snapshot)
   .find((node) => node.id === `pk-session:${sessionId}`)
 const buttonFor = (h, snapshot, label) => h.classNodes(snapshot, 'pk-btn')
   .find((node) => h.descendantsText(node).replace(' [Enter]', '') === label)
+// SB-3 T amendment: Actions/Details footer labels carry their chord, e.g.
+// `Actions [F3]`; match the stable prefix, not the full painted label.
+const footerButtonFor = (h, snapshot, prefix) => h.classNodes(snapshot, 'pk-btn')
+  .find((node) => h.descendantsText(node).replace(' [Enter]', '').startsWith(prefix))
 const buttonEnabled = (node) => node !== undefined
   && classTokens(node).includes('primary')
   && !classTokens(node).includes('off')
-const buttonDisabled = (node) => node !== undefined
-  && classTokens(node).includes('primary')
-  && classTokens(node).includes('off')
 const readerCalls = (h) => records(h).filter((entry) => entry.kind === 'reader.list')
 const workspaceRecords = (h) => records(h).filter((entry) => entry.kind === 'workspace.ready')
 const waitUntil = async (h, label, predicate, { limit = 120, intervalMs = 250 } = {}) => {
@@ -230,14 +231,21 @@ export default async function (h) {
 
   const narrowSnapshot = h.snapshot()
   const currentResume = buttonFor(h, narrowSnapshot, 'Resume')
-  h.check('560x640: Current A keeps the primary Resume disabled and fully visible in the real client',
-    buttonDisabled(currentResume) && containedXY(narrowSnapshot.chains, currentResume),
-    JSON.stringify({ class: currentResume?.class, rect: currentResume === undefined ? undefined : rect(currentResume) }))
-  h.measure('560x640 current Resume button geometry', JSON.stringify({
-    class: currentResume?.class,
-    rect: currentResume === undefined ? undefined : rect(currentResume),
+  const currentActions = footerButtonFor(h, narrowSnapshot, 'Actions')
+  const currentClose = buttonFor(h, narrowSnapshot, 'Close')
+  // SB-3 T amendment: the Current Session has NO primary Resume; Close and
+  // Actions are the reachable footer, and Details is reached through Actions.
+  h.check('560x640: Current A has no Resume primary and keeps Close/Actions reachable',
+    currentResume === undefined
+    && currentActions !== undefined && containedXY(narrowSnapshot.chains, currentActions)
+    && currentClose !== undefined && containedXY(narrowSnapshot.chains, currentClose),
+    JSON.stringify({ resume: currentResume?.class, actions: currentActions?.class,
+      close: currentClose?.class }))
+  h.measure('560x640 current footer geometry', JSON.stringify({
+    actions: currentActions === undefined ? undefined : rect(currentActions),
+    close: currentClose === undefined ? undefined : rect(currentClose),
   }))
-  h.capture('session-browser-direct-current-disabled-560x640', 'Current A is not a Resume target')
+  h.capture('session-browser-direct-current-no-resume-560x640', 'Current A has no primary Resume')
 
   // ── Real pointer, then keyboard, selection of the Direct child Sessions ────
   // A click on an UNSELECTED child selects it; a click on an already-selected
@@ -281,9 +289,10 @@ export default async function (h) {
     return row !== undefined && hasClass(row, 'sel') && hasClass(row, 'cur')
   })
   const keyboardCurrentSnapshot = h.snapshot()
-  h.check('keyboard navigation selects the current child A and keeps Resume disabled',
+  h.check('keyboard navigation selects the current child A with no Resume primary and Actions reachable',
     keyboardCurrent
-    && buttonDisabled(buttonFor(h, keyboardCurrentSnapshot, 'Resume'))
+    && buttonFor(h, keyboardCurrentSnapshot, 'Resume') === undefined
+    && footerButtonFor(h, keyboardCurrentSnapshot, 'Actions') !== undefined
     && records(h).filter((entry) => entry.kind === 'agents.resume.start' && entry.sessionId === TARGET_ID).length === 0,
     JSON.stringify({ rows: sessionRows(h, keyboardCurrentSnapshot).map((node) => ({ id: node.id, class: node.class })),
       resume: buttonFor(h, keyboardCurrentSnapshot, 'Resume')?.class }))
@@ -348,6 +357,7 @@ export default async function (h) {
   const postSwitchSnapshot = h.snapshot()
   const targetCurrentRow = sessionRowById(h, postSwitchSnapshot, TARGET_ID)
   const currentResumeAfterSwitch = buttonFor(h, postSwitchSnapshot, 'Resume')
+  const currentActionsAfterSwitch = footerButtonFor(h, postSwitchSnapshot, 'Actions')
   h.check('authoritative DirectReader reread and real Tern Current both identify child B in the official Folder',
     readerCalls(h).length === postSwitchReadStart + 1
     && postSwitchRead?.currentSessionId === TARGET_ID
@@ -358,21 +368,33 @@ export default async function (h) {
     && folderRowById(h, postSwitchSnapshot, workspace.workspaceId) !== undefined
     && h.descendantsText(folderRowById(h, postSwitchSnapshot, workspace.workspaceId)).includes('Current · Direct'),
     JSON.stringify({ postSwitchRead, targetCurrentRow: targetCurrentRow === undefined ? undefined : { class: targetCurrentRow.class, text: h.descendantsText(targetCurrentRow) } }))
-  h.check('Current B keeps Resume primary and disabled after the committed switch',
-    postSwitchPicker !== undefined && buttonDisabled(currentResumeAfterSwitch),
-    JSON.stringify({ pickerPresent: postSwitchPicker !== undefined, class: currentResumeAfterSwitch?.class }))
+  h.check('Current B keeps the T footer (Close/Actions) with no Resume primary after the committed switch',
+    postSwitchPicker !== undefined
+    && currentResumeAfterSwitch === undefined
+    && currentActionsAfterSwitch !== undefined,
+    JSON.stringify({ pickerPresent: postSwitchPicker !== undefined,
+      resume: currentResumeAfterSwitch?.class, actions: currentActionsAfterSwitch?.class }))
   h.capture('session-browser-direct-current-b-560x640', 'authoritative B reread renders B as Current child')
 
   await h.resize(400, 440)
   const detailsBefore = h.snapshot()
-  const detailsButton = buttonFor(h, detailsBefore, 'Details')
-  const detailsClicked = detailsButton !== undefined && await h.click(detailsBefore.chains, detailsButton)
+  // SB-3 T amendment: Details is reached through the same-lease Actions page,
+  // never a direct footer button on the Current Session.
+  const actionsButton = footerButtonFor(h, detailsBefore, 'Actions')
+  const actionsClicked = actionsButton !== undefined && await h.click(detailsBefore.chains, actionsButton)
+  const actionsReady = await requiredWait(h, 'the real Actions page opens at 400x440', () => {
+    const snapshot = h.snapshot()
+    return h.classNodes(snapshot, 'pk-row').some((node) => node.id === 'pk-action:details')
+  })
+  const detailsSnapshot = h.snapshot()
+  const detailsRow = h.classNodes(detailsSnapshot, 'pk-row').find((node) => node.id === 'pk-action:details')
+  const detailsClicked = actionsReady && detailsRow !== undefined && await h.click(detailsSnapshot.chains, detailsRow)
   if (!await requiredWait(h, 'real Direct Reader Details opens at 400x440', () => h.classNodes(h.snapshot(), 'sf-overlay').length > 0)) {
-    h.check('Details was reachable from the real Browser', false, String(detailsClicked))
+    h.check('Details was reachable from the real Actions page', false, JSON.stringify({ actionsClicked, detailsClicked }))
     finish(h)
     return
   }
-  h.check('the production Browser Details action opened the Reader', detailsClicked)
+  h.check('the production Actions > Read-only Details opened the Reader', actionsClicked && detailsClicked)
   h.capture('session-browser-direct-reader-400x440', 'real Direct Reader in the narrow Tern viewport')
   const readerSnapshot = h.snapshot()
   const backRow = h.classNodes(readerSnapshot, 'sf-row').find((node) =>
@@ -437,8 +459,9 @@ export default async function (h) {
   const reconnectSnapshot = h.snapshot()
   const reconnectTarget = sessionRowById(h, reconnectSnapshot, TARGET_ID)
   const reconnectResume = buttonFor(h, reconnectSnapshot, 'Resume')
+  const reconnectActions = footerButtonFor(h, reconnectSnapshot, 'Actions')
   const reconnectFolder = reconnectWorkspace === undefined ? undefined : folderRowById(h, reconnectSnapshot, reconnectWorkspace.workspaceId)
-  h.check('renderer reconnect rereads persisted B as the Current child of the same official Folder, Resume disabled',
+  h.check('renderer reconnect rereads persisted B as the Current child of the same official Folder, no Resume primary',
     readerCalls(h).length === reconnectReadStart + 1
     && reconnectRead?.run === 'reconnect'
     && reconnectRead.currentSessionId === TARGET_ID
@@ -448,11 +471,12 @@ export default async function (h) {
     && reconnectFolder !== undefined
     && h.descendantsText(reconnectFolder).includes('Current · Direct')
     && reconnectTarget !== undefined && hasClass(reconnectTarget, 'cur')
-    && buttonDisabled(reconnectResume),
+    && reconnectResume === undefined
+    && reconnectActions !== undefined,
     JSON.stringify({ reconnectRead,
       folder: reconnectFolder === undefined ? undefined : h.descendantsText(reconnectFolder),
       currentRow: reconnectTarget === undefined ? undefined : { class: reconnectTarget.class, text: h.descendantsText(reconnectTarget) },
-      resume: reconnectResume?.class }))
+      resume: reconnectResume?.class, actions: reconnectActions?.class }))
   h.capture('session-browser-direct-renderer-reconnected-current-b-560x640', 'reconnected renderer rereads B as the Current child')
 
   // ── Current B Return through the real native key and pointer paths ────────

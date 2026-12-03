@@ -325,6 +325,11 @@ export interface SessionPresentation<Event extends SessionPresentationEvent> {
   noteLiveMeasureEvent(sessionId: string, event: { readonly type: unknown; readonly data?: unknown }): void
   /** The synchronous surface reset that follows a generation bump (A2 seam). */
   resetForGeneration(): void
+  /** Commit the ONE committed sessionless (no owner) presentation: an empty
+   *  transcript/stats/window with a new projection source, the Welcome idle
+   *  state and the refreshed status/title/cwd. Used only after a committed
+   *  Remote live->none publication; never as a speculative reset. */
+  commitSessionlessPresentation(): void
 }
 
 /** Create the live-session presentation owner (plan §A5b-1). */
@@ -511,6 +516,37 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // draft (the user's unsent text) restores into the new session's
     // editor — cross-session draft retention is the existing behavior.
     deps.viewer.teardownForSessionSwap()
+  }
+
+  /** Commit the ONE sessionless presentation after a committed live->none
+   *  publication. The old fold/stat/window source is replaced by fresh empty
+   *  owners; the SAME surface repaint commits the new projection source and
+   *  its empty transcript, then the Welcome/status projections settle. */
+  const commitSessionlessPresentation = (): void => {
+    historyRecallController?.abort()
+    historyRecallController = undefined
+    callArgs.clear()
+    lastCommittedMeasureEvent.clear()
+    liveMeasureBracket.clear()
+    mainStreamingToolPreviews.clear()
+    deps.viewer.resetAutoPop()
+    deps.surface.setTranscriptSearchCoverage('loaded-history')
+    deps.surface.resetSearchPresentation()
+    folder = new TranscriptFolder()
+    windowController.setTurns(folder.groupedTurns())
+    windowController.latest()
+    statsFolder = new StatsFolder()
+    deps.surface.display.setSearchResult(0, 0)
+    deps.surface.resetTasks()
+    deps.submission.clearPending()
+    deps.surface.resetPendingPresentation()
+    deps.viewer.teardownForSessionSwap()
+    deps.surface.repaint()
+    deps.surface.display.setWelcomeIdle(true)
+    deps.status.refresh()
+    deps.status.refreshTerminalTitle()
+    deps.status.refreshTerminalCwd()
+    deps.status.updateWelcomeCard()
   }
 
   // The TUI-owned slash commands are registered as soon as the runner
@@ -1068,6 +1104,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     rehydrateFromWindow,
     noteLiveMeasureEvent,
     resetForGeneration,
+    commitSessionlessPresentation,
   }
 }
 

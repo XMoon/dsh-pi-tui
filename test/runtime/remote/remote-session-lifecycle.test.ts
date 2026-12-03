@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import {
   RemoteSessionLifecycle,
   type RemoteLifecycleSessions,
@@ -48,6 +48,9 @@ function harness() {
   const counts = new Map<string, number>()
   const blankBits = new Map<string, boolean>()
   let generation: { id: number } | undefined = { id: 1 }
+  // The ONE root observation's change listeners (the open admission waits on
+  // this SAME subscription; there is no second follow proof).
+  const archiveListeners = new Set<() => void>()
   let createResult: string | undefined
   let createError: unknown
   let createHook: (() => void) | undefined
@@ -199,10 +202,15 @@ function harness() {
       }
     },
   }
+  let archiveState: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility = () => 'current'
+  let archiveTerminal = false
   const lifecycle = new RemoteSessionLifecycle(sessions, {
     getSnapshot: () => generation,
     subscribe: () => () => {},
-  }, workspace, sessionList)
+  }, workspace, sessionList, sessionId => archiveState(sessionId), listener => {
+    archiveListeners.add(listener)
+    return () => { archiveListeners.delete(listener) }
+  }, () => archiveTerminal)
   return {
     lifecycle,
     calls,
@@ -235,6 +243,12 @@ function harness() {
     setWorkspaceCreateFailure: (error: unknown) => { workspaceCreateFailure = error },
     setWorkspaceCreateHook: (hook: () => void) => { workspaceCreateHook = hook },
     setFollowFrames: (frames: typeof followFrames) => { followFrames = frames },
+    setArchiveState: (next: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility) => {
+      archiveState = next
+      for (const listener of [...archiveListeners]) listener()
+    },
+    setArchiveTerminal: (terminal: boolean) => { archiveTerminal = terminal },
+    notifyArchive: () => { for (const listener of [...archiveListeners]) listener() },
     setFollowFailure: (error: unknown) => { followFailure = error },
     setFollowHook: (hook: () => void) => { followHook = hook },
     setSessionListRows: (rows: RemoteSessionListRowLike[]) => { sessionListRows = rows },
@@ -770,6 +784,55 @@ test('open fails closed when the official open state is absent', async () => {
   assert.equal(h.bindingOf('session-a'), undefined)
 })
 
+test('open refuses a proven archived target before any acquisition', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'archived')
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
+  assert.deepEqual(h.calls.retains, [], 'an archived target is never retained')
+  assert.equal(h.calls.follows, 0, 'a READY archive view needs no follow')
+})
+
+test('an unknown archive view waits on the SAME root subscription and refuses an archived target', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveState(() => 'archived')
+  const result = await pending
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
+  assert.equal(h.calls.follows, 0, 'the open wait adds no second follow')
+  assert.deepEqual(h.calls.retains, [], 'zero retain for a proven archived target')
+})
+
+test('an unknown archive view opens after the SAME root subscription reports current', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveState(() => 'current')
+  const result = await pending
+  assert.equal(result.outcome.kind, 'opened')
+  assert.equal(h.calls.follows, 0, 'no bounded follow is opened')
+  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
+})
+
+test('open re-proves the archive state after acquisition and releases an archived target once', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  let state: 'current' | 'archived' = 'current'
+  h.setArchiveState(() => state)
+  h.setRetainHook(() => { state = 'archived' })
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /became archived/u)
+  assert.equal(h.calls.releases.length, 1, 'the exact reference is released exactly once')
+  assert.equal(h.bindingOf('session-a'), undefined, 'the refused target is never published')
+})
+
 test('open reports a rejected readiness as unavailable and releases exactly once', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
@@ -1196,4 +1259,78 @@ test('the WorkspaceId is the ONLY directory argument on the create RPC', async (
   const request = h.calls.creates[0] as Record<string, unknown>
   assert.equal(request.workspaceId, 'ws-a')
   assert.equal('cwd' in request, false, 'no cwd may ever ride a WorkspaceId create')
+})
+
+test('the opened handle carries the open operation archive currentness read', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'current')
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'opened')
+  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
+  assert.equal(typeof handle?.archiveCurrent, 'function', 'the adapter owns the final-cut read')
+  assert.equal(handle!.archiveCurrent!(), true, 'the exact current target admits the commit')
+  // A newer archived fact refuses the SAME open operation at its final cut.
+  h.setArchiveState(() => 'archived')
+  assert.equal(handle!.archiveCurrent!(), false)
+  // A replaced transport generation refuses it even when the root still says
+  // current.
+  h.setArchiveState(() => 'current')
+  h.setGeneration(2)
+  assert.equal(handle!.archiveCurrent!(), false)
+})
+
+test('an aborted unknown root wait releases without retaining', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const controller = new AbortController()
+  const pending = h.lifecycle.open({ sessionId: 'session-a', signal: controller.signal })
+  controller.abort()
+  const result = await pending
+  assert.equal(result.outcome.kind, 'cancelled')
+  assert.deepEqual(h.calls.retains, [])
+})
+
+test('an unknown root that never becomes ready refuses after the one admission deadline', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const pending = h.lifecycle.open({ sessionId: 'session-a' })
+    mock.timers.tick(5_000)
+    const result = await pending
+    assert.equal(result.outcome.kind, 'unavailable')
+    assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /unknown/u)
+    assert.deepEqual(h.calls.retains, [], 'the deadline refuses without acquiring')
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('a terminal root follow refuses an unknown archive target immediately without retaining', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveTerminal(true)
+  h.notifyArchive()
+  const result = await pending
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /unknown/u)
+  assert.deepEqual(h.calls.retains, [], 'a terminal root never acquires the target')
+})
+
+test('a generation replacement during the unknown-root wait supersedes without retaining', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setGeneration(2)
+  h.setArchiveState(() => 'current')
+  const result = await pending
+  assert.equal(result.ownership, 'superseded')
+  assert.equal(result.outcome.kind, 'cancelled')
+  assert.deepEqual(h.calls.retains, [], 'a stale generation never authorizes the retained target')
 })

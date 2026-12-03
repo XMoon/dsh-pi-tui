@@ -14,6 +14,8 @@ import { sanitizeSessionSearchInput, sessionRowMatchesQuery } from '../../domain
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
+  type SessionBrowserArchiveFact,
+  type SessionBrowserArchiveFilter,
   type SessionBrowserListState,
   type SessionBrowserPanelHandle,
   type SessionBrowserReadSnapshot,
@@ -35,12 +37,12 @@ import type {
   SessionInspectorSource,
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
-  WorkspaceFactsFrame,
-  WorkspaceFactsHandle,
 } from '../../runtime/session-workspace-facts-port.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
 import type { SessionScope } from '../session/scope.ts'
+import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
+import type { SessionBrowserViewOwner } from './session-browser-view-owner.ts'
 
 const FIRST_PROJECTION_BATCH = 20
 const PROJECTION_BATCH_SIZE = 50
@@ -117,22 +119,22 @@ interface ActiveRead {
   searchPage: SessionContentSearchPage | undefined
   searchError: string | undefined
   hasMore: boolean
-  workspaceHandle: WorkspaceFactsHandle | undefined
   workspaceById: Map<string, SessionWorkspaceFact>
   workspaceOrder: string[]
+  /** The accepted registry-global archive/pin sets. Meaningful only while
+   *  `workspaceBaselineProven`: an unknown view is never an empty set. */
+  workspaceArchivedSessionIds: ReadonlySet<string>
+  workspacePinnedSessionIds: readonly string[]
   workspaceBaselineProven: boolean
   workspaceState: 'loading' | 'ready' | 'unavailable'
   workspaceRevision: number
   workspaceError: string | undefined
-  /** Whether the ONE Workspace follow ended terminally for this generation: a
-   *  NEW Connection generation may open ONE new logical handle. */
-  workspaceTerminal: boolean
-  /** How many Connection generation changes this open observed. A change that
-   *  landed BEFORE a terminal failure is still the legal rebind trigger. */
-  /** The attempt identity of the last terminal Workspace failure: only a live
-   *  generation different from THIS identity may open one new logical handle. */
-  workspaceFailedGeneration: unknown
-  workspaceGenerationOff: (() => void) | undefined
+  /** The ONE subscription to the Client-root archive/membership observation.
+   *  Per-open abort only unsubscribes; the observation outlives the Browser. */
+  workspaceArchiveUnsubscribe: (() => void) | undefined
+  /** The active archive filter of this open (borrowed from the root view). */
+  archiveFilter: SessionBrowserArchiveFilter
+  archiveFilterUnsubscribe: (() => void) | undefined
   /** The accepted roster's painted semantics: the ONE input of the roster
    *  delta, so an unchanged official list never bumps the revision or restarts
    *  projections/search. */
@@ -206,6 +208,13 @@ export interface SessionBrowserReadOwnerOptions {
   readonly diag: Diag
   readonly sessionId?: () => string | undefined
   readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
+  /** The ONE Client-root archive/membership observation, borrowed for this
+   *  open. It outlives the Browser (and every surface revision) and is never
+   *  written or disposed by the read owner. */
+  readonly workspaceArchive?: WorkspaceArchiveObservation
+  /** The ONE Client-root view preference (archive filter), borrowed for this
+   *  open. It outlives the Browser and is never written by the read owner. */
+  readonly sessionBrowserView?: SessionBrowserViewOwner
   /** The ONE Client-root status view, borrowed for this open. It outlives the
    *  Browser and is never written or disposed by the read owner. */
   readonly sessionBrowserStatus?: SessionBrowserStatusView
@@ -222,6 +231,15 @@ export interface SessionBrowserReadOwnerOptions {
    *  forwarded VERBATIM to the presentation. The read owner never calls or
    *  caches a directory query itself — the inline editor owns that lifetime. */
   readonly onListDirectory?: import('../../runtime/host-directory-browse-port.ts').HostDirectoryBrowsePort['list']
+  /** SB-3: the ONE archive action owner. Forwarded to the presentation; the
+   *  read owner never dispatches, settles or retries a mutation. */
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** The backend capability for the ACTUAL current Session archive. */
+  readonly archiveCurrentSupported?: boolean
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
    *  fullscreen Workspace does not paint a stale Session list. TSP leaves it
    *  undefined and keeps its historical single read. */
@@ -268,10 +286,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
 
   const browseEligibleRows = (panel: ActiveRead): SessionBrowserRow[] => {
     const activityById = new Map((activityProvenanceOf(panel).activity ?? []).map(fact => [fact.sessionId, fact]))
-    return panel.rosterRows.filter(row =>
+    // `panel.rows` is the SAME roster order enriched with the workspace/archive
+    // facts; the raw roster rows cannot prove a row's archive posture.
+    return panel.rows.filter(row =>
       classifySessionBrowserRow(
         row, activityById.get(row.id), panel.answerEligibility,
-        panel.statusSnapshot?.rows.get(row.id),
+        panel.statusSnapshot?.rows.get(row.id), panel.archiveFilter,
       ).browseEligible)
   }
 
@@ -284,6 +304,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         const fact = panel.workspaceById.get(id)
         return fact === undefined ? [] : [fact]
       }),
+      archivedSessionIds: panel.workspaceArchivedSessionIds,
+      pinnedSessionIds: panel.workspacePinnedSessionIds,
       baselineProven: panel.workspaceBaselineProven,
       ...activityProvenanceOf(panel),
       answerEligibility: panel.answerEligibility,
@@ -303,6 +325,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
     ...(workspaceSnapshotOf(panel) === undefined ? {} : { workspace: workspaceSnapshotOf(panel)! }),
+    archiveFilter: panel.archiveFilter,
     ...(panel.listError === undefined ? {} : { listError: panel.listError }),
     ...(panel.projectionError === undefined ? {} : { projectionError: panel.projectionError }),
     ...(panel.searchError === undefined ? {} : { searchError: panel.searchError }),
@@ -662,12 +685,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const listSubscription = panel.listSubscription
     panel.listSubscription = undefined
     listSubscription?.()
-    const workspaceHandle = panel.workspaceHandle
-    panel.workspaceHandle = undefined
-    workspaceHandle?.dispose()
-    const workspaceGenerationOff = panel.workspaceGenerationOff
-    panel.workspaceGenerationOff = undefined
-    workspaceGenerationOff?.()
+    const workspaceArchiveUnsubscribe = panel.workspaceArchiveUnsubscribe
+    panel.workspaceArchiveUnsubscribe = undefined
+    workspaceArchiveUnsubscribe?.()
+    const archiveFilterUnsubscribe = panel.archiveFilterUnsubscribe
+    panel.archiveFilterUnsubscribe = undefined
+    archiveFilterUnsubscribe?.()
     const unsubscribeEligibility = panel.eligibilitySubscription
     panel.eligibilitySubscription = undefined
     unsubscribeEligibility?.()
@@ -702,14 +725,34 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     rows: readonly SessionBrowserRow[],
   ): SessionBrowserRow[] => rows.map((row) => {
     const workspace = workspaceMetadataOf(panel, row.id)
-    return workspace === undefined ? row : { ...row, workspace }
+    const archive = archiveFactOf(panel, row.id)
+    return {
+      ...row,
+      archive,
+      ...(workspace === undefined ? {} : { workspace }),
+    }
   })
 
-  const searchEligibleRows = (rows: readonly SessionBrowserRow[]): SessionBrowserRow[] =>
-    rows.filter(row => classifySessionBrowserRow(row, undefined, undefined).searchEligible)
+  /** The row's archive posture under the SAME accepted Workspace view: an
+   *  unproven view can never claim a row unarchived. A composition that did not
+   *  install the Client-root archive observation has no archive capability at
+   *  all (the SAME convention as the lifecycle adapter's omitted eligibility
+   *  seam); that absence is distinct from an installed observation that can no
+   *  longer prove its view. */
+  const archiveFactOf = (panel: ActiveRead, sessionId: string): SessionBrowserArchiveFact => {
+    if (options.workspaceArchive === undefined) return 'current'
+    if (!panel.workspaceBaselineProven) return 'unknown'
+    return panel.workspaceArchivedSessionIds.has(sessionId) ? 'archived' : 'current'
+  }
+
+  const searchEligibleRows = (
+    rows: readonly SessionBrowserRow[],
+    filter: SessionBrowserArchiveFilter,
+  ): SessionBrowserRow[] =>
+    rows.filter(row => classifySessionBrowserRow(row, undefined, undefined, undefined, filter).searchEligible)
 
   const localResults = (panel: ActiveRead): SessionBrowserSearchResult[] =>
-    searchEligibleRows(panel.rows)
+    searchEligibleRows(panel.rows, panel.archiveFilter)
       .filter((row) => sessionRowMatchesQuery(row, panel.query))
       .map((row) => ({ row, source: 'Metadata' }))
 
@@ -717,8 +760,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     rows: readonly SessionBrowserRow[],
     query: string,
     page: SessionContentSearchPage,
+    filter: SessionBrowserArchiveFilter,
   ): SessionBrowserSearchResult[] => {
-    const eligible = searchEligibleRows(rows)
+    const eligible = searchEligibleRows(rows, filter)
     const metadataRows = eligible.filter((row) => sessionRowMatchesQuery(row, query))
     const metadataIds = new Set(metadataRows.map((row) => row.id))
     const rowById = new Map(eligible.map((row) => [row.id, row]))
@@ -746,57 +790,30 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.query === ''
       ? []
       : panel.searchState === 'ready' && panel.searchPage !== undefined
-        ? mergeSearchPage(panel.rows, panel.query, panel.searchPage)
+        ? mergeSearchPage(panel.rows, panel.query, panel.searchPage, panel.archiveFilter)
         : localResults(panel)
 
-  const applyWorkspaceFrame = (panel: ActiveRead, frame: WorkspaceFactsFrame): void => {
-    switch (frame.type) {
-      case 'baseline':
-      case 'replace':
-        panel.workspaceById.clear()
-        panel.workspaceOrder = []
-        for (const workspace of frame.items) {
-          if (!panel.workspaceById.has(workspace.workspaceId)) panel.workspaceOrder.push(workspace.workspaceId)
-          panel.workspaceById.set(workspace.workspaceId, workspace)
-        }
-        panel.workspaceBaselineProven = true
-        break
-      case 'upsert':
-        if (!panel.workspaceById.has(frame.workspace.workspaceId)) panel.workspaceOrder.push(frame.workspace.workspaceId)
-        panel.workspaceById.set(frame.workspace.workspaceId, frame.workspace)
-        break
-      case 'remove':
-        panel.workspaceById.delete(frame.workspaceId)
-        panel.workspaceOrder = panel.workspaceOrder.filter(id => id !== frame.workspaceId)
-        break
-      case 'order': {
-        const known = frame.workspaceIds.filter(id => panel.workspaceById.has(id))
-        const listed = new Set(known)
-        panel.workspaceOrder = [...known, ...panel.workspaceOrder.filter(id => !listed.has(id))]
-        break
-      }
-      case 'invalidated':
-        // The current generation's membership is no longer proven. The panel
-        // keeps its ONE handle and falls back to the flat roster until the
-        // official stream delivers a fresh baseline.
-        clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-        return
+  const applyWorkspaceView = (panel: ActiveRead, view: WorkspaceArchiveView): void => {
+    if (view.state === 'ready') {
+      panel.workspaceById = new Map(view.items.map(item => [item.workspaceId, item] as const))
+      panel.workspaceOrder = view.items.map(item => item.workspaceId)
+      panel.workspaceArchivedSessionIds = view.archivedSessionIds
+      panel.workspacePinnedSessionIds = view.pinnedSessionIds
+      panel.workspaceBaselineProven = true
+      panel.workspaceState = 'ready'
+      panel.workspaceError = undefined
+    } else {
+      // The root observation's `unknown` is never an empty archive universe:
+      // membership proof is withdrawn and the flat roster fallback applies.
+      panel.workspaceById = new Map()
+      panel.workspaceOrder = []
+      panel.workspaceArchivedSessionIds = new Set<string>()
+      panel.workspacePinnedSessionIds = []
+      panel.workspaceBaselineProven = false
+      panel.workspaceState = view.revision === 0 ? 'loading' : 'unavailable'
+      panel.workspaceError = panel.workspaceState === 'unavailable' ? 'Workspace membership unavailable' : undefined
     }
-    panel.workspaceState = 'ready'
-    panel.workspaceError = undefined
-    panel.workspaceRevision += 1
-    panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
-    if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
-    publish(panel)
-  }
-
-  const clearWorkspaceFacts = (panel: ActiveRead, message: string): void => {
-    panel.workspaceById.clear()
-    panel.workspaceOrder = []
-    panel.workspaceBaselineProven = false
-    panel.workspaceState = 'unavailable'
-    panel.workspaceError = message
-    panel.workspaceRevision += 1
+    panel.workspaceRevision = Math.max(panel.workspaceRevision, view.revision)
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
     if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
     publish(panel)
@@ -838,7 +855,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
         if (panel.query !== '') {
           acceptSearchResults(panel, panel.searchState === 'ready' && panel.searchPage !== undefined
-            ? mergeSearchPage(panel.rows, panel.query, panel.searchPage)
+            ? mergeSearchPage(panel.rows, panel.query, panel.searchPage, panel.archiveFilter)
             : localResults(panel))
         }
         publish(panel)
@@ -879,7 +896,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           panel.hasMore = false
         } else {
           panel.searchState = 'ready'
-          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, page))
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, page, panel.archiveFilter))
           panel.hasMore = page.hasMore
         }
         publish(panel)
@@ -1157,99 +1174,34 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (panel.publicationDepth === 0) publish(panel)
   }
 
-  /** Release the ONE Workspace handle of this panel (exactly once). */
-  const disposeWorkspaceHandle = (panel: ActiveRead): void => {
-    const handle = panel.workspaceHandle
-    panel.workspaceHandle = undefined
-    handle?.dispose()
+  /** Borrow the ONE Client-root archive/membership observation: the accepted
+   *  snapshot paints the projection and every later accepted change repaints
+   *  it. The observation outlives this open; abort only unsubscribes. */
+  /** ONE archive-filter change: re-project the accepted roster, retire a
+   *  target or accepted search result the filter no longer admits, and
+   *  republish. Nothing is dispatched and no Host read starts. */
+  const applyArchiveFilter = (panel: ActiveRead): void => {
+    if (!isActive(panel)) return
+    panel.archiveFilter = options.sessionBrowserView?.filter() ?? panel.archiveFilter
+    panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
+    if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
+    const inspectorId = panel.inspectorId
+    if (inspectorId !== undefined) {
+      const admitted = panel.inspectorOrigin === 'search'
+        ? panel.searchResults.some(result => result.row.id === inspectorId)
+        : browseEligibleRows(panel).some(row => row.id === inspectorId)
+      if (!admitted) clearInspector(panel, false)
+    }
+    publish(panel)
   }
 
-  /** Install the ONE per-open Connection-generation observation. It is
-   *  installed even when the first follow cannot open, because the ONLY
-   *  recovery trigger for that open is the arrival of a real generation. */
-  const installWorkspaceGenerationObservation = (panel: ActiveRead): void => {
-    const facts = options.sessionWorkspaceFacts
-    if (panel.workspaceGenerationOff !== undefined || facts?.observeConnectionGeneration === undefined) return
-    panel.workspaceGenerationOff = facts.observeConnectionGeneration(() => {
-      if (!isActive(panel) || !panel.workspaceTerminal) return
-      const live = facts.connectionGeneration?.()
-      if (live === undefined) return
-      if (panel.workspaceFailedGeneration !== undefined
-        && Object.is(live, panel.workspaceFailedGeneration)) return
-      startWorkspaceFollow(panel)
-    })
-  }
-
-  /** Open the ONE per-open Workspace follow in the OFFICIAL recovering mode:
-   *  a lost physical carrier invalidates the membership and the official
-   *  Gateway stream restores a fresh baseline in the SAME handle. A terminal
-   *  failure marks the handle ended; a NEW Connection generation may open ONE
-   *  new logical handle (never a same-generation retry). */
-  const startWorkspaceFollow = (panel: ActiveRead): void => {
-    const facts = options.sessionWorkspaceFacts
-    if (facts === undefined || panel.disposed || panel.workspaceHandle !== undefined) return
-    // The ONE per-open generation observation exists from this open onward,
-    // even when no usable Connection exists yet: a follow that cannot open on a
-    // disconnected Client must still rebind when a real generation arrives.
-    installWorkspaceGenerationObservation(panel)
-    let handle: WorkspaceFactsHandle
-    try {
-      handle = facts.followWorkspaces(panel.controller.signal, 'recovering')
-    } catch (error) {
-      options.diag.error('session workspace follow failed', { error: safeErrorMessage(error) })
-      panel.workspaceTerminal = true
-      clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-      return
-    }
-    panel.workspaceTerminal = false
-    panel.workspaceFailedGeneration = undefined
-    panel.workspaceHandle = handle
-    // The handle IDENTITY is this observation's generation. A rebind after a
-    // terminal failure replaces `panel.workspaceHandle`, so a late frame or a
-    // late completion from the OLD handle must never paint into, or clear, the
-    // newer membership.
-    const ownsHandle = (): boolean => !panel.disposed && panel.workspaceHandle === handle
-    /** One terminal failure may rebind exactly once. The committed failed
-     *  attempt identity is the SOLE decision input (never the disposed handle):
-     *  only a DEFINED live generation different from it opens a new logical
-     *  handle; an unknown identity never guesses. */
-    const rebindAfterTerminal = (): void => {
-      if (!isActive(panel) || panel.workspaceHandle !== undefined) return
-      const liveGeneration = options.sessionWorkspaceFacts?.connectionGeneration?.()
-      if (liveGeneration === undefined) return
-      const failedAttempt = panel.workspaceFailedGeneration
-      if (failedAttempt !== undefined && Object.is(failedAttempt, liveGeneration)) return
-      startWorkspaceFollow(panel)
-    }
-    runOwned('session workspace follow', async () => {
-      for await (const frame of handle) {
-        if (cancellation(panel) || !ownsHandle()) return
-        applyWorkspaceFrame(panel, frame)
-      }
-      if (!cancellation(panel) && ownsHandle()) clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-    }, {
-      diag: options.diag,
-      sessionId: options.sessionId,
-      isCancellation: () => cancellation(panel),
-      onResult: () => {
-        if (!isActive(panel) || !ownsHandle()) return
-        // Commit terminal state AND the attempt identity before publishing the
-        // unavailable frame: the recovery decision must never read a disposed
-        // handle's identity.
-        panel.workspaceFailedGeneration = handle.attemptedGeneration?.()
-        panel.workspaceTerminal = true
-        disposeWorkspaceHandle(panel)
-        clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-        rebindAfterTerminal()
-      },
-      onError: () => {
-        if (!isActive(panel) || !ownsHandle()) return
-        panel.workspaceFailedGeneration = handle.attemptedGeneration?.()
-        panel.workspaceTerminal = true
-        disposeWorkspaceHandle(panel)
-        clearWorkspaceFacts(panel, 'Workspace membership unavailable')
-        rebindAfterTerminal()
-      },
+  const startWorkspaceObservation = (panel: ActiveRead): void => {
+    const archive = options.workspaceArchive
+    if (archive === undefined || panel.workspaceArchiveUnsubscribe !== undefined) return
+    applyWorkspaceView(panel, archive.snapshot())
+    panel.workspaceArchiveUnsubscribe = archive.subscribe(() => {
+      if (panel.disposed || panel.controller.signal.aborted) return
+      applyWorkspaceView(panel, archive.snapshot())
     })
   }
 
@@ -1484,16 +1436,17 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         disposed: false,
         rosterRows: [],
         rows: [],
-        workspaceHandle: undefined,
         workspaceById: new Map(),
         workspaceOrder: [],
+        workspaceArchivedSessionIds: new Set<string>(),
+        workspacePinnedSessionIds: [],
         workspaceBaselineProven: false,
         workspaceState: 'loading',
         workspaceRevision: 0,
         workspaceError: undefined,
-        workspaceTerminal: false,
-        workspaceFailedGeneration: undefined,
-        workspaceGenerationOff: undefined,
+        workspaceArchiveUnsubscribe: undefined,
+        archiveFilter: options.sessionBrowserView?.filter() ?? 'hide',
+        archiveFilterUnsubscribe: undefined,
         rosterSemantics: '',
         activityHandle: undefined,
         activityUnsubscribe: undefined,
@@ -1564,6 +1517,16 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           // The Host browse capability keeps its optionality: the presentation
           // receives the SAME function only when this composition has one.
           ...(options.onListDirectory === undefined ? {} : { onListDirectory: options.onListDirectory }),
+          // SB-3: the ONE archive/clipboard/view owners cross ONLY when this
+          // composition really installed them; a missing owner paints no action.
+          ...(options.onArchiveSession === undefined ? {} : { onArchiveSession: options.onArchiveSession }),
+          ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
+          ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
+          ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
+          ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
+          ...(options.sessionBrowserView === undefined
+            ? {}
+            : { onSetArchiveFilter: (filter: SessionBrowserArchiveFilter) => options.sessionBrowserView!.setFilter(filter) }),
           onResumeIntent: (intent) => {
             if (intent.source === 'direct') return
             requestResume(panel, intent, [
@@ -1615,7 +1578,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       if (openOptions.initialQuery !== undefined && openOptions.initialQuery !== '') {
         publish(panel, openOptions.initialQuery)
       }
-      startWorkspaceFollow(panel)
+      startWorkspaceObservation(panel)
+      if (options.sessionBrowserView !== undefined) {
+        panel.archiveFilterUnsubscribe = options.sessionBrowserView.subscribe(() => {
+          applyArchiveFilter(panel)
+        })
+      }
       // Subscribe before the first read so an eligibility change cannot land in
       // the gap between a cached view and its subscription.
       const subscribeEligibility = options.subscribeForwardedAnswerEligibility

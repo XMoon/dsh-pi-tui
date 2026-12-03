@@ -1869,6 +1869,95 @@ test('a started Session saves the default without attempting a sync', async () =
   t.app.dispose()
 })
 
+/* ── SB-3: the archive fact is re-read INSIDE the transition gate ────────── */
+
+test('/preset re-reads the archive fact inside the gate: archived/unknown admit zero select', async () => {
+  const drive = async (archiveAtDispatch: 'archived' | 'unknown'): Promise<{
+    readonly result: { kind: string; text?: string }
+    readonly selected: readonly string[]
+  }> => {
+    let archive: 'current' | 'archived' | 'unknown' = 'current'
+    let releaseGate!: () => void
+    let enteredGate!: () => void
+    const gateEntered = new Promise<void>(resolve => { enteredGate = resolve })
+    const t = setup({
+      agent: fakeAgent('s1', []),
+      sessionBlank: true,
+      workspaceArchive: { archiveState: () => archive },
+      transitionGate: async <T>(task: () => T | Promise<T>) => {
+        enteredGate()
+        await new Promise<void>(resolve => { releaseGate = resolve })
+        return task()
+      },
+    })
+    const pending = t.run('minimal') as Promise<{ kind: string; text?: string }>
+    await gateEntered
+    // The archive frame arrives while the operation WAITS in the gate; the
+    // captured owner and the navigation epoch are unchanged (Direct).
+    archive = archiveAtDispatch
+    releaseGate()
+    const result = await pending
+    const selected = [...t.presets.selected]
+    t.app.dispose()
+    return { result, selected }
+  }
+  const archived = await drive('archived')
+  assert.equal(archived.result.kind, 'error')
+  assert.match(archived.result.text ?? '', /Session archived — resolve or unarchive/u)
+  assert.deepEqual(archived.selected, [], 'the gate-internal read refuses the archived owner — zero select')
+  const unknown = await drive('unknown')
+  assert.equal(unknown.result.kind, 'error')
+  assert.match(unknown.result.text ?? '', /archive state is unknown/u)
+  assert.deepEqual(unknown.selected, [], 'the gate-internal read refuses the unprovable owner — zero select')
+})
+
+test('/preset still switches the SAME captured blank owner when the gate re-reads current', async () => {
+  const reads: string[] = []
+  const t = setup({
+    agent: fakeAgent('s1', []),
+    sessionBlank: true,
+    workspaceArchive: { archiveState: (sessionId) => { reads.push(sessionId); return 'current' } },
+    transitionGate: async <T>(task: () => T | Promise<T>) => task(),
+  })
+  const result = await t.run('minimal') as { kind: string; text: string }
+  assert.deepEqual(reads, ['s1'], 'the admission reads the exact captured owner once, inside the gate')
+  assert.deepEqual(t.presets.selected, ['minimal'], 'a current owner keeps the original single dispatch')
+  assert.match(result.text, /session preset switched to minimal/u)
+})
+
+test('/preset default keeps the confirmed Config save and an archive-refused optional sync as TWO settlements', async () => {
+  const mutated: { ns: string; patch: unknown[] }[] = []
+  let archive: 'current' | 'archived' | 'unknown' = 'current'
+  let releaseGate!: () => void
+  let enteredGate!: () => void
+  const gateEntered = new Promise<void>(resolve => { enteredGate = resolve })
+  const t = setup({
+    agent: fakeAgent('s1', []),
+    sessionBlank: true,
+    workspaceArchive: { archiveState: () => archive },
+    transitionGate: async <T>(task: () => T | Promise<T>) => {
+      enteredGate()
+      await new Promise<void>(resolve => { releaseGate = resolve })
+      return task()
+    },
+    settings: {
+      get: () => undefined,
+      mutate: async (ns, patch) => { mutated.push({ ns, patch }) },
+    },
+  })
+  const pending = t.run('default minimal') as Promise<{ kind: string; text: string }>
+  await gateEntered
+  archive = 'archived'
+  releaseGate()
+  const result = await pending
+  assert.deepEqual(mutated[0]?.patch, [{ op: 'set', path: ['selectedDefault'], value: 'minimal' }],
+    'the global default write was confirmed before the optional sync')
+  assert.deepEqual(t.presets.selected, [], 'the archive-refused optional sync dispatched nothing')
+  assert.equal(result.kind, 'success', 'a refused optional sync never unsaves or reclassifies the confirmed default')
+  assert.equal(result.text,
+    'default preset set: minimal; current blank session was not switched: Session archived — resolve or unarchive')
+})
+
 test('a newer explicit Use wins over a Set default sync that settles later', async () => {
   let releaseSettings!: () => void
   const settingsGate = new Promise<void>((resolve) => { releaseSettings = resolve })

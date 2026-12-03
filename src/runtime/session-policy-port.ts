@@ -57,8 +57,11 @@ export type SessionPolicySetOutcome =
     readonly kind: 'refused'
     /** `session-not-live`/`agent-not-live`/`approval-unavailable` are the
      *  Host's proven identity/service facts; `invalid-request` is the Client
-     *  adapter's proven pre-invocation refusal (nothing was sent). */
-    readonly reason: 'session-not-live' | 'agent-not-live' | 'approval-unavailable' | 'invalid-request'
+     *  adapter's proven pre-invocation refusal (nothing was sent);
+     *  `archived`/`archive-unknown` are the Client's proven pre-invocation
+     *  archive admission refusals (nothing was sent) — the reason preserves
+     *  the REAL archive view. */
+    readonly reason: 'session-not-live' | 'agent-not-live' | 'approval-unavailable' | 'invalid-request' | 'archived' | 'archive-unknown'
   }
   | { readonly kind: 'unconfirmed'; readonly reason: string }
 

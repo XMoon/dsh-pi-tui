@@ -150,6 +150,19 @@ export class SessionTransitionGate {
   }
 
   /**
+   * Run a root-notification follow-up OUTSIDE any transition context. Scope
+   * invalidation listeners are scheduled as microtasks by the ownership core;
+   * a microtask created inside a gate task still inherits this
+   * AsyncLocalStorage store, so a listener that starts a detached clear would
+   * otherwise be refused as a re-entrant transition. `exit` is the ONE
+   * platform primitive that severs that inherited context; the task itself
+   * still enters the FIFO normally.
+   */
+  runOutside<T>(task: () => T): T {
+    return transitionContext.exit(task)
+  }
+
+  /**
    * Wait until the gate has no transition executing or queued AND no accepted
    * navigation intent is still in its pre-gate preflight.
    *

@@ -110,9 +110,16 @@ class DirectQuestionInteractionPort implements QuestionInteractionPort {
   private readonly ctx: HostContextLike
   private readonly agentFor: (sessionId: string) => LiveAgentLike | undefined
 
-  constructor(ctx: HostContextLike, agentFor: (sessionId: string) => LiveAgentLike | undefined) {
+  private readonly archiveEligibility: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
+
+  constructor(
+    ctx: HostContextLike,
+    agentFor: (sessionId: string) => LiveAgentLike | undefined,
+    archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ) {
     this.ctx = ctx
     this.agentFor = agentFor
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
   }
 
   onRequest(provider: UserQuestionProvider): boolean {
@@ -136,6 +143,9 @@ class DirectQuestionInteractionPort implements QuestionInteractionPort {
         timed: request.wait?.timed === true,
         questions: request.questions,
         ...request.signal === undefined ? {} : { signal: request.signal },
+        // SB-3: the Direct human-commit archive admission (no Remote delivery
+        // record exists on this branch).
+        commit: { commit: () => this.archiveEligibility(sessionId) === 'current' },
       }, next)
     }))
     return true
@@ -294,10 +304,17 @@ export class DirectInteractionPort implements InteractionPort {
   private readonly ctx: HostContextLike
   private readonly agentFor: (sessionId: string) => LiveAgentLike | undefined
 
-  constructor(ctx: HostContextLike, agentFor: (sessionId: string) => LiveAgentLike | undefined) {
+  private readonly archiveEligibility: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
+
+  constructor(
+    ctx: HostContextLike,
+    agentFor: (sessionId: string) => LiveAgentLike | undefined,
+    archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ) {
     this.ctx = ctx
     this.agentFor = agentFor
-    this.questions = new DirectQuestionInteractionPort(ctx, agentFor)
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
+    this.questions = new DirectQuestionInteractionPort(ctx, agentFor, archiveEligibility)
   }
 
   onApprovalRequest(listener: ApprovalRequestListener): void {
@@ -316,6 +333,9 @@ export class DirectInteractionPort implements InteractionPort {
         ...typeof sessionId === 'string' ? { sessionId } : {},
         toolName: req.toolName,
         reason: req.reason,
+        ...typeof sessionId !== 'string'
+          ? {}
+          : { commit: { commit: () => this.archiveEligibility(sessionId) === 'current' } },
       }
       return listener(like, next) as Promise<ApprovalOutcome>
     })

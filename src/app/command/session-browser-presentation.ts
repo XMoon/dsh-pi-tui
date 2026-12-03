@@ -3,6 +3,7 @@ import type { SessionSummary } from '../../runtime/session-reader-port.ts'
 import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
+import type { SessionArchiveActionOutcome } from './session-archive-action.ts'
 
 export interface SessionBrowserWorkspaceMetadata {
   readonly workspaceId: string
@@ -10,9 +11,20 @@ export interface SessionBrowserWorkspaceMetadata {
   readonly path: string
 }
 
+/** SB-3: the Client-local archive view filter. `hide` is the default;
+ *  `show` keeps archived rows visible (read-only) and `only` lists just the
+ *  proven archived rows. It is presentation state, never a Host write. */
+export type SessionBrowserArchiveFilter = 'hide' | 'show' | 'only'
+
+/** One row's archive posture under the accepted Client-root view. `unknown`
+ *  means the view cannot prove either state: it is never "unarchived". */
+export type SessionBrowserArchiveFact = 'current' | 'archived' | 'unknown'
+
 export type SessionBrowserRow = SessionSummary & {
   readonly title?: string
   readonly workspace?: SessionBrowserWorkspaceMetadata
+  /** The row's archive posture from the SAME accepted Workspace snapshot. */
+  readonly archive?: SessionBrowserArchiveFact
 }
 
 export type SessionBrowserPriority = 'needs' | 'working' | 'unread' | 'recent'
@@ -40,6 +52,14 @@ export interface SessionBrowserRowClassification {
   readonly source: SessionActivityFact['attentionSourceState']
   readonly browseEligible: boolean
   readonly searchEligible: boolean
+  /** The archive posture this classification was made under. */
+  readonly archive: SessionBrowserArchiveFact
+  /** Open/Resume/Return availability: never for archived or unprovable rows. */
+  readonly openable: boolean
+  /** The explicit Unarchive action: only for a proven archived row. */
+  readonly unarchivable: boolean
+  /** Whether the active archive filter admits this row (browse AND search). */
+  readonly filterEligible: boolean
 }
 
 /** Whether the Client-root eligibility proves THIS Client may answer the
@@ -85,11 +105,24 @@ function classifyPending(
  * excluded from an ordinary query, while Browse retains a proved Needs/Working
  * row as a real active-session exception. */
 export function classifySessionBrowserRow(
-  row: Pick<SessionBrowserRow, 'id' | 'origin' | 'blank'>,
+  row: Pick<SessionBrowserRow, 'id' | 'origin' | 'blank' | 'archive'>,
   activity: SessionActivityFact | undefined,
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
   status?: SessionBrowserStatusRow | undefined,
+  filter: SessionBrowserArchiveFilter = 'hide',
 ): SessionBrowserRowClassification {
+  const archive = row.archive ?? 'current'
+  // A proven archived row is filtered out under Hide and is the ONLY row under
+  // Only. An UNKNOWN archive fact cannot prove "archived", so Hide keeps it
+  // visible (the UI states the unknown fact) while Only excludes it; its Open
+  // action is unavailable in every filter.
+  const filterEligible = filter === 'show'
+    ? true
+    : filter === 'hide'
+      ? archive !== 'archived'
+      : archive === 'archived'
+  const openable = archive === 'current'
+  const unarchivable = archive === 'archived'
   const exactActivity = activity?.sessionId === row.id ? activity : undefined
   const exactStatus = status?.sessionId === row.id ? status : undefined
   const live = classifyLiveEligibility(row.id, eligibility)
@@ -110,8 +143,12 @@ export function classifySessionBrowserRow(
     completionUnread,
     answerable,
     source: exactActivity?.attentionSourceState ?? 'unknown',
-    browseEligible: normal && (row.blank !== true || answerable || working),
-    searchEligible: normal && row.blank !== true,
+    browseEligible: normal && filterEligible && (row.blank !== true || answerable || working),
+    searchEligible: normal && filterEligible && row.blank !== true,
+    archive,
+    openable,
+    unarchivable,
+    filterEligible,
   }
 }
 
@@ -144,6 +181,14 @@ export interface SessionBrowserWorkspaceSnapshot {
   readonly revision: number
   readonly state: 'loading' | 'ready' | 'unavailable'
   readonly facts: readonly SessionWorkspaceFact[]
+  /** The complete registry-global archive set of the accepted view. It is
+   *  meaningful only while `state === 'ready'`: an unknown view is never an
+   *  empty "nothing archived" fact, and every archive admission reads the
+   *  Client-root observation directly. */
+  readonly archivedSessionIds: ReadonlySet<string>
+  /** The complete registry-global pin set of the accepted view (same
+   *  readiness rule as {@link archivedSessionIds}). */
+  readonly pinnedSessionIds: readonly string[]
   readonly baselineProven: boolean
   readonly activityRevision?: number
   readonly activityRosterRevision?: number
@@ -193,6 +238,10 @@ export interface SessionBrowserReadSnapshot {
    *  selected (never a stats map for the whole roster). */
   readonly inspector?: SessionInspectorSnapshot
   readonly workspace?: SessionBrowserWorkspaceSnapshot
+  /** SB-3: the active Client-local archive filter of this view (presentation
+   *  state only; never a Host fact). Absent means the presentation has no
+   *  archive filter owner and every row keeps its proven posture. */
+  readonly archiveFilter?: SessionBrowserArchiveFilter
   readonly listError?: string
   readonly projectionError?: string
   readonly searchError?: string
@@ -262,6 +311,24 @@ export interface SessionBrowserPanelRequest {
    *  `undefined` clears. Optional solely for presenters/fixtures without the
    *  seam; both production renderers forward it. */
   readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
+  /** SB-3: the ONE archive action owner of this composition. Absent = the
+   *  presenter paints no archive/unarchive action and dispatches nothing. */
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** Whether the backend supports archiving the ACTUAL current Session.
+   *  Direct is false, so its current Archive entry is not painted; Remote is
+   *  true. Absent keeps the ordinary availability rule. */
+  readonly archiveCurrentSupported?: boolean
+  /** SB-3: the explicitly confirmed `stopActivity:true` follow-up for the
+   *  SAME painted target/view revision. */
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: copy the complete canonical Session id through the ONE shared
+   *  client clipboard policy; `true` only when that policy delivered. */
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
+  /** SB-3: the ONE Client-local archive-filter write. Absent = this composition
+   *  has no filter owner, so F4/the View page is not painted. */
+  readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
   readonly onClose: () => void
 }
 

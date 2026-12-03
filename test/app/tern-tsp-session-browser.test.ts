@@ -12,6 +12,8 @@ import type {
 import { TspSessionBrowser } from '../../src/tui/tsp/session-browser.ts'
 import type { SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
+import { SessionBrowserViewOwner } from '../../src/app/command/session-browser-view-owner.ts'
 import { findSessionMatch, formatSessionAge, shortSessionId } from '../../src/tui/pickers/sessions.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
@@ -31,7 +33,7 @@ import {
   sendSelect,
   type WireNode,
 } from '../support/tsp-picker-wire.ts'
-import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
+import { inertActivityObservation, unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
 import type { ActivityObservation } from '../../src/runtime/session-workspace-facts-port.ts'
 
 /** An observation that publishes the given facts for every roster commit. */
@@ -86,6 +88,45 @@ const order = (pane: TspPane): Array<string | PickerGroup> => props(pane).order 
 const details = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER).find((node) => node.k === 'overlay')
 const detailBody = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
   .find((node) => node.k === 'col' && node.id.includes('session-browser-details-body-'))
+
+/** Every footer action the pane really received, in painted order. */
+const footerActions = (pane: TspPane): Array<Record<string, unknown>> => (props(pane).actions ?? []) as Array<Record<string, unknown>>
+const footerLabels = (pane: TspPane): string[] => footerActions(pane).map((action) => String(action.label))
+const footerBases = (pane: TspPane): string[] => footerActions(pane)
+  .map((action) => String(action.id).replace(/#\d+$/u, ''))
+/** Open the same-layer Actions page through its real Footer action. */
+const openActions = async (pane: TspPane): Promise<void> => {
+  sendPickerAction(pane, 'actions', BROWSER)
+  await waitUntil('the same-layer Actions page is painted', () =>
+    pickerProps(pane, BROWSER).title !== undefined && String(pickerProps(pane, BROWSER).title).endsWith('Actions'))
+}
+/** Highlight one Actions/View menu item and commit it with the explicit `Select`. */
+const chooseMenuItem = async (pane: TspPane, label: string): Promise<void> => {
+  const entry = items(pane).find((item) => item.label === label)
+  assert.ok(entry, `no ${JSON.stringify(label)} item in ${JSON.stringify(items(pane).map((item) => item.label))}`)
+  const id = String(entry.id)
+  const frames = pane.frameCount()
+  sendSelect(pane, id, picker(pane)!.id)
+  // The revision-tokened `Select` belongs to the frame the highlight repaint
+  // commits; waiting for that frame (not only the already-default highlight)
+  // keeps the action token from being one revision stale.
+  await waitUntil(`the ${label} highlight frame is committed`, () =>
+    pane.frameCount() > frames && props(pane).selected === id)
+  sendPickerAction(pane, 'select', BROWSER)
+}
+/** Activate one Actions/View menu item (the row activation route). */
+const activateMenuItem = (pane: TspPane, label: string): void => {
+  const entry = items(pane).find((item) => item.label === label)
+  assert.ok(entry, `no ${JSON.stringify(label)} item in ${JSON.stringify(items(pane).map((item) => item.label))}`)
+  sendActivate(pane, String(entry.id), picker(pane)!.id)
+}
+const confirmPageText = (pane: TspPane): string => sheetText(pane, BROWSER)
+const confirmOverlay = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
+  .find((node) => node.k === 'overlay' && node.id.includes('session-browser-confirm-'))
+const confirmStopNode = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
+  .find((node) => node.k === 'button' && node.id.includes('session-browser-confirm-stop-'))
+const confirmCancelNode = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
+  .find((node) => node.k === 'button' && node.id.includes('session-browser-confirm-cancel-'))
 
 /** The Details Reader's facts, read from the WIRE the pane received.
  *
@@ -187,7 +228,12 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   // test forced on the View.
   paneOptions: Parameters<typeof installTspPane>[0] = { sessionBrowser: true },
   workspaceFacts?: SessionWorkspaceFactsPort,
-  ownerCallbacks: Pick<SessionBrowserReadOwnerOptions, 'onAddDirectory' | 'onUseDirectory' | 'onWorkspaceNewSession'> = {},
+  ownerCallbacks: Pick<
+    SessionBrowserReadOwnerOptions,
+    'onAddDirectory' | 'onUseDirectory' | 'onWorkspaceNewSession'
+    | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
+    | 'archiveCurrentSupported'
+  > = {},
   currentSessionId: string | null = 'session-current',
   nextCreateWorkspaceId?: string,
 ) {
@@ -246,6 +292,19 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   }
   const diag = createDiag({ stderrLevel: 'off' })
   t.after(() => diag.dispose())
+  // SB-3: the ONE Client-root archive observation, started before the open and
+  // borrowed by the Browser instead of a per-open follow. A case that does not
+  // configure Workspace facts still needs a PROVEN archive fact for admission;
+  // the shared fake publishes the truthful empty composition baseline (nothing
+  // archived), while the read owner keeps that case's flat Workspace fallback.
+  const archiveController = new AbortController()
+  const workspaceArchive = new WorkspaceArchiveObservation({
+    facts: workspaceFacts ?? unconfiguredSessionWorkspaceFacts(),
+    signal: archiveController.signal,
+    diag,
+  })
+  workspaceArchive.start()
+  t.after(() => { archiveController.abort(); workspaceArchive.dispose() })
   const resumeIntents: Array<{ sessionId: string; currentSessionId: string | undefined; source: string }> = []
   const resumeSettlements: Array<(outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void> = []
   let current = true
@@ -264,6 +323,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     diag,
     sessionId: () => currentSessionId ?? undefined,
     sessionWorkspaceFacts: workspaceFacts,
+    workspaceArchive,
     ...ownerCallbacks,
     onResumeIntent: (intent, _scope, settle) => { resumeIntents.push(intent); resumeSettlements.push(settle) },
   })
@@ -374,7 +434,7 @@ test('workspace-first TSP browse uses official Workspace ids and emits real fold
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
         yield {
-          type: 'baseline' as const,
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
           items: [
             { workspaceId: 'ws-project', path: '/srv/project', title: 'Project', sessionIds: ['session-current'] },
             { workspaceId: 'ws-other', path: '/srv/other', title: 'Other', sessionIds: ['session-other'] },
@@ -402,7 +462,7 @@ test('keyboard Enter toggles the selected Folder and reveals selected Show more 
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [{ workspaceId: 'ws-current', path: '/srv/project', title: 'Project', sessionIds: sessionRows.map(item => item.id) }] }
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [{ workspaceId: 'ws-current', path: '/srv/project', title: 'Project', sessionIds: sessionRows.map(item => item.id) }] }
         if (signal?.aborted === true) return
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
@@ -436,7 +496,7 @@ test('expanding a non-current TSP folder reveals its first five history rows', a
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-current', path: '/srv/current', title: 'Current', sessionIds: ['session-current'] },
           { workspaceId: 'ws-other', path: '/srv/other', title: 'Other', sessionIds: history.map(item => item.id) },
         ] }
@@ -467,7 +527,7 @@ test('sessionless TSP Browse prioritizes the Host-confirmed next-create Workspac
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-other', path: '/other', title: 'Other', sessionIds: [] },
           { workspaceId: 'ws-next', path: '/next', title: 'Next target', sessionIds: nextRows.map(item => item.id) },
         ] }
@@ -497,7 +557,7 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [{ workspaceId: 'ws-existing', path: '/srv/existing', title: 'Existing', sessionIds: [] }] }
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [{ workspaceId: 'ws-existing', path: '/srv/existing', title: 'Existing', sessionIds: [] }] }
         if (signal?.aborted === true) return
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
@@ -518,9 +578,12 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
   assert.ok(pickerActionByBase(pane, 'use-directory', BROWSER), `selected=${String(props(pane).selected)}; actions=${JSON.stringify(props(pane).actions)}; items=${JSON.stringify(items(pane).map(item => item.id))}`)
   await waitUntil('the sessionless folder selection is committed before actions', () => {
     const action = pickerActionByBase(pane, 'use-directory', BROWSER)
-    return action !== undefined && action.disabled === undefined
+    return action !== undefined && action.disabled === undefined && action.primary === true
   })
-  sendPickerAction(pane, 'add-directory', BROWSER)
+  // The compact footer keeps ONE primary; Add directory is a same-layer Actions
+  // item that must reach the SAME real path chooser.
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Add directory')
   await waitUntil('Add directory uses the same Picker path query', () => props(pane).title === 'Add directory')
   pane.key('/client/proposed')
   await waitUntil('absolute path edits reach the native Picker query', () => props(pane).query === '/client/proposed')
@@ -545,7 +608,7 @@ test('a failed Activity sample is ONE low-noise diagnostic and never fabricates 
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -564,10 +627,9 @@ test('a failed Activity sample is ONE low-noise diagnostic and never fabricates 
   assert.doesNotMatch(String(currentItem?.detail), /Working|Needs attention/u, 'no idle/working fact is fabricated')
   sendSelect(pane, 'session:session-current', picker(pane)!.id)
   await waitUntil('the row is selected', () => props(pane).selected === 'session:session-current')
-  pane.key('\t')
-  await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
-  pane.key('\r')
+  // F2 is the direct read-only shortcut; the compact footer no longer carries a
+  // Details button.
+  pane.key('\x1bOQ')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
   assert.deepEqual(grids.get('activity')?.filter(([label]) => ['Running', 'Pending', 'Source'].includes(label)), [
@@ -586,7 +648,7 @@ test('a Folder or Show more selection never inherits the previous Session action
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other', ...history.map(item => item.id)] },
         ] }
         if (signal?.aborted === true) return
@@ -596,17 +658,26 @@ test('a Folder or Show more selection never inherits the previous Session action
   }
   const m = await mounted(t, reader({
     list: async () => [row('session-current'), row('session-other', { updatedAt: 90 }), ...history],
-  }), false, 'ready', {}, { sessionBrowser: true }, facts)
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onAddDirectory: () => {},
+    onWorkspaceNewSession: () => {},
+    sessionBrowserView: new SessionBrowserViewOwner(),
+  })
   const { pane } = m
   await waitUntil('the Folder and its children are listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
   sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
   await waitUntil('the Folder is the typed selection', () => props(pane).selected === 'workspace:ws-folder')
   assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
-    'the inapplicable Resume button is omitted, never targeting the Session selected before the Folder')
+    'the inapplicable Resume primary is omitted, never targeting the Session selected before the Folder')
   assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
-    'the inapplicable Details button is omitted with a Folder selection')
-  assert.ok(pickerActionByBase(pane, 'add-directory', BROWSER) !== undefined,
-    'the existing Add directory action remains')
+    'Details is a same-layer Actions item, never a Folder Footer button')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'new-session'],
+    'the compact Folder footer is Close + Actions + the ONE applicable Folder primary')
+  await openActions(pane)
+  assert.deepEqual(items(pane).map((item) => item.id), ['action:view', 'action:add-directory'],
+    'a Folder with New session as its primary exposes only the shared secondary actions')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to the same Browse Folder', () => props(pane).selected === 'workspace:ws-folder')
   assert.deepEqual(m.resumeIntents, [], 'an omitted Folder-era Resume dispatches nothing')
   // A real re-expanded Folder exposes Show more; selecting it has the same rule.
   pane.key('\r')
@@ -616,11 +687,14 @@ test('a Folder or Show more selection never inherits the previous Session action
   await waitUntil('Enter expands the Folder and reveals Show more', () => items(pane).some(item => item.id === 'more:ws-folder'))
   sendSelect(pane, 'more:ws-folder', picker(pane)!.id)
   await waitUntil('Show more is the typed selection', () => props(pane).selected === 'more:ws-folder')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.',
-    'Show more keeps the existing disabled Resume action; only a Folder omits session actions')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'Show more has no Session target, so no disabled Resume placeholder is painted')
+  assert.deepEqual(footerBases(pane), ['close', 'actions'],
+    'no target keeps the safe Close + Actions core')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('a Session row is selected again', () => props(pane).selected === 'session:session-other')
-  await waitUntil('Resume is enabled for that Session', () => pickerActionByBase(pane, 'resume', BROWSER)?.disabled === undefined)
+  await waitUntil('Resume is the ONE primary for that Session',
+    () => pickerActionByBase(pane, 'resume', BROWSER)?.primary === true)
 })
 
 test('synthetic Unassigned/ambiguous groups never authorize a Host create or directory adoption', async (t) => {
@@ -631,7 +705,7 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-empty', path: '/srv/empty', title: 'Empty', sessionIds: [] },
         ] }
         if (signal?.aborted === true) return
@@ -658,9 +732,12 @@ test('synthetic Unassigned/ambiguous groups never authorize a Host create or dir
     'a control-only title falls back to the canonical short id')
   assert.match(String(syntheticChild.detail), /synthetic\/source/u,
     'a synthetic group keeps its real cwd source hint')
-  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.disabled, 'Select an official Workspace folder first.')
-  assert.equal(pickerActionByBase(pane, 'use-directory', BROWSER)?.disabled, 'Select an official Workspace while sessionless.')
-  sendPickerAction(pane, 'new-session', BROWSER)
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'a synthetic group is not an official Workspace, so no New primary is fabricated')
+  assert.equal(pickerActionByBase(pane, 'use-directory', BROWSER), undefined,
+    'a synthetic group never becomes an adoptable directory primary')
+  assert.deepEqual(footerBases(pane), ['close'],
+    'a synthetic Folder with no applicable action paints only the safe Close core')
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(m.fatals.length, 0, 'no Host create or adoption was attempted for the synthetic group')
 })
@@ -683,7 +760,7 @@ test('the same Activity facts paint the compact row status and the complete Deta
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -705,13 +782,8 @@ test('the same Activity facts paint the compact row status and the complete Deta
   assert.match(String(currentItem.detail), /Working/u, 'the compact row carries the positive working fact')
   sendSelect(pane, 'session:session-current', picker(pane)!.id)
   await waitUntil('the current row is selected', () => props(pane).selected === 'session:session-current')
-  // Use the Footer keyboard route (Tab focuses the FIRST enabled action, Enter
-  // activates it). Unlike a raw `action` event id, this carries no revision, so
-  // the just-published Activity frame cannot invalidate it.
-  pane.key('\t')
-  await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
-  pane.key('\r')
+  // Use the direct read-only chord: the compact footer carries Close/Actions/primary.
+  pane.key('\x1bOQ')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
   assert.deepEqual(grids.get('activity')?.filter(([label]) => ['Running', 'Pending', 'Source'].includes(label)), [
@@ -729,7 +801,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -744,7 +816,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
   await waitUntil('the Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-folder'))
   sendSelect(pane, 'workspace:ws-folder', picker(pane)!.id)
   await waitUntil('the Folder is selected with its action', () => props(pane).selected === 'workspace:ws-folder'
-    && pickerActionByBase(pane, 'new-session', BROWSER)?.disabled === undefined)
+    && pickerActionByBase(pane, 'new-session', BROWSER)?.primary === true)
   pane.key('needle')
   await waitUntil('typing enters the global Cards search', () => props(pane).layout === 'cards')
   assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
@@ -754,7 +826,7 @@ test('global Cards search never keeps a Folder-only Footer action target', async
   await waitUntil('clearing the query restores the browse Folder selection', () =>
     props(pane).layout === 'tree' && props(pane).selected === 'workspace:ws-folder')
   await waitUntil('the Folder action is restored with the visible Folder', () =>
-    pickerActionByBase(pane, 'new-session', BROWSER)?.disabled === undefined)
+    pickerActionByBase(pane, 'new-session', BROWSER)?.primary === true)
 })
 
 test('the Folder New session action delegates its exact Workspace and retires only on the commit continuation', async (t) => {
@@ -766,7 +838,7 @@ test('the Folder New session action delegates its exact Workspace and retires on
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -824,7 +896,9 @@ test('a failed first-submit chooser opens the same TSP Browser prefilled in Host
   await waitUntil('Tab focuses the path actions', () => props(pane).focus !== 'list')
   pane.key('\u001b')
   await waitUntil('Escape in path mode cancels only the path entry', () => picker(pane) !== undefined && props(pane).title === 'Sessions')
-  sendPickerAction(pane, 'add-directory', BROWSER)
+  // Add directory is a same-layer Actions item in the compact design.
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Add directory')
   await waitUntil('the path editor reopens for the same Browser', () => props(pane).title === 'Add directory')
   assert.equal(props(pane).query, '', 'a cancelled path entry starts empty')
   pane.key('/launch/failed')
@@ -844,7 +918,7 @@ test('Use directory selects a canonical official Workspace and closes the sessio
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [{ workspaceId: 'ws-existing', path: '/srv/canonical', title: 'Existing', sessionIds: [] }] }
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [{ workspaceId: 'ws-existing', path: '/srv/canonical', title: 'Existing', sessionIds: [] }] }
         if (signal?.aborted === true) return
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
@@ -890,11 +964,11 @@ test('native Browser flat fallback keeps all listed Sessions, then a global card
 
   const pickerId = picker(pane)!.id
   const surfaceId = pane.frames().at(-1)!.sf
-  const currentResume = pickerActionByBase(pane, 'resume', BROWSER)
-  assert.equal(currentResume?.disabled, 'The current session is already active.')
-  sendPickerAction(pane, 'resume', BROWSER)
-  assert.equal(m.resumeIntents.length, 0, 'Current cannot emit a Footer Resume intent')
-  assert.ok(picker(pane) !== undefined, 'the disabled Footer Resume is inert, never a Return')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the current Session has no applicable primary, so no disabled Resume placeholder is painted')
+  assert.deepEqual(footerBases(pane), ['close', 'actions'])
+  assert.equal(m.resumeIntents.length, 0, 'the current row emits no Resume intent')
+  assert.ok(picker(pane) !== undefined, 'the current Browser stays open')
   sendSelect(pane, 'session:session-other', pickerId)
   await waitUntil('a non-current row is selected', () => props(pane).selected === 'session:session-other')
   assert.deepEqual(props(pane).current, ['session:session-current'])
@@ -910,15 +984,14 @@ test('native Browser flat fallback keeps all listed Sessions, then a global card
   assert.deepEqual(m.resumeIntents[0], {
     sessionId: 'session-other', currentSessionId: 'session-current', source: 'footer',
   })
-  await waitUntil('the pending switch disables another Resume', () =>
-    pickerActionByBase(pane, 'resume', BROWSER)?.disabled === 'Switching sessions…')
-  sendPickerAction(pane, 'resume', BROWSER)
+  await waitUntil('the pending switch withholds the primary', () =>
+    pickerActionByBase(pane, 'resume', BROWSER) === undefined)
   sendActivate(pane, 'session:session-other', pickerId)
   await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.equal(m.resumeIntents.length, 1, 'Footer and row repeats during pending cannot dispatch twice')
+  assert.equal(m.resumeIntents.length, 1, 'the pending row activation cannot dispatch twice')
   m.resumeSettlements[0]!({ kind: 'switched', sessionId: 'session-other' })
-  await waitUntil('settling the operation re-enables Resume', () =>
-    pickerActionByBase(pane, 'resume', BROWSER)?.disabled === undefined)
+  await waitUntil('settling the operation restores the Resume primary', () =>
+    pickerActionByBase(pane, 'resume', BROWSER)?.primary === true)
 
   const settledResumeAction = pickerActionByBase(pane, 'resume', BROWSER)
   assert.ok(settledResumeAction)
@@ -958,7 +1031,7 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-current', path: '/srv/current', title: 'Project', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -968,7 +1041,11 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   }
   const m = await mounted(t, reader({
     list: async () => [row('session-current', { blank: true }), row('session-other', { updatedAt: 90 })],
-  }), false, 'ready', {}, { sessionBrowser: true }, facts, { onWorkspaceNewSession: () => {} })
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onAddDirectory: () => {},
+    onWorkspaceNewSession: () => {},
+    sessionBrowserView: new SessionBrowserViewOwner(),
+  })
   const { pane } = m
   await waitUntil('the current Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-current'))
   await waitUntil('the hidden current blank re-anchors on the Folder', () => props(pane).selected === 'workspace:ws-current')
@@ -977,12 +1054,18 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   assert.deepEqual(props(pane).current, [], 'no item carries a fabricated current marker')
   assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.label, 'New session · Current',
     'the existing New action of the proved Folder carries Current')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER)?.primary, true,
+    'the proved Folder New action is the ONE compact primary')
   assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
-    'the inapplicable Resume button is omitted rather than pushing Add out')
+    'the inapplicable Resume primary is omitted')
   assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
-    'the inapplicable Details button is omitted in the Folder state')
-  assert.ok(pickerActionByBase(pane, 'add-directory', BROWSER) !== undefined,
-    'the existing Add directory action remains in the Folder state')
+    'Details is a same-layer Actions item, never a Folder Footer button')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'new-session'])
+  await openActions(pane)
+  assert.ok(items(pane).some(item => item.id === 'action:add-directory'),
+    'the existing Add directory action remains reachable in the Folder Actions page')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to the same Folder', () => props(pane).selected === 'workspace:ws-current')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the ordinary sibling Session stays selectable', () => props(pane).selected === 'session:session-other')
 })
@@ -1005,7 +1088,7 @@ test('native flat fallback filters quiet blanks and revokes Details/action/Inspe
 
   sendSelect(pane, 'session:session-unknown', pickerId)
   await waitUntil('the unknown row is selected', () => props(pane).selected === 'session:session-unknown')
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('Details opens for the eligible row', () => details(pane) !== undefined)
 
   m.publishSnapshot({
@@ -1048,7 +1131,7 @@ test('TSP F2: an exact unmodified F2 opens the SAME admitted Details reading', a
       dispose() {},
       isCurrent: () => true,
       async *[Symbol.asyncIterator]() {
-        yield { type: 'baseline' as const, items: [
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
           { workspaceId: 'ws-folder', path: '/srv/folder', title: 'Folder', sessionIds: ['session-current', 'session-other'] },
         ] }
         if (signal?.aborted === true) return
@@ -1091,7 +1174,8 @@ test('Current keyboard Enter closes the native Browser with no Resume intent', a
   const { pane } = m
   assert.equal(props(pane).selected, 'session:session-current', 'the current row is the initial selection')
   assert.deepEqual(props(pane).current, ['session:session-current'])
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'The current session is already active.')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the current row has no applicable primary, never a disabled Resume placeholder')
   pane.key('\r')
   await waitUntil('Current Enter closes the Browser', () => picker(pane) === undefined)
   assert.deepEqual(m.resumeIntents, [], 'Current Enter is a Return, never a Resume intent')
@@ -1115,14 +1199,13 @@ test('Current native activate closes while native select only selects', async (t
   assert.equal(m.fatals.length, 0)
 })
 
-test('disabled current Resume is inert while native Close still closes', async (t) => {
+test('a current Session paints no Resume placeholder while native Close still closes', async (t) => {
   const m = await mounted(t)
   const { pane } = m
-  sendPickerAction(pane, 'resume', BROWSER)
-  await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.ok(picker(pane) !== undefined, 'the disabled Footer Resume never closes the Browser')
-  assert.deepEqual(m.resumeIntents, [], 'the disabled Footer Resume emits no intent')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'The current session is already active.')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the current Session never paints a disabled Resume button')
+  assert.ok(picker(pane) !== undefined)
+  assert.deepEqual(m.resumeIntents, [], 'no Resume intent is emitted for the current Session')
   sendPickerAction(pane, 'close', BROWSER)
   await waitUntil('native Close retires the Browser', () => picker(pane) === undefined)
   assert.deepEqual(m.resumeIntents, [])
@@ -1157,27 +1240,30 @@ test('a retired native Picker identity never closes or resumes the newer Browser
   })
 })
 
-test('footer keyboard focus visits only enabled actions', async (t) => {
+test('footer keyboard focus visits only the compact footer actions', async (t) => {
   const m = await mounted(t)
   const { pane } = m
   const actionLabels = (): string[] => (props(pane).actions as Array<Record<string, unknown>>)
     .map((action) => String(action.label))
 
   pane.key('\t')
-  await waitUntil('the first Tab focuses enabled Footer actions', () => props(pane).focus !== 'list' && actionLabels().includes('Details [F2] [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [F2] [Enter]'])
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'The current session is already active.')
+  await waitUntil('the first Tab focuses the compact Close', () => props(pane).focus !== 'list' && actionLabels().includes('Close [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined)
 
   pane.key('\u001b[C')
-  await waitUntil('ArrowRight skips disabled Resume and wraps to Close', () => actionLabels().includes('Close [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
+  await waitUntil('ArrowRight moves to Actions', () => actionLabels().includes('Actions [F3] [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Actions [F3] [Enter]'])
   pane.key('\u001b[C')
-  await waitUntil('the enabled footer ring returns to Details', () => actionLabels().includes('Details [F2] [Enter]'))
-  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Details [F2] [Enter]'])
+  await waitUntil('the two-action ring wraps to Close', () => actionLabels().includes('Close [Enter]'))
+  assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
 })
 
 test('empty Browser footer focus falls back to enabled Close', async (t) => {
-  const m = await mounted(t, reader({ list: async () => [] }), false)
+  const m = await mounted(t, reader({ list: async () => [] }), false, 'ready', {}, { sessionBrowser: true }, undefined, {
+    onAddDirectory: () => {},
+    sessionBrowserView: new SessionBrowserViewOwner(),
+  })
   const { pane } = m
   const actionLabels = (): string[] => (props(pane).actions as Array<Record<string, unknown>>)
     .map((action) => String(action.label))
@@ -1185,18 +1271,27 @@ test('empty Browser footer focus falls back to enabled Close', async (t) => {
   pane.key('\t')
   await waitUntil('the first Tab focuses enabled Close action', () => actionLabels().includes('Close [Enter]'))
   assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
-  assert.equal(pickerActionByBase(pane, 'details', BROWSER)?.disabled, 'Select a session to read its details.')
-  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, 'Select a session to resume.')
+  assert.equal(pickerActionByBase(pane, 'details', BROWSER), undefined,
+    'an empty Browser has no Details Footer button')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'an empty Browser has no Resume placeholder')
 
-  const previousFrames = pane.frameCount()
   pane.key('\u001b[C')
-  await waitUntil('the single enabled action retains focus', () => pane.frameCount() > previousFrames
-    && actionLabels().includes('Close [Enter]'))
+  await waitUntil('ArrowRight moves to Actions', () => actionLabels().includes('Actions [F3] [Enter]'))
+  pane.key('\u001b[C')
+  await waitUntil('the two-action ring returns to Close', () => actionLabels().includes('Close [Enter]'))
   assert.deepEqual(actionLabels().filter((label) => label.endsWith('[Enter]')), ['Close [Enter]'])
+  // With no typed target the Actions page still carries the shared secondary
+  // entries, and its ONE primary is Select.
+  await openActions(pane)
+  assert.equal(props(pane).title, 'Actions')
+  assert.equal(props(pane).subtitle, 'No Session target')
+  assert.deepEqual(items(pane).map((item) => item.id), ['action:view', 'action:add-directory'])
+  assert.deepEqual(footerBases(pane), ['back', 'select'])
 })
 
 for (const listState of ['empty', 'loading', 'unavailable', 'error'] as const) {
-  test(`Resume is disabled and inert while the persisted list is ${listState}`, async (t) => {
+  test(`no Resume placeholder is painted while the persisted list is ${listState}`, async (t) => {
     let resolveList!: (rows: SessionSummary[] | undefined) => void
     const loadingList = new Promise<SessionSummary[] | undefined>((resolve) => { resolveList = resolve })
     const m = await mounted(t, reader({
@@ -1206,7 +1301,11 @@ for (const listState of ['empty', 'loading', 'unavailable', 'error'] as const) {
         if (listState === 'error') throw new Error('controlled listing failure')
         return []
       },
-    }), false, listState === 'loading' ? 'loading' : listState === 'empty' ? 'ready' : 'error')
+    }), false, listState === 'loading' ? 'loading' : listState === 'empty' ? 'ready' : 'error',
+    {}, { sessionBrowser: true }, undefined, {
+      onAddDirectory: () => {},
+      sessionBrowserView: new SessionBrowserViewOwner(),
+    })
     try {
       const expectedEmpty = {
         empty: 'No persisted sessions are available.',
@@ -1215,16 +1314,11 @@ for (const listState of ['empty', 'loading', 'unavailable', 'error'] as const) {
         error: 'The session list could not be loaded.',
       } as const
       assert.equal(props(m.pane).empty, expectedEmpty[listState])
-      const resume = pickerActionByBase(m.pane, 'resume', BROWSER)
-      assert.ok(resume)
-      assert.notEqual(resume.disabled, undefined, 'no list result offers an enabled Resume')
-      if (listState === 'loading') {
-        assert.equal(resume.disabled, 'Sessions are still loading.')
-      } else {
-        assert.equal(resume.disabled, 'Select a session to resume.')
-      }
-      sendPickerAction(m.pane, 'resume', BROWSER)
-      assert.equal(m.resumeIntents.length, 0, 'a disabled Footer event is inert')
+      assert.equal(pickerActionByBase(m.pane, 'resume', BROWSER), undefined,
+        'no list result paints a Resume placeholder')
+      assert.deepEqual(footerBases(m.pane), ['close', 'actions'],
+        'the safe Close + Actions core stays available in every list state')
+      assert.equal(m.resumeIntents.length, 0)
       assert.equal(m.fatals.length, 0)
     } finally {
       if (listState === 'loading') resolveList([])
@@ -1417,7 +1511,7 @@ test('Details preserves search state, scrolls its own body, and emits read-only 
   await waitUntil('global cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
   sendSelect(pane, 'session:session-content', picker(pane)!.id)
   await waitUntil('content hit selected', () => props(pane).selected === 'session:session-content')
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('Details overlay replaces the picker', () => details(pane) !== undefined)
   assert.equal(picker(pane), undefined)
   assert.equal(layerNodes(pane, BROWSER).filter((node) => node.k === 'overlay').length, 1)
@@ -1487,7 +1581,7 @@ test('Details preserves search state, scrolls its own body, and emits read-only 
   await waitUntil('Esc returns to the same browse page', () => details(pane) === undefined && picker(pane) !== undefined)
   assert.equal(props(pane).query, 'needle')
   assert.equal(props(pane).selected, 'session:session-content')
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('second Details reading opens', () => details(pane) !== undefined)
   const secondBodyId = detailBody(pane)!.id
   assert.notEqual(secondBodyId, bodyId, 'each reading gets its own scroll-body identity')
@@ -1519,8 +1613,8 @@ test('Details preserves search state, scrolls its own body, and emits read-only 
     source: 'activate',
   })
   m.resumeSettlements[0]!({ kind: 'switched', sessionId: 'session-content' })
-  await waitUntil('activation settlement clears the pending state', () =>
-    pickerActionByBase(pane, 'resume', BROWSER)?.disabled === undefined)
+  await waitUntil('activation settlement restores the Resume primary', () =>
+    pickerActionByBase(pane, 'resume', BROWSER)?.primary === true)
   pane.key('\r')
   await waitUntil('Enter emits only a Resume intent', () => m.resumeIntents.length === 2)
   assert.deepEqual(m.resumeIntents[1], {
@@ -1568,7 +1662,7 @@ test('host migration-required state is read-only in row detail, content hits, an
   // The single card may already be selected, so wait for the frame that carries
   // the fresh revision-scoped action before sending it.
   await waitUntil('the selection frame is rendered', () => pane.frameCount() > framesBeforeSelect)
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('Details opens for the migration-required row', () => details(pane) !== undefined, 3_000)
   // The Host-authoritative state word reaches the grid value INTACT: the KV layout
   // aligns the pair, it never recomputes, reorders or drops the fact `rowStateText`
@@ -1587,7 +1681,7 @@ test('Details reports Unknown rather than inferring an absent createdAt', async 
   }), false)
   const { pane } = m
   await waitUntil('current row without createdAt is listed', () => items(pane).some((item) => item.id === 'session:session-current'))
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('Details opens for row without createdAt', () => details(pane) !== undefined)
   const grids = detailGroups(pane)
   assert.deepEqual(grids.get('workspace')?.filter(([label]) => label === 'Created' || label === 'Updated'), [
@@ -1716,13 +1810,8 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   const { pane } = m
   assert.ok(m.renderer.sessionBrowserPresentation, 'the missing `kv` kind refuses no business entry')
   await waitUntil('the row is listed', () => items(pane).some((item) => item.id === 'session:session-current'))
-  // Use the Footer keyboard route (Tab focuses the FIRST enabled action, Enter
-  // activates it). Unlike a raw `action` event id, this carries no revision, so
-  // the just-published Activity frame cannot invalidate it.
-  pane.key('\t')
-  await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
-  pane.key('\r')
+  // Use the direct read-only chord: the compact footer carries Close/Actions/primary.
+  pane.key('\x1bOQ')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   assert.equal(kvNodes(pane).length, 0, 'not one `kv` node reached a pane that cannot draw one')
   assert.equal(detailGroups(pane).size, 0, 'and no grid is read as the fact source')
@@ -1760,13 +1849,8 @@ test('native Session: a KV re-render and a resize never remount the Reader body'
   await waitUntil('the rows are listed', () => items(pane).length > 0)
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the row is selected', () => props(pane).selected === 'session:session-other')
-  // Use the Footer keyboard route (Tab focuses the FIRST enabled action, Enter
-  // activates it). Unlike a raw `action` event id, this carries no revision, so
-  // the just-published Activity frame cannot invalidate it.
-  pane.key('\t')
-  await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>).some(action => String(action.label).includes('Details [F2] [Enter]')))
-  pane.key('\r')
+  // Use the direct read-only chord: the compact footer carries Close/Actions/primary.
+  pane.key('\x1bOQ')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   assert.ok(kvNodes(pane).length > 0, 'the short-fact groups paint native grids on a kv-capable pane')
   assert.ok(detailGroups(pane).size >= 1, 'the grids carry group facts')
@@ -1788,7 +1872,7 @@ test('native Session: a KV re-render and a resize never remount the Reader body'
   // op queued by the previous reading can never address this one.
   pane.key('\u001b')
   await waitUntil('Esc returns to the browse page', () => details(pane) === undefined && picker(pane) !== undefined)
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('the second reading opens', () => details(pane) !== undefined)
   assert.notEqual(detailBody(pane)!.id, bodyId, 'a new reading gets its own scroll body')
   assert.deepEqual(detailGroups(pane), factsBefore, 'and it reads the same facts again')
@@ -1806,7 +1890,7 @@ test('TSP PR3: the real presenter reports its typed Session row and keeps it thr
       dispose() {},
       async *[Symbol.asyncIterator]() {
         yield {
-          type: 'baseline' as const,
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
           items: [{
             workspaceId: 'ws-current',
             path: '/workspace/project',
@@ -1833,11 +1917,7 @@ test('TSP PR3: the real presenter reports its typed Session row and keeps it thr
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the Session selection report', () => m.inspectorSelections.at(-1)?.sessionId === 'session-other')
 
-  pane.key('\t')
-  await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>)
-      .some(action => String(action.label).includes('Details [F2] [Enter]')))
-  pane.key('\r')
+  pane.key('\x1bOQ')
   await waitUntil('the Details Reader opens', () => details(pane) !== undefined)
   assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-other', origin: 'browse' },
     'Details keeps the SAME admitted typed Session alive; it neither clears nor reopens it')
@@ -1870,7 +1950,7 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
       dispose() {},
       async *[Symbol.asyncIterator]() {
         yield {
-          type: 'baseline' as const,
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
           items: [{
             workspaceId: 'ws-current',
             path: '/workspace/project',
@@ -1901,9 +1981,9 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
   await waitUntil('the initial typed selection report', () =>
     m.inspectorSelections.at(-1)?.sessionId === 'session-current')
   const pickerId = picker(pane)!.id
-  const detailsAction = pickerActionByBase(pane, 'details', BROWSER)
-  assert.ok(detailsAction !== undefined, 'the committed native details action exists')
-  const token = String(detailsAction.id)
+  const actionsAction = pickerActionByBase(pane, 'actions', BROWSER)
+  assert.ok(actionsAction !== undefined, 'the committed native Actions action exists')
+  const token = String(actionsAction.id)
   assert.match(token, /#\d+$/u, 'the native action token embeds the committed revision')
 
   await waitUntil('the first read is pending', () => reads === 1 && pending.length === 1)
@@ -1918,7 +1998,7 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
     return undefined
   }
   await waitUntil('the preview paints the settled wire fact', () => String(previewFact('Turns')) === '1')
-  assert.equal(String(pickerActionByBase(pane, 'details', BROWSER)?.id), token,
+  assert.equal(String(pickerActionByBase(pane, 'actions', BROWSER)?.id), token,
     'inspector-only data must not advance the native action revision')
 
   // A same-id invalidation performs ONE trailing read and repaints its newer
@@ -1928,11 +2008,13 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
   await waitUntil('the trailing read is pending', () => reads === 2 && pending.length === 1)
   pending.shift()!({ kind: 'ready', data: { ...data, asOfSeq: 2, stats: { ...data.stats!, turns: 2 } } })
   await waitUntil('the preview paints the newer same-id wire fact', () => String(previewFact('Turns')) === '2')
-  assert.equal(String(pickerActionByBase(pane, 'details', BROWSER)?.id), token,
+  assert.equal(String(pickerActionByBase(pane, 'actions', BROWSER)?.id), token,
     'the same-id refresh must not advance the native action revision')
 
   sendAction(pane, token, undefined, pickerId)
-  await waitUntil('the painted native details action is admitted', () => details(pane) !== undefined)
+  await waitUntil('the painted native Actions action is admitted', () => props(pane).title === 'Session Actions')
+  await chooseMenuItem(pane, 'Read-only Details [F2]')
+  await waitUntil('Details opens from the painted Actions action', () => details(pane) !== undefined)
   const detailFacts = [...detailGroups(pane).values()].flat()
   assert.equal(detailFacts.find(([label]) => label === 'Turns')?.[1], '2',
     'Details reads the same source\'s newer cut')
@@ -2026,7 +2108,7 @@ test('TSP PR3: an accepted Search result removal exits Details and a late exact 
   await waitUntil('global cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
   sendSelect(pane, 'session:session-content', picker(pane)!.id)
   await waitUntil('content hit selected', () => props(pane).selected === 'session:session-content')
-  sendPickerAction(pane, 'details', BROWSER)
+  pane.key('\x1bOQ')
   await waitUntil('Details opens', () => details(pane) !== undefined)
   assert.deepEqual(m.inspectorSelections.at(-1), { sessionId: 'session-content', origin: 'search' },
     'Details keeps the same admitted Search target')
@@ -2096,11 +2178,7 @@ test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', a
   await waitUntil('global cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the X result is selected', () => props(pane).selected === 'session:session-other')
-  pane.key('\t')
-  await waitUntil('the Footer focuses Details', () =>
-    ((pickerProps(pane, BROWSER).actions ?? []) as Array<{ readonly label?: unknown }>)
-      .some(action => String(action.label).includes('Details [F2] [Enter]')))
-  pane.key('\r')
+  pane.key('\x1bOQ')
   await waitUntil('Details opens for X', () => details(pane) !== undefined)
 
   // The official roster loses X while Y (session-content) remains accepted and
@@ -2124,4 +2202,860 @@ test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', a
   await waitUntil('Enter emits exactly the visible selection resume', () => m.resumeIntents.length === 1)
   assert.equal(m.resumeIntents[0]!.sessionId, 'session-content')
   assert.notEqual(m.resumeIntents[0]!.sessionId, 'session-other')
+})
+
+// ── SB-3 Slice 7: compact footer, same-layer Actions/View/danger pages ─────
+
+const ARCHIVE_WORKSPACE = 'ws-archive-test'
+
+/** One official Workspace baseline with a proven archived Session. */
+function archiveWorkspaceFacts(): SessionWorkspaceFactsPort {
+  return {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline',
+          archivedSessionIds: ['session-archived'],
+          pinnedSessionIds: [] as const,
+          items: [{
+            workspaceId: ARCHIVE_WORKSPACE,
+            path: '/srv/archive',
+            title: 'Archive',
+            sessionIds: ['session-current', 'session-other', 'session-archived'],
+          }],
+        }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+}
+
+const archiveRows = (): SessionSummary[] => [
+  row('session-current', { live: true }),
+  row('session-other', { updatedAt: 90 }),
+  row('session-archived', { updatedAt: 80 }),
+]
+
+function archiveReader(): SessionReader {
+  return reader({
+    list: async () => archiveRows(),
+    projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, {
+      title: `${entry.id} title`,
+      preset: 'reviewer',
+    }])),
+    search: async () => ({
+      items: [
+        { sessionId: 'session-other', snippet: 'other hit' },
+        { sessionId: 'session-archived', snippet: 'archived hit' },
+      ],
+      hasMore: false,
+    }),
+  })
+}
+
+test('a Direct current Session paints no Archive action while a sibling keeps it', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), {
+    onAddDirectory: () => {},
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    archiveCurrentSupported: false,
+  })
+  const { pane } = m
+  await waitUntil('the current row is listed', () => items(pane).some((item) => item.id === 'session:session-current'))
+  sendSelect(pane, 'session:session-current', picker(pane)!.id)
+  await waitUntil('the current row is selected', () => props(pane).selected === 'session:session-current')
+  assert.ok(footerBases(pane).includes('actions'), `current footer bases: ${JSON.stringify(footerBases(pane))}`)
+  pane.key('\x1bOR')
+  await waitUntil('the Direct current Actions page opens',
+    () => String(pickerProps(pane, BROWSER).title ?? '').endsWith('Actions'))
+  assert.equal(items(pane).some((item) => item.id === 'action:archive'), false,
+    'Direct current paints no Archive session action')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => props(pane).title === 'Sessions')
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the sibling is selected', () => props(pane).selected === 'session:session-other')
+  pane.key('\x1bOR')
+  await waitUntil('the sibling Actions page opens',
+    () => String(pickerProps(pane, BROWSER).title ?? '').endsWith('Actions'))
+  assert.ok(items(pane).some((item) => item.id === 'action:archive'),
+    'a non-current sibling keeps the ordinary Archive action')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('the compact footer keeps ONE shape across advertised pane widths', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true, cols: 50 },
+    archiveWorkspaceFacts(), { onAddDirectory: () => {}, sessionBrowserView: new SessionBrowserViewOwner() })
+  const { pane } = m
+  await waitUntil('the Session rows are listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  for (const cols of [50, 70, 120]) {
+    sendResize(pane, cols)
+    await waitUntil(`the ${cols}-column frame repaints`, () => picker(pane) !== undefined)
+    sendSelect(pane, 'session:session-other', picker(pane)!.id)
+    await waitUntil(`the Session row is selected at ${cols} columns`, () => props(pane).selected === 'session:session-other')
+    assert.deepEqual(footerBases(pane), ['close', 'actions', 'resume'],
+      `the ${cols}-column footer is the SAME Close + Actions + Resume shape`)
+    assert.deepEqual(footerLabels(pane), ['Close', 'Actions [F3]', 'Resume'])
+    assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.primary, true)
+  }
+  assert.equal(m.fatals.length, 0)
+})
+
+test('compact footer primary follows the painted target and never paints a disabled Resume', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('show')
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onCopySessionId: async () => true,
+      onArchiveSession: async () => ({ kind: 'stale' }),
+      onUnarchiveSession: async () => ({ kind: 'stale' }),
+      onWorkspaceNewSession: () => {},
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the archived row is visible under Show', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  assert.match(String(props(pane).subtitle), /Archived shown/u,
+    'the Browse subtitle names a non-default archive filter')
+
+  // Current Session: no primary at all (never a disabled Resume placeholder).
+  await waitUntil('the current row is the initial selection', () => props(pane).selected === 'session:session-current')
+  assert.deepEqual(footerBases(pane), ['close', 'actions'])
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined)
+
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('a normal non-current Session is selected', () => props(pane).selected === 'session:session-other')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'resume'])
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER)?.disabled, undefined)
+
+  sendSelect(pane, 'session:session-archived', picker(pane)!.id)
+  await waitUntil('the archived Session is selected', () => props(pane).selected === 'session:session-archived')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'unarchive'],
+    'an archived row paints the ONE explicit Unarchive primary, never Resume')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined)
+
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the Folder is selected', () => props(pane).selected === `workspace:${ARCHIVE_WORKSPACE}`)
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'new-session'],
+    'a Folder keeps its real New session primary')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined)
+  assert.deepEqual(m.resumeIntents, [])
+})
+
+test('F3/F4 open the same-layer pages only from the root list and are inert elsewhere', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      sessionBrowserView: new SessionBrowserViewOwner(),
+    })
+  const { pane, renderer } = m
+  await waitUntil('the rows are listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session row is selected', () => props(pane).selected === 'session:session-other')
+
+  pane.key('\x1bOR')
+  await waitUntil('exact F3 opens the same-layer Actions page', () => props(pane).title === 'Session Actions')
+  pane.key('\x1b')
+  await waitUntil('Esc returns to Browse', () => props(pane).title === 'Sessions')
+  pane.key('\x1bOS')
+  await waitUntil('exact F4 opens the same-layer View page', () => props(pane).title === 'View Options')
+  pane.key('\x1b')
+  await waitUntil('Esc returns from View', () => props(pane).title === 'Sessions')
+
+  // Illegal F3 target: a Folder has no Session row.
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the Folder is selected', () => props(pane).selected === `workspace:${ARCHIVE_WORKSPACE}`)
+  pane.key('\x1bOR')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(props(pane).title, 'Sessions', 'F3 on a Folder dispatches no Actions page')
+
+  // Details owns its own keyboard.
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session row is selected again', () => props(pane).selected === 'session:session-other')
+  pane.key('\x1bOQ')
+  await waitUntil('Details opens', () => details(pane) !== undefined)
+  pane.key('\x1bOR')
+  pane.key('\x1bOS')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(details(pane) !== undefined, 'F3/F4 cannot replace the Details reading')
+  pane.key('\x1b')
+  await waitUntil('Details returns', () => details(pane) === undefined)
+
+  // The inline directory path editor owns its keys.
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Add directory')
+  await waitUntil('the path editor is open', () => props(pane).title === 'Add directory')
+  pane.key('\x1bOR')
+  pane.key('\x1bOS')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(props(pane).title, 'Add directory', 'F3/F4 never leave the directory path mode')
+  pane.key('\x1b')
+  await waitUntil('the path editor cancels', () => props(pane).title === 'Sessions')
+
+  // A suspended modal outranks every Browser chord.
+  const approval = renderer.interaction.showApprovalPrompt({ toolName: 'bash', reason: 'modal first' }, true)
+  await waitUntil('the modal owns the layer', () => layerNodes(pane, 'modal-').some((node) => node.k === 'overlay'))
+  pane.key('\x1bOR')
+  pane.key('\x1bOS')
+  pane.key('y')
+  assert.equal(await approval, 'allowed-once')
+  await waitUntil('the Browser returns after the modal', () => picker(pane) !== undefined && props(pane).title === 'Sessions')
+
+  // Modified chords never match the exact unmodified local keys.
+  const frames = pane.frameCount()
+  pane.key('\x1b[1;3R')
+  pane.key('\x1b[1;5S')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(props(pane).title, 'Sessions', 'Alt+F3 and Ctrl+F4 never open a page')
+  assert.ok(pane.frameCount() >= frames)
+  assert.equal(m.fatals.length, 0)
+})
+
+test('the same-layer Actions page lists the exact SB-3 actions and select only highlights', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('show')
+  const archiveCalls: Array<{ readonly sessionId: string; readonly viewRevision: number }> = []
+  const copyCalls: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onCopySessionId: async (sessionId) => { copyCalls.push(sessionId); return true },
+      onArchiveSession: async (sessionId, viewRevision) => {
+        archiveCalls.push({ sessionId, viewRevision })
+        return { kind: 'archived', stopRequested: false, notice: 'Session archived' }
+      },
+      onUnarchiveSession: async () => ({ kind: 'unarchived', notice: 'Session unarchived' }),
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the archived and ordinary rows are listed', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('a normal Session row is selected', () => props(pane).selected === 'session:session-other')
+  const viewRevision = 1
+  await openActions(pane)
+  assert.deepEqual(items(pane).map((item) => item.label), [
+    'Read-only Details [F2]', 'Copy Session ID', 'Archive session', 'View Options [F4]', 'Add directory',
+  ], 'a normal Session offers the full SB-3 action set with no future action')
+  assert.deepEqual(items(pane).map((item) => item.id), [
+    'action:details', 'action:copy', 'action:archive', 'action:view', 'action:add-directory',
+  ])
+
+  // `select` is a HIGHLIGHT: no write, still the same page.
+  const archiveItem = items(pane).find((item) => item.id === 'action:archive')!
+  const beforeSelectFrame = pane.frameCount()
+  sendSelect(pane, 'action:archive', picker(pane)!.id)
+  await waitUntil('the archive item is highlighted', () => pane.frameCount() > beforeSelectFrame
+    && props(pane).selected === 'action:archive')
+  assert.deepEqual(archiveCalls, [], 'select dispatches nothing')
+  assert.equal(props(pane).title, 'Session Actions', 'select never leaves the Actions page')
+
+  // A row activation of a MUTATION item is still highlight-only.
+  const archivedBefore = pane.frameCount()
+  sendActivate(pane, 'action:archive', picker(pane)!.id)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(archiveCalls, [], 'a mutation row activation is not a business commit')
+  assert.ok(pane.frameCount() >= archivedBefore)
+
+  // The explicit Select is the ONE commit and carries the painted view revision.
+  sendPickerAction(pane, 'select', BROWSER)
+  await waitUntil('explicit Select dispatches exactly one archive', () => archiveCalls.length === 1)
+  assert.deepEqual(archiveCalls[0], { sessionId: 'session-other', viewRevision })
+  await waitUntil('the archived outcome returns to Browse', () => props(pane).title === 'Sessions')
+  await waitUntil('the archived notice is visible', () => sheetText(pane, 'dock').includes('Session archived'))
+
+  // Copy is the SAME shared clipboard policy seam.
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Copy Session ID')
+  await waitUntil('Copy Session ID reaches the shared clipboard policy', () => copyCalls.length === 1)
+  assert.deepEqual(copyCalls, ['session-other'])
+  await waitUntil('the copy notice is visible', () => sheetText(pane, 'dock').includes('Session ID copied'))
+
+  // An archived row exposes Unarchive, never Archive, Details and Copy stay.
+  sendSelect(pane, 'session:session-archived', picker(pane)!.id)
+  await waitUntil('the archived row is selected', () => props(pane).selected === 'session:session-archived')
+  await openActions(pane)
+  assert.deepEqual(items(pane).map((item) => item.id), [
+    'action:details', 'action:copy', 'action:unarchive', 'action:view', 'action:add-directory',
+  ], 'an archived row never offers Archive')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to the archived row', () => props(pane).selected === 'session:session-archived')
+  assert.deepEqual(m.resumeIntents, [], 'an archived row is never resumed')
+})
+
+test('the only-known empty archived view states No archived sessions and never fakes an unknown one', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  const newSessionCalls: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onWorkspaceNewSession: (workspaceId, closeAfterCommit) => {
+        newSessionCalls.push(`${workspaceId}:${String(closeAfterCommit)}`)
+      },
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('global cards search is ready', () => props(pane).layout === 'cards' && props(pane).state === 'ready')
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('a search result is selected', () => props(pane).selected === 'session:session-other')
+
+  pane.key('\x1bOS')
+  await waitUntil('F4 opens the View page', () => props(pane).title === 'View Options')
+  assert.deepEqual(items(pane).map((item) => item.label), ['Hide', 'Show', 'Only'])
+  assert.deepEqual(props(pane).current, ['filter:hide'], 'the active filter is the client-native current badge')
+
+  // Show applies immediately and preserves query/selection.
+  await chooseMenuItem(pane, 'Show')
+  await waitUntil('Show applies through the shared view owner', () => view.filter() === 'show')
+  await waitUntil('Show returns to the SAME Browse card', () => props(pane).layout === 'cards' && props(pane).query === 'needle')
+  assert.equal(props(pane).selected, 'session:session-other', 'Show preserves the typed selection')
+  assert.match(String(props(pane).subtitle), /Archived shown/u, 'a non-default filter is named in the subtitle')
+
+  // Only applies immediately too; a ready empty result states the truth.
+  pane.key('\x1bOS')
+  await waitUntil('F4 opens View again', () => props(pane).title === 'View Options')
+  await chooseMenuItem(pane, 'Only')
+  await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
+  await waitUntil('Only returns to Browse', () => props(pane).layout === 'cards' && props(pane).query === 'needle')
+  assert.match(String(props(pane).subtitle), /Archived only/u)
+
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [archiveRows()[0]!, archiveRows()[1]!],
+    query: 'needle',
+    resumePending: false,
+    searchState: 'ready',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    archiveFilter: 'only',
+    workspace: {
+      revision: 2,
+      state: 'ready',
+      facts: [{
+        workspaceId: ARCHIVE_WORKSPACE,
+        path: '/srv/archive',
+        title: 'Archive',
+        sessionIds: ['session-current', 'session-other'],
+      }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  await waitUntil('the known-ready empty Only result states the exact empty text',
+    () => props(pane).empty === 'No archived sessions')
+
+  // Leave the search card first: the tree selection must be a real browse
+  // target, not a retained query.
+  pane.key('\x1b')
+  await waitUntil('Esc returns to the empty-query tree browse',
+    () => props(pane).query === '' && props(pane).layout === 'tree')
+  // Positive control: the real Folder New capability is installed and painted
+  // before Only. A fixture without it cannot prove that Only HIDES a target.
+  view.setFilter('hide')
+  const treeWorkspace = {
+    revision: 4,
+    state: 'ready' as const,
+    facts: [{
+      workspaceId: ARCHIVE_WORKSPACE,
+      path: '/srv/archive',
+      title: 'Archive',
+      sessionIds: ['session-current', 'session-other'],
+    }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [archiveRows()[0]!, archiveRows()[1]!],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 4,
+    archiveFilter: 'hide',
+    workspace: treeWorkspace,
+  })
+  await waitUntil('the real Folder is listed before Only',
+    () => props(pane).layout === 'tree' && items(pane).some((item) => item.id === `workspace:${ARCHIVE_WORKSPACE}`))
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the legal Folder selection paints its real New action',
+    () => pickerActionByBase(pane, 'new-session', BROWSER) !== undefined)
+
+  // Switch to Only through the real View page, then publish the same tree with
+  // a proven empty archived corpus.
+  pane.key('\x1bOS')
+  await waitUntil('F4 opens View for Only', () => props(pane).title === 'View Options')
+  await chooseMenuItem(pane, 'Only')
+  await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [archiveRows()[0]!, archiveRows()[1]!],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 5,
+    archiveFilter: 'only',
+    workspace: { ...treeWorkspace, revision: 5 },
+  })
+  await waitUntil('the tree layout paints the exact Only empty state',
+    () => props(pane).layout === 'tree' && props(pane).empty === 'No archived sessions')
+  assert.deepEqual(items(pane), [], 'no hidden Folder/row is a visible Only-empty target')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'the Only known-empty footer never paints the hidden Folder New')
+  assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
+    'the Only known-empty footer never paints Resume')
+  assert.equal(pickerActionByBase(pane, 'unarchive', BROWSER), undefined,
+    'the Only known-empty footer never paints Unarchive')
+  assert.ok(pickerActionByBase(pane, 'actions', BROWSER),
+    'the legal no-target Actions page stays reachable')
+
+  // Keyboard/native pointers cannot reach the hidden Folder or its New action.
+  const newSessionsBefore = newSessionCalls.length
+  pane.key('\x1b[B')
+  pane.key('\r')
+  sendActivate(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(newSessionCalls.length, newSessionsBefore,
+    'a hidden Folder target from keyboard/native input can never create a Session')
+  assert.deepEqual(m.resumeIntents, [], 'the hidden current row is never resumed')
+
+  // Actions is the no-target page: View/Add only, never New/Use directory.
+  sendPickerAction(pane, 'actions', BROWSER)
+  await waitUntil('the no-target Actions page opens', () => props(pane).title === 'Actions')
+  assert.deepEqual(items(pane).map((item) => item.id), ['action:view', 'action:add-directory'],
+    'the Only known-empty Actions page offers no hidden Folder target')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to the Only empty Browse', () => props(pane).title === 'Sessions')
+
+  // A real empty roster is the SAME known Only-empty state.
+  m.publishSnapshot({
+    listState: 'empty',
+    rows: [],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 6,
+    archiveFilter: 'only',
+    workspace: { ...treeWorkspace, revision: 6, facts: [{ ...treeWorkspace.facts[0]!, sessionIds: [] }] },
+  })
+  await waitUntil('a real empty roster also states No archived sessions',
+    () => props(pane).empty === 'No archived sessions')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'an empty roster still withholds every hidden Folder target')
+  assert.ok(pickerActionByBase(pane, 'actions', BROWSER))
+
+  // An UNKNOWN archive view is not an empty archived result.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [archiveRows()[0]!, archiveRows()[1]!],
+    query: 'needle',
+    resumePending: false,
+    searchState: 'ready',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+    archiveFilter: 'only',
+    workspace: {
+      revision: 3,
+      state: 'unavailable',
+      facts: [],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: false,
+      answerEligibility: undefined,
+    },
+  })
+  await waitUntil('the unknown view publishes', () => props(pane).empty !== 'No archived sessions')
+  assert.notEqual(props(pane).empty, 'No archived sessions',
+    'an unknown archive view never fakes a no-archived-sessions result')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an open Folder Actions page retires when Only turns known-empty', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const newSessions: string[] = []
+  const usedDirectories: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onUseDirectory: (workspaceId) => { usedDirectories.push(workspaceId) },
+      onWorkspaceNewSession: (workspaceId) => { newSessions.push(workspaceId) },
+      sessionBrowserView: view,
+    }, null)
+  const { pane } = m
+  const workspace = {
+    revision: 2,
+    state: 'ready' as const,
+    facts: [{
+      workspaceId: ARCHIVE_WORKSPACE,
+      path: '/srv/archive',
+      title: 'Archive',
+      sessionIds: ['session-archived'],
+    }],
+    archivedSessionIds: new Set(['session-archived']),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [{ ...row('session-archived'), archive: 'archived' as const }],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    archiveFilter: 'only',
+    workspace,
+  })
+  await waitUntil('the sessionless Only tree lists the real Folder',
+    () => items(pane).some((item) => item.id === `workspace:${ARCHIVE_WORKSPACE}`))
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the legal Folder New primary is painted',
+    () => pickerActionByBase(pane, 'new-session', BROWSER) !== undefined)
+  sendPickerAction(pane, 'actions', BROWSER)
+  await waitUntil('the Folder Actions page opens', () => props(pane).title === 'Folder Actions')
+  assert.ok(items(pane).some((item) => item.id === 'action:use-directory'),
+    'the captured sessionless Folder offers its legal Use directory secondary')
+
+  // The last archived row disappears from the SAME root facts (external
+  // Unarchive): Only becomes known-empty. The already-open Folder page must
+  // retire to Browse and the captured target must never dispatch.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [{ ...row('session-archived'), archive: 'current' as const }],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+    archiveFilter: 'only',
+    workspace: { ...workspace, revision: 3, archivedSessionIds: new Set<string>() },
+  })
+  await waitUntil('the stale Folder Actions page retires to Browse',
+    () => props(pane).title === 'Sessions')
+  assert.deepEqual(items(pane), [], 'the Only known-empty Browse exposes no hidden target')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'the retired Folder page exposes no New target')
+  assert.equal(pickerActionByBase(pane, 'use-directory', BROWSER), undefined,
+    'the retired Folder page exposes no Use directory target')
+  assert.ok(pickerActionByBase(pane, 'actions', BROWSER),
+    'the legal no-target Actions entry stays reachable')
+  assert.deepEqual(newSessions, [], 'no captured New target dispatched after the transition')
+  assert.deepEqual(usedDirectories, [], 'no captured Use directory target dispatched after the transition')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an archived row keeps the Archived prefix and offers no Resume/Archive', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('show')
+  const archiveCalls: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onCopySessionId: async () => true,
+      onArchiveSession: async (sessionId) => { archiveCalls.push(sessionId); return { kind: 'stale' } },
+      onUnarchiveSession: async () => ({ kind: 'stale' }),
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the archived row is visible under Show', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  const archivedRow = items(pane).find((item) => item.id === 'session:session-archived')!
+  assert.ok(String(archivedRow.label).startsWith('Archived · '),
+    `the archived identity is the existing label prefix: ${String(archivedRow.label)}`)
+  assert.ok(!String(archivedRow.label).includes('[Archived]'), 'no new badge capability is used')
+  sendSelect(pane, 'session:session-archived', picker(pane)!.id)
+  await waitUntil('the archived row is selected', () => props(pane).selected === 'session:session-archived')
+  assert.deepEqual(footerBases(pane), ['close', 'actions', 'unarchive'],
+    'the ONE primary is Unarchive; no disabled Resume placeholder exists')
+  await openActions(pane)
+  assert.equal(items(pane).some((item) => item.id === 'action:archive'), false)
+  assert.ok(items(pane).some((item) => item.id === 'action:unarchive'))
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to the archived row', () => props(pane).selected === 'session:session-archived')
+  const frames = pane.frameCount()
+  pane.key('\r')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(m.resumeIntents, [], 'Enter on an archived row never emits a Resume intent')
+  assert.deepEqual(archiveCalls, [], 'Enter on an archived row dispatches no archive')
+  assert.ok(pane.frameCount() >= frames)
+  await waitUntil('the refusal is stated truthfully', () => sheetText(pane, 'dock').includes('Session archived'))
+})
+
+function unknownArchiveFacts(): SessionWorkspaceFactsPort {
+  return {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+}
+
+test('an unprovable archive view never offers or dispatches Resume', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    unknownArchiveFacts(), { onAddDirectory: () => {} })
+  const { pane } = m
+  await waitUntil('the rows are listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session row is selected', () => props(pane).selected === 'session:session-other')
+  assert.deepEqual(footerBases(pane), ['close', 'actions'],
+    'no Resume primary is painted when the archive fact is unknown')
+  pane.key('\r')
+  await waitUntil('the unknown admission is stated truthfully',
+    () => sheetText(pane, 'dock').includes('Archive unavailable — Session archive state is unknown'))
+  assert.deepEqual(m.resumeIntents, [], 'Enter dispatches no Resume intent under an unknown archive view')
+})
+
+test('the danger confirmation defaults to Cancel, dispatches ONE stop and withholds an unpaintable commit', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('show')
+  const archiveCalls: Array<{ readonly sessionId: string; readonly viewRevision: number }> = []
+  const stopCalls: Array<{ readonly sessionId: string; readonly viewRevision: number }> = []
+  let roster = archiveRows()
+  const m = await mounted(t, reader({
+    list: async () => roster,
+    projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, {
+      title: `${entry.id} title`,
+      preset: 'reviewer',
+    }])),
+    search: async () => ({ items: [], hasMore: false }),
+  }), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onCopySessionId: async () => true,
+      onArchiveSession: async (sessionId, viewRevision) => {
+        archiveCalls.push({ sessionId, viewRevision })
+        return {
+          kind: 'needs-confirmation',
+          activity: [
+            { kind: 'turn' },
+            { kind: 'subagent', items: [{ id: 'child-a' }, { id: 'child-b' }] },
+            { kind: 'job', items: [{ id: 'job-a' }] },
+          ] as const,
+        }
+      },
+      onConfirmArchiveStop: async (sessionId, viewRevision) => {
+        stopCalls.push({ sessionId, viewRevision })
+        return { kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' }
+      },
+      onUnarchiveSession: async () => ({ kind: 'stale' }),
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the ordinary row is listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session row is selected', () => props(pane).selected === 'session:session-other')
+
+  const openConfirm = async (): Promise<void> => {
+    await openActions(pane)
+    await chooseMenuItem(pane, 'Archive session')
+    await waitUntil('the typed active refusal opens the danger page', () => confirmOverlay(pane) !== undefined)
+  }
+  await openConfirm()
+  assert.deepEqual(archiveCalls, [{ sessionId: 'session-other', viewRevision: 1 }],
+    'the archive gesture carries the painted target and view revision exactly once')
+  const text = confirmPageText(pane)
+  assert.match(text, /Target: session-other title · session-other/u, 'the exact target is readable')
+  assert.match(text, /Host reports: Running turn · 2 active subagents · Running job/u,
+    'the real Host activity families are readable together')
+  assert.match(text, /Queued input may be discarded/u, 'the queued-input risk is readable')
+  assert.match(text, /Session history will be retained/u, 'the retained-history fact is readable')
+  assert.ok(confirmCancelNode(pane) !== undefined && confirmStopNode(pane) !== undefined,
+    'both decisions are real painted controls')
+  assert.match(sheetText(pane, BROWSER), /Cancel \[Enter\]/u, 'Cancel is the default focus')
+
+  // Default Enter = Cancel, zero stop dispatch.
+  pane.key('\r')
+  await waitUntil('default Cancel returns to the Actions page with zero stop',
+    () => stopCalls.length === 0 && props(pane).title === 'Session Actions')
+  // Escape/Back from the danger page dispatches nothing either.
+  await chooseMenuItem(pane, 'Archive session')
+  await waitUntil('the danger page opens again', () => confirmOverlay(pane) !== undefined)
+  pane.key('\x1b')
+  await waitUntil('Escape returns to the Actions page with zero stop',
+    () => stopCalls.length === 0 && props(pane).title === 'Session Actions')
+  pane.key('\x1b')
+  await waitUntil('the Actions page Back returns to Browse', () => props(pane).title === 'Sessions')
+
+  // The explicit Stop & Archive is ONE `stopActivity` dispatch for the SAME target.
+  await openConfirm()
+  pane.key('\t')
+  await waitUntil('Tab focuses Stop & Archive', () => sheetText(pane, BROWSER).includes('Stop & Archive [Enter]'))
+  pane.key('\r')
+  await waitUntil('explicit Stop dispatches exactly one stop', () => stopCalls.length === 1)
+  assert.deepEqual(stopCalls[0], { sessionId: 'session-other', viewRevision: 1 })
+  await waitUntil('the stop outcome returns to Browse', () => props(pane).title === 'Sessions')
+  await waitUntil('the stop notice is truthful', () => sheetText(pane, 'dock').includes('Archived · Stop requested'))
+  assert.equal(stopCalls.length, 1, 'no second stop is dispatched after the page closed')
+
+  // The commit is withheld when the exact decision can no longer be painted:
+  // the AUTHORITATIVE roster drops the target while the danger page is open.
+  await openConfirm()
+  const stopNode = confirmStopNode(pane)
+  assert.ok(stopNode !== undefined)
+  roster = [archiveRows()[0]!]
+  m.owner.refresh()
+  await waitUntil('the authoritative roster drops the target and the commit control',
+    () => confirmStopNode(pane) === undefined
+      && confirmPageText(pane).includes('no longer in this view'))
+  pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'session-browser-confirm-stop' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(stopCalls.length, 1, 'an unpainted commit control can never dispatch')
+  pane.key('\x1b')
+  await waitUntil('Cancel remains the safe exit', () => props(pane).title === 'Session Actions')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a stale archive result and a stale footer token dispatch nothing and report truthfully', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onArchiveSession: async () => ({ kind: 'stale' }),
+      onUnarchiveSession: async () => ({ kind: 'stale' }),
+      onCopySessionId: async () => true,
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the ordinary rows are listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the Session row is selected', () => props(pane).selected === 'session:session-other')
+
+  // A stale painted footer token belongs to an older frame: zero dispatch.
+  const resumeToken = String(pickerActionByBase(pane, 'resume', BROWSER)!.id)
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: archiveRows(),
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1, state: 'ready',
+      facts: [{ workspaceId: ARCHIVE_WORKSPACE, path: '/srv/archive', title: 'Archive', sessionIds: ['session-current', 'session-other', 'session-archived'] }],
+      archivedSessionIds: new Set(['session-archived']), pinnedSessionIds: [], baselineProven: true, answerEligibility: undefined,
+    },
+  })
+  await waitUntil('the newer frame repaints the same selection', () => props(pane).selected === 'session:session-other')
+  const surface = pane.frames().at(-1)!.sf
+  pane.event({ ev: 'action', sf: surface, id: picker(pane)!.id, act: resumeToken })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(m.resumeIntents, [], 'a stale resume#revision token dispatches nothing')
+  const freshToken = String(pickerActionByBase(pane, 'resume', BROWSER)!.id)
+  assert.notEqual(freshToken, resumeToken)
+  sendAction(pane, freshToken, undefined, picker(pane)!.id)
+  await waitUntil('the current painted token dispatches once', () => m.resumeIntents.length === 1)
+
+  // A stale Actions page visit can never commit into the newer visit.
+  await openActions(pane)
+  const oldMenuPicker = picker(pane)!.id
+  pane.key('\x1b')
+  await waitUntil('the first Actions visit closes', () => props(pane).title === 'Sessions')
+  await openActions(pane)
+  const before = pane.frameCount()
+  pane.event({ ev: 'activate', sf: surface, id: oldMenuPicker, item: 'action:archive' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(pane.frameCount() >= before)
+  assert.equal(props(pane).title, 'Session Actions', 'a retired menu identity cannot leave the new visit')
+  assert.equal(pickerProps(pane, BROWSER).selected, 'action:details',
+    'a retired menu identity cannot change the new visit highlight')
+
+  // A stale archive result reports truthfully and dispatches no second write.
+  await chooseMenuItem(pane, 'Archive session')
+  await waitUntil('the stale archive result returns to Browse', () => props(pane).title === 'Sessions')
+  await waitUntil('the stale result is reported truthfully',
+    () => sheetText(pane, 'dock').includes('Archive unavailable — view changed'))
+  assert.equal(m.fatals.length, 0)
+})
+
+test('Only keeps a real archived row instead of forcing the empty corpus over it', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('Only lists the real archived Session', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  assert.equal(props(pane).layout, 'tree')
+  assert.ok(items(pane).some((item) => String(item.label).startsWith('Archived · ')),
+    'the archived row keeps its shared marker')
+  assert.ok(items(pane).length > 0, 'a non-empty archived corpus is never replaced by the empty text')
+})
+
+test('Only keeps a folded non-empty archived Workspace expandable instead of claiming an empty corpus', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline',
+          archivedSessionIds: ['session-archived'],
+          pinnedSessionIds: [] as const,
+          items: [
+            { workspaceId: 'ws-current', path: '/srv/current', title: 'Current Project', sessionIds: ['session-current', 'session-other'] },
+            { workspaceId: 'ws-other', path: '/srv/other', title: 'Other', sessionIds: ['session-archived'] },
+          ],
+        }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onAddDirectory: () => {},
+    sessionBrowserView: view,
+  })
+  const { pane } = m
+  await waitUntil('Only paints both official Folders', () =>
+    items(pane).some((item) => item.id === 'workspace:ws-other'))
+  // The Picker's `empty` prop is a fallback label, not a rendered fact: the
+  // painted sheet must not claim the archive corpus is empty while the Folder
+  // items really exist.
+  assert.ok(!sheetText(pane, BROWSER).includes('No archived sessions'))
+  assert.ok(items(pane).length > 0, 'the real Folder corpus is never replaced by an empty state')
+  assert.ok(!items(pane).some((item) => item.id === 'session:session-archived'),
+    'the archived row starts folded')
+  sendSelect(pane, 'workspace:ws-other', picker(pane)!.id)
+  await waitUntil('the folded Folder is selected', () => props(pane).selected === 'workspace:ws-other')
+  pane.key('\x1b[C')
+  await waitUntil('Right expands the folded Folder', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  assert.ok(items(pane).some((item) => String(item.label).startsWith('Archived · ')),
+    'the revealed row keeps the archived marker')
 })
