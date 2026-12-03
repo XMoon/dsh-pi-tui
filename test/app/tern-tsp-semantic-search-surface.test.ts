@@ -18,8 +18,8 @@
  *
  * EVIDENCE LEVEL: application-composed. The `SurfaceRuntime`, its mount, the
  * selected folders, the binding and the TSP renderer are PRODUCTION. STANDS-IN:
- * the scripted tty pane (the real client lane is
- * `scripts/tern-pane-transcript-semantic-search.mjs`), and the routing source is
+ * the scripted tty pane (real-client viewport/reveal evidence remains an
+ * on-demand run through the retained generic Pane driver), and the routing source is
  * this harness's minimal folder holder — the REAL event→folder routing is
  * `test/app/tern-tsp-live-mount.test.ts`'s subject.
  * @module @xmoon76/dsh-pi-tui/test/app/tern-tsp-semantic-search-surface.test
