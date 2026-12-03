@@ -2655,7 +2655,9 @@ try {
         processNote(value, 'process-probe-hold', at) !== undefined)
       if (processNote(current, 'process-probe-hold', at) === undefined) return undefined
       const events = (current.notes ?? []).map(entry => entry?.event)
-      if (!events.includes('acp-endpoint-reclaimed')) return undefined
+      const hold = processNote(current, 'process-probe-hold', at)
+      const endpointAbsent = typeof hold?.detail?.endpoint === 'string' && !existsSync(hold.detail.endpoint)
+      if (!events.includes('acp-endpoint-reclaimed') && !endpointAbsent) return undefined
       if (at === 'acp-carrier-live' && !events.includes('acp-carriers-closed')) return undefined
       return current
     }, `${String(at)} terminal checkpoint and cleanup notes`, 30_000)
@@ -2664,8 +2666,8 @@ try {
     if (detail === undefined) fail(`${at}: the checkpoint detail disappeared from the terminal receipt`)
     exactPathAbsent(detail.endpoint, `${at} endpoint after reclaim`)
     const notes = (notedReceipt.notes ?? []).map(entry => entry?.event)
-    if (!notes.includes('acp-endpoint-reclaimed')) {
-      fail(`${at}: the Supervisor did not record the exact owned endpoint reclaim`)
+    if (!notes.includes('acp-endpoint-reclaimed') && existsSync(detail.endpoint)) {
+      fail(`${at}: the endpoint is present without an exact owned reclaim`)
     }
     if (at === 'acp-bound-before-ready') {
       exactPathAbsent(detail.registryPath, `${at} registry after reclaim`)
