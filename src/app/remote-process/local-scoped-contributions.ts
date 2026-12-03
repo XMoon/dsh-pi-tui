@@ -37,6 +37,7 @@ import {
   type AcpScopedMcpLease,
 } from './local-acp-scoped-mcp.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
+import { observeSettled } from '../../runtime/process/tasks.ts'
 import {
   MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES,
 } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
@@ -492,11 +493,11 @@ export class ScopedContributionsOwner {
     if (record.retireAttempt !== undefined) {
       // The exact in-flight attempt owns the next observation; after it settles
       // this performs ONE authoritative recheck when the event arrived late.
-      void record.retireAttempt.then(() => { this.recheckDisposedTerminal(record) })
+      observeSettled(record.retireAttempt, () => { this.recheckDisposedTerminal(record) })
       return
     }
     if (record.mountTask !== undefined) {
-      void record.mountTask.then(() => { this.recheckDisposedTerminal(record) })
+      observeSettled(record.mountTask, () => { this.recheckDisposedTerminal(record) })
       return
     }
     this.recheckDisposedTerminal(record)
@@ -514,7 +515,7 @@ export class ScopedContributionsOwner {
     if (record.disposedRecheckScheduled) return
     record.disposedRecheckScheduled = true
     const attempt = record.retireAttempt
-    void attempt.then(async () => {
+    observeSettled(attempt, async () => {
       if (record.terminalConfirmed || record.lease === undefined) return
       try {
         await this.verifyKernel(record.lease)

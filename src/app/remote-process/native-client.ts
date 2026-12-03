@@ -112,10 +112,10 @@ import {
   parseNativeScopedMcpServers,
   type NativeContributionFrame,
   type NativeContributionRefusalCode,
-  type NativeScopedMcpServer,
 } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
+import type { NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-types.ts'
 
-export type { NativeScopedMcpEntry, NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
+export type { NativeScopedMcpEntry, NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-types.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -3473,7 +3473,7 @@ async function acquireNativeContributions(
   offs.push(() => state.lifetime.signal.removeEventListener('abort', onRootAbort))
   offs.push(state.generation.subscribe(check))
   const watch = (hold: NativeContributionHold): void => {
-    void hold.terminal.then(() => {
+    observeSettled(hold.terminal, () => {
       if (!settled) abortScope('native-client: a held scoped contribution ended')
     })
   }
@@ -3561,7 +3561,7 @@ class OwnedNativeSession implements NativeSession {
       // The hold's real end after ready is a handle-local loss. The callback
       // never awaits this handle's settlement (the consume task must not join
       // its own teardown).
-      void hold.terminal.then(() => { this.onContributionEnded() })
+      observeSettled(hold.terminal, () => { this.onContributionEnded() })
     }
   }
 
@@ -4478,7 +4478,7 @@ class OwnedNativeSession implements NativeSession {
    */
   private onContributionEnded(): void {
     if (this.closed || this.state.closed || this.contributionLost !== undefined || this.contributionsRevoked) return
-    void this.beginSettlement('lost')
+    observeSettled(this.beginSettlement('lost'), () => {})
   }
 
   private beginSettlement(kind: 'closed' | 'lost'): Promise<void> {

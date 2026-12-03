@@ -38,6 +38,12 @@ import type {
   RemoteStreamHandle,
   TypertCodec,
 } from '@deepseek-ai/dsh-typert-protocol'
+import type {
+  NativeScopedMcpEntry,
+  NativeScopedMcpServer,
+} from './pi-tui-native-contributions-types.ts'
+
+export type { NativeScopedMcpEntry, NativeScopedMcpServer } from './pi-tui-native-contributions-types.ts'
 
 /** The npm package that owns the private Remote methods. */
 export const PI_TUI_NATIVE_CONTRIBUTIONS_PACKAGE = '@xmoon76/dsh-pi-tui'
@@ -58,32 +64,6 @@ export const PI_TUI_NATIVE_HOLD_SYSTEM_PROMPT_ENDPOINT =
 
 /** The M hold endpoint's stable identity. */
 export const PI_TUI_NATIVE_HOLD_MCP_ENDPOINT = '@xmoon76/dsh-pi-tui#piTuiNativeContributions/holdMcp'
-
-/** One ordered name/value pair carried by the public MCP declaration. */
-export interface NativeScopedMcpEntry {
-  readonly name: string
-  readonly value: string
-}
-
-/**
- * One standard stdio or Streamable-HTTP MCP server declaration accepted by the
- * Native entry. This is the public DTO only; the Host remains the authority for
- * capacity, normalized-name uniqueness, path/URL/header validity and the real
- * Agent-scoped mount.
- */
-export type NativeScopedMcpServer =
-  | {
-    readonly name: string
-    readonly command: string
-    readonly args: readonly string[]
-    readonly env: readonly NativeScopedMcpEntry[]
-  }
-  | {
-    readonly name: string
-    readonly type: 'http'
-    readonly url: string
-    readonly headers: readonly NativeScopedMcpEntry[]
-  }
 
 /**
  * The fixed Host refusal vocabulary. A refusal is a proven pre-ready Host
