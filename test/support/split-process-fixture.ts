@@ -813,6 +813,12 @@ export interface AcpCarrierFacts {
   readonly endpoint: string | null
   readonly bytesIn: number
   readonly bytesOut: number
+  readonly wire: {
+    readonly bytes: number
+    readonly complete: boolean
+    readonly valid: boolean
+    readonly frames: number
+  }
   readonly eof: boolean
   readonly error: string | null
   readonly stderr: string
@@ -2523,6 +2529,9 @@ class ProcessScene implements SplitProcessScene {
           controller.error(error)
         }
       },
+      async cancel() {
+        await scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000).catch(() => undefined)
+      },
     })
     const writable = new WritableStream<Uint8Array>({
       async write(chunk) {
@@ -2533,6 +2542,12 @@ class ProcessScene implements SplitProcessScene {
             data: bytes.subarray(offset, offset + 64 * 1024).toString('base64'),
           }, 120_000)
         }
+      },
+      async close() {
+        await scene.request('ACP_CARRIER_END', { carrierId }, 60_000)
+      },
+      async abort() {
+        await scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000).catch(() => undefined)
       },
     })
     return {

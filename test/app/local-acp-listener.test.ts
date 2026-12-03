@@ -5900,19 +5900,22 @@ test('the live ACP status route reports changing while a real controller mutatio
   let controller: AcpControlController | undefined
   let released = false
   t.after(async () => {
-    if (controller !== undefined) {
-      if (!released) {
-        try { writeFileSync(barrier, 'release\n', { mode: 0o600 }) } catch { /* the barrier may already exist */ }
-        released = true
+    try {
+      if (controller !== undefined) {
+        if (!released) {
+          try { writeFileSync(barrier, 'release\n', { mode: 0o600 }) } catch { /* the barrier may already exist */ }
+          released = true
+        }
+        await controller.close()
+        controller.cleanupSync()
       }
-      await controller.close()
-      controller.cleanupSync()
-    }
-    if (previousBarrier === undefined) delete process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
-    else process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = previousBarrier
-    rmSync(barrier, { force: true })
-    if (IS_DARWIN) {
-      rmSync(darwinAcpSocketPaths(scope, process.getuid?.() as number).privateRoot, { recursive: true, force: true })
+    } finally {
+      if (previousBarrier === undefined) delete process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
+      else process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = previousBarrier
+      rmSync(barrier, { force: true })
+      if (IS_DARWIN) {
+        rmSync(darwinAcpSocketPaths(scope, process.getuid?.() as number).privateRoot, { recursive: true, force: true })
+      }
     }
   })
 
@@ -5934,13 +5937,13 @@ test('the live ACP status route reports changing while a real controller mutatio
   assert.equal(settled, false, 'the accepted mutation is still unsettled while changing is observed')
   assert.equal(pathExists(barrier), false, 'the barrier is still pending while changing is observed')
 
-  const handler = createLocalAcpStatusHandler('instance-changing', controller)
+  const handler = createLocalAcpStatusHandler('instance-current', controller)
   const changingResponse = await handler(new Request('http://127.0.0.1/api/pi-tui.acp-status'))
   assert.equal(changingResponse.status, 200)
   assert.equal(changingResponse.headers.get('cache-control'), 'no-store')
   assert.deepEqual(await changingResponse.json(), {
     schema: 1,
-    instanceId: 'instance-changing',
+    instanceId: 'instance-current',
     status: { state: 'changing' },
   })
 
@@ -5951,13 +5954,13 @@ test('the live ACP status route reports changing while a real controller mutatio
   assert.equal(settled, true)
   assert.deepEqual(await controller.getStatus(), { state: 'disabled' })
 
-  const disabledResponse = await createLocalAcpStatusHandler('instance-disabled', controller)(
+  const disabledResponse = await createLocalAcpStatusHandler('instance-current', controller)(
     new Request('http://127.0.0.1/api/pi-tui.acp-status'),
   )
   assert.equal(disabledResponse.status, 200)
   assert.deepEqual(await disabledResponse.json(), {
     schema: 1,
-    instanceId: 'instance-disabled',
+    instanceId: 'instance-current',
     status: { state: 'disabled' },
   })
   assert.equal(pathExists(publicSocketPath(scope)), false, 'the settled disable retired the public socket')

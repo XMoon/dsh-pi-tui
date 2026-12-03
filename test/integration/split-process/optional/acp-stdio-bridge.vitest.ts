@@ -34,6 +34,21 @@ function stderrOf(terminal: Record<string, any>): string {
   return String(terminal.facts?.stderr ?? '')
 }
 
+function expectNoProtocolWire(facts: AcpCarrierFacts | undefined, label: string): void {
+  expect(facts?.wire, `${label}: wire facts are present`).toBeDefined()
+  expect(facts!.wire.complete, `${label}: the refusal drained its real stdout to EOF`).toBe(true)
+  expect(facts!.wire.bytes, `${label}: the refusal wrote no protocol stdout`).toBe(0)
+  expect(facts!.wire.valid, `${label}: zero bytes are a valid empty protocol stream`).toBe(true)
+  expect(facts!.wire.frames, `${label}: the refusal wrote no ACP frames`).toBe(0)
+}
+
+function expectCompleteProtocolWire(facts: AcpCarrierFacts | undefined, label: string): void {
+  expect(facts?.wire, `${label}: wire facts are present`).toBeDefined()
+  expect(facts!.wire.complete, `${label}: the terminal drained the complete stdout`).toBe(true)
+  expect(facts!.wire.valid, `${label}: stdout is complete NDJSON JSON-RPC`).toBe(true)
+  expect(facts!.wire.frames, `${label}: stdout carries real ACP frames`).toBeGreaterThan(0)
+}
+
 async function waitForRelay(bridge: AcpCarrier, label: string): Promise<AcpCarrierFacts> {
   const started = Date.now()
   for (;;) {
@@ -125,8 +140,8 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const noHostTerminal = await noHost.waitTerminal(120_000)
     expect(exitOf(noHostTerminal), 'missing Host exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(noHostTerminal), 'missing Host refusal code').toContain('ACP_STDIO_HOST_NOT_READY')
-    expect(noHostTerminal.facts?.bytesIn, 'missing Host writes no protocol stdout').toBe(0)
-    expect(noHostTerminal.facts?.relayPid, 'the missing-Host refusal never starts a relay').toBeNull()
+    expectNoProtocolWire(noHostTerminal.facts, 'missing Host refusal')
+    expect(noHostTerminal.facts?.relayPid, 'the missing-Host refusal captured no installed relay').toBeNull()
     await noHost.close()
 
     // ── Ready Host with the default-Off listener: no relay, fixed refusal. ──
@@ -135,8 +150,8 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const offTerminal = await off.waitTerminal(120_000)
     expect(exitOf(offTerminal), 'disabled listener exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(offTerminal), 'disabled listener refusal code').toContain('ACP_STDIO_LISTENER_DISABLED')
-    expect(offTerminal.facts?.bytesIn, 'disabled listener writes no protocol stdout').toBe(0)
-    expect(offTerminal.facts?.relayPid, 'the disabled-listener refusal never starts a relay').toBeNull()
+    expectNoProtocolWire(offTerminal.facts, 'disabled-listener refusal')
+    expect(offTerminal.facts?.relayPid, 'the disabled-listener refusal captured no installed relay').toBeNull()
     await off.close()
 
     // A foreign isolated Profile with another real Host alive must still see
@@ -146,8 +161,8 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const foreignTerminal = await foreign.waitTerminal(120_000)
     expect(exitOf(foreignTerminal), 'foreign Profile missing Host exit code').toEqual({ code: 3, signal: null })
     expect(stderrOf(foreignTerminal), 'foreign Profile reports HOST_NOT_READY').toContain('ACP_STDIO_HOST_NOT_READY')
-    expect(foreignTerminal.facts?.bytesIn, 'foreign Profile writes no stdout').toBe(0)
-    expect(foreignTerminal.facts?.relayPid, 'foreign Profile never starts a relay').toBeNull()
+    expectNoProtocolWire(foreignTerminal.facts, 'foreign Profile refusal')
+    expect(foreignTerminal.facts?.relayPid, 'the foreign Profile captured no installed relay').toBeNull()
     expect((await foreignScene.publicScopeState()).hosts, 'foreign Profile never starts a Host').toEqual([])
     await foreign.close()
 
@@ -163,8 +178,8 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const missingTerminal = await missing.waitTerminal(120_000)
     expect(exitOf(missingTerminal), 'missing installed entry exits 4').toEqual({ code: 4, signal: null })
     expect(stderrOf(missingTerminal), 'missing installed entry reports ENTRY_MISSING').toContain('ACP_STDIO_ENTRY_MISSING')
-    expect(missingTerminal.facts?.bytesIn, 'missing installed entry writes no stdout').toBe(0)
-    expect(missingTerminal.facts?.relayPid, 'missing installed entry never starts a relay').toBeNull()
+    expectNoProtocolWire(missingTerminal.facts, 'missing installed entry refusal')
+    expect(missingTerminal.facts?.relayPid, 'the missing installed entry captured no installed relay').toBeNull()
     await missing.close()
     await scene.restoreInstallation()
     peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
@@ -203,7 +218,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const terminal = await bridge.waitTerminal(180_000)
     expect(terminal.kind, 'the public command exits naturally').toBe('exit')
     expect(exitOf(terminal), 'orderly client EOF exits 0').toEqual({ code: 0, signal: null })
-    expect(terminal.facts?.bytesIn, 'the successful bridge carried real stdout frames').toBeGreaterThan(0)
+    expectCompleteProtocolWire(terminal.facts, 'orderly public bridge')
     expect(terminal.facts?.relayPid, 'the same real relay owns the orderly terminal').toBe(bridgeFacts.relayPid)
     expect(terminal.facts?.parentPid, 'the same public parent owns the orderly terminal').toBe(bridgeFacts.parentPid)
     await bridge.close()
@@ -226,6 +241,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     expect(stderrOf(heldTerminal), 'the disconnect carries the fixed host-disconnected class').toMatch(
       /ACP_STDIO_HOST_DISCONNECTED|ACP_STDIO_SOCKET_ERROR/u,
     )
+    expectCompleteProtocolWire(heldTerminal.facts, 'host-disconnect public bridge')
     expect(heldTerminal.facts?.relayPid, 'the same held relay owns the disconnect terminal').toBe(heldFacts.relayPid)
     expect(heldTerminal.facts?.parentPid, 'the same held public parent owns the disconnect terminal').toBe(heldFacts.parentPid)
     await held.close()
@@ -251,6 +267,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const epipeTerminal = await epipe.waitTerminal(180_000)
     expect(exitOf(epipeTerminal), 'a broken downstream stdout exits 4').toEqual({ code: 4, signal: null })
     expect(stderrOf(epipeTerminal), 'the EPIPE class is fixed').toContain('ACP_STDIO_STDOUT_EPIPE')
+    expect(epipeTerminal.facts?.wire.complete, 'the deliberately broken stdout tail is not claimed complete').toBe(false)
     await epipe.close()
     expect((await scene.hostStatus(host)).localHost?.hostPid, 'EPIPE never replaces the Host').toBe(hostBefore.localHost?.hostPid)
     await waitForFrame(client, frame => frame.includes('❯'), 'the TUI composer after EPIPE')
@@ -270,6 +287,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     // exact production contract, and the relay group terminal is proven by
     // waitTerminal() after this assertion.
     expect(signalledExit, 'the public parent SIGTERM terminal').toEqual({ code: 0, signal: null })
+    expectCompleteProtocolWire(signalledTerminal.facts, 'parent-SIGTERM public bridge')
     await signalled.close()
     expect((await scene.hostStatus(host)).localHost?.hostPid, 'the parent signal never touches the Host').toBe(hostBefore.localHost?.hostPid)
     await waitForFrame(client, frame => frame.includes('❯'), 'the TUI composer after the signal')
@@ -282,8 +300,8 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const unavailableTerminal = await unavailable.waitTerminal(120_000)
     expect(exitOf(unavailableTerminal), 'a non-socket logical path exits 3').toEqual({ code: 3, signal: null })
     expect(stderrOf(unavailableTerminal), 'the non-socket refusal is the fixed unavailable class').toContain('ACP_STDIO_LISTENER_UNAVAILABLE')
-    expect(unavailableTerminal.facts?.bytesIn, 'the non-socket refusal writes no stdout').toBe(0)
-    expect(unavailableTerminal.facts?.relayPid, 'the non-socket refusal never starts a relay').toBeNull()
+    expectNoProtocolWire(unavailableTerminal.facts, 'non-socket refusal')
+    expect(unavailableTerminal.facts?.relayPid, 'the non-socket refusal captured no installed relay').toBeNull()
     await unavailable.close()
     const restored = await scene.restoreAcpPath(host)
     expect(restored.socket.isSocket, 'the exact live socket is restored').toBe(true)
@@ -306,6 +324,7 @@ test('the public stdio bridge refuses without a relay and serves the real public
     expect(stderrOf(stopTerminal), 'the Host stop is a true disconnect').toMatch(
       /ACP_STDIO_HOST_DISCONNECTED|ACP_STDIO_SOCKET_ERROR/u,
     )
+    expectCompleteProtocolWire(stopTerminal.facts, 'Host-stop public bridge')
     await stopBridge.close()
     await scene.assertEntrySeatsFree()
 

@@ -242,14 +242,22 @@ test('an accepted ACP mutation interrupted by a real Host-first stop keeps a tru
     })
     await waitForNewMutationStart(scene, host, beforeCount)
 
-    // The pending control is abandoned by a real Peer close while the Host is
-    // still held inside the mutation; the Host-first SIGTERM is then admitted
-    // only after that genuine transport loss.
-    await scene.finishEntry(peer)
-    peer = undefined
+    // The Host-first SIGTERM must be admitted while the real mutation barrier is
+    // still pending. The pending Peer control is then settled by the actual Host
+    // stop, not abandoned first to make the timing easier.
     await scene.signalEntry(host, 'SIGTERM')
     await scene.waitEntryRecord(host, { m4a0: 'stop-requested' }, 60_000)
     await scene.releaseAcpMutationBarrier(host)
+
+    const peerTerminal = await scene.finishEntry(peer)
+    peer = undefined
+    expect(peerTerminal.exit.signal === 'SIGTERM' || peerTerminal.exit.code === 0,
+      'the pending Peer transport settles after the Host-first signal').toBe(true)
+    const pendingRecord = peerTerminal.records.find(record => record.m4a0 === 'qualification'
+      && record.op === 'acp-access' && record.requestId === requestId)
+    if (pendingRecord !== undefined) {
+      expect(typeof pendingRecord.ok, 'the pending Peer control has a real terminal outcome').toBe('boolean')
+    }
 
     const terminal = await scene.finishEntry(host)
     expect(terminal.exit, 'the Host-first stop exits normally').toEqual({ code: 0, signal: null })

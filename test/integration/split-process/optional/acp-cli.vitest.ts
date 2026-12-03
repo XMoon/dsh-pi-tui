@@ -3,9 +3,9 @@
  *
  * This file consumes the P4-I-owned public `daemon start/status/stop` fixture
  * and the existing public ACP CLI/stdio carrier. It proves the primary
- * same-home installed Profile only; the P4-I shared consumer currently exposes
- * one canonical profile name, so the plan's S11 second named Profile remains a
- * separate P4-I prerequisite rather than being invented here.
+ * same-home installed Profile. Amendment 02 retired the same-home second
+ * named-Profile Process E2E; the routing obligation is covered by the
+ * local-acp-control Headless Integration case, not repeated here.
  */
 
 import { existsSync } from 'node:fs'
@@ -161,7 +161,12 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     const enabledNegatives = await scene.acpControlNegatives()
     expectStrictNegatives(enabledNegatives, 'enabled')
     expect(enabledNegatives.ownerInstanceId).toBe(startedInstanceId)
-    expect((await scene.acpEndpointFacts()).socket.present).toBe(true)
+    const afterNegatives = await scene.acpEndpointFacts()
+    expect(afterNegatives.socket.present).toBe(true)
+    expect({ dev: afterNegatives.socket.dev, ino: afterNegatives.socket.ino })
+      .toEqual({ dev: enabledEndpoint.socket.dev, ino: enabledEndpoint.socket.ino })
+    const listed = await first.connection.agent.request('session/list', {})
+    expect(Array.isArray((listed as { sessions?: unknown }).sessions), 'the held public peer still serves a legal roundtrip').toBe(true)
 
     // A real disable while the public peer stays connected must close the
     // natural public parent as EXT_HOST_DISCONNECTED, not hang or leak.
@@ -192,7 +197,10 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(offTerminal.code).toBe(3)
     expect(offTerminal.signal).toBeNull()
     expect(offTerminal.facts?.stderr ?? '').toContain('ACP_STDIO_LISTENER_DISABLED')
-    expect(offTerminal.facts?.bytesOut ?? -1).toBe(0)
+    expect(offTerminal.facts?.wire.complete, 'the Off refusal drained its stdout to EOF').toBe(true)
+    expect(offTerminal.facts?.wire.bytes, 'the Off refusal wrote no protocol bytes').toBe(0)
+    expect(offTerminal.facts?.wire.valid, 'zero bytes are a valid empty protocol stream').toBe(true)
+    expect(offTerminal.facts?.wire.frames, 'the Off refusal wrote no ACP frames').toBe(0)
     await offRefusal.close().catch(() => undefined)
 
     // Re-enable and prove a fresh public peer can close naturally, not only by
@@ -205,6 +213,9 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(freshTerminal.kind).toBe('exit')
     expect(freshTerminal.code).toBe(0)
     expect(freshTerminal.signal).toBeNull()
+    expect(freshTerminal.facts?.wire.complete, 'the fresh SDK session drained its complete stdout').toBe(true)
+    expect(freshTerminal.facts?.wire.valid, 'the fresh SDK stdout is complete NDJSON JSON-RPC').toBe(true)
+    expect(freshTerminal.facts?.wire.frames, 'the fresh SDK session carried real ACP frames').toBeGreaterThan(0)
     fresh.connection.close()
 
     // Official stop: no Host, no endpoint, and the ACP CLI refuses again.

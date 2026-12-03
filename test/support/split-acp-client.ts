@@ -125,14 +125,23 @@ export class AcpRawPeer {
   async request(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<Record<string, any>> {
     if (this.#failure !== undefined) throw this.#failure
     const id = this.#sequence++
+    let timer: NodeJS.Timeout | undefined
+    let rejectResponse: ((error: Error) => void) | undefined
     const response = new Promise<Record<string, any>>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      rejectResponse = reject
+      timer = setTimeout(() => {
         this.#pending.delete(id)
         reject(new Error(`ACP raw peer: ${method} timed out`))
       }, timeoutMs)
       this.#pending.set(id, { resolve, reject, timer })
     })
-    await this.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+    try {
+      await this.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+    } catch (error) {
+      this.#pending.delete(id)
+      if (timer !== undefined) clearTimeout(timer)
+      rejectResponse?.(error instanceof Error ? error : new Error(String(error)))
+    }
     return await response
   }
 

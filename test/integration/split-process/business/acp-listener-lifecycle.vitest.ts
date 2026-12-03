@@ -158,25 +158,19 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
     expect(capacity.id, 'the capacity refusal carries a null id').toBeNull()
     expect(capacity.error?.code, 'the capacity refusal uses -32041').toBe(-32041)
     expect(capacity.error?.data?.code, 'the capacity refusal names the fixed code').toBe('LOCAL_ACP_CAPACITY_EXCEEDED')
+    const capacityTerminal = await fifth.waitTerminal(30_000)
+    expect(capacityTerminal.kind, 'the capacity refusal is a real remote close').toBe('socket-close')
     await fifth.close()
 
-    // Retire one real connection and prove a fresh legal handshake succeeds.
+    // Retire one real connection and prove its socket terminal before a fresh
+    // legal handshake. Only the already-classified capacity-release race may
+    // be observed; arbitrary initialize errors are never swallowed.
     await peers[0]!.close()
     let replacement: AcpRawPeer | undefined
     const replacementDeadline = Date.now() + 30_000
     for (;;) {
       const candidate = new AcpRawPeer(await scene.openAcpRaw(boundAttempt!))
-      let message: Record<string, any>
-      try {
-        message = await candidate.initialize()
-      } catch (error) {
-        // The listener may write the capacity refusal and close before the
-        // initialize write settles; that EPIPE is the same admission race.
-        await candidate.close()
-        if (Date.now() >= replacementDeadline) throw error
-        await sleep(50)
-        continue
-      }
+      const message = await candidate.initialize()
       if (message.error?.data?.code === 'LOCAL_ACP_CAPACITY_EXCEEDED') {
         await candidate.close()
         if (Date.now() >= replacementDeadline) {
@@ -189,8 +183,13 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
       replacement = candidate
       break
     }
+    const heldSibling = peers[1]!
+    const heldBefore = await heldSibling.request('session/list', {})
+    expect(Array.isArray(heldBefore.result?.sessions), 'the still-held sibling serves before the retirement').toBe(true)
     const listed = await replacement.request('session/list', {})
-    expect(Array.isArray(listed.result?.sessions), 'the replacement connection serves a sibling roundtrip').toBe(true)
+    expect(Array.isArray(listed.result?.sessions), 'the replacement connection serves a real roundtrip').toBe(true)
+    const heldAfter = await heldSibling.request('session/list', {})
+    expect(Array.isArray(heldAfter.result?.sessions), 'the still-held sibling remains legal after the replacement').toBe(true)
     await replacement.close()
     for (const peer of peers.slice(1)) await peer.close()
 

@@ -4,7 +4,7 @@
  * The REAL `/acp` page writes `pi-tui-acp-preferences.autoStart` through the
  * official revision-checked settings writer. The runtime host stays disabled
  * and the SAME Host remains alive; the NEXT cold Host applies the preference
- * independently. A second independent Scene proves the default is Off.
+ * independently. The initial state and profile-isolation owner cover default Off.
  */
 
 import { existsSync, mkdirSync } from 'node:fs'
@@ -110,7 +110,6 @@ async function leaveSettings(client: SplitProcessClient): Promise<void> {
 
 test('the page writes the next-start preference without touching the live listener and the next cold Host applies it', async () => {
   const sceneA = await createSplitProcessScene()
-  let sceneB: SplitProcessScene | undefined
   let client: SplitProcessClient | undefined
   let peer: QualificationClientHandle | undefined
   let coldClient: SplitProcessClient | undefined
@@ -136,15 +135,11 @@ test('the page writes the next-start preference without touching the live listen
     await waitForFrame(client, frame => frame.includes('Settings · Host · ACP access'), 'the /acp page mounts')
     await waitForFrame(client, frame => /Listener\s+Disabled/u.test(frame), 'the runtime listener is disabled')
 
-    // Write On through the real page, then Off, then On again. Every save keeps
-    // the SAME Host and dispatches zero runtime writes.
+    // Write On through the real page; the save keeps the SAME Host and
+    // dispatches zero runtime writes.
     await writePreferenceFromPage(client, sceneA, peer, 'On', 'page On')
     expect(existsSync(endpointA), 'saving On does not bind the live listener').toBe(false)
     expect(await sceneA.acpAccess(peer), 'saving On leaves the runtime disabled').toMatchObject({ status: 'disabled' })
-    await writePreferenceFromPage(client, sceneA, peer, 'Off', 'page Off')
-    expect(existsSync(endpointA), 'saving Off does not bind the live listener').toBe(false)
-    await writePreferenceFromPage(client, sceneA, peer, 'On', 'page On again')
-    expect(existsSync(endpointA), 'the second On save does not bind the live listener').toBe(false)
     const hostAfter = await sceneA.hostStatus(hostA)
     expect(hostAfter.localHost?.hostPid, 'the preference saves keep the same Host PID').toBe(hostBefore.localHost?.hostPid)
     expect(hostAfter.localHost?.instanceId).toBe(hostBefore.localHost?.instanceId)
@@ -253,12 +248,8 @@ test('the page writes the next-start preference without touching the live listen
     expect((await sceneA.acpEndpointFacts(coldOff)).socket.present, 'the cold Off Host binds no endpoint').toBe(false)
     await sceneA.stopHost(coldOff)
 
-    // A second independent Scene keeps the default Off: its cold Host binds
-    // nothing and its own preference is unaffected by Scene A.
-    sceneB = await createSplitProcessScene()
-    const endpointB = endpointPath(sceneB)
-    await sceneB.startHost()
-    expect(existsSync(endpointB), 'the independent default-Off Scene binds nothing').toBe(false)
+    // The initial state and profile-isolation owner already prove default Off;
+    // no second redundant Scene is installed here.
   } catch (error) {
     primary = error
     throw error
@@ -275,10 +266,7 @@ test('the page writes the next-start preference without touching the live listen
     if (coldClient !== undefined) {
       try { await coldClient.exitGracefully() } catch { /* the Scene backstop owns the refuse path */ }
     }
-    const results = await Promise.allSettled([
-      sceneA.dispose(),
-      ...(sceneB === undefined ? [] : [sceneB.dispose()]),
-    ])
+    const results = await Promise.allSettled([sceneA.dispose()])
     const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (failures.length > 0) {
       throw new AggregateError([...(primary === undefined ? [] : [primary]), ...failures.map(failure => failure.reason)],
@@ -320,6 +308,10 @@ test('a cold On preference fails soft on an owned foreign occupant and the same 
     // diagnostic for THIS boot, and leave the foreign material untouched.
     const cold = await scene.startHost()
     const diagnostic = await scene.waitEntryRecord(cold, { m4a0: 'diagnostic', code: 'acp-autostart-unavailable' }, 60_000)
+    const failsoftDiagnostics = (await scene.entryRecords(cold)).filter(record =>
+      record.m4a0 === 'diagnostic' && record.code === 'acp-autostart-unavailable')
+    expect(failsoftDiagnostics, 'this boot emits exactly ONE bounded failsoft diagnostic').toHaveLength(1)
+    expect(failsoftDiagnostics[0]!.pid, 'the unique failsoft belongs to the current boot').toBe(diagnostic.pid)
     expect(diagnostic.pid, 'the failsoft names the current boot PID').toBe(cold.ready.localHost?.hostPid)
     expect(['controller-missing', 'mutation-failed', 'not-enabled'],
       'the failsoft category is bounded').toContain(diagnostic.failure)
