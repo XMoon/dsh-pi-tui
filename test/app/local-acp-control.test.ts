@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import type { Socket } from 'node:net'
 import { join } from 'node:path'
@@ -45,10 +45,17 @@ interface Fixture {
   readonly scope: LocalScope
 }
 
-function fixture(t: TestContext): Fixture {
-  const root = testLifecycle(t).tempDir('acp-cli-')
+interface FixtureOptions {
+  /** Reuse one test-owned root/home for a second canonical Profile. */
+  readonly root?: string
+  readonly profileName?: string
+}
+
+function fixture(t: TestContext, options: FixtureOptions = {}): Fixture {
+  const root = options.root ?? testLifecycle(t).tempDir('acp-cli-')
   const home = join(root, 'dsh-home')
-  const profileDir = join(root, 'profiles', 'pi-tui')
+  const profileName = options.profileName ?? 'pi-tui'
+  const profileDir = join(root, 'profiles', profileName)
   const packageRoot = join(root, 'package')
   const anchor = join(root, 'dsh', 'package.json')
   mkdirSync(home, { recursive: true, mode: 0o700 })
@@ -59,7 +66,7 @@ function fixture(t: TestContext): Fixture {
   writeFileSync(join(packageRoot, 'dist', 'index.mjs'), 'export {}\n')
   writeFileSync(anchor, `${JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION })}\n`)
   const profile: DaemonControlProfile = {
-    name: 'pi-tui',
+    name: profileName,
     dir: profileDir,
     home,
     installAnchor: anchor,
@@ -158,6 +165,39 @@ function startServer(t: TestContext, initial: HttpReply | ((call: HttpCall) => H
       })
     })
   })
+}
+
+interface StatefulReceiver {
+  readonly server: LocalServer
+  state(): 'enabled' | 'disabled'
+}
+
+/** A real loopback ACP receiver whose status and control state are mutable. */
+async function statefulReceiver(t: TestContext, instanceId: string, initial: 'enabled' | 'disabled'): Promise<StatefulReceiver> {
+  let state = initial
+  const server = await startServer(t, call => {
+    if (call.method === 'GET' && call.path === LOCAL_ACP_STATUS_ROUTE) return statusReply(instanceId, state)
+    if (call.method === 'POST' && call.path === LOCAL_ACP_CONTROL_ROUTE) {
+      let body: { schema?: unknown; instanceId?: unknown; op?: unknown }
+      try {
+        body = JSON.parse(call.body) as typeof body
+      } catch {
+        return { status: 400, body: JSON.stringify({ schema: 1, error: 'ACP_INVALID_REQUEST' }) }
+      }
+      if (body.schema !== 1 || body.instanceId !== instanceId || (body.op !== 'enable' && body.op !== 'disable')) {
+        return { status: 400, body: JSON.stringify({ schema: 1, error: 'ACP_INVALID_REQUEST' }) }
+      }
+      state = body.op === 'enable' ? 'enabled' : 'disabled'
+      return controlReply(instanceId, state)
+    }
+    return { status: 404, body: JSON.stringify({ schema: 1, error: 'ACP_INVALID_REQUEST' }) }
+  })
+  return { server, state: () => state }
+}
+
+function writeInstance(scope: LocalScope, record: LinuxLocalInstanceRecord): void {
+  mkdirSync(scope.dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(scope.dir, 'instance.json'), `${JSON.stringify(record)}\n`, { mode: 0o600 })
 }
 
 /** The exact existing status-route DTO the strict observer consumes. */
@@ -562,4 +602,75 @@ test('every failure line stays one sanitized line without private paths or crede
   assert.equal(result.stdout, '')
   assert.doesNotMatch(result.stderr, new RegExp(fx.scope.dir, 'u'))
   assert.doesNotMatch(result.stderr, /signed-cookie|token=/u)
+})
+
+
+test('same-home canonical Profiles route ACP status and control to their own registries', async (t) => {
+  const root = testLifecycle(t).tempDir('acp-cli-two-profiles-')
+  const a = fixture(t, { root, profileName: 'pi-tui' })
+  const b = fixture(t, { root, profileName: 'secondary' })
+  assert.equal(a.profile.home, b.profile.home, 'both Profiles share one canonical DSH_HOME')
+  assert.notEqual(a.profile.dir, b.profile.dir)
+  assert.notEqual(a.scope.profileRealpath, b.scope.profileRealpath)
+  assert.notEqual(a.scope.scopeId, b.scope.scopeId)
+  assert.notEqual(join(a.scope.dir, 'instance.json'), join(b.scope.dir, 'instance.json'))
+
+  const aReceiver = await statefulReceiver(t, UUID, 'enabled')
+  const bReceiver = await statefulReceiver(t, OTHER_UUID, 'disabled')
+  assert.notEqual(aReceiver.server.origin, bReceiver.server.origin)
+  writeInstance(a.scope, recordOf(a.scope, aReceiver.server.origin, { instanceId: UUID }))
+  writeInstance(b.scope, recordOf(b.scope, bReceiver.server.origin, { instanceId: OTHER_UUID }))
+
+  // No Worker-selected registry or target Host: production readLocalRecord
+  // resolves each Profile scope and the authenticate seam returns exactly the
+  // record the production decision selected.
+  const deps: LocalAcpControlDeps = {
+    platform: process.platform,
+    inspectProcess: () => 'alive',
+    authenticate: async record => ({ record, cookie: 'signed-cookie', identity: record }),
+    assertKernelIdentity: () => {},
+  }
+  const runProfile = async (fx: Fixture, verb: 'status' | 'enable' | 'disable') =>
+    await runLocalAcpControl({ verb }, fx.profile, deps)
+
+  assert.deepEqual(await runProfile(a, 'status'), { code: 0, stdout: 'acp=enabled\n', stderr: '' })
+  assert.deepEqual(await runProfile(b, 'status'), { code: 0, stdout: 'acp=disabled\n', stderr: '' })
+  assert.equal(aReceiver.server.calls.length, 1)
+  assert.equal(bReceiver.server.calls.length, 1)
+
+  assert.deepEqual(await runProfile(b, 'status'), { code: 0, stdout: 'acp=disabled\n', stderr: '' })
+  assert.deepEqual(await runProfile(b, 'enable'), { code: 0, stdout: 'acp=enabled\n', stderr: '' })
+  assert.equal(bReceiver.state(), 'enabled')
+  assert.deepEqual(await runProfile(b, 'status'), { code: 0, stdout: 'acp=enabled\n', stderr: '' })
+  assert.deepEqual(await runProfile(b, 'disable'), { code: 0, stdout: 'acp=disabled\n', stderr: '' })
+  assert.equal(bReceiver.state(), 'disabled')
+  assert.deepEqual(await runProfile(b, 'status'), { code: 0, stdout: 'acp=disabled\n', stderr: '' })
+
+  // Every B operation hit only B; A remained Enabled and received no request.
+  assert.equal(aReceiver.server.calls.length, 1)
+  assert.equal(aReceiver.state(), 'enabled')
+  const bControls = bReceiver.server.calls.filter(call => call.method === 'POST')
+  assert.deepEqual(bControls.map(call => JSON.parse(call.body)), [
+    { schema: 1, instanceId: OTHER_UUID, op: 'enable' },
+    { schema: 1, instanceId: OTHER_UUID, op: 'disable' },
+  ])
+
+  // Removing B's real registry makes the B mutation HOST_NOT_RUNNING; it must
+  // not fall back to A and must make no HTTP request against either receiver.
+  rmSync(join(b.scope.dir, 'instance.json'))
+  const aCalls = aReceiver.server.calls.length
+  const bCalls = bReceiver.server.calls.length
+  const missing = await runProfile(b, 'enable')
+  assert.equal(missing.code, 3)
+  assert.equal(missing.stdout, '')
+  assert.match(missing.stderr, /HOST_NOT_RUNNING/u)
+  assert.match(missing.stderr, /daemon start/u)
+  assert.equal(aReceiver.server.calls.length, aCalls)
+  assert.equal(bReceiver.server.calls.length, bCalls)
+  assert.equal(aReceiver.state(), 'enabled')
+
+  // A's registry and receiver remain independently accessible.
+  assert.deepEqual(await runProfile(a, 'status'), { code: 0, stdout: 'acp=enabled\n', stderr: '' })
+  assert.equal(aReceiver.server.calls.length, aCalls + 1)
+  assert.equal(aReceiver.state(), 'enabled')
 })
