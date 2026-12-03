@@ -4497,8 +4497,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'user/message' && event.data?.source?.rpcId === promptB.requestId,
           'job prompt B durable user/message')
         const registeredB = await fixtureHelpers.waitForC1WorkEvent(host.jobWorkRoot!,
-          event => event.kind === 'job-event' && event.event === 'registered' && event.owner === B.sessionId
-            && typeof event.label === 'string' && event.label.includes('native-job-prefix-多字节'),
+          event => event.kind === 'job-event' && event.event === 'registered' && event.owner === B.sessionId,
           'Job registered on Session B')
         const jobBId = String(registeredB.jobId)
         const runningB = defined(await waitFor('Native running Job row on Session B', () => rowsB.at(-1),

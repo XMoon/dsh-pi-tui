@@ -2405,7 +2405,9 @@ class C1Model extends LlmAdapter {
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
         const release = join(this.root, 'job.release')
-        const command = `printf 'native-job-prefix-多字节\n'; while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'c1-job-done'`
+        const resourceJob = phaseText.includes('native-resource-job-start')
+        const held = `while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'c1-job-done'`
+        const command = resourceJob ? `printf 'native-job-prefix-多字节\n'; ${held}` : held
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
           type: 'block-end',
@@ -2414,7 +2416,11 @@ class C1Model extends LlmAdapter {
             type: 'tool-call',
             id: `c1-job-${sessionId}`,
             name: 'bash',
-            arguments: JSON.stringify({ command, description: 'Native resource held job', run_in_background: true }),
+            arguments: JSON.stringify({
+              command,
+              description: resourceJob ? 'Native resource held job' : 'Hold the M4-C1 background job',
+              run_in_background: true,
+            }),
           },
         }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
