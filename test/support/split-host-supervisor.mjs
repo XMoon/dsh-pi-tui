@@ -310,6 +310,12 @@ const ACP_CARRIER_CONCURRENT_TYPES = new Set([
 
 process.on('message', message => {
   if (ACP_CARRIER_CONCURRENT_TYPES.has(message?.type)) {
+    if (lifecycleClosed) {
+      if (message?.requestId !== undefined) {
+        process.send?.({ type: 'ERROR', requestId: message.requestId, message: 'ACP carrier lifecycle is closed' })
+      }
+      return
+    }
     dispatch(message).catch(error => {
       if (lifecycleClosed) return
       writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(error) })
@@ -7640,11 +7646,11 @@ function createAcpCarrier({ kind, label, hostId, endpoint, stream, child, helper
     })
     child.once('error', error => {
       carrier.error = { code: 'ACP_CARRIER_SPAWN_ERROR', message: boundedError(error) }
-      if (carrier.childExit === undefined) carrier.childExit = { code: null, signal: null }
       carrier.eof = true
       carrier.wireComplete = false
-        wakeAcpCarrierRead(carrier)
-      maybeSettleAcpCarrierTerminal(carrier)
+      wakeAcpCarrierRead(carrier)
+      // A spawn error is a failed qualification, not a synthetic child exit.
+      settleAcpCarrierTerminal(carrier, { kind: 'transport-error', code: carrier.error.code })
     })
   }
   return carrier
@@ -7759,7 +7765,10 @@ async function handleOpenAcpCarrierRaw(message) {
     throw error
   }
   const candidate = netConnect(target)
-  const pending = { socket: candidate, release: releaseOnce, settled: false }
+  const pendingSettlement = Promise.withResolvers()
+  const pending = { socket: candidate, release: releaseOnce, settled: false, done: pendingSettlement.promise }
+  candidate.once('close', () => pendingSettlement.resolve())
+  candidate.once('error', () => pendingSettlement.resolve())
   acpPendingConnects.add(pending)
   let socket
   try {
@@ -7777,6 +7786,10 @@ async function handleOpenAcpCarrierRaw(message) {
   pending.settled = true
   acpPendingConnects.delete(pending)
   releaseOnce()
+  if (lifecycleClosed) {
+    try { socket.destroy() } catch { /* already gone */ }
+    throw new Error(`${label}: the carrier lifecycle closed during connect`)
+  }
   const carrier = createAcpCarrier({
     kind: 'raw',
     label: message.label,
@@ -8181,6 +8194,13 @@ async function releaseAcpOccupantInternal(reason) {
       throw new Error(`${reason}: the regular-file occupant is still present after removal`)
     }
   } else if (occupant.kind === 'live-listener') {
+    if (occupant.pending !== true && occupant.server !== undefined) {
+      const beforeClose = acpPathFacts(occupant.endpoint)
+      if (!beforeClose.present || !beforeClose.isSocket
+        || beforeClose.dev !== occupant.dev || beforeClose.ino !== occupant.ino) {
+        throw new Error(`${reason}: the live-listener pathname is no longer the captured owned socket`)
+      }
+    }
     if (occupant.server !== undefined) {
       const server = occupant.server
       await new Promise(resolve => {
@@ -8379,10 +8399,15 @@ async function handleReplaceAcpPath(message) {
   }
   const saved = join(scopeDir, `.acp-sock.saved-${String(process.pid)}-${String(Date.now())}`)
   if (existsSync(saved)) throw new Error(`${label}: the reserved saved path already exists`)
+  acpPathReplacement = {
+    hostId: handle.hostId, scopeId, endpoint, saved, dev: facts.dev, ino: facts.ino,
+    sentinelDev: undefined, sentinelIno: undefined, pending: true,
+  }
   renameSync(endpoint, saved)
   try {
     writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
   } catch (error) {
+    acpPathReplacement = undefined
     renameSync(saved, endpoint)
     throw new Error(`${label}: the sentinel could not be created: ${boundedError(error)}`)
   }
@@ -8405,6 +8430,7 @@ async function handleReplaceAcpPath(message) {
     ino: facts.ino,
     sentinelDev: sentinel.dev,
     sentinelIno: sentinel.ino,
+    pending: false,
   }
   appendNote('acp-path-replaced', { scopeId, dev: facts.dev, ino: facts.ino })
   writeReceipt({})
@@ -8669,6 +8695,12 @@ async function handleProbeAcpBoundBeforeReady(message) {
   const socketFacts = acpPathFacts(endpoint)
   const privateBindPath = join(acpScopeDirFor(scopeId), '.acp-priv', 'acp.sock')
   if (acpPathFacts(privateBindPath).present) throw new Error(`${label}: the private bind socket was not retired`)
+  if (rootFacts.mode !== 0o700 || rootFacts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the bound ACP root is not the owned 0700 directory`)
+  }
+  if (socketFacts.mode !== 0o600 || socketFacts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the bound ACP socket is not the owned 0600 socket`)
+  }
   const endpointBytes = Buffer.byteLength(endpoint, 'utf8')
   if (process.platform === 'linux' && endpointBytes <= ACP_SUN_PATH_BYTES) {
     throw new Error(`${label}: the Linux bound probe is not the long logical path`)
@@ -8748,6 +8780,7 @@ async function closeAcpCarriers(reason) {
     pending.settled = true
     try { pending.socket.destroy() } catch { /* already gone */ }
     pending.release()
+    await Promise.race([pending.done, sleep(5_000)])
   }
   acpPendingConnects.clear()
   const allCarriers = [...acpCarriers.values()]
@@ -17653,7 +17686,7 @@ const QUALIFICATION_SUCCESS_MODES = new Set([
   'peer-acp',
 ])
 
-async function validateQualificationClientTerminal(handle, exit, allowHostInducedFailure = false) {
+async function validateQualificationClientTerminal(handle, exit) {
   const label = `FINISH_ENTRY ${handle.label}`
   const ready = (handle.records ?? []).find(record => record?.m4a0 === 'ready')
   const failure = (handle.records ?? []).find(record => record?.m4a0 === 'failure')
@@ -17707,9 +17740,12 @@ async function validateQualificationClientTerminal(handle, exit, allowHostInduce
     return { outcome: 'normal-exit', readyEmitted: true, generationId: ready.generationId ?? null }
   }
   if (QUALIFICATION_SUCCESS_MODES.has(mode)) {
-    if (allowHostInducedFailure === true && mode === 'peer-acp'
-      && exit.code === 1 && exit.signal === null) {
-      return { outcome: 'host-induced-loss', readyEmitted: ready !== undefined, code: 1 }
+    if (mode === 'peer-acp' && exit.code === 1 && exit.signal === null
+      && ready !== undefined && failure !== undefined
+      && cleanupCompleted.length === 1 && cleanupFailures.length === 0) {
+      // The real client recorded a fatal post-ready failure and its own completed
+      // cleanup. This is the existing evidence, not a caller-supplied outcome.
+      return { outcome: 'failure-after-ready', readyEmitted: true, code: failure.code ?? null }
     }
     expect(exit.code === 0 && exit.signal === null, 'the live qualification Client did not exit 0 with no signal')
     expect(failure === undefined, 'the live qualification Client reported a failure record')
@@ -17842,7 +17878,7 @@ async function handleFinishEntry(message) {
   }
   const terminal = isHostEntry
     ? await validateHostAttemptTerminal(handle, exit)
-    : await validateQualificationClientTerminal(handle, exit, message.allowHostInducedFailure === true)
+    : await validateQualificationClientTerminal(handle, exit)
   if (handle === activeHost) activeHost = undefined
   if (isHostEntry && handle.readyRecord !== undefined && terminal.outcome === 'startup-refusal') {
     throw new Error('FINISH_ENTRY: a ready attempt cannot be accepted as a refusal')

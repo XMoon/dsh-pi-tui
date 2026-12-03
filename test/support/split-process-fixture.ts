@@ -1272,7 +1272,7 @@ export interface SplitProcessScene {
       | QualificationAcpControl,
   ): Promise<void>
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
-  finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, options?: { allowHostInducedFailure?: true }): Promise<EntryTerminalFacts>
+  finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
   acceptHostWinner(handle: HostAttemptHandle): Promise<SplitProcessHostHandle>
   runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts>
   setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent'): Promise<InstallFaultFacts>
@@ -2287,11 +2287,8 @@ class ProcessScene implements SplitProcessScene {
     await this.request('SIGNAL_ENTRY', { entryId: handle.entryId, signal }, 60_000)
   }
 
-  async finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, options: { allowHostInducedFailure?: true } = {}): Promise<EntryTerminalFacts> {
-    const terminal = await this.request('FINISH_ENTRY', {
-      entryId: handle.entryId,
-      ...(options.allowHostInducedFailure === true ? { allowHostInducedFailure: true } : {}),
-    }, 600_000) as EntryTerminalFacts
+  async finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts> {
+    const terminal = await this.request('FINISH_ENTRY', { entryId: handle.entryId }, 600_000) as EntryTerminalFacts
     if ('hostId' in handle) {
       handle.exited = true
       handle.exitResult = { code: terminal.exit.code, signal: terminal.exit.signal as NodeJS.Signals | null }

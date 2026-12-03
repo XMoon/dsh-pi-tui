@@ -250,9 +250,14 @@ test('an accepted ACP mutation interrupted by a real Host-first stop keeps a tru
     await scene.releaseAcpMutationBarrier(host)
 
     const terminal = await scene.finishEntry(host)
-    const peerTerminal = await scene.finishEntry(peer, { allowHostInducedFailure: true })
+    const peerRecords = await scene.entryRecords(peer)
+    const pendingRecord = peerRecords.find(record => record.m4a0 === 'qualification'
+      && record.op === 'acp-access' && record.requestId === requestId)
+    expect(pendingRecord, 'the pending Peer control produced an actual correlated record').toBeDefined()
+    expect(typeof pendingRecord!.ok, 'the correlated Peer result has a real outcome').toBe('boolean')
+    const peerTerminal = await scene.finishEntry(peer)
     peer = undefined
-    expect(peerTerminal.outcome, 'the Peer terminal is an actual Host-induced transport loss').toBe('host-induced-loss')
+    expect(peerTerminal.outcome, 'the Peer terminal is its actual post-ready failure').toBe('failure-after-ready')
     expect(peerTerminal.exit, 'the Peer transport loss is the actual nonzero exit').toEqual({ code: 1, signal: null })
     expect(terminal.exit, 'the Host-first stop exits normally').toEqual({ code: 0, signal: null })
     expect(terminal.readyEmitted, 'the stopped Host had reached Ready').toBe(true)
