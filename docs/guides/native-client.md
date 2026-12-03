@@ -149,12 +149,6 @@ const stopped = await client.stopJob(sessionId, jobId)
 if (stopped.kind === 'accepted') console.log(stopped.value.outcome)
 ```
 
-`followJob` is lazy: it opens no stream until the first `next()`, yields one
-`opened` anchor, then output and one real terminal `status`. The `from` offset
-is an absolute UTF-8 byte offset; use the previous frame's `output.next` to
-continue. `return`, caller abort and root close release the stream; none of
-them stop the Job. `stopJob` alone sends the official human kill.
-
 The public operations are:
 
 - `status`, `subscribeStatus`, `close`
@@ -201,10 +195,12 @@ workspace path, `baseFile`, byte range, regular-file check, cap and version; the
 Client never resolves or stats a Client path and never opens, retains or
 activates the Session. `client.readAttachment(sessionId, ref, { signal? })`
 reads one complete official image reference under the Session's authorization
-scope. The reference need not appear in that Session's history; the official
-Attachment Store validates the id/format/bytes/dimensions. A known native child
-uses its real id directly, and a known expired child is `stale` with no
-parent fallback.
+scope. The Session id is the permission scope, not a promise that the Session
+exists or that the reference appears in its history; the official Attachment
+Store validates the id/format/bytes/dimensions. The attachment call has no
+business signal: a caller cancellation settles the local wait and publication,
+not the Host Attachment Store read. A known native child uses its real id
+directly, and a known expired child is `stale` with no parent fallback.
 
 `command({ line, attachments?, signal? })` dispatches one explicit Host command
 on the owned Session. `line` is the complete slash command line; the Client
@@ -393,13 +389,17 @@ of that Session's own jobs plus every unowned job. A carrier gap reports
 non-carrier terminal failure retires that observer and remains a failure. Job
 recovery does not revive a stale Session aggregate. `client.followJob(sessionId,
 jobId, { from?, signal? })` is a lazy single-generation `AsyncIterable` of
-`opened` / `output` / `status` frames over absolute UTF-8 byte offsets; the
-caller resumes with the prior `output.next`, and `lossy`/`gapBefore` are the
-Host's real retention facts. It never consumes the model cursor and never
-auto-resumes. `client.stopJob(sessionId, jobId)` is one human kill admission:
-`requested` or `already-finished`, never a claim that execution already
-stopped. `return`, caller abort and root close release the actual observation
-stream without stopping the Job.
+`opened` / `output` / `status` frames over absolute UTF-8 byte offsets. It opens
+no stream until the first `next()` and, on a successful observation, yields one
+`opened` anchor, then output, then one terminal `status`. The caller resumes
+with the prior `output.next`, and `lossy`/`gapBefore` are the Host's real
+retention facts. The terminal `status` is the official settlement projection,
+not a guarantee that every historical byte was delivered losslessly or that the
+producer's OS resources are already quiesced. It never consumes the model
+cursor and never auto-resumes. `client.stopJob(sessionId, jobId)` is one human
+kill admission: `requested` or `already-finished`, never a claim that execution
+already stopped. `return`, caller abort and root close release the actual
+observation stream without stopping the Job.
 
 Question requests use the official `question/detail/header/options/multiSelect/
 intent` fields and answers use `selected` plus optional `custom`. Approval

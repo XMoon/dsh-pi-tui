@@ -4516,8 +4516,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
           result => result?.kind === 'ok' && result.value.some(item => item.id === unownedId && item.status === 'running'))
         await waitFor('unowned Job visible in B roster', () => rowsB.at(-1),
           result => result?.kind === 'ok' && result.value.some(item => item.id === unownedId && item.status === 'running'))
+        const visibilityB = defined(await waitFor('B roster after A and unowned are visible', () => rowsB.at(-1),
+          result => result?.kind === 'ok'
+            && result.value.some(item => item.id === jobB.id && item.status === 'running')
+            && result.value.some(item => item.id === unownedId && item.status === 'running')
+            && !result.value.some(item => item.id === job.id)), 'B roster after A exists')
         expect(rosterRows(rowsA.at(-1), 'A roster visibility').some(item => item.id === jobB.id)).toBe(false)
-        expect(rosterRows(rowsB.at(-1), 'B roster visibility').some(item => item.id === job.id)).toBe(false)
+        expect(rosterRows(visibilityB, 'B roster visibility').some(item => item.id === job.id)).toBe(false)
         expect(releasedRows.length, 'the released first observer must not receive later rows').toBe(releasedBeforeOff)
         expect(fixtureHelpers.readC1WorkEvents(host.jobWorkRoot!).filter(event =>
           event.kind === 'job-event' && event.event === 'registered' && event.label === 'Native resource unowned'),
@@ -4620,16 +4625,25 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return await originalFetch(input, init)
         }
         try {
+          // A real pending pull on an opened held Job: return() must cancel the
+          // exact stream and suppress the outstanding frame without waiting for
+          // the consumer to observe a delivery.
           const opensBeforeReturn = mux.opens().filter(open => open.endpoint === 'job/follow').length
-          const returned = client.followJob(sessionId, job.id)[Symbol.asyncIterator]()
-          const returnedOpened = await followNextFrame(returned, 'returned follow opened')
+          const returned = client.followJob(sessionId, job.id, { from: nextOffset })[Symbol.asyncIterator]()
+          const returnedOpened = await followNextFrame(returned, 'pending-pull follow opened')
           expect(returnedOpened.type).toBe('opened')
+          assert(returnedOpened.type === 'opened')
+          expect(returnedOpened.from).toBe(nextOffset)
           const returnedOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(opensBeforeReturn),
-            'returned follow open')
-          await returned.return?.()
-          const returnedDone = await returned.next()
-          expect(returnedDone.done).toBe(true)
-          await waitCancel('job/follow', returnedOpen.streamId, 'explicit return cancels its stream')
+            'pending-pull follow open')
+          const pendingFrame = returned.next()
+          const returnedClose = returned.return?.()
+          const suppressed = await settleWithin(pendingFrame, 'returned pending pull settlement', 30_000)
+          expect(suppressed.done, 'explicit return must suppress the pending frame').toBe(true)
+          await returnedClose
+          await waitCancel('job/follow', returnedOpen.streamId, 'pending-pull return cancels its exact stream')
+          expect(rosterRows(rowsA.at(-1), 'Job still running after pending-pull return').some(item => item.id === job.id && item.status === 'running')).toBe(true)
+          expect(rosterRows(rowsB.at(-1), 'sibling B Job still running after pending-pull return').some(item => item.id === jobB.id && item.status === 'running')).toBe(true)
 
           const abort = new AbortController()
           const opensBeforeAbort = mux.opens().filter(open => open.endpoint === 'job/follow').length
@@ -4639,13 +4653,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const abortedOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(opensBeforeAbort),
             'aborted follow open')
           abort.abort(new Error('qualification: caller aborted job follow'))
+          // Observe the real stream cancel before asking the iterator for its
+          // typed settlement; a later next must not be what triggers release.
+          await waitCancel('job/follow', abortedOpen.streamId, 'caller abort cancels its stream before next')
           const abortFailure = await settleWithin(aborted.next(), 'aborted follow settlement', 30_000)
           expect(abortFailure.done).toBe(false)
           assert(!abortFailure.done)
           expect(abortFailure.value).toMatchObject({ kind: 'unavailable', code: 'NATIVE_READ_CANCELLED' })
           const abortDone = await aborted.next()
           expect(abortDone.done).toBe(true)
-          await waitCancel('job/follow', abortedOpen.streamId, 'caller abort cancels its stream')
           expect(killDispatches, 'observation release never dispatches a Job kill').toBe(0)
           expect(rosterRows(rowsA.at(-1), 'Job still running after follow releases').some(item => item.id === job.id && item.status === 'running')).toBe(true)
         } finally {
@@ -4655,20 +4671,28 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // J4: the paused follow retires with its physical generation; the
         // ordinary root roster recovers and an explicit offset resumes.
         const beforeLoss = ok(client.status(), 'status before exact Job mux loss')
+        const rowsBeforeLoss = rowsA.length
+        const followOpensBeforeLoss = mux.opens().filter(open => open.endpoint === 'job/follow').length
+        const releasedBeforeLoss = releasedRows.length
         const oldSocket = defined(mux.terminate(), 'exact Native Job mux socket')
         await waitFor('public Job Connection generation replaced', () => client?.status(),
           result => result?.kind === 'ok' && result.value.transport === 'connected'
             && result.value.generationId !== beforeLoss.generationId)
+        expect(A.session.snapshot().kind, 'the old owned handle is stale after the physical loss').toBe('stale')
         const staleFollow = await settleWithin(followIterator.next(), 'paused follow generation loss', 30_000)
         expect(staleFollow.done).toBe(false)
         assert(!staleFollow.done)
         expect(staleFollow.value.kind).toBe('stale')
         const followAfterStale = await followIterator.next()
         expect(followAfterStale.done).toBe(true)
-        const sameObserverRecovery = defined(await waitFor('same Job observer recovers held running id', () => rowsA.at(-1),
-          result => result?.kind === 'ok' && result.value.some(item => item.id === job.id && item.status === 'running')),
-        'same Job observer recovery')
-        assert(sameObserverRecovery.kind === 'ok')
+        const postLossRows = await waitFor('same Job observer post-loss samples', () => rowsA.slice(rowsBeforeLoss),
+          entries => entries.some(result => result.kind === 'stale')
+            && entries.some(result => result.kind === 'ok'
+              && result.value.some(item => item.id === job.id && item.status === 'running')))
+        const sameObserverRecovery = defined(postLossRows.findLast(result => result.kind === 'ok'
+          && result.value.some(item => item.id === job.id && item.status === 'running')
+          && result.value.some(item => item.id === unownedId && item.status === 'running')
+          && !result.value.some(item => item.id === jobB.id)), 'same Job observer recovery')
         const recoveredFrame = defined(
           await waitFor(
             'actual replacement job/list rows frame',
@@ -4680,8 +4704,29 @@ test('qualifies the installed Native Client business and interaction paths', { t
         )
         expect(mux.opens().some(open => open.socket === recoveredFrame.socket
           && open.streamId === recoveredFrame.streamId && open.endpoint === 'job/list')).toBe(true)
-        expect(rosterRows(rowsA.at(-1), 'ordinary roster recovery').some(item => item.id === job.id)).toBe(true)
-        expect(rosterRows(rowsA.at(-1), 'ordinary roster recovery keeps unowned').some(item => item.id === unownedId)).toBe(true)
+        expect(rosterRows(sameObserverRecovery, 'ordinary roster recovery').some(item => item.id === job.id)).toBe(true)
+        expect(rosterRows(sameObserverRecovery, 'ordinary roster recovery keeps unowned').some(item => item.id === unownedId)).toBe(true)
+        expect(rosterRows(sameObserverRecovery, 'A roster excludes the owned B Job while B exists').some(item => item.id === jobB.id)).toBe(false)
+        expect(rosterRows(rowsB.at(-1), 'B roster keeps its owned Job after A loss').some(item => item.id === jobB.id && item.status === 'running')).toBe(true)
+        expect(releasedRows.length, 'the released first observer stays silent across loss').toBe(releasedBeforeLoss)
+        expect(existsSync(join(host.jobWorkRoot!, 'job.release')), 'the held Job is not released by the loss').toBe(false)
+        const hostAfterJobLoss = await scene.hostStatus(host)
+        expect(hostAfterJobLoss.localHost.instanceId).toBe(host.ready.localHost.instanceId)
+        expect(hostAfterJobLoss.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+        let sameHostBirth: boolean
+        if (process.platform === 'darwin') {
+          const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth')
+          const afterBirth = defined(hostAfterJobLoss.localHost.hostKernelIdentity, 'replacement-checked Host kernel birth')
+          sameHostBirth = JSON.stringify(afterBirth) === JSON.stringify(initialBirth)
+          expect(afterBirth).toEqual(initialBirth)
+        } else {
+          const initialBirth = defined(host.ready.localHost.hostStarttime, 'initial Host starttime')
+          const afterBirth = defined(hostAfterJobLoss.localHost.hostStarttime, 'replacement-checked Host starttime')
+          sameHostBirth = afterBirth === initialBirth
+          expect(afterBirth).toBe(initialBirth)
+        }
+        expect(mux.opens().filter(open => open.endpoint === 'job/follow').length,
+          'no implicit follow reopen before the explicit caller resume').toBe(followOpensBeforeLoss)
 
         const followOpensBeforeResume = mux.opens().filter(open => open.endpoint === 'job/follow').length
         const resumed = client.followJob(sessionId, job.id, { from: nextOffset })[Symbol.asyncIterator]()
@@ -4693,14 +4738,39 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'resumed follow open')
         expect(rosterRows(rowsA.at(-1), 'Job still running after explicit resume').some(item => item.id === job.id && item.status === 'running')).toBe(true)
 
-        // J5: stop admission is per-session. The foreign stop does not dispatch;
-        // one real kill settles the owning Session's Job independently of its
-        // ACK, and a second stop reports already-finished.
+        // J5: stop admission is per-session. The foreign stop dispatches once
+        // and is rejected by the official owner authority; one real kill
+        // settles the owning Session's Job independently of its ACK, and a
+        // second stop reports already-finished. A real B-root follow consumes
+        // the terminal killed status and EOF alongside the roster/registry.
         const foreignStop = await client.stopJob(sessionId, jobB.id)
         expect(foreignStop, JSON.stringify(foreignStop)).toMatchObject({ kind: 'rejected', code: 'job/not-found' })
         expect(rosterRows(rowsB.at(-1), 'foreign stop leaves B Job running').some(item => item.id === jobB.id && item.status === 'running')).toBe(true)
+        const bFollowOpensBefore = mux.opens().filter(open => open.endpoint === 'job/follow').length
+        const bFollow = client.followJob(B.sessionId, jobB.id)[Symbol.asyncIterator]()
+        const bOpened = await followNextFrame(bFollow, 'B Job follow opened')
+        expect(bOpened.type).toBe('opened')
+        assert(bOpened.type === 'opened')
+        expect(bOpened.job.id).toBe(jobB.id)
+        expect(bOpened.job.status).toBe('running')
+        const bFollowOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(bFollowOpensBefore),
+          'B Job follow open')
+        expect(bFollowOpen.endpoint).toBe('job/follow')
         const stopped = await client.stopJob(B.sessionId, jobB.id)
         expect(stopped, JSON.stringify(stopped)).toMatchObject({ kind: 'accepted', value: { outcome: 'requested' } })
+        let bStatus: Extract<NativeJobFollowFrame, { readonly type: 'status' }> | undefined
+        for (;;) {
+          const frame = await followNextFrame(bFollow, 'B Job terminal follow frame')
+          if (frame.type === 'output') continue
+          expect(frame.type).toBe('status')
+          assert(frame.type === 'status')
+          bStatus = frame
+          break
+        }
+        expect(bStatus.job.id).toBe(jobB.id)
+        expect(bStatus.job.status).toBe('killed')
+        const bFollowDone = await bFollow.next()
+        expect(bFollowDone.done).toBe(true)
         const killedRow = defined(await waitFor('B Job killed row', () => rowsB.at(-1),
           result => result?.kind === 'ok' && result.value.some(item => item.id === jobB.id && item.status === 'killed')),
         'B Job killed row')
@@ -4763,6 +4833,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           .some(item => item.id === job.id && item.status === 'running')).toBe(true)
         expect(ok(client.status(), 'root status after terminal roster error').generationId).toBe(generationBeforeTerminal)
         expect(mux.opens().filter(open => open.endpoint === 'job/list').length).toBe(jobListOpensBeforeTerminal)
+        expect(terminalRows.filter(result => result.kind !== 'ok'), 'exactly one terminal failure').toHaveLength(1)
         offTerminal()
         offTerminal = undefined
 
@@ -4880,10 +4951,21 @@ test('qualifies the installed Native Client business and interaction paths', { t
           nextOffset,
           outputCallId: outputCall.data?.callId,
           outputResult: outputResult.data?.message,
-          sameObserverRecovery: sameObserverRecovery.kind,
+          sameObserverRecovery: {
+            kind: sameObserverRecovery.kind,
+            heldRunning: rosterRows(sameObserverRecovery, 'recovered A Job').some(item => item.id === job.id && item.status === 'running'),
+            unownedRunning: rosterRows(sameObserverRecovery, 'recovered unowned Job').some(item => item.id === unownedId && item.status === 'running'),
+            excludesB: !rosterRows(sameObserverRecovery, 'recovered A excludes B').some(item => item.id === jobB.id),
+          },
           replacementJobStreamId: recoveredFrame.streamId,
-          hostAfterJobLoss: { instanceId: host.ready.localHost.instanceId, hostPid: host.ready.localHost.hostPid, sameHostBirth: true },
-          releasedObserverCalls: releasedBeforeOff,
+          hostAfterJobLoss: {
+            instanceId: hostAfterJobLoss.localHost.instanceId,
+            hostPid: hostAfterJobLoss.localHost.hostPid,
+            sameHostBirth,
+          },
+          releasedObserverCalls: releasedRows.length,
+          releasedObserverCallsBeforeLoss: releasedBeforeOff,
+          bFollow: { streamId: bFollowOpen.streamId, from: bOpened.from, status: bStatus.job.status, done: bFollowDone.done },
           stopped,
           alreadyFinished: already,
           lostKillDispatches,
@@ -4894,6 +4976,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           terminalFailure: {
             kind: terminalFailure.kind,
             code: 'code' in terminalFailure ? terminalFailure.code : undefined,
+            terminalCallbacks: terminalRows.filter(result => result.kind !== 'ok').length,
           },
           durableRegistered,
           durableSettled,
@@ -5412,29 +5495,52 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         // The image RPC has no official business signal; the local wrapper
         // settles the caller cancellation after the real Host response has
-        // already succeeded, then releases that held response.
+        // already succeeded, then releases that held response. Every wait is
+        // bounded and conditional on the request actually starting, so a
+        // dispatch/fetch failure cannot hang the block or skip cleanup.
         const gate = Promise.withResolvers<void>()
-        const realRequest = Promise.withResolvers<void>()
-        let heldResponse = false
+        const observed = Promise.withResolvers<{ readonly response?: Response; readonly error?: unknown }>()
+        let heldStarted = false
+        let heldOutcome: { readonly response?: Response; readonly error?: unknown } | undefined
+        let heldPayload: { readonly result?: { readonly ok?: boolean; readonly value?: { readonly data?: unknown } } } | undefined
         const heldFetch = globalThis.fetch
         globalThis.fetch = async (input, init) => {
           if (methodOf(init) !== 'session/attachment') return await heldFetch(input, init)
-          const response = await heldFetch(input, init)
-          heldResponse = true
+          heldStarted = true
+          let response: Response
+          try {
+            response = await heldFetch(input, init)
+          } catch (error) {
+            heldOutcome = { error }
+            observed.resolve(heldOutcome)
+            throw error
+          }
+          try {
+            heldPayload = await response.clone().json() as typeof heldPayload
+          } catch (error) {
+            heldOutcome = { error }
+            observed.resolve(heldOutcome)
+            throw error
+          }
+          heldOutcome = { response }
+          observed.resolve(heldOutcome)
           await gate.promise
-          realRequest.resolve()
           return response
         }
         const cancel = new AbortController()
         const heldRead = client.readAttachment(sessionId, image, { signal: cancel.signal })
         let cancelledRead: Awaited<typeof heldRead> | undefined
         try {
-          await waitFor('image read response held after real Host success', () => heldResponse, value => value === true, 20_000)
+          const held = defined(await waitFor('image read response held after real Host success', () => heldOutcome,
+            value => value !== undefined, 20_000), 'held image response')
+          if (held.error !== undefined) throw held.error
+          expect(heldPayload?.result?.ok, JSON.stringify(heldPayload)).toBe(true)
+          expect(typeof heldPayload?.result?.value?.data, 'the held response carries real attachment bytes').toBe('string')
           cancel.abort(new Error('qualification: caller aborted image read'))
           cancelledRead = await settleWithin(heldRead, 'image caller cancellation', 30_000)
         } finally {
           gate.resolve()
-          await realRequest.promise
+          if (heldStarted) await settleWithin(observed.promise, 'image held request settlement', 30_000)
           await heldRead.catch(() => {})
           globalThis.fetch = heldFetch
         }
@@ -5487,15 +5593,30 @@ test('qualifies the installed Native Client business and interaction paths', { t
           terminal,
         })
       } finally {
+        const cleanupErrors: unknown[] = []
         try {
           await otherSession?.close()
-        } finally {
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+        try {
           await client?.close()
-          try {
-            mux?.dispose()
-          } finally {
-            await scene.stopHost(host)
-          }
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+        try {
+          mux?.dispose()
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+        try {
+          await scene.stopHost(host)
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+        if (cleanupErrors.length === 1) throw cleanupErrors[0]
+        if (cleanupErrors.length > 1) {
+          throw new AggregateError(cleanupErrors, 'image qualification cleanup failed')
         }
       }
     }

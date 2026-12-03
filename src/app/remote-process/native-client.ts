@@ -2380,6 +2380,7 @@ function subagentSnapshotOf(value: unknown): NativeSubagentSnapshot {
 }
 
 type NativeJobFollowResult = NativeCancellableReadResult<NativeJobFollowFrame>
+type NativeJobFollowFailure = Exclude<NativeJobFollowResult, { readonly kind: 'ok' }>
 type JobWireId = Parameters<NativeRemote['job']['follow']>[0]['jobId']
 
 /**
@@ -2398,14 +2399,13 @@ class NativeJobFollow implements AsyncIterable<NativeJobFollowResult> {
   #explicitReturn = false
   #done = false
   #retired = false
+  #started = false
   #opened = false
-  #statusPublished = false
   #admission: RootReadAdmission | undefined
   #handle: ReturnType<NativeRemote['job']['follow']> | undefined
   #iterator: AsyncIterator<JobFollowFrame> | undefined
   #releaseEntry: (() => Promise<void>) | undefined
   #releasePromise: Promise<void> | undefined
-  #generator: AsyncGenerator<NativeJobFollowResult> | undefined
 
   constructor(
     state: NativeClientState,
@@ -2425,7 +2425,7 @@ class NativeJobFollow implements AsyncIterable<NativeJobFollowResult> {
       throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'a job follow iterable supports exactly one consumer')
     }
     this.#consumed = true
-    const generator = this.#generator = this.#run()
+    const generator = this.#run()
     return {
       next: () => generator.next(),
       return: async (value?: unknown) => {
@@ -2453,142 +2453,132 @@ class NativeJobFollow implements AsyncIterable<NativeJobFollowResult> {
   }
 
   async *#run(): AsyncGenerator<NativeJobFollowResult> {
+    const incomplete = (): NativeReadFailure =>
+      unavailableResult('NATIVE_JOB_FOLLOW_INCOMPLETE', 'The job observation ended before a terminal status.')
+    const invalid = (message: string): NativeReadFailure =>
+      unavailableResult('NATIVE_INVALID_RESPONSE', message)
     try {
       for (;;) {
-        const result = await this.#nextResult()
-        if (result === undefined) return
-        yield result
-        if (this.#done) return
+        if (this.#explicitReturn || this.#done) return
+        let candidate: NativeJobFollowResult | undefined
+        let failure: NativeJobFollowFailure | undefined
+        let terminal = false
+        if (!this.#started) {
+          const started = this.#start()
+          if (started !== undefined) {
+            failure = started
+            terminal = true
+          }
+        }
+        if (!terminal) {
+          if (this.#retired) {
+            failure = this.#interruption() ?? incomplete()
+            terminal = true
+          } else {
+            const iterator = this.#iterator
+            if (iterator === undefined) {
+              failure = this.#interruption() ?? incomplete()
+              terminal = true
+            } else {
+              let next: IteratorResult<JobFollowFrame> | undefined
+              try {
+                next = await iterator.next()
+              } catch (error) {
+                if (this.#explicitReturn) {
+                  this.#done = true
+                  await this.#release()
+                  return
+                }
+                failure = this.#interruption() ?? readFailure(error, false)
+                terminal = true
+              }
+              if (!terminal) {
+                const value = next!
+                if (this.#explicitReturn) {
+                  this.#done = true
+                  await this.#release()
+                  return
+                }
+                const interrupted = this.#interruption()
+                if (interrupted !== undefined) {
+                  failure = interrupted
+                  terminal = true
+                } else if (value.done === true) {
+                  failure = incomplete()
+                  terminal = true
+                } else {
+                  let frame: NativeJobFollowFrame | undefined
+                  try {
+                    frame = jobFollowFrameOf(value.value)
+                  } catch {
+                    frame = undefined
+                  }
+                  if (frame === undefined) {
+                    failure = invalid('The official job observation returned an unusable frame.')
+                    terminal = true
+                  } else if (!this.#opened) {
+                    if (frame.type !== 'opened' || frame.job.id !== this.#jobId) {
+                      failure = invalid('The official job observation did not open the requested job.')
+                      terminal = true
+                    } else {
+                      this.#opened = true
+                      candidate = { kind: 'ok', value: frame }
+                    }
+                  } else if (frame.type === 'opened') {
+                    failure = invalid('The official job observation emitted a second opening frame.')
+                    terminal = true
+                  } else if (frame.type === 'output') {
+                    candidate = { kind: 'ok', value: frame }
+                  } else if (frame.job.id !== this.#jobId
+                    || (frame.job.status !== 'completed' && frame.job.status !== 'killed' && frame.job.status !== 'failed')) {
+                    failure = invalid('The official job observation returned an invalid terminal projection.')
+                    terminal = true
+                  } else {
+                    let eof: IteratorResult<JobFollowFrame> | undefined
+                    try {
+                      eof = await iterator.next()
+                    } catch (error) {
+                      failure = this.#interruption() ?? readFailure(error, false)
+                      terminal = true
+                    }
+                    if (!terminal) {
+                      if (eof!.done !== true) {
+                        failure = invalid('The official job observation continued after its terminal status.')
+                        terminal = true
+                      } else {
+                        candidate = { kind: 'ok', value: frame }
+                        terminal = true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (terminal) {
+          this.#done = true
+          await this.#release()
+          if (this.#explicitReturn) return
+          yield this.#interruption() ?? failure ?? candidate ?? incomplete()
+          return
+        }
+        yield candidate!
       }
     } finally {
       await this.#release()
     }
   }
 
-  async #nextResult(): Promise<NativeJobFollowResult | undefined> {
-    if (this.#done || this.#explicitReturn) return undefined
-    if (this.#releaseEntry === undefined && !this.#retired) {
-      const started = await this.#start()
-      if (started !== undefined) return started
-      if (this.#done || this.#explicitReturn) return undefined
-    }
-    if (this.#retired) {
-      this.#done = true
-      return this.#interruption() ?? (this.#statusPublished
-        ? undefined
-        : unavailableResult('NATIVE_JOB_FOLLOW_INCOMPLETE', 'The job observation ended before a terminal status.'))
-    }
-    const iterator = this.#iterator
-    if (iterator === undefined) {
-      this.#done = true
-      return this.#interruption()
-        ?? unavailableResult('NATIVE_JOB_FOLLOW_INCOMPLETE', 'The job observation ended before a terminal status.')
-    }
-    let next: IteratorResult<JobFollowFrame>
-    try {
-      next = await iterator.next()
-    } catch (error) {
-      if (this.#explicitReturn) {
-        this.#done = true
-        return undefined
-      }
-      const failure = this.#interruption() ?? readFailure(error, false)
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    if (this.#explicitReturn) {
-      this.#done = true
-      return undefined
-    }
-    if (this.#retired) {
-      this.#done = true
-      await this.#release()
-      return this.#interruption()
-        ?? unavailableResult('NATIVE_JOB_FOLLOW_INCOMPLETE', 'The job observation ended before a terminal status.')
-    }
-    if (next.done === true) {
-      if (this.#statusPublished) {
-        this.#done = true
-        return undefined
-      }
-      const failure = this.#interruption()
-        ?? unavailableResult('NATIVE_JOB_FOLLOW_INCOMPLETE', 'The job observation ended before a terminal status.')
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    let frame: NativeJobFollowFrame
-    try {
-      frame = jobFollowFrameOf(next.value)
-    } catch {
-      const failure = this.#interruption()
-        ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official job observation returned an unusable frame.')
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    if (!this.#opened) {
-      if (frame.type !== 'opened' || frame.job.id !== this.#jobId) {
-        const failure = this.#interruption()
-          ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official job observation did not open the requested job.')
-        this.#done = true
-        await this.#release()
-        return this.#interruption() ?? failure
-      }
-      this.#opened = true
-      return { kind: 'ok', value: frame }
-    }
-    if (frame.type === 'opened') {
-      const failure = this.#interruption()
-        ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official job observation emitted a second opening frame.')
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    if (frame.type === 'output') return { kind: 'ok', value: frame }
-    if (frame.job.id !== this.#jobId
-      || (frame.job.status !== 'completed' && frame.job.status !== 'killed' && frame.job.status !== 'failed')) {
-      const failure = this.#interruption()
-        ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official job observation returned an invalid terminal projection.')
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    let eof: IteratorResult<JobFollowFrame>
-    try {
-      eof = await iterator.next()
-    } catch (error) {
-      const failure = this.#interruption() ?? readFailure(error, false)
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    if (eof.done !== true) {
-      const failure = this.#interruption()
-        ?? unavailableResult('NATIVE_INVALID_RESPONSE', 'The official job observation continued after its terminal status.')
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
-    }
-    this.#statusPublished = true
-    this.#done = true
-    await this.#release()
-    return this.#interruption() ?? { kind: 'ok', value: frame }
-  }
-
-  async #start(): Promise<NativeJobFollowResult | undefined> {
+  #start(): NativeJobFollowFailure | undefined {
+    this.#started = true
     const admission = admitRootRead(this.#state, this.#callerSignal)
-    if ('kind' in admission) {
-      this.#done = true
-      return admission
-    }
+    if ('kind' in admission) return admission
     this.#admission = admission
     const target = rootResourceTarget(this.#state, this.#sessionId)
     if (target !== undefined) {
       admission.release()
       this.#admission = undefined
-      this.#done = true
       return target
     }
     this.#releaseEntry = rootStreamRelease(this.#state, () => this.#performRelease())
@@ -2600,10 +2590,7 @@ class NativeJobFollow implements AsyncIterable<NativeJobFollowResult> {
         ...this.#from === undefined ? {} : { from: this.#from },
       }, admission.signal)
     } catch (error) {
-      const failure = this.#interruption() ?? readFailure(error, false)
-      this.#done = true
-      await this.#release()
-      return this.#interruption() ?? failure
+      return this.#interruption() ?? readFailure(error, false)
     }
     this.#handle = handle
     this.#iterator = handle[Symbol.asyncIterator]()
