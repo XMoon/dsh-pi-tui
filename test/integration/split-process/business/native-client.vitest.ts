@@ -8018,6 +8018,24 @@ function b1ServerDeclaration(
   }
 }
 
+interface HttpScopedMcpServer {
+  readonly url: string
+  readonly events: readonly Record<string, any>[]
+  waitForEvent(predicate: (event: Record<string, any>) => boolean, label: string, timeoutMs?: number): Promise<Record<string, any>>
+  close(): Promise<void>
+}
+
+/** Start the run-owned in-process Streamable HTTP MCP fixture. */
+async function startHttpScopedMcp(tag: string): Promise<HttpScopedMcpServer> {
+  const fixture = await import(
+    pathToFileURL(join(process.cwd(), 'scripts', 'fixtures', 'scoped-mcp-http-server.mjs')).href
+  ) as {
+    startScopedMcpHttpServer(options?: { readonly tag?: string }): Promise<HttpScopedMcpServer>
+  }
+  const server = await fixture.startScopedMcpHttpServer({ tag })
+  return server
+}
+
 async function waitForDurableToolResult(
   scene: SplitProcessScene,
   sessionId: string,
@@ -8230,6 +8248,27 @@ test('PR4 scoped M coexists with ACP S, survives the S owner close and retires b
     expect(siblingFacts.hasEchoTool, 'the Native turn sees the ACP-owned M tool').toBe(true)
     expect(siblingFacts.nativeSystemPrompt?.markers?.a, 'the Native S append is present on that turn').toBe(1)
     await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', siblingEcho)
+
+    // Standard Streamable HTTP is a real loopback transport on this Host,
+    // not a parser-only shape. A fresh Agent owns the HTTP set.
+    const httpNonce = `pr4c2h-${randomUUID().slice(0, 8)}`
+    const httpServer = await startHttpScopedMcp('b1http')
+    try {
+      const httpSession = await createPr4WorkspaceSession(scene, client, 'c2-http')
+      const httpHandle = ok(await client.openSession(httpSession.sessionId, {
+        mcpServers: [{ name: 'b1scope', type: 'http', url: httpServer.url, headers: [] }],
+      }), 'HTTP: Native Streamable HTTP M open')
+      const httpEcho = `pr4c2i-${randomUUID().slice(0, 8)}`
+      await promptAndSettle(scene, httpSession.sessionId, httpHandle, `B1_ECHO_A ${httpEcho}`, 'HTTP: Native M echo')
+      const httpFacts = await waitB1ModelRecord(host, httpSession.sessionId, 'B1_ECHO_A', httpEcho, 'HTTP: model facts')
+      expect(httpFacts.hasEchoTool, 'the exact Agent sees the HTTP MCP echo tool').toBe(true)
+      await waitForDurableToolResult(scene, httpSession.sessionId, 'mcp__b1scope__echo', httpEcho)
+      const httpCall = await httpServer.waitForEvent(event => event.kind === 'tools/call', 'HTTP MCP tools/call proof')
+      expect(httpCall.name, 'the HTTP fixture received the scoped echo call').toBe('echo')
+      await httpHandle.close()
+    } finally {
+      await httpServer.close()
+    }
 
     primary = { sessionId: a.sessionId, bSessionId: b.sessionId }
     await nativeS.close()
