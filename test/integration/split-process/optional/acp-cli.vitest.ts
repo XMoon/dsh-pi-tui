@@ -93,6 +93,15 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
       expectNoSecretOutput(refused.stdout)
       expectNoSecretOutput(refused.stderr)
     }
+    const afterRefusals = await scene.runIndependentDaemon('status')
+    expect(statusFields(afterRefusals.stdout)).toMatchObject({ host: 'stopped' })
+    expect(afterRefusals.scope.liveHosts, 'refused ACP commands start no Host').toEqual([])
+    expect(afterRefusals.scope.liveClients, 'refused ACP commands start no Client').toEqual([])
+    expect(afterRefusals.scope.registry).toBe('absent')
+    expect(afterRefusals.scope.launch).toBe('absent')
+    expect(afterRefusals.scope.hostSeatHeld).toBe(false)
+    expect(afterRefusals.scope.adminSeatHeld).toBe(false)
+    expect(await scene.sessionIds(), 'refused ACP commands create no Session').toEqual([])
 
     // Real P4-I public daemon start; the default ACP listener is Off.
     const cold = await scene.runIndependentDaemon('start')
