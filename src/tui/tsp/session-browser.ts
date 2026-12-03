@@ -631,7 +631,11 @@ function archiveActivitySummary(activity: readonly SessionArchiveActivity[]): st
  *  left the accepted Browse/Search corpus nothing may be committed for it; the
  *  commit control is withheld instead of a blind write. */
 function confirmTargetPainted(panel: SessionBrowserPanel, confirm: ConfirmPage): boolean {
-  return visibleRows(panel).some(row => row.id === confirm.sessionId)
+  const parent = panel.actionsPage
+  return parent !== undefined
+    && parent.target.sessionId === confirm.sessionId
+    && parent.target.viewRevision === confirm.viewRevision
+    && visibleRows(panel).some(row => row.id === confirm.sessionId)
 }
 
 /** Re-anchor the ONE typed selection after an accepted state change. The
@@ -706,21 +710,25 @@ function capturedMenuTargetGone(panel: SessionBrowserPanel): boolean {
 }
 
 function normalize(panel: SessionBrowserPanel): void {
-  if (panel.page === 'actions' && capturedMenuTargetGone(panel)) {
-    // The captured page is a snapshot of an earlier Browse corpus. If its
-    // exact Session/Folder target left the current visible corpus, retire the
-    // page to the existing Browse state with no retained target; never
-    // auto-retarget another row whose Details/actions were not captured. An
+  if ((panel.page === 'actions' || panel.page === 'confirm') && capturedMenuTargetGone(panel)) {
+    // The captured parent page is a snapshot of an earlier Browse corpus. If
+    // its exact Session/Folder target left the current visible corpus, retire
+    // the parent reference even while a confirmation owns the page. During a
+    // confirmation this leaves the already-accepted Cancel-only danger state
+    // (no Stop can be repainted/committed without its exact parent); it never
+    // auto-retargets another row whose Details/actions were not captured. An
     // already-dispatched operation keeps its own settlement.
-    panel.page = 'browse'
     panel.actionsPage = undefined
     panel.viewPage = undefined
-    panel.confirmPage = undefined
-    panel.zone = 'list'
-    panel.footerFocus = 'close'
-    panel.pageVisit += 1
-    panel.selected = undefined
-    panel.selectedItem = undefined
+    if (panel.page === 'actions') {
+      panel.page = 'browse'
+      panel.confirmPage = undefined
+      panel.zone = 'list'
+      panel.footerFocus = 'close'
+      panel.pageVisit += 1
+      panel.selected = undefined
+      panel.selectedItem = undefined
+    }
   }
   if (panel.page === 'details') {
     if (rowFor(panel, panel.selected) === undefined) {

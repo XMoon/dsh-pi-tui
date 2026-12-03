@@ -209,15 +209,17 @@ production default; TSP keeps the experimental opt-in described in
   toggles only that Workspace; Left/Right collapse/expand it. `Show more` is a
   selectable action row whose Enter/activate reveals the next five ordinary
   history rows. None of those folder actions can fall through to Resume of a
-  previously selected Session. A listed Current Session row's keyboard Enter or
-  native activate closes the Browser and returns to that same Session, with no
-  Resume intent and no Session switch; native `select` only selects, the Current
-  row has no Resume primary in the compact footer, and the Details Reader's
+  previously selected Session. A listed current, unarchived Session row's
+  keyboard Enter or native activate closes the Browser and returns to that same
+  Session, with no Resume intent and no Session switch; native `select` only
+  selects, the current unarchived row has no Resume primary in the compact
+  footer (an archived current row keeps Unarchive), and the Details Reader's
   Enter stays Back. A hidden quiet current blank paints no item
   and no `current` array entry; its only Current device is the existing New
   action of the SAME proved official Folder, and the existing subtitle may keep
-  naming the captured current id. A valid non-current Session row enables the
-  primary Resume action; Details stays read-only.
+  naming the captured current id. A valid unarchived non-current Session row
+  enables the primary Resume action; an archived row uses explicit Unarchive
+  and an unknown row never opens; Details stays read-only.
 
 ## Commands and Resume
 

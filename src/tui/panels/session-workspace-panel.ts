@@ -4709,20 +4709,27 @@ export class SessionWorkspacePanel implements Component {
       const selectedArchive = selected.kind === 'session'
         ? this.frameView().rowsById.get(selected.sessionId)?.archive ?? 'current'
         : undefined
-      if (selected.kind === 'session' && selectedArchive === 'archived') {
-        // The archived row's Enter verb is the explicit Unarchive, never a
-        // painted Open/Return that the admission would always refuse — even
-        // when the row is the actual current Session.
-        if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
-          segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId: selected.sessionId })
-        }
-      } else if (selected.kind === 'session' && selectedArchive === 'current' && selected.sessionId === this.options.currentSessionId) {
-        // Enter on the opened Session returns to it. The bar advertises that
-        // real action (secondary navigation ink) and keeps the read-only Reader
-        // plus the SAME read-only Inspector page.
-        const enter = this.enterAction(selected)
+      if (selected.kind === 'session') {
         const targetId = selected.sessionId
-        segments.push({ text: enter.text, priority: 8, short: enter.short, action: 'activate-row', ink: 'secondary', targetId })
+        if (selectedArchive === 'archived') {
+          // The archived row's Enter verb is the explicit Unarchive, never a
+          // painted Open/Return that the admission would always refuse — even
+          // when the row is the actual current Session.
+          if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
+            segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId })
+          }
+        } else if (selectedArchive === 'current' && targetId === this.options.currentSessionId) {
+          // Enter on the opened Session returns to it. The bar advertises that
+          // real action (secondary navigation ink) and keeps the read-only
+          // Reader plus the SAME read-only Inspector page.
+          const enter = this.enterAction(selected)
+          segments.push({ text: enter.text, priority: 8, short: enter.short, action: 'activate-row', ink: 'secondary', targetId })
+        } else if (selectedArchive === 'current') {
+          const enter = this.enterAction(selected)
+          segments.push({ text: enter.text, priority: 8, short: enter.short, action: 'activate-row', ink: 'primary', targetId })
+        }
+        // Every admitted Session row keeps the read-only secondary entries,
+        // independent of which primary (if any) its archive fact permits.
         segments.push({ text: 'Read [Space]', priority: 8, short: 'Read', action: 'peek', ink: 'secondary', targetId })
         if (!this.chooserMode()) {
           segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
@@ -4730,25 +4737,9 @@ export class SessionWorkspacePanel implements Component {
         if (this.canManageSessions()) {
           segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
         }
-      } else if (selected.kind === 'folder' || selected.kind === 'session') {
+      } else if (selected.kind === 'folder') {
         const enter = this.enterAction(selected)
-        const targetId = selected.kind === 'session' ? selected.sessionId : selected.id
-        const priority = selected.kind === 'session' ? 8 : 7
-        if (selected.kind !== 'session') {
-          segments.push({ text: enter.text, priority, short: enter.short, action: 'activate-row', ink: 'primary', targetId })
-        } else if (selectedArchive === 'current') {
-          segments.push({ text: enter.text, priority, short: enter.short, action: 'activate-row', ink: 'primary', targetId })
-        }
-        // An unprovable archive fact paints no Open/Unarchive primary.
-        if (selected.kind === 'session') {
-          segments.push({ text: 'Read [Space]', priority: 8, short: 'Read', action: 'peek', ink: 'secondary', targetId })
-          if (!this.chooserMode()) {
-            segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
-          }
-          if (this.canManageSessions()) {
-            segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
-          }
-        }
+        segments.push({ text: enter.text, priority: 7, short: enter.short, action: 'activate-row', ink: 'primary', targetId: selected.id })
       } else {
         // New / Add / More: the painted ROOT ROW already runs that explicit
         // action, so the bar keeps only its historical keyboard hint (key-first

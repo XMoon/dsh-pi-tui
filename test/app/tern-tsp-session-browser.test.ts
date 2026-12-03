@@ -3122,10 +3122,37 @@ test('the danger confirmation defaults to Cancel, dispatches ONE stop and withho
   pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'session-browser-confirm-stop' })
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(stopCalls.length, 1, 'an unpainted commit control can never dispatch')
+
+  // A returns before Cancel through the SAME accepted snapshot input. The
+  // parent Actions target was retired when A left; A's reappearance must not
+  // revive the old Stop or Actions page.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: archiveRows(),
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 3,
+    archiveFilter: 'show',
+    workspace: {
+      revision: 1, state: 'ready',
+      facts: [{ workspaceId: ARCHIVE_WORKSPACE, path: '/srv/archive', title: 'Archive', sessionIds: ['session-current', 'session-other', 'session-archived'] }],
+      archivedSessionIds: new Set(['session-archived']), pinnedSessionIds: [], baselineProven: true, answerEligibility: undefined,
+    },
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(confirmStopNode(pane), undefined, 'the old Stop never reappears after A returns')
+  pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'session-browser-confirm-stop' })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(stopCalls.length, 1, 'the stale Stop click stays inert after A returns')
   pane.key('\x1b')
-  // The captured target is gone: Cancel retires the stale Actions page to
-  // Browse instead of re-exposing an action page for a replacement row.
-  await waitUntil('Cancel leaves the stale target page for Browse', () => props(pane).title === 'Sessions')
+  await waitUntil('Cancel leaves the retired parent absent and returns to Browse',
+    () => props(pane).title === 'Sessions')
+  assert.equal(props(pane).selected, 'session:session-current', 'the replacement selection B is unchanged')
+  assert.ok(items(pane).some((item) => item.id === 'session:session-other'), 'A is listed again in Browse')
+  assert.equal(details(pane), undefined, 'the old Actions page cannot open Details for B')
   assert.equal(m.fatals.length, 0)
 })
 
