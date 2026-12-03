@@ -905,14 +905,16 @@ test('an idle or queued scoped cancel never touches the foreign TUI Turn', async
     const idleHeld = await beginHeldTurn(scene, host, sessionId, 'scoped-idle', 'idle TUI Turn',
       () => client!.submit('scoped-idle'))
     await view.notify(acp.methods.agent.session.cancel, { sessionId })
-    // The SDK dispatches one inbound message per task and awaits each handler's
-    // promise callbacks before reading the next message: a legal same-connection
-    // reattach is therefore processed AFTER the cancel handler took effect and
-    // is the causal barrier for this negative fact (no wall-clock window).
-    await resumeSession(view, sessionId, scopedCwd)
-    expect((scene.sessionEvents(sessionId) ?? []).slice(idleHeld.boundary).some(event => event.type === 'turn/end'),
-      'the idle ACP cancel ended the TUI Turn').toBe(false)
+    // A no-op cancel has no durable producer event. The authoritative negative
+    // is the later real terminal: the same TUI Turn must complete normally and
+    // no aborted/interrupted turn/end may exist for it. The cancel frame is on
+    // the same FIFO connection before the release; any effective cancel would
+    // surface as the aborted terminal below.
     await finishHeldTurn(scene, host, sessionId, idleHeld, 'idle TUI Turn')
+    const idleEnds = (scene.sessionEvents(sessionId) ?? []).slice(idleHeld.boundary)
+      .filter(event => event.type === 'turn/end' && event.data?.turn === idleHeld.turn.turn)
+    expect(idleEnds, 'the idle-cancel Turn has one real terminal').toHaveLength(1)
+    expect(idleEnds[0]?.data?.reason?.kind, 'the idle ACP cancel ended the TUI Turn').toBe('completed')
 
     // A queued ACP occurrence is cancelled by its exact official removal.
     const queuedHeld = await beginHeldTurn(scene, host, sessionId, 'scoped-queued-tui', 'queued TUI Turn',
@@ -1253,7 +1255,7 @@ test('approval ownership, late answers and the never policy stay with their owne
     const lateBoundary = scene.sessionEvents(sessionD)?.length ?? 0
     const latePrompt = view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionD,
-      prompt: [{ type: 'text', text: 'po3b-approval po3b-late-allow' }],
+      prompt: [{ type: 'text', text: 'po3b-approval po3b-acp-late-allow' }],
     }).then(
       value => ({ ok: true as const, value }),
       error => ({ ok: false as const, error }),
@@ -1268,33 +1270,37 @@ test('approval ownership, late answers and the never policy stay with their owne
     const lateEnd = await waitForTurnEnd(scene, sessionD, lateBoundary, undefined, 'late approval cancelled Turn end')
     expect(lateEnd.data?.reason?.kind, 'the late-approval Turn is user-aborted').toBe('aborted')
     latePermission.settle('allow-once')
-    // The late response is enqueued on the same FIFO connection; the following
-    // legal same-connection request is processed only after the Host's SDK ran
-    // the response continuation, so it is the causal barrier for this negative
-    // (no wall-clock window).
-    await resumeSession(view, sessionA, approvalCwd)
+    // Detach/reattach the SAME Session and run its next real approval Turn to a
+    // durable terminal. That later Host-side approval lifecycle is the causal
+    // boundary for the late response; a granted late answer would have written
+    // an allowed-once decision for the cancelled ask id before this terminal.
+    expect(await view.request(acp.methods.agent.session.close, { sessionId: sessionD }),
+      'the late-approval Session detaches after its cancelled terminal').toEqual({})
+    await resumeSession(view, sessionD, makeProjectRoot(join(scene.workDir, 'approval-late-cwd')))
+    const nextBoundary = scene.sessionEvents(sessionD)?.length ?? 0
+    const nextPrompt = view.request(acp.methods.agent.session.prompt, {
+      sessionId: sessionD,
+      prompt: [{ type: 'text', text: 'po3b-approval po3b-acp-next-allow' }],
+    }).then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }))
+    const raced = await Promise.race([
+      view.waitForPermission(sessionD, request => !request.settled, 'next approval request')
+        .then(request => ({ kind: 'permission' as const, request })),
+      nextPrompt.then(settled => ({ kind: 'settled' as const, settled })),
+    ])
+    if (raced.kind === 'settled') {
+      if (!raced.settled.ok) throw raced.settled.error
+      throw new Error('the next approval prompt settled without a pending permission request')
+    }
+    raced.request.settle('allow-once')
+    const nextSettled = await nextPrompt
+    if (!nextSettled.ok) throw nextSettled.error
+    expect(nextSettled.value.stopReason, 'the next independent approval Turn ends').toBe('end_turn')
+    await waitForTurnEnd(scene, sessionD, nextBoundary, undefined, 'next approval Turn end')
+    expect(existsSync(join(host.workloadRoot!, `po3b-allow-${sessionD}.marker`)),
+      'the next independent allowed marker was executed').toBe(true)
     expect((scene.sessionEvents(sessionD) ?? []).some(event =>
       event.type === 'approval/decided' && event.data?.id === lateAsked.data?.id
       && event.data?.outcome === 'allowed-once'), 'the late resolver granted the cancelled approval').toBe(false)
-    expect(existsSync(join(host.workloadRoot!, `po3b-allow-${sessionD}.marker`)),
-      'the late resolver executed its marker').toBe(false)
-    const sessionD2 = String((await view.request(acp.methods.agent.session.new, {
-      cwd: makeProjectRoot(join(scene.workDir, 'approval-next')),
-      mcpServers: [],
-    })).sessionId)
-    await scene.waitForHostSessionHeader(sessionD2, 'next approval Session header')
-    const nextBoundary = scene.sessionEvents(sessionD2)?.length ?? 0
-    const nextPrompt = view.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionD2,
-      prompt: [{ type: 'text', text: 'po3b-approval po3b-next-allow' }],
-    })
-    const nextPermission = await view.waitForPermission(sessionD2, request => !request.settled, 'next approval request')
-    nextPermission.settle('allow-once')
-    const nextSettled = await nextPrompt
-    expect(nextSettled.stopReason, 'the next independent approval Turn ends').toBe('end_turn')
-    await waitForTurnEnd(scene, sessionD2, nextBoundary, undefined, 'next approval Turn end')
-    expect(existsSync(join(host.workloadRoot!, `po3b-allow-${sessionD2}.marker`)),
-      'the next independent allowed marker was executed').toBe(true)
 
     // ── The official never policy decides before the reverse waterfall. ─────
     const sessionE = String((await view.request(acp.methods.agent.session.new, {
@@ -1361,12 +1367,9 @@ test('approval ownership, late answers and the never policy stay with their owne
     expect(claimedTurn(scene.sessionEvents(sessionF) ?? [], steeredClaim, 'reverse-steer claim').turn,
       'the steered occurrence joined another Turn').toBe(held.turn.turn)
     await view.notify(acp.methods.agent.session.cancel, { sessionId: sessionF })
-    // Same single-connection FIFO barrier on the settled Session A: the cancel
-    // handler for F ran before this resume is processed, so the immediate
-    // durable read below has no wall-clock window.
-    await resumeSession(view, sessionA, approvalCwd)
-    expect((scene.sessionEvents(sessionF) ?? []).slice(steerBoundary).some(event => event.type === 'turn/end'),
-      'the scoped ACP cancel killed the TUI-owned Turn').toBe(false)
+    // The scoped cancel has no producer event on a TUI-owned Turn. Its
+    // authoritative negative is the completed TUI approval Turn below (an
+    // effective cancel would surface as the aborted terminal assertion).
     // The flight's own later settlement is not this case's subject: the TUI
     // keeps the approval ownership of its steered Turn. queueAcpPrompt already
     // attached the rejection consumer; the finally close settles any remainder.
@@ -1379,7 +1382,11 @@ test('approval ownership, late answers and the never policy stay with their owne
       event => event.type === 'approval/decided' && event.data?.id === steerAsked.data?.id,
       'the TUI-owned reverse-steer decision')
     expect(steerDecided.data?.outcome, 'the TUI-owned reverse steer is decided by the TUI').toBe('allowed-once')
-    await waitForTurnEnd(scene, sessionF, steerBoundary, undefined, 'reverse-steer Turn end')
+    const steerEnd = await waitForTurnEnd(scene, sessionF, steerBoundary, undefined, 'reverse-steer Turn end')
+    expect(steerEnd.data?.reason?.kind, 'the scoped ACP cancel killed the TUI-owned Turn').toBe('completed')
+    expect((scene.sessionEvents(sessionF) ?? []).slice(steerBoundary).some(event =>
+      event.type === 'turn/end' && event.data?.reason?.kind === 'aborted'),
+    'the scoped ACP cancel produced an aborted terminal').toBe(false)
     expect(existsSync(join(host.workloadRoot!, `po3b-reverse-steer-${sessionF}.marker`)),
       'the TUI-approved reverse-steer marker was executed').toBe(true)
     expect(view.permissionRequests(sessionF), 'the TUI-owned reverse steer leaked to the ACP connection').toHaveLength(0)
