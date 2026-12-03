@@ -432,7 +432,6 @@ async function main() {
       const requested = 'lifecycle-ordinary'
       const result = await lifecycle.create({ sessionId: requested, workspaceId: anchorWorkspace.workspaceId })
       assert.equal(result.ownership, 'current', `Flow A ownership: ${result.ownership}/${result.outcome.kind}`)
-      if (result.outcome.kind !== 'created') console.error('FLOWA', JSON.stringify(result.outcome))
       assert.equal(result.outcome.kind, 'created', `Flow A create failed: ${result.ownership}/${result.outcome.kind}`)
       const handle = result.outcome.handle
       assert.equal(handle.session.id, requested)
