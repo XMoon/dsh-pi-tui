@@ -37,7 +37,6 @@ import type {
   NativePromptResolution,
   NativePromptResolutionResult,
   NativeSession,
-  NativeSessionArchiveResult,
   NativeSessionChange,
   NativeSessionConfiguration,
   NativeSessionEvent,
@@ -47,7 +46,6 @@ import type {
   NativeSessionSummary,
   NativeSessionView,
   NativeSessionWaitResult,
-  NativeSubagentModelSelection,
   NativeSubagentModelSettings,
   NativeSubagentSnapshot,
   NativeWorkspaceRoster,
@@ -6046,6 +6044,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(settingsA.effective).toEqual({ enabled: false, allowedModels: [] })
         expect(settingsA.inherited).toEqual({ enabled: false, allowedModels: [] })
         expect(settingsA.expected).not.toBe(settingsB.expected)
+        expect(Object.isFrozen(settingsA.expected), 'the original-read capture is runtime-immutable').toBe(true)
+        expect(Object.isFrozen(settingsB.expected), 'the original-read capture is runtime-immutable').toBe(true)
         expect(settingsA).not.toBe(settingsB)
 
         // The old top-level parent is a real Agent with a real durable title

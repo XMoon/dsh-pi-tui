@@ -339,7 +339,7 @@ else if (written.kind === 'accepted-unverified') console.log(written.code)
 ```
 
 Only the original capture may authorize the write; a numeric `revision` is
-never a writer credential, a foreign root/generation capture is
+never a writer credential, a capture from another Client root is
 `NATIVE_SETTINGS_EXPECTED_FOREIGN`, an old generation of the same root is
 `stale` and a read-only provider is `NATIVE_SETTINGS_READ_ONLY`. `confirmed`
 means the official ACK plus one fresh same-authority readback matching both
@@ -452,13 +452,11 @@ value as current, and `window.hasMore` describes only the current event cut.
 
 `listSessions()` returns one actual Host list sample in the Host's order. A
 failed or superseded read never turns an older cached roster into a successful
-result. `listWorkspaces()` likewise returns one Host Workspace-registry
-baseline in Host order: `items` carries each Workspace's official Session
-membership while the registry-global `archivedSessionIds`/`pinnedSessionIds`
-sets stay separate facts. That membership is not a running, writable, or
-unarchived-Session list. Select a returned `workspaceId`, or pass an explicit
-absolute Host `cwd`, when a new Session is needed. Loss or Client close never
-publishes an older Workspace roster as a fresh success. `client.observeJobs(sessionId, listener)` observes the official whole-set roster
+result. `listWorkspaces()` likewise returns the one official Workspace
+baseline described above in Host order; loss or Client close never publishes
+an older Workspace roster as a fresh success. Workspace membership is not a
+running, writable, or unarchived-Session list. Select a returned `workspaceId`,
+or pass an explicit absolute Host `cwd`, when a new Session is needed. `client.observeJobs(sessionId, listener)` observes the official whole-set roster
 of that Session's own jobs plus every unowned job. A carrier gap reports
 `stale` and recovers from the replacement generation's first whole-set frame; a
 non-carrier terminal failure retires that observer and remains a failure. Job
