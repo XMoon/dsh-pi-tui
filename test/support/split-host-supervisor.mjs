@@ -263,6 +263,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'web-provider-settings', 'web-workspace-changes',
   'mcp-server-lifecycle', 'mcp-server-config',
   'skills-catalog', 'skills-recovery',
+  'acp-interaction', 'acp-question',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -6155,7 +6156,11 @@ async function handleStartHost(message) {
                     ? 'session-policy-f8-replay'
                     : scenario === 'web-provider-settings'
                       ? 'web-settings-f3'
-                      : scenario
+                      : scenario === 'acp-interaction'
+                        ? 'acp-po3b'
+                        : scenario === 'acp-question'
+                          ? 'question'
+                          : scenario
       if (accountPatchPath === undefined) {
         env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.patchPath
       } else {
@@ -6165,6 +6170,22 @@ async function handleStartHost(message) {
       }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
+      if (scenario === 'acp-question') {
+        // The official timed-question preset is the ONLY workload patch this
+        // selector uses; the legacy timed-question env variants stay unset.
+        env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.timedPatchPath
+      }
+      if (scenario === 'acp-interaction') {
+        // One fixed interaction workload: the held long Turn and the
+        // reverse-steer approval barrier live under the Supervisor-owned
+        // generation root; no Worker path or generic control is accepted.
+        holdReleasePath = join(workloadRoot, 'long-turn.release')
+        env.C1_HOLD_LONG_TURN = holdReleasePath
+        env.C1_PO3B_REVERSE_APPROVAL = join(workloadRoot, 'reverse-approval.release')
+        env.C1_EXTRA_MODEL = 'c1-pro'
+        env.C1_MODEL_S1_ROUTE = 'c1-pro'
+        env.C1_ACP_VIEW_INTERACTION = '1'
+      }
       if (scenario === 'mcp-server-lifecycle') {
         // The lifecycle servers are injected by THIS Scene's own command-line
         // overlay (read/watch/probe/restart only); the USER layer stays the

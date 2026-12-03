@@ -3019,7 +3019,7 @@ test('tool call and result project as standard ACP updates; unsupported committe
   }
 })
 
-test('a failed notification or an over-capacity output queue fails only this View request', async () => {
+test('a failed notification fails only this View request and never re-dispatches the prompt', async () => {
   {
     // A sibling View whose transport rejects: the failure belongs to that View.
     const access = new FakeAccess()
@@ -3053,18 +3053,6 @@ test('a failed notification or an over-capacity output queue fails only this Vie
     view.commit('assistant/message', assistantData(1, 'm-1', [{ type: 'text', text: 'ok' }]))
     view.commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
     assert.deepEqual(await attempt, { stopReason: 'end_turn' })
-  }
-  {
-    const view = promptView()
-    await view.attach()
-    const attempt = view.start()
-    const request = view.access.promptCalls[0]!
-    view.insert(request.requestId, 'm-1')
-    view.claim('m-1', 1, request.requestId)
-    const blocks = Array.from({ length: 65 }, (_entry, index) => ({ type: 'text', text: `block-${String(index)}` }))
-    view.commit('assistant/message', assistantData(1, 'm-1', blocks))
-    await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_OUTPUT_BACKPRESSURE'))
-    assert.equal(view.notifications.length, 0, 'the overflow was detected at the fixed queue bound')
   }
 })
 
@@ -3766,9 +3754,14 @@ test('F2: a close after an early flight failure keeps the retired-turn approval 
   view.insert(request.requestId, 'm-f2')
   view.access.pendingInbox.delete('m-f2')
   view.claim('m-f2', 4, request.requestId)
-  // The flight fails early (an output delivery failure) BEFORE its turn ended.
-  view.registry.onAgentError(view.agent, 4)
-  await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_TURN_FAILED'))
+  // The flight fails early through the REAL production overflow path: 65
+  // committed text blocks cross the fixed pending-update bound. The Host Turn
+  // itself keeps running, so the retired-turn fence must survive the close.
+  const blocks = Array.from({ length: 65 }, (_entry, index) => ({ type: 'text', text: `f2-block-${String(index)}` }))
+  view.commit('assistant/message', assistantData(4, 'm-f2', blocks))
+  await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_OUTPUT_BACKPRESSURE'))
+  assert.equal(view.notifications.length, 0, 'the production overflow emitted no partial notification')
+  assert.equal(view.access.promptCalls.length, 1, 'the overflow never re-dispatched the prompt')
   // The client closes the View; the old turn is STILL running.
   view.access.turnFence = { openTurnStartSeq: 400, lastTurn: 4 }
   await view.registry.closeSession(view.conn, view.access, 'P1')

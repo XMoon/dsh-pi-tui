@@ -2665,6 +2665,12 @@ class C1Model extends LlmAdapter {
         .filter(message => message?.role === 'user')
         .flatMap(message => (message.content ?? []).filter(part => part?.type === 'text').map(part => part.text))
         .findLast(text => typeof text === 'string' && /^po3b-(?:tui|acp)-q/u.test(text))
+      // The ACP-B interaction selector decides approval/failflow/never from the
+      // CURRENT authored prompt only, so an earlier Turn's marker in the
+      // assembled history can never drive a later TUI Turn. Legacy scenarios
+      // keep their historical whole-history selection untouched.
+      const interaction = process.env.C1_ACP_VIEW_INTERACTION === '1'
+      const interactionText = interaction ? phaseText : userText
       if (queueInput === 'po3b-acp-qsteer') {
         const key = `reverse-steer:${sessionId}`
         if (!this.toolIssued.has(key)) {
@@ -2694,7 +2700,7 @@ class C1Model extends LlmAdapter {
       // the marker prompt itself is answered as a plain turn, and every LATER
       // approval ask in this Session is decided by the OFFICIAL `never`
       // policy before the waterfall (no ACP question may appear).
-      if (userText.includes('po3b-never-setup') && !this.toolIssued.has(`never:${sessionId}`)) {
+      if (interactionText.includes('po3b-never-setup') && !this.toolIssued.has(`never:${sessionId}`)) {
         this.toolIssued.add(`never:${sessionId}`)
         if (this.neverSetup !== undefined) await this.neverSetup(sessionId)
         this.record('po3b-never-set', { sessionId })
@@ -2774,13 +2780,14 @@ class C1Model extends LlmAdapter {
       // the official service decides before the waterfall. Every other turn
       // is a held long turn (the C1_HOLD_LONG_TURN barrier), so the smoke can
       // stage queued-vs-running cancels against real Host facts.
-      if (userText.includes('po3b-approval') && !afterTool) {
-        const suffix = userText.includes('reject') ? 'reject' : 'allow'
+      if (interactionText.includes('po3b-approval') && !afterTool) {
+        const suffix = interactionText.includes('reject') ? 'reject' : 'allow'
         // ONE tool call per distinct ask marker: the follow-up model request
         // of the SAME turn is excluded by `afterTool`, and different asks use
         // different `po3b-*` marker words. The LAST match wins because the
-        // assembled history repeats every earlier marker.
-        const matches = userText.match(/po3b-(?:acp|tui|never)-[a-z-]+/g) ?? ['po3b-ask']
+        // assembled history repeats every earlier marker; the interaction
+        // selector reads only the CURRENT authored prompt.
+        const matches = interactionText.match(/po3b-(?:acp|tui|never)-[a-z-]+/g) ?? ['po3b-ask']
         const markerKey = `${sessionId}:${matches.at(-1)}`
         if (!this.toolIssued.has(markerKey)) {
           this.toolIssued.add(markerKey)
