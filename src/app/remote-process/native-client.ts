@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, posix } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
@@ -78,7 +78,8 @@ import {
 import { abortable } from './native-client-operations.ts'
 import { promptResolutionOf } from './native-client-prompt.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
-import { readNativeWorkspaceBaseline } from './native-client-workspace.ts'
+import { nativeSessionIdListOf, readNativeWorkspaceBaseline } from './native-client-workspace.ts'
+import { projectSubagentModelSelection } from '../../runtime/subagent-settings.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
 import {
@@ -752,6 +753,68 @@ export interface NativeWorkspaceCreateResult {
   readonly created: boolean
 }
 
+/** One official Workspace-registry baseline, including the global archive/pin sets. */
+export interface NativeWorkspaceRoster {
+  readonly items: readonly NativeWorkspaceSummary[]
+  readonly archivedSessionIds: readonly string[]
+  readonly pinnedSessionIds: readonly string[]
+}
+
+/** The complete registry-global archive set returned by one archive/unarchive. */
+export interface NativeSessionArchiveResult {
+  readonly archivedSessionIds: readonly string[]
+}
+
+/** One exact child LLM route authorized by the official settings policy. */
+export interface NativeSubagentAllowedModelRoute {
+  readonly provider: string
+  readonly model: string
+}
+
+/** One detached typed subagent model-selection value. */
+export interface NativeSubagentModelSelection {
+  readonly enabled: boolean
+  readonly allowedModels: readonly NativeSubagentAllowedModelRoute[]
+}
+
+/**
+ * Module-private brand of the original read capture. It is never exported as a
+ * value: a caller can only obtain a capture from `readSubagentModelSettings`.
+ */
+const nativeSettingsExpectedBrand: unique symbol = Symbol('native-client.settings-expected')
+
+/** Opaque writer provenance for one original Host settings read. */
+export interface NativeSubagentModelSettingsExpected {
+  readonly [nativeSettingsExpectedBrand]: true
+}
+
+/**
+ * One current typed subagent model-selection read. `revision` is display and
+ * diagnostic only; only `expected` proves the writer's original-read
+ * provenance.
+ */
+export interface NativeSubagentModelSettings {
+  readonly effective: NativeSubagentModelSelection
+  readonly inherited: NativeSubagentModelSelection
+  readonly writable: boolean
+  readonly revision: number
+  readonly expected: NativeSubagentModelSettingsExpected
+}
+
+/** One two-field CAS write that keeps its original read capture. */
+export interface NativeSubagentModelSettingsInput extends NativeSubagentModelSelection {
+  readonly expected: NativeSubagentModelSettingsExpected
+}
+
+/**
+ * The settings write result keeps the official ACK, the fresh same-authority
+ * confirmation and every unproven outcome distinct.
+ */
+export type NativeSubagentModelSettingsMutationResult =
+  | { readonly kind: 'confirmed'; readonly value: NativeSubagentModelSettings }
+  | ({ readonly kind: 'accepted-unverified' } & NativeFailure)
+  | NativeMutationFailure
+
 export interface NativeFileReadInput {
   readonly path: string
   readonly baseFile?: string
@@ -863,7 +926,7 @@ export interface NativeClient {
   readSessionInfo(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionInfo>>
   readSessionState(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionState>>
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
-  listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
+  listWorkspaces(): Promise<NativeReadResult<NativeWorkspaceRoster>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<NativeHistoryPage>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
   readAttachment(
@@ -892,9 +955,13 @@ export interface NativeClient {
   createWorkspace(path: string): Promise<NativeMutationResult<NativeWorkspaceCreateResult>>
   createSession(input?: {
     readonly workspaceId?: string
+    readonly cwd?: string
     readonly sessionId?: string
     readonly agentPreset?: string
   }): Promise<NativeCreateResult>
+  setSessionArchived(sessionId: string, archived: boolean): Promise<NativeMutationResult<NativeSessionArchiveResult>>
+  readSubagentModelSettings(options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSubagentModelSettings>>
+  setSubagentModelSettings(input: NativeSubagentModelSettingsInput): Promise<NativeSubagentModelSettingsMutationResult>
   openSession(sessionId: string): Promise<NativeOpenResult>
   readConfiguration(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionConfiguration>>
   readSessionPolicy(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionPolicyRead>>
@@ -1440,6 +1507,21 @@ function classifyConfigurationCommandFailure(error: unknown): RemoteWriteFailure
   return failure.error.code === 'gateway/bad-request' || GATEWAY_PRE_INVOCATION_CODES.has(failure.error.code)
     ? failure
     : { kind: 'indeterminate', error: failure.error }
+}
+
+/**
+ * A real archive reply proves a definite refusal only for the Registry's own
+ * pre-effect archive codes and the pinned pre-invocation Gateway set. An
+ * unarchive reply proves only the Gateway set because it performs no
+ * existence check. Every other code may follow a durable activity mutation.
+ */
+function classifySessionArchiveFailure(error: unknown, archived: boolean): RemoteWriteFailure {
+  const failure = classifyRemoteWriteFailure(error)
+  if (failure.kind !== 'rejected') return failure
+  const code = failure.error.code
+  if (GATEWAY_PRE_INVOCATION_CODES.has(code)) return failure
+  if (archived && (code === 'workspace/session-active' || code === 'session/not-found')) return failure
+  return { kind: 'indeterminate', error: failure.error }
 }
 
 function modelSelectionOf(value: unknown): NativeModelSelection {
@@ -2135,6 +2217,267 @@ function policyCandidate(
     return unavailableResult('NATIVE_SESSION_NOT_LIVE', 'No live Agent exists for this Session.')
   }
   return { kind: 'ok', value: outcome.value }
+}
+
+/** The exact official profile entry id owned by the subagent model-selection Settings row. */
+const NATIVE_SUBAGENT_MODEL_SETTINGS_NAMESPACE = 'subagent-model-selection-settings'
+
+/** One original read capture's private writer provenance. */
+interface NativeSettingsCapture {
+  readonly owner: AbortSignal
+  readonly generation: Generation
+  readonly revision: number
+  readonly writable: boolean
+}
+
+/**
+ * The opaque original-read capture. Consumers only ever see the branded
+ * structural interface; this class is module-private, cannot be constructed
+ * outside this module and is validated by its private brand.
+ *
+ * The instance prototype is severed before freezing so a caller holding a
+ * genuine capture cannot reach the class constructor or this module's
+ * inspector through the ordinary prototype chain. Frozen non-extensible objects
+ * cannot have a prototype restored afterwards.
+ */
+class NativeSettingsExpected implements NativeSubagentModelSettingsExpected {
+  declare readonly [nativeSettingsExpectedBrand]: true
+  readonly #owner: AbortSignal
+  readonly #generation: Generation
+  readonly #revision: number
+  readonly #writable: boolean
+
+  constructor(owner: AbortSignal, generation: Generation, revision: number, writable: boolean) {
+    this.#owner = owner
+    this.#generation = generation
+    this.#revision = revision
+    this.#writable = writable
+    Object.setPrototypeOf(this, null)
+    Object.freeze(this)
+  }
+
+  static inspect(value: unknown): NativeSettingsCapture | undefined {
+    if (typeof value !== 'object' || value === null || !(#owner in value)) return undefined
+    const capture = value as NativeSettingsExpected
+    return { owner: capture.#owner, generation: capture.#generation, revision: capture.#revision, writable: capture.#writable }
+  }
+}
+
+/**
+ * Project one current official `settings.describe` response onto the typed
+ * subagent model-selection namespace. Undefined means the namespace is absent;
+ * every other unusable fact throws so the caller can answer invalid.
+ */
+function subagentModelSettingsOf(
+  state: NativeClientState,
+  generation: Generation,
+  value: unknown,
+): NativeSubagentModelSettings | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError('settings describe: expected an object')
+  }
+  const describe = value as Record<string, unknown>
+  if (typeof describe.writable !== 'boolean' || !Array.isArray(describe.namespaces)) {
+    throw new TypeError('settings describe: invalid provider facts')
+  }
+  const matching = (describe.namespaces as unknown[]).filter(candidate =>
+    typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)
+      && (candidate as Record<string, unknown>).ns === NATIVE_SUBAGENT_MODEL_SETTINGS_NAMESPACE)
+  if (matching.length === 0) return undefined
+  if (matching.length !== 1) throw new TypeError('settings describe: duplicate namespace')
+  const descriptor = matching[0] as Record<string, unknown>
+  const revision = descriptor.revision
+  if (!Number.isSafeInteger(revision) || (revision as number) < 0) {
+    throw new TypeError('settings describe: invalid revision')
+  }
+  const projection = projectSubagentModelSelection(descriptor.value, descriptor.base)
+  if (projection === undefined) throw new TypeError('settings describe: invalid subagent model-selection value')
+  const writable = describe.writable
+  return Object.freeze({
+    effective: projection.effective,
+    inherited: projection.inherited,
+    writable,
+    revision: revision as number,
+    expected: new NativeSettingsExpected(state.lifetime.signal, generation, revision as number, writable),
+  })
+}
+
+function subagentModelSettingsCandidate<T>(
+  state: NativeClientState,
+  admission: RootReadAdmission,
+  outcome: RootRemoteOutcome<T>,
+): RootReadValue<NativeSubagentModelSettings> {
+  if (!('ok' in outcome)) return outcome
+  if (!outcome.ok) return readFailure(outcome.error, true)
+  try {
+    const settings = subagentModelSettingsOf(state, admission.generation, outcome.value)
+    return settings === undefined
+      ? unavailableResult('NATIVE_SETTINGS_UNAVAILABLE', 'The official Settings do not expose the subagent model-selection namespace.')
+      : { kind: 'ok', value: settings }
+  } catch {
+    return unavailableResult('NATIVE_INVALID_RESPONSE', 'The official Settings response is unusable.')
+  }
+}
+
+async function readRootSubagentModelSettings(
+  state: NativeClientState,
+  options: NativeReadOptions | undefined,
+): Promise<NativeCancellableReadResult<NativeSubagentModelSettings>> {
+  const admission = admitRootRead(state, options?.signal)
+  if ('kind' in admission) return admission
+  try {
+    // The official describe has no business signal. `abortable` only stops the
+    // local wait; the original Host promise still settles on its own.
+    const outcome = await awaitRootRead(
+      admission,
+      () => abortable(state.remote.settings.describe(), admission.signal),
+    )
+    return finalizeRootRead(state, admission, subagentModelSettingsCandidate(state, admission, outcome))
+  } finally {
+    admission.release()
+  }
+}
+
+function acceptedUnverified(failure: NativeFailure): NativeSubagentModelSettingsMutationResult {
+  return { kind: 'accepted-unverified', code: failure.code, message: failure.message }
+}
+
+function rejectedSettingsFailure(code: string, message: string): NativeRejectedFailure {
+  return rejectedResult({ code, message })
+}
+
+function sameSubagentModelRoutes(
+  left: readonly NativeSubagentAllowedModelRoute[],
+  right: readonly NativeSubagentAllowedModelRoute[],
+): boolean {
+  return left.length === right.length && left.every((route, index) =>
+    route.provider === right[index]?.provider && route.model === right[index]?.model)
+}
+
+/**
+ * One two-field CAS write against the original read capture. The Host owns the
+ * atomic edit and the value validation; this adapter only rejects the business
+ * input shape the official policy itself cannot consume.
+ */
+async function writeRootSubagentModelSettings(
+  state: NativeClientState,
+  input: NativeSubagentModelSettingsInput,
+): Promise<NativeSubagentModelSettingsMutationResult> {
+  if (typeof input !== 'object' || input === null) {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'settings input is required')
+  }
+  if (typeof input.enabled !== 'boolean') {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'enabled must be a boolean')
+  }
+  const enabled = input.enabled
+  const expectedInput = input.expected
+  if (!Array.isArray(input.allowedModels)) {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'allowedModels must be an array')
+  }
+  const allowedModels: NativeSubagentAllowedModelRoute[] = []
+  const seen = new Set<string>()
+  for (const route of input.allowedModels) {
+    if (typeof route !== 'object' || route === null || Array.isArray(route)
+      || typeof route.provider !== 'string' || route.provider.length === 0
+      || typeof route.model !== 'string' || route.model.length === 0) {
+      throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'allowedModels requires non-empty provider and model ids')
+    }
+    const key = `${route.provider}\0${route.model}`
+    if (seen.has(key)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'allowedModels repeats an exact route')
+    seen.add(key)
+    allowedModels.push(Object.freeze({ provider: route.provider, model: route.model }))
+  }
+  if (enabled && allowedModels.length === 0) {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'enabled subagent model selection requires at least one allowed model')
+  }
+  if (state.closed) return closedResult()
+  const expected = NativeSettingsExpected.inspect(expectedInput)
+  if (expected === undefined || !Object.is(expected.owner, state.lifetime.signal)) {
+    return rejectedSettingsFailure(
+      'NATIVE_SETTINGS_EXPECTED_FOREIGN',
+      'The Settings capture does not belong to this Native Client root.',
+    )
+  }
+  const generation = currentGeneration(state)
+  if (generation === undefined || !Object.is(expected.generation, generation)) return staleResult()
+  if (!expected.writable) {
+    return rejectedSettingsFailure('NATIVE_SETTINGS_READ_ONLY', 'The official Settings provider is read-only.')
+  }
+
+  let result: RemoteResult<unknown>
+  try {
+    result = await abortable(
+      state.remote.settings.mutate(NATIVE_SUBAGENT_MODEL_SETTINGS_NAMESPACE, [
+        { op: 'set', path: ['enabled'], value: enabled },
+        { op: 'set', path: ['allowedModels'], value: allowedModels.map(route => ({ provider: route.provider, model: route.model })) },
+      ], expected.revision),
+      state.lifetime.signal,
+    )
+  } catch (error) {
+    return unknownResult(failureOf(error, 'NATIVE_OPERATION_OUTCOME_UNKNOWN', 'The settings mutation outcome could not be determined.', false))
+  }
+  if (!result.ok) {
+    const failure = classifyRemoteWriteFailure(result.error)
+    if (failure.kind === 'cancelled') return nativeWriteFailure(failure)
+    const code = failure.error.code
+    // Only the official stale-write conflict, the settings admission refusal
+    // and the pinned pre-invocation Gateway set prove the write did not run.
+    return failure.kind === 'rejected'
+      && (code === 'settings/conflict' || code === 'gateway/bad-request' || GATEWAY_PRE_INVOCATION_CODES.has(code))
+      ? rejectedResult(failure.error)
+      : unknownResult(failure.error)
+  }
+
+  // The success ACK is a fixed historical fact. A closed root or a replaced
+  // generation cannot be confirmed by a fresh read of a different generation.
+  if (state.closed) return acceptedUnverified(closedResult())
+  if (!Object.is(expected.generation, currentGeneration(state))) return acceptedUnverified(staleResult())
+  const admission = admitRootRead(state)
+  if ('kind' in admission) return acceptedUnverified(admission)
+  if (!Object.is(admission.generation, expected.generation)) {
+    admission.release()
+    return acceptedUnverified(staleResult())
+  }
+  try {
+    let freshOutcome: RootRemoteOutcome<unknown>
+    try {
+      freshOutcome = await abortable(state.remote.settings.describe(), admission.signal)
+    } catch (error) {
+      if (state.closed) return acceptedUnverified(closedResult())
+      if (!Object.is(admission.generation, currentGeneration(state))) return acceptedUnverified(staleResult())
+      return acceptedUnverified(readFailure(error, false))
+    }
+    if (!freshOutcome.ok) {
+      if (state.closed) return acceptedUnverified(closedResult())
+      if (!Object.is(admission.generation, currentGeneration(state))) return acceptedUnverified(staleResult())
+      return acceptedUnverified(readFailure(freshOutcome.error, true))
+    }
+    let fresh: NativeSubagentModelSettings | undefined
+    try {
+      fresh = subagentModelSettingsOf(state, admission.generation, freshOutcome.value)
+    } catch {
+      fresh = undefined
+    }
+    if (fresh === undefined) {
+      return acceptedUnverified({
+        code: 'NATIVE_SETTINGS_READBACK_MISMATCH',
+        message: 'The committed Settings could not be confirmed by a fresh same-authority readback.',
+      })
+    }
+    // This MUST stay the last synchronous check before publishing `confirmed`.
+    if (state.closed) return acceptedUnverified(closedResult())
+    if (!Object.is(admission.generation, currentGeneration(state))) return acceptedUnverified(staleResult())
+    if (fresh.effective.enabled !== enabled
+      || !sameSubagentModelRoutes(fresh.effective.allowedModels, allowedModels)) {
+      return acceptedUnverified({
+        code: 'NATIVE_SETTINGS_READBACK_MISMATCH',
+        message: 'The fresh Settings readback does not match the committed target.',
+      })
+    }
+    return { kind: 'confirmed', value: fresh }
+  } finally {
+    admission.release()
+  }
 }
 
 function sessionSummaryOf(row: SessionListRow): NativeSessionSummary {
@@ -4390,7 +4733,15 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       })()),
       createSession: input => trackClientOperation(activeState, (async () => {
         if (activeState.closed) return closedResult()
-        if (input?.workspaceId !== undefined) requireNonEmpty(input.workspaceId, 'workspaceId')
+        const workspaceId = input?.workspaceId
+        const cwd = input?.cwd
+        if (workspaceId !== undefined && cwd !== undefined) {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'createSession accepts workspaceId or cwd, not both')
+        }
+        if (workspaceId !== undefined) requireNonEmpty(workspaceId, 'workspaceId')
+        if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.includes('\0') || !posix.isAbsolute(cwd))) {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'cwd must be an absolute Host POSIX path')
+        }
         if (input?.agentPreset !== undefined) requireNonEmpty(input.agentPreset, 'agentPreset')
         const requestedSessionId = input?.sessionId === undefined ? `session-${randomUUID()}` : requireNonEmpty(input.sessionId, 'sessionId')
         if (currentGeneration(activeState) === undefined) {
@@ -4398,7 +4749,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         }
         try {
           const sessionId = await abortable(activeState.sessions.create({
-            ...input?.workspaceId === undefined ? {} : { workspaceId: input.workspaceId as WorkspaceId },
+            ...workspaceId === undefined ? {} : { workspaceId: workspaceId as WorkspaceId },
+            ...cwd === undefined ? {} : { cwd },
             sessionId: requestedSessionId as SessionId,
             ...input?.agentPreset === undefined ? {} : { agentPreset: input.agentPreset },
           }), activeState.lifetime.signal)
@@ -4429,6 +4781,27 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
             { requestedSessionId },
           )
         }
+      })()),
+      setSessionArchived: (sessionId, archived) => trackClientOperation(activeState, (async () => {
+        requireNonEmpty(sessionId, 'sessionId')
+        if (typeof archived !== 'boolean') {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'archived must be a boolean')
+        }
+        if (activeState.closed) return closedResult()
+        if (currentGeneration(activeState) === undefined) {
+          return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        }
+        // The Registry owns existence, activity and idempotency. No
+        // stopActivity, roster pre-read, Session handle or retry is involved.
+        return await settleWrite(
+          () => abortable(archived
+            ? activeState.remote.workspace.archiveSession({ sessionId: sessionId as SessionId })
+            : activeState.remote.workspace.unarchiveSession({ sessionId: sessionId as SessionId }),
+          activeState.lifetime.signal),
+          'committed',
+          value => ({ archivedSessionIds: nativeSessionIdListOf(value.archivedSessionIds, 'Session archive result') }),
+          error => classifySessionArchiveFailure(error, archived),
+        )
       })()),
       openSession: sessionId => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
@@ -4489,6 +4862,14 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       })()),
       readConfiguration: (sessionId, options) => trackClientOperation(activeState, readRootConfiguration(activeState, sessionId, options?.signal)),
       readSessionPolicy: (sessionId, options) => trackClientOperation(activeState, readRootSessionPolicy(activeState, sessionId, options?.signal)),
+      readSubagentModelSettings: options => trackClientOperation(
+        activeState,
+        readRootSubagentModelSettings(activeState, options),
+      ),
+      setSubagentModelSettings: input => trackClientOperation(
+        activeState,
+        writeRootSubagentModelSettings(activeState, input),
+      ),
       modelCatalog: () => trackClientOperation(activeState, (async () => {
         if (activeState.closed) return closedResult()
         const captured = currentGeneration(activeState)

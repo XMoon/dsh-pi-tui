@@ -155,7 +155,9 @@ The public operations are:
 - `listSessions`, `searchSessions`, `readSessionInfo`, `readSessionState`,
   `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`,
   `resolvePrompt`
-- `listWorkspaces`, `createWorkspace`, `createSession`, `openSession`
+- `listWorkspaces`, `createWorkspace`, `createSession`, `setSessionArchived`,
+  `openSession`
+- `readSubagentModelSettings`, `setSubagentModelSettings`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
 - `readFile`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
 - `NativeSession.snapshot`, `history`, `subscribe`
@@ -281,6 +283,75 @@ entry carries only its identifier, description, optional `whenToUse` and
 bodies or paths, and does not select or execute a skill. To invoke one, send
 its literal `/name ...` prompt; the Host owns skill-body admission.
 
+## Durable Workspace and settings mutations
+
+`listWorkspaces()` returns one official Workspace-registry baseline:
+`{ items, archivedSessionIds, pinnedSessionIds }`. `items` preserves Host order
+and each row's official Session membership; the archive and pin sets are
+registry-global facts, not per-row membership. `createSession` takes exactly one
+location: an official `workspaceId` or one absolute Host POSIX `cwd`. The cwd
+string is sent verbatim; the Client never trims, resolves, stats or rewrites it
+to its own filesystem. Omitting both keeps the official Host default. The
+WorkspaceId-only rule in
+[host-client.md](../architecture/host-client.md#client-composition-session-references-and-the-real-surface)
+remains the TUI/surface creation contract; the explicit cwd input exists only on
+the Native entry.
+
+```ts
+const roster = await client.listWorkspaces()
+if (roster.kind !== 'ok') throw new Error(roster.code)
+const workspace = roster.value.items.find(row => row.title === 'Project')
+if (workspace === undefined) throw new Error('Workspace is missing')
+const created = await client.createSession({ workspaceId: workspace.workspaceId, agentPreset: 'standard' })
+const inHostCwd = await client.createSession({ cwd: '/absolute/host/path', agentPreset: 'standard' })
+if (created.kind !== 'committed' || inHostCwd.kind !== 'committed') throw new Error('Session create failed')
+
+const archived = await client.setSessionArchived(created.value.sessionId, true)
+if (archived.kind === 'committed') console.log(archived.value.archivedSessionIds)
+```
+
+`setSessionArchived(sessionId, archived)` dispatches one official archive or
+unarchive and answers the Registry's complete returned archive set. Archive
+sends no `stopActivity`, so an active Session is refused as
+`workspace/session-active`; it never deletes the Session or its artifacts, and
+the official archive mutation also clears that Session's pin. Unarchive is the
+official idempotent no-op for an already unarchived id. An unknown id is
+`session/not-found` for archive. A dispatched outcome that cannot be proven is
+`unknown` and is never retried or rolled back.
+
+`readSubagentModelSettings()` reads the official
+`subagent-model-selection-settings` namespace once and projects typed
+`effective`/`inherited`, `writable`, the display-only `revision` and an opaque
+`expected` capture. That capture is bound to the actual Client root and
+Connection generation of the read; it is local writer provenance, not an
+authorization credential. A write keeps it and sends one two-field CAS
+mutation:
+
+```ts
+const read = await client.readSubagentModelSettings()
+if (read.kind !== 'ok') throw new Error(read.code)
+const written = await client.setSubagentModelSettings({
+  expected: read.value.expected,
+  enabled: true,
+  allowedModels: [{ provider: 'qualified-provider', model: 'qualified-model' }],
+})
+if (written.kind === 'confirmed') console.log(written.value.revision)
+else if (written.kind === 'accepted-unverified') console.log(written.code)
+```
+
+Only the original capture proves the writer's original-read provenance; a
+numeric `revision` is not accepted as a substitute. A capture from another
+Client root is `NATIVE_SETTINGS_EXPECTED_FOREIGN`, an old generation of the
+same root is `stale` and a read-only provider is `NATIVE_SETTINGS_READ_ONLY`.
+The numeric `revision` is scoped to the live official Settings-provider
+lifetime; it is not a globally unique durable version. `confirmed`
+means the official ACK plus one fresh same-authority readback matching both
+typed fields; `accepted-unverified` means the ACK was real but the readback
+could not confirm it; `settings/conflict` is the Host's stale-revision refusal;
+a lost ACK is `unknown` and may have committed. The setting changes future
+fresh top-level Sessions only: it never rewrites an existing Agent or Session
+policy, and a fresh child inherits its exact parent Session policy at creation.
+
 ## Results and currentness
 
 Each operation family returns its own truthful outcome; there is no universal
@@ -298,10 +369,16 @@ result type.
   `client.readConfiguration(sessionId)` and `client.readSessionPolicy(sessionId)`
   independently.
 - `NativeMutationResult<T>` is `committed(value)` plus the actual write
-  failures. Workspace create, rename, model/preset/permission/Plan selection use
-  it. `command()` returns its own `NativeCommandOutcome`: `completed` with the
+  failures. Workspace create, `setSessionArchived`, rename,
+  model/preset/permission/Plan selection use it. `command()` returns its own
+  `NativeCommandOutcome`: `completed` with the
   official `commandId`/`result`, `not-matched`, or a real failure (the
   pre-dispatch `not-dispatched` arm is specific to the public command caller).
+- `NativeSubagentModelSettingsMutationResult` is its own write family:
+  `confirmed(freshSameAuthoritySettings)`, `accepted-unverified` for a real ACK
+  that could not be reconfirmed, or the actual `rejected`/`unknown`/`stale`/
+  `closed`/`unavailable` failure. It is never a `NativeMutationResult` commit.
+  The read is a `NativeCancellableReadResult<NativeSubagentModelSettings>`.
   `cancel` and `updateQueue` return `NativeAdmissionResult<undefined>`:
   `accepted` is an official admission acknowledgement, not proof that a Turn
   stopped or queue content changed.
@@ -378,12 +455,11 @@ value as current, and `window.hasMore` describes only the current event cut.
 
 `listSessions()` returns one actual Host list sample in the Host's order. A
 failed or superseded read never turns an older cached roster into a successful
-result. `listWorkspaces()` likewise returns one Host Workspace-registry sample
-in Host order, including each Workspace's official Session membership. That
-membership is not a running, writable, or unarchived-Session list. Select a
-returned `workspaceId` and pass it to the existing `createSession()` when a new
-Session is needed. Loss or Client close never publishes an older Workspace
-roster as a fresh success. `client.observeJobs(sessionId, listener)` observes the official whole-set roster
+result. `listWorkspaces()` likewise returns the one official Workspace
+baseline described above in Host order; loss or Client close never publishes
+an older Workspace roster as a fresh success. Workspace membership is not a
+running, writable, or unarchived-Session list. Select a returned `workspaceId`,
+or pass an explicit absolute Host `cwd`, when a new Session is needed. `client.observeJobs(sessionId, listener)` observes the official whole-set roster
 of that Session's own jobs plus every unowned job. A carrier gap reports
 `stale` and recovers from the replacement generation's first whole-set frame; a
 non-carrier terminal failure retires that observer and remains a failure. Job
@@ -422,6 +498,7 @@ revokes late delivery.
   selection was accepted, not that the global default save succeeded. PiTUI does
   not add a no-save option, restore the old default or perform unrelated global
   writes.
-- Subagent APIs are read-only observations. The root Job APIs expose only the
+- Subagent observations are read-only; the subagent model-selection setting has
+  its own typed two-field CAS write above. The root Job APIs expose only the
   official roster, non-consuming follow and human kill vocabulary; they add no
   Job store, poll, arbitrary process control or administration API.

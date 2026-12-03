@@ -59,9 +59,16 @@ import type {
   NativeSessionHistoryWindow,
   NativeSessionInfo,
   NativeSessionProjections,
+  NativeSessionArchiveResult,
   NativeSessionSnapshot,
   NativeSessionView,
   NativeSessionPolicyRead,
+  NativeSubagentAllowedModelRoute,
+  NativeSubagentModelSelection,
+  NativeSubagentModelSettings,
+  NativeSubagentModelSettingsExpected,
+  NativeSubagentModelSettingsInput,
+  NativeSubagentModelSettingsMutationResult,
   NativeSessionQueuedItem,
   NativeSessionSearchResult,
   NativeSessionState,
@@ -71,6 +78,7 @@ import type {
   NativeStoredImage,
   NativeUnknownFailure,
   NativeWaitOptions,
+  NativeWorkspaceRoster,
   NativeWorkspaceSummary,
 } from '../../src/app/remote-process/native-client.ts'
 import { attachNativeClient, NATIVE_CLIENT_API_VERSION } from '../../src/app/remote-process/native-client.ts'
@@ -104,7 +112,7 @@ const _clientShape: AssertAssignable<NativeClient, {
   readSessionInfo(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionInfo>>
   readSessionState(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionState>>
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
-  listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
+  listWorkspaces(): Promise<NativeReadResult<NativeWorkspaceRoster>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
   readAttachment(
@@ -131,7 +139,15 @@ const _clientShape: AssertAssignable<NativeClient, {
     options?: NativePromptResolutionOptions,
   ): Promise<NativePromptResolutionResult>
   createWorkspace(path: string): Promise<NativeMutationResult<unknown>>
-  createSession(input?: { readonly workspaceId?: string; readonly sessionId?: string; readonly agentPreset?: string }): Promise<NativeCreateResult>
+  createSession(input?: {
+    readonly workspaceId?: string
+    readonly cwd?: string
+    readonly sessionId?: string
+    readonly agentPreset?: string
+  }): Promise<NativeCreateResult>
+  setSessionArchived(sessionId: string, archived: boolean): Promise<NativeMutationResult<NativeSessionArchiveResult>>
+  readSubagentModelSettings(options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSubagentModelSettings>>
+  setSubagentModelSettings(input: NativeSubagentModelSettingsInput): Promise<NativeSubagentModelSettingsMutationResult>
   openSession(sessionId: string): Promise<NativeOpenResult>
   readConfiguration(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionConfiguration>>
   readSessionPolicy(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionPolicyRead>>
@@ -170,6 +186,60 @@ const _workspaceSummaryShape: AssertAssignable<NativeWorkspaceSummary, {
   readonly title: string
   readonly sessionIds: readonly string[]
 }> = true
+const _workspaceRosterShape: AssertAssignable<NativeWorkspaceRoster, {
+  readonly items: readonly NativeWorkspaceSummary[]
+  readonly archivedSessionIds: readonly string[]
+  readonly pinnedSessionIds: readonly string[]
+}> = true
+const _workspaceRosterIsNotBareArray:
+  AssertEqual<NativeWorkspaceRoster extends readonly unknown[] ? true : false, false> = true
+const _archiveResultShape: AssertAssignable<NativeSessionArchiveResult, {
+  readonly archivedSessionIds: readonly string[]
+}> = true
+const _subagentSelectionShape: AssertAssignable<NativeSubagentModelSelection, {
+  readonly enabled: boolean
+  readonly allowedModels: readonly NativeSubagentAllowedModelRoute[]
+}> = true
+const _subagentSettingsShape: AssertAssignable<NativeSubagentModelSettings, {
+  readonly effective: NativeSubagentModelSelection
+  readonly inherited: NativeSubagentModelSelection
+  readonly writable: boolean
+  readonly revision: number
+  readonly expected: NativeSubagentModelSettingsExpected
+}> = true
+const _settingsExpectedIsOpaque: AssertEqual<NativeSubagentModelSettingsExpected extends number ? true : false, false> = true
+const _settingsExpectedIsNotNullable:
+  AssertEqual<null extends NativeSubagentModelSettingsExpected ? true : false, false> = true
+const _settingsInputShape: AssertAssignable<NativeSubagentModelSettingsInput, {
+  readonly expected: NativeSubagentModelSettingsExpected
+  readonly enabled: boolean
+  readonly allowedModels: readonly NativeSubagentAllowedModelRoute[]
+}> = true
+const _settingsExpectedRequiredOnWrite:
+  AssertEqual<{ readonly enabled: boolean; readonly allowedModels: readonly NativeSubagentAllowedModelRoute[] } extends NativeSubagentModelSettingsInput ? true : false, false> = true
+const _settingsNumericRevisionIsNotACapture: AssertEqual<{
+  readonly enabled: boolean
+  readonly allowedModels: readonly NativeSubagentAllowedModelRoute[]
+  readonly expected: number
+} extends NativeSubagentModelSettingsInput ? true : false, false> = true
+const _settingsMutationKinds: AssertEqual<NativeSubagentModelSettingsMutationResult['kind'],
+  'confirmed' | 'accepted-unverified' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
+const _settingsConfirmedCarriesFreshSettings: AssertAssignable<
+  Extract<NativeSubagentModelSettingsMutationResult, { readonly kind: 'confirmed' }>,
+  { readonly value: NativeSubagentModelSettings }
+> = true
+const _settingsConfirmedHasNoFailureCode: AssertEqual<
+  'code' extends keyof Extract<NativeSubagentModelSettingsMutationResult, { readonly kind: 'confirmed' }> ? true : false,
+  false
+> = true
+const _settingsAcceptedUnverifiedHasNoValue: AssertEqual<
+  'value' extends keyof Extract<NativeSubagentModelSettingsMutationResult, { readonly kind: 'accepted-unverified' }> ? true : false,
+  false
+> = true
+const _settingsAcceptedUnverifiedCarriesFailure: AssertAssignable<
+  Extract<NativeSubagentModelSettingsMutationResult, { readonly kind: 'accepted-unverified' }>,
+  { readonly code: string; readonly message: string }
+> = true
 const _readKinds: AssertEqual<NativeReadResult<string>['kind'],
   'ok' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed'> = true
 const _mutationKinds: AssertEqual<NativeMutationResult<string>['kind'],
@@ -627,6 +697,21 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_sessionShape)
   assert.ok(_skillDescriptorShape)
   assert.ok(_workspaceSummaryShape)
+  assert.ok(_workspaceRosterShape)
+  assert.ok(_workspaceRosterIsNotBareArray)
+  assert.ok(_archiveResultShape)
+  assert.ok(_subagentSelectionShape)
+  assert.ok(_subagentSettingsShape)
+  assert.ok(_settingsExpectedIsOpaque)
+  assert.ok(_settingsExpectedIsNotNullable)
+  assert.ok(_settingsInputShape)
+  assert.ok(_settingsExpectedRequiredOnWrite)
+  assert.ok(_settingsNumericRevisionIsNotACapture)
+  assert.ok(_settingsMutationKinds)
+  assert.ok(_settingsConfirmedCarriesFreshSettings)
+  assert.ok(_settingsConfirmedHasNoFailureCode)
+  assert.ok(_settingsAcceptedUnverifiedHasNoValue)
+  assert.ok(_settingsAcceptedUnverifiedCarriesFailure)
   assert.ok(_readKinds)
   assert.ok(_mutationKinds)
   assert.ok(_admissionKinds)
@@ -760,33 +845,9 @@ describe('one-shot Workspace baseline reader', () => {
     let disposed = 0
     const result = await readNativeWorkspaceBaseline({
       follow: () => ({
-        async *[Symbol.asyncIterator]() { yield { type: 'baseline', value: { items: [] } } },
-        dispose: () => { disposed += 1 },
-      }),
-      generation: {
-        getSnapshot: () => generation,
-        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
-      },
-      lifetime: new AbortController().signal,
-      isClosed: () => false,
-    }, unavailable)
-    assert.deepEqual(result, { kind: 'ok', value: [] })
-    assert.equal(disposed, 1)
-    assert.equal(listeners.size, 0)
-  })
-
-  test('preserves Host order and detached membership while ignoring unexposed fields', async () => {
-    const generation = { id: 1 }
-    const listeners = new Set<() => void>()
-    const membership = ['session-b', 'session-a']
-    const rows = [
-      { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: membership, archivedSessionIds: ['archived'], updatedAt: 1 },
-      { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [], pinnedSessionIds: ['pinned'] },
-    ]
-    let disposed = 0
-    const result = await readNativeWorkspaceBaseline({
-      follow: () => ({
-        async *[Symbol.asyncIterator]() { yield { type: 'baseline', value: { items: rows } } },
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
+        },
         dispose: () => { disposed += 1 },
       }),
       generation: {
@@ -798,34 +859,90 @@ describe('one-shot Workspace baseline reader', () => {
     }, unavailable)
     assert.deepEqual(result, {
       kind: 'ok',
-      value: [
-        { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: ['session-b', 'session-a'] },
-        { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [] },
-      ],
+      value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
+    })
+    assert.equal(disposed, 1)
+    assert.equal(listeners.size, 0)
+  })
+
+  test('preserves Host order, the global archive/pin sets and detached membership', async () => {
+    const generation = { id: 1 }
+    const listeners = new Set<() => void>()
+    const membership = ['session-b', 'session-a']
+    const archivedSessionIds = ['session-archived']
+    const pinnedSessionIds = ['session-pinned']
+    const rows = [
+      {
+        workspaceId: 'workspace-b',
+        path: '/host/b',
+        title: '',
+        sessionIds: membership,
+        archivedSessionIds: ['row-lookalike-archive'],
+        pinnedSessionIds: ['row-lookalike-pin'],
+        updatedAt: 1,
+      },
+      { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [] },
+    ]
+    let disposed = 0
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'baseline', value: { items: rows, archivedSessionIds, pinnedSessionIds } }
+        },
+        dispose: () => { disposed += 1 },
+      }),
+      generation: {
+        getSnapshot: () => generation,
+        subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.deepEqual(result, {
+      kind: 'ok',
+      value: {
+        items: [
+          { workspaceId: 'workspace-b', path: '/host/b', title: '', sessionIds: ['session-b', 'session-a'] },
+          { workspaceId: 'workspace-a', path: '/host/a', title: 'A', sessionIds: [] },
+        ],
+        archivedSessionIds: ['session-archived'],
+        pinnedSessionIds: ['session-pinned'],
+      },
     })
     membership.push('late-host-mutation')
-    assert.deepEqual(result.kind === 'ok' ? result.value[0].sessionIds : undefined, ['session-b', 'session-a'])
+    archivedSessionIds.push('late-host-archive')
+    pinnedSessionIds.push('late-host-pin')
+    assert.deepEqual(result.kind === 'ok' ? result.value.items[0].sessionIds : undefined, ['session-b', 'session-a'])
+    assert.deepEqual(result.kind === 'ok' ? result.value.archivedSessionIds : undefined, ['session-archived'])
+    assert.deepEqual(result.kind === 'ok' ? result.value.pinnedSessionIds : undefined, ['session-pinned'])
     assert.equal(disposed, 1)
     assert.equal(listeners.size, 0)
   })
 
   test('a non-baseline, missing baseline, or malformed consumed row never becomes success', async () => {
     const generation = { id: 1 }
+    const complete = { archivedSessionIds: [] as string[], pinnedSessionIds: [] as string[] }
     const cases: readonly unknown[] = [
-      { type: 'replace', value: { items: [] } },
+      { type: 'replace', value: { items: [], ...complete } },
       { type: 'baseline' },
-      { type: 'baseline', value: { items: [null] } },
-      { type: 'baseline', value: { items: [{ workspaceId: '', path: '/host', title: 'x', sessionIds: [] }] } },
-      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '', title: 'x', sessionIds: [] }] } },
-      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 1, sessionIds: [] }] } },
-      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 'x', sessionIds: [''] }] } },
+      { type: 'baseline', value: { items: [null], ...complete } },
+      { type: 'baseline', value: { items: [{ workspaceId: '', path: '/host', title: 'x', sessionIds: [] }], ...complete } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '', title: 'x', sessionIds: [] }], ...complete } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 1, sessionIds: [] }], ...complete } },
+      { type: 'baseline', value: { items: [{ workspaceId: 'w', path: '/host', title: 'x', sessionIds: [''] }], ...complete } },
+      { type: 'baseline', value: { items: [], pinnedSessionIds: [] } },
+      { type: 'baseline', value: { items: [], archivedSessionIds: [] } },
+      { type: 'baseline', value: { items: [], archivedSessionIds: [''], pinnedSessionIds: [] } },
+      { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [1] } },
+      { type: 'baseline', value: { items: [], archivedSessionIds: 'not-an-array', pinnedSessionIds: [] } },
+      { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: null } },
     ]
     for (const frame of cases) {
       const result = await readNativeWorkspaceBaseline({
         follow: () => ({
           async *[Symbol.asyncIterator]() {
             yield frame as { readonly type: string; readonly value?: unknown }
-            yield { type: 'baseline', value: { items: [] } }
+            yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
           },
           dispose: () => {},
         }),
@@ -895,7 +1012,7 @@ describe('one-shot Workspace baseline reader', () => {
               await new Promise<void>((_resolve, reject) => {
                 signal.addEventListener('abort', () => reject(signal.reason), { once: true })
               })
-              yield { type: 'baseline', value: { items: [] } }
+              yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
             } finally {
               finalized = true
             }
@@ -934,7 +1051,7 @@ describe('one-shot Workspace baseline reader', () => {
       follow: () => ({
         async *[Symbol.asyncIterator]() {
           try {
-            yield { type: 'baseline', value: { items: [] } }
+            yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
           } finally {
             teardownStarted()
             await teardown
@@ -973,7 +1090,7 @@ describe('one-shot Workspace baseline reader', () => {
       follow: () => ({
         async *[Symbol.asyncIterator]() {
           try {
-            yield { type: 'baseline', value: { items: [] } }
+            yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
           } finally {
             teardownStarted()
             await teardown
