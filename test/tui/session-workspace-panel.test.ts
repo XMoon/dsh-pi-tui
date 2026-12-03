@@ -3003,6 +3003,44 @@ test('a current Session search hit advertises Return and its second Enter return
   assert.equal(h.app.isFullscreen(), false)
 })
 
+test('an archived actual-current search hit advertises Unarchive instead of Return', async () => {
+  const calls: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    columns: 100,
+    rows: 24,
+    initialMode: 'search',
+    onUnarchiveSession: async (sessionId, revision) => {
+      calls.push({ sessionId, revision })
+      return { kind: 'unarchived', notice: 'Session unarchived' }
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [
+      { row: row(CURRENT, 3_000, { title: 'Current session', archive: 'archived' }), source: 'Both', snippet: 'needle current' },
+      { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle other' },
+    ],
+    workspace: {
+      revision: 4, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set([CURRENT]), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  const footer = panelFrame(h)[panelFrame(h).length - 1]!
+  assert.ok(footer.includes('Unarchive [Enter]'), `the archived current hit keeps Unarchive:\n${footer}`)
+  assert.ok(!footer.includes('Return [Enter]'), 'the archived current hit never advertises Return')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [{ sessionId: CURRENT, revision: 4 }], 'the exact archived current hit dispatches Unarchive once')
+  assert.deepEqual(h.resumes, [], 'the archived current hit never resumes')
+  assert.equal(h.closes, 0, 'the archived current hit never closes as Return')
+  h.dispose()
+})
+
 test('the current Session Reader Enter is inert; Escape returns to the list Return', async () => {
   const h = harness({ columns: 120, rows: 30 })
   h.handle.setSnapshot(snapshot())
@@ -7330,6 +7368,185 @@ test('a pending Unarchive refuses the Actions re-entry and keeps a busy page', a
   await new Promise<void>(resolve => setImmediate(resolve))
   await h.paint()
   assert.ok(!h.view().includes('Session Actions'), 'the second settlement closes the page')
+  h.dispose()
+})
+
+test('a PiTUI Actions page retires when its exact Session leaves the roster', async () => {
+  const archiveCalls: string[] = []
+  const stopCalls: string[] = []
+  const h = harness({
+    onArchiveSession: async (sessionId) => {
+      archiveCalls.push(sessionId)
+      return { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }
+    },
+    onConfirmArchiveStop: async (sessionId) => {
+      stopCalls.push(sessionId)
+      return { kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' }
+    },
+    onCopySessionId: async () => true,
+  })
+  const workspace = {
+    revision: 1, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Session Actions'), 'the captured page is open before the roster change')
+  // Roster-only removal: the Workspace revision does not change.
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' })],
+    workspace,
+  }))
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the captured page retires with its exact target')
+  assert.ok(h.view().includes('Current session'), 'the surviving current row stays listed')
+  assert.ok(!h.view().includes('Other session'), 'the removed target is not retained in the successor view')
+  h.vt.sendInput('a')
+  await h.paint()
+  assert.deepEqual(archiveCalls, [], 'the retired action cannot dispatch for the replacement row')
+
+  h.dispose()
+})
+
+test('a retired PiTUI Actions page still reports its in-flight terminal result', async () => {
+  const pending: Array<(outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void> = []
+  const h = harness({
+    onArchiveSession: async () => new Promise(resolve => { pending.push(resolve) }),
+    onCopySessionId: async () => true,
+  })
+  const workspace = {
+    revision: 1, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  const selectOtherAndArchive = async (): Promise<void> => {
+    h.handle.setSnapshot(snapshot({
+      rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+      workspace,
+    }))
+    await h.paint()
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+    h.vt.sendInput('\x1bOR')
+    await h.paint()
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+    h.vt.sendInput('\r')
+    await h.paint()
+  }
+  const removeOther = async (): Promise<void> => {
+    h.handle.setSnapshot(snapshot({
+      rows: [row(CURRENT, 3_000, { title: 'Current session' })],
+      workspace,
+    }))
+    await h.paint()
+    assert.ok(!h.view().includes('Session Actions'), 'the page retires with its exact target')
+  }
+
+  await selectOtherAndArchive()
+  assert.equal(pending.length, 1, 'the archive mutation is in flight')
+  await removeOther()
+  pending[0]!({ kind: 'archived', stopRequested: false, notice: 'Session archived' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.raw().includes('Session archived'), 'the terminal success result is still reported')
+  assert.ok(!h.view().includes('Session Actions'), 'the terminal result does not reopen the retired page')
+
+  await selectOtherAndArchive()
+  assert.equal(pending.length, 2, 'the second mutation is in flight')
+  await removeOther()
+  pending[1]!({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.raw().includes('Not archived · Session is still active'), 'the terminal refusal is reported once')
+  assert.ok(!h.view().includes('Stop & Archive'), 'a retired page never reopens the danger confirmation')
+  h.dispose()
+})
+
+test('a PiTUI danger confirmation retires with its exact target on a roster-only removal', async () => {
+  const stops: string[] = []
+  const h = harness({
+    onArchiveSession: async () => ({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }),
+    onConfirmArchiveStop: async (sessionId) => {
+      stops.push(sessionId)
+      return { kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' }
+    },
+  })
+  const workspace = {
+    revision: 1, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Stop & Archive'), 'the danger confirmation is offered before the removal')
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' })],
+    workspace,
+  }))
+  await h.paint()
+  assert.ok(!h.view().includes('Stop & Archive'), 'the confirmation retires with its exact target')
+  assert.ok(!h.view().includes('Session Actions'), 'the captured Actions page also retires')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(stops, [], 'the retired confirmation cannot dispatch a stop')
+  h.dispose()
+})
+
+test('an archived actual-current PiTUI row offers Unarchive instead of Return', async () => {
+  const calls: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    onUnarchiveSession: async (sessionId, revision) => {
+      calls.push({ sessionId, revision })
+      return { kind: 'unarchived', notice: 'Session unarchived' }
+    },
+    onCopySessionId: async () => true,
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session', archive: 'archived' }), row(OTHER, 2_000, { title: 'Other session' })],
+    archiveFilter: 'show',
+    workspace: {
+      revision: 5, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set([CURRENT]), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  const footer = panelFrame(h)[panelFrame(h).length - 1]!
+  assert.ok(footer.includes('Unarchive [Enter]'), `the archived current row keeps its recovery verb:\n${footer}`)
+  assert.ok(!footer.includes('Return [Enter]'), 'the archived current row never offers Return')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [{ sessionId: CURRENT, revision: 5 }], 'the exact archived current target dispatches Unarchive once')
+  assert.ok(h.raw().includes('Session unarchived'))
   h.dispose()
 })
 

@@ -550,7 +550,10 @@ test('UA-09 the passive read batch is bounded by the fixed concurrency', async (
 
 // ── L3: the per-open Workspace stream ────────────────────────────────────────
 
-function workspaceNamespace(frames: readonly RemoteWorkspaceFollowFrameLike[]): {
+function workspaceNamespace(
+  frames: readonly RemoteWorkspaceFollowFrameLike[],
+  completeSets = true,
+): {
   readonly namespace: RemoteWorkspaceNamespaceLike
   readonly disposed: () => number
   readonly follows: () => number
@@ -568,7 +571,9 @@ function workspaceNamespace(frames: readonly RemoteWorkspaceFollowFrameLike[]): 
         [Symbol.asyncIterator]: async function* () {
           for (let index = 0; index < frames.length; index += 1) {
             hook(index)
-            yield withCompleteSets(frames[index] as unknown as Record<string, unknown>) as never
+            yield (completeSets
+              ? withCompleteSets(frames[index] as unknown as Record<string, unknown>)
+              : frames[index]) as never
           }
         },
         dispose: () => {
@@ -634,6 +639,17 @@ test('UA-07 the Workspace stream forwards baseline + every official increment in
   // The caller's own dispose is idempotent.
   handle.dispose()
   assert.equal(workspace.disposed(), 1)
+})
+
+test('UA-07 a raw baseline without complete archive/pin sets is rejected, never an empty ready state', async () => {
+  const workspace = workspaceNamespace([
+    { type: 'baseline', value: { items: [workspaceView('a', ['s1'])] } },
+  ], false)
+  const h = harness({ workspace: workspace.namespace })
+  const handle = h.facts.followWorkspaces()
+  await assert.rejects(async () => { for await (const _ of handle) { assert.fail('no frame may be published') } },
+    /baseline archive set is not a complete id list/u)
+  assert.equal(workspace.disposed(), 1, 'the raw incomplete baseline disposes the stream')
 })
 
 test('UA-07 a stream without a baseline is an unknown Workspace state, never an empty one', async () => {

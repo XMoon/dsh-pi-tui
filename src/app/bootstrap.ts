@@ -4160,19 +4160,6 @@ export function applyRunnerWithRuntime(
       },
     })
 
-    /**
-     * SB-3 current-archive posture. When the CURRENT owner's Session becomes
-     * archived the exact owner/handle/generation/reference stays published:
-     * nothing is flushed, disposed, cancelled or re-published as `none`, and
-     * the Direct branch never auto-detaches (Owner amendment). Only NEW
-     * admission (the writer/open gates read the same live observation) and
-     * actionable presentations are restricted; Unarchive lifts the restriction
-     * for the SAME owner.
-     */
-    /** The ONE Remote live->none attempt for an externally archived current
-     *  owner. The runtime captures the exact scope, drains the existing
-     *  barrier and publishes the ordinary none commit; Direct never
-     *  auto-detaches and keeps its exact restricted owner. */
     /** The last observed archive posture of the current owner. Only a REAL
      *  archived transition (or the initial observation) starts one attempt
      *  or paints the one Direct notice; a repeated fact frame does neither.

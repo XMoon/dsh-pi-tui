@@ -682,6 +682,17 @@ function folderTargetVisible(panel: SessionBrowserPanel, workspaceId: string | u
     && panel.snapshot.workspace.facts.some(fact => fact.workspaceId === workspaceId)
 }
 
+function archiveOutcomeNotice(outcome: SessionArchiveActionOutcome): string {
+  if (outcome.kind === 'stale') return 'Archive unavailable — view changed'
+  if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
+  return outcome.notice
+}
+
+function archiveOutcomeIsError(outcome: SessionArchiveActionOutcome): boolean {
+  return outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
+    || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable' || outcome.kind === 'busy'
+}
+
 function capturedMenuTargetGone(panel: SessionBrowserPanel): boolean {
   const target = panel.actionsPage?.target
   if (target === undefined) return false
@@ -1572,26 +1583,32 @@ export class TspSessionBrowser {
   }
 
   private settleArchiveOutcome(panel: SessionBrowserPanel, page: ActionsPage, outcome: SessionArchiveActionOutcome): void {
-    if (this.current() !== panel || panel.actionsPage !== page) return
+    if (this.current() !== panel) return
+    if (panel.actionsPage !== page) {
+      // The accepted roster retired this page while the mutation was in flight.
+      // The operation still owns its ONE terminal result; deliver it through the
+      // existing notice path without touching the successor page/selection or
+      // reopening a danger confirmation for the retired target.
+      this.notify(archiveOutcomeNotice(outcome), archiveOutcomeIsError(outcome) ? 'error' : 'info')
+      return
+    }
     page.busy = false
     if (outcome.kind === 'needs-confirmation') {
       this.openConfirm(panel, page, outcome.activity)
       return
     }
-    this.finishMenuPage(
-      panel,
-      outcome.kind === 'stale' ? 'Archive unavailable — view changed' : outcome.notice,
-      outcome.kind === 'stale' || outcome.kind === 'refused' || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
-        || outcome.kind === 'busy'
-        ? 'error'
-        : 'info',
-    )
+    this.finishMenuPage(panel, archiveOutcomeNotice(outcome), archiveOutcomeIsError(outcome) ? 'error' : 'info')
   }
 
   private failMenuPage(panel: SessionBrowserPanel, page: ActionsPage, error: unknown): void {
-    if (this.current() !== panel || panel.actionsPage !== page) return
+    if (this.current() !== panel) return
+    const notice = sanitizeTerminalText(safeErrorMessage(error))
+    if (panel.actionsPage !== page) {
+      this.notify(notice, 'error')
+      return
+    }
     page.busy = false
-    this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
+    this.finishMenuPage(panel, notice, 'error')
   }
 
   private runArchiveItem(panel: SessionBrowserPanel, page: ActionsPage, item: 'archive' | 'unarchive'): void {
@@ -1700,26 +1717,30 @@ export class TspSessionBrowser {
     }
     pending.then(
       (outcome) => {
-        if (this.current() !== panel || panel.confirmPage !== confirm) return
-        const notice = outcome.kind === 'stale'
-          ? 'Archive unavailable — view changed'
-          : outcome.kind === 'needs-confirmation'
-            ? 'Not archived · Session is still active'
-            : outcome.notice
-        this.finishMenuPage(panel, notice,
-          outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
-            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable' || outcome.kind === 'busy'
-            ? 'error'
-            : 'info')
+        if (this.current() !== panel) return
+        if (panel.confirmPage !== confirm) {
+          // The confirmation page was retired while the stop was in flight.
+          // Report the ONE terminal result; never reopen a confirmation for the
+          // gone target or mutate the successor page.
+          this.notify(archiveOutcomeNotice(outcome), archiveOutcomeIsError(outcome) ? 'error' : 'info')
+          return
+        }
+        this.finishMenuPage(panel, archiveOutcomeNotice(outcome),
+          archiveOutcomeIsError(outcome) ? 'error' : 'info')
       },
       (error: unknown) => this.failConfirm(panel, confirm, error),
     )
   }
 
   private failConfirm(panel: SessionBrowserPanel, confirm: ConfirmPage, error: unknown): void {
-    if (this.current() !== panel || panel.confirmPage !== confirm) return
+    if (this.current() !== panel) return
+    const notice = sanitizeTerminalText(safeErrorMessage(error))
+    if (panel.confirmPage !== confirm) {
+      this.notify(notice, 'error')
+      return
+    }
     confirm.busy = false
-    this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
+    this.finishMenuPage(panel, notice, 'error')
   }
 
   private applyViewFilter(panel: SessionBrowserPanel, filter: SessionBrowserArchiveFilter): void {
@@ -2072,22 +2093,21 @@ export class TspSessionBrowser {
         return
       case 'resume': {
         if (panel.snapshot.resumePending || !visibleRows(panel).some((row) => row.id === intent.sessionId)) return
-        // Activating the Session this Browser was opened from closes it: it is
-        // a return to the same Session, never a Resume intent. The current row
-        // keeps this Return path even when its own archive fact is restricted.
-        if (intent.sessionId === panel.request.subject.currentSessionId) {
-          this.close(panel, true)
-          return
-        }
-        // SB-3: an archived row is READ-ONLY and an unprovable archive fact is
-        // never permission to Open. Both are refused before any intent reaches
-        // the application; the notice names the real reason.
+        // SB-3: archive classification comes BEFORE the current-row Return. An
+        // archived actual-current row is READ-ONLY; its applicable Unarchive
+        // primary is the recovery, and an unknown fact never opens or returns.
         const archive = visibleRows(panel).find(row => row.id === intent.sessionId)?.archive ?? 'current'
         if (archive !== 'current') {
           this.notify(
             archive === 'archived' ? 'Session archived — resolve or unarchive' : SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
             'error',
           )
+          return
+        }
+        // Activating the Session this Browser was opened from closes it: it is
+        // a return to the same Session, never a Resume intent.
+        if (intent.sessionId === panel.request.subject.currentSessionId) {
+          this.close(panel, true)
           return
         }
         panel.selected = intent.sessionId

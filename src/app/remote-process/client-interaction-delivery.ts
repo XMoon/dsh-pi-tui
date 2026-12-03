@@ -326,12 +326,18 @@ export function createSplitClientInteractionDelivery(
    * the committed subject. Aborts on the official request lifetime/root
    * disposal; it never settles the invocation itself.
    */
+  const presentationAdmissible = (sessionId: string): boolean =>
+    !disposed
+    && current !== undefined
+    && navigationHold === undefined
+    && isCommittedSubject(sessionId)
+    && (archiveEligibility?.(sessionId) ?? 'current') === 'current'
+
   const waitForAdmission = async (sessionId: string, lifetime: AbortSignal): Promise<void> => {
     for (;;) {
       if (disposed) throw disposedReason()
       if (lifetime.aborted) throw abortReason(lifetime)
-      if (current !== undefined && navigationHold === undefined && isCommittedSubject(sessionId)
-        && (archiveEligibility?.(sessionId) ?? 'current') === 'current') return
+      if (presentationAdmissible(sessionId)) return
       await waitForWake(lifetime)
     }
   }
@@ -409,6 +415,12 @@ export function createSplitClientInteractionDelivery(
         if (disposed) return await withholdForDisposedRoot()
         throw error
       }
+      // Re-check the SAME synchronous presentation predicate immediately
+      // before entering the provider. The waiter's resolution is a microtask
+      // boundary; an archive/subject/hold change can land between the waiter
+      // and this continuation, and that newer fact must win. No await may sit
+      // between this check and the provider invocation.
+      if (!presentationAdmissible(sessionId)) continue
       const attachment = current
       if (attachment === undefined) continue
       const hold = navigationHold

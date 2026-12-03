@@ -245,14 +245,14 @@ production default; TSP keeps the experimental opt-in described in
   `src/tui/panels/session-workspace-panel.ts`), so the main-only corpus, matcher
   and query precedence are the rule on every renderer; the PiTUI side owns only
   its physical screen and Client-local presentation, never a second Reader or
-  query owner. On both renderers the Current row's Enter/activate returns
+  query owner. On both renderers the current, unarchived row's Enter/activate returns
   (closes the Browser) while every other listed row is the pre-existing guarded
-  Resume; the read-owner admission and settlement contract above is unchanged.
+  Resume; an archived current row uses Unarchive and an unknown one never opens; the read-owner admission and settlement contract above is unchanged.
 - The native footer is ONE compact shape at every supported width: `Close`,
   `Actions` and the ONE applicable primary — `Resume` for a normal non-current
   Session row, `Unarchive` for an archived row, the Folder's `New session`
   (`· Current` only on the proved hidden-current Workspace) or `Use directory`,
-  and no primary for the current row or no target. A disabled Resume
+  and no primary for the current unarchived row (an archived current row keeps Unarchive) or no target. A disabled Resume
   placeholder is never painted. A missing or unprovable archive fact never
   offers Resume. A Direct actual-current Session paints no Archive action
   (the shared action owner refuses with `Leave the current session before

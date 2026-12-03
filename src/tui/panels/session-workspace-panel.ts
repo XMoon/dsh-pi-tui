@@ -1170,11 +1170,39 @@ export class SessionWorkspacePanel implements Component {
     return undefined
   }
 
+  /** Whether the captured page's exact Session is still in the SAME admitted
+   *  Browse/Search corpus. A Workspace revision cannot prove roster/search
+   *  membership, so the page and every write admission use this predicate. */
+  private actionTargetAdmitted(sessionId: string, returnFocus: 'list' | 'search-results'): boolean {
+    return returnFocus === 'search-results'
+      ? this.snapshot.searchResults.some(result => result.row.id === sessionId)
+      : this.view().listIds.includes(sessionId)
+  }
+
+  private archiveOutcomeStatus(outcome: SessionArchiveActionOutcome): string {
+    if (outcome.kind === 'stale') return 'Archive unavailable — view changed'
+    if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
+    return outcome.notice
+  }
+
   /** Keep a surviving typed selection; only a selection that left the visible
    *  tree is re-anchored (a late projection never resets the cursor). */
   private ensureSelection(): void {
     const view = this.view()
     const resultIds = this.snapshot.searchResults.map(result => result.row.id)
+    const confirmPage = this.confirmPage
+    if (confirmPage !== undefined
+      && !this.actionTargetAdmitted(confirmPage.sessionId, confirmPage.returnFocus)) {
+      this.confirmPage = undefined
+      if (this.focus === 'confirm') this.focus = confirmPage.returnFocus
+    }
+    const actionsPage = this.actionsPage
+    if (actionsPage !== undefined
+      && !this.actionTargetAdmitted(actionsPage.sessionId, actionsPage.returnFocus)) {
+      this.actionsPage = undefined
+      this.confirmPage = undefined
+      if (this.focus === 'actions' || this.focus === 'confirm') this.focus = actionsPage.returnFocus
+    }
     // A Reader pins its OWN Session id. If that Session is no longer listed (a
     // roster refresh, a search change or another Client removing it), the
     // Reader exits to its previous focus and aborts the one read; it must never
@@ -1647,6 +1675,12 @@ export class SessionWorkspacePanel implements Component {
   private runActionItem(item: SessionActionItem): void {
     const page = this.actionsPage
     if (page === undefined || page.busy || this.unarchivePending === page.sessionId) return
+    if (!this.actionTargetAdmitted(page.sessionId, page.returnFocus)) {
+      this.actionsPage = undefined
+      if (this.focus === 'actions') this.focus = page.returnFocus
+      this.host.requestRender()
+      return
+    }
     if (!this.actionItems(page).includes(item)) return
     // Only a row the LAST frame really painted may commit.
     if (!this.lastPaintedActionItems.includes(item)) return
@@ -1697,7 +1731,12 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private failActionPage(page: SessionActionsPage, error: unknown): void {
-    if (this.disposed || this.actionsPage !== page) return
+    if (this.disposed) return
+    if (this.actionsPage !== page) {
+      this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+      this.host.requestRender()
+      return
+    }
     page.busy = false
     this.actionsPage = undefined
     this.confirmPage = undefined
@@ -1707,7 +1746,15 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private settleActionOutcome(page: SessionActionsPage, outcome: SessionArchiveActionOutcome): void {
-    if (this.disposed || this.actionsPage !== page) return
+    if (this.disposed) return
+    if (this.actionsPage !== page) {
+      // The accepted corpus retired this page while the mutation was in flight.
+      // Report the ONE terminal result without touching the successor page or
+      // reopening a confirmation for the gone target.
+      this.statusMessage = this.archiveOutcomeStatus(outcome)
+      this.host.requestRender()
+      return
+    }
     page.busy = false
     if (outcome.kind === 'needs-confirmation') {
       // The Host proved active work: only an explicit confirmation may dispatch
@@ -1820,6 +1867,13 @@ export class SessionWorkspacePanel implements Component {
       this.closeConfirm()
       return
     }
+    if (!this.actionTargetAdmitted(page.sessionId, page.returnFocus)) {
+      this.confirmPage = undefined
+      this.actionsPage = undefined
+      this.focus = page.returnFocus
+      this.host.requestRender()
+      return
+    }
     const run = this.host.onConfirmArchiveStop
     if (run === undefined) return
     // A commit row the current frame did not paint is not a decision target.
@@ -1834,22 +1888,28 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     pending.then((outcome) => {
-      if (this.disposed || this.confirmPage !== page) return
+      if (this.disposed) return
+      if (this.confirmPage !== page) {
+        this.statusMessage = this.archiveOutcomeStatus(outcome)
+        this.host.requestRender()
+        return
+      }
       page.busy = false
       this.confirmPage = undefined
       this.actionsPage = undefined
       this.focus = page.returnFocus
-      this.statusMessage = outcome.kind === 'stale'
-        ? 'Archive unavailable — view changed'
-        : outcome.kind === 'needs-confirmation'
-          ? 'Not archived · Session is still active'
-          : outcome.notice
+      this.statusMessage = this.archiveOutcomeStatus(outcome)
       this.host.requestRender()
     }, error => this.failConfirmPage(page, error))
   }
 
   private failConfirmPage(page: SessionConfirmPage, error: unknown): void {
-    if (this.disposed || this.confirmPage !== page) return
+    if (this.disposed) return
+    if (this.confirmPage !== page) {
+      this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+      this.host.requestRender()
+      return
+    }
     page.busy = false
     this.confirmPage = undefined
     this.actionsPage = undefined
@@ -2239,7 +2299,9 @@ export class SessionWorkspacePanel implements Component {
    *  any write; the result is stated truthfully and the row is never opened. */
   private unarchiveSession(sessionId: string): void {
     if (this.unarchivePending !== undefined || this.disposed) return
-    const fact = this.frameView().rowsById.get(sessionId)
+    const fact = this.searchMode
+      ? this.snapshot.searchResults.find(result => result.row.id === sessionId)?.row
+      : this.frameView().rowsById.get(sessionId)
     if (fact?.archive !== 'archived') return
     const painted = this.searchMode ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
     if (!painted.includes(sessionId)) return
@@ -2357,18 +2419,13 @@ export class SessionWorkspacePanel implements Component {
     if (!listed.includes(target)) return
     const painted = this.searchMode ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
     if (!painted.includes(target)) return
-    // Activating the Session this Browser was opened from returns to it: the
-    // Browser closes and the Session, draft, turn and writer stay untouched.
-    // This is the SAME guarded admission as a Resume, decided only after the
-    // listed/painted gates, and it never emits a Resume intent.
-    if (target === this.options.currentSessionId) {
-      this.host.onClose()
-      return
-    }
-    // SB-3: an archived row is READ-ONLY. Its explicit Unarchive is the ONE
-    // Enter verb; an unprovable archive fact never opens. Both list and search
-    // results use this same admission.
-    const fact = this.frameView().rowsById.get(target)
+    // SB-3: archive classification comes BEFORE the current-row Return. An
+    // archived actual-current row is READ-ONLY and its ONE Enter verb is the
+    // existing Unarchive; an unknown fact never opens or returns.
+    const searchRow = this.searchMode
+      ? this.snapshot.searchResults.find(result => result.row.id === target)?.row
+      : undefined
+    const fact = searchRow ?? this.frameView().rowsById.get(target)
     if (fact?.archive === 'archived') {
       if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
         this.unarchiveSession(target)
@@ -2378,9 +2435,17 @@ export class SessionWorkspacePanel implements Component {
       }
       return
     }
-    if (fact?.openable === false) {
+    if (fact?.archive === 'unknown' || this.frameView().rowsById.get(target)?.openable === false) {
       this.statusMessage = 'Archive unavailable — Session archive state is unknown'
       this.host.requestRender()
+      return
+    }
+    // Activating the Session this Browser was opened from returns to it: the
+    // Browser closes and the Session, draft, turn and writer stay untouched.
+    // This is the SAME guarded admission as a Resume, decided only after the
+    // listed/painted/archive gates, and it never emits a Resume intent.
+    if (target === this.options.currentSessionId) {
+      this.host.onClose()
       return
     }
     this.host.onResume(target)
@@ -4590,13 +4655,13 @@ export class SessionWorkspacePanel implements Component {
       if (selectedPainted && !this.snapshot.resumePending) {
         // The second Enter on a result is the one explicit resume; on the
         // Session this Browser was opened from it returns instead.
-        const resultArchive = this.frameView().rowsById.get(this.selectedSearchSessionId!)?.archive ?? 'current'
-        if (this.selectedSearchSessionId === this.options.currentSessionId) {
-          segments.push({ text: 'Return [Enter]', priority: 8, short: 'Return', action: 'open', ink: 'secondary', targetId: this.selectedSearchSessionId })
-        } else if (resultArchive === 'archived') {
+        const resultArchive = this.snapshot.searchResults.find(result => result.row.id === this.selectedSearchSessionId)?.row.archive ?? 'current'
+        if (resultArchive === 'archived') {
           if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
             segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId: this.selectedSearchSessionId })
           }
+        } else if (resultArchive === 'current' && this.selectedSearchSessionId === this.options.currentSessionId) {
+          segments.push({ text: 'Return [Enter]', priority: 8, short: 'Return', action: 'open', ink: 'secondary', targetId: this.selectedSearchSessionId })
         } else if (resultArchive === 'current') {
           segments.push({ text: 'Open [Enter]', priority: 8, short: 'Open', action: 'open', ink: 'primary', targetId: this.selectedSearchSessionId })
         }
@@ -4641,7 +4706,17 @@ export class SessionWorkspacePanel implements Component {
     if (paintedRows.length >= 2 && !sessionManagement) segments.push({ text: 'Up/Down move', priority: 6, short: 'Move' })
     if (selected !== undefined && selectedPainted
       && !(selected.kind === 'session' && this.snapshot.resumePending)) {
-      if (selected.kind === 'session' && selected.sessionId === this.options.currentSessionId) {
+      const selectedArchive = selected.kind === 'session'
+        ? this.frameView().rowsById.get(selected.sessionId)?.archive ?? 'current'
+        : undefined
+      if (selected.kind === 'session' && selectedArchive === 'archived') {
+        // The archived row's Enter verb is the explicit Unarchive, never a
+        // painted Open/Return that the admission would always refuse — even
+        // when the row is the actual current Session.
+        if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
+          segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId: selected.sessionId })
+        }
+      } else if (selected.kind === 'session' && selectedArchive === 'current' && selected.sessionId === this.options.currentSessionId) {
         // Enter on the opened Session returns to it. The bar advertises that
         // real action (secondary navigation ink) and keeps the read-only Reader
         // plus the SAME read-only Inspector page.
@@ -4659,18 +4734,9 @@ export class SessionWorkspacePanel implements Component {
         const enter = this.enterAction(selected)
         const targetId = selected.kind === 'session' ? selected.sessionId : selected.id
         const priority = selected.kind === 'session' ? 8 : 7
-        const archive = selected.kind === 'session'
-          ? this.frameView().rowsById.get(selected.sessionId)?.archive ?? 'current'
-          : undefined
         if (selected.kind !== 'session') {
           segments.push({ text: enter.text, priority, short: enter.short, action: 'activate-row', ink: 'primary', targetId })
-        } else if (archive === 'archived') {
-          // The archived row's Enter verb is the explicit Unarchive, never a
-          // painted Open that the admission would always refuse.
-          if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
-            segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId })
-          }
-        } else if (archive === 'current') {
+        } else if (selectedArchive === 'current') {
           segments.push({ text: enter.text, priority, short: enter.short, action: 'activate-row', ink: 'primary', targetId })
         }
         // An unprovable archive fact paints no Open/Unarchive primary.
