@@ -124,9 +124,9 @@ const confirmPageText = (pane: TspPane): string => sheetText(pane, BROWSER)
 const confirmOverlay = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
   .find((node) => node.k === 'overlay' && node.id.includes('session-browser-confirm-'))
 const confirmStopNode = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
-  .find((node) => node.k === 'row' && node.id.includes('session-browser-confirm-stop-'))
+  .find((node) => node.k === 'button' && node.id.includes('session-browser-confirm-stop-'))
 const confirmCancelNode = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
-  .find((node) => node.k === 'row' && node.id.includes('session-browser-confirm-cancel-'))
+  .find((node) => node.k === 'button' && node.id.includes('session-browser-confirm-cancel-'))
 
 /** The Details Reader's facts, read from the WIRE the pane received.
  *
@@ -2744,7 +2744,7 @@ test('the danger confirmation defaults to Cancel, dispatches ONE stop and withho
   await waitUntil('the authoritative roster drops the target and the commit control',
     () => confirmStopNode(pane) === undefined
       && confirmPageText(pane).includes('no longer in this view'))
-  pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'click' })
+  pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: stopNode!.id, act: 'session-browser-confirm-stop' })
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(stopCalls.length, 1, 'an unpainted commit control can never dispatch')
   pane.key('\x1b')

@@ -1178,7 +1178,10 @@ function detailReader(
  *  Host activity families and both risks before any control. Cancel is the
  *  initial focus; `Stop & Archive` is committed only while the exact decision
  *  (including the still-painted target) can be read in THIS frame. */
-function confirmLayer(panel: SessionBrowserPanel, bind: (intent: BrowserIntent) => () => void): Node {
+const CONFIRM_CANCEL_ACTION = 'session-browser-confirm-cancel'
+const CONFIRM_STOP_ACTION = 'session-browser-confirm-stop'
+
+function confirmLayer(panel: SessionBrowserPanel): Node {
   const confirm = panel.confirmPage
   if (confirm === undefined) return ui.col({ key: `session-browser-confirm-empty-${panel.serial}` })
   const scope = `${panel.serial}-${panel.pageVisit}`
@@ -1200,15 +1203,19 @@ function confirmLayer(panel: SessionBrowserPanel, bind: (intent: BrowserIntent) 
         ...(confirm.busy
           ? [ui.text(span('Requesting stop and archive…', 'muted'))]
           : [
-              ui.row(
-                { key: `session-browser-confirm-cancel-${scope}`, onClick: bind({ kind: 'confirm-cancel' }) },
-                ui.text(span(`Cancel${confirm.index === 0 ? ' [Enter]' : ''}`, confirm.index === 0 ? 'accent' : undefined)),
-              ),
+              ui.button({
+                key: `session-browser-confirm-cancel-${scope}`,
+                text: `Cancel${confirm.index === 0 ? ' [Enter]' : ''}`,
+                ...(confirm.index === 0 ? { variant: 'primary' as const } : {}),
+                actions: { click: CONFIRM_CANCEL_ACTION },
+              }),
               ...(stopPainted
-                ? [ui.row(
-                    { key: `session-browser-confirm-stop-${scope}`, onClick: bind({ kind: 'confirm-stop' }) },
-                    ui.text(span(`Stop & Archive${confirm.index === 1 ? ' [Enter]' : ''}`, 'error')),
-                  )]
+                ? [ui.button({
+                    key: `session-browser-confirm-stop-${scope}`,
+                    text: `Stop & Archive${confirm.index === 1 ? ' [Enter]' : ''}`,
+                    variant: 'danger' as const,
+                    actions: { click: CONFIRM_STOP_ACTION },
+                  })]
                 : []),
             ]),
       ),
@@ -1225,7 +1232,7 @@ function layer(
     case 'details': return detailReader(panel, bind, nativeKv)
     case 'actions': return actionsLayer(panel)
     case 'view': return viewLayer(panel)
-    case 'confirm': return confirmLayer(panel, bind)
+    case 'confirm': return confirmLayer(panel)
     case 'browse': return pickerLayer(panel, nativeKv)
   }
 }
@@ -2232,9 +2239,12 @@ export class TspSessionBrowser {
   private eventIntent(panel: SessionBrowserPanel, event: TspEvent, target: EventTarget): BrowserIntent | undefined {
     if (panel.directorySubmitting) return undefined
     if (panel.page === 'confirm') {
-      if (event.ev !== 'action' || event.act !== 'click') return undefined
-      if (target.kind === 'confirm-cancel') return { kind: 'confirm-cancel' }
-      if (target.kind === 'confirm-stop' && panel.confirmPage !== undefined
+      if (event.ev !== 'action') return undefined
+      if (target.kind === 'confirm-cancel' && event.act === CONFIRM_CANCEL_ACTION) {
+        return { kind: 'confirm-cancel' }
+      }
+      if (target.kind === 'confirm-stop' && event.act === CONFIRM_STOP_ACTION
+        && panel.confirmPage !== undefined
         && confirmTargetPainted(panel, panel.confirmPage)) return { kind: 'confirm-stop' }
       return undefined
     }
