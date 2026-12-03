@@ -763,6 +763,7 @@ test('native transcript copy emits each current message\'s authoritative text wi
       else process.env[key] = value
     }
     recorder.detach()
+    // reason: the fixture's OWN teardown drain, not a wait for a fact
     await fixture.settle()
   }
 })
