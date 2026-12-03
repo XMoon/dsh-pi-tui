@@ -249,11 +249,11 @@ test('an accepted ACP mutation interrupted by a real Host-first stop keeps a tru
     await scene.waitEntryRecord(host, { m4a0: 'stop-requested' }, 60_000)
     await scene.releaseAcpMutationBarrier(host)
 
-    const peerTerminal = await scene.finishEntry(peer)
-    peer = undefined
-    expect(peerTerminal.exit.signal === 'SIGTERM' || peerTerminal.exit.code === 0,
-      'the pending Peer transport settles after the Host-first signal').toBe(true)
     const terminal = await scene.finishEntry(host)
+    const peerTerminal = await scene.finishEntry(peer, { allowHostInducedFailure: true })
+    peer = undefined
+    expect(peerTerminal.outcome, 'the Peer terminal is an actual Host-induced transport loss').toBe('host-induced-loss')
+    expect(peerTerminal.exit, 'the Peer transport loss is the actual nonzero exit').toEqual({ code: 1, signal: null })
     expect(terminal.exit, 'the Host-first stop exits normally').toEqual({ code: 0, signal: null })
     expect(terminal.readyEmitted, 'the stopped Host had reached Ready').toBe(true)
     const records = await scene.entryRecords(host)

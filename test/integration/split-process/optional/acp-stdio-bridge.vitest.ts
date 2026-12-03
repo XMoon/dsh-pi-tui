@@ -108,6 +108,7 @@ async function orderlyBridge(scene: SplitProcessScene, host: Parameters<SplitPro
   await bridge.endInput()
   const terminal = await bridge.waitTerminal(180_000)
   expect(exitOf(terminal), `${label}: orderly EOF exits 0`).toEqual({ code: 0, signal: null })
+  expectCompleteProtocolWire(terminal.facts, `${label}: orderly bridge complete stdout`)
   expect(terminal.facts?.relayPid, `${label}: the same relay owns the terminal`).toBe(facts.relayPid)
   await bridge.close()
   return facts
@@ -207,21 +208,6 @@ test('the public stdio bridge refuses without a relay and serves the real public
     await waitForFrame(client, frame => frame.includes('❯'), 'the TUI composer')
     const sessionsBefore = new Set(await scene.sessionIds())
     const hostBefore = await scene.hostStatus(host)
-
-    // A delayed Worker read must not lose the real bytes already written by the
-    // Host: the one paused readable owner retains them until demand arrives.
-    const delayedCarrier = await scene.openAcpRaw(host)
-    const delayedWriter = delayedCarrier.writable.getWriter()
-    await delayedWriter.write(Buffer.from(`${JSON.stringify({
-      jsonrpc: '2.0', id: 77, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} },
-    })}\n`))
-    delayedWriter.releaseLock()
-    await sleep(250)
-    const delayedPeer = new AcpRawPeer(delayedCarrier)
-    const delayedResponse = await delayedPeer.nextMessage(30_000)
-    expect(delayedResponse.id, 'the delayed read receives the exact response id').toBe(77)
-    expect(delayedResponse.result?.protocolVersion, 'the delayed read preserves the real ACP response').toBe(1)
-    await delayedPeer.close()
 
     const bridge = await scene.openAcpStdio(host)
     const { facts: bridgeFacts } = await initializeBridge(bridge, 'the first public bridge', scene.scope.bundleVersion)

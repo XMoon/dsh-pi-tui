@@ -3268,7 +3268,7 @@ async function cleanup(reason, options = {}) {
         if (scene.kind === 'process') {
           await assertClientSeatFree(scene.installation, processScope.scopeId, `cleanup:${reason}`)
         }
-        if (clean && acpOccupant === undefined && acpScopeReservation?.observed === true
+        if (clean && acpOccupant === undefined && acpScopeReservation?.used === true
           && !hosts.some(handle => !handle.exited)
           && [...acpCarriers.values()].every(carrier => carrier.terminalSettled === true)) {
           try {
@@ -7451,6 +7451,7 @@ let acpCarrierSequence = 0
 /** The ONE endpoint inode this Scene's real Host actually bound and a consumer proved. */
 /** The ONE canonical ACP scope reserved before the first possible bind/fixture. */
 let acpScopeReservation
+const acpPendingConnects = new Set()
 /** The ONE registered logical-path replacement in front of a live listener. */
 let acpPathReplacement
 const ACP_CARRIER_CHUNK_BYTES = 64 * 1024
@@ -7521,7 +7522,7 @@ function settleAcpCarrierTerminal(carrier, terminal) {
 /** Resolve only when both the real stream EOF and the child exit are known. */
 function maybeSettleAcpCarrierTerminal(carrier) {
   if (carrier.kind === 'raw') {
-    if (carrier.eof) {
+    if (carrier.streamClosed === true) {
       settleAcpCarrierTerminal(carrier, carrier.error === undefined
         ? { kind: 'socket-close', broken: carrier.outputBroken === true }
         : { kind: 'transport-error', code: carrier.error.code })
@@ -7594,6 +7595,7 @@ function createAcpCarrier({ kind, label, hostId, endpoint, stream, child, helper
     terminalSettled: false,
     readWaiter: undefined,
     outputBroken: false,
+    streamClosed: false,
     inputEnded: false,
     closed: false,
     childExit: undefined,
@@ -7610,6 +7612,7 @@ function createAcpCarrier({ kind, label, hostId, endpoint, stream, child, helper
     maybeSettleAcpCarrierTerminal(carrier)
   })
   stream.on('close', () => {
+    carrier.streamClosed = true
     carrier.eof = true
     // `close` is not proof of a complete stdout stream; only the actual `end`
     // (or an explicit terminal drain that observed it) sets wireComplete.
@@ -7747,18 +7750,33 @@ async function handleOpenAcpCarrierRaw(message) {
   const endpoint = acpEndpointFor(scopeId)
   const scopeDir = acpScopeDirFor(scopeId)
   const { target, release } = acpRawConnectTarget(endpoint, scopeDir)
-  captureAcpEndpointReservation(scopeId, endpoint, `${label}: pre-connect`)
+  let released = false
+  const releaseOnce = () => { if (released) return; released = true; release() }
+  try {
+    captureAcpEndpointReservation(scopeId, endpoint, `${label}: pre-connect`)
+  } catch (error) {
+    releaseOnce()
+    throw error
+  }
+  const candidate = netConnect(target)
+  const pending = { socket: candidate, release: releaseOnce, settled: false }
+  acpPendingConnects.add(pending)
   let socket
   try {
     socket = await new Promise((resolve, reject) => {
-      const candidate = netConnect(target)
-      const failed = error => { release(); reject(new Error(`${label}: ${boundedError(error)}`)) }
+      const failed = error => { reject(new Error(`${label}: ${boundedError(error)}`)) }
       candidate.once('connect', () => { candidate.off('error', failed); resolve(candidate) })
       candidate.once('error', failed)
     })
-  } finally {
-    release()
+  } catch (error) {
+    pending.settled = true
+    acpPendingConnects.delete(pending)
+    releaseOnce()
+    throw error
   }
+  pending.settled = true
+  acpPendingConnects.delete(pending)
+  releaseOnce()
   const carrier = createAcpCarrier({
     kind: 'raw',
     label: message.label,
@@ -7840,15 +7858,25 @@ const ACP_FOREIGN_LISTENER_MARKER = 'dsh-pi-tui-acp-foreign-listener\n'
 function initializeAcpScopeReservation(scope) {
   const endpoint = acpEndpointFor(scope.scopeId)
   const root = acpScopeDirFor(scope.scopeId)
+  const rootBaseline = acpPathFacts(root)
+  const endpointBaseline = acpPathFacts(endpoint)
+  if (endpointBaseline.present) {
+    throw new Error('ACP scope reservation: the isolated scope already has an endpoint')
+  }
+  if (process.platform === 'darwin' && rootBaseline.present) {
+    throw new Error('ACP scope reservation: the isolated Darwin root already exists')
+  }
   acpScopeReservation = {
     scopeId: scope.scopeId,
     endpoint,
     root,
-    rootBaseline: acpPathFacts(root),
-    endpointBaseline: acpPathFacts(endpoint),
+    rootBaseline,
+    endpointBaseline,
     used: false,
     observed: false,
     ownedEndpoint: undefined,
+    ownedRoot: false,
+    ownedRootFacts: undefined,
     rootCreatedByFixture: false,
   }
 }
@@ -7868,6 +7896,14 @@ function rememberAcpEndpointReservation(scopeId, endpoint, facts, label = 'ACP e
     throw new Error(`${label}: the endpoint is not the current UID's live socket`)
   }
   markAcpScopeUsed(scopeId)
+  const rootFacts = acpPathFacts(acpScopeReservation.root)
+  if (rootFacts.present) {
+    if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700) {
+      throw new Error(`${label}: the ACP root is not the owned 0700 directory`)
+    }
+    acpScopeReservation.ownedRoot = true
+    acpScopeReservation.ownedRootFacts = { dev: rootFacts.dev, ino: rootFacts.ino }
+  }
   const current = acpScopeReservation.ownedEndpoint
   if (current !== undefined) {
     if (current.dev === facts.dev && current.ino === facts.ino) return acpScopeReservation
@@ -7997,6 +8033,8 @@ function admitAcpRoot(scopeId, label) {
   }
   if (acpScopeReservation !== undefined && acpScopeReservation.scopeId === scopeId) {
     acpScopeReservation.rootCreatedByFixture = true
+    acpScopeReservation.ownedRoot = true
+    acpScopeReservation.ownedRootFacts = { dev: created.dev, ino: created.ino }
   }
   return { scopeDir, created: true }
 }
@@ -8267,6 +8305,10 @@ async function handleRunAcpCli(message) {
     })
   const projection = helper.cliProjection
   if (projection?.truncated === true) throw new Error(`${label}: the CLI output exceeded the bounded transcript`)
+  if (kind === 'enable' && helper.exitResult.code === 0 && processScope !== undefined) {
+    const facts = acpPathFacts(acpEndpointFor(processScope.scopeId))
+    if (facts.isSocket) rememberAcpEndpointReservation(processScope.scopeId, acpEndpointFor(processScope.scopeId), facts, `${label}: enable producer`)
+  }
   return {
     kind,
     exit: helper.exitResult,
@@ -8280,47 +8322,45 @@ async function handleRunAcpCli(message) {
 /** Reclaim ONLY the endpoint inode the real Host bound and a consumer proved. */
 function cleanupAcpEndpointReservation(reason) {
   const scope = acpScopeReservation
-  if (scope === undefined || scope.observed !== true || scope.ownedEndpoint === undefined) return
-  const rootOwned = scope.rootBaseline.present === false || scope.rootCreatedByFixture === true
-  if (process.platform === 'darwin' && !rootOwned) {
-    throw new Error(`${reason}: the Darwin ACP root predates this Scene's reservation; refusing to reclaim it`)
+  if (scope === undefined || scope.used !== true) return
+  if (scope.ownedRoot !== true || scope.ownedRootFacts === undefined) {
+    if (acpPathFacts(scope.root).present || acpPathFacts(scope.endpoint).present) {
+      throw new Error(`${reason}: ACP material exists without a captured creator identity`)
+    }
+    return
+  }
+  const rootFacts = acpPathFacts(scope.root)
+  if (rootFacts.present) {
+    if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700
+      || rootFacts.dev !== scope.ownedRootFacts.dev || rootFacts.ino !== scope.ownedRootFacts.ino) {
+      throw new Error(`${reason}: the Darwin ACP root is not the captured owned directory`)
+    }
   }
   const current = acpPathFacts(scope.endpoint)
   if (current.present) {
-    if (!current.isSocket || current.dev !== scope.ownedEndpoint.dev || current.ino !== scope.ownedEndpoint.ino) {
-      throw new Error(`${reason}: the ACP endpoint is no longer the captured Host socket`)
+    if (scope.ownedEndpoint === undefined || !current.isSocket
+      || current.dev !== scope.ownedEndpoint.dev || current.ino !== scope.ownedEndpoint.ino) {
+      throw new Error(`${reason}: the ACP endpoint has no exact captured owner`)
     }
     unlinkSync(scope.endpoint)
   }
-  if (process.platform === 'darwin') {
-    const rootFacts = acpPathFacts(scope.root)
-    if (rootFacts.present) {
-      if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700) {
-        throw new Error(`${reason}: the Darwin ACP root is not the owned 0700 directory`)
+  if (process.platform === 'darwin' && rootFacts.present) {
+    const priv = join(scope.root, '.acp-priv')
+    const privFacts = acpPathFacts(priv)
+    if (privFacts.present) {
+      if (!privFacts.isDirectory || privFacts.isSymbolicLink || privFacts.uid !== process.getuid()) {
+        throw new Error(`${reason}: the Darwin private bind directory is not the owned directory`)
       }
-      if (scope.rootBaseline.present && (rootFacts.dev !== scope.rootBaseline.dev || rootFacts.ino !== scope.rootBaseline.ino)) {
-        throw new Error(`${reason}: the Darwin ACP root identity changed from the reserved baseline`)
-      }
-      const priv = join(scope.root, '.acp-priv')
-      const privFacts = acpPathFacts(priv)
-      if (privFacts.present) {
-        if (!privFacts.isDirectory || privFacts.isSymbolicLink || privFacts.uid !== process.getuid()) {
-          throw new Error(`${reason}: the Darwin private bind directory is not the owned directory`)
-        }
-        if (readdirSync(priv).length !== 0) throw new Error(`${reason}: the Darwin private bind directory is not empty`)
-        rmdirSync(priv)
-      }
-      if (readdirSync(scope.root).length !== 0) throw new Error(`${reason}: the Darwin ACP root is not empty`)
-      rmdirSync(scope.root)
-    } else {
-      const privFacts = acpPathFacts(join(scope.root, '.acp-priv'))
-      if (privFacts.present) throw new Error(`${reason}: the Darwin private bind directory outlived its root`)
+      if (readdirSync(priv).length !== 0) throw new Error(`${reason}: the Darwin private bind directory is not empty`)
+      rmdirSync(priv)
     }
+    if (readdirSync(scope.root).length !== 0) throw new Error(`${reason}: the Darwin ACP root is not empty`)
+    rmdirSync(scope.root)
   }
   appendNote('acp-endpoint-reclaimed', {
     scopeId: scope.scopeId,
-    dev: scope.ownedEndpoint.dev,
-    ino: scope.ownedEndpoint.ino,
+    dev: scope.ownedEndpoint?.dev ?? null,
+    ino: scope.ownedEndpoint?.ino ?? null,
     reason,
   })
   writeReceipt({})
@@ -8615,8 +8655,23 @@ async function handleProbeAcpBoundBeforeReady(message) {
   if (!endpointFacts.isSocket) throw new Error(`${label}: the native endpoint is not bound`)
   captureAcpEndpointReservation(scopeId, endpoint, `${label}: pre-Ready boundary`)
   const registryPath = join(processScope.dir, 'instance.json')
+  const launchPath = join(processScope.dir, 'launch.json')
   if (acpPathFacts(registryPath).present) {
     throw new Error(`${label}: a pre-Ready generation already published the registry`)
+  }
+  if (acpPathFacts(launchPath).present) {
+    throw new Error(`${label}: a pre-Ready generation already published launch material`)
+  }
+  const autostart = (handle.records ?? []).find(record => record?.m4a0 === 'acp-autostart'
+    && record?.pid === handle.child.pid && record?.phase === 'pre-ready' && record?.status === 'enabled')
+  if (autostart === undefined) throw new Error(`${label}: the matching pre-ready acp-autostart record is missing`)
+  const rootFacts = acpPathFacts(acpScopeDirFor(scopeId))
+  const socketFacts = acpPathFacts(endpoint)
+  const privateBindPath = join(acpScopeDirFor(scopeId), '.acp-priv', 'acp.sock')
+  if (acpPathFacts(privateBindPath).present) throw new Error(`${label}: the private bind socket was not retired`)
+  const endpointBytes = Buffer.byteLength(endpoint, 'utf8')
+  if (process.platform === 'linux' && endpointBytes <= ACP_SUN_PATH_BYTES) {
+    throw new Error(`${label}: the Linux bound probe is not the long logical path`)
   }
   const barrier = handle.barriers?.bound
   if (typeof barrier !== 'string' || barrier === '') {
@@ -8635,7 +8690,15 @@ async function handleProbeAcpBoundBeforeReady(message) {
     pgid: hostPgid(handle),
     scopeId,
     endpoint,
+    endpointBytes,
     registryPath,
+    launchPath,
+    rootMode: rootFacts.mode,
+    rootUid: rootFacts.uid,
+    socketMode: socketFacts.mode,
+    socketUid: socketFacts.uid,
+    privateBindAbsent: true,
+    autostartPid: autostart.pid,
     barrier: basename(barrier),
     barrierPath: barrier,
     ready: false,
@@ -8657,14 +8720,14 @@ function assertAcpNormalTerminal(reason) {
     throw new Error(`${reason}: the ACP endpoint is still present after the Host terminal`)
   }
   if (process.platform !== 'darwin') return
-  const rootOwned = scope.rootBaseline.present === false || scope.rootCreatedByFixture === true
   const rootFacts = acpPathFacts(scope.root)
   if (!rootFacts.present) return
-  if (!rootOwned) {
-    throw new Error(`${reason}: the Darwin ACP root predates this Scene's reservation; refusing to reclaim it`)
+  if (scope.ownedRoot !== true || scope.ownedRootFacts === undefined) {
+    throw new Error(`${reason}: the Darwin ACP root has no captured creator identity`)
   }
-  if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700) {
-    throw new Error(`${reason}: the Darwin ACP root is not the owned 0700 directory`)
+  if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700
+    || rootFacts.dev !== scope.ownedRootFacts.dev || rootFacts.ino !== scope.ownedRootFacts.ino) {
+    throw new Error(`${reason}: the Darwin ACP root is not the captured owned 0700 directory`)
   }
   const priv = join(scope.root, '.acp-priv')
   const privFacts = acpPathFacts(priv)
@@ -8680,7 +8743,15 @@ function assertAcpNormalTerminal(reason) {
 }
 
 async function closeAcpCarriers(reason) {
-  const live = [...acpCarriers.values()].filter(carrier => carrier.terminalSettled !== true)
+  for (const pending of acpPendingConnects) {
+    if (pending.settled) continue
+    pending.settled = true
+    try { pending.socket.destroy() } catch { /* already gone */ }
+    pending.release()
+  }
+  acpPendingConnects.clear()
+  const allCarriers = [...acpCarriers.values()]
+  const live = allCarriers.filter(carrier => carrier.terminalSettled !== true)
   const failures = []
   for (const carrier of live) {
     carrier.closed = true
@@ -8708,11 +8779,16 @@ async function closeAcpCarriers(reason) {
         clearTimeout(timer)
       }
       if (!carrier.terminalSettled) throw new Error(`${carrier.label}: ACP carrier terminal remains unproven`)
-      if (carrier.kind === 'stdio') {
-        await assertHostGroupGone(carrier.helper, `${reason}: ACP stdio`)
-        carrier.helper.finished = true
-        syncQualificationHelpersReceipt()
-      }
+    } catch (error) {
+      failures.push(new Error(`${carrier.label}: ${boundedError(error)}`))
+    }
+  }
+  for (const carrier of allCarriers) {
+    if (carrier.kind !== 'stdio') continue
+    try {
+      await assertHostGroupGone(carrier.helper, `${reason}: ACP stdio group`)
+      carrier.helper.finished = true
+      syncQualificationHelpersReceipt()
     } catch (error) {
       failures.push(new Error(`${carrier.label}: ${boundedError(error)}`))
     }
@@ -17577,7 +17653,7 @@ const QUALIFICATION_SUCCESS_MODES = new Set([
   'peer-acp',
 ])
 
-async function validateQualificationClientTerminal(handle, exit) {
+async function validateQualificationClientTerminal(handle, exit, allowHostInducedFailure = false) {
   const label = `FINISH_ENTRY ${handle.label}`
   const ready = (handle.records ?? []).find(record => record?.m4a0 === 'ready')
   const failure = (handle.records ?? []).find(record => record?.m4a0 === 'failure')
@@ -17631,6 +17707,10 @@ async function validateQualificationClientTerminal(handle, exit) {
     return { outcome: 'normal-exit', readyEmitted: true, generationId: ready.generationId ?? null }
   }
   if (QUALIFICATION_SUCCESS_MODES.has(mode)) {
+    if (allowHostInducedFailure === true && mode === 'peer-acp'
+      && exit.code === 1 && exit.signal === null) {
+      return { outcome: 'host-induced-loss', readyEmitted: ready !== undefined, code: 1 }
+    }
     expect(exit.code === 0 && exit.signal === null, 'the live qualification Client did not exit 0 with no signal')
     expect(failure === undefined, 'the live qualification Client reported a failure record')
     if (mode === 'client-bootstrap-drift' || mode === 'refresh-unresponsive-once'
@@ -17762,7 +17842,7 @@ async function handleFinishEntry(message) {
   }
   const terminal = isHostEntry
     ? await validateHostAttemptTerminal(handle, exit)
-    : await validateQualificationClientTerminal(handle, exit)
+    : await validateQualificationClientTerminal(handle, exit, message.allowHostInducedFailure === true)
   if (handle === activeHost) activeHost = undefined
   if (isHostEntry && handle.readyRecord !== undefined && terminal.outcome === 'startup-refusal') {
     throw new Error('FINISH_ENTRY: a ready attempt cannot be accepted as a refusal')

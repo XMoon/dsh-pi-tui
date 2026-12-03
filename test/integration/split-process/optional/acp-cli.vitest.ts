@@ -190,6 +190,9 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(terminal.kind).toBe('exit')
     expect(terminal.code).toBe(4)
     expect(terminal.signal).toBeNull()
+    expect(terminal.facts?.wire.complete, 'the held disconnect drained complete stdout').toBe(true)
+    expect(terminal.facts?.wire.valid, 'the held disconnect stdout is complete NDJSON JSON-RPC').toBe(true)
+    expect(terminal.facts?.wire.frames, 'the held disconnect carried real ACP frames').toBeGreaterThan(0)
     expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
     expect(existsSync(enabledEndpoint.endpoint)).toBe(false)
 
