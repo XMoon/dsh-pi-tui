@@ -7272,6 +7272,67 @@ test('an archived row advertises Unarchive as its Enter verb and dispatches it o
   h.dispose()
 })
 
+test('a pending Unarchive refuses the Actions re-entry and keeps a busy page', async () => {
+  const calls: string[] = []
+  const pending: Array<(outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void> = []
+  const h = harness({
+    onCopySessionId: async () => true,
+    onUnarchiveSession: async (sessionId) => {
+      calls.push(sessionId)
+      return new Promise(resolve => { pending.push(resolve) })
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session', archive: 'archived' })],
+    archiveFilter: 'show',
+    workspace: {
+      revision: 5, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set([OTHER]), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(calls.length, 1, 'the archived primary dispatches once')
+  assert.deepEqual(h.resumes, [])
+
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Session Actions'), 'the pending primary does not suppress the Actions page')
+  h.vt.sendInput('\r')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 1, 'the Actions page cannot dispatch while the primary is pending')
+  assert.ok(h.view().includes('Session Actions'), 'the refused re-entry leaves the page unchanged')
+
+  pending[0]!({ kind: 'unarchived', notice: 'Session unarchived' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.raw().includes('Session unarchived'), 'the primary settlement is reported')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the settled page closes normally')
+
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(calls.length, 2, 'the settled Actions entry dispatches its own operation')
+  h.vt.sendInput('\x1b')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.view().includes('Session Actions'), 'Back/Esc cannot clear a busy page')
+  pending[1]!({ kind: 'unarchived', notice: 'Session unarchived' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the second settlement closes the page')
+  h.dispose()
+})
+
 test('an unprovable archive view never claims No archived sessions under Only', async () => {
   const h = harness()
   h.handle.setSnapshot(snapshot({

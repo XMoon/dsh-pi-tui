@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
 import {
   SESSION_ARCHIVED_NOTICE,
+  SESSION_ARCHIVE_BUSY_NOTICE,
   SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE,
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
   SESSION_ARCHIVE_STOP_REQUESTED_NOTICE,
@@ -289,6 +290,39 @@ test('unarchive requires a proven archived target and reports the unarchive noti
   const outcome = await h.owner.unarchive({ sessionId: TARGET, viewRevision: h.revision() })
   assert.deepEqual(outcome, { kind: 'unarchived', notice: SESSION_UNARCHIVED_NOTICE })
   assert.deepEqual(h.calls, [{ op: 'unarchive', sessionId: TARGET, stopActivity: false }])
+})
+
+test('one archive-family mutation in flight refuses every second entry and admits the next after settlement', async () => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const dispatches: string[] = []
+  const h = harness({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async () => {
+        dispatches.push('archive')
+        await gate
+        return { kind: 'archived', stopRequested: false }
+      },
+      unarchive: async () => {
+        dispatches.push('unarchive')
+        await gate
+        return { kind: 'unarchived' }
+      },
+    },
+  })
+  await h.publish([TARGET])
+  const target = { sessionId: TARGET, viewRevision: h.revision() }
+  const first = h.owner.unarchive(target)
+  assert.deepEqual(await h.owner.unarchive(target), { kind: 'busy', notice: SESSION_ARCHIVE_BUSY_NOTICE })
+  assert.deepEqual(await h.owner.archive(target), { kind: 'busy', notice: SESSION_ARCHIVE_BUSY_NOTICE },
+    'the primary and the menu share the SAME operation-lifetime admission')
+  assert.equal(dispatches.length, 1, 'only the first entry dispatched')
+  release()
+  assert.deepEqual(await first, { kind: 'unarchived', notice: SESSION_UNARCHIVED_NOTICE })
+  assert.deepEqual(await h.owner.unarchive(target), { kind: 'unarchived', notice: SESSION_UNARCHIVED_NOTICE },
+    'settlement releases the admission for a legal follow-up')
+  assert.equal(dispatches.length, 2)
 })
 
 test('refused and indeterminate settlements keep operation-scoped truthful notices', async () => {

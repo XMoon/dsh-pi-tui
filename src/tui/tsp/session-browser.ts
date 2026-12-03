@@ -157,9 +157,9 @@ interface SessionBrowserPanel {
   directoryPath: string
   directoryCursor: number
   directorySubmitting: boolean
-  /** The footer Unarchive dispatch latch: a second gesture while the first is
-   *  in flight would be a second mutation. */
-  unarchivePending: boolean
+  /** The footer Unarchive dispatch latch: the exact Session whose mutation is
+   *  in flight. A second gesture for that Session is a second mutation. */
+  unarchivePending: string | undefined
   actionsPage: ActionsPage | undefined
   viewPage: ViewPage | undefined
   confirmPage: ConfirmPage | undefined
@@ -455,7 +455,7 @@ function knownOnlyEmpty(panel: SessionBrowserPanel): boolean {
 function browsePrimary(panel: SessionBrowserPanel): FooterBase | undefined {
   if (knownOnlyEmpty(panel)) return undefined
   if (panel.page !== 'browse' || panel.directoryEntry) return undefined
-  if (panel.snapshot.resumePending || panel.unarchivePending) return undefined
+  if (panel.snapshot.resumePending || panel.unarchivePending !== undefined) return undefined
   const row = selectedSessionRow(panel)
   if (row !== undefined) {
     const archive = row.archive ?? 'current'
@@ -682,16 +682,25 @@ function folderTargetVisible(panel: SessionBrowserPanel, workspaceId: string | u
     && panel.snapshot.workspace.facts.some(fact => fact.workspaceId === workspaceId)
 }
 
+function capturedMenuTargetGone(panel: SessionBrowserPanel): boolean {
+  const target = panel.actionsPage?.target
+  if (target === undefined) return false
+  if (target.sessionId !== undefined) {
+    return !visibleRows(panel).some(row => row.id === target.sessionId)
+  }
+  if (target.folderWorkspaceId !== undefined) {
+    return !folderTargetVisible(panel, target.folderWorkspaceId)
+  }
+  return false
+}
+
 function normalize(panel: SessionBrowserPanel): void {
-  if (panel.page === 'actions'
-    && panel.actionsPage !== undefined
-    && panel.actionsPage.target.folderWorkspaceId !== undefined
-    && !folderTargetVisible(panel, panel.actionsPage.target.folderWorkspaceId)) {
-    // The captured Folder page is a snapshot of an earlier Browse corpus. If
-    // that exact target left the current visible corpus, retire the page to
-    // the existing Browse state with no retained target; never auto-retarget
-    // another Folder's secondary. An already-dispatched operation keeps its
-    // own settlement.
+  if (panel.page === 'actions' && capturedMenuTargetGone(panel)) {
+    // The captured page is a snapshot of an earlier Browse corpus. If its
+    // exact Session/Folder target left the current visible corpus, retire the
+    // page to the existing Browse state with no retained target; never
+    // auto-retarget another row whose Details/actions were not captured. An
+    // already-dispatched operation keeps its own settlement.
     panel.page = 'browse'
     panel.actionsPage = undefined
     panel.viewPage = undefined
@@ -1349,7 +1358,7 @@ export class TspSessionBrowser {
       directoryPath: request.initialDirectoryPath ?? '',
       directoryCursor: request.initialDirectoryPath?.length ?? 0,
       directorySubmitting: false,
-      unarchivePending: false,
+      unarchivePending: undefined,
       actionsPage: undefined,
       viewPage: undefined,
       confirmPage: undefined,
@@ -1506,6 +1515,9 @@ export class TspSessionBrowser {
   }
 
   private closeMenuPage(panel: SessionBrowserPanel): void {
+    // A running operation owns the page until its real settlement; Back/Esc
+    // must not clear the page and reopen the same write entry.
+    if (panel.actionsPage?.busy === true) return
     panel.page = 'browse'
     panel.actionsPage = undefined
     panel.viewPage = undefined
@@ -1570,6 +1582,7 @@ export class TspSessionBrowser {
       panel,
       outcome.kind === 'stale' ? 'Archive unavailable — view changed' : outcome.notice,
       outcome.kind === 'stale' || outcome.kind === 'refused' || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
+        || outcome.kind === 'busy'
         ? 'error'
         : 'info',
     )
@@ -1582,7 +1595,8 @@ export class TspSessionBrowser {
   }
 
   private runArchiveItem(panel: SessionBrowserPanel, page: ActionsPage, item: 'archive' | 'unarchive'): void {
-    if (page.busy || page.target.sessionId === undefined) return
+    if (page.busy || (panel.unarchivePending !== undefined && panel.unarchivePending === page.target.sessionId)
+      || page.target.sessionId === undefined) return
     const run = item === 'archive' ? panel.request.onArchiveSession : panel.request.onUnarchiveSession
     if (run === undefined) return
     page.busy = true
@@ -1628,24 +1642,24 @@ export class TspSessionBrowser {
    *  and no second dispatch while the first is in flight. */
   private runUnarchivePrimary(panel: SessionBrowserPanel): void {
     const row = selectedSessionRow(panel)
-    if (row === undefined || row.archive !== 'archived' || panel.unarchivePending) return
+    if (row === undefined || row.archive !== 'archived' || panel.unarchivePending !== undefined) return
     const run = panel.request.onUnarchiveSession
     if (run === undefined) return
     const viewRevision = panel.snapshot.workspace?.revision ?? 0
-    panel.unarchivePending = true
+    panel.unarchivePending = row.id
     this.change(panel)
     let pending: Promise<SessionArchiveActionOutcome>
     try {
       pending = run(row.id, viewRevision)
     } catch (error) {
-      panel.unarchivePending = false
+      panel.unarchivePending = undefined
       this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
       return
     }
     pending.then(
       (outcome) => {
         if (this.current() !== panel) return
-        panel.unarchivePending = false
+        panel.unarchivePending = undefined
         this.change(panel)
         this.notify(
           outcome.kind === 'stale'
@@ -1654,14 +1668,14 @@ export class TspSessionBrowser {
               ? 'Not archived · Session is still active'
               : outcome.notice,
           outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
-            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
+            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable' || outcome.kind === 'busy'
             ? 'error'
             : 'info',
         )
       },
       (error: unknown) => {
         if (this.current() !== panel) return
-        panel.unarchivePending = false
+        panel.unarchivePending = undefined
         this.change(panel)
         this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
       },
@@ -1694,7 +1708,7 @@ export class TspSessionBrowser {
             : outcome.notice
         this.finishMenuPage(panel, notice,
           outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
-            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable'
+            || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable' || outcome.kind === 'busy'
             ? 'error'
             : 'info')
       },

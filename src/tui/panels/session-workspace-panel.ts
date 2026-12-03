@@ -721,8 +721,8 @@ export class SessionWorkspacePanel implements Component {
    *  currentness fence: only the settle callback for THIS object may unlock
    *  New. A notice, timer or roster diff is never a settlement channel. */
   private newSessionPending: { readonly workspaceId: string } | undefined
-  /** SB-3: ONE explicit Unarchive dispatch is in flight for the painted row. */
-  private unarchivePending = false
+  /** SB-3: the exact Session whose explicit Unarchive dispatch is in flight. */
+  private unarchivePending: string | undefined
   private seedApplied = false
   private userEdited = false
   private applyingSeed = false
@@ -1646,7 +1646,7 @@ export class SessionWorkspacePanel implements Component {
 
   private runActionItem(item: SessionActionItem): void {
     const page = this.actionsPage
-    if (page === undefined || page.busy) return
+    if (page === undefined || page.busy || this.unarchivePending === page.sessionId) return
     if (!this.actionItems(page).includes(item)) return
     // Only a row the LAST frame really painted may commit.
     if (!this.lastPaintedActionItems.includes(item)) return
@@ -2238,27 +2238,27 @@ export class SessionWorkspacePanel implements Component {
    *  target + observation revision. A newer view makes the gesture stale before
    *  any write; the result is stated truthfully and the row is never opened. */
   private unarchiveSession(sessionId: string): void {
-    if (this.unarchivePending || this.disposed) return
+    if (this.unarchivePending !== undefined || this.disposed) return
     const fact = this.frameView().rowsById.get(sessionId)
     if (fact?.archive !== 'archived') return
     const painted = this.searchMode ? this.lastPaintedResultIds : this.lastPaintedBrowseIds
     if (!painted.includes(sessionId)) return
     const run = this.host.onUnarchiveSession
     if (run === undefined) return
-    this.unarchivePending = true
+    this.unarchivePending = sessionId
     this.host.requestRender()
     let pending: Promise<SessionArchiveActionOutcome>
     try {
       pending = run(sessionId, this.snapshot.workspace?.revision ?? 0)
     } catch (error) {
-      this.unarchivePending = false
+      this.unarchivePending = undefined
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
       this.host.requestRender()
       return
     }
     pending.then((outcome) => {
       if (this.disposed) return
-      this.unarchivePending = false
+      this.unarchivePending = undefined
       this.statusMessage = outcome.kind === 'stale'
         ? 'Archive unavailable — view changed'
         : outcome.kind === 'needs-confirmation'
@@ -2267,7 +2267,7 @@ export class SessionWorkspacePanel implements Component {
       this.host.requestRender()
     }, (error) => {
       if (this.disposed) return
-      this.unarchivePending = false
+      this.unarchivePending = undefined
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
       this.host.requestRender()
     })
@@ -2370,7 +2370,7 @@ export class SessionWorkspacePanel implements Component {
     // results use this same admission.
     const fact = this.frameView().rowsById.get(target)
     if (fact?.archive === 'archived') {
-      if (this.host.onUnarchiveSession !== undefined && !this.unarchivePending) {
+      if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
         this.unarchiveSession(target)
       } else if (this.host.onUnarchiveSession === undefined) {
         this.statusMessage = 'Session archived — resolve or unarchive'
@@ -4594,7 +4594,7 @@ export class SessionWorkspacePanel implements Component {
         if (this.selectedSearchSessionId === this.options.currentSessionId) {
           segments.push({ text: 'Return [Enter]', priority: 8, short: 'Return', action: 'open', ink: 'secondary', targetId: this.selectedSearchSessionId })
         } else if (resultArchive === 'archived') {
-          if (this.host.onUnarchiveSession !== undefined && !this.unarchivePending) {
+          if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
             segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId: this.selectedSearchSessionId })
           }
         } else if (resultArchive === 'current') {
@@ -4667,7 +4667,7 @@ export class SessionWorkspacePanel implements Component {
         } else if (archive === 'archived') {
           // The archived row's Enter verb is the explicit Unarchive, never a
           // painted Open that the admission would always refuse.
-          if (this.host.onUnarchiveSession !== undefined && !this.unarchivePending) {
+          if (this.host.onUnarchiveSession !== undefined && this.unarchivePending === undefined) {
             segments.push({ text: 'Unarchive [Enter]', priority: 8, short: 'Unarchive', action: 'unarchive', ink: 'primary', targetId })
           }
         } else if (archive === 'current') {
