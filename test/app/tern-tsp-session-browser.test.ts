@@ -2011,6 +2011,8 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
   assert.equal(String(pickerActionByBase(pane, 'actions', BROWSER)?.id), token,
     'the same-id refresh must not advance the native action revision')
 
+  const selectedBefore = props(pane).selected
+  const queryBefore = props(pane).query
   sendAction(pane, token, undefined, pickerId)
   await waitUntil('the painted native Actions action is admitted', () => props(pane).title === 'Session Actions')
   await chooseMenuItem(pane, 'Read-only Details [F2]')
@@ -2020,10 +2022,30 @@ test('TSP PR2: inspector-only data never invalidates a painted native action', a
     'Details reads the same source\'s newer cut')
   const body = detailBody(pane)
   assert.ok(body !== undefined, 'the Details body is really painted')
+  const back = (): WireNode | undefined => layerNodes(pane, BROWSER)
+    .find(node => node.k === 'row' && node.id.includes('session-browser-back-'))
+  const backId = back()?.id
+  assert.ok(backId !== undefined, 'the Details Back row is really painted')
+
+  // A same-id invalidation while the reading is OPEN refreshes the SAME
+  // reading in place: one trailing read, the newer cut on the same body/Back
+  // identity, and no second page or remount.
+  assert.ok(invalidate)
+  invalidate('changed')
+  await waitUntil('the open reading\'s trailing read is pending', () => reads === 3 && pending.length === 1)
+  pending.shift()!({ kind: 'ready', data: { ...data, asOfSeq: 3, stats: { ...data.stats!, turns: 3 } } })
+  await waitUntil('the open Details paints the newer cut', () => [...detailGroups(pane).values()]
+    .flat().find(([label]) => label === 'Turns')?.[1] === '3')
+  assert.equal(detailBody(pane)?.id, body.id, 'the open reading keeps the SAME body identity')
+  assert.equal(back()?.id, backId, 'the open reading keeps the SAME Back identity')
+
   pane.key('\u001b[B')
-  await waitUntil('the body scrolls its own id', () => scrollOps(pane).length > 0)
+  await waitUntil('the body scroll addresses the SAME body after the refresh', () =>
+    scrollOps(pane).at(-1)?.id === body.id)
   pane.key('\u001b')
   await waitUntil('Back returns to the same Picker', () => details(pane) === undefined && picker(pane) !== undefined)
+  assert.equal(props(pane).selected, selectedBefore, 'the selection survives the reading and its refresh')
+  assert.equal(props(pane).query, queryBefore, 'the query survives the reading and its refresh')
   assert.equal(m.resumeIntents.length, 0, 'the read-only Inspector never resumes')
 })
 

@@ -339,10 +339,10 @@ node --import tsx/esm --test --test-concurrency=1 \
   test/integration/tern-tsp-runner-interactive.test.ts \
   test/tui/sessions.test.ts
 node --import tsx/esm --test --test-name-pattern='^A-07' test/app/tern-tsp-live-mount.test.ts
-node scripts/tern-pane-drive.mjs scripts/tern-pane-session-browser-direct.mjs
 ```
 
 The unit/integration lanes cover command admission, the read owner, native wire,
-Direct lifecycle and command-owner controls. The `direct` flow uses the real Tern
-client and production Direct composition to exercise the business switch and
-authoritative reread. It is headless, not physical GUI acceptance.
+Direct lifecycle and command-owner controls. Real-client Browser geometry,
+pointer/keyboard and reconnect evidence is an on-demand run: use the retained
+generic Pane driver with a temporary flow and record it as `REAL_TERN_HEADLESS`,
+not as physical-GUI acceptance.
