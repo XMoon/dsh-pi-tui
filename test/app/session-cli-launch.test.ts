@@ -324,6 +324,8 @@ test('-c fails closed with one notice when the Host Workspace authority refuses 
     pinnedSessionIds: [],
     archiveSession: async () => {},
     unarchiveSession: async () => {},
+    pinSession: async () => {},
+    unpinSession: async () => {},
   }
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', 's-anywhere', 4_000)],

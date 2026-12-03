@@ -742,6 +742,159 @@ test('paints a real running subagent as a parent Working count without a child r
   }
 })
 
+test('pins a sibling through the real Actions page, reads it back across Clients and a Host restart, and archive removes it', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    let host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-pin-a', ...clientDirectories(scene, 'workspace-pin-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'pin A own Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'pin A seed')
+    const clientB = await scene.startClient({ label: 'workspace-pin-b', ...clientDirectories(scene, 'workspace-pin-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'pin B sibling Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'pin B seed')
+    const durableYBefore = durableEvents(scene, sessionY)
+    const durableXBefore = durableEvents(scene, sessionX)
+    const inventoryBefore = new Set(await scene.sessionIds())
+    const hostBefore = await hostIdentity(scene, host)
+
+    // A pins the sibling X from the REAL Browser Actions page (Copy -> Archive
+    // -> Pin is the frozen order; two Downs reach the explicit verb).
+    await openWorkspace(clientA, 'A opens the Workspace to pin the sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the sibling to pin')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A pin Actions page', 30_000)
+    const pinRow = await waitFramePredicate(clientA, frame => frame.includes('Pin session [P]'),
+      'the Pin verb is painted', 30_000)
+    expect(pinRow).toContain('Pin session [P]')
+    expect(pinRow).not.toContain('Unpin session [P]')
+    await clientA.press('Down')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    const pinnedFrame = await waitFrame(clientA, 'Session pinned', 'the Host pin ACK reached A', 60_000)
+    // The ACK is not the only fact: the SAME accepted root follow paints the row
+    // with its atomic chip in the already-open Browser.
+    await waitFramePredicate(clientA, frame => frame.includes('[pinned]') && frame.includes(shortSessionId(sessionX)),
+      'A paints the accepted pinned row without reopening the Browser', 60_000)
+    expect(pinnedFrame).toContain('Sessions ·')
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'pin switched A').toBe(sessionY)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'pin switched B or stopped it').toBe(sessionX)
+    expect(durableEvents(scene, sessionY), 'A pin mutated A history').toEqual(durableYBefore)
+    expect(durableEvents(scene, sessionX), 'A pin mutated B history').toEqual(durableXBefore)
+    expect(new Set(await scene.sessionIds()), 'pin created or removed a Session').toEqual(inventoryBefore)
+    await expectHostIdentityKept(scene, host, hostBefore, 'sibling pin')
+
+    // B independently opens its own Browser and reads the Host-owned pin back.
+    await openWorkspace(clientB, 'B opens its own Workspace after the sibling pin')
+    await focusSearchResult(clientB, sessionX, 'B selects its own pinned Session')
+    await waitFramePredicate(clientB, frame => frame.includes('[pinned]') && frame.includes(shortSessionId(sessionX)),
+      'B independently reads the Host-owned pinned fact', 60_000)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'B read-only observation switched its Session').toBe(sessionX)
+
+    // B unpins the SAME Session from its own explicit Actions page.
+    await clientB.press('F3')
+    await waitFrame(clientB, 'Session Actions', 'B pin Actions page', 30_000)
+    await waitFrame(clientB, 'Unpin session [P]', 'B is offered exactly Unpin', 30_000)
+    await clientB.press('Down')
+    await clientB.press('Down')
+    await clientB.press('Enter')
+    await waitFrame(clientB, 'Session unpinned', 'the Host unpin ACK reached B', 60_000)
+    // A observes the SAME accepted root follow without closing/reopening.
+    await waitFramePredicate(clientA, frame => frame.includes(shortSessionId(sessionX))
+      && !frame.includes('[pinned]'),
+    'A observes B\'s unpin readback without reopening', 60_000)
+
+    // A re-pins the sibling; the fact must survive a real Host process restart
+    // on the SAME HOME and be read by a FRESH Client, not a cached Browser.
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A reopens the pin Actions page', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session pinned', 'the durable re-pin ACK', 60_000)
+    await waitFramePredicate(clientA, frame => frame.includes('[pinned]') && frame.includes(shortSessionId(sessionX)),
+      'A paints the re-pinned row', 60_000)
+    const hostBeforeRestart = await hostIdentity(scene, host)
+
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before the restart')
+    await exitClientNormally(clientA, 'workspace pin A')
+    for (let step = 0; step < 3 && (await clientB.text()).includes('Sessions ·'); step += 1) {
+      await clientB.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientB, 'Sessions ·', 'B closes the Workspace before the restart')
+    await exitClientNormally(clientB, 'workspace pin B')
+    await scene.stopHost(host)
+    host = await scene.startHost({ scenario: 'question' })
+    const hostAfterRestart = await hostIdentity(scene, host)
+    expect(hostAfterRestart.instanceId, 'the restart reused the Host instance').not.toBe(hostBeforeRestart.instanceId)
+
+    const clientC = await scene.startClient({ label: 'workspace-pin-c', ...clientDirectories(scene, 'workspace-pin-c') })
+    const sessionC = await openEmptySession(scene, clientC, 'pin C fresh Client Session')
+    const inventoryAfterRestart = new Set(await scene.sessionIds())
+    await openWorkspace(clientC, 'the fresh Client opens the Workspace after the restart')
+    await waitFramePredicate(clientC, frame => {
+      const lines = frame.split('\n')
+      const bLine = lines.find(line => line.includes('pin B seed-c1-nonblank-seed'))
+      const aLine = lines.find(line => line.includes('pin A seed-c1-nonblank-seed'))
+      return bLine !== undefined && bLine.includes('[pinned]')
+        && aLine !== undefined && lines.indexOf(bLine) < lines.indexOf(aLine)
+    }, 'the fresh Client reads the durable pinned row leading its group', 60_000)
+
+    // Archive removes the pin and Unarchive never restores it, all through the
+    // SAME real Browser on the fresh Client.
+    await focusSearchResult(clientC, sessionX, 'C selects the pinned sibling to archive')
+    await clientC.press('F3')
+    await waitFrame(clientC, 'Session Actions', 'C opens the pinned Actions page', 30_000)
+    await clientC.press('Down')
+    await clientC.press('Enter')
+    await waitFrame(clientC, 'Session archived', 'the Host archive removes the pin durably', 60_000)
+    const hidden = await clientC.text()
+    expect(sessionRow(hidden, sessionX), 'the archived sibling stayed visible under Hide').toBeUndefined()
+    await clientC.press('F4')
+    await waitFrame(clientC, 'View Options', 'C opens the archived-only View', 30_000)
+    await clientC.press('Down')
+    await clientC.press('Down')
+    await clientC.press('Enter')
+    await waitFramePredicate(clientC, frame => frame.includes('Archived only') && frame.includes('Archived ·'),
+      'Only paints the archived sibling', 60_000)
+    expect(await clientC.text()).toContain('Unarchive [Enter]')
+    await clientC.press('Enter')
+    await waitFrame(clientC, 'Session unarchived', 'the real Unarchive succeeds', 60_000)
+    // Return to the default Hide filter; B is now visible again but carries no
+    // pin marker, proving Unarchive never repins.
+    await clientC.press('F4')
+    await waitFrame(clientC, 'View Options', 'C reopens View to restore Hide', 30_000)
+    await clientC.press('Up')
+    await clientC.press('Up')
+    await clientC.press('Enter')
+    await waitFramePredicate(clientC, frame => frame.includes('pin B seed-c1-nonblank-seed')
+      && !frame.includes('[pinned]'),
+    'Unarchive restores the row without restoring the archived pin', 60_000)
+    expect(durableEvents(scene, sessionX), 'archive/unarchive + pin rounds mutated B history').toEqual(durableXBefore)
+    expect(durableEvents(scene, sessionY), 'the whole pin round trip mutated A history').toEqual(durableYBefore)
+    expect(new Set(await scene.sessionIds()), 'the pin round trip created/removed a Session').toEqual(inventoryAfterRestart)
+    expect(lastSurfaceStatus(clientC)?.openSessionId, 'the pin round trip switched the fresh Client').toBe(sessionC)
+
+    for (let step = 0; step < 3 && (await clientC.text()).includes('Sessions ·'); step += 1) {
+      await clientC.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientC, 'Sessions ·', 'C closes the Workspace before exit')
+    await exitClientNormally(clientC, 'workspace pin C')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace pin')
+  }
+})
+
 test('archives a sibling Session through the real Actions page, shows it only under Only, and unarchives it', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown

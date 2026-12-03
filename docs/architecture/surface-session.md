@@ -429,7 +429,16 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   copyable and searchable, but never Open/Resume/Return, Rename, Fork or prompt;
   `Unarchive` is its only recovery action and never restores the pin or replays
   an earlier intent. `F3` opens the same-lease Actions page for the painted
-  selected Session row (`Copy Session ID` plus `Archive session` or `Unarchive`);
+  selected Session row (`Copy Session ID`, then `Archive session`/`Unarchive`
+  when legal, then one `Pin session`/`Unpin session` verb or none); a pin is the
+  Host registry-global durable pin set, not a second local store. Pin/Unpin
+  never opens, resumes, stops, retains or writes the Session; a known pinned row
+  leads its existing Workspace group in official MRU order, keeps its real
+  Activity/status and current marker, and stays visible without consuming the
+  ordinary quiet-history quota. Unknown pin facts offer no verb, archived rows
+  offer neither, archive removes a pin and unarchive never restores it. The
+  plain `p` shortcut commits the same painted verb only while the Actions page
+  owns input; Browse/Search editor text keeps `p` as text.
   `F4` opens the same-lease Archived-sessions view (Hide/Show/Only) and a
   selection applies immediately with no Host write. Archive first performs a
   normal write; only the Host's typed active refusal offers the explicit

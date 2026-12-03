@@ -323,6 +323,11 @@ export interface SessionBrowserPanelRequest {
   readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
   /** SB-3: restore one proven archived Session. */
   readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-4A: pin/unpin one painted Session through the ONE root action owner.
+   *  Absent = this composition cannot prove the metadata capability, so no pin
+   *  verb is painted. */
+  readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
   /** SB-3: copy the complete canonical Session id through the ONE shared
    *  client clipboard policy; `true` only when that policy delivered. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>

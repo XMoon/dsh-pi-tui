@@ -62,6 +62,11 @@ export type SessionWorkspaceMembership =
   | { readonly kind: 'ambiguous'; readonly workspaceIds: readonly string[] }
   | { readonly kind: 'assigned'; readonly workspaceIds: readonly string[] }
 
+/** One row's truthful pinned fact. `unknown` is never `unpinned`: it asserts
+ *  nothing and admits no pin action. A known archived row is `unknown` here
+ *  because archive takes precedence over any stale pin frame. */
+export type SessionWorkspacePin = 'pinned' | 'unpinned' | 'unknown'
+
 /** One classified roster row. */
 export interface SessionWorkspaceRowFact {
   readonly sessionId: string
@@ -84,6 +89,8 @@ export interface SessionWorkspaceRowFact {
   readonly membership: SessionWorkspaceMembership
   /** SB-3: the row's archive posture and its action availability. */
   readonly archive: SessionBrowserArchiveFact
+  /** SB-4A: the row's proven pin posture under the SAME accepted snapshot. */
+  readonly pin: SessionWorkspacePin
   readonly openable: boolean
   readonly unarchivable: boolean
 }
@@ -225,6 +232,10 @@ export interface SessionWorkspaceViewInput {
   readonly status?: ReadonlyMap<string, SessionBrowserStatusRow>
   /** The official Workspace facts in `follow` order. */
   readonly workspaces: readonly SessionWorkspaceFact[]
+  /** The complete registry-global pin set of the SAME accepted snapshot,
+   *  most recently pinned first. A proven baseline requires this list; the
+   *  caller never substitutes "no facts" for the known empty set. */
+  readonly pinnedSessionIds: readonly string[]
   /** Whether this open received a valid official Workspace baseline. */
   readonly workspaceBaselineProven: boolean
   readonly scope: SessionWorkspaceScope
@@ -281,7 +292,8 @@ export function visibleWorkspaceBrowserRows(
     const unread = facts.filter(fact => fact.priority === 'unread').length
     const current = group.workspaceId === model.currentWorkspaceId
     const next = group.workspaceId === model.nextCreateWorkspaceId
-    const defaultExpanded = current || next || needs + working + unread > 0
+    const hasPinned = facts.some(fact => fact.pin === 'pinned')
+    const defaultExpanded = current || next || hasPinned || needs + working + unread > 0
     const expanded = display.expanded.get(group.workspaceId) ?? defaultExpanded
     const groupRows: WorkspaceBrowserRow[] = []
     rows.push({
@@ -300,11 +312,18 @@ export function visibleWorkspaceBrowserRows(
     })
     if (!expanded) continue
     const activeIds = facts.filter(fact => fact.priority !== 'recent').map(fact => fact.sessionId)
-    const recentIds = facts.filter(fact => fact.priority === 'recent').map(fact => fact.sessionId)
+    // A known pin is ALWAYS visible and never consumes the ordinary quiet
+    // history quota; `Show more` counts only unpinned ordinary history.
+    const pinnedRecentIds = facts
+      .filter(fact => fact.priority === 'recent' && fact.pin === 'pinned')
+      .map(fact => fact.sessionId)
+    const recentIds = facts
+      .filter(fact => fact.priority === 'recent' && fact.pin !== 'pinned')
+      .map(fact => fact.sessionId)
     const defaultLimit = group.workspaceId === model.currentWorkspaceId || group.workspaceId === model.nextCreateWorkspaceId ? 8 : 0
     const limit = display.historyLimit.get(group.workspaceId) ?? defaultLimit
     const visibleRecent = recentIds.slice(0, limit)
-    const visible = new Set([...activeIds, ...visibleRecent])
+    const visible = new Set([...activeIds, ...pinnedRecentIds, ...visibleRecent])
     if (selectedSessionId !== undefined && group.ids.includes(selectedSessionId)) visible.add(selectedSessionId)
     if (currentSessionId !== undefined && group.ids.includes(currentSessionId)) visible.add(currentSessionId)
     for (const sessionId of group.ids) {
@@ -379,6 +398,22 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
   roster.forEach((row, index) => { rosterIndex.set(row.id, index) })
   const priorIndex = new Map<string, number>()
   input.priorIdOrder?.forEach((id, index) => { priorIndex.set(id, index) })
+  // The ONE ordered official pin set this frame proves. It is built once and
+  // answers only "where does this pinned row lead"; an absent/unproven set
+  // never becomes "nothing is pinned".
+  const pinRank = new Map<string, number>()
+  if (input.workspaceBaselineProven) {
+    input.pinnedSessionIds.forEach((sessionId, index) => {
+      if (!pinRank.has(sessionId)) pinRank.set(sessionId, index)
+    })
+  }
+  const pinOf = (row: SessionBrowserRow): SessionWorkspacePin => {
+    // Archive wins over a stale pin frame: a known archived row paints no pin
+    // marker and offers no pin verb.
+    if ((row.archive ?? 'current') !== 'current' || !input.workspaceBaselineProven) return 'unknown'
+    const rank = pinRank.get(row.id)
+    return rank === undefined ? 'unpinned' : 'pinned'
+  }
 
   const rowsById = new Map<string, SessionWorkspaceRowFact>()
   const classified: SessionWorkspaceRowFact[] = []
@@ -413,6 +448,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       source: classification.source,
       membership: workspaceMembershipOf(input.workspaces, row.id, input.workspaceBaselineProven),
       archive: classification.archive,
+      pin: pinOf(row),
       openable: classification.openable,
       unarchivable: classification.unarchivable,
     }
@@ -422,6 +458,16 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
 
   const updatedAt = new Map(roster.map(row => [row.id, row.updatedAt] as const))
   const orderOf = (left: SessionWorkspaceRowFact, right: SessionWorkspaceRowFact): number => {
+    // The accepted official pin section leads each group in its own MRU order,
+    // independent of Activity/time. Only a PROVEN pin/ordinary fact is ranked;
+    // `unknown` never outranks a real row.
+    const leftRank = left.pin === 'pinned' ? pinRank.get(left.sessionId) : undefined
+    const rightRank = right.pin === 'pinned' ? pinRank.get(right.sessionId) : undefined
+    if (leftRank !== undefined || rightRank !== undefined) {
+      if (leftRank === undefined) return 1
+      if (rightRank === undefined) return -1
+      if (leftRank !== rightRank) return leftRank - rightRank
+    }
     const priority = ['needs', 'working', 'unread', 'recent'] as const
     const byPriority = priority.indexOf(left.priority) - priority.indexOf(right.priority)
     if (byPriority !== 0) return byPriority

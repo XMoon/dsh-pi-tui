@@ -238,6 +238,9 @@ export interface SessionBrowserReadOwnerOptions {
   readonly archiveCurrentSupported?: boolean
   readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** SB-4A: the SAME root action owner's pin/unpin verbs, forwarded verbatim. */
+  readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
@@ -1523,6 +1526,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
           ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
           ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
+          ...(options.onPinSession === undefined ? {} : { onPinSession: options.onPinSession }),
+          ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
           ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
           ...(options.sessionBrowserView === undefined
             ? {}

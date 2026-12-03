@@ -1,14 +1,13 @@
 /**
- * The Direct Workspace archive mutation adapter (SB-3).
+ * The Direct Workspace metadata mutation adapter (SB-3 archive, SB-4A pin).
  *
- * It calls the official in-process `ctx.workspaceRegistry.archiveSession` /
- * `unarchiveSession` and detaches their outcome. The registry serializes its
- * operations, so:
+ * It calls the official in-process `ctx.workspaceRegistry` metadata writes and
+ * detaches their outcome. The registry serializes its operations, so:
  *
  * - a typed `WorkspaceActiveSessionError` is a proven refusal that wrote
  *   nothing, and its official `activity` is preserved verbatim;
- * - a typed `WorkspaceUnknownSessionError` is a proven `session/not-found`
- *   refusal;
+ * - typed `WorkspaceUnknownSessionError` / `WorkspaceArchivedSessionPinError`
+ *   are proven refusals that wrote nothing;
  * - any other failure happened AFTER the call was enqueued, so the durable
  *   result is unprovable and the outcome is `indeterminate` (never retried).
  *
@@ -24,6 +23,7 @@ import type {
   SessionArchiveMutationPort,
   SessionArchiveMutationResult,
   SessionArchiveOptions,
+  SessionPinMutationResult,
 } from '../session-archive-mutation-port.ts'
 
 /** The minimal Host context surface this adapter needs (structural). */
@@ -35,6 +35,8 @@ export interface DirectArchiveMutationContextLike {
 export interface DirectWorkspaceArchiveRegistryLike {
   archiveSession(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   unarchiveSession(sessionId: string): Promise<void>
+  pinSession(sessionId: string): Promise<void>
+  unpinSession(sessionId: string): Promise<void>
 }
 
 const WORKSPACE_REGISTRY = 'workspaceRegistry'
@@ -58,6 +60,22 @@ function archiveFailureOf(error: unknown): SessionArchiveMutationResult {
     }
     if (name === 'WorkspaceUnknownSessionError') {
       return { kind: 'refused', code: 'session/not-found', message: safeErrorMessage(error) }
+    }
+  }
+  return { kind: 'indeterminate', message: safeErrorMessage(error) }
+}
+
+/** Classify one pin/unpin rejection. The archived refusal is the official
+ *  request rejection the Remote controller exposes as `gateway/bad-request`;
+ *  this adapter keeps that SAME code instead of inventing a pin-only error. */
+function pinFailureOf(error: unknown): SessionPinMutationResult {
+  if (typeof error === 'object' && error !== null) {
+    const name = (error as { readonly name?: unknown }).name
+    if (name === 'WorkspaceUnknownSessionError') {
+      return { kind: 'refused', code: 'session/not-found', message: safeErrorMessage(error) }
+    }
+    if (name === 'WorkspaceArchivedSessionPinError') {
+      return { kind: 'refused', code: 'gateway/bad-request', message: safeErrorMessage(error) }
     }
   }
   return { kind: 'indeterminate', message: safeErrorMessage(error) }
@@ -100,6 +118,32 @@ export class DirectSessionArchiveMutation implements SessionArchiveMutationPort 
       return { kind: 'unarchived' }
     } catch (error) {
       return archiveFailureOf(error)
+    }
+  }
+
+  async pin(sessionId: string): Promise<SessionPinMutationResult> {
+    const registry = directArchiveRegistry(this.ctx)
+    if (registry === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host Workspace registry is unavailable' }
+    }
+    try {
+      await registry.pinSession(sessionId)
+      return { kind: 'pinned' }
+    } catch (error) {
+      return pinFailureOf(error)
+    }
+  }
+
+  async unpin(sessionId: string): Promise<SessionPinMutationResult> {
+    const registry = directArchiveRegistry(this.ctx)
+    if (registry === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host Workspace registry is unavailable' }
+    }
+    try {
+      await registry.unpinSession(sessionId)
+      return { kind: 'unpinned' }
+    } catch (error) {
+      return pinFailureOf(error)
     }
   }
 }

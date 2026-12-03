@@ -377,6 +377,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
           onUnarchiveSession: (sessionId: string, viewRevision: number) =>
             runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+          onPinSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.pin({ sessionId, viewRevision }),
+          onUnpinSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
         }),
         onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
         ...(runner.sessionBrowserView === undefined ? {} : {
@@ -487,6 +491,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
         onUnarchiveSession: (sessionId: string, viewRevision: number) =>
           runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+        onPinSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.pin({ sessionId, viewRevision }),
+        onUnpinSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
       }),
       onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
       sessionBrowserStatus: runner.sessionBrowserStatus,

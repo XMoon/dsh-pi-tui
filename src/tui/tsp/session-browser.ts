@@ -24,6 +24,7 @@ import {
   buildSessionWorkspaceView,
   visibleWorkspaceBrowserRows,
   workspaceRowStatusLabel,
+  type SessionWorkspacePin,
   type SessionWorkspaceRowFact,
   type WorkspaceBrowserRow,
 } from '../presentation/session-workspace-view.ts'
@@ -67,16 +68,18 @@ type FooterBase =
 
 /** The same-layer Actions menu items. Only navigation/read-only items may be
  *  opened by a row activation; every operation needs the explicit `Select`. */
-type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
+type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
 const NAVIGATION_MENU_ITEMS: ReadonlySet<ActionMenuItem> = new Set<ActionMenuItem>(['details', 'view', 'add-directory'])
 
 /** The exact painted row an Actions page was opened for. `viewRevision` is the
  *  SAME `snapshot.workspace.revision` the PiTUI panel captures: a newer accepted
- *  view makes the gesture stale before any dispatch. */
+ *  view makes the gesture stale before any dispatch. `pin` is the SAME proven
+ *  pin fact the row painted; an unknown fact offers no pin verb. */
 interface SessionMenuTarget {
   readonly sessionId?: string
   readonly title?: string
   readonly archive: SessionBrowserArchiveFact
+  readonly pin: SessionWorkspacePin
   readonly folderWorkspaceId?: string
   readonly viewRevision: number
 }
@@ -86,6 +89,8 @@ interface ActionsPage {
   readonly items: readonly ActionMenuItem[]
   index: number
   busy: boolean
+  /** The ONE verb whose real request is in flight (busy presentation only). */
+  pending: ActionMenuItem | undefined
 }
 
 interface ViewPage {
@@ -233,6 +238,7 @@ function workspaceModel(panel: SessionBrowserPanel) {
     answerEligibility: snapshot.answerEligibility,
     status: panel.snapshot.status?.rows,
     workspaces: snapshot.facts,
+    pinnedSessionIds: snapshot.pinnedSessionIds,
     workspaceBaselineProven: snapshot.baselineProven,
     scope: { kind: 'all' },
     currentSessionId: panel.request.subject.currentSessionId,
@@ -262,8 +268,17 @@ function priorityWorkspaceId(panel: SessionBrowserPanel): string | undefined {
 
 function defaultWorkspaceExpanded(panel: SessionBrowserPanel, workspaceId: string): boolean {
   if (workspaceId === priorityWorkspaceId(panel)) return true
-  const group = workspaceGroups(panel).find(candidate => candidate.workspaceId === workspaceId)
-  return (group?.needs ?? 0) + (group?.working ?? 0) + (group?.unread ?? 0) > 0
+  const model = workspaceModel(panel)
+  if (model === undefined) return false
+  const group = model.groups.find(candidate => candidate.workspaceId === workspaceId)
+  if (group === undefined) return false
+  // SB-4A: a legal pinned row makes its Folder default-open exactly like the
+  // shared projection's own condition; explicit collapse still wins.
+  if (group.ids.some(id => model.rowsById.get(id)?.pin === 'pinned')) return true
+  return group.ids.some((id) => {
+    const priority = model.rowsById.get(id)?.priority
+    return priority === 'needs' || priority === 'working' || priority === 'unread'
+  })
 }
 
 function browseRows(panel: SessionBrowserPanel): readonly { readonly row: SessionBrowserRow; readonly depth: number }[] {
@@ -540,6 +555,14 @@ function stepFooterFocus(panel: SessionBrowserPanel, delta: -1 | 1): void {
   panel.footerFocus = actions[(at + delta + actions.length) % actions.length]!.base
 }
 
+/** Whether this row's accepted snapshot proves pinned/unpinned. Archive wins
+ *  over a stale pin frame: a known archived row proves neither. */
+function pinFactOf(panel: SessionBrowserPanel, row: SessionBrowserRow): SessionWorkspacePin {
+  const workspace = panel.snapshot.workspace
+  if (workspace === undefined || !workspace.baselineProven || (row.archive ?? 'current') !== 'current') return 'unknown'
+  return workspace.pinnedSessionIds.includes(row.id) ? 'pinned' : 'unpinned'
+}
+
 /** The exact painted target of one Actions page. It uses the SAME typed
  *  selection the resume/details admission uses and the SAME view revision the
  *  PiTUI panel captures, never a live re-read. */
@@ -551,6 +574,7 @@ function captureMenuTarget(panel: SessionBrowserPanel): SessionMenuTarget {
     : undefined
   return {
     archive: row?.archive ?? 'current',
+    pin: row === undefined ? 'unknown' : pinFactOf(panel, row),
     ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row) }),
     ...(folderId === undefined ? {} : { folderWorkspaceId: folderId }),
     viewRevision: panel.snapshot.workspace?.revision ?? 0,
@@ -565,11 +589,16 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
     if (panel.request.onCopySessionId !== undefined) items.push('copy')
     if (target.archive === 'archived') {
       if (panel.request.onUnarchiveSession !== undefined) items.push('unarchive')
-    } else if (target.archive === 'current' && panel.request.onArchiveSession !== undefined
-      && (panel.request.archiveCurrentSupported !== false
-        || target.sessionId !== panel.request.subject.currentSessionId)) {
-      // An unprovable archive fact offers neither write: only Details/Copy.
-      items.push('archive')
+    } else if (target.archive === 'current') {
+      if (panel.request.onArchiveSession !== undefined
+        && (panel.request.archiveCurrentSupported !== false
+          || target.sessionId !== panel.request.subject.currentSessionId)) {
+        items.push('archive')
+      }
+      // SB-4A: exactly ONE verb, chosen by the SAME proven pin fact the row
+      // painted. An unknown fact offers neither.
+      if (target.pin === 'unpinned' && panel.request.onPinSession !== undefined) items.push('pin')
+      else if (target.pin === 'pinned' && panel.request.onUnpinSession !== undefined) items.push('unpin')
     }
   } else if (target.folderWorkspaceId !== undefined) {
     // The applicable Folder secondary: the legal action that is NOT the ONE
@@ -594,6 +623,8 @@ function actionMenuItemLabel(item: ActionMenuItem): string {
     case 'copy': return 'Copy Session ID'
     case 'archive': return 'Archive session'
     case 'unarchive': return 'Unarchive'
+    case 'pin': return 'Pin session [P]'
+    case 'unpin': return 'Unpin session [P]'
     case 'use-directory': return 'Use directory'
     case 'new-session': return 'New session'
     case 'view': return `View Options [${SESSION_WORKSPACE_CHORDS.view.label}]`
@@ -692,9 +723,34 @@ function archiveOutcomeNotice(outcome: SessionArchiveActionOutcome): string {
   return outcome.notice
 }
 
+/** The ONE truthful status of a settled Actions verb. A stale view is never
+ *  reported with another verb's wording. */
+function menuOutcomeNotice(outcome: SessionArchiveActionOutcome, item: ActionMenuItem): string {
+  if (outcome.kind === 'stale') {
+    return item === 'pin' ? 'Pin unavailable — view changed'
+      : item === 'unpin' ? 'Unpin unavailable — view changed'
+        : 'Archive unavailable — view changed'
+  }
+  if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
+  return outcome.notice
+}
+
 function archiveOutcomeIsError(outcome: SessionArchiveActionOutcome): boolean {
   return outcome.kind === 'stale' || outcome.kind === 'needs-confirmation' || outcome.kind === 'refused'
     || outcome.kind === 'indeterminate' || outcome.kind === 'unavailable' || outcome.kind === 'busy'
+}
+
+/** The busy row of the in-flight Actions verb, so a pin never claims it is
+ *  archiving. */
+function actionPendingLabel(page: ActionsPage): string {
+  switch (page.pending) {
+    case 'copy': return 'Copying…'
+    case 'archive': return 'Archiving…'
+    case 'unarchive': return 'Unarchiving…'
+    case 'pin': return 'Pinning…'
+    case 'unpin': return 'Unpinning…'
+    default: return page.target.archive === 'archived' ? 'Unarchiving…' : 'Archiving…'
+  }
 }
 
 function capturedMenuTargetGone(panel: SessionBrowserPanel): boolean {
@@ -821,6 +877,9 @@ function rowItem(
   ].filter((part): part is string => part !== undefined).map(sanitizeTerminalText).join(' · ')
   const badges: NonNullable<PickerItem['badges']>[number][] = []
   if (row.parentSession !== undefined) badges.push({ text: 'Fork', tone: 'muted' })
+  // SB-4A: the explicit native pinned fact. The row label stays title-first and
+  // the complete real Activity/status fact stays in its own detail slot.
+  if (fact?.pin === 'pinned') badges.push({ text: 'Pinned', tone: 'muted' })
   if (result !== undefined) badges.push({
     text: sanitizeTerminalText(result.source),
     tone: result.source === 'Content' ? 'info' : 'muted',
@@ -1088,7 +1147,11 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
         ? 'Archive this Session; history is retained. Active work asks for Stop & Archive first.'
         : item === 'unarchive'
           ? 'Restore this Session to ordinary Browse. The old pin is not restored.'
-          : item === 'view'
+          : item === 'pin'
+            ? 'Pin this Session ahead of its ordinary Workspace order. Its history and activity are unchanged.'
+            : item === 'unpin'
+              ? 'Return this Session to its ordinary Workspace order. The Session itself is unchanged.'
+              : item === 'view'
             ? 'Archived sessions Hide / Show / Only. Applies locally and returns to Browse.'
             : item === 'add-directory'
               ? 'Open the Host absolute-path directory chooser.'
@@ -1121,7 +1184,7 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
     noun: 'actions',
     focus: panel.zone === 'list' ? 'list' : undefined,
     state: 'ready',
-    ...(page.busy ? { message: target.archive === 'archived' ? 'Unarchiving…' : 'Archiving…' } : {}),
+    ...(page.busy ? { message: actionPendingLabel(page) } : {}),
     empty: 'No action is available for this selection.',
     total: rows.length,
     items: rows,
@@ -1513,7 +1576,7 @@ export class TspSessionBrowser {
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) return
-    panel.actionsPage = { target, items, index: 0, busy: false }
+    panel.actionsPage = { target, items, index: 0, busy: false, pending: undefined }
     panel.page = 'actions'
     panel.pageVisit += 1
     panel.zone = 'list'
@@ -1590,22 +1653,28 @@ export class TspSessionBrowser {
     if (notice !== undefined) this.notify(notice, kind)
   }
 
-  private settleArchiveOutcome(panel: SessionBrowserPanel, page: ActionsPage, outcome: SessionArchiveActionOutcome): void {
+  private settleArchiveOutcome(
+    panel: SessionBrowserPanel,
+    page: ActionsPage,
+    outcome: SessionArchiveActionOutcome,
+    item: ActionMenuItem,
+  ): void {
     if (this.current() !== panel) return
     if (panel.actionsPage !== page) {
       // The accepted roster retired this page while the mutation was in flight.
       // The operation still owns its ONE terminal result; deliver it through the
       // existing notice path without touching the successor page/selection or
       // reopening a danger confirmation for the retired target.
-      this.notify(archiveOutcomeNotice(outcome), archiveOutcomeIsError(outcome) ? 'error' : 'info')
+      this.notify(menuOutcomeNotice(outcome, item), archiveOutcomeIsError(outcome) ? 'error' : 'info')
       return
     }
     page.busy = false
+    page.pending = undefined
     if (outcome.kind === 'needs-confirmation') {
       this.openConfirm(panel, page, outcome.activity)
       return
     }
-    this.finishMenuPage(panel, archiveOutcomeNotice(outcome), archiveOutcomeIsError(outcome) ? 'error' : 'info')
+    this.finishMenuPage(panel, menuOutcomeNotice(outcome, item), archiveOutcomeIsError(outcome) ? 'error' : 'info')
   }
 
   private failMenuPage(panel: SessionBrowserPanel, page: ActionsPage, error: unknown): void {
@@ -1616,6 +1685,7 @@ export class TspSessionBrowser {
       return
     }
     page.busy = false
+    page.pending = undefined
     this.finishMenuPage(panel, notice, 'error')
   }
 
@@ -1625,6 +1695,7 @@ export class TspSessionBrowser {
     const run = item === 'archive' ? panel.request.onArchiveSession : panel.request.onUnarchiveSession
     if (run === undefined) return
     page.busy = true
+    page.pending = item
     this.change(panel)
     let pending: Promise<SessionArchiveActionOutcome>
     try {
@@ -1634,7 +1705,29 @@ export class TspSessionBrowser {
       return
     }
     pending.then(
-      (outcome) => this.settleArchiveOutcome(panel, page, outcome),
+      (outcome) => this.settleArchiveOutcome(panel, page, outcome, item),
+      (error: unknown) => this.failMenuPage(panel, page, error),
+    )
+  }
+
+  /** SB-4A: pin/unpin the SAME captured target through the ONE root action
+   *  owner. `select`/`activate` only highlight; only `Select`/Enter/`p` commit. */
+  private runPinItem(panel: SessionBrowserPanel, page: ActionsPage, item: 'pin' | 'unpin'): void {
+    if (page.busy || page.target.sessionId === undefined) return
+    const run = item === 'pin' ? panel.request.onPinSession : panel.request.onUnpinSession
+    if (run === undefined) return
+    page.busy = true
+    page.pending = item
+    this.change(panel)
+    let pending: Promise<SessionArchiveActionOutcome>
+    try {
+      pending = run(page.target.sessionId, page.target.viewRevision)
+    } catch (error) {
+      this.failMenuPage(panel, page, error)
+      return
+    }
+    pending.then(
+      (outcome) => this.settleArchiveOutcome(panel, page, outcome, item),
       (error: unknown) => this.failMenuPage(panel, page, error),
     )
   }
@@ -1645,6 +1738,7 @@ export class TspSessionBrowser {
     if (copy === undefined) return
     const sessionId = page.target.sessionId
     page.busy = true
+    page.pending = 'copy'
     this.change(panel)
     let pending: Promise<boolean>
     try {
@@ -1657,6 +1751,7 @@ export class TspSessionBrowser {
       (delivered) => {
         if (this.current() !== panel || panel.actionsPage !== page) return
         page.busy = false
+        page.pending = undefined
         this.finishMenuPage(panel, delivered ? 'Session ID copied' : 'Copy failed', delivered ? 'info' : 'error')
       },
       (error: unknown) => this.failMenuPage(panel, page, error),
@@ -1791,6 +1886,10 @@ export class TspSessionBrowser {
       case 'archive':
       case 'unarchive':
         this.runArchiveItem(panel, page, item)
+        return
+      case 'pin':
+      case 'unpin':
+        this.runPinItem(panel, page, item)
         return
       case 'view':
         this.openView(panel)
@@ -2085,9 +2184,8 @@ export class TspSessionBrowser {
         return
       case 'workspace-toggle': {
         const workspaceId = intent.workspaceId.slice('workspace:'.length)
-        const group = workspaceGroups(panel).find(candidate => candidate.workspaceId === workspaceId)
         const expanded = panel.expandedWorkspaces.get(workspaceId)
-          ?? (workspaceId === priorityWorkspaceId(panel) || (group?.needs ?? 0) > 0 || (group?.working ?? 0) > 0)
+          ?? defaultWorkspaceExpanded(panel, workspaceId)
         panel.expandedWorkspaces.set(workspaceId, !expanded)
         this.change(panel)
         return
@@ -2176,13 +2274,24 @@ export class TspSessionBrowser {
     const at = panel.page === 'view'
       ? panel.viewPage?.index ?? 0
       : panel.actionsPage?.index ?? 0
+    // SB-4A: the ONE local unmodified `p` shortcut inside the Actions page
+    // only. It commits the SAME explicit sink as `Select`/Enter and exists only
+    // while the exact page paints the applicable pin/unpin item.
+    if (panel.page === 'actions' && key.name === 'p' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
+      const actions = panel.actionsPage
+      if (actions !== undefined) {
+        const index = actions.items.findIndex(item => item === 'pin' || item === 'unpin')
+        if (index >= 0) return { kind: 'menu-commit', index }
+      }
+      return undefined
+    }
     if (key.name === 'up' || key.name === 'home') {
       return { kind: 'menu-highlight', index: key.name === 'home' ? 0 : Math.max(0, at - 1) }
     }
     if (key.name === 'down' || key.name === 'end') {
       return { kind: 'menu-highlight', index: key.name === 'end' ? count - 1 : Math.min(count - 1, at + 1) }
     }
-    if (key.name === 'enter') return { kind: 'menu-activate', index: at }
+    if (key.name === 'enter') return { kind: 'menu-commit', index: at }
     return undefined
   }
 
@@ -2267,9 +2376,8 @@ export class TspSessionBrowser {
     const selectedId = panel.selectedItem ?? (panel.selected === undefined ? undefined : `session:${panel.selected}`)
     if (selectedId?.startsWith('workspace:') && (key.name === 'left' || key.name === 'right')) {
       const workspaceId = selectedId.slice('workspace:'.length)
-      const group = workspaceGroups(panel).find(candidate => candidate.workspaceId === workspaceId)
       const expanded = panel.expandedWorkspaces.get(workspaceId)
-        ?? (workspaceId === priorityWorkspaceId(panel) || (group?.needs ?? 0) > 0 || (group?.working ?? 0) > 0)
+        ?? defaultWorkspaceExpanded(panel, workspaceId)
       if (key.name === 'right' && !expanded) return { kind: 'browse-workspace', workspaceId, toggle: true }
       if (key.name === 'left' && expanded) return { kind: 'browse-workspace', workspaceId, toggle: true }
     }
@@ -2343,7 +2451,14 @@ export class TspSessionBrowser {
           ? ARCHIVE_FILTERS.findIndex(filter => `filter:${filter}` === event.item)
           : this.menuItemIndex(panel, event.item)
         if (index < 0) return undefined
-        return event.ev === 'select' ? { kind: 'menu-highlight', index } : { kind: 'menu-activate', index }
+        if (event.ev === 'select') return { kind: 'menu-highlight', index }
+        // A native row activation is navigation only. A mutation item is
+        // highlight-only; the explicit Select/Enter/`p` is the ONE commit.
+        if (panel.page === 'view') return { kind: 'menu-activate', index }
+        const item = panel.actionsPage?.items[index]
+        return item !== undefined && NAVIGATION_MENU_ITEMS.has(item)
+          ? { kind: 'menu-activate', index }
+          : { kind: 'menu-highlight', index }
       }
       if (event.ev === 'action' && target.kind === 'menu') {
         const match = /^(back|select)#(\d+)$/u.exec(event.act ?? '')

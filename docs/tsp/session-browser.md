@@ -261,17 +261,23 @@ production default; TSP keeps the experimental opt-in described in
   archiving (Direct mode)`); Unarchive stays available. A known-ready Only
   empty corpus paints no hidden Folder New; only Close and the legal no-target
   Actions remain.
-- Details, Copy Session ID, Archive/Unarchive, the applicable Folder secondary,
-  View Options and Add directory live in a same-layer Actions Picker. Pointer
-  `select` only highlights; the explicit `Select` or the row's real activation
-  commits the ONE captured target/view revision through the existing archive
-  action owner, shared clipboard policy or Client-local view owner. Archived
-  rows keep the `Archived · ` label and never offer Resume or Archive;
-  `Unarchive` is their only recovery action. The applicable actions are omitted,
-  not painted disabled, for the current/no-target states. The danger confirmation
-  paints real native buttons with explicit action ids; Cancel is the initial
-  focus, Stop & Archive is withheld once its exact target is no longer painted,
-  and a stale/closed/replaced surface dispatches nothing.
+- Details, Copy Session ID, Archive/Unarchive, one Pin/Unpin verb, the
+  applicable Folder secondary, View Options and Add directory live in a
+  same-layer Actions Picker. The frozen Session order keeps Copy, then
+  Archive/Unarchive when legal, then Pin or Unpin when the accepted snapshot
+  proves that verb; unknown/archived facts omit it. Pointer `select` only
+  highlights; the explicit `Select`, Enter or the page-local plain `p` commits
+  the ONE captured target/view revision through the existing archive action
+  owner, shared clipboard policy or Client-local view owner. A pinned row paints
+  the native `Pinned` muted badge, leads its Workspace group in official MRU
+  order and keeps its real title-first label, Activity/status and current
+  marker. Archived rows keep the `Archived · ` label and never offer Resume,
+  Archive or a pin verb; `Unarchive` is their only recovery action. The
+  applicable actions are omitted, not painted disabled, for the current/no-target
+  states. The danger confirmation paints real native buttons with explicit
+  action ids; Cancel is the initial focus, Stop & Archive is withheld once its
+  exact target is no longer painted, and a stale/closed/replaced surface
+  dispatches nothing.
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a
