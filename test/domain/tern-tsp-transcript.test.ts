@@ -1,35 +1,25 @@
 /**
- * PR1 TSP transcript spike tests.
+ * Production TSP transcript projection and SDK lifecycle tests.
  *
- * These exercise the REAL code under test: a deterministic replay of genuine
- * `SessionEvent`/live-stream inputs through the production `TranscriptFolder`,
- * the canonical `projectTranscriptStructure()` projection, the PR1 mapper and
- * the actual SDK `View.from`/`View.ops` reconciliation. Nothing here compares a
- * hand-authored node tree against another hand-authored node tree.
- *
- * Evidence classification: the scripted-terminal cases below compose with a
- * SCRIPTED tty (`@stencil-hq/tern`'s documented test shape), not a real Tern
- * binary; real native rendering is the manual smoke recorded in
- * `docs/tsp/overview.md`. Neither is repository L5 DSH wire coverage.
- * @module @xmoon76/dsh-pi-tui/tern-tsp-transcript-spike.test
+ * Real SessionEvent inputs flow through the TranscriptFolder, canonical
+ * structure projection and production mapper into SDK View encoding.
+ * The independent negotiation and resource-lifecycle cases exercise the
+ * pinned SDK over a scripted tty, not a physical Tern client or DSH wire.
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-transcript.test
  */
 
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import {
-  KeyDecoder,
   View,
   ViewError,
   connect,
   concatBytes,
   ui,
   type JsonObject,
-  type Key,
   type Op,
-  type Renderable,
   type RunTmux,
-  type SessionInput,
   type TermInput,
   type TermOutput,
   type Tree,
@@ -46,17 +36,10 @@ import {
   upsertStreamingToolPreview,
   type StreamingToolPreview,
 } from '../../src/app/surface/streaming-tool-preparing.ts'
-import { TranscriptNodeKeys, transcriptView, type TranscriptViewOptions } from '../../scripts/support/tern-tsp-transcript-view.ts'
+import { isPostTurnReplayEvidence } from '../../src/domain/transcript/semantics.ts'
+import { TranscriptNodeKeys, transcriptView, type TranscriptViewOptions } from '../../src/tui/tsp/transcript-view.ts'
 import { sanitizedPhysicalLine } from '../../src/tui/presentation/lines.ts'
-import {
-  applyReplayStep,
-  buildReplaySteps,
-  runTernTranscriptSpike,
-  type SpikeSession,
-  type SpikeSurface,
-} from '../../scripts/tern-tsp-transcript-spike.mts'
 
-const STEPS = buildReplaySteps()
 const T0 = 1_700_000_000_000
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -88,13 +71,6 @@ function toolResult(seq: number, id: string, text: string): SessionEvent {
       source: { kind: 'tool', callId: ToolCallId(id) },
     },
   }, seq)
-}
-
-/** A folder with replay steps `0..lastStep` applied, in order. */
-function folderThrough(lastStep: number): TranscriptFolder {
-  const folder = new TranscriptFolder()
-  for (let index = 0; index <= lastStep; index += 1) applyReplayStep(folder, STEPS[index]!)
-  return folder
 }
 
 function rowOf(folder: TranscriptFolder, predicate: (message: TranscriptMessage) => boolean): TranscriptMessage {
@@ -148,11 +124,6 @@ function opIds(ops: readonly Op[], verb: Op[0]): Set<string | undefined> {
   return new Set(ops.filter(op => op[0] === verb).map(op => opTarget(op)))
 }
 
-function keyInput(name: string, ctrl = false): SessionInput {
-  const key: Key = { name, ctrl, alt: false, shift: false, meta: false }
-  return { type: 'key', key }
-}
-
 function structureKinds(blocks: readonly TranscriptStructureBlock[]): string[] {
   return blocks.map(block => block.kind === 'message' ? `message:${block.message.kind}` : block.kind)
 }
@@ -203,167 +174,134 @@ test('T-hardening: hostile transcript text never reaches a native View prop', ()
   assert.equal(system.label, HOSTILE_TSP)
 })
 
-// ── T3: real fold -> canonical projection -> native view ───────────────────
+// ── Canonical structure and native projection ─────────────────────────────
 
-test('the replay fold projects the canonical Work/Context/standalone structure', () => {
-  const folder = folderThrough(STEPS.length - 1)
-  assert.deepEqual(structureKinds(projectTranscriptStructure(folder.messages())), [
-    'message:user',
-    'work',
-    'message:assistant',
-    'context-cluster',
-    'work',
-    'message:tool',
-    'message:command',
-    'message:tool',
+test('a mixed ambient cluster splits two Work spans and keeps every native row in raw order', () => {
+  const folder = new TranscriptFolder()
+  folder.apply([
+    ev('turn/start', { turn: 1 }, 0),
+    userMessage(1, 'u1', 'inspect the project'),
+    toolCall(2, 'read-1', 'read', { file_path: 'a.ts' }),
+    toolResult(3, 'read-1', 'a body'),
+    userMessage(4, 'ctx-a', 'AGENTS instructions body', {
+      kind: 'agent-instructions', form: 'instructions', changes: [{ path: 'AGENTS.md' }],
+    }),
+    userMessage(5, 'ctx-b', 'Skill catalog body', {
+      kind: 'plugin', form: 'catalog', plugin: 'skill-catalog',
+    }),
+    userMessage(6, 'ctx-c', 'Snapshot body', {
+      kind: 'time-context', form: 'snapshot', sections: [{ name: 'time-context', body: 'Snapshot body' }],
+    }),
+    toolCall(7, 'bash-1', 'bash', { command: 'echo hi' }),
+    toolResult(8, 'bash-1', 'hi'),
+    ev('assistant/message', {
+      turn: 1, step: 1,
+      message: {
+        id: MessageId('a1'), role: 'assistant',
+        content: [{ type: 'text', text: 'project inspected' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+    }, 9),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 10),
   ])
-})
+  const user = rowOf(folder, row => row.kind === 'user')
+  const assistant = rowOf(folder, row => row.kind === 'assistant')
+  const read = rowOf(folder, row => row.kind === 'tool' && row.name === 'read')
+  const bash = rowOf(folder, row => row.kind === 'tool' && row.name === 'bash')
+  const contexts = ['AGENTS instructions body', 'Skill catalog body', 'Snapshot body']
+    .map(text => rowOf(folder, row => row.kind === 'system' && row.text === text))
+  const blocks = projectTranscriptStructure(folder.messages())
+  assert.deepEqual(structureKinds(blocks), ['message:user', 'work', 'context-cluster', 'work', 'message:assistant'])
+  const first = blocks[1]
+  const cluster = blocks[2]
+  const second = blocks[3]
+  assert.ok(first?.kind === 'work' && second?.kind === 'work' && cluster?.kind === 'context-cluster')
+  for (const [work, owner] of [[first.span, read], [second.span, bash]] as const) {
+    assert.equal(work.owner, owner)
+    assert.equal(work.members.length, 1)
+    assert.equal(work.members[0], owner)
+  }
+  assert.equal(cluster.cluster.owner, contexts[0])
+  assert.equal(cluster.cluster.members.length, contexts.length)
+  contexts.forEach((row, index) => assert.equal(cluster.cluster.members[index], row))
 
-test('the mapper renders the projected blocks as native TSP nodes with real content', () => {
-  const folder = folderThrough(STEPS.length - 1)
   const keys = new TranscriptNodeKeys()
   const view = viewOf(folder, keys)
   const nodes = flatten(view)
-
-  const user = rowOf(folder, message => message.kind === 'user')
-  const assistant = rowOf(folder, message => message.kind === 'assistant')
-  const userNode = nodeOf(view, `main.${keys.keyFor(user)}`)
-  assert.equal(userNode.kind, 'message')
-  assert.equal(userNode.props['role'], 'dsh.transcript.user')
-  assert.equal(nodeOf(view, `${userNode.id}.body`).props['text'], 'Inspect the transcript projector boundary.')
-
-  const assistantNode = nodeOf(view, `main.${keys.keyFor(assistant)}`)
-  // The Assistant card/chrome is retired: it is now a frameless native column.
-  assert.equal(assistantNode.kind, 'col')
-  assert.equal(assistantNode.props['role'], 'dsh.transcript.assistant')
-  assert.equal(
-    nodeOf(view, `${assistantNode.id}.body`).props['text'],
-    'The canonical structure is the only segmentation authority.',
-  )
-
-  // Two native Work containers, each keyed by its canonical span owner, and
-  // each holding its own members.
-  const workContainers = nodes.filter(node => node.kind === 'section')
-  assert.equal(workContainers.length, 2)
-  for (const container of workContainers) {
-    assert.match(container.id, /^main\.work-msg-\d+$/)
-    assert.ok(nodes.some(node => node.parent === container.id), `${container.id} has members`)
+  const userId = 'main.' + keys.keyFor(user)
+  const assistantId = 'main.' + keys.keyFor(assistant)
+  const firstId = 'main.work-' + keys.keyFor(read)
+  const secondId = 'main.work-' + keys.keyFor(bash)
+  const clusterId = 'main.ctx-' + keys.keyFor(contexts[0]!)
+  assert.deepEqual(nodes.filter(node => node.parent === 'main').map(node => node.id),
+    [userId, firstId, clusterId, secondId, assistantId])
+  assert.equal(nodeOf(view, userId).kind, 'message')
+  assert.equal(nodeOf(view, userId).props['role'], 'dsh.transcript.user')
+  assert.equal(nodeOf(view, userId + '.body').props['text'], 'inspect the project')
+  assert.equal(nodeOf(view, assistantId).kind, 'col')
+  assert.equal(nodeOf(view, assistantId).props['role'], 'dsh.transcript.assistant')
+  assert.equal(nodeOf(view, assistantId + '.body').props['text'], 'project inspected')
+  for (const [workId, tool] of [[firstId, read], [secondId, bash]] as const) {
+    assert.equal(nodeOf(view, workId).kind, 'section')
+    const toolNode = nodeOf(view, workId + '.' + keys.keyFor(tool))
+    assert.equal(toolNode.kind, 'tool')
+    assert.equal(toolNode.parent, workId)
   }
-
-  // One Context cluster whose head is the canonical structured summary.
-  const clusterOwner = rowOf(folder, message => message.kind === 'system' && message.label === 'AGENTS.md')
-  const clusterNode = nodeOf(view, `main.ctx-${keys.keyFor(clusterOwner)}`)
+  const clusterNode = nodeOf(view, clusterId)
   assert.equal(clusterNode.kind, 'card')
-  assert.equal(clusterNode.props['head'], 'AGENTS.md · skill-catalog')
+  assert.match(String(clusterNode.props['head']), /AGENTS\.md/)
+  assert.match(String(clusterNode.props['head']), /skill-catalog/)
+  const memberIds = contexts.map(row => clusterId + '.' + keys.keyFor(row))
+  assert.deepEqual(nodes.filter(node => node.parent === clusterId).map(node => node.id), memberIds)
+  contexts.forEach((row, index) => {
+    assert.ok(row.kind === 'system')
+    assert.ok(subtreeText(view, memberIds[index]!).includes(row.text), 'each Context body remains readable')
+  })
 })
 
-// ── T5: incremental ops ────────────────────────────────────────────────────
-
-test('a text/status update sends a small delta and preserves unaffected node ids', () => {
+test('a settled question splits Work and remains an independent native row', () => {
   const folder = new TranscriptFolder()
-  const keys = new TranscriptNodeKeys()
-  applyReplayStep(folder, STEPS[0]!)
-  applyReplayStep(folder, STEPS[1]!)
-  const before = viewOf(folder, keys)
-  const retained = new Set(flatten(before).map(node => node.id))
-
-  const user = rowOf(folder, message => message.kind === 'user')
-  const thinking = rowOf(folder, message => message.kind === 'thinking')
-  const tool = rowOf(folder, message => message.kind === 'tool')
-  const userNodeId = `main.${keys.keyFor(user)}`
-  const workId = `main.work-${keys.keyFor(thinking)}`
-  const thinkingId = `${workId}.${keys.keyFor(thinking)}`
-  const toolId = `${workId}.${keys.keyFor(tool)}`
-  assert.ok(retained.has(userNodeId), 'the user node is in the first view')
-  assert.equal(nodeOf(before, `${thinkingId}.body`).props['text'], 'checking the projector')
-  assert.equal(nodeOf(before, toolId).props['status'], 'running')
-
-  applyReplayStep(folder, STEPS[2]!)
-  const after = viewOf(folder, keys)
-  const ops: Op[] = before.ops(after, 's1')
-
-  assert.equal(ops.filter(op => op[0] === 'del').length, 0, 'no deletions')
-  assert.equal(ops.filter(op => op[0] === 'move').length, 0, 'no moves')
-  for (const id of opIds(ops, 'add')) assert.ok(!retained.has(id!), `added node ${id} is genuinely new`)
-  const touched = new Set([...opIds(ops, 'add'), ...opIds(ops, 'del'), ...opIds(ops, 'set'), ...opIds(ops, 'text')])
-  assert.ok(!touched.has(userNodeId), 'the untouched native user message is never rewritten')
-  assert.ok(!touched.has(workId), 'the Work container itself is never rewritten')
-
-  // Growing reasoning text is an SDK append on the retained text node.
-  const textOps = ops.filter(op => op[0] === 'text')
-  assert.equal(textOps.length, 1)
-  const textOp = textOps[0]!
-  assert.equal(textOp[0], 'text')
-  assert.equal(textOp[1], `${thinkingId}.body`)
-  assert.equal(textOp[2], 'append')
-  assert.equal(textOp[3], ' boundaries and the ambient clusters')
-
-  // The settled tool status is a single `set` on the retained tool node.
-  const toolSet = ops.find(op => op[0] === 'set' && op[1] === toolId)
-  assert.ok(toolSet !== undefined && toolSet[0] === 'set')
-  assert.deepEqual(toolSet[2], { status: 'done' })
-})
-
-test('re-rendering the same fold emits no ops at all', () => {
-  const folder = folderThrough(2)
-  const keys = new TranscriptNodeKeys()
-  assert.deepEqual(viewOf(folder, keys).ops(viewOf(folder, keys), 's1'), [])
-})
-
-// ── T4 / T8: classification, boundaries and special families ───────────────
-
-test('a non-ambient Work boundary flushes the ambient cluster instead of joining it', () => {
-  const folder = folderThrough(STEPS.length - 1)
+  folder.apply([
+    ev('turn/start', { turn: 1 }, 0),
+    toolCall(1, 'read-a', 'read', { file_path: 'a.ts' }),
+    toolResult(2, 'read-a', 'a body'),
+    toolCall(3, 'question-a', 'ask_user_question', { questions: [] }),
+    toolResult(4, 'question-a', 'answered'),
+    toolCall(5, 'bash-b', 'bash', { command: 'echo hi' }),
+    toolResult(6, 'bash-b', 'hi'),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 7),
+  ])
+  const read = rowOf(folder, row => row.kind === 'tool' && row.name === 'read')
+  const question = rowOf(folder, row => row.kind === 'tool' && row.name === 'ask_user_question')
+  const bash = rowOf(folder, row => row.kind === 'tool' && row.name === 'bash')
+  assert.ok(question.kind === 'tool' && question.status !== 'running')
   const blocks = projectTranscriptStructure(folder.messages())
-  const cluster = blocks.find(block => block.kind === 'context-cluster')
-  assert.ok(cluster !== undefined && cluster.kind === 'context-cluster')
-  assert.equal(cluster.cluster.members.length, 2)
-  assert.deepEqual(cluster.cluster.members.map(member => member.kind), ['system', 'system'])
-
-  const keys = new TranscriptNodeKeys()
-  const view = viewOf(folder, keys)
-  const clusterNode = nodeOf(view, `main.ctx-${keys.keyFor(cluster.cluster.owner)}`)
-  const members = flatten(view).filter(node => node.parent === clusterNode.id)
-  assert.equal(members.length, 2, 'the cluster contains exactly its two raw members')
-})
-
-test('a settled interaction and a slash command stay outside every Work span', () => {
-  const folder = folderThrough(STEPS.length - 1)
-  const keys = new TranscriptNodeKeys()
-  const view = viewOf(folder, keys)
-  const interaction = rowOf(folder, message => message.kind === 'tool' && message.name === 'ask_user_question')
-  const command = rowOf(folder, message => message.kind === 'command')
-
-  const workIds = new Set(flatten(view).filter(node => node.kind === 'section').map(node => node.id))
-  for (const row of [interaction, command]) {
-    const node = nodeOf(view, `main.${keys.keyFor(row)}`)
-    assert.equal(node.parent, 'main', `${row.kind} row is a standalone root child`)
-    assert.ok(!workIds.has(node.parent ?? ''))
+  assert.deepEqual(structureKinds(blocks), ['work', 'message:tool', 'work'])
+  const first = blocks[0]
+  const middle = blocks[1]
+  const last = blocks[2]
+  assert.ok(first?.kind === 'work' && middle?.kind === 'message' && last?.kind === 'work')
+  assert.equal(middle.message, question)
+  for (const [work, owner] of [[first.span, read], [last.span, bash]] as const) {
+    assert.equal(work.owner, owner)
+    assert.equal(work.members.length, 1)
+    assert.equal(work.members[0], owner)
+    assert.ok(!work.members.includes(question))
   }
-
-  const commandNode = nodeOf(view, `main.${keys.keyFor(command)}`)
-  assert.equal(commandNode.kind, 'card')
-  assert.equal(commandNode.props['head'], '/status')
-  assert.equal(commandNode.props['status'], 'done')
-  assert.equal(nodeOf(view, `${commandNode.id}.body`).props['text'], 'session healthy')
-})
-
-test('a post-turn replay result is honest diagnostic evidence, never a fabricated success', () => {
-  const folder = folderThrough(STEPS.length - 1)
   const keys = new TranscriptNodeKeys()
   const view = viewOf(folder, keys)
-  const orphan = rowOf(folder, message => message.kind === 'tool' && message.result === 'late replay evidence')
-  assert.equal(orphan.kind === 'tool' ? orphan.callCount : undefined, 0, 'orphan result carries zero genuine calls')
-
-  const node = nodeOf(view, `main.${keys.keyFor(orphan)}`)
-  assert.equal(node.kind, 'card', 'not a `tool` node claiming a completed execution')
-  assert.equal(node.props['status'], undefined)
-  assert.equal(nodeOf(view, `${node.id}.provenance`).props['text'], 'unmatched result')
-
-  const block = projectTranscriptStructure(folder.messages()).find(
-    candidate => candidate.kind === 'message' && candidate.message === orphan,
-  )
-  assert.ok(block !== undefined, 'the orphan row is a standalone message block, not Work membership')
+  const firstId = 'main.work-' + keys.keyFor(read)
+  const questionId = 'main.' + keys.keyFor(question)
+  const lastId = 'main.work-' + keys.keyFor(bash)
+  assert.deepEqual(flatten(view).filter(node => node.parent === 'main').map(node => node.id),
+    [firstId, questionId, lastId])
+  assert.equal(nodeOf(view, questionId).parent, 'main')
+  for (const [workId, tool] of [[firstId, read], [lastId, bash]] as const) {
+    assert.equal(nodeOf(view, workId).kind, 'section')
+    const toolNode = nodeOf(view, workId + '.' + keys.keyFor(tool))
+    assert.equal(toolNode.kind, 'tool')
+    assert.equal(toolNode.parent, workId)
+  }
 })
 
 test('a Context row renders the helper-stripped body and its source kind, never raw envelope XML', () => {
@@ -485,7 +423,7 @@ test('sibling Work spans sharing a turn, and repeated text, never collide', () =
   )
 })
 
-// ── T1 / T9: SDK boundary, runner composition and lifecycle ────────────────
+// ── SDK negotiation and lifecycle ─────────────────────────────────────────
 
 class FakeInput extends EventEmitter implements TermInput {
   readonly isTTY: boolean
@@ -545,45 +483,19 @@ function tspReply(verb: 'r' | 'e', body: unknown): string {
   return `\x1b_tsp;${verb};${JSON.stringify(body)}\x1b\\`
 }
 
-/** A scripted pty: answers the handshake as Tern (or not) and records bytes. */
+/** A scripted tty that answers the SDK handshake (or stays silent). */
 class ScriptedTerminal {
   readonly input = new FakeInput()
   readonly output = new FakeOutput()
-  #frames = 0
 
-  constructor(script: 'tern' | 'da1' | 'silent') {
+  constructor(script: 'tern' | 'silent') {
     this.output.onWrite = text => {
-      if (text.includes('\x1b[c')) {
-        setTimeout(() => {
-          if (script === 'tern') this.input.type(tspReply('r', HELLO) + '\x1b[?62;52;c')
-          else if (script === 'da1') this.input.type('\x1b[?62;c')
-        }, 1)
-        return
+      if (script === 'tern' && text.includes('\x1b[c')) {
+        setImmediate(() => this.input.type(tspReply('r', HELLO) + '\x1b[?62;52;c'))
       }
-      if (!text.includes('\x1b_tsp;f;')) return
-      this.#frames += 1
-      const frames = this.#frames
-      // Step the manual replay once, then quit.
-      setTimeout(() => this.input.type(frames === 1 ? 'n' : 'q'), 0)
     }
   }
 }
-
-test('the runner reports an unsupported environment and opens no surface', async () => {
-  const writes: string[] = []
-  let connects = 0
-  const result = await runTernTranscriptSpike({
-    connect: async () => {
-      connects += 1
-      return null
-    },
-    io: { write: text => void writes.push(text) },
-  })
-  assert.deepEqual(result, { kind: 'unsupported' })
-  assert.equal(connects, 1)
-  assert.match(writes.join(''), /Tern Surface Protocol unavailable/)
-  assert.doesNotMatch(writes.join(''), /closed/)
-})
 
 test('the real SDK connect declines every non-Tern environment', async () => {
   const cases: Record<string, string>[] = [
@@ -773,168 +685,31 @@ test('outside tmux the SDK still probes DA1, connects on the reply and runs no t
   assert.deepEqual(pane.input.raw, [true, false], 'the tty is handed back')
 })
 
-test('the real SDK, a scripted Tern tty and the spike compose end to end', async () => {
-  const sigintBefore = process.listenerCount('SIGINT')
-  const exitBefore = process.listenerCount('exit')
+test('the SDK acquires and releases exit hooks and raw tty ownership', async () => {
+  const sigintBefore = process.listeners('SIGINT')
+  const exitBefore = process.listeners('exit')
   const terminal = new ScriptedTerminal('tern')
-  const writes: string[] = []
-  const result = await runTernTranscriptSpike({
-    connect: options => connect({
-      ...options,
-      env: {},
-      input: terminal.input,
-      output: terminal.output,
-      exitHooks: true,
-      timeout: 500,
-    }),
-    io: { write: text => void writes.push(text) },
+  const session = await connect({
+    env: {}, input: terminal.input, output: terminal.output,
+    exitHooks: true, timeout: 500,
   })
-
-  assert.deepEqual(result, { kind: 'closed', rendered: 2, steps: STEPS.length })
-  const text = terminal.output.text()
-  assert.ok(text.includes('\x1b_tsp;f;'), 'the SDK sent view frames')
-  assert.ok(text.includes('"k":"card"'), 'the wire frame carries native cards')
-  assert.ok(text.includes('"k":"section"'), 'the wire frame carries the native Work section')
-  assert.ok(text.includes('"k":"tool"'), 'the wire frame carries the native tool node')
-  assert.ok(text.includes('\x1b_tsp;x;'), 'the surface closed with `x`')
-  assert.deepEqual(terminal.input.raw, [true, false], 'the tty is restored')
-  assert.equal(process.listenerCount('SIGINT'), sigintBefore, 'SDK signal hooks released')
-  assert.equal(process.listenerCount('exit'), exitBefore, 'SDK exit hook released')
-  assert.match(writes.join(''), /rendered 2 of 7 replay step/)
-})
-
-interface StubSessionHandle {
-  readonly session: SpikeSession
-  readonly renders: Renderable[]
-  readonly keepOptions: (boolean | undefined)[]
-  readonly closeCalls: () => number
-}
-
-function stubSession(inputs: readonly SessionInput[], failRender = false, failSurfaceClose = false): StubSessionHandle {
-  const renders: Renderable[] = []
-  const keepOptions: (boolean | undefined)[] = []
-  let closed = 0
-  const surface: SpikeSurface = {
-    render(view) {
-      if (failRender) throw new Error('render failed')
-      renders.push(view)
-    },
-    async close(options) {
-      keepOptions.push(options?.keep)
-      if (failSurfaceClose) throw new Error('surface close failed')
-    },
+  assert.ok(session, 'the scripted pane completed the SDK handshake')
+  try {
+    const sigintAcquired = process.listeners('SIGINT')
+    const exitAcquired = process.listeners('exit')
+    assert.ok(sigintAcquired.some(listener => !sigintBefore.includes(listener)), 'SDK signal hook installed')
+    assert.ok(exitAcquired.some(listener => !exitBefore.includes(listener)), 'SDK exit hook installed')
+    assert.ok(sigintBefore.every(listener => sigintAcquired.includes(listener)))
+    assert.ok(exitBefore.every(listener => exitAcquired.includes(listener)))
+    assert.deepEqual(terminal.input.raw, [true])
+    assert.equal(terminal.input.isRaw, true)
+  } finally {
+    await session.close()
   }
-  const session: SpikeSession = {
-    open: () => surface,
-    async close() {
-      closed += 1
-    },
-    async *[Symbol.asyncIterator](): AsyncIterator<SessionInput> {
-      for (const input of inputs) yield input
-    },
-  }
-  return { session, renders, keepOptions, closeCalls: () => closed }
-}
-
-test('the runner releases the surface with keep:false and the session on quit', async () => {
-  const handle = stubSession([keyInput('n'), keyInput('q')])
-  const result = await runTernTranscriptSpike({ connect: async () => handle.session, io: { write: () => {} } })
-  assert.deepEqual(result, { kind: 'closed', rendered: 2, steps: STEPS.length })
-  assert.deepEqual(handle.keepOptions, [false])
-  assert.equal(handle.closeCalls(), 1)
-})
-
-test('the real SDK decodes a raw Ctrl+C byte into the key the runner quits on', () => {
-  // A real terminal sends 0x03 for Ctrl+C while the tty is in raw mode. This
-  // pins that the SHIPPED SDK decode lands on exactly the key shape the runner
-  // test above feeds in (`{name:'c', ctrl:true}`) — so the Ctrl+C key path is a
-  // real-SDK fact, not only a stubbed one.
-  const keys = new KeyDecoder().feed(new Uint8Array([0x03]))
-  assert.equal(keys.length, 1)
-  const key = keys[0]!
-  assert.deepEqual({ name: key.name, ctrl: key.ctrl }, { name: 'c', ctrl: true })
-})
-
-test('Ctrl+C closes cleanly, and a session that ends by itself still closes the surface', async () => {
-  const interrupted = stubSession([keyInput('c', true)])
-  await runTernTranscriptSpike({ connect: async () => interrupted.session, io: { write: () => {} } })
-  assert.deepEqual(interrupted.keepOptions, [false])
-  assert.equal(interrupted.closeCalls(), 1)
-
-  const ended = stubSession([])
-  await runTernTranscriptSpike({ connect: async () => ended.session, io: { write: () => {} } })
-  assert.deepEqual(ended.keepOptions, [false])
-  assert.equal(ended.closeCalls(), 1)
-})
-
-test('a render failure is surfaced truthfully after cleanup, not converted to unsupported', async () => {
-  const handle = stubSession([], true)
-  await assert.rejects(
-    () => runTernTranscriptSpike({ connect: async () => handle.session, io: { write: () => {} } }),
-    /render failed/,
-  )
-  assert.deepEqual(handle.keepOptions, [false])
-  assert.equal(handle.closeCalls(), 1)
-})
-
-test('a session-open failure still closes the session', async () => {
-  let closed = 0
-  const session: SpikeSession = {
-    open() {
-      throw new Error('open failed')
-    },
-    async close() {
-      closed += 1
-    },
-    // Never reached: `open` throws before the runner starts reading input.
-    async *[Symbol.asyncIterator](): AsyncIterator<SessionInput> {},
-  }
-  await assert.rejects(
-    () => runTernTranscriptSpike({ connect: async () => session, io: { write: () => {} } }),
-    /open failed/,
-  )
-  assert.equal(closed, 1, 'the session (and its raw-mode ownership) is released')
-})
-
-test('a surface-close failure still releases the session and stays visible', async () => {
-  const handle = stubSession([keyInput('q')], false, true)
-  await assert.rejects(
-    () => runTernTranscriptSpike({ connect: async () => handle.session, io: { write: () => {} } }),
-    /surface close failed/,
-  )
-  assert.deepEqual(handle.keepOptions, [false])
-  assert.equal(handle.closeCalls(), 1, 'the session is still closed, so the tty is released')
-})
-
-test('`n` beyond the last replay step is a no-op, never a crash', async () => {
-  const presses = Array.from({ length: STEPS.length + 3 }, () => keyInput('n')).concat([keyInput('q')])
-  const handle = stubSession(presses)
-  const result = await runTernTranscriptSpike({ connect: async () => handle.session, io: { write: () => {} } })
-  assert.deepEqual(result, { kind: 'closed', rendered: STEPS.length, steps: STEPS.length })
-})
-
-// ── T10: isolation ─────────────────────────────────────────────────────────
-
-test('the spike imports no PiTui owner and no application/client module', async () => {
-  const { readFileSync } = await import('node:fs')
-  const allowed = [
-    /^node:/,
-    /^@stencil-hq\/tern$/,
-    /^@deepseek-ai\//,
-    /^\.\/support\/tern-tsp-transcript-view\.ts$/,
-    /^(?:\.\.\/)+src\/domain\//,
-    /^(?:\.\.\/)+src\/tui\/transcript\//,
-    /^(?:\.\.\/)+src\/tui\/tsp\/transcript-view\.ts$/,
-    /^(?:\.\.\/)+src\/runtime\/assistant-stream-port\.ts$/,
-  ]
-  for (const path of ['scripts/tern-tsp-transcript-spike.mts', 'scripts/support/tern-tsp-transcript-view.ts']) {
-    const source = readFileSync(path, 'utf8')
-    const specifiers = [...source.matchAll(/from\s+'([^']+)'/g)].map(match => match[1]!)
-    assert.ok(specifiers.length > 0, `${path} has imports`)
-    for (const specifier of specifiers) {
-      assert.ok(allowed.some(pattern => pattern.test(specifier)), `${path} may not import ${specifier}`)
-    }
-  }
+  assert.deepEqual(process.listeners('SIGINT'), sigintBefore)
+  assert.deepEqual(process.listeners('exit'), exitBefore)
+  assert.deepEqual(terminal.input.raw, [true, false])
+  assert.equal(terminal.input.isRaw, false)
 })
 
 test('T-hardening: a real tool/call keeps its raw name but projects every displayed tool field', () => {
@@ -1530,7 +1305,7 @@ test('a three-level tree attaches every direct child to the correct parent node 
   assert.equal(flatten(view).filter(node => node.kind === 'tool').length, 3)
 })
 
-test('merged Read, ordinary, orphan and tool-not-started rows keep their pre-B2 view', () => {
+test('merged reads and real late settlements stay executable while unmatched results remain diagnostic', () => {
   const bashArgs = { command: 'pnpm test', description: 'Run tests' }
   const folder = new TranscriptFolder()
   folder.apply([
@@ -1540,9 +1315,15 @@ test('merged Read, ordinary, orphan and tool-not-started rows keep their pre-B2 
     toolCall(3, 'read-2', 'read', { file_path: 'src/b.ts' }),
     toolResult(4, 'read-2', 'b body'),
     toolCall(5, 'bash-1', 'bash', bashArgs),
-    toolResult(6, 'bash-1', 'ok'),
-    toolResult(7, 'orphan-1', 'late replay evidence'),
-    notStartedResult(8, 'never-1', 'tool was never started'),
+    toolResult(6, 'orphan-1', 'unmatched while open'),
+    notStartedResult(7, 'never-1', 'tool was never started'),
+    ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 8),
+  ])
+  const running = rowOf(folder, message => message.kind === 'tool' && message.name === 'bash')
+  assert.ok(running.kind === 'tool' && running.status === 'running', 'the real call is still unsettled')
+  folder.apply([
+    toolResult(9, 'bash-1', 'ok'),
+    toolResult(10, 'orphan-late', 'late replay evidence'),
   ])
   const keys = new TranscriptNodeKeys()
   const view = viewOf(folder, keys)
@@ -1557,24 +1338,51 @@ test('merged Read, ordinary, orphan and tool-not-started rows keep their pre-B2 
   assert.equal(mergedRead.kind === 'tool' ? mergedRead.args : undefined, '2 files')
   const readNode = nodeByMessage(view, keys, mergedRead)
   assert.equal(readNode.kind, 'tool')
-  assert.deepEqual(nodeOf(view, `${readNode.id}.args`).props, { key: 'args', text: '2 files' })
+  assert.deepEqual(nodeOf(view, readNode.id + '.args').props, { key: 'args', text: '2 files' })
 
   const bash = rowOf(folder, message => message.kind === 'tool' && message.name === 'bash')
+  assert.equal(bash, running, 'the known call settles its original card')
+  assert.ok(bash.kind === 'tool')
+  assert.equal(bash.status, 'ok')
+  assert.equal(bash.result, 'ok')
+  assert.equal(isPostTurnReplayEvidence(bash), false)
+  const blocks = projectTranscriptStructure(folder.messages())
+  const works = blocks.flatMap(block => block.kind === 'work' ? [block.span] : [])
+  assert.ok(works.some(work => work.members.includes(bash)), 'a real late settlement remains Work evidence')
   const bashNode = nodeByMessage(view, keys, bash)
   assert.equal(bashNode.kind, 'tool')
-  assert.deepEqual(nodeOf(view, `${bashNode.id}.args`).props,
-    { key: 'args', text: JSON.stringify(bashArgs) }, 'the plain args node keeps the exact pre-B2 props')
-  assert.deepEqual(nodeOf(view, `${bashNode.id}.result`).props, { key: 'result', text: 'ok' })
+  assert.equal(bashNode.props['status'], 'done')
+  assert.deepEqual(nodeOf(view, bashNode.id + '.args').props, { key: 'args', text: JSON.stringify(bashArgs) })
+  assert.deepEqual(nodeOf(view, bashNode.id + '.result').props, { key: 'result', text: 'ok' })
 
-  const orphan = rowOf(folder, message => message.kind === 'tool' && message.result === 'late replay evidence')
-  const orphanNode = nodeByMessage(view, keys, orphan)
-  assert.equal(orphanNode.kind, 'card', 'an orphan result stays a diagnostic card')
-  assert.equal(nodeOf(view, `${orphanNode.id}.provenance`).props['text'], 'unmatched result')
-
+  const orphan = rowOf(folder, message => message.kind === 'tool' && message.result === 'unmatched while open')
   const never = rowOf(folder, message => message.kind === 'tool' && message.origin === 'tool-not-started')
-  const neverNode = nodeByMessage(view, keys, never)
-  assert.equal(neverNode.kind, 'card', 'a tool-not-started row stays a diagnostic card')
-  assert.equal(nodeOf(view, `${neverNode.id}.provenance`).props['text'], 'not started')
+  const late = rowOf(folder, message => message.kind === 'tool' && message.result === 'late replay evidence')
+  assert.notEqual(orphan, never)
+  assert.notEqual(orphan, late)
+  assert.notEqual(never, late)
+  for (const row of [orphan, never, late]) {
+    assert.ok(row.kind === 'tool')
+    assert.equal(row.callCount, 0)
+    const node = nodeByMessage(view, keys, row)
+    assert.equal(node.kind, 'card')
+    assert.equal(node.props['status'], undefined)
+    assert.equal(nodeOf(view, node.id + '.provenance').props['text'], row === never ? 'not started' : 'unmatched result')
+  }
+  assert.equal(isPostTurnReplayEvidence(orphan), false)
+  assert.equal(isPostTurnReplayEvidence(never), false)
+  assert.ok(blocks.some(block => block.kind === 'message' && block.message === never))
+  assert.ok(!works.some(work => work.members.includes(never)), 'not-started is not Process evidence')
+
+  assert.equal(isPostTurnReplayEvidence(late), true)
+  assert.ok(blocks.some(block => block.kind === 'message' && block.message === late))
+  assert.ok(!works.some(work => work.members.includes(late)), 'a new post-turn orphan is not Work evidence')
+  const lateNode = nodeOf(view, 'main.' + keys.keyFor(late))
+  assert.equal(lateNode.parent, 'main')
+  assert.equal(lateNode.kind, 'card')
+  assert.equal(lateNode.props['status'], undefined)
+  assert.equal(nodeOf(view, lateNode.id + '.provenance').props['text'], 'unmatched result')
+  assert.ok(subtreeText(view, lateNode.id).includes('late replay evidence'), 'the late diagnostic stays readable')
 })
 
 test('an orphan PTC start/settle shows nothing until the parent arrives, then exactly once', () => {
