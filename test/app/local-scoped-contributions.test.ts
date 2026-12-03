@@ -204,6 +204,36 @@ test('an unconfirmed retirement keeps the record fenced until the real closure/a
   owner.dispose()
 })
 
+test('a rejected disposed-Agent verification stays fenced after exactly ONE check', async () => {
+  const agent = makeAgent('OWN5')
+  const live = new Map([[agent.id, agent]])
+  let verifyCalls = 0
+  let retireAttempts = 0
+  const { owner, disposeAgent, servers } = harness(live, {
+    mount: async () => makeLease(agent),
+    retire: async () => { retireAttempts += 1 },
+    verifyTerminal: async () => {
+      verifyCalls += 1
+      throw new AcpScopedMcpError('CLEANUP_UNCONFIRMED', 'the disposed terminal is not provable yet')
+    },
+  })
+  const first = owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' })
+  await first.ready
+  let retired = false
+  first.retired.then(() => { retired = true })
+  disposeAgent(agent)
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(verifyCalls, 1, 'the real Agent event performs exactly one direct verification')
+  assert.equal(retireAttempts, 0, 'a dead Agent never starts a maintenance retire')
+  assert.equal(retired, false, 'a rejected verification keeps the record fenced')
+  assert.throws(
+    () => owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' }),
+    (error: unknown) => error instanceof ScopedContributionError && error.code === 'CONFLICT',
+  )
+  owner.dispose()
+})
+
 test('the shared S primitive registers the ONE ordinary same-name section and fails closed on a replaced identity', () => {
   const sections: Array<{
     readonly name: string

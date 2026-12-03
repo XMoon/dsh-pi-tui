@@ -137,6 +137,7 @@ interface ReservationRecord {
   retireIntent: boolean
   terminalConfirmed: boolean
   disposedAgent: boolean
+  disposedVerifyAttempt: boolean
   disposedRecheckScheduled: boolean
   removeAbortListener?: () => void
 }
@@ -301,6 +302,7 @@ export class ScopedContributionsOwner {
       retireIntent: false,
       terminalConfirmed: false,
       disposedAgent: false,
+      disposedVerifyAttempt: false,
       disposedRecheckScheduled: false,
     }
     this.records.set(agent, record)
@@ -439,6 +441,7 @@ export class ScopedContributionsOwner {
       // The Agent's own Fiber is already terminal. A maintenance-based retire
       // would wait on a dead Agent forever; the official closure/tool-absence
       // facts are the only remaining proof and need no maintenance window.
+      record.disposedVerifyAttempt = true
       record.retireAttempt = (async () => {
         try {
           await this.verifyKernel(lease)
@@ -505,6 +508,9 @@ export class ScopedContributionsOwner {
    */
   private recheckDisposedTerminal(record: ReservationRecord): void {
     if (!record.disposedAgent || record.terminalConfirmed || record.retireAttempt === undefined) return
+    // The disposed direct verification is already the ONE authoritative check;
+    // a rejected single check keeps the record fenced without a second look.
+    if (record.disposedVerifyAttempt) return
     if (record.disposedRecheckScheduled) return
     record.disposedRecheckScheduled = true
     const attempt = record.retireAttempt
