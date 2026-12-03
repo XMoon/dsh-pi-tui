@@ -75,9 +75,11 @@ export interface ExitIntentFactSources {
 
 /**
  * The sentinel Session id used to fence the Connection generation of a
- * sessionless Client: the official transport token then carries an absent
- * binding plus the live Connection generation, so a rollover still invalidates
- * the captured identity while a same-generation read stays current.
+ * sessionless Client: the transport token carries an explicit sessionless kind
+ * plus the live Connection generation, so a rollover still invalidates the
+ * captured identity while a same-generation read stays current. Current Session
+ * ownership is NOT inferred from this sentinel: `isScopeCurrent` checks the real
+ * SessionScope authority first.
  */
 const SESSIONLESS_TRANSPORT_SENTINEL = ''
 

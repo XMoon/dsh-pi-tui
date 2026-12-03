@@ -25,7 +25,13 @@ import type {
   NativeCommandOutcome,
   NativeCommandResult,
   NativeCreateResult,
+  NativeFileBytes,
+  NativeFileReadInput,
   NativeHostIdentity,
+  NativeImageAttachmentRef,
+  NativeJob,
+  NativeJobChunk,
+  NativeJobFollowFrame,
   NativeJsonValue,
   NativeModelCatalog,
   NativeMutationResult,
@@ -62,6 +68,7 @@ import type {
   NativeSessionSummary,
   NativeSessionWaitResult,
   NativeSkillDescriptor,
+  NativeStoredImage,
   NativeUnknownFailure,
   NativeWaitOptions,
   NativeWorkspaceSummary,
@@ -99,6 +106,25 @@ const _clientShape: AssertAssignable<NativeClient, {
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
   listWorkspaces(): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
+  readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
+  readAttachment(
+    sessionId: string,
+    attachment: NativeImageAttachmentRef,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<NativeCancellableReadResult<NativeStoredImage>>
+  observeJobs(
+    sessionId: string,
+    listener: (result: NativeReadResult<readonly NativeJob[]>) => void,
+  ): () => void
+  followJob(
+    sessionId: string,
+    jobId: string,
+    options?: { readonly from?: number; readonly signal?: AbortSignal },
+  ): AsyncIterable<NativeCancellableReadResult<NativeJobFollowFrame>>
+  stopJob(
+    sessionId: string,
+    jobId: string,
+  ): Promise<NativeAdmissionResult<{ readonly outcome: 'requested' | 'already-finished' }>>
   resolvePrompt(
     sessionId: string,
     requestId: string,
@@ -129,9 +155,6 @@ const _sessionShape: AssertAssignable<NativeSession, {
   commands(): Promise<NativeReadResult<unknown>>
   command(input: NativeCommandInput): Promise<NativeCommandOutcome>
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
-  readFile(input: { readonly path: string }): Promise<NativeReadResult<unknown>>
-  readAttachment(attachment: unknown): Promise<NativeReadResult<unknown>>
-  observeJobs(listener: (result: NativeReadResult<unknown>) => void): () => void
   observeSubagents(listener: (result: NativeReadResult<unknown>) => void): () => void
   close(): Promise<void>
 }> = true
@@ -488,6 +511,64 @@ const _statusRetiredKeys: AssertEqual<Extract<
   'activeWrappers' | 'liveSockets' | 'interactionIdentityGaps',
   keyof NativeClientStatus
 >, never> = true
+const _sessionOwnedResourcesRetired: AssertEqual<
+  Extract<'readFile' | 'readAttachment' | 'observeJobs', keyof NativeSession>,
+  never
+> = true
+const _fileReadInputShape: AssertAssignable<NativeFileReadInput, {
+  readonly path: string
+  readonly baseFile?: string
+  readonly range?: { readonly offset?: number; readonly length?: number }
+  readonly signal?: AbortSignal
+}> = true
+const _fileBytesShape: AssertAssignable<NativeFileBytes, {
+  readonly absolutePath: string
+  readonly version: string
+  readonly bytes?: number
+  readonly offset: number
+  readonly data: Uint8Array
+  readonly eof: boolean
+}> = true
+const _storedImageShape: AssertAssignable<NativeStoredImage, {
+  readonly attachment: NativeImageAttachmentRef
+  readonly data: Uint8Array
+}> = true
+const _jobChunkShape: AssertAssignable<NativeJobChunk, {
+  readonly at: number
+  readonly text: string
+  readonly channel?: 'stdout' | 'stderr' | 'log'
+  readonly gapBefore?: true
+}> = true
+const _jobFollowKinds: AssertEqual<NativeJobFollowFrame['type'], 'opened' | 'output' | 'status'> = true
+const _jobFollowOpenedShape: AssertAssignable<
+  Extract<NativeJobFollowFrame, { readonly type: 'opened' }>,
+  {
+    readonly job: NativeJob & { readonly output: { readonly earliest: number; readonly total: number } }
+    readonly from: number
+  }
+> = true
+const _jobFollowOutputShape: AssertAssignable<
+  Extract<NativeJobFollowFrame, { readonly type: 'output' }>,
+  {
+    readonly chunks: readonly NativeJobChunk[]
+    readonly next: number
+    readonly lossy?: true
+  }
+> = true
+const _jobFollowStatusShape: AssertAssignable<
+  Extract<NativeJobFollowFrame, { readonly type: 'status' }>,
+  { readonly job: NativeJob & { readonly output: { readonly earliest: number; readonly total: number } } }
+> = true
+const _jobFollowHasNoSpillPaths: AssertEqual<
+  Extract<'spillPaths', keyof Extract<NativeJobFollowFrame, { readonly type: 'opened' }>['job']['output']>,
+  never
+> = true
+const _followResultKinds: AssertEqual<NativeCancellableReadResult<NativeJobFollowFrame>['kind'],
+  'ok' | 'rejected' | 'unsupported' | 'unavailable' | 'stale' | 'closed' | 'not-dispatched'> = true
+const _stopJobResultShape: AssertAssignable<
+  Extract<NativeAdmissionResult<{ readonly outcome: 'requested' | 'already-finished' }>, { readonly kind: 'accepted' }>,
+  { readonly value: { readonly outcome: 'requested' | 'already-finished' } }
+> = true
 
 test('package.json publishes one typed native-client subpath', () => {
   const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as {
@@ -636,6 +717,18 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.ok(_projectionsCurrentHasNoReason)
   assert.ok(_statusShape)
   assert.ok(_statusRetiredKeys)
+  assert.ok(_sessionOwnedResourcesRetired)
+  assert.ok(_fileReadInputShape)
+  assert.ok(_fileBytesShape)
+  assert.ok(_storedImageShape)
+  assert.ok(_jobChunkShape)
+  assert.ok(_jobFollowKinds)
+  assert.ok(_jobFollowOpenedShape)
+  assert.ok(_jobFollowOutputShape)
+  assert.ok(_jobFollowStatusShape)
+  assert.ok(_jobFollowHasNoSpillPaths)
+  assert.ok(_followResultKinds)
+  assert.ok(_stopJobResultShape)
   assert.ok(_pendingImagePreviewOptional)
 })
 
