@@ -370,17 +370,14 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
       record => record.m4a0 === 'diag' && record.message === 'local-acp.error'
         && record.code === 'LOCAL_ACP_OUTPUT_BACKPRESSURE', 'real bounded drain diagnostic', 180_000)
     expect(backpressure.code, 'the Host classification is the drain class').toBe('LOCAL_ACP_OUTPUT_BACKPRESSURE')
-    expect(backpressure.reason, 'the drain is not reply debt').not.toBe('reply-debt-limit')
+    expect(backpressure.reason, 'the drain diagnostic carries no reply-debt reason').toBeUndefined()
     holdReads = false
     releaseReadGate?.()
     const victimTerminal = await victim.carrier.waitTerminal(120_000)
     expect(victimTerminal.kind, 'the slow reader sees its real socket terminal').toBe('socket-close')
-    const victimOutcome = await Promise.race([
-      victimStart.pending,
-      sleep(10_000).then(() => ({ ok: 'pending' as const, value: undefined as Record<string, any> | undefined })),
-    ])
-    expect(victimOutcome.ok === true && (victimOutcome as { value?: Record<string, any> }).value?.stopReason === 'end_turn',
-      'the stopped reader never gets a fabricated success stop').toBe(false)
+    await victim.view.connection.closed.catch(() => undefined)
+    const victimOutcome = await victimStart.pending
+    expect(victimOutcome.ok, 'the stopped reader never gets a fabricated success stop').toBe(false)
     await victim.view.close().catch(() => undefined)
     await victim.carrier.close().catch(() => undefined)
     await scene.waitForSessionEvent(sessionV, victimStart.start, event => event.type === 'turn/end'
@@ -425,6 +422,9 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     expect(qTerminal.kind, 'the physical EOF is a real socket terminal').toBe('socket-close')
     await waitForHostRecordAfter(scene, host, closeCut, record => record.m4a0 === 'diag'
       && record.message === 'local-acp.connection.close', 'Host processed the physical close')
+    await q.view.connection.closed.catch(() => undefined)
+    const qOutcome = await lateStart.pending
+    expect(qOutcome.ok, 'the closed late-read View never reports a successful StopReason').toBe(false)
     const r = await openView(scene, host, 'acp-pressure-late-read-probe')
     carriers.push(r.carrier)
     views.push(r.view)
@@ -498,12 +498,9 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     expect(overflowRecord.code, 'the real Host classification').toBe('LOCAL_ACP_OUTPUT_FRAME_TOO_LARGE')
     const wTerminal = await w.carrier.waitTerminal(120_000)
     expect(wTerminal.kind, 'only the overflow connection terminates').toBe('socket-close')
-    const wOutcome = await Promise.race([
-      overflow.pending,
-      sleep(10_000).then(() => ({ ok: 'pending' as const, value: undefined as Record<string, any> | undefined })),
-    ])
-    expect(wOutcome.ok === true && (wOutcome as { value?: Record<string, any> }).value?.stopReason === 'end_turn',
-      'the overflow connection is never given a successful StopReason').toBe(false)
+    await w.view.connection.closed.catch(() => undefined)
+    const wOutcome = await overflow.pending
+    expect(wOutcome.ok, 'the overflow connection is never given a successful StopReason').toBe(false)
     const wContent = contentUpdatesFrom(w.view, sessionW, overflow.fromUpdates)
     for (const update of wContent) {
       expect(update.update.sessionUpdate, 'only the already-delivered tool start or a read-only projection is allowed')
@@ -568,49 +565,52 @@ test.skipIf(process.platform !== 'linux')('real ACP output pressure closes only 
     primary = error
     throw error
   } finally {
+    const cleanupErrors: Error[] = []
+    const runCleanup = async (cleanupLabel: string, action: () => Promise<unknown>): Promise<void> => {
+      try {
+        await action()
+      } catch (error) {
+        cleanupErrors.push(new Error(`${cleanupLabel}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
+      }
+    }
     if (readHoldArmed) {
       holdReads = false
       releaseReadGate?.()
     }
-    // Release the non-cooperative Store read and the read gate before joining
-    // the real owners; a failed case must never leave either one held.
     if (readArmPath !== undefined) {
-      try { rmSync(readArmPath, { force: true }) } catch { /* already absent */ }
+      try {
+        rmSync(readArmPath, { force: true })
+      } catch (error) {
+        cleanupErrors.push(new Error(`pressure read arm removal: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
+      }
     }
     if (readReleasePath !== undefined) {
-      try { writeFileSync(readReleasePath, 'release\n', { mode: 0o600, flag: 'wx' }) } catch { /* already released */ }
-    }
-    for (const view of views.reverse()) await view.close().catch(() => undefined)
-    for (const carrier of carriers.reverse()) await carrier.close().catch(() => undefined)
-    if (peer !== undefined) {
-      try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }
-    }
-    if (tui !== undefined && !tui.closed) {
-      try { await waitForComposerSeat(tui, 'pressure TUI cleanup') } catch { /* the exit gesture still owns its own refusal */ }
-      let gracefulError: unknown
       try {
-        await tui.exitGracefully()
+        writeFileSync(readReleasePath, 'release\n', { mode: 0o600 })
       } catch (error) {
-        gracefulError = error
-      }
-      const exit = await tui.close().catch(error => {
-        if (primary === undefined) throw error
-        return undefined
-      })
-      if (gracefulError === undefined) {
-        expect(exit?.code, 'pressure TUI native exit code').toBe(0)
-        expect(exit?.signal, 'pressure TUI native exit signal').toBeNull()
-      } else if (primary === undefined) {
-        throw gracefulError
+        cleanupErrors.push(new Error(`pressure read release ${readReleasePath}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
       }
     }
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) {
-        throw new AggregateError([primary, cleanupError], 'ACP pressure failure and Scene cleanup failure')
+    for (const currentView of [...views].reverse()) await runCleanup(`pressure View ${currentView.carrier.carrierId} close`, () => currentView.close())
+    for (const currentCarrier of [...carriers].reverse()) await runCleanup(`pressure carrier ${currentCarrier.carrierId} close`, () => currentCarrier.close())
+    const currentPeer = peer
+    if (currentPeer !== undefined) await runCleanup('pressure peer finalize', () => scene.finishEntry(currentPeer))
+    const currentTui = tui
+    if (currentTui !== undefined && !currentTui.closed) {
+      await runCleanup('pressure TUI composer readiness', () => waitForComposerSeat(currentTui, 'pressure TUI cleanup'))
+      await runCleanup('pressure TUI graceful exit', () => currentTui.exitGracefully())
+      await runCleanup('pressure TUI close', async () => {
+        const exit = await currentTui.close()
+        if (exit.code !== 0 || exit.signal !== null) throw new Error(`native exit ${JSON.stringify(exit)}`)
+      })
+    }
+    await runCleanup('pressure Scene dispose', () => scene.dispose())
+    if (primary !== undefined) {
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([primary, ...cleanupErrors], 'ACP pressure failure and cleanup failures')
       }
-      throw cleanupError
+    } else if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'ACP pressure cleanup failures')
     }
   }
 })

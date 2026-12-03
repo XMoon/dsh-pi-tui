@@ -551,13 +551,10 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       prompt: [{ type: 'image', mimeType: 'image/png', data: 'AA=A' }],
     }).then(() => undefined, error => error)
     expect(invalidBase64, 'non-canonical Base64 is rejected').toBeInstanceOf(acp.RequestError)
-    const invalidData = (invalidBase64 as any).data
-    if (invalidData?.code !== undefined) {
-      // The Host classification, when the request reaches it, keeps its stable
-      // pair. A pinned-SDK pre-Host refusal is not renamed into a Host failure.
-      expect(invalidData.code, 'malformed image classification').toBe('LOCAL_ACP_PROMPT_HOST_REJECTED')
-      expect(invalidData.hostCode, 'Session Controller classification').toBe('session/attachment-invalid')
-    }
+    expect((invalidBase64 as any).data?.code, 'malformed image reaches Host admission')
+      .toBe('LOCAL_ACP_PROMPT_HOST_REJECTED')
+    expect((invalidBase64 as any).data?.hostCode, 'malformed image keeps the Host code')
+      .toBe('session/attachment-invalid')
     const mimeMismatch = await view.request(acp.methods.agent.session.prompt, {
       sessionId,
       prompt: [{ type: 'image', mimeType: 'image/jpeg', data: smallPng.toString('base64') }],
@@ -572,10 +569,8 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       prompt: [{ type: 'image', mimeType: 'image/png', data: overPng.toString('base64') }],
     }).then(() => undefined, error => error)
     expect(overLimit, 'the real per-image ceiling rejects the oversized raster').toBeInstanceOf(acp.RequestError)
-    if ((overLimit as any).data?.code !== undefined) {
-      expect((overLimit as any).data.code, 'oversize Host classification').toBe('LOCAL_ACP_PROMPT_HOST_REJECTED')
-      expect((overLimit as any).data.hostCode, 'oversize Host code').toBe('session/attachment-invalid')
-    }
+    expect((overLimit as any).data?.code, 'oversize Host classification').toBe('LOCAL_ACP_PROMPT_HOST_REJECTED')
+    expect((overLimit as any).data?.hostCode, 'oversize Host code').toBe('session/attachment-invalid')
     const firstBlob = deterministicFileBytes(942, 2048 + 3)
     const a4Error = await view.request(acp.methods.agent.session.prompt, {
       sessionId,
@@ -760,45 +755,50 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     primary = error
     throw error
   } finally {
-    // Release every deliberately non-cooperative barrier before joining the
-    // real owners, so a failure can never leave the Host or an upload held.
-    if (barrierPaths !== undefined) {
-      try { rmSync(barrierPaths.admissionArm, { force: true }) } catch { /* already absent */ }
-      for (const path of [barrierPaths.admissionRelease, barrierPaths.uploadHold, barrierPaths.tuiHold]) {
-        try { writeFileSync(path, 'release\n', { mode: 0o600, flag: 'wx' }) } catch { /* already released */ }
-      }
-    }
-    if (view !== undefined) await view.close().catch(() => undefined)
-    if (carrier !== undefined) await carrier.close().catch(() => undefined)
-    if (peer !== undefined) {
-      try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }
-    }
-    if (tui !== undefined && !tui.closed) {
-      try { await waitForComposerSeat(tui, 'input TUI cleanup') } catch { /* the exit gesture still owns its own refusal */ }
-      let gracefulError: unknown
+    const cleanupErrors: Error[] = []
+    const runCleanup = async (cleanupLabel: string, action: () => Promise<unknown>): Promise<void> => {
       try {
-        await tui.exitGracefully()
+        await action()
       } catch (error) {
-        gracefulError = error
-      }
-      const exit = await tui.close().catch(error => {
-        if (primary === undefined) throw error
-        return undefined
-      })
-      if (gracefulError === undefined) {
-        expect(exit?.code, 'input TUI native exit code').toBe(0)
-        expect(exit?.signal, 'input TUI native exit signal').toBeNull()
-      } else if (primary === undefined) {
-        throw gracefulError
+        cleanupErrors.push(new Error(`${cleanupLabel}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
       }
     }
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) {
-        throw new AggregateError([primary, cleanupError], 'ACP input failure and Scene cleanup failure')
+    if (barrierPaths !== undefined) {
+      try {
+        rmSync(barrierPaths.admissionArm, { force: true })
+      } catch (error) {
+        cleanupErrors.push(new Error(`input admission arm removal: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
       }
-      throw cleanupError
+      for (const path of [barrierPaths.admissionRelease, barrierPaths.uploadHold, barrierPaths.tuiHold]) {
+        try {
+          writeFileSync(path, 'release\n', { mode: 0o600 })
+        } catch (error) {
+          cleanupErrors.push(new Error(`input barrier release ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
+        }
+      }
+    }
+    const currentView = view
+    const currentCarrier = carrier
+    const currentTui = tui
+    if (currentView !== undefined) await runCleanup('input View close', () => currentView.close())
+    if (currentCarrier !== undefined) await runCleanup('input carrier close', () => currentCarrier.close())
+    const currentPeer = peer
+    if (currentPeer !== undefined) await runCleanup('input peer finalize', () => scene.finishEntry(currentPeer))
+    if (currentTui !== undefined && !currentTui.closed) {
+      await runCleanup('input TUI composer readiness', () => waitForComposerSeat(currentTui, 'input TUI cleanup'))
+      await runCleanup('input TUI graceful exit', () => currentTui.exitGracefully())
+      await runCleanup('input TUI close', async () => {
+        const exit = await currentTui.close()
+        if (exit.code !== 0 || exit.signal !== null) throw new Error(`native exit ${JSON.stringify(exit)}`)
+      })
+    }
+    await runCleanup('input Scene dispose', () => scene.dispose())
+    if (primary !== undefined) {
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([primary, ...cleanupErrors], 'ACP input failure and cleanup failures')
+      }
+    } else if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'ACP input cleanup failures')
     }
   }
 })
