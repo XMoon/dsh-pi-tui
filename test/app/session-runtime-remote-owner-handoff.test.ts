@@ -92,10 +92,6 @@ interface OpenArm {
   openedSupersede?: boolean
   /** Fail the open with `unavailable` before retaining. */
   fail?: boolean
-  /** Model the lifecycle's OWN bounded archive read succeeding on this open
-   *  (the adapter returns an `archiveCurrent` closure that may admit a still
-   *  unknown root view for the SAME generation). */
-  archiveProof?: boolean
 }
 
 function harness(options: {
@@ -246,8 +242,7 @@ function harness(options: {
             session: { id: request.sessionId },
             client: wrapper,
             // The adapter-owned open-operation currentness read.
-            archiveCurrent: () => arm?.archiveProof === true
-              || (options.archive ?? (() => 'current'))(request.sessionId) === 'current',
+            archiveCurrent: () => (options.archive ?? (() => 'current'))(request.sessionId) === 'current',
           },
         },
       }
@@ -2374,7 +2369,8 @@ test('a switch to an archived target is refused before the navigation stops the 
 test('a stop-and-quiesce switch refuses an unprovable archive state before any open', async () => {
   // Direct owns the old owner's Host lifecycle, so it cannot dispatch an async
   // archive proof before the stop: unknown fails closed here. A detach-client
-  // backend instead lets its ONE lifecycle open perform the bounded proof.
+  // backend instead lets its ONE lifecycle open wait on the SAME root
+  // readmission and refuse an unknown view; it opens no second follow.
   const h = harness({
     archive: id => (id === 'session-b' ? 'unknown' : 'current'),
     retirement: { navigationKind: 'stop-and-quiesce' },
@@ -3188,17 +3184,4 @@ test('a held navigation gate never lets a stale archive detach re-target the new
     'the queued A task observes the replaced owner before entering the barrier')
   assert.equal(h.core.currentSessionId(), 'session-b')
   assert.equal(h.countRefs('session-b'), 1, 'the new owner reference is untouched')
-})
-
-test('an unknown root admits the bounded lifecycle proof at the final publication cut', async () => {
-  const h = harness({ archive: () => 'unknown' })
-  h.publishRetained('session-a')
-  // The lifecycle open's OWN bounded read proved this exact target current on
-  // the captured generation; the app layer asks the adapter-owned closure.
-  h.arms.set('session-b', { archiveProof: true })
-  const outcome = await h.runtime.switchSessionOutcome('session-b')
-  assert.equal(outcome.kind, 'committed',
-    'the lifecycle bounded pre/post proof admits the target while the root stays unproven')
-  assert.equal(h.core.currentSessionId(), 'session-b')
-  assert.equal(h.countRefs('session-b'), 1)
 })

@@ -64,8 +64,8 @@ export interface RemoteBackendRuntimeOptions {
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
   /** SB-3: the ONE Client-root archive fact, borrowed by every revision. */
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
-  /** SB-3: the root observation revision an open's bounded proof binds to. */
-  readonly archiveRevision?: () => number
+  /** SB-3: the ONE root observation change subscription for an unknown open. */
+  readonly archiveSubscribe?: (listener: () => void) => () => void
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
   /** The ONE shared Client runtime source every adapter consumes: the M3-1
@@ -159,7 +159,7 @@ export async function createRemoteBackendRuntime(
       ...(options.surfaceRevision === undefined ? {} : { surfaceRevision: options.surfaceRevision }),
       ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
       ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
-      ...(options.archiveRevision === undefined ? {} : { archiveRevision: options.archiveRevision }),
+      ...(options.archiveSubscribe === undefined ? {} : { archiveSubscribe: options.archiveSubscribe }),
       ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
     })
     unwind.push(() => semantics.dispose())

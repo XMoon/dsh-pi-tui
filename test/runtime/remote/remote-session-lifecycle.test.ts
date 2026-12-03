@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import {
   RemoteSessionLifecycle,
   type RemoteLifecycleSessions,
@@ -48,9 +48,9 @@ function harness() {
   const counts = new Map<string, number>()
   const blankBits = new Map<string, boolean>()
   let generation: { id: number } | undefined = { id: 1 }
-  // The root observation's accepted-view revision; a bounded archive proof is
-  // valid only while it is unchanged.
-  let archiveRevision = 0
+  // The ONE root observation's change listeners (the open admission waits on
+  // this SAME subscription; there is no second follow proof).
+  const archiveListeners = new Set<() => void>()
   let createResult: string | undefined
   let createError: unknown
   let createHook: (() => void) | undefined
@@ -206,7 +206,10 @@ function harness() {
   const lifecycle = new RemoteSessionLifecycle(sessions, {
     getSnapshot: () => generation,
     subscribe: () => () => {},
-  }, workspace, sessionList, sessionId => archiveState(sessionId), () => archiveRevision)
+  }, workspace, sessionList, sessionId => archiveState(sessionId), listener => {
+    archiveListeners.add(listener)
+    return () => { archiveListeners.delete(listener) }
+  })
   return {
     lifecycle,
     calls,
@@ -241,9 +244,8 @@ function harness() {
     setFollowFrames: (frames: typeof followFrames) => { followFrames = frames },
     setArchiveState: (next: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility) => {
       archiveState = next
-      archiveRevision += 1
+      for (const listener of [...archiveListeners]) listener()
     },
-    bumpArchiveRevision: () => { archiveRevision += 1 },
     setFollowFailure: (error: unknown) => { followFailure = error },
     setFollowHook: (hook: () => void) => { followHook = hook },
     setSessionListRows: (rows: RemoteSessionListRowLike[]) => { sessionListRows = rows },
@@ -787,30 +789,31 @@ test('open refuses a proven archived target before any acquisition', async () =>
   assert.equal(result.outcome.kind, 'unavailable')
   assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
   assert.deepEqual(h.calls.retains, [], 'an archived target is never retained')
-  assert.equal(h.calls.follows, 0, 'a READY archive view needs no bounded proof')
+  assert.equal(h.calls.follows, 0, 'a READY archive view needs no follow')
 })
 
-test('open proves an unknown archive view with ONE bounded baseline and refuses an archived target', async () => {
+test('an unknown archive view waits on the SAME root subscription and refuses an archived target', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
   h.setArchiveState(() => 'unknown')
-  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: ['session-a'] } }])
-  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveState(() => 'archived')
+  const result = await pending
   assert.equal(result.outcome.kind, 'unavailable')
   assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
-  assert.equal(h.calls.follows, 1, 'exactly ONE bounded baseline read')
+  assert.equal(h.calls.follows, 0, 'the open wait adds no second follow')
   assert.deepEqual(h.calls.retains, [], 'zero retain for a proven archived target')
 })
 
-test('open admits an unknown archive view once the bounded baseline proves the target current', async () => {
+test('an unknown archive view opens after the SAME root subscription reports current', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
-  let calls = 0
-  h.setArchiveState(() => (calls++ === 0 ? 'unknown' : 'current'))
-  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
-  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
+  h.setArchiveState(() => 'current')
+  const result = await pending
   assert.equal(result.outcome.kind, 'opened')
-  assert.equal(h.calls.follows, 1, 'one bounded proof before retain')
+  assert.equal(h.calls.follows, 0, 'no bounded follow is opened')
   assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
 })
 
@@ -1274,45 +1277,44 @@ test('the opened handle carries the open operation archive currentness read', as
   assert.equal(handle!.archiveCurrent!(), false)
 })
 
-test('an unknown root keeps the bounded proof valid only on its own generation', async () => {
+test('an aborted unknown root wait releases without retaining', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
   h.setArchiveState(() => 'unknown')
-  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
-  const result = await h.lifecycle.open({ sessionId: 'session-a' })
-  assert.equal(result.outcome.kind, 'opened')
-  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
-  assert.equal(handle!.archiveCurrent!(), true, 'the SAME generation bounded read stands')
+  const controller = new AbortController()
+  const pending = h.lifecycle.open({ sessionId: 'session-a', signal: controller.signal })
+  controller.abort()
+  const result = await pending
+  assert.equal(result.outcome.kind, 'cancelled')
+  assert.deepEqual(h.calls.retains, [])
+})
+
+test('an unknown root that never becomes ready refuses after the one admission deadline', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const pending = h.lifecycle.open({ sessionId: 'session-a' })
+    mock.timers.tick(5_000)
+    const result = await pending
+    assert.equal(result.outcome.kind, 'unavailable')
+    assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /unknown/u)
+    assert.deepEqual(h.calls.retains, [], 'the deadline refuses without acquiring')
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('a generation replacement during the unknown-root wait supersedes without retaining', async () => {
+  const h = harness()
+  h.setCatalogued('session-a', true)
+  h.setArchiveState(() => 'unknown')
+  const pending = h.lifecycle.open({ sessionId: 'session-a' })
   h.setGeneration(2)
-  assert.equal(handle!.archiveCurrent!(), false, 'a replaced generation invalidates the proof')
-})
-
-test('a root archived fact observed during the bounded pre-proof refuses with ZERO retain', async () => {
-  const h = harness()
-  h.setCatalogued('session-a', true)
-  h.setArchiveState(() => 'unknown')
-  // The controlled follow delivers its current baseline, then the root observes
-  // the archived fact before the proof is consumed (a real state change at the
-  // bounded-read completion, not a getter call-count switch).
-  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
-  h.setFollowHook(() => { h.setArchiveState(() => 'archived') })
-  const result = await h.lifecycle.open({ sessionId: 'session-a' })
-  assert.equal(result.outcome.kind, 'unavailable')
-  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
-  assert.deepEqual(h.calls.retains, [], 'the irreversible acquire never ran')
-  assert.equal(h.calls.follows, 1, 'the same bounded read is reused')
-})
-
-test('a bounded proof invalidated by a newer root revision no longer authorises the opened cut', async () => {
-  const h = harness()
-  h.setCatalogued('session-a', true)
-  h.setArchiveState(() => 'unknown')
-  h.setFollowFrames([{ type: 'baseline', value: { items: [], archivedSessionIds: [] } }])
-  const result = await h.lifecycle.open({ sessionId: 'session-a' })
-  assert.equal(result.outcome.kind, 'opened')
-  const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
-  assert.equal(handle!.archiveCurrent!(), true, 'the same-revision proof stands')
-  h.bumpArchiveRevision()
-  assert.equal(handle!.archiveCurrent!(), false,
-    'a newer root revision supersedes the historical bounded proof even on the same generation')
+  h.setArchiveState(() => 'current')
+  const result = await pending
+  assert.equal(result.ownership, 'superseded')
+  assert.equal(result.outcome.kind, 'cancelled')
+  assert.deepEqual(h.calls.retains, [], 'a stale generation never authorizes the retained target')
 })
