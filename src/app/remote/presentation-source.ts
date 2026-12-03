@@ -105,7 +105,9 @@ export interface RemoteSessionFacts {
    * a currentness check could mistake for a normal (or missing) binding.
    * `isTransportTokenCurrent` compares the exact identity either way: a
    * Connection rollover invalidates both kinds, and a real Session additionally
-   * requires the same binding object.
+   * requires the same binding object. Current Session ownership is NOT inferred
+   * from this sentinel: the application facts check the SessionScope authority
+   * before this transport identity.
    */
   captureTransportToken(sessionId: string): unknown
   /** Whether the captured transport token still matches the live identity. */
@@ -145,8 +147,9 @@ export interface RemoteSessionFacts {
  */
 const SESSIONLESS_TRANSPORT_ID = ''
 
-/** The explicit sessionless transport identity: the Connection generation, and
- *  the fact that no Session binding exists by definition. */
+/** The explicit sessionless transport identity: the Connection generation and
+ *  the sessionless sentinel kind. Current Session ownership is fenced by the
+ *  separate SessionScope authority and is never inferred from this token. */
 interface SessionlessTransportToken {
   readonly generation: unknown
   readonly sessionless: true
@@ -308,10 +311,12 @@ export function createRemotePresentationSource(
         if (captured.generation === undefined) return false
         if (!Object.is(captured.generation, generation.getSnapshot())) return false
         if (captured.sessionless === true) {
-          // Only the sessionless sentinel carries this kind, and it stays
-          // current only while the surface really has no bound Session.
+          // The sessionless kind proves the transport generation and the
+          // sentinel identity. It does NOT prove current Surface Session
+          // ownership: the application facts check the SessionScope authority
+          // first and refuse a captured sessionless scope once a subject
+          // appears.
           return sessionId === SESSIONLESS_TRANSPORT_ID
-            && sessions.binding(SESSIONLESS_TRANSPORT_ID as never) === undefined
         }
         // A REAL Session identity requires the exact binding object; a missing
         // binding is NOT a current transport (the pre-fix fallback).
