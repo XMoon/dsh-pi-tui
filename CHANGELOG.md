@@ -14,6 +14,7 @@
 ### 修复
 
 - Fullscreen 拖选复制去除布局补白和软折行，保留真实换行与代码缩进。
+- Daemon 模式：修复无会话 Client 在 Settings 保存 Daemon→Direct 后退出时不显示整机 Host 停止确认、且无法退出的问题。
 
 ## [0.5.9] - 2026-12-01
 

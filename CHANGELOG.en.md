@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fullscreen drag-copy omits layout padding and soft wraps while preserving real line breaks and code indentation.
+- Daemon mode: fixed a sessionless Client not showing the whole-Host stop confirm and failing to exit after saving Daemon→Direct in Settings.
 
 ## [0.5.9] - 2026-12-01
 
