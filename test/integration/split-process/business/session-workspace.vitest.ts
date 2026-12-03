@@ -809,6 +809,10 @@ test('an external archive publishes the ordinary clear for a current draft and k
 
     await clientA.type('keep this draft through the external archive')
     await waitForComposerPrefix(clientA, 'keep this draft', 'A holds a real draft')
+    // The pre-archive durable cut. `makeSessionNonblank` may seed more than one
+    // durable user row; the contract here is that the archive + ordinary clear
+    // submit NOTHING new, so compare the post-clear log against this cut.
+    const archiveCut = durableEvents(scene, sessionY).length
     await openWorkspace(clientB, 'B opens the Workspace to archive A\'s Session')
     await focusSearchResult(clientB, sessionY, 'B selects A\'s Session')
     await clientB.press('F3')
@@ -827,8 +831,8 @@ test('an external archive publishes the ordinary clear for a current draft and k
       'the PiTUI main draft stays editable in sessionless state').toBe(true)
     expect(lastSurfaceStatus(clientA)?.openSessionId,
       'the archived current owner is no longer retained').toBeUndefined()
-    expect(durableEvents(scene, sessionY).some(event => event.type === 'user/message'),
-      'the seed is the only A message; no draft was auto-submitted').toBe(true)
+    expect(durableEvents(scene, sessionY).slice(archiveCut).filter(event => event.type === 'user/message'),
+      'the external archive and ordinary clear submitted no draft message').toHaveLength(0)
     const clearCut = durableEvents(scene, sessionY).length
     await clientA.press('Ctrl+U')
     await sleep(250)
