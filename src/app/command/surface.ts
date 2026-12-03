@@ -1350,26 +1350,39 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           const location: StandingSkillLocation = { kind: 'host-workspace', workspaceId }
           return deps.catalog.skills.standing(presetId, location, readSignal)
         },
-        // §2.2/§16 final-install fence: the Remote target's admission
-        // transport identity (captured ONCE at refresh admission, only ever
-        // COMPARED before installSnapshot — a same-id binding rollover in
-        // the settle→install gap must not commit the retired read; review
-        // round 2's final-gap finding). The Direct agent-scoped target has
-        // no transport identity here — its reader owns the checks.
+        // §2.2/§16 final-install fence: the target's admission identity is
+        // captured ONCE at refresh admission and only ever COMPARED before
+        // installSnapshot. A live Session target is fenced by its transport
+        // token; a sessionless (standing) target is fenced by the exact none
+        // scope + generation, so a late standing read can never install under
+        // a Session published while it was in flight. The Direct agent-scoped
+        // target has no transport identity here — its reader owns the checks.
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            if (sessionId === undefined) return undefined
+            if (sessionId === undefined) {
+              return { kind: 'sessionless', generation: deps.ownership.generation() }
+            }
             const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
             if (connectionGeneration === undefined) return undefined
             return {
+              kind: 'session',
               transportToken: deps.remoteCommandSource!.captureTransportToken(sessionId),
               connectionGeneration,
             }
           },
           isTargetCurrent: (identity: unknown) => {
+            const captured = identity as {
+              readonly kind?: 'session' | 'sessionless'
+              readonly generation?: number
+              readonly transportToken?: unknown
+              readonly connectionGeneration?: unknown
+            } | undefined
+            if (captured?.kind === 'sessionless') {
+              return deps.ownership.currentSessionId() === undefined
+                && deps.ownership.generation() === captured.generation
+            }
             const sessionId = deps.ownership.currentSessionId()
-            const captured = identity as { readonly transportToken?: unknown; readonly connectionGeneration?: unknown } | undefined
             if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
             return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
               && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)

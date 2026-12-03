@@ -2,10 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createSplitClientInteractionDelivery } from '../../src/app/remote-process/client-interaction-delivery.ts'
 
-/** Drain the delivery owner's promise-based admission chain (no timers). */
-const flush = async (): Promise<void> => {
-  for (let step = 0; step < 64; step += 1) await Promise.resolve()
-}
+/** One event-loop turn: the delivery's admission continuation runs on the
+ *  microtask queue, so the following macrotask observes its terminal state. */
+const turn = (): Promise<void> => new Promise(resolve => { setImmediate(resolve) })
 
 test('an archived Session clears the subject; Unarchive alone waits for an explicit reopen', async () => {
   let archive: 'current' | 'archived' | 'unknown' = 'archived'
@@ -41,28 +40,33 @@ test('an archived Session clears the subject; Unarchive alone waits for an expli
     questions: [{ id: 'q1', question: 'Proceed?', options: [{ label: 'Proceed' }] }],
     signal: lifetime.signal,
   }, async () => ({ answers: [] }))
-  await flush()
+  // The official invocation is held in the delivery ledger: no answer has been
+  // fabricated, and the provider has not been presented.
+  assert.equal(delivery.currentEligibleRequests().length, 1, 'the forwarded invocation is held')
+  await turn()
   assert.equal(presented, 0, 'an archived Session never presents a forwarded form')
 
   // The ordinary live->none publication clears the committed subject.
   committed = undefined
   notifyCommitted?.()
-  await flush()
-  assert.equal(presented, 0, 'the cleared subject keeps the held request un-presented')
+  await turn()
+  assert.equal(delivery.currentEligibleRequests().length, 1, 'the cleared subject keeps the invocation held')
+  assert.equal(presented, 0, 'the cleared subject keeps the request un-presented')
 
   // Unarchive alone is a fact change, not a re-open: with no committed
   // subject it must not re-present the held request.
   archive = 'current'
   delivery.bindArchiveEligibility(() => archive)
-  await flush()
+  await turn()
+  assert.equal(delivery.currentEligibleRequests().length, 1, 'the unarchived fact alone does not settle the request')
   assert.equal(presented, 0, 'Unarchive alone never re-presents without an explicit reopen')
 
-  // The user explicitly re-opens the same exact Session: now it presents.
+  // The user explicitly re-opens the same exact Session: the provider settles
+  // the held invocation, which is the real presentation checkpoint.
   committed = 's1'
   notifyCommitted?.()
-  await flush()
-  assert.equal(presented, 1, 'the explicit reopen admits the held forwarded Question')
   const result = await pending as { answers: readonly unknown[] }
+  assert.equal(presented, 1, 'the explicit reopen admits the held forwarded Question')
   assert.equal(result.answers.length, 1, 'the real provider answer is forwarded after admission')
   lifetime.abort()
   delivery.dispose()
@@ -94,13 +98,13 @@ test('an unknown archive fact keeps a late forwarded Question un-presented', asy
     questions: [{ id: 'q1', question: 'Proceed?', options: [{ label: 'Proceed' }] }],
     signal: lifetime.signal,
   }, async () => ({ answers: [] }))
-  await flush()
+  assert.equal(delivery.currentEligibleRequests().length, 1, 'the unknown fact holds the invocation')
+  await turn()
   assert.equal(presented, 0, 'unknown is not an admissible presentation fact')
   archive = 'current'
   delivery.bindArchiveEligibility(() => archive)
-  await flush()
-  assert.equal(presented, 1, 'a proven-current revision presents the held Question')
   await pending
+  assert.equal(presented, 1, 'a proven-current revision presents the held Question')
   lifetime.abort()
   delivery.dispose()
 })

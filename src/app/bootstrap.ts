@@ -90,7 +90,7 @@ import type { TuiApp } from '../tui-app.ts'
 import { PI_TUI_EXTENSIONS_SERVICE, type PiTuiExtensionService } from '../extensions.ts'
 import { type CommandRegistryLike, type TuiCommandRunner } from '../commands.ts'
 import { diagFromEnv, dshHome, type Diag } from '../runtime/process/diagnostics.ts'
-import { observeSettled, runDetached, runOwned } from '../runtime/process/tasks.ts'
+import { runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
 import { FileHistorySearchSource } from '../client/history/search.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
@@ -2447,7 +2447,11 @@ export function applyRunnerWithRuntime(
       // factory, so the old scoped claims are withdrawn before the first
       // editable none frame; a confirmed Workspace is required for the Host
       // read, and its existing incomplete/selection projection stays local
-      // otherwise (never a Client-cwd guess).
+      // otherwise (never a Client-cwd guess). The captured none generation is
+      // the notice fence: a Session published while the read was in flight
+      // owns its own catalog, and this late read's notice must not paint into
+      // that scope.
+      const noneGeneration = ownership.generation()
       runOwned('sessionless standing catalog refresh after archive', () => command.runner().refreshStandingCatalog(
         command.runner().effectivePresetId,
         'invalidation',
@@ -2456,6 +2460,8 @@ export function applyRunnerWithRuntime(
         sessionId: () => ownership.currentSessionId(),
         onResult: (outcome) => {
           if (outcome.kind === 'applied' && outcome.notice !== undefined
+            && ownership.currentSessionId() === undefined
+            && ownership.generation() === noneGeneration
             && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
             surface.display.notify(outcome.notice, 'error')
           }
@@ -4167,17 +4173,12 @@ export function applyRunnerWithRuntime(
      *  owner. The runtime captures the exact scope, drains the existing
      *  barrier and publishes the ordinary none commit; Direct never
      *  auto-detaches and keeps its exact restricted owner. */
-    /** The ONE Remote live->none attempt of an exact owner generation.
-     *  Repeated root frames of the SAME fact must not queue a second clear;
-     *  a new owner generation is a new attempt. */
-    let archiveDetachAttempt: {
-      readonly sessionId: string
-      readonly generation: number
-      readonly promise: Promise<void>
-    } | undefined
     /** The last observed archive posture of the current owner. Only a REAL
      *  archived transition (or the initial observation) starts one attempt
-     *  or paints the one Direct notice; a repeated fact frame does neither. */
+     *  or paints the one Direct notice; a repeated fact frame does neither.
+     *  A later archived phase after a non-archived one is a NEW legal attempt,
+     *  even while an older attempt is still settling — the runtime's exact
+     *  scope/owner gate decides whether that older task may still publish. */
     let observedArchivePosture: {
       readonly sessionId: string
       readonly generation: number
@@ -4185,16 +4186,11 @@ export function applyRunnerWithRuntime(
     } | undefined
     const maybeDetachArchived = (currentId: string): boolean => {
       if (remoteSources === undefined) return false
-      const generation = ownership.generation()
-      const existing = archiveDetachAttempt
-      if (existing !== undefined
-        && existing.sessionId === currentId
-        && existing.generation === generation) return true
       // A scope invalidation microtask may still carry the publishing
       // transition's AsyncLocalStorage store. Exit it explicitly: the clear is
       // an EXTERNAL task admission, never a re-entrant gate call.
       ownership.gate.runOutside(() => {
-        const promise = (async () => {
+        runDetached('session archive detach', async () => {
           const outcome = await sessionRuntime.detachArchivedCurrent(currentId)
           if (outcome.kind === 'released-with-failures') {
             for (const failure of outcome.failures) {
@@ -4205,12 +4201,7 @@ export function applyRunnerWithRuntime(
               })
             }
           }
-        })()
-        archiveDetachAttempt = { sessionId: currentId, generation, promise }
-        runDetached('session archive detach', () => promise, { diag, sessionId: () => ownership.currentSessionId() })
-        observeSettled(promise, () => {
-          if (archiveDetachAttempt?.promise === promise) archiveDetachAttempt = undefined
-        })
+        }, { diag, sessionId: () => ownership.currentSessionId() })
       })
       return true
     }

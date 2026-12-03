@@ -7164,6 +7164,71 @@ test('a short confirmation frame keeps Cancel and the risks but withholds the St
   h.dispose()
 })
 
+test('a 44-column danger frame wraps the complete risk and admits the real Stop click', async () => {
+  const stops: string[] = []
+  const h = harness({
+    columns: 44,
+    rows: 20,
+    onArchiveSession: async () => ({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }),
+    onConfirmArchiveStop: async (sessionId) => {
+      stops.push(sessionId)
+      return { kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' }
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  const page = h.view()
+  const normalized = page.replace(/\s+/gu, ' ')
+  assert.ok(normalized.includes('Work will be requested to stop. Queued input may be discarded.'),
+    `the complete queued-input risk is readable at 44 columns:\n${page}`)
+  assert.ok(normalized.includes('Session history will be retained.'),
+    `the second risk is readable at 44 columns:\n${page}`)
+  assert.ok(page.includes('Stop & Archive'),
+    `the complete decision fits beside Cancel at 44x20:\n${page}`)
+  const frame = panelFrame(h)
+  const stopLine = frame.findIndex(line => line.includes('Stop & Archive'))
+  assert.ok(stopLine >= 0)
+  const stopColumn = frame[stopLine]!.indexOf('Stop & Archive') + 2
+  await clickCell(h, stopColumn, stopLine)
+  await h.paint()
+  assert.deepEqual(stops, [OTHER], 'a real pointer click on the painted Stop row dispatches once')
+  h.dispose()
+})
+
+test('a 44-column footer keeps Actions and Close for the Current Session', async () => {
+  const h = harness({ columns: 44, rows: 20, onCopySessionId: async () => true })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  const footer = panelFrame(h).at(-1)!
+  assert.ok(footer.includes('Actions'), `the shared compaction keeps the real Actions entry:\n${footer}`)
+  assert.ok(footer.includes('Close'), `the shared compaction keeps Close:\n${footer}`)
+  h.dispose()
+})
+
 test('an archived row advertises Unarchive as its Enter verb and dispatches it once', async () => {
   const calls: Array<{ readonly sessionId: string; readonly revision: number }> = []
   const h = harness({

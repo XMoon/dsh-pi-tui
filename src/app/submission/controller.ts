@@ -1471,17 +1471,21 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           }
           await deps.session.ensureSession()
           if (deps.isCleanedUp()) return undefined
-          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
-            // The submitted exact A was archived/cleared while ensureSession
-            // was in flight: take the SAME stale restore/ack exit instead of
-            // settling the attempt as an ordinary sessionless end.
-            activationSuperseded = true
-            return undefined
-          }
           return deps.liveAgent()?.session.id
         }
         const sessionId = await resolveSession()
         if (deps.isCleanedUp()) return
+        // The FINAL outer cut: the exact subject and an accepted activation
+        // scope are re-proved after the LAST await of resolveSession, before
+        // history persistence or the no-agent early exit. A Session cleared in
+        // the resolve-return -> continuation gap still takes the original
+        // stale restore/ack/hold settlement instead of losing the text.
+        if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+          activationSuperseded = true
+        }
+        if (activatedScope !== undefined && !deps.scope.isCurrent(activatedScope)) {
+          activationSuperseded = true
+        }
         if (activationSuperseded) {
           if (!lifetimeOwnsSurface()) return
           const restored = restoreStaleDraft(text, submittedSubject, submitRequestId)

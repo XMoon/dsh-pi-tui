@@ -984,6 +984,55 @@ test('a live Session refuses a sessionless standing refresh, so Add directory ne
   }
 })
 
+test('a sessionless standing read cannot install after a Session publication', async () => {
+  const source = controlledRemoteSource({})
+  let sessionId: string | undefined
+  let generation = 1
+  const harness = fakeRunnerDeps({
+    remoteSource: source,
+    currentSessionId: () => sessionId,
+    generation: () => generation,
+  })
+  const resolves: Array<(value: import('../../src/runtime/catalog-port.ts').StandingSkillRead) => void> = []
+  recordStandingReads(harness, () => new Promise(resolve => { resolves.push(resolve) }))
+  try {
+    harness.register()
+    const stale = harness.surface.requestCatalogRefresh({
+      source: 'invalidation',
+      target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
+    })
+    assert.equal(resolves.length, 1, 'the sessionless standing read reached the Host capability')
+    // B publishes while the standing read is still in flight; every commit
+    // bumps the owner generation, so the captured none scope is no longer the
+    // same installation target.
+    sessionId = 'session-b'
+    generation = 2
+    resolves[0]!({
+      catalog: { skills: [], complete: false },
+      notice: 'Select a Host workspace to load skills.',
+    })
+    const staleOutcome = await stale
+    assert.equal(staleOutcome.kind, 'superseded',
+      'the late none read is rejected at the coordinator final install cut')
+
+    // The next validated none scope owns its own standing read.
+    sessionId = undefined
+    generation = 3
+    const valid = harness.surface.requestCatalogRefresh({
+      source: 'invalidation',
+      target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
+    })
+    assert.equal(resolves.length, 2, 'the new none scope starts a fresh standing read')
+    resolves[1]!({
+      catalog: { skills: [{ name: 'host-skill', description: 'Host skill', modelInvocable: true }], complete: true },
+    })
+    assert.equal((await valid).kind, 'applied',
+      'a read admitted under the current none scope still installs normally')
+  } finally {
+    harness.dispose()
+  }
+})
+
 test('disposeCatalog releases the Skills subscription BEFORE the coordinator and unsubscribes the generation listener', () => {
   const source = controlledRemoteSource({})
   const harness = fakeRunnerDeps({

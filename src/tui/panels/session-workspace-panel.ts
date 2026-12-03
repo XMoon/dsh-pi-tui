@@ -4003,18 +4003,22 @@ export class SessionWorkspacePanel implements Component {
       lines.push(fit(color.textDim('Requesting stop and archive…'), width))
       return { lines: lines.slice(0, budget), regions }
     }
-    // The exact target and BOTH risks are the mandatory readable body. A short
-    // frame first keeps Cancel and the risks; Stop & Archive is painted (and
-    // therefore activatable) only when the whole decision is readable.
-    if (budget > 2) lines.push(fit(color.text(sanitizedPhysicalLine(identity)), width))
-    if (budget > 2) lines.push(fit(color.textDim(activity), width))
-    const riskStart = lines.length
-    const riskLines = [riskOne, riskTwo]
-    for (const risk of riskLines) {
-      if (lines.length >= budget - 1) break
-      lines.push(fit(color.textDim(risk), width))
+    // The exact target and BOTH risks are the mandatory readable body. Wrap
+    // with the SAME renderer width: a long queued-input risk must never be
+    // truncated while an activatable Stop is still painted. The whole decision
+    // (identity + activity + both risks + Cancel + Stop) must fit before the
+    // Stop action/hit/keyboard admission exists.
+    const body: Array<{ readonly text: string; readonly strong: boolean }> = [
+      ...wrapTextWithAnsi(sanitizedPhysicalLine(identity), width).map(text => ({ text, strong: true })),
+      ...wrapTextWithAnsi(sanitizedPhysicalLine(activity), width).map(text => ({ text, strong: false })),
+      ...wrapTextWithAnsi(riskOne, width).map(text => ({ text, strong: false })),
+      ...wrapTextWithAnsi(riskTwo, width).map(text => ({ text, strong: false })),
+    ]
+    const decisionReadable = body.length + 2 <= budget
+    const bodyCount = Math.min(body.length, Math.max(0, budget - 1))
+    for (const line of body.slice(0, bodyCount)) {
+      lines.push(fit(line.strong ? color.text(line.text) : color.textDim(line.text), width))
     }
-    const wholeRiskPainted = lines.length - riskStart === riskLines.length
     const cancelIndex = lines.length
     if (cancelIndex < budget) {
       lines.push(this.pageRowLine('Cancel', page.index === 0, width))
@@ -4022,7 +4026,7 @@ export class SessionWorkspacePanel implements Component {
       this.lastPaintedConfirmCancel = true
     }
     const stopIndex = lines.length
-    if (wholeRiskPainted && stopIndex < budget) {
+    if (decisionReadable && stopIndex < budget) {
       lines.push(this.pageRowLine('Stop & Archive', page.index === 1, width))
       regions.push({ kind: 'page-row', id: 'stop', xStart: 0, xEnd: Math.max(0, width - 1), line: stopIndex })
       this.lastPaintedConfirmStop = true
@@ -4609,7 +4613,7 @@ export class SessionWorkspacePanel implements Component {
           segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId: this.selectedSearchSessionId })
         }
         if (this.canManageSessions()) {
-          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId: this.selectedSearchSessionId })
+          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId: this.selectedSearchSessionId })
         }
       }
       segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
@@ -4657,7 +4661,7 @@ export class SessionWorkspacePanel implements Component {
           segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
         }
         if (this.canManageSessions()) {
-          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
+          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
         }
       } else if (selected.kind === 'folder' || selected.kind === 'session') {
         const enter = this.enterAction(selected)
@@ -4684,7 +4688,7 @@ export class SessionWorkspacePanel implements Component {
             segments.push({ text: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, priority: 8, short: `Inspect [${SESSION_WORKSPACE_CHORDS.inspect.label}]`, action: 'inspect', ink: 'secondary', targetId })
           }
           if (this.canManageSessions()) {
-            segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 4, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
+            segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId })
           }
         }
       } else {
