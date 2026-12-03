@@ -439,7 +439,7 @@ enough. `PROJECTION_ONLY` is not navigable state.
   suite with `rg --files test | rg 'tern-tsp-'` instead of relying on a
   root-level filename glob.
 - Real-pane operations: [../guides/tern-pane-testing.md](../guides/tern-pane-testing.md)
-  (`scripts/tern-pane-drive.mjs`, `scripts/tern-pane-smoke.mjs`, geometry and
+  (`scripts/tern-pane-drive.mjs`, `test/tooling/tern-pane-smoke.mjs`, geometry and
   instrumentation helpers).
 - SDK pin/source identity: compare the installed source/integrity and pinned
   commit, never a version label alone (see

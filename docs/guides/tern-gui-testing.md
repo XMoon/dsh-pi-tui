@@ -378,13 +378,13 @@ The lane's own pieces:
 | Piece | What it is |
 |---|---|
 | `scripts/tern-gui-drive.mjs` | the GUI driver (the window, the control channel, the control-injected input, the run directory) |
-| `scripts/tern-gui-smoke.mjs` | the committed smoke flow — the worked example, and the end-to-end check of the lane |
-| `scripts/tern-gui-smoke-subject.mts` | the smoke subject (the GUI twin of `tern-pane-smoke-subject.mts`) |
+| `test/tooling/tern-gui-smoke.mjs` | the committed smoke flow — the worked example, and the end-to-end check of the lane |
+| `test/support/tern-driver-smoke-subject.mts` | the shared smoke subject; the headless smoke drives the SAME program |
 | `test/tooling/tern-gui-drive.test.mjs` | the driver's own contract: isolation, one-input-once, the size clamp, the PNG copy — against a fake CLI, so it needs **no display** |
 
 ```sh
 # the lane's positive control
-DISPLAY=:0 node scripts/tern-gui-drive.mjs scripts/tern-gui-smoke.mjs
+DISPLAY=:0 node scripts/tern-gui-drive.mjs test/tooling/tern-gui-smoke.mjs
 
 # the driver's own tests (no display needed)
 node --test test/tooling/tern-gui-drive.test.mjs

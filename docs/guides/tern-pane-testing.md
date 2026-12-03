@@ -41,7 +41,7 @@ and it takes minutes. Run it deliberately, for acceptance evidence.
 | `scripts/tern-pane-drive.mjs` | The driver: `tern serve` lifecycle, the control channel, control-injected input, the node tree, captures, the run directory and the result ledger |
 | `scripts/tern-pane-geometry.mjs` | The visibility oracle: boxes, clipping ancestors, the visible click point. Pure, covered by `test/tooling/tern-pane-geometry.test.mjs` |
 | `scripts/tern-pane-instrument.mjs` | The two remaining rules: which commands may be repeated, and how a path is quoted into the generated launcher. Pure, covered by `test/tooling/tern-pane-instrument.test.mjs` |
-| `scripts/tern-pane-smoke.mjs` + `-smoke-subject.mts` | The committed smoke: the worked example, and the check that the driver still works end to end |
+| `test/tooling/tern-pane-smoke.mjs` + `test/support/tern-driver-smoke-subject.mts` | The committed smoke: the worked example, and the check that the driver still works end to end |
 | Your **flow** module | What to drive and what to assert. It receives the harness handle |
 | Your **subject** `.mts` | The UI under test, mounted in a real pane by `harness.launch` |
 
@@ -68,31 +68,31 @@ instead.
 
 ```sh
 mkdir -p /tmp/not-ours && touch /tmp/not-ours/keep.txt
-node scripts/tern-pane-drive.mjs scripts/tern-pane-smoke.mjs --out /tmp/not-ours
+node scripts/tern-pane-drive.mjs test/tooling/tern-pane-smoke.mjs --out /tmp/not-ours
 # refuses, exits non-zero, and leaves keep.txt untouched
 ```
 
 ## Run the committed smoke first
 
-`scripts/tern-pane-smoke.mjs` is the worked example and the end-to-end check of
-the instrument itself: it resizes, launches `scripts/tern-pane-smoke-subject.mts`
+`test/tooling/tern-pane-smoke.mjs` is the worked example and the end-to-end check of
+the instrument itself: it resizes, launches `test/support/tern-driver-smoke-subject.mts`
 in a real pane, sends a control-injected pointer click and a control-injected key, reads the subject's own
 record back, measures the viewport and captures a PNG. Run it before trusting your
 own flow:
 
 ```sh
-node scripts/tern-pane-drive.mjs scripts/tern-pane-smoke.mjs
+node scripts/tern-pane-drive.mjs test/tooling/tern-pane-smoke.mjs
 ```
 
 ## A flow and its subject
 
-The flow decides everything; read `scripts/tern-pane-smoke.mjs` for the full
+The flow decides everything; read `test/tooling/tern-pane-smoke.mjs` for the full
 shape. The essentials:
 
 ```js
 export default async function (h) {
   await h.resize(400, 600)                                  // verified against stats.viewport
-  const booted = await h.launch(join(h.repo, 'scripts', 'tern-pane-smoke-subject.mts'), { ready: 'pane-smoke ready' })
+  const booted = await h.launch(join(h.repo, 'test', 'support', 'tern-driver-smoke-subject.mts'), { ready: 'driver-smoke ready' })
   h.check('the subject boots inside a real Tern pane', booted)
 
   const snap = h.snapshot()

@@ -4,18 +4,19 @@
  * a control-injected pointer click and a control-injected key, read the
  * subject's own record back, and leave auditable artifacts.
  *
- *   node scripts/tern-gui-drive.mjs scripts/tern-gui-smoke.mjs
+ *   node scripts/tern-gui-drive.mjs test/tooling/tern-gui-smoke.mjs
  *
- * It is the GUI twin of `scripts/tern-pane-smoke.mjs`, and it is the worked
+ * It is the GUI twin of `test/tooling/tern-pane-smoke.mjs`, and it is the worked
  * example for writing your own GUI flow. Everything it asserts is about the
  * INSTRUMENT (the GUI lane works), not about any `/model` or `/preset` surface.
+ * Both flows drive the ONE shared `test/support/tern-driver-smoke-subject.mts`.
  *
  * It also proves the GUI window is a real native window on a real display and
  * that the control-injected pointer/key path reaches the client. The `a11y`
  * tree is the client's tree; physical input and an OS screen reader are not
  * exercised. The theme switch is not exercised by this smoke.
  *
- * @module scripts/tern-gui-smoke
+ * @module test/tooling/tern-gui-smoke
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -43,8 +44,8 @@ export default async function (h) {
   h.check('the window took the requested content size', size.clamped === false,
     `requested=${JSON.stringify(size.requested)} actual=${JSON.stringify(size.viewport)}`)
   h.measure('the window minimum size', JSON.stringify(size))
-  const subject = join(h.repo, 'scripts', 'tern-gui-smoke-subject.mts')
-  const booted = await h.launch(subject, { ready: 'gui-smoke ready' })
+  const subject = join(h.repo, 'test', 'support', 'tern-driver-smoke-subject.mts')
+  const booted = await h.launch(subject, { ready: 'driver-smoke ready' })
   h.check('the subject boots inside a real Tern GUI pane', booted)
   if (!booted) {
     h.measure('the subject stderr', readFileSync(join(h.root, 'subject.err'), 'utf8').slice(0, 600))
@@ -52,7 +53,7 @@ export default async function (h) {
   }
 
   const snap = h.snapshot()
-  h.check('the tree carries the subject text', h.has(snap, 'gui-smoke ready'),
+  h.check('the tree carries the subject text', h.has(snap, 'driver-smoke ready'),
     h.texts(snap).join(' | '))
   h.check('the counters start at zero', h.has(snap, 'clicks=0 keys=0'),
     h.texts(snap).join(' | '))
