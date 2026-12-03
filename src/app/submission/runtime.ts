@@ -212,8 +212,8 @@ export interface SubmissionRuntimeDeps {
 export interface SubmissionRuntime {
   /** Park one confirmed queue pull-back until its transition settles. */
   deferQueueRecall(recall: PendingQueueRecall): void
-  /** SB-3: whether a confirmed queue pull-back is still parked (unsettled
-   *  content the current archive posture must not silently discard). */
+  /** Whether a confirmed queue pull-back is still parked (the active-draft
+   *  precheck reads it). */
   hasPendingQueueRecall(): boolean
   /** Settle every parked recall: commit keeps the removal, abort restores it. */
   settleQueueRecalls(committed: boolean): void
@@ -263,11 +263,6 @@ export interface SubmissionRuntime {
    * synchronously by the Client reload safety gate; never cached.
    */
   hasUnsettledClientWrite(): boolean
-  /**
-   * Observe the REAL terminal settlement of every accepted business write.
-   * The archived-current posture re-proves its Remote detach on this edge;
-   * ABSENT means the composition cannot report it.
-   */
 }
 
 const STALE_NOTICE =

@@ -110,11 +110,6 @@ export interface InteractionRuntime {
   controller(): QuestionSurfaceController | undefined
   /** The current attention rows (the presentation read; `[]` before `attach`). */
   attentionRows(): readonly QuestionAttentionRow[]
-  /** SB-3: whether a LIVE forwarded presentation exists that a navigation
-   *  withdrawal actually removes (continued forms/refused waits are not). */
-  hasLiveForwardedPresentation(): boolean
-  /** SB-3: observe any change to the reload-blocking local input set. */
-  onReloadBlockingChanged(listener: () => void): () => void
   /** Publish the parked-Question count (idempotent; a no-op after cleanup). */
   publishAttention(): void
   /**
@@ -239,11 +234,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
     }
   }
 
-  const reloadBlockingListeners = new Set<() => void>()
-  const notifyReloadBlockingChanged = (): void => {
-    for (const listener of [...reloadBlockingListeners]) listener()
-  }
-
   const publishAttention = (): void => {
     if (options.isCleanedUp()) return
     const rows = questionController?.attentionRows() ?? []
@@ -312,14 +302,12 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
         if (settled) return
         settled = true
         refusedPresentations.delete(finish)
-        notifyReloadBlockingChanged()
         detachLifetime?.()
         release()
         resolve('cancelled')
       }
       const onAbort = (): void => { finish() }
       refusedPresentations.add(finish)
-      notifyReloadBlockingChanged()
       if (lifetime.aborted) { finish(); return }
       lifetime.addEventListener('abort', onAbort, { once: true })
       detachLifetime = () => { lifetime.removeEventListener('abort', onAbort) }
@@ -381,7 +369,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
     options.livePresenter()?.withdrawPresentations([...questions.lifetimes, ...approvals.lifetimes])
     questions.settle()
     for (const run of approvals.settle) run()
-    notifyReloadBlockingChanged()
   }
 
   /**
@@ -511,7 +498,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
         }
         if (sessionId !== undefined) {
           liveApprovals.set(lifetime, { sessionId, retire })
-          notifyReloadBlockingChanged()
         }
         // TSP-7 PR-B (F4): the presented facts are read AFTER the presenter
         // call takes (or queues) the seat — a FIFO-queued approval behind a
@@ -532,7 +518,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
         if (sessionId !== undefined) options.publishActivity(presentedModalFacts())
         return settledPrompt.finally(() => {
           liveApprovals.delete(lifetime)
-          notifyReloadBlockingChanged()
           // The settle/abort/withdraw ends the wait: the phase must fall back
           // immediately instead of waiting for the next model token (§3.3). The
           // settle PROMOTED the queue before resolving this promise, so this
@@ -573,7 +558,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
         },
         notify: (message, level) => { options.presenter().notify(message, level) },
         repaint: () => options.schedulePaint(),
-        onInputChanged: notifyReloadBlockingChanged,
         currentSessionId: () => options.currentSessionId(),
         isAdmissibleSession: sessionId => options.isAdmissibleSession(sessionId),
         archiveEligibility: sessionId => options.archiveEligibility?.(sessionId) ?? 'current',
@@ -586,7 +570,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
       // (addendum §9.4).
       questionAttentionDisposal = controller.subscribeAttention(() => {
         publishAttention()
-        notifyReloadBlockingChanged()
         options.onAttentionChanged()
       })
       publishAttention()
@@ -602,14 +585,6 @@ export function createInteractionRuntime(options: InteractionRuntimeOptions): In
     controller: () => questionController,
     attentionRows: () => questionController?.attentionRows() ?? [],
     publishAttention,
-    hasLiveForwardedPresentation() {
-      if (ended) return false
-      return liveApprovals.size > 0 || questionController?.hasLivePresentations() === true
-    },
-    onReloadBlockingChanged(listener) {
-      reloadBlockingListeners.add(listener)
-      return () => { reloadBlockingListeners.delete(listener) }
-    },
     hasReloadBlockingInput() {
       if (ended) return false
       return liveApprovals.size > 0

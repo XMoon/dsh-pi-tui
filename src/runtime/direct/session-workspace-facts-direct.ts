@@ -395,8 +395,6 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
    *  registry and never a source of truth. */
   private readonly items = new Map<string, SessionWorkspaceFact>()
   private order: readonly string[] = []
-  private archived: readonly string[] = []
-  private pinned: readonly string[] = []
   private ended = false
   private disposed = false
   private failure: Error | undefined
@@ -410,13 +408,13 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
     const items = registry.list().map(workspaceFactOf)
     for (const item of items) this.items.set(item.workspaceId, item)
     this.order = items.map(item => item.workspaceId)
-    this.archived = completeIdList(registry.archivedSessionIds, 'the Host Workspace registry archive set')
-    this.pinned = completeIdList(registry.pinnedSessionIds, 'the Host Workspace registry pin set')
+    const archived = completeIdList(registry.archivedSessionIds, 'the Host Workspace registry archive set')
+    const pinned = completeIdList(registry.pinnedSessionIds, 'the Host Workspace registry pin set')
     this.queue.push({
       type: 'baseline',
       items,
-      archivedSessionIds: this.archived,
-      pinnedSessionIds: this.pinned,
+      archivedSessionIds: archived,
+      pinnedSessionIds: pinned,
     })
     this.off = ctx.on('domain/changed', change => { this.apply(change) })
     if (signal === undefined) {
@@ -479,8 +477,6 @@ class DirectWorkspaceFactsHandle implements WorkspaceFactsHandle {
       return fact
     })
     this.order = order
-    this.archived = archived
-    this.pinned = pinned
     this.push({
       type: 'replace',
       items: items as readonly SessionWorkspaceFact[],

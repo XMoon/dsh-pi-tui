@@ -131,11 +131,6 @@ export interface SplitClientInteractionDelivery {
    * candidate never does.
    */
   currentEligibleRequests(): readonly ForwardedAnswerEligibility[]
-  /**
-   * SB-3: whether this root holds a COMMITTED human disposition for the
-   * Session whose official invocation has not returned/aborted yet. This is
-   * admitted settlement responsibility, not a presentation token.
-   */
   /** Observe eligibility add/remove; the read view itself never answers. */
   subscribeEligibility(listener: () => void): () => void
   /**
