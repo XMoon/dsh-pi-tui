@@ -279,16 +279,39 @@ async function closeSettings(client: SplitProcessClient, label: string): Promise
   const deadline = Date.now() + 60_000
   for (;;) {
     const frame = await client.text().catch(() => '')
-    if (!frame.includes('Settings ·')) {
-      await waitForComposer(client, `${label}: after Settings`)
-      return
-    }
+    if (!frame.includes('Settings ·')) break
     if (Date.now() >= deadline) {
       throw new Error(`${label}: Settings did not close; tail=${JSON.stringify(frame.slice(-1500))}`)
     }
     await client.press('Escape')
     await sleep(100)
   }
+  // The Settings fullscreen lease can paint the ordinary composer one frame
+  // before the restored main screen/input route. A `/exit` submitted then is
+  // eaten by the still-releasing workspace route: no coordinator request, no
+  // refusal log and no exit. Require the sessionless main screen, then prove
+  // the composer owns input with one harmless editable character before the
+  // single `/exit` submit. This is a readiness probe, never a mutation retry.
+  await waitForFrame(
+    client,
+    frame => !frame.includes('Settings ·')
+      && frame.includes('type a message to start a session')
+      && frame.includes('❯'),
+    `${label}: restored sessionless screen`,
+    60_000,
+  )
+  await client.type('x')
+  await waitForFrame(
+    client,
+    frame => {
+      const composer = observeComposer(frame)
+      return composer.kind === 'draft' && composer.text === 'x'
+    },
+    `${label}: restored composer input seat`,
+    30_000,
+  )
+  await client.clearComposerDraft()
+  await waitForComposer(client, `${label}: after Settings`)
 }
 
 async function saveBackendThroughUi(
