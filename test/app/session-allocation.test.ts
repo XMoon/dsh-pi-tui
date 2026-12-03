@@ -68,8 +68,14 @@ async function startHelper(life: TestLifecycle): Promise<HelperProcess> {
   return { child, identity: observation.identity }
 }
 
-function identityFor(identity: KernelProcessIdentity, pid: number): KernelProcessIdentity {
-  return { ...identity, pid }
+/** The same pid with a birth field that cannot match the live process. Linux
+ *  start ticks are coarse enough that two fast helpers can share them, so the
+ *  refusal test must corrupt the claimed birth rather than borrow another
+ *  live process's fields. */
+function corruptedBirth(identity: KernelProcessIdentity): KernelProcessIdentity {
+  if (identity.platform === 'linux') return { ...identity, startTicks: '18446744073709551615' }
+  if (identity.platform === 'darwin') return { ...identity, startSec: identity.startSec + 1 }
+  return identity
 }
 
 /** The same real birth with a CLAIMED foreign parent (the wire fields the Host
@@ -596,13 +602,13 @@ test('the real wire refuses a foreign process birth, a stale revision, an unheld
   const remote = window.client.remote.piTuiSessionAllocation
   const signal = new AbortController().signal
 
-  // A claimed identity whose pid now belongs to a DIFFERENT kernel birth is a
-  // definite owner refusal (PID reuse) with zero create.
+  // A claimed identity whose birth fields do not match the live process at
+  // that pid is a definite owner refusal (PID reuse/mismatch) with zero create.
   const foreign = await remote.allocate({
     kind: 'workspace-new',
     workspaceId,
     candidateIds: [],
-    identity: identityFor(helper.identity, other.identity.pid),
+    identity: corruptedBirth(other.identity),
     revision: 1,
     keep: [],
   }, signal)
