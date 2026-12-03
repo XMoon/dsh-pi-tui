@@ -2651,18 +2651,27 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
           return
         }
+        // The accepted shell runs inside the existing deferred-start gate:
+        // ensureSession first (a no-op for a live owner, the create for a true
+        // sessionless gesture), then the submit-time exact subject/scope check.
+        // A replaced/cleared owner takes the existing stale restore path.
         await deps.session.ensureSession()
-        if (submittedShellAgent !== undefined
-          && (deps.liveAgent() !== submittedShellAgent
-            || submittedShellScope === undefined
-            || !deps.scope.isCurrent(submittedShellScope))) {
-          endShellWrite()
-          if (lifetimeOwnsSurface()) {
-            deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
-            settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
-            deps.app().notify('the session changed before running the shell command — try again', 'error')
+        if (submittedShellAgent !== undefined) {
+          const liveShellAgent = deps.liveAgent()
+          const shellSubjectCurrent = submittedShellScope !== undefined
+            ? deps.scope.isCurrent(submittedShellScope)
+              && liveShellAgent !== undefined
+              && liveShellAgent.session.id === submittedShellScope.sessionId
+            : liveShellAgent === submittedShellAgent
+          if (!shellSubjectCurrent) {
+            endShellWrite()
+            if (lifetimeOwnsSurface()) {
+              deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+              settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
+              deps.app().notify('the session changed before running the shell command — try again', 'error')
+            }
+            return
           }
-          return
         }
         persistHistory(submittedShellAgent?.session.id ?? deps.liveAgent()?.session.id)
         deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
