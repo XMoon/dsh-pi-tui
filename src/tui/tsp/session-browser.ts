@@ -331,6 +331,7 @@ function rowFor(panel: SessionBrowserPanel, id: string | undefined): SessionBrow
 /** The selected Folder is an OFFICIAL Host Workspace, not the synthetic
  *  Unassigned/Membership-ambiguous projection group. */
 function officialWorkspaceSelected(panel: SessionBrowserPanel): boolean {
+  if (knownOnlyEmpty(panel)) return false
   if (queryMode(panel)) return false
   const item = panel.selectedItem
   if (item === undefined || !item.startsWith('workspace:')) return false
@@ -443,7 +444,7 @@ function knownOnlyEmpty(panel: SessionBrowserPanel): boolean {
   return !panel.directoryEntry
     && !queryMode(panel)
     && panel.snapshot.archiveFilter === 'only'
-    && panel.snapshot.listState === 'ready'
+    && (panel.snapshot.listState === 'ready' || panel.snapshot.listState === 'empty')
     && panel.snapshot.workspace?.state === 'ready'
     && panel.snapshot.workspace.baselineProven
     && eligibleBrowseRows(panel).length === 0
@@ -638,6 +639,11 @@ function confirmTargetPainted(panel: SessionBrowserPanel, confirm: ConfirmPage):
  *  `session:<old>` item beside a new `selected` id would make Enter/Footer act
  *  on a row the frame never selected. */
 function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
+  if (knownOnlyEmpty(panel)) {
+    panel.selected = undefined
+    panel.selectedItem = undefined
+    return
+  }
   const current = panel.request.subject.currentSessionId
   const rows = visibleRows(panel)
   if (rows.some((row) => row.id === current)) {
@@ -680,8 +686,12 @@ function normalize(panel: SessionBrowserPanel): void {
       return
     }
   }
-  const folderOrMore = panel.selectedItem?.startsWith('workspace:') === true || panel.selectedItem?.startsWith('more:') === true
-  if (folderOrMore) {
+  const folderOrMore = !knownOnlyEmpty(panel)
+    && (panel.selectedItem?.startsWith('workspace:') === true || panel.selectedItem?.startsWith('more:') === true)
+  if (knownOnlyEmpty(panel)) {
+    panel.selected = undefined
+    panel.selectedItem = undefined
+  } else if (folderOrMore) {
     panel.selected = undefined
   } else if (panel.selected === undefined || rowFor(panel, panel.selected) === undefined) {
     selectFirstVisibleSession(panel)
@@ -915,6 +925,9 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   })
 }
 function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
+  // ONE visible projection: a proven Only-empty view has no picker item, so
+  // keyboard/native navigation can never reach a hidden Folder/row.
+  if (knownOnlyEmpty(panel)) return []
   if (panel.snapshot.workspace?.baselineProven === true) return visibleBrowseItems(panel)
   const rows = eligibleBrowseRows(panel)
   const duplicates = duplicateTitleIds(rows)
@@ -1774,6 +1787,7 @@ export class TspSessionBrowser {
       return
     }
     if (panel.page !== 'browse') return
+    if (knownOnlyEmpty(panel) && base !== 'close' && base !== 'actions') return
     if (base === 'close') {
       if (panel.directoryEntry) {
         if (!panel.directorySubmitting) this.act(panel, panel.revision, { kind: 'directory-cancel' })
@@ -2225,6 +2239,7 @@ export class TspSessionBrowser {
   }
 
   private rowIntent(panel: SessionBrowserPanel, item: string, kind: 'select' | 'activate'): BrowserIntent | undefined {
+    if (knownOnlyEmpty(panel)) return undefined
     if (item.startsWith('workspace:')) return kind === 'select'
       ? { kind: 'browse-workspace', workspaceId: item.slice('workspace:'.length), toggle: false }
       : { kind: 'browse-workspace', workspaceId: item.slice('workspace:'.length), toggle: true }
@@ -2275,6 +2290,7 @@ export class TspSessionBrowser {
       return { kind: 'directory-edit', text, cursor: event.cursor }
     }
     if (event.ev === 'toggle') {
+      if (knownOnlyEmpty(panel)) return undefined
       if (target.kind !== 'picker' || event.item === undefined || !event.item.startsWith('workspace:')) return undefined
       return { kind: 'workspace-toggle', workspaceId: event.item }
     }

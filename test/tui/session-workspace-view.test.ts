@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { SessionBrowserAnswerEligibility, SessionBrowserRow } from '../../src/app/command/session-browser-presentation.ts'
+import type { SessionBrowserAnswerEligibility, SessionBrowserArchiveFilter, SessionBrowserRow } from '../../src/app/command/session-browser-presentation.ts'
 import type { SessionActivityFact, SessionWorkspaceFact } from '../../src/runtime/session-workspace-facts-port.ts'
 import type { SessionBrowserStatusRow } from '../../src/runtime/session-browser-status.ts'
 import {
@@ -78,9 +78,11 @@ function view(input: {
   readonly scope?: SessionWorkspaceScope
   readonly currentSessionId?: string
   readonly priorIdOrder?: readonly string[]
+  readonly archiveFilter?: SessionBrowserArchiveFilter
 }) {
   return buildSessionWorkspaceView({
     rows: input.rows,
+    archiveFilter: input.archiveFilter,
     activity: input.activity,
     answerEligibility: input.eligibility,
     status: input.status,
@@ -398,6 +400,25 @@ test('the hidden current blank Workspace marker is derived per snapshot and neve
 
   const unproven = view({ rows: base, proven: false, currentSessionId: 'current-blank' })
   assert.equal(unproven.currentQuietBlankWorkspaceId, undefined, 'an unproven baseline never fabricates a Workspace')
+
+  const archived = view({
+    rows: [row('current-blank', 1_000, { blank: true, archive: 'archived' }), row('peer', 900)],
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+  })
+  assert.equal(archived.currentQuietBlankWorkspaceId, undefined,
+    'an archived current blank never receives a writable Current marker')
+
+  const only = view({
+    rows: base,
+    workspaces,
+    proven: true,
+    currentSessionId: 'current-blank',
+    archiveFilter: 'only',
+  })
+  assert.equal(only.currentQuietBlankWorkspaceId, undefined,
+    'Only never moves Current onto a hidden Folder')
 
   const nextOnly = view({
     rows: [row('peer', 900)],

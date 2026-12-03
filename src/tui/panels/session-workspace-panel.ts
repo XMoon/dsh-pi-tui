@@ -4388,12 +4388,22 @@ export class SessionWorkspacePanel implements Component {
     } else if (!this.searchMode && snapshot.listState === 'unavailable') {
       push('session persistence unavailable')
     } else if (!this.searchMode && snapshot.listState === 'empty') {
-      push('No readable sessions')
+      // An empty roster is a KNOWN empty browse corpus. Under Only it may
+      // claim `No archived sessions` only when the Workspace baseline proves
+      // the archive set; an unknown/unproven view never claims empty.
+      if (snapshot.archiveFilter === 'only') {
+        push(snapshot.workspace !== undefined && this.workspaces.proven
+          ? 'No archived sessions'
+          : SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE)
+      } else {
+        push('No readable sessions')
+      }
     } else if (!this.searchMode && snapshot.listState === 'ready' && this.visibleSessionCount() === 0) {
       // ONLY a proven archive view may claim there are no archived Sessions.
       // Under Only an unknown/invalidated view also has zero visible rows (it
       // cannot prove any row archived), so it states the unprovable fact.
-      if (snapshot.archiveFilter === 'only' && snapshot.workspace !== undefined && !this.workspaces.proven) {
+      if (snapshot.archiveFilter === 'only'
+        && (snapshot.workspace === undefined || !this.workspaces.proven)) {
         push(SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE)
       } else {
         push(snapshot.archiveFilter === 'only' ? 'No archived sessions' : 'No visible sessions')

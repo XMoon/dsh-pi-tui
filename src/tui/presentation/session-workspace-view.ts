@@ -393,7 +393,8 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       row, activity, input.answerEligibility, statusById?.get(row.id), input.archiveFilter,
     )
     if (!classification.browseEligible) {
-      if (row.id === input.currentSessionId && row.blank === true && input.workspaceBaselineProven) {
+      if (row.id === input.currentSessionId && row.blank === true && input.workspaceBaselineProven
+        && input.archiveFilter !== 'only' && (row.archive ?? 'current') === 'current') {
         const membership = workspaceMembershipOf(input.workspaces, row.id, true)
         if (membership.kind === 'assigned') currentQuietBlankWorkspaceId = membership.workspaceIds[0]
       }

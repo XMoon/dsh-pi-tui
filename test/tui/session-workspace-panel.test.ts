@@ -6938,7 +6938,15 @@ test('an archived row paints the shared marker and is read-only on Enter', async
 
 test('the Only archive filter paints the archived-only empty state', async () => {
   const h = harness()
-  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' })], archiveFilter: 'only' }))
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' })],
+    archiveFilter: 'only',
+    workspace: {
+      revision: 1, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   assert.match(h.raw(), /No archived sessions/u)
   h.dispose()

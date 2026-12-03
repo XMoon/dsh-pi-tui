@@ -2489,9 +2489,13 @@ test('the same-layer Actions page lists the exact SB-3 actions and select only h
 
 test('the only-known empty archived view states No archived sessions and never fakes an unknown one', async (t) => {
   const view = new SessionBrowserViewOwner()
+  const newSessionCalls: string[] = []
   const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
     archiveWorkspaceFacts(), {
       onAddDirectory: () => {},
+      onWorkspaceNewSession: (workspaceId, closeAfterCommit) => {
+        newSessionCalls.push(`${workspaceId}:${String(closeAfterCommit)}`)
+      },
       sessionBrowserView: view,
     })
   const { pane } = m
@@ -2548,8 +2552,28 @@ test('the only-known empty archived view states No archived sessions and never f
   await waitUntil('the known-ready empty Only result states the exact empty text',
     () => props(pane).empty === 'No archived sessions')
 
-  // The TREE layout must paint that same empty state: empty Folder ITEMS are
-  // not archived Sessions and would otherwise hide it behind `0 sessions`.
+  // Leave the search card first: the tree selection must be a real browse
+  // target, not a retained query.
+  pane.key('\x1b')
+  await waitUntil('Esc returns to the empty-query tree browse',
+    () => props(pane).query === '' && props(pane).layout === 'tree')
+  // Positive control: the real Folder New capability is installed and painted
+  // before Only. A fixture without it cannot prove that Only HIDES a target.
+  view.setFilter('hide')
+  const treeWorkspace = {
+    revision: 4,
+    state: 'ready' as const,
+    facts: [{
+      workspaceId: ARCHIVE_WORKSPACE,
+      path: '/srv/archive',
+      title: 'Archive',
+      sessionIds: ['session-current', 'session-other'],
+    }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   m.publishSnapshot({
     listState: 'ready',
     rows: [archiveRows()[0]!, archiveRows()[1]!],
@@ -2559,25 +2583,36 @@ test('the only-known empty archived view states No archived sessions and never f
     searchResults: [],
     hasMore: false,
     listRevision: 4,
+    archiveFilter: 'hide',
+    workspace: treeWorkspace,
+  })
+  await waitUntil('the real Folder is listed before Only',
+    () => props(pane).layout === 'tree' && items(pane).some((item) => item.id === `workspace:${ARCHIVE_WORKSPACE}`))
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the legal Folder selection paints its real New action',
+    () => pickerActionByBase(pane, 'new-session', BROWSER) !== undefined)
+
+  // Switch to Only through the real View page, then publish the same tree with
+  // a proven empty archived corpus.
+  pane.key('\x1bOS')
+  await waitUntil('F4 opens View for Only', () => props(pane).title === 'View Options')
+  await chooseMenuItem(pane, 'Only')
+  await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [archiveRows()[0]!, archiveRows()[1]!],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 5,
     archiveFilter: 'only',
-    workspace: {
-      revision: 4,
-      state: 'ready',
-      facts: [{
-        workspaceId: ARCHIVE_WORKSPACE,
-        path: '/srv/archive',
-        title: 'Archive',
-        sessionIds: ['session-current', 'session-other'],
-      }],
-      archivedSessionIds: new Set<string>(),
-      pinnedSessionIds: [],
-      baselineProven: true,
-      answerEligibility: undefined,
-    },
+    workspace: { ...treeWorkspace, revision: 5 },
   })
   await waitUntil('the tree layout paints the exact Only empty state',
     () => props(pane).layout === 'tree' && props(pane).empty === 'No archived sessions')
-  assert.deepEqual(items(pane), [], 'no empty Folder item can hide the Only empty state')
+  assert.deepEqual(items(pane), [], 'no hidden Folder/row is a visible Only-empty target')
   assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
     'the Only known-empty footer never paints the hidden Folder New')
   assert.equal(pickerActionByBase(pane, 'resume', BROWSER), undefined,
@@ -2586,6 +2621,43 @@ test('the only-known empty archived view states No archived sessions and never f
     'the Only known-empty footer never paints Unarchive')
   assert.ok(pickerActionByBase(pane, 'actions', BROWSER),
     'the legal no-target Actions page stays reachable')
+
+  // Keyboard/native pointers cannot reach the hidden Folder or its New action.
+  const newSessionsBefore = newSessionCalls.length
+  pane.key('\x1b[B')
+  pane.key('\r')
+  sendActivate(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(newSessionCalls.length, newSessionsBefore,
+    'a hidden Folder target from keyboard/native input can never create a Session')
+  assert.deepEqual(m.resumeIntents, [], 'the hidden current row is never resumed')
+
+  // Actions is the no-target page: View/Add only, never New/Use directory.
+  sendPickerAction(pane, 'actions', BROWSER)
+  await waitUntil('the no-target Actions page opens', () => props(pane).title === 'Actions')
+  assert.deepEqual(items(pane).map((item) => item.id), ['action:view', 'action:add-directory'],
+    'the Only known-empty Actions page offers no hidden Folder target')
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to the Only empty Browse', () => props(pane).title === 'Sessions')
+
+  // A real empty roster is the SAME known Only-empty state.
+  m.publishSnapshot({
+    listState: 'empty',
+    rows: [],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 6,
+    archiveFilter: 'only',
+    workspace: { ...treeWorkspace, revision: 6, facts: [{ ...treeWorkspace.facts[0]!, sessionIds: [] }] },
+  })
+  await waitUntil('a real empty roster also states No archived sessions',
+    () => props(pane).empty === 'No archived sessions')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'an empty roster still withholds every hidden Folder target')
+  assert.ok(pickerActionByBase(pane, 'actions', BROWSER))
 
   // An UNKNOWN archive view is not an empty archived result.
   m.publishSnapshot({

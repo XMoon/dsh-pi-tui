@@ -65,13 +65,15 @@ function scriptedFacts(): ScriptedFacts {
     let done = false
     let disposed = 0
     const wake = (): void => {
+      // Only a consumer that is ACTUALLY waiting may consume the queue head;
+      // a background push with nobody waiting stays queued for the next read.
+      if (resolveNext === undefined) return
       const next = queue.shift()
-      if (next !== undefined) {
-        const resolve = resolveNext
-        resolveNext = undefined
-        rejectNext = undefined
-        resolve?.({ done: false, value: next })
-      }
+      if (next === undefined) return
+      const resolve = resolveNext
+      resolveNext = undefined
+      rejectNext = undefined
+      resolve({ done: false, value: next })
     }
     const handle: ScriptedHandle = {
       attempted: state.generation,

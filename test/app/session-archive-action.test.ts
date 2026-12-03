@@ -50,10 +50,15 @@ function scriptedFacts(): Scripted {
   let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
   const handle: WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void } = {
     push: (frame) => {
-      queue.push(frame)
       const resolve = resolveNext
-      resolveNext = undefined
-      resolve?.({ done: false, value: frame })
+      if (resolve !== undefined) {
+        // A waiting consumer receives this frame exactly once; it must not
+        // also remain queued for the next iterator turn.
+        resolveNext = undefined
+        resolve({ done: false, value: frame })
+        return
+      }
+      queue.push(frame)
     },
     isCurrent: () => true,
     dispose: () => {},
