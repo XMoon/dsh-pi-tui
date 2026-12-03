@@ -248,7 +248,10 @@ function errorCode(error: unknown): string | undefined {
  */
 function classifyCreateFailure(error: unknown, requestedSessionId?: string): CreateOutcome {
   const code = errorCode(error)
-  if (code === 'gateway/cancelled') return { kind: 'cancelled' }
+  // `gateway/cancelled` is NOT a definite pre-dispatch refusal: the official
+  // Gateway can return it after the Host already completed the call. Only the
+  // explicit pre-dispatch signal checks in `create` prove non-execution; a
+  // dispatched cancellation stays indeterminate unless publication is proven.
   const published = publishedSessionId(error)
   if (published !== undefined) {
     return {
@@ -943,9 +946,10 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (!Object.is(captured, this.generation.getSnapshot())) {
         return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
       }
-      if (errorCode(error) === 'gateway/cancelled') {
-        return { ownership: 'current', outcome: { kind: 'cancelled' } }
-      }
+      // A dispatched cancellation is NOT proof the Host refused the
+      // reservation; the open taxonomy has no indeterminate outcome, so report
+      // it as unavailable rather than claiming a definite client cancellation.
+      // A later owned cut revokes any claim the Host committed without a reply.
       // A reserve refusal/unknown never proves the target opened; the explicit
       // open taxonomy stays opened/unavailable/cancelled.
       return {

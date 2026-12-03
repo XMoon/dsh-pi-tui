@@ -3057,6 +3057,7 @@ test('navigation: switch, same-id rollover and reconnect re-init the presentatio
   // before the next one can attach, so the dead generation could not have
   // delivered them: only the NEW generation's authoritative baseline (its
   // durable window AND its projection values) can put them on screen.
+
   const connection = fixture.aggregate.wire.client.connection as unknown as {
     generation: { getSnapshot(): { readonly id: number } | undefined }
     reconnect(): void
@@ -3669,6 +3670,7 @@ test('a real raw Session-list response loss cannot authorize create from the rea
   assert.equal(editor.getDraft(), 'draft survives raw-list failure')
   assert.ok(fixture.vt.getViewport().join('\n').includes('Sessions ·'), 'the failed Folder New leaves the Browser open')
 
+
   const connection = fixture.aggregate.wire.client.connection as unknown as {
     generation: { getSnapshot(): { readonly id: number } | undefined }
     reconnect(): void
@@ -3720,12 +3722,18 @@ test('a controlled create response loss is indeterminate, never replayed on reco
         readonly result?: { readonly ok?: boolean; readonly value?: { readonly sessionId?: unknown; readonly requestedSessionId?: unknown } }
       }
       const published = envelope.result?.value?.sessionId
-      const requested = envelope.result?.value?.requestedSessionId
       if (envelope.result?.ok !== true || typeof published !== 'string' || published === '') {
         throw new Error('the real allocation response did not name its published Session')
       }
-      publishedWitness = typeof requested === 'string' ? requested : published
-      throw new Error('controlled create response loss after Host publication')
+      // The actual published identity is the oracle; the requested candidate is
+      // correlation only and must never substitute for it.
+      publishedWitness = published
+      // Shape the post-dispatch loss exactly like the official Gateway's
+      // cancellation after rpc.call: the Host already published the Session, so
+      // this response must stay indeterminate, never a definite cancellation.
+      const cancelled = new Error('controlled post-publication gateway cancellation') as Error & { code?: string }
+      cancelled.code = 'gateway/cancelled'
+      throw cancelled
     }
     return response
   })
@@ -3746,11 +3754,18 @@ test('a controlled create response loss is indeterminate, never replayed on reco
   await waitFor('the Client settles the lost allocation reply as indeterminate', () =>
     fixture.vt.getViewport().join('').includes('do not retry')
     || editor.notifyTextForTest().includes('do not retry'), 20_000)
-  assert.equal(publishedWitness, blankId, 'the real Host published/reused the requested blank before its reply was lost')
+  assert.equal(publishedWitness, blankId, 'the real Host published/reused the actual blank identity before its reply was lost')
   assert.equal(calls.creates.length, 1, 'the lost reply causes no automatic second create')
   assert.strictEqual(sessions.binding(SessionId(oldId)), oldBinding, 'the prior owner is not replaced by an unproven result')
   assert.equal(sessions.binding(SessionId(blankId)), undefined, 'the Client never guesses adoption from the Host-side witness')
   assert.ok(host.ctx.sessions.get(SessionId(blankId)) !== undefined, 'the authoritative Host Session really exists')
+
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  assert.equal(publishedWitness, blankId, 'the Host published the ACTUAL identity, not the requested correlation id')
+  assert.equal([...(allocationService.recordOf(process.pid)?.claims.values() ?? [])].includes(publishedWitness!), true,
+    'the Host committed the actual published identity as the un-adopted claim')
 
   const connection = fixture.aggregate.wire.client.connection as unknown as {
     generation: { getSnapshot(): { readonly id: number } | undefined }
@@ -3768,11 +3783,8 @@ test('a controlled create response loss is indeterminate, never replayed on reco
   // The same-Host reconnect sync removes the token the Client never adopted:
   // the Host must observe the blank as unoccupied again before the next
   // deliberately retried gesture can reuse it.
-  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
-    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
-  }
   await waitFor('the reconnect sync revokes the un-adopted claim', () =>
-    ![...(allocationService.recordOf(process.pid)?.claims.values() ?? [])].includes(blankId), 20_000)
+    ![...(allocationService.recordOf(process.pid)?.claims.values() ?? [])].includes(publishedWitness!), 20_000)
 
   await waitFor('the main composer is ready for the deliberate retry', () =>
     fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
@@ -4215,6 +4227,7 @@ test('ONE real Host event updates MULTIPLE Client projection faces, and the reco
 
   // RECONNECT: the new generation's authoritative baseline must REVERT the
   // poisoned value and re-establish every key of the observed frame.
+
   const connection = fixture.aggregate.wire.client.connection as unknown as {
     generation: { getSnapshot(): { readonly id: number } | undefined }
     reconnect(): void

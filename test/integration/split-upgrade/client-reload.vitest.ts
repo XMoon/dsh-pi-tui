@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 
 import { test } from 'vitest'
 
@@ -34,31 +35,22 @@ import {
 
 const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
 
-/** The replacement Client's first decisive record: an authenticated compatible
- *  build, or the parent's observed nonzero child exit (the accepted
- *  cross-protocol handoff refusal). */
-async function waitForHandoffOutcome(
-  client: import('../../support/split-upgrade-fixture.ts').UpgradeClientHandle,
-  oldPid: number,
-  replacementPid: number,
-  label: string,
-): Promise<
-  | { readonly kind: 'restored' }
-  | { readonly kind: 'refused'; readonly parentExit: Record<string, any> }
-> {
-  const started = Date.now()
-  for (;;) {
-    const records = client.readRecords()
-    if (records.some(record => record.m4a0 === 'host-authenticated' && record.pid === replacementPid)) {
-      return { kind: 'restored' }
-    }
-    const parentExit = records.find(record => record.m4r === 'handoff-parent-exit' && record.pid === oldPid)
-    if (parentExit !== undefined) return { kind: 'refused', parentExit }
-    if (Date.now() - started >= 180_000) {
-      throw new Error(`${label}: neither replacement authentication nor a parent-observed replacement exit appeared`)
-    }
-    await sleep(25) // eslint-disable-line no-await-in-loop -- bounded test polling for a real record
+/** The installed candidate's REQUIRED local protocol, read from its real
+ *  artifact (the entry's LOCAL_PROTOCOL import), never from the handoff result.
+ *  This fixes the expected old/new pairing BEFORE the command under test. */
+async function installedLocalProtocol(packageRoot: string): Promise<string> {
+  const entry = join(packageRoot, 'dist', 'local-host.mjs')
+  const text = await readFile(entry, 'utf8')
+  const imports = /import\s*\{([^}]*)\}\s*from\s*"(\.\/[^"]+)"/gu
+  for (const match of text.matchAll(imports)) {
+    if (!/LOCAL_PROTOCOL/u.test(match[1]!)) continue
+    const imported = /([A-Za-z_$][\w$]*)\s+as\s+LOCAL_PROTOCOL/u.exec(match[1]!)?.[1]
+    if (imported === undefined) continue
+    const module = await import(pathToFileURL(join(packageRoot, 'dist', match[2]!)).href) as Record<string, unknown>
+    const protocol = module[imported]
+    if (typeof protocol === 'string' && /^dsh-pi-tui\/local\/\d+$/u.test(protocol)) return protocol
   }
+  throw new Error(`the installed package ${packageRoot} does not declare a local protocol`)
 }
 
 async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<void> {
@@ -157,6 +149,9 @@ test('the production /reload-client command keeps the peer Session and held Turn
     // The live old Host survives the official profile upgrade; the side-old
     // payload remains the running old build.
     const newProfile = await current.installNewProfileForReload()
+    const oldProtocol = await installedLocalProtocol(oldSide.packageRoot)
+    const newProtocol = await installedLocalProtocol(newProfile.packageRoot)
+    const compatiblePair = oldProtocol === newProtocol
     assert.equal(newProfile.version, current.pair.new.version, 'the for-reload profile has the wrong version')
     assert.notEqual(newProfile.buildId, oldSide.buildId, 'the for-reload profile did not change the buildId')
     assert.equal(await clientA2.isAlive(), true, 'Client A2 died during the profile upgrade')
@@ -185,10 +180,9 @@ test('the production /reload-client command keeps the peer Session and held Turn
     const replacementPid = replacementStart.pid as number
     assert.ok(Number.isInteger(replacementPid) && replacementPid !== a2Pid,
       'the replacement carries no new business PID')
-    const outcome = await waitForHandoffOutcome(clientA2, a2Pid, replacementPid, 'Client A2 replacement')
-
-    if (outcome.kind === 'restored') {
-      // Same-protocol builds (both >= local/3): the accepted P2 handoff.
+    if (compatiblePair) {
+      // The pairing is compatible by the actual candidate artifacts; the
+      // replacement MUST authenticate and restore the same Session/held Turn.
       const replacement = await waitForReplacement(clientA2, a2Pid, 'Client A2 replacement')
       assert.equal(assertReexecRecordOrder(clientA2, a2Pid, boundary, 'Client A2 ordered reexec'), replacement.pid,
         'the ordered record ledger names another replacement PID')
@@ -215,20 +209,31 @@ test('the production /reload-client command keeps the peer Session and held Turn
       await waitForPidGone(a2Pid, 'Client A2 old parent')
       await waitForPidGone(replacement.pid, 'Client A2 replacement')
     } else {
-      // Cross-protocol pair (old local/2 Host, new local/3 Client): the accepted
-      // §8.2 path is a truthful non-migration. The replacement authenticates
-      // NOTHING; the old Host, peer and held Turn stay untouched, and the user
-      // is told to stop the old Host and start a compatible build.
-      assert.equal(outcome.parentExit.signal, null, 'the refused replacement ended by a signal')
-      assert.notEqual(outcome.parentExit.code, 0, 'the refused replacement exited zero')
-      const exit = await clientA2.waitForExit(120_000)
-      assert.notEqual(exit.code, 0, 'the old Client exited zero after the refused handoff')
-      assert.equal(exit.signal, null, 'the old Client ended by a signal after the refused handoff')
+      // The pairing is INCOMPATIBLE by the actual candidate artifacts; the
+      // replacement MUST refuse with the protocol reason, never authenticate
+      // or mutate the old Host. A nonzero exit alone is not the contract.
+      const parentExit = await clientA2.waitForRecord(
+        record => record.m4r === 'handoff-parent-exit' && record.pid === a2Pid,
+        'the old parent observed the refused replacement exit',
+        180_000,
+      )
+      assert.equal(parentExit.signal, null, 'the refused replacement ended by a signal')
+      assert.notEqual(parentExit.code, 0, 'the refused replacement exited zero')
+      await waitForPaintedText(clientA2, 'different local protocol or DSH runtime',
+        'the refused replacement printed the protocol-specific recovery line')
       assert.equal(
         clientA2.readRecords().some(record => record.m4a0 === 'host-authenticated' && record.pid === replacementPid),
         false,
-        'the cross-protocol replacement authenticated the old Host before refusing',
+        'the incompatible replacement authenticated NOTHING',
       )
+      assert.equal(
+        clientA2.readRecords().some(record => record.m4r === 'handoff-restored' && record.pid === replacementPid),
+        false,
+        'the incompatible replacement never published a restore',
+      )
+      const exit = await clientA2.waitForExit(120_000)
+      assert.notEqual(exit.code, 0, 'the old Client exited zero after the refused handoff')
+      assert.equal(exit.signal, null, 'the old Client ended by a signal after the refused handoff')
       await waitForPidGone(replacementPid, 'cross-protocol replacement')
       await clientA2.closeAfterHandoffFailure(exit.code!)
       await current.refreshClientBusinessPids(clientA2)
@@ -267,6 +272,82 @@ test('the production /reload-client command keeps the peer Session and held Turn
     await current.refreshClientBusinessPids(clientB)
     await current.stopHost(host)
     await current.finish()
+  })
+})
+
+test('an old local/2 Client refuses a live local/3 Host without authenticating or mutating its Turn', async t => {
+  await runScene(async scene => {
+    const oldSide = await scene.installOldSideBySide()
+    // The profile switch is the same official sequence: install the new build
+    // while the old Host is live, stop the old Host, activate the profile, then
+    // start the new-build Host that the old Client will refuse.
+    const oldHost = await scene.startHost({ source: 'side-old', scenario: 'long-turn' })
+    const newProfile = await scene.installNewProfileForReload()
+    if (await installedLocalProtocol(oldSide.packageRoot) === await installedLocalProtocol(newProfile.packageRoot)) {
+      t.skip('a compatible local/3 pair is covered by the main restore branch')
+      return
+    }
+    await scene.stopHost(oldHost)
+    const host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
+    assert.equal(host.buildId, newProfile.buildId, 'the reverse-direction Host is not the new build')
+    const artifactsBefore = await hostArtifacts(scene, host)
+    const hostIdentity = artifactsBefore.identity
+
+    const holder = await scene.startClient({ source: 'profile', label: 'reverse-new-holder' })
+    const holderPid = (await holder.businessPid())!
+    const holdPrompt = 'reverse-protocol-held-turn'
+    await holder.submit(holdPrompt)
+    await waitForPaintedText(holder, holdPrompt, 'the new-build holder painted its admitted prompt')
+    const sessionId = (await waitForSurfaceSession(holder, 'the new-build holder opened the Session')).openSessionId
+    const held = await waitForC1Event(host.workRoot,
+      event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
+      'the new-build Host held the reverse-direction Turn')
+    assert.equal(held.agentStatus, 'running')
+    const sessionLogsBefore = sessionLogFiles(scene)
+    const holderBoundary = latestSurfaceStatus(holder)
+    assert.ok(holderBoundary !== undefined, 'the new-build holder published a surface boundary')
+    const holderIndex = recordIndex(holder)
+
+    const oldClient = await scene.startClient({
+      source: 'side-old',
+      label: 'reverse-old-client',
+      startupExpectation: 'expected-failure',
+      expectedHostInstanceId: hostIdentity.instanceId,
+    })
+    const oldPid = (await oldClient.businessPid())!
+    assert.notEqual(oldPid, holderPid)
+    const exit = await oldClient.waitForExit(120_000)
+    assert.notEqual(exit.code, 0, 'the old local/2 Client exited zero against the local/3 Host')
+    assert.equal(exit.signal, null)
+    assert.equal(
+      oldClient.readRecords().some(record => record.m4a0 === 'host-authenticated' && record.pid === oldPid),
+      false,
+      'the old Client never authenticated the incompatible Host',
+    )
+    await waitForPaintedText(oldClient, 'local protocol', 'the old Client printed the protocol refusal')
+    await oldClient.closeExpectedFailure(exit.code!)
+
+    assert.equal(await holder.isAlive(), true, 'the live new-build holder died during the old Client refusal')
+    assertPeerSurfaceKept(holder, holderIndex, holderBoundary, hostIdentity,
+      'the new-build holder across the old Client refusal')
+    await assertHostArtifactsKept(scene, host, artifactsBefore, 'old Client protocol refusal')
+    assert.equal(c1WorkHadRelease(host.workRoot), false, 'the old Client refusal released the held Turn')
+    assert.deepEqual(sessionLogFiles(scene), sessionLogsBefore, 'the old Client refusal changed the Session logs')
+    assert.equal(turnEndCount(scene, sessionId), 0, 'the old Client refusal settled the held Turn')
+    assert.equal(userPromptCount(scene, sessionId, holdPrompt), 1, 'the old Client refusal duplicated the prompt')
+
+    const releaseBoundary = hostSessionEvents(scene, sessionId)?.length ?? 0
+    await scene.releaseHeldTurn(host)
+    await waitForC1Event(host.workRoot,
+      event => event.kind === 'long-turn-released' && event.sessionId === sessionId,
+      'the reverse-direction held Turn was released')
+    await waitForHostSessionEventAfter(scene, sessionId, releaseBoundary,
+      event => event.type === 'turn/end', 'the reverse-direction Host settled its Turn')
+    await holder.close()
+    await waitForPidGone(holderPid, 'the new-build holder closed')
+    await scene.refreshClientBusinessPids(holder)
+    await scene.stopHost(host)
+    await scene.finish()
   })
 })
 

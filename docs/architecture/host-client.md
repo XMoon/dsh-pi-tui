@@ -1532,10 +1532,13 @@ reads one complete `workspace.follow` baseline (including the archive set) and o
 raw `session.list` result. A failed or partial read never becomes an empty
 candidate set. Candidates are considered in raw official Session-list item order
 and must be main-origin, unarchived members with the canonical header cwd,
-`blank === true`, and no known different preset. The first eligible id is sent as
-the official create's optional reuse candidate; with none, `sessionId` is omitted.
-The Host may return that candidate or another actual identity, and only the
-returned identity is retained and committed. Every explicit New dispatches exactly
+`blank === true`, and no known different preset. Every eligible id is sent in
+that order to the Host-owned
+[Daemon TUI main-view occupancy](#daemon-tui-main-view-occupancy) authority; the
+Host skips candidates claimed by another live main view and delegates the first
+free one (or omits `sessionId` when none is free) to the ONE official create. The
+Host may return that candidate or another actual identity, and only the returned
+identity is retained and committed. Every explicit New dispatches exactly
 one official create. Owner disposition — exact-binding retention, replacement,
 first owner, stale release and degraded reporting — is owned by
 [actual-id create adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).

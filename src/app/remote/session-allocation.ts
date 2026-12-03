@@ -59,6 +59,8 @@ interface ClaimRecord {
    *  `gap` = held across a same-PID surface revision. */
   state: 'pending' | 'bound' | 'handoff' | 'gap'
   wrapper?: MainSurfaceReference
+  /** The exact official reference was observed to release normally. */
+  released: boolean
 }
 
 export interface SessionAllocationClientOptions {
@@ -138,6 +140,7 @@ export function createSessionAllocationClient(
       claimId: grant.claimId,
       sessionId: grant.sessionId,
       state: 'pending',
+      released: false,
     })
     everUsed = true
     return grant
@@ -145,6 +148,7 @@ export function createSessionAllocationClient(
 
   const onReferenceReleased = (claim: ClaimRecord): void => {
     claim.wrapper = undefined
+    claim.released = true
     if (claim.state === 'handoff' || claim.state === 'gap') return
     claims.delete(claim.claimId)
     markMutation()
@@ -173,24 +177,28 @@ export function createSessionAllocationClient(
       ready: reference.ready,
       openState: () => reference.openState(),
       release: () => {
+        let released = false
         let failure: unknown
         try {
           reference.release()
+          released = true
         } catch (error) {
           failure = error
         }
-        if (failure === undefined) {
+        if (released) {
           if (claim.wrapper === wrapped) onReferenceReleased(claim)
-        } else {
-          // The real reference was NOT proven retired: keep the exact claim
-          // conservatively (a later retry or process death reclaims it).
-          diag.error('session allocation: reference release failed; claim kept', {
-            claimId: claim.claimId,
-            sessionId: claim.sessionId,
-            error: safeErrorMessage(failure),
-          })
+          return
         }
-        if (failure !== undefined) throw failure
+        // The real reference was NOT proven retired: keep the exact claim
+        // conservatively (a later retry or process death reclaims it). A
+        // thrown non-Error (including `undefined`) is still a failure; never
+        // use a sentinel value to distinguish it from a normal return.
+        diag.error('session allocation: reference release failed; claim kept', {
+          claimId: claim.claimId,
+          sessionId: claim.sessionId,
+          error: safeErrorMessage(failure),
+        })
+        throw failure
       },
     }
     claim.state = 'bound'
@@ -221,6 +229,7 @@ export function createSessionAllocationClient(
       syncQueued = false
       dispatchSync()
     }
+    if (disposed) disposeDiag()
   }
 
   const dispatchSync = (): void => {
@@ -238,6 +247,9 @@ export function createSessionAllocationClient(
     runOwned(syncLabel, () => (task = performSync()), {
       diag,
       onResult: () => finishSync(),
+      // A cancelled RPC (for example during close) must free the single-flight
+      // slot; runOwned classifies cancellation separately from onError.
+      onCancel: () => finishSync(),
       onError: error => {
         // A lost/refused ACK never proves the Host released anything: the held
         // claims stay, and a later real change/reconnect/acquisition retries.
@@ -367,8 +379,15 @@ export function createSessionAllocationClient(
     let removed = false
     for (const [claimId, claim] of [...claims]) {
       if (claim.state !== 'gap') continue
-      claims.delete(claimId)
-      removed = true
+      if (claim.released) {
+        claims.delete(claimId)
+        removed = true
+      } else {
+        // The old retained reference was not proven released. Keep the exact
+        // claim under an ordinary bound state; only a later successful release
+        // (or process death) may revoke it.
+        claim.state = 'bound'
+      }
     }
     if (removed) {
       markMutation()
@@ -376,31 +395,39 @@ export function createSessionAllocationClient(
     }
   }
 
+  let diagDisposed = false
+  function disposeDiag(): void {
+    if (!ownsDiag || diagDisposed) return
+    diagDisposed = true
+    diag.dispose()
+  }
+
   const dispose = async (): Promise<void> => {
     if (disposed) return
     disposed = true
     unsubscribeGeneration?.()
     unsubscribeGeneration = undefined
-    // Settle the task currently in flight (its own owner records failures),
-    // then attempt ONE final owned cut while the transport is still legal.
-    if (syncing !== undefined) {
-      try {
-        await syncing
-      } catch (error) {
-        diag.warn('session allocation in-flight sync failed during close', { error: safeErrorMessage(error) })
-      }
+    // Close is a best-effort tail, not an unbounded network cleanup. The root
+    // disposes the official transport immediately after this call; a sync
+    // queued behind a pending official create must not block the exit. When no
+    // cut is in flight, dispatch ONE final owned cut and return; the transport
+    // teardown aborts it if the Host FIFO has not settled. Never clear an
+    // unproven token here: process death remains the Host's lazy reclaim path.
+    if (syncing === undefined
+      && options.generation.getSnapshot() !== undefined
+      && (everUsed || claims.size > 0)) {
+      runOwned('session allocation final sync', () => performSync(), {
+        diag,
+        onResult: () => disposeDiag(),
+        onCancel: () => disposeDiag(),
+        onError: () => disposeDiag(),
+      })
+      return
     }
-    if (options.generation.getSnapshot() !== undefined && (everUsed || claims.size > 0)) {
-      try {
-        await performSync()
-      } catch (error) {
-        // An unconfirmed final release never blocks the Client exit; process
-        // death remains the Host's lazy reclaim path.
-        diag.warn('session allocation final sync unconfirmed', { error: safeErrorMessage(error) })
-      }
-    }
-    lifetime.abort()
-    if (ownsDiag) diag.dispose()
+    // An in-flight cut is the last legal attempt; its own settlement handler
+    // frees the slot and disposes the owned diagnostics. Do not await it.
+    if (syncing !== undefined) return
+    disposeDiag()
   }
 
   unsubscribeGeneration = options.generation.subscribe(() => {

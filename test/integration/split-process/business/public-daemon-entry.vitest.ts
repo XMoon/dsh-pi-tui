@@ -467,6 +467,13 @@ test('daemon blank allocation excludes a live window, reuses on serial open/exit
     // The first window's quiet blank never starts a Turn.
     expect((scene.sessionEvents(blankId) ?? []).some(event => event.type === 'turn/start'),
       'the held blank stays quiet while the other window creates its own Session').toBe(false)
+    // The peer's real prompt must not disturb the quiet window's Session
+    // identity, blank title, composer or transcript.
+    const firstFrame = await first.text({ full: true })
+    expect(firstFrame, 'the quiet window still paints its blank title').toContain('Alloc Q')
+    expect(firstFrame, 'the quiet window still paints its composer').toContain('❯')
+    expect(firstFrame, 'the peer prompt is not echoed into the quiet transcript')
+      .not.toContain('second window keeps its own Session')
     await exitPublicLaunch(second, 'allocation second window')
     await exitPublicLaunch(first, 'allocation first window')
 

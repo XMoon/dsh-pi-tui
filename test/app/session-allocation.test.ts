@@ -265,18 +265,16 @@ test('two overlapping automatic allocations reuse one blank for the first window
   assert.deepEqual(claimsOf(helperA.identity.pid), [idA], 'window A claims only its actual Session')
   assert.deepEqual(claimsOf(helperB.identity.pid), [idB], 'window B claims only its own actual Session')
 
-  // Both ACTUAL identities are real, retainable-openable references.
-  for (const window of [windowA, windowB]) {
-    const rows = await window.client.remote.session.list({}, new AbortController().signal)
-    assert.ok(rows.ok)
-    assert.ok(rows.value.items.some(item => String(item.sessionId) === idA))
-    assert.ok(rows.value.items.some(item => String(item.sessionId) === idB))
-  }
-  const refA = windowA.client.sessions.retain(SessionId(idA), { source: 'tuiMainView' })
-  const refB = windowB.client.sessions.retain(SessionId(idB), { source: 'tuiMainView' })
+  // The lifecycle's returned refs ARE the actual retained main-surface
+  // wrappers; use and release those exact wrappers instead of re-retaining.
+  const refA = resultA.outcome.handle.client as unknown as MainSurfaceReference | undefined
+  const refB = resultB.outcome.handle.client as unknown as MainSurfaceReference | undefined
+  assert.ok(refA !== undefined && refB !== undefined, 'both creates return their exact retained refs')
+  assert.equal(refA.sessionId, idA)
+  assert.equal(refB.sessionId, idB)
   await Promise.all([refA.ready, refB.ready])
-  assert.equal((refA.binding as unknown as { session: { getSnapshot(): { openState?: string } } }).session.getSnapshot().openState, 'open')
-  assert.equal((refB.binding as unknown as { session: { getSnapshot(): { openState?: string } } }).session.getSnapshot().openState, 'open')
+  assert.equal(refA.openState().openState, 'open', 'the first actual identity is a real openable ref')
+  assert.equal(refB.openState().openState, 'open', 'the second actual identity is a real openable ref')
   refA.release()
   refB.release()
 })
@@ -344,7 +342,6 @@ test('an unclaimed blank is reused, while an explicitly shared blank is never an
 
   const windowA = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
   const windowB = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
-  const windowC = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
 
   // Two windows explicitly share one blank (the existing explicit-open contract).
   const openA = await windowA.lifecycle.open({ sessionId: sharedId })
@@ -353,17 +350,24 @@ test('an unclaimed blank is reused, while an explicitly shared blank is never an
   assert.equal(openB.outcome.kind, 'opened', `explicit share B: ${openB.ownership}/${openB.outcome.kind}`)
   if (openA.outcome.kind !== 'opened' || openB.outcome.kind !== 'opened') return
 
-  // Window C captured a proof that still lists the shared blank first; the Host
-  // must skip it because two other windows claim it, then reuse the free blank.
-  const capture = windowC.lifecycle.captureWorkspaceNewConversation()
+  // A HOLDER's own automatic New must not reuse the blank it is sharing: the
+  // proof still lists the shared blank first, but B (another live main view)
+  // also claims it, so the Host must skip it and reuse the unclaimed blank.
+  const capture = windowA.lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
-  await windowC.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
-  const created = await windowC.lifecycle.create({ workspaceId, capture })
-  assert.equal(created.outcome.kind, 'created', `window C create: ${created.ownership}/${created.outcome.kind}`)
-  if (created.outcome.kind !== 'created') return
-  assert.equal(created.outcome.handle.session.id, freeId, 'an unclaimed eligible blank is still reused')
-  assert.notEqual(created.outcome.handle.session.id, sharedId, 'the explicitly shared blank is not automatically reused')
-  created.outcome.handle.client?.release()
+  await windowA.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
+  const heldShareCreate = holdFirstHostCreate(host)
+  const created = windowA.lifecycle.create({ workspaceId, capture })
+  await heldShareCreate.entered
+  heldShareCreate.release()
+  const result = await created
+  assert.equal(result.outcome.kind, 'created', `shared holder New: ${result.ownership}/${result.outcome.kind}`)
+  if (result.outcome.kind !== 'created') return
+  assert.equal(result.outcome.handle.session.id, freeId, 'an unclaimed eligible blank is still reused')
+  assert.notEqual(result.outcome.handle.session.id, sharedId, 'the explicitly shared blank is not automatically reused')
+  assert.deepEqual(heldShareCreate.requests, [{ workspaceId, sessionId: freeId }],
+    'the Host deliberately skipped the shared-first candidate and used the free blank')
+  result.outcome.handle.client?.release()
   openA.outcome.handle.client?.release()
   openB.outcome.handle.client?.release()
 })
@@ -422,7 +426,80 @@ test('real process termination lazily reclaims its blank; a live window claim is
   reclaimed.outcome.handle.client?.release()
 })
 
+test('a same-Host reconnect keeps the live quiet claim; the blank is reusable only after the exact release', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-reconnect-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const blankId = 'session-rbs-reconnect-blank'
+  await seedBlank(host, workspaceId, blankId)
+
+  const holderHelper = await startHelper(life)
+  const contenderHelper = await startHelper(life)
+  const holder = await mountWindow(life, hostRuntime.carrier, holderHelper.identity)
+  const contender = await mountWindow(life, hostRuntime.carrier, contenderHelper.identity)
+  // The contender's proof predates the holder's claim, so it still lists X.
+  const staleCapture = contender.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(staleCapture !== undefined)
+  await contender.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, staleCapture)
+
+  const open = await holder.lifecycle.open({ sessionId: blankId })
+  assert.equal(open.outcome.kind, 'opened', `holder open: ${open.ownership}/${open.outcome.kind}`)
+  if (open.outcome.kind !== 'opened') return
+
+  // The holder's process stays alive; only its transport generation rolls
+  // over. The same-Host reconnect sync must keep the exact quiet claim.
+  const connection = holder.client.connection as unknown as {
+    generation: { getSnapshot(): { readonly id: number } | undefined }
+    reconnect(): void
+  }
+  const generationBefore = connection.generation.getSnapshot()?.id
+  connection.reconnect()
+  await waitFor('the holder reconnected on a new generation', () => {
+    const id = connection.generation.getSnapshot()?.id
+    return id !== undefined && id !== generationBefore
+  }, 20_000)
+
+  const whileReconnected = await contender.lifecycle.create({ workspaceId, capture: staleCapture })
+  assert.equal(whileReconnected.outcome.kind, 'created')
+  if (whileReconnected.outcome.kind !== 'created') return
+  assert.notEqual(whileReconnected.outcome.handle.session.id, blankId,
+    'a disconnected-but-live holder still owns the quiet blank')
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  const holderClaims = (): string[] => [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.values() ?? [])]
+  assert.equal(holderClaims().includes(blankId), true, 'the reconnect did not lose the held claim')
+
+  // Make the contender's new Session nonblank so the held X is the only
+  // eligible blank when the third window proves again.
+  const contenderSession = host.ctx.sessions.get(SessionId(whileReconnected.outcome.handle.session.id)) as unknown as {
+    append(type: string, data: unknown): void
+  }
+  contenderSession.append('turn/start', { turn: 1 })
+  contenderSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  whileReconnected.outcome.handle.client?.release()
+
+  open.outcome.handle.client?.release()
+  await waitFor('the exact release revokes the quiet claim', () => !holderClaims().includes(blankId), 10_000)
+
+  const third = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
+  const freshCapture = third.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(freshCapture !== undefined)
+  await third.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, freshCapture)
+  const reused = await third.lifecycle.create({ workspaceId, capture: freshCapture })
+  assert.equal(reused.outcome.kind, 'created')
+  if (reused.outcome.kind !== 'created') return
+  assert.equal(reused.outcome.handle.session.id, blankId, 'the exact released blank is reusable again')
+  reused.outcome.handle.client?.release()
+})
+
 test('a reexec handoff transfers the exact parent claim to the real kernel child only', async t => {
+  if (process.platform === 'win32') {
+    t.skip('Client reexec handoff is not available on Windows')
+    return
+  }
   const life = testLifecycle(t)
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-handoff-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
@@ -436,30 +513,48 @@ test('a reexec handoff transfers the exact parent claim to the real kernel child
   const parentScript = [
     "const { spawn } = require('node:child_process')",
     "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })",
-    'process.stdout.write(String(child.pid) + "\\n")',
+    'process.stdout.write(JSON.stringify({ child: child.pid }) + "\\n")',
+    "process.stdin.on('data', () => { try { child.kill('SIGKILL') } catch {} child.once('exit', () => process.exit(0)) })",
     'setInterval(() => {}, 1000)',
   ].join(';')
-  const parent = spawn(process.execPath, ['-e', parentScript], { stdio: ['ignore', 'pipe', 'ignore'] })
-  life.defer(async () => {
-    if (parent.exitCode === null && parent.signalCode === null) {
-      parent.kill('SIGKILL')
-      await once(parent, 'exit')
-    }
-  })
+  const parent = spawn(process.execPath, ['-e', parentScript], { stdio: ['pipe', 'pipe', 'ignore'] })
   const childPid = await new Promise<number>((resolve, reject) => {
     let buffered = ''
     parent.stdout!.on('data', (chunk: Buffer) => {
       buffered += chunk.toString('utf8')
       const newline = buffered.indexOf('\n')
       if (newline < 0) return
-      const parsed = Number(buffered.slice(0, newline))
-      if (Number.isSafeInteger(parsed) && parsed > 0) resolve(parsed)
+      const line = JSON.parse(buffered.slice(0, newline)) as { readonly child?: unknown }
+      if (Number.isInteger(line.child) && Number(line.child) > 0) resolve(Number(line.child))
       else reject(new Error('the parent helper printed no usable child pid'))
     })
     parent.once('exit', () => reject(new Error('the parent helper exited before printing its child pid')))
   })
+  // Cleanup owns the REAL spawned parent: ask it to stop its own child and
+  // wait for both kernel identities to disappear; a kill is only the bounded
+  // fallback, never the primary proof.
   life.defer(async () => {
-    try { process.kill(childPid, 'SIGKILL') } catch { /* already gone */ }
+    const parentWasAlive = parent.exitCode === null && parent.signalCode === null
+    if (parentWasAlive) {
+      try { parent.stdin?.write('stop\n') } catch { /* pipe already closed */ }
+      await waitFor('the handoff helper parent exits', () =>
+        parent.exitCode !== null || parent.signalCode !== null, 5_000).catch(() => undefined)
+      if (parent.exitCode === null && parent.signalCode === null) {
+        parent.kill('SIGKILL')
+        await once(parent, 'exit').catch(() => undefined)
+      }
+    }
+    // A dead/killed parent cannot perform the owned child stop; the direct
+    // fallback owns the still-live child and the kernel identity is still the
+    // exit witness.
+    if (!parentWasAlive) {
+      try { process.kill(childPid, 'SIGKILL') } catch { /* already gone */ }
+    }
+    await waitFor('the handoff helper child exits', () => readKernelProcess(childPid).kind !== 'alive', 5_000)
+      .catch(() => undefined)
+    if (readKernelProcess(childPid).kind === 'alive') {
+      try { process.kill(childPid, 'SIGKILL') } catch { /* already gone */ }
+    }
   })
   await waitFor('the parent and child helper processes are alive', () =>
     readKernelProcess(parent.pid!).kind === 'alive' && readKernelProcess(childPid).kind === 'alive', 10_000)
@@ -500,6 +595,24 @@ test('a reexec handoff transfers the exact parent claim to the real kernel child
     'the parent kept the transferred claim')
   assert.equal([...(childRecordAfter?.claims.values() ?? [])].includes(blankId), true,
     'the child never received the parent claim')
+
+  // Parent death AFTER the transfer cannot revoke the child's own claim.
+  parent.kill('SIGKILL')
+  await once(parent, 'exit')
+  await waitFor('the transferred parent birth is gone', () => readKernelProcess(parent.pid!).kind === 'gone', 10_000)
+  const afterParentDeath = allocationService.recordOf(childObservation.identity.pid)
+  assert.equal([...(afterParentDeath?.claims.values() ?? [])].includes(blankId), true,
+    'the child lost the transferred claim when its parent died')
+  const outsider = await mountWindow(life, hostRuntime.carrier, (await startHelper(life)).identity)
+  const outsiderCapture = outsider.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(outsiderCapture !== undefined)
+  await outsider.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, outsiderCapture)
+  const outsiderCreate = await outsider.lifecycle.create({ workspaceId, capture: outsiderCapture })
+  assert.equal(outsiderCreate.outcome.kind, 'created')
+  if (outsiderCreate.outcome.kind !== 'created') return
+  assert.notEqual(outsiderCreate.outcome.handle.session.id, blankId,
+    'the child still owns the blank after the parent dies')
+  outsiderCreate.outcome.handle.client?.release()
 
   // A process that is not the real kernel child cannot take the same handoff.
   const foreign = await startHelper(life)
@@ -583,12 +696,144 @@ test('an in-flight sync cannot swallow a release: the coalesced newer cut is dis
   assert.deepEqual(cuts[1]!.keep, [], 'the newer cut excludes the claim released during the in-flight sync')
 
   // Settle the newer cut, then close: the root still dispatches one final held
-  // cut while the transport is legal.
+  // cut while the transport is legal. Yield once so the in-flight owner frees
+  // the single-flight slot before the close.
   for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
+  await new Promise<void>(resolve => setImmediate(resolve))
   const disposal = client.dispose()
   await waitFor('the final held cut is dispatched', () => cuts.length === 3, 5_000)
   for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
   await disposal
+})
+
+test('a failed release and an unreleased revision gap keep the exact claim, and close does not wait for the Host queue', async () => {
+  const cuts: Array<{ readonly keep: readonly number[] }> = []
+  const pending: Array<(value: { readonly ok: true; readonly value: undefined }) => void> = []
+  let claimSeq = 0
+  let throwOnRelease = true
+  const identity: KernelProcessIdentity = {
+    platform: 'linux', pid: 4343, startTicks: '200', ppid: 1, pgid: 0, sid: 0, state: 'S',
+  }
+  const remote = {
+    async allocate(request: { readonly sessionId: string; readonly revision: number }): Promise<{
+      readonly ok: true
+      readonly value: { readonly sessionId: string; readonly claimId: number }
+    }> {
+      claimSeq += 1
+      return { ok: true, value: { sessionId: request.sessionId, claimId: request.revision } }
+    },
+    async reserve(request: { readonly sessionId: string; readonly revision: number }): Promise<{
+      readonly ok: true
+      readonly value: { readonly sessionId: string; readonly claimId: number }
+    }> {
+      claimSeq += 1
+      return { ok: true, value: { sessionId: request.sessionId, claimId: request.revision } }
+    },
+    sync(request: { readonly keep: readonly number[] }): Promise<{ readonly ok: true; readonly value: undefined }> {
+      cuts.push({ keep: [...request.keep] })
+      return new Promise(resolve => { pending.push(resolve) })
+    },
+  }
+  void claimSeq
+  const client = createSessionAllocationClient({
+    remote: remote as never,
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
+    identity,
+  })
+  const acquire = async (sessionId: string): Promise<{ readonly wrapper: MainSurfaceReference; readonly claimId: number }> => {
+    const scope = client.beginAcquisition()
+    const grant = await scope.allocate({ kind: 'fresh', workspaceId: 'ws-a', sessionId })
+    const wrapper = scope.bind(grant, {
+      sessionId,
+      bindingIdentity: {},
+      ready: Promise.resolve(),
+      openState: () => ({ openState: 'open' }),
+      release: () => { if (throwOnRelease) throw undefined },
+    })
+    scope.end()
+    return { wrapper, claimId: grant.claimId }
+  }
+  const settle = async (count: number): Promise<void> => {
+    await waitFor(`sync ${String(count)} dispatched`, () => cuts.length === count, 5_000)
+    for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+
+  const first = await acquire('session-release-throws')
+  let threw = false
+  try { first.wrapper.release() } catch (error) { threw = true; if (error !== undefined) throw new Error('the wrapper did not preserve the thrown non-Error value') }
+  assert.equal(threw, true, 'a thrown non-Error release is still a failure')
+  throwOnRelease = false
+  const second = await acquire('session-release-succeeds')
+  second.wrapper.release()
+  await settle(1)
+  assert.deepEqual(cuts[0]!.keep, [first.claimId],
+    'the failed release keeps the exact claim; the succeeded release is removed')
+
+  const gap = await acquire('session-gap-unreleased')
+  client.beginRevisionGap('session-gap-unreleased')
+  client.endRevisionGap()
+  const fourth = await acquire('session-gap-trigger')
+  fourth.wrapper.release()
+  await settle(2)
+  assert.deepEqual([...cuts[1]!.keep].sort(), [first.claimId, gap.claimId].sort(),
+    'an unreleased old revision claim is not removed by the gap end')
+
+  gap.wrapper.release()
+  await settle(3)
+  assert.deepEqual(cuts[2]!.keep, [first.claimId],
+    'the same claim is removed only after its real reference proves release')
+
+  // Close dispatches one final held cut and returns without waiting for the
+  // Host FIFO; the unproven token is never cleared locally.
+  const disposal = client.dispose()
+  await waitFor('the final held cut is dispatched', () => cuts.length === 4, 5_000)
+  assert.deepEqual(cuts[3]!.keep, [first.claimId], 'the final cut keeps the unproven claim')
+  await disposal
+  for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
+})
+
+test('a post-dispatch gateway cancellation stays indeterminate and its unadopted Host claim is revoked by a later cut', async t => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-cancel-preset')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const workspaceId = await seedWorkspace(host)
+  const blankId = 'session-rbs-cancel-blank'
+  await seedBlank(host, workspaceId, blankId)
+  const helper = await startHelper(life)
+  const window = await mountWindow(life, hostRuntime.carrier, helper.identity)
+
+  const capture = window.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  await window.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
+  const held = holdFirstHostCreate(host)
+  const controller = new AbortController()
+  const pending = window.lifecycle.create({ workspaceId, capture, signal: controller.signal })
+  await held.entered
+  // The Host has dispatched (and will settle) the official create; the
+  // official Gateway returns gateway/cancelled after the reply arrives.
+  controller.abort()
+  held.release()
+  const result = await pending
+  assert.equal(result.ownership, 'superseded', 'the aborted create no longer owns the surface')
+  assert.equal(result.outcome.kind, 'indeterminate',
+    'a post-dispatch cancellation may have published; it is never a definite cancellation')
+  assert.equal(held.requests.length, 1, 'the cancellation causes no second official create')
+
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  assert.equal([...(allocationService.recordOf(helper.identity.pid)?.claims.values() ?? [])].includes(blankId), true,
+    'the Host committed the actual claim before its reply was cancelled')
+  assert.equal(window.client.sessions.binding(SessionId(blankId)), undefined,
+    'the Client never adopts the identity from an indeterminate reply')
+
+  // A later legal cut from the SAME root revokes the un-adopted provisional
+  // token; no retry or second create is involved.
+  void window.allocation.dispose()
+  await waitFor('the later cut revokes the un-adopted Host claim', () =>
+    ![...(allocationService.recordOf(helper.identity.pid)?.claims.values() ?? [])].includes(blankId), 10_000)
 })
 
 test('the real wire refuses a foreign process birth, a stale revision, an unheld keep token and an unprovable handoff', async t => {
@@ -602,6 +847,16 @@ test('the real wire refuses a foreign process birth, a stale revision, an unheld
   const window = await mountWindow(life, hostRuntime.carrier, helper.identity)
   const remote = window.client.remote.piTuiSessionAllocation
   const signal = new AbortController().signal
+  const controller = host.ctx.get('sessionController') as unknown as {
+    create(request: unknown): Promise<{ readonly sessionId: string }>
+  }
+  const officialCreates: unknown[] = []
+  const originalCreate = controller.create
+  controller.create = async function recorded(this: unknown, request: unknown) {
+    officialCreates.push(request)
+    return await originalCreate.call(this, request)
+  }
+  life.defer(() => { controller.create = originalCreate })
 
   // A claimed identity whose birth fields do not match the live process at
   // that pid is a definite owner refusal (PID reuse/mismatch) with zero create.
@@ -656,6 +911,7 @@ test('the real wire refuses a foreign process birth, a stale revision, an unheld
     keep: [1],
   }, signal)
   assert.equal(firstFresh.ok, true)
+  const createsBeforeConflict = officialCreates.length
   const hostRowsWithFresh = (): number =>
     host.ctx.sessions.list().filter(session => String(session.id) === freshId).length
   assert.equal(hostRowsWithFresh(), 1)
@@ -670,7 +926,9 @@ test('the real wire refuses a foreign process birth, a stale revision, an unheld
   }, signal)
   assert.equal(conflict.ok, false)
   assert.equal(conflict.ok === false ? conflict.error.code : undefined, 'session/allocation-occupied')
-  assert.equal(hostRowsWithFresh(), 1, 'the occupied fresh identity dispatches no second official create')
+  assert.equal(officialCreates.length, createsBeforeConflict,
+    'the occupied fresh identity dispatches ZERO additional official create calls')
+  assert.equal(hostRowsWithFresh(), 1, 'the occupied fresh identity still has exactly one durable row')
   assert.equal(otherWindow.client.sessions.binding(SessionId(freshId)), undefined,
     'the refused window never gains the other window\'s Session binding')
 })
