@@ -25,11 +25,12 @@
 
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { request as httpRequest } from 'node:http'
+import { connect as netConnect, createServer as createNetServer } from 'node:net'
 import { userInfo } from 'node:os'
-import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -78,6 +79,7 @@ import {
 } from '../../scripts/smoke/split-process/web-helpers.mjs'
 import { fetchStatus } from '../../scripts/lib/split-smoke-processes.mjs'
 import { withInvalidSignature } from '../../scripts/lib/split-smoke-cookie.mjs'
+import { protocolOnly } from '../../scripts/lib/split-smoke-acp-wire.mjs'
 
 const SUPERVISOR_STARTED_AT = new Date().toISOString()
 const HOST_READY_TIMEOUT_MS = 180_000
@@ -283,7 +285,7 @@ const PROCESS_CLIENT_TERMINAL_MODES = new Set([
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
 const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'preset-roster-read'])
-const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences'])
+const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
 let processReadAuthoritySequence = 0
@@ -296,7 +298,30 @@ let nativeCleanupPromise
 // heavy profile and fixture modules. A fork can deliver `disconnect` while the
 // module graph is still evaluating; an event registered after that point is not
 // replayed. The implementation modules are loaded immediately below this block.
+// Carrier IO is deliberately NOT part of the lifecycle mutation queue: one
+// pending READ must never block the matching WRITE or a stop/signal message.
+// The carrier owner is an independent resource; lifecycle mutations stay
+// serialized through `queue`.
+const ACP_CARRIER_CONCURRENT_TYPES = new Set([
+  'ACP_CARRIER_READ', 'ACP_CARRIER_WRITE', 'ACP_CARRIER_END',
+  'ACP_CARRIER_WAIT', 'ACP_CARRIER_FACTS', 'ACP_CARRIER_CLOSE',
+  'ACP_CARRIER_OUTPUT_BREAK', 'ACP_CARRIER_SIGNAL_PARENT',
+])
+
 process.on('message', message => {
+  if (ACP_CARRIER_CONCURRENT_TYPES.has(message?.type)) {
+    if (lifecycleClosed) {
+      if (message?.requestId !== undefined) {
+        process.send?.({ type: 'ERROR', requestId: message.requestId, message: 'ACP carrier lifecycle is closed' })
+      }
+      return
+    }
+    dispatch(message).catch(error => {
+      if (lifecycleClosed) return
+      writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(error) })
+    })
+    return
+  }
   queue = queue.then(() => {
     // After the lifecycle closed, pending messages are dropped, never run:
     // a queued request must not recreate a directory or a process while
@@ -947,6 +972,7 @@ function publicHostFacts(handle) {
     timedDuplicateBarrierPath: handle.timedDuplicateBarrierPath ?? null,
     timedExpiredBarrierPath: handle.timedExpiredBarrierPath ?? null,
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
+    acpMutationBarrierPath: handle.acpMutationBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
     commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     herdr: handle.herdr == null ? null : {
@@ -2942,6 +2968,30 @@ async function cleanup(reason, options = {}) {
     let clean = true
     let independentDaemonJoinBlocked = false
     let independentTerminalScopeProven = true
+    // The ACP carriers are owned by this Supervisor. On abnormal teardown they
+    // are closed here so FINALIZE never removes a root with a live socket or
+    // public stdio group. P4-I's independent-daemon flags above remain part of
+    // the same cleanup owner.
+    try {
+      await releaseAcpOccupantInternal(reason)
+    } catch (error) {
+      clean = false
+      appendNote('acp-occupant-cleanup-failed', { reason, detail: boundedError(error) })
+    }
+    if (acpPathReplacement !== undefined) {
+      try {
+        await restoreAcpPathInternal(reason)
+      } catch (error) {
+        clean = false
+        appendNote('acp-path-restore-failed', { reason, detail: boundedError(error) })
+      }
+    }
+    try {
+      await closeAcpCarriers(reason)
+    } catch (error) {
+      clean = false
+      appendNote('acp-carrier-cleanup-failed', { reason: boundedError(error) })
+    }
     let accountSettlementNoted = false
     let releaseAccountHostOperations
     let accountSettlement
@@ -3223,6 +3273,16 @@ async function cleanup(reason, options = {}) {
         await assertSceneHostSeatFree(`cleanup:${reason}`)
         if (scene.kind === 'process') {
           await assertClientSeatFree(scene.installation, processScope.scopeId, `cleanup:${reason}`)
+        }
+        if (clean && acpOccupant === undefined && acpScopeReservation !== undefined
+          && !hosts.some(handle => !handle.exited)
+          && [...acpCarriers.values()].every(carrier => carrier.terminalSettled === true)) {
+          try {
+            cleanupAcpEndpointReservation(reason)
+          } catch (error) {
+            clean = false
+            appendNote('acp-endpoint-reclaim-failed', { reason, detail: boundedError(error) })
+          }
         }
         // Both seats are terminal before the scoped input is restored, so no
         // live consumer and no owner of the seat observes a half-restored copy.
@@ -4301,6 +4361,7 @@ async function handleBootstrapProcess(message) {
       throw new Error('the read-only installed scope does not name the installed package build')
     }
     processScope = scope
+    initializeAcpScopeReservation(scope)
     scene = { kind: 'process', workDir: root, installation, installFacts, scope }
     if (independentDaemonSceneMode === 'held-work') {
       independentDaemonFixtureFacts = prepareIndependentDaemonHeldWork(root, installation)
@@ -5757,10 +5818,28 @@ async function handleStartHost(message) {
   let commandCancelReleasePath
   let webChangesNonce
   let herdr
+  let acpMutationBarrierPath
   const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
     crashSignal = message.crashSignal
+    if (message.acpMutationBarrier !== undefined && message.acpMutationBarrier !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpMutationBarrier may only be true when set')
+    }
+    if (message.acpCrash !== undefined && message.acpCrash !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpCrash may only be true when set')
+    }
+    const acpMutationBarrier = message.acpMutationBarrier === true
+    const acpCrash = message.acpCrash === true
+    if (acpMutationBarrier && acpCrash) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST ACP mutation and crash controls are mutually exclusive')
+    }
+    if (acpMutationBarrier && (scenario !== undefined || crashSignal !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpMutationBarrier requires an ordinary ready Host')
+    }
+    if (acpCrash && (crashSignal !== 'SIGKILL' || scenario !== undefined)) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST acpCrash requires crashSignal SIGKILL and no workload scenario')
+    }
     if (scenario !== undefined && !PROCESS_HOST_SCENARIOS.has(scenario)) {
       throw new Error(`START_HOST: unknown process workload scenario ${JSON.stringify(scenario)}`)
     }
@@ -5773,7 +5852,7 @@ async function handleStartHost(message) {
     if (crashSignal !== undefined && !PROCESS_HOST_CRASH_SIGNALS.has(crashSignal)) {
       throw new Error(`START_HOST: unknown process crash signal ${JSON.stringify(crashSignal)}`)
     }
-    if (crashSignal !== undefined && scenario !== 'long-turn') {
+    if (crashSignal !== undefined && scenario !== 'long-turn' && !acpCrash) {
       throw new Error('START_HOST: a declared crash signal requires the long-turn workload')
     }
     if (message.extraEnv !== undefined) {
@@ -5895,6 +5974,14 @@ async function handleStartHost(message) {
       SPLIT_PROCESS_DSH_ANCHOR: scene.installation.anchor,
       SPLIT_PROCESS_PROFILE: 'pi-tui',
       SPLIT_PROCESS_SCRATCH: hostScratch,
+    }
+    if (message.acpMutationBarrier === true) {
+      // The controller waits for this file to exist; writing it now means the
+      // barrier starts released. Re-arming removes it through the fixed
+      // handler below; the Worker never receives the path.
+      acpMutationBarrierPath = join(workRoot, 'acp-mutation.barrier')
+      writeFileSync(acpMutationBarrierPath, 'release\n', { mode: 0o600, flag: 'wx' })
+      env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = acpMutationBarrierPath
     }
     if (shellCompletionLocality) {
       const completionBin = join(workRoot, 'completion-bin')
@@ -6347,6 +6434,7 @@ async function handleStartHost(message) {
     cancelAgentBarrierPath,
     imageProbePath,
     commandCancelReleasePath,
+    acpMutationBarrierPath,
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
     webChangesNonce,
@@ -7185,6 +7273,76 @@ async function handleWebControlNegatives(message) {
   }
 }
 
+/**
+ * Real Owner-only ACP status/control routes. The Host is a P4-I-owned public
+ * daemon producer, so the authenticated scope files are the authority; no
+ * active Host handle or Worker-supplied path is accepted.
+ */
+async function handleAcpControlNegatives(message) {
+  const label = 'ACP_CONTROL_NEGATIVES'
+  if (scene?.kind !== 'process') throw new Error(`${label}: a process Scene is required`)
+  if (independentDaemonSceneMode === undefined) throw new Error(`${label}: the Scene was not bootstrapped with independentDaemon`)
+  if (message.hostId !== undefined) throw new Error(`${label}: this handler accepts no Worker-supplied hostId`)
+  const files = readScopeFiles(scene.installation.dshHome, processScope.scopeId)
+  const origin = files.registry?.origin
+  const launch = files.launch
+  const instanceId = files.registry?.instanceId
+  if (typeof origin !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/u.test(origin) || launch === undefined
+    || typeof instanceId !== 'string' || instanceId === '') {
+    throw new Error(`${label}: the public Host has no authenticated scope/instance`)
+  }
+  const cookie = await exchangeCookie(origin, launch)
+  const forged = withInvalidSignature(cookie)
+  const statusRoute = `${origin}/api/pi-tui.acp-status`
+  const controlRoute = `${origin}/api/pi-tui.acp-control`
+  const bodyFor = op => JSON.stringify({ schema: 1, instanceId, op })
+  const parseState = body => {
+    try {
+      const parsed = JSON.parse(body)
+      const state = parsed?.schema === 1 && parsed?.instanceId === instanceId ? parsed?.status?.state : undefined
+      return typeof state === 'string' && ['enabled', 'disabled', 'changing', 'unavailable'].includes(state) ? state : null
+    } catch {
+      return null
+    }
+  }
+  const owner = await rawHttp(statusRoute, { cookie })
+  const ownerState = parseState(owner.body)
+  // A refused control body must still be a real mutation of the opposite state:
+  // Off uses enable; Enabled uses disable. An idempotent "enable" cannot prove
+  // that an unauthenticated mutation was denied.
+  const op = ownerState === 'enabled' ? 'disable' : 'enable'
+  const anonymousGet = await httpStatus(statusRoute)
+  const anonymousControl = await httpStatus(controlRoute, { 'content-type': 'application/json' }, 'POST', bodyFor(op))
+  const forgedGet = await httpStatus(statusRoute, { cookie: forged })
+  const forgedControl = await httpStatus(controlRoute, { 'content-type': 'application/json', cookie: forged }, 'POST', bodyFor(op))
+  const wrongInstance = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId: '22222222-2222-4222-8222-222222222222', op }))
+  const unknownOp = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op: 'destroy' }))
+  const extraField = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op, extra: true }))
+  const oversize = await httpStatus(controlRoute, { cookie, 'content-type': 'application/json' },
+    'POST', JSON.stringify({ schema: 1, instanceId, op, pad: 'x'.repeat(600) }))
+  const wrongMethod = await httpStatus(controlRoute, { cookie })
+  const after = await rawHttp(statusRoute, { cookie })
+  return {
+    anonymousGet,
+    anonymousControl,
+    forgedGet,
+    forgedControl,
+    ownerStatus: owner.status,
+    ownerState,
+    ownerInstanceId: instanceId,
+    ownerCacheControl: owner.cacheControl,
+    wrongInstance,
+    unknownOp,
+    extraField,
+    oversize,
+    wrongMethod,
+    stateAfter: parseState(after.body),
+  }
+}
+
 /** One bounded raw HTTP status with explicit headers (no Browser API). */
 function httpStatus(url, headers = {}, method = 'GET', body) {
   return new Promise(resolve => {
@@ -7208,6 +7366,7 @@ function rawHttp(url, headers = {}, method = 'GET', body) {
       response.on('end', () => resolve({
         status: response.statusCode ?? 0,
         body: Buffer.concat(chunks).toString('utf8'),
+        cacheControl: response.headers['cache-control'] ?? null,
       }))
       response.on('error', reject)
     })
@@ -7244,6 +7403,1504 @@ async function handleReleaseAccountHost(message) {
   }
   await releaseHostCarrierGap('RELEASE_ACCOUNT_HOST_CARRIER_GAP', 'account-host-carrier-gap-released')
   writeReceipt({ accountHostHold: null })
+}
+
+function requireAcpMutationBarrierHost(message, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = activeHost
+  if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: Host already exited`)
+  if (handle.ready === undefined) throw new Error(`${label}: the Host is not ready`)
+  const path = handle.acpMutationBarrierPath
+  if (typeof path !== 'string' || path === '') {
+    throw new Error(`${label}: this Host was not started with the ACP mutation barrier`)
+  }
+  return { handle, path }
+}
+
+async function handleRearmAcpMutationBarrier(message) {
+  const { path } = requireAcpMutationBarrierHost(message, 'REARM_ACP_MUTATION_BARRIER')
+  try {
+    unlinkSync(path)
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error('REARM_ACP_MUTATION_BARRIER: the barrier is already armed')
+    throw new Error(`REARM_ACP_MUTATION_BARRIER: the released barrier could not be removed: ${boundedError(error)}`)
+  }
+  appendNote('acp-mutation-barrier-armed', { path: basename(path) })
+  writeReceipt({})
+  return { armed: true }
+}
+
+async function handleReleaseAcpMutationBarrier(message) {
+  const { path } = requireAcpMutationBarrierHost(message, 'RELEASE_ACP_MUTATION_BARRIER')
+  try {
+    writeFileSync(path, 'release\n', { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    if (error?.code === 'EEXIST') throw new Error('RELEASE_ACP_MUTATION_BARRIER: the barrier is already released')
+    throw new Error(`RELEASE_ACP_MUTATION_BARRIER: the barrier could not be released: ${boundedError(error)}`)
+  }
+  appendNote('acp-mutation-barrier-released', { path: basename(path) })
+  writeReceipt({})
+  return { released: true }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ACP carrier: the ONE Supervisor-owned transport IO for the raw UDS and the
+// public stdio bridge. The Worker never receives a path, PID or child handle;
+// it pulls bytes through the fixed IPC ops below. Nothing here parses ACP:
+// the Worker's official SDK / raw driver owns the protocol.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const acpCarriers = new Map()
+let acpCarrierSequence = 0
+/** The ONE endpoint inode this Scene's real Host actually bound and a consumer proved. */
+/** The ONE canonical ACP scope reserved before the first possible bind/fixture. */
+let acpScopeReservation
+const acpPendingConnects = new Set()
+/** The ONE registered logical-path replacement in front of a live listener. */
+let acpPathReplacement
+const ACP_CARRIER_CHUNK_BYTES = 64 * 1024
+const ACP_CARRIER_WIRE_LIMIT = 1024 * 1024
+const ACP_SUN_PATH_BYTES = 104
+
+function acpCarrierById(carrierId, label) {
+  const carrier = acpCarriers.get(carrierId)
+  if (carrier === undefined) throw new Error(`${label}: unknown ACP carrier ${JSON.stringify(carrierId)}`)
+  return carrier
+}
+
+function acpScopeDirFor(scopeId) {
+  if (typeof scopeId !== 'string' || !/^[0-9a-f]{64}$/u.test(scopeId)) {
+    throw new Error('ACP_CARRIER: the Host has no canonical scope id')
+  }
+  return process.platform === 'darwin'
+    ? join('/private/tmp', `dpt-${String(process.getuid())}-${scopeId.slice(0, 40)}`)
+    : processScope.dir
+}
+
+function acpEndpointFor(scopeId) {
+  return join(acpScopeDirFor(scopeId), 'acp.sock')
+}
+
+function acpRawConnectTarget(endpoint, scopeDir) {
+  if (process.platform === 'linux' && Buffer.byteLength(endpoint, 'utf8') + 1 > ACP_SUN_PATH_BYTES) {
+    const dirFd = openSync(scopeDir, 'r')
+    return {
+      target: `/proc/self/fd/${String(dirFd)}/acp.sock`,
+      release: () => { try { closeSync(dirFd) } catch { /* the connect no longer needs it */ } },
+    }
+  }
+  return { target: endpoint, release: () => {} }
+}
+
+function resolveAcpCarrierHost(hostId, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = hosts.find(candidate => candidate.hostId === hostId)
+  if (handle === undefined) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: the Host/attempt already exited`)
+  const scopeId = handle.expectedScopeId ?? handle.ready?.localHost?.scopeId
+  if (typeof scopeId !== 'string' || scopeId === '') throw new Error(`${label}: the Host has no recorded scope id`)
+  return { handle, scopeId }
+}
+
+/** Record the exact bytes the carrier actually pulled or drained from the real stream. */
+function recordAcpCarrierWire(carrier, chunk) {
+  carrier.bytesIn += chunk.length
+  if (carrier.wireOverflow) return
+  if (carrier.wireBytes + chunk.length > ACP_CARRIER_WIRE_LIMIT) {
+    carrier.wireOverflow = true
+    carrier.wire = []
+    carrier.wireBytes = 0
+    return
+  }
+  carrier.wire.push(Buffer.from(chunk))
+  carrier.wireBytes += chunk.length
+}
+
+function settleAcpCarrierTerminal(carrier, terminal) {
+  if (carrier.terminalSettled) return
+  carrier.terminalSettled = true
+  carrier.terminal.resolve(terminal)
+}
+
+/** Resolve only when both the real stream EOF and the child exit are known. */
+function maybeSettleAcpCarrierTerminal(carrier) {
+  if (carrier.kind === 'raw') {
+    if (carrier.streamClosed === true) {
+      settleAcpCarrierTerminal(carrier, carrier.error === undefined
+        ? { kind: 'socket-close', broken: carrier.outputBroken === true }
+        : { kind: 'transport-error', code: carrier.error.code })
+    }
+    return
+  }
+  if (carrier.childExit !== undefined && carrier.eof) {
+    settleAcpCarrierTerminal(carrier, {
+      kind: 'exit',
+      code: carrier.childExit.code,
+      signal: carrier.childExit.signal,
+    })
+  }
+}
+
+function wakeAcpCarrierRead(carrier) {
+  const waiter = carrier.readWaiter
+  if (waiter === undefined) return
+  if (carrier.error !== undefined) {
+    carrier.readWaiter = undefined
+    clearTimeout(waiter.timer)
+    waiter.reject(new Error(`${carrier.label}: ${carrier.error.code}: ${carrier.error.message}`))
+    return
+  }
+  const available = carrier.stream.readableLength
+  if (available === 0 && !carrier.eof) {
+    // A zero-byte read is the paused-stream demand that lets Node observe a
+    // pending EOF/FIN without consuming or queuing any bytes.
+    carrier.stream.read(0)
+    return
+  }
+  const chunk = available === 0 ? null : carrier.stream.read(Math.min(ACP_CARRIER_CHUNK_BYTES, available))
+  if (chunk !== null) {
+    carrier.stream.pause()
+    recordAcpCarrierWire(carrier, chunk)
+    carrier.readWaiter = undefined
+    clearTimeout(waiter.timer)
+    waiter.resolve({ data: chunk.toString('base64'), eof: false, bytes: chunk.length })
+    return
+  }
+  if (carrier.eof) {
+    carrier.readWaiter = undefined
+    clearTimeout(waiter.timer)
+    waiter.resolve({ data: '', eof: true, bytes: 0 })
+  }
+}
+
+function createAcpCarrier({ kind, label, hostId, endpoint, stream, child, helper, hostPid, hostBirth, scopeId }) {
+  const carrier = {
+    carrierId: `acp-carrier-${String(++acpCarrierSequence)}-${String(Date.now())}`,
+    kind,
+    label,
+    hostId,
+    endpoint,
+    stream,
+    child,
+    helper,
+    hostPid,
+    hostBirth,
+    scopeId,
+    bytesIn: 0,
+    bytesOut: 0,
+    wire: [],
+    wireBytes: 0,
+    wireOverflow: false,
+    wireComplete: false,
+    eof: false,
+    error: undefined,
+    terminal: Promise.withResolvers(),
+    terminalSettled: false,
+    readWaiter: undefined,
+    outputBroken: false,
+    streamClosed: false,
+    inputEnded: false,
+    closed: false,
+    childExit: undefined,
+  }
+  acpCarriers.set(carrier.carrierId, carrier)
+  // Paused mode is the ONLY mode: bytes enter Node's own internal buffer only
+  // when the ONE Worker pull asks for them. No second read-ahead queue.
+  stream.pause()
+  stream.on('readable', () => { wakeAcpCarrierRead(carrier) })
+  stream.on('end', () => {
+    carrier.eof = true
+    carrier.wireComplete = carrier.wireOverflow !== true && carrier.outputBroken !== true
+    wakeAcpCarrierRead(carrier)
+    maybeSettleAcpCarrierTerminal(carrier)
+  })
+  stream.on('close', () => {
+    carrier.streamClosed = true
+    carrier.eof = true
+    // `close` is not proof of a complete stdout stream; only the actual `end`
+    // (or an explicit terminal drain that observed it) sets wireComplete.
+    wakeAcpCarrierRead(carrier)
+    maybeSettleAcpCarrierTerminal(carrier)
+  })
+  stream.on('error', error => {
+    carrier.error = { code: 'ACP_CARRIER_IO_ERROR', message: boundedError(error) }
+    carrier.eof = true
+    carrier.wireComplete = false
+    wakeAcpCarrierRead(carrier)
+    maybeSettleAcpCarrierTerminal(carrier)
+  })
+  if (child !== undefined) {
+    child.once('close', (code, signal) => {
+      carrier.childExit = { code, signal }
+      appendNote('acp-carrier-closed', {
+        carrierId: carrier.carrierId,
+        code,
+        signal,
+        stderrBytes: typeof carrier.stderrText === 'string' ? carrier.stderrText.length : 0,
+      })
+      syncQualificationHelpersReceipt()
+      maybeSettleAcpCarrierTerminal(carrier)
+    })
+    child.once('error', error => {
+      carrier.error = { code: 'ACP_CARRIER_SPAWN_ERROR', message: boundedError(error) }
+      carrier.eof = true
+      carrier.wireComplete = false
+      wakeAcpCarrierRead(carrier)
+      // A spawn error is a failed qualification, not a synthetic child exit.
+      settleAcpCarrierTerminal(carrier, { kind: 'transport-error', code: carrier.error.code })
+    })
+  }
+  return carrier
+}
+
+function acpCarrierWireFacts(carrier) {
+  const complete = carrier.wireComplete && !carrier.wireOverflow
+  const wire = Buffer.concat(carrier.wire)
+  const validation = complete ? protocolOnly(wire) : { valid: false, frames: 0 }
+  return {
+    bytes: carrier.bytesIn,
+    complete,
+    valid: validation.valid,
+    frames: validation.frames,
+  }
+}
+
+function carrierFacts(carrier) {
+  if (carrier.kind === 'stdio' && carrier.relay === undefined) tryCaptureAcpStdioRelay(carrier)
+  return {
+    carrierId: carrier.carrierId,
+    kind: carrier.kind,
+    label: carrier.label,
+    hostId: carrier.hostId,
+    pid: carrier.child?.pid ?? null,
+    birth: carrier.helper?.birth ?? null,
+    hostPid: carrier.hostPid,
+    hostBirth: carrier.hostBirth,
+    scopeId: carrier.scopeId,
+    endpoint: carrier.endpoint,
+    bytesIn: carrier.bytesIn,
+    bytesOut: carrier.bytesOut,
+    wire: acpCarrierWireFacts(carrier),
+    eof: carrier.eof,
+    error: carrier.error?.code ?? null,
+    stderr: typeof carrier.stderr?.text === 'string' ? carrier.stderr.text.slice(0, 16_000) : '',
+    relayPid: carrier.relay?.pid ?? null,
+    relayBirth: carrier.relay?.birth ?? null,
+    relayEntry: carrier.relay?.entry ?? null,
+    parentPid: carrier.child?.pid ?? null,
+    parentBirth: carrier.helper?.birth ?? null,
+  }
+}
+
+/**
+ * Capture the ONE real installed relay edge behind the public `dsh acp stdio`
+ * command. The parent may legitimately exec the relay in place; that case is
+ * recorded explicitly instead of fabricating a second process.
+ */
+function tryCaptureAcpStdioRelay(carrier) {
+  if (carrier.kind !== 'stdio' || carrier.child === undefined) return carrier.relay
+  if (carrier.child.exitCode !== null || carrier.child.signalCode !== null) return carrier.relay
+  const observation = requirePublicObservation('ACP_CARRIER_FACTS')
+  let expectedEntry
+  try {
+    expectedEntry = realpathSync(join(scene.installation.profilePackage, 'dist', 'acp-stdio.mjs'))
+  } catch (error) {
+    if (error?.code === 'ENOENT') return carrier.relay
+    throw error
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  const parentBirth = captureEntryBirth(carrier.child, 'ACP stdio relay')
+  if (parentBirth === undefined) return carrier.relay
+  const children = observation.children(carrier.child.pid)
+  if (children.kind === 'ok') {
+    const captured = []
+    for (const pid of children.pids) {
+      const result = observation.capture(pid, {
+        entry: expectedEntry,
+        home: scene.installation.dshHome,
+        uid,
+        requireEnv: true,
+        parentPid: carrier.child.pid,
+        parentBirth,
+      })
+      if (result.kind === 'captured') captured.push(result.process)
+      if (result.kind === 'unknown') return carrier.relay
+    }
+    if (captured.length > 1) throw new Error('ACP_CARRIER_FACTS: more than one installed relay child is live')
+    if (captured.length === 1) {
+      carrier.relay = captured[0]
+      appendNote('acp-carrier-relay-captured', {
+        carrierId: carrier.carrierId,
+        relayPid: captured[0].pid,
+        relayBirth: captured[0].birth,
+        relayEntry: captured[0].entry,
+        exec: false,
+      })
+      writeReceipt({})
+      return carrier.relay
+    }
+  }
+  // The installed daemon launcher spawns the adapter as its child. There is no
+  // evidence-backed in-place exec fallback; an uncaptured live child stays
+  // unproven and the caller must not claim a relay identity.
+  return carrier.relay
+}
+
+async function handleOpenAcpCarrierRaw(message) {
+  const label = 'OPEN_ACP_RAW'
+  const { handle, scopeId } = resolveAcpCarrierHost(message.hostId, label)
+  if (typeof message.label !== 'string' || message.label === '') throw new Error(`${label}: label is required`)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  const { target, release } = acpRawConnectTarget(endpoint, scopeDir)
+  let released = false
+  const releaseOnce = () => { if (released) return; released = true; release() }
+  const candidate = netConnect(target)
+  const pendingSettlement = Promise.withResolvers()
+  const pending = { socket: candidate, release: releaseOnce, settled: false, done: pendingSettlement.promise }
+  candidate.once('close', () => pendingSettlement.resolve())
+  acpPendingConnects.add(pending)
+  let socket
+  try {
+    socket = await new Promise((resolve, reject) => {
+      let settled = false
+      const cleanup = () => {
+        candidate.off('connect', connected)
+        candidate.off('error', failed)
+        candidate.off('close', closed)
+      }
+      const connected = () => { if (settled) return; settled = true; cleanup(); resolve(candidate) }
+      const failed = error => { if (settled) return; settled = true; cleanup(); reject(new Error(`${label}: ${boundedError(error)}`)) }
+      const closed = () => { if (settled) return; settled = true; cleanup(); reject(new Error(`${label}: the ACP socket closed before connect`)) }
+      candidate.once('connect', connected)
+      candidate.once('error', failed)
+      candidate.once('close', closed)
+    })
+  } catch (error) {
+    try { candidate.destroy() } catch { /* already gone */ }
+    await Promise.race([pending.done, sleep(5_000).then(() => {
+      throw new Error(`${label}: the failed ACP connect did not close`)
+    })])
+    pending.settled = true
+    acpPendingConnects.delete(pending)
+    releaseOnce()
+    throw error
+  }
+  if (lifecycleClosed) {
+    try { socket.destroy() } catch { /* already gone */ }
+    await Promise.race([pending.done, sleep(5_000).then(() => {
+      throw new Error(`${label}: the late ACP connect did not close`)
+    })])
+    pending.settled = true
+    acpPendingConnects.delete(pending)
+    releaseOnce()
+    throw new Error(`${label}: the carrier lifecycle closed during connect`)
+  }
+  try {
+    const facts = acpPathFacts(endpoint)
+    rememberAcpEndpointReservation(scopeId, endpoint, facts, `${label}: admitted producer`)
+    acpScopeReservation.producer = { hostId: handle.hostId, hostBirth: handle.birth, hostPid: handle.child.pid }
+  } catch (error) {
+    try { socket.destroy() } catch { /* already gone */ }
+    await Promise.race([pending.done, sleep(5_000).then(() => {
+      throw new Error(`${label}: the failed producer capture did not close`)
+    })])
+    pending.settled = true
+    acpPendingConnects.delete(pending)
+    releaseOnce()
+    throw error
+  }
+  pending.settled = true
+  acpPendingConnects.delete(pending)
+  releaseOnce()
+  const carrier = createAcpCarrier({
+    kind: 'raw',
+    label: message.label,
+    hostId: handle.hostId,
+    endpoint,
+    stream: socket,
+    hostPid: handle.child.pid,
+    hostBirth: handle.birth,
+    scopeId,
+  })
+  appendNote('acp-carrier-opened', { carrierId: carrier.carrierId, kind: 'raw', hostId: handle.hostId })
+  writeReceipt({})
+  return carrierFacts(carrier)
+}
+
+async function handleOpenAcpCarrierStdio(message) {
+  const label = 'OPEN_ACP_STDIO'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  if (typeof message.label !== 'string' || message.label === '') throw new Error(`${label}: label is required`)
+  const bound = typeof message.hostId === 'string'
+    ? resolveAcpCarrierHost(message.hostId, label)
+    : undefined
+  const program = scene.installation.dshInvocation[0]
+  const argv = [...scene.installation.dshInvocation.slice(1), '--profile', 'pi-tui', 'acp', 'stdio']
+  const env = { ...scene.installation.env }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('SPLIT_PROCESS_')) throw new Error(`${label}: the public stdio environment carries internal ${key}`)
+  }
+  const child = spawn(program, argv, {
+    cwd: scene.installation.profileDir,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: true,
+  })
+  const entryId = `acp-stdio-${String(++acpCarrierSequence)}-${String(child.pid)}-${String(Date.now())}`
+  const helper = registerHelperHandle({
+    entryId,
+    kind: 'bootstrap-cli',
+    label: message.label,
+    child,
+    dir: scene.installation.profileDir,
+    projected: true,
+  })
+  const stderr = { text: '' }
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', chunk => { if (stderr.text.length < 16_000) stderr.text += chunk })
+  const carrier = createAcpCarrier({
+    kind: 'stdio',
+    label: message.label,
+    hostId: bound?.handle.hostId ?? null,
+    endpoint: bound === undefined ? null : acpEndpointFor(bound.scopeId),
+    stream: child.stdout,
+    child,
+    helper,
+    hostPid: bound?.handle.child.pid ?? null,
+    hostBirth: bound?.handle.birth ?? null,
+    scopeId: bound?.scopeId ?? processScope?.scopeId ?? null,
+  })
+  carrier.stderr = stderr
+  appendNote('acp-carrier-opened', { carrierId: carrier.carrierId, kind: 'stdio', parentPid: child.pid })
+  writeReceipt({})
+  const facts = carrierFacts(carrier)
+  facts.argv = argv
+  return facts
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ACP endpoint reservations and owned foreign occupants. The Worker receives
+// bounded path facts only; it never names, creates or removes a pathname.
+// ─────────────────────────────────────────────────────────────────────────────
+
+let acpOccupant
+const ACP_FOREIGN_FILE_BYTES = Buffer.from('dsh-pi-tui-acp-foreign-file\n', 'utf8')
+const ACP_FOREIGN_LISTENER_MARKER = 'dsh-pi-tui-acp-foreign-listener\n'
+
+function initializeAcpScopeReservation(scope) {
+  const endpoint = acpEndpointFor(scope.scopeId)
+  const root = acpScopeDirFor(scope.scopeId)
+  const rootBaseline = acpPathFacts(root)
+  const endpointBaseline = acpPathFacts(endpoint)
+  if (endpointBaseline.present) {
+    throw new Error('ACP scope reservation: the isolated scope already has an endpoint')
+  }
+  if (process.platform === 'darwin' && rootBaseline.present) {
+    throw new Error('ACP scope reservation: the isolated Darwin root already exists')
+  }
+  acpScopeReservation = {
+    scopeId: scope.scopeId,
+    endpoint,
+    root,
+    rootBaseline,
+    endpointBaseline,
+    ownedEndpoint: undefined,
+    ownedRoot: false,
+    ownedRootFacts: undefined,
+  }
+}
+
+function rememberAcpEndpointReservation(scopeId, endpoint, facts, label = 'ACP endpoint reservation') {
+  if (acpScopeReservation === undefined || acpScopeReservation.scopeId !== scopeId
+    || acpScopeReservation.endpoint !== endpoint) {
+    throw new Error(`${label}: the endpoint is not this Scene's canonical ACP scope`)
+  }
+  if (!facts.isSocket || facts.dev === null || facts.ino === null || facts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the endpoint is not the current UID's live socket`)
+  }
+  const rootFacts = acpPathFacts(acpScopeReservation.root)
+  if (rootFacts.present) {
+    if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700) {
+      throw new Error(`${label}: the ACP root is not the owned 0700 directory`)
+    }
+    if (acpScopeReservation.ownedRootFacts !== undefined
+      && (acpScopeReservation.ownedRootFacts.dev !== rootFacts.dev
+        || acpScopeReservation.ownedRootFacts.ino !== rootFacts.ino)) {
+      throw new Error(`${label}: the ACP root identity changed after capture`)
+    }
+    acpScopeReservation.ownedRoot = true
+    acpScopeReservation.ownedRootFacts = { dev: rootFacts.dev, ino: rootFacts.ino }
+  }
+  const current = acpScopeReservation.ownedEndpoint
+  if (current !== undefined) {
+    if (current.dev === facts.dev && current.ino === facts.ino) return acpScopeReservation
+    const prior = acpPathFacts(endpoint)
+    const priorStillOwned = prior.present && prior.isSocket && prior.dev === current.dev && prior.ino === current.ino
+    if (priorStillOwned) throw new Error(`${label}: the Scene already owns a different live ACP endpoint`)
+    if ([...acpCarriers.values()].some(carrier => carrier.scopeId === scopeId
+      && carrier.terminalSettled !== true)) {
+      throw new Error(`${label}: a prior ACP carrier has no proven terminal`)
+    }
+  }
+  acpScopeReservation.ownedEndpoint = { dev: facts.dev, ino: facts.ino }
+  return acpScopeReservation
+}
+
+/** Capture the endpoint before the first await that can connect to it. */
+function captureAcpEndpointReservation(scopeId, endpoint, label) {
+  const facts = acpPathFacts(endpoint)
+  return rememberAcpEndpointReservation(scopeId, endpoint, facts, label)
+}
+
+function acpPathFacts(path) {
+  try {
+    const stats = lstatSync(path)
+    return {
+      present: true,
+      isSocket: stats.isSocket(),
+      isDirectory: stats.isDirectory(),
+      isFile: stats.isFile(),
+      isSymbolicLink: stats.isSymbolicLink(),
+      dev: stats.dev,
+      ino: stats.ino,
+      uid: stats.uid,
+      mode: stats.mode & 0o7777,
+      size: stats.size,
+      ctimeMs: stats.ctimeMs,
+      mtimeMs: stats.mtimeMs,
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return {
+        present: false,
+        isSocket: false,
+        isDirectory: false,
+        isFile: false,
+        isSymbolicLink: false,
+        dev: null,
+        ino: null,
+        uid: null,
+        mode: null,
+        size: null,
+        ctimeMs: null,
+        mtimeMs: null,
+      }
+    }
+    throw new Error(`ACP path facts: ${boundedError(error)}`)
+  }
+}
+
+function acpEndpointFactsOf(scopeId) {
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  return {
+    scopeId,
+    endpoint,
+    scopeDir,
+    root: acpPathFacts(scopeDir),
+    socket: acpPathFacts(endpoint),
+  }
+}
+
+function resolveAcpScopeId(message, label) {
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  if (message.hostId === undefined) {
+    if (processScope === undefined) throw new Error(`${label}: the process scope is not recorded`)
+    return processScope.scopeId
+  }
+  if (typeof message.hostId !== 'string' || message.hostId === '') {
+    throw new Error(`${label}: hostId must be a non-empty string when supplied`)
+  }
+  const handle = hosts.find(candidate => candidate.hostId === message.hostId)
+  if (handle === undefined) throw new Error(`${label}: unknown hostId`)
+  const scopeId = handle.expectedScopeId ?? handle.ready?.localHost?.scopeId
+  if (typeof scopeId !== 'string' || !/^[0-9a-f]{64}$/u.test(scopeId)) {
+    throw new Error(`${label}: the Host has no canonical scope id`)
+  }
+  return scopeId
+}
+
+function requireAcpFixtureHost(message, label) {
+  if (message.hostId === undefined) return undefined
+  const handle = hosts.find(candidate => candidate.hostId === message.hostId)
+  if (handle === undefined) throw new Error(`${label}: unknown hostId`)
+  if (handle.exited) throw new Error(`${label}: the Host already exited`)
+  if (handle.kind === 'host-attempt' && handle.ready === undefined) {
+    throw new Error(`${label}: the Host attempt is not ready`)
+  }
+  return handle
+}
+
+/** Admit the ONE deterministic owner-only ACP root; create only when absent. */
+function admitAcpRoot(scopeId, label) {
+  if (process.platform === 'darwin') {
+    const parent = acpPathFacts('/private/tmp')
+    if (!parent.present || parent.isSymbolicLink || !parent.isDirectory || parent.uid !== 0 || (parent.mode & 0o1000) === 0) {
+      throw new Error(`${label}: the Darwin socket parent is not the OS-owned sticky directory`)
+    }
+  }
+  const scopeDir = acpScopeDirFor(scopeId)
+  const existing = acpPathFacts(scopeDir)
+  if (existing.present) {
+    if (existing.isSymbolicLink || !existing.isDirectory) {
+      throw new Error(`${label}: the ACP root is not a real directory`)
+    }
+    if (existing.uid !== process.getuid()) throw new Error(`${label}: the ACP root is not owned by this uid`)
+    if (existing.mode !== 0o700) throw new Error(`${label}: the ACP root is not 0700`)
+    return { scopeDir, created: false }
+  }
+  mkdirSync(scopeDir, { recursive: true, mode: 0o700 })
+  chmodSync(scopeDir, 0o700)
+  const created = acpPathFacts(scopeDir)
+  if (!created.isDirectory || created.uid !== process.getuid() || created.mode !== 0o700) {
+    throw new Error(`${label}: the created ACP root is not the expected owned 0700 directory`)
+  }
+  if (acpScopeReservation !== undefined && acpScopeReservation.scopeId === scopeId) {
+    acpScopeReservation.ownedRoot = true
+    acpScopeReservation.ownedRootFacts = { dev: created.dev, ino: created.ino }
+  }
+  return { scopeDir, created: true }
+}
+
+function acpOccupantFactsOf(scopeId) {
+  return {
+    ...acpEndpointFactsOf(scopeId),
+    occupant: acpOccupant === undefined
+      ? null
+      : {
+          kind: acpOccupant.kind,
+          accepted: acpOccupant.accepted ?? 0,
+        },
+  }
+}
+
+async function handleAcpEndpointFacts(message) {
+  const scopeId = resolveAcpScopeId(message, 'ACP_ENDPOINT_FACTS')
+  return acpOccupantFactsOf(scopeId)
+}
+
+async function handlePrepareAcpOccupant(message) {
+  const label = 'PREPARE_ACP_OCCUPANT'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const kind = message.kind
+  if (kind !== 'regular-file' && kind !== 'live-listener' && kind !== 'unsafe-root-symlink') {
+    throw codedInputError('INPUT_ACP_OCCUPANT_KIND', `${label}: unsupported occupant kind ${JSON.stringify(kind)}`)
+  }
+  if (acpOccupant !== undefined) throw new Error(`${label}: one ACP occupant is already active`)
+  requireAcpFixtureHost(message, label)
+  const scopeId = resolveAcpScopeId(message, label)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+
+  if (kind === 'unsafe-root-symlink') {
+    if (process.platform !== 'darwin') {
+      throw new Error(`${label}: the unsafe-root-symlink occupant is the Darwin failsoft fixture`)
+    }
+    const root = acpPathFacts(scopeDir)
+    if (root.present) throw new Error(`${label}: the Darwin root already exists; refusing to replace it`)
+    const target = join(scene.workDir, 'acp-unsafe-root-target')
+    if (existsSync(target)) throw new Error(`${label}: the fixture target already exists`)
+    mkdirSync(target, { mode: 0o700 })
+    chmodSync(target, 0o700)
+    symlinkSync(target, scopeDir)
+    const linked = acpPathFacts(scopeDir)
+    if (!linked.isSymbolicLink || readlinkSync(scopeDir) !== target) {
+      throw new Error(`${label}: the unsafe root symlink was not created exactly`)
+    }
+    if (readdirSync(target).length !== 0) throw new Error(`${label}: the fixture target must start empty`)
+    acpOccupant = { kind, scopeId, endpoint, scopeDir, target }
+    appendNote('acp-occupant-prepared', { kind, scopeId, root: 'symlink', endpoint: basename(endpoint) })
+    writeReceipt({})
+    return acpOccupantFactsOf(scopeId)
+  }
+
+  const rootAdmission = admitAcpRoot(scopeId, label)
+  const beforeEndpoint = acpPathFacts(endpoint)
+  if (beforeEndpoint.present) {
+    throw new Error(`${label}: the endpoint already exists; refusing to replace foreign material`)
+  }
+
+  if (kind === 'regular-file') {
+    writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
+    const created = acpPathFacts(endpoint)
+    if (!created.isFile || created.isSymbolicLink || created.uid !== process.getuid()) {
+      throw new Error(`${label}: the regular-file occupant is not the expected owned file`)
+    }
+    acpOccupant = { kind, scopeId, endpoint, scopeDir, dev: created.dev, ino: created.ino, size: created.size, rootAdmission }
+    appendNote('acp-occupant-prepared', { kind, scopeId, dev: created.dev, ino: created.ino })
+    writeReceipt({})
+    return acpOccupantFactsOf(scopeId)
+  }
+
+  // A real foreign listener at the exact endpoint. The server answers every
+  // accepted connection with one allowlisted marker so reachability is a real
+  // kernel connect, never `server.listening` alone.
+  const server = createNetServer(socket => {
+    if (acpOccupant !== undefined && acpOccupant.server === server) acpOccupant.accepted += 1
+    socket.on('error', () => { /* the probe owns its own socket */ })
+    socket.end(ACP_FOREIGN_LISTENER_MARKER)
+  })
+  let bindTarget = endpoint
+  let dirFd
+  if (process.platform === 'linux' && Buffer.byteLength(endpoint, 'utf8') + 1 > ACP_SUN_PATH_BYTES) {
+    dirFd = openSync(scopeDir, 'r')
+    bindTarget = `/proc/self/fd/${String(dirFd)}/${basename(endpoint)}`
+  }
+  const pending = { kind, scopeId, endpoint, scopeDir, server, dirFd, accepted: 0, rootAdmission, pending: true }
+  acpOccupant = pending
+  try {
+    await new Promise((resolve, reject) => {
+      const failed = error => {
+        server.off('listening', listening)
+        reject(new Error(`${label}: the foreign listener could not bind: ${boundedError(error)}`))
+      }
+      const listening = () => {
+        server.off('error', failed)
+        resolve()
+      }
+      server.once('error', failed)
+      server.once('listening', listening)
+      server.listen(bindTarget)
+    })
+  } catch (error) {
+    acpOccupant = undefined
+    if (dirFd !== undefined) {
+      try { closeSync(dirFd) } catch { /* the bind already failed */ }
+    }
+    throw error
+  }
+  const created = acpPathFacts(endpoint)
+  if (!created.isSocket || created.uid !== process.getuid()) {
+    acpOccupant = undefined
+    try { server.close() } catch { /* the bind failed */ }
+    if (dirFd !== undefined) {
+      try { closeSync(dirFd) } catch { /* the bind failed */ }
+    }
+    throw new Error(`${label}: the live-listener occupant is not a real owned socket`)
+  }
+  Object.assign(pending, { dev: created.dev, ino: created.ino, pending: false })
+  acpOccupant = pending
+  appendNote('acp-occupant-prepared', { kind, scopeId, dev: created.dev, ino: created.ino })
+  writeReceipt({})
+  return acpOccupantFactsOf(scopeId)
+}
+
+async function releaseAcpOccupantInternal(reason) {
+  if (acpOccupant === undefined) return undefined
+  const occupant = acpOccupant
+  if (occupant.kind === 'regular-file') {
+    const current = acpPathFacts(occupant.endpoint)
+    if (current.present) {
+      if (!current.isFile || current.isSymbolicLink || current.dev !== occupant.dev || current.ino !== occupant.ino) {
+        throw new Error(`${reason}: the regular-file occupant identity changed; refusing to remove it`)
+      }
+      if (!readFileSync(occupant.endpoint).equals(ACP_FOREIGN_FILE_BYTES)) {
+        throw new Error(`${reason}: the regular-file occupant bytes changed; refusing to remove it`)
+      }
+      unlinkSync(occupant.endpoint)
+    }
+    if (acpPathFacts(occupant.endpoint).present) {
+      throw new Error(`${reason}: the regular-file occupant is still present after removal`)
+    }
+  } else if (occupant.kind === 'live-listener') {
+    if (occupant.pending !== true && occupant.server !== undefined) {
+      const beforeClose = acpPathFacts(occupant.endpoint)
+      if (!beforeClose.present || !beforeClose.isSocket
+        || beforeClose.dev !== occupant.dev || beforeClose.ino !== occupant.ino) {
+        throw new Error(`${reason}: the live-listener pathname is no longer the captured owned socket`)
+      }
+    }
+    if (occupant.server !== undefined) {
+      const server = occupant.server
+      await new Promise(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      })
+    }
+    if (occupant.dirFd !== undefined) {
+      try { closeSync(occupant.dirFd) } catch { /* the fd is already closed */ }
+    }
+    if (occupant.pending === true) {
+      acpOccupant = undefined
+      if (acpPathFacts(occupant.endpoint).present) {
+        throw new Error(`${reason}: a pending ACP listener left an unproven endpoint pathname`)
+      }
+      appendNote('acp-occupant-released', { kind: occupant.kind, reason })
+      writeReceipt({})
+      return { released: true, ...acpEndpointFactsOf(occupant.scopeId) }
+    }
+    const current = acpPathFacts(occupant.endpoint)
+    if (current.present) {
+      if (!current.isSocket || current.dev !== occupant.dev || current.ino !== occupant.ino) {
+        throw new Error(`${reason}: the endpoint inode is no longer the owned foreign listener`)
+      }
+      unlinkSync(occupant.endpoint)
+    }
+    if (acpPathFacts(occupant.endpoint).present) {
+      throw new Error(`${reason}: the foreign listener endpoint is still present after removal`)
+    }
+  } else if (occupant.kind === 'unsafe-root-symlink') {
+    const current = acpPathFacts(occupant.scopeDir)
+    if (!current.isSymbolicLink || readlinkSync(occupant.scopeDir) !== occupant.target) {
+      throw new Error(`${reason}: the unsafe root symlink identity changed; refusing to remove it`)
+    }
+    const target = acpPathFacts(occupant.target)
+    if (!target.isDirectory || target.uid !== process.getuid() || target.mode !== 0o700) {
+      throw new Error(`${reason}: the unsafe root target is not the owned 0700 directory`)
+    }
+    if (readdirSync(occupant.target).length !== 0) {
+      throw new Error(`${reason}: the unsafe root target is not empty`)
+    }
+    unlinkSync(occupant.scopeDir)
+    rmdirSync(occupant.target)
+  } else {
+    throw new Error(`${reason}: unknown ACP occupant kind ${String(occupant.kind)}`)
+  }
+  acpOccupant = undefined
+  appendNote('acp-occupant-released', { kind: occupant.kind, reason })
+  writeReceipt({})
+  return { released: true, ...acpEndpointFactsOf(occupant.scopeId) }
+}
+
+async function handleReleaseAcpOccupant(message) {
+  requireProcessScene('RELEASE_ACP_OCCUPANT')
+  assertLifecycleOpen('RELEASE_ACP_OCCUPANT')
+  if (acpOccupant === undefined) throw new Error('RELEASE_ACP_OCCUPANT: no ACP occupant is active')
+  if (message.kind !== undefined && message.kind !== acpOccupant.kind) {
+    throw new Error(`RELEASE_ACP_OCCUPANT: active occupant is ${String(acpOccupant.kind)}, not ${String(message.kind)}`)
+  }
+  return await releaseAcpOccupantInternal('RELEASE_ACP_OCCUPANT')
+}
+
+async function handleProbeAcpConnect(message) {
+  const label = 'PROBE_ACP_CONNECT'
+  const scopeId = resolveAcpScopeId(message, label)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  const { target, release } = acpRawConnectTarget(endpoint, scopeDir)
+  try {
+    return await new Promise(resolve => {
+      const socket = netConnect(target)
+      let connected = false
+      let marker = ''
+      let settled = false
+      const finish = result => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        socket.destroy()
+        resolve(result)
+      }
+      const timer = setTimeout(() => {
+        finish(connected ? { connected: true, marker } : { connected: false, code: 'PROBE_TIMEOUT' })
+      }, 5_000)
+      socket.once('connect', () => { connected = true })
+      socket.on('data', chunk => {
+        marker += chunk.toString('utf8')
+        if (marker.includes('\n')) finish({ connected: true, marker: marker.slice(0, marker.indexOf('\n')) })
+      })
+      socket.once('error', error => finish({ connected: false, code: error?.code ?? 'UNKNOWN' }))
+    })
+  } finally {
+    release()
+  }
+}
+
+const ACP_CLI_ARGS = new Map([
+  ['help', ['acp', '--help']],
+  ['bare', ['acp']],
+  ['stdio-session', ['acp', 'stdio', '--session', 'probe']],
+  ['root-help', ['--help']],
+  ['status', ['acp', 'status']],
+  ['enable', ['acp', 'enable']],
+  ['disable', ['acp', 'disable']],
+])
+
+async function handleRunAcpCli(message) {
+  const label = 'RUN_ACP_CLI'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const kind = message.kind
+  const args = ACP_CLI_ARGS.get(kind)
+  if (args === undefined) throw codedInputError('INPUT_ACP_CLI_KIND', `${label}: unknown kind ${JSON.stringify(kind)}`)
+  const helper = await runTrackedOnce(scene.installation.dshInvocation, ['--profile', 'pi-tui', ...args],
+    scene.installation.profileDir, scene.installation.env, `${label} ${kind}`, 120_000, {
+      projectStdout: async (stdout, exit, { stderr, truncated }) => ({
+        stdout,
+        stderrSummary: stderr,
+        exit,
+        truncated,
+      }),
+    })
+  const projection = helper.cliProjection
+  if (projection?.truncated === true) throw new Error(`${label}: the CLI output exceeded the bounded transcript`)
+  if (kind === 'enable' && helper.exitResult.code === 0 && processScope !== undefined) {
+    const facts = acpPathFacts(acpEndpointFor(processScope.scopeId))
+    if (facts.isSocket) rememberAcpEndpointReservation(processScope.scopeId, acpEndpointFor(processScope.scopeId), facts, `${label}: enable producer`)
+  }
+  return {
+    kind,
+    exit: helper.exitResult,
+    stdout: projection?.stdout ?? '',
+    stderr: projection?.stderrSummary ?? '',
+    stdoutBytes: projection?.stdout?.length ?? 0,
+    stderrBytes: projection?.stderrSummary?.length ?? 0,
+  }
+}
+
+/** Reclaim ONLY the endpoint inode the real Host bound and a consumer proved. */
+function cleanupAcpEndpointReservation(reason) {
+  const scope = acpScopeReservation
+  if (scope === undefined) return
+  const endpoint = acpPathFacts(scope.endpoint)
+  const privateDir = join(scope.root, '.acp-priv')
+  const privateSocket = join(privateDir, 'acp.sock')
+  const privateSocketFacts = acpPathFacts(privateSocket)
+  if (process.platform !== 'darwin') {
+    if (!endpoint.present && !privateSocketFacts.present) return
+    if (endpoint.present) {
+      if (scope.ownedEndpoint === undefined || !endpoint.isSocket
+        || endpoint.dev !== scope.ownedEndpoint.dev || endpoint.ino !== scope.ownedEndpoint.ino) {
+        throw new Error(`${reason}: the ACP endpoint has no exact captured owner`)
+      }
+      unlinkSync(scope.endpoint)
+    }
+    if (privateSocketFacts.present) throw new Error(`${reason}: the private ACP bind socket has no captured owner`)
+    appendNote('acp-endpoint-reclaimed', {
+      scopeId: scope.scopeId,
+      dev: scope.ownedEndpoint?.dev ?? null,
+      ino: scope.ownedEndpoint?.ino ?? null,
+      reason,
+    })
+    writeReceipt({})
+    return
+  }
+  const rootFacts = acpPathFacts(scope.root)
+  if (scope.ownedRoot !== true || scope.ownedRootFacts === undefined) {
+    if (rootFacts.present || endpoint.present || privateSocketFacts.present) {
+      throw new Error(`${reason}: ACP material exists without a captured creator identity`)
+    }
+    return
+  }
+  if (!rootFacts.present) {
+    if (endpoint.present || privateSocketFacts.present) throw new Error(`${reason}: ACP material exists without its root`)
+    return
+  }
+  if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700
+    || rootFacts.dev !== scope.ownedRootFacts.dev || rootFacts.ino !== scope.ownedRootFacts.ino) {
+    throw new Error(`${reason}: the Darwin ACP root is not the captured owned directory`)
+  }
+  if (endpoint.present) {
+    if (scope.ownedEndpoint === undefined || !endpoint.isSocket
+      || endpoint.dev !== scope.ownedEndpoint.dev || endpoint.ino !== scope.ownedEndpoint.ino) {
+      throw new Error(`${reason}: the ACP endpoint has no exact captured owner`)
+    }
+    unlinkSync(scope.endpoint)
+  }
+  if (privateSocketFacts.present) throw new Error(`${reason}: the private ACP bind socket has no captured owner`)
+  if (acpPathFacts(privateDir).present) {
+    if (!acpPathFacts(privateDir).isDirectory || acpPathFacts(privateDir).isSymbolicLink
+      || readdirSync(privateDir).length !== 0) {
+      throw new Error(`${reason}: the Darwin private bind directory is not empty and owned`)
+    }
+    rmdirSync(privateDir)
+  }
+  if (readdirSync(scope.root).length !== 0) throw new Error(`${reason}: the Darwin ACP root is not empty`)
+  rmdirSync(scope.root)
+  appendNote('acp-endpoint-reclaimed', {
+    scopeId: scope.scopeId,
+    dev: scope.ownedEndpoint?.dev ?? null,
+    ino: scope.ownedEndpoint?.ino ?? null,
+    reason,
+  })
+  writeReceipt({})
+}
+
+async function handleReplaceAcpPath(message) {
+  const label = 'REPLACE_ACP_PATH'
+  const { handle, scopeId } = resolveAcpCarrierHost(message.hostId, label)
+  if (acpPathReplacement !== undefined) throw new Error(`${label}: an ACP path replacement is already active`)
+  if (acpOccupant !== undefined) throw new Error(`${label}: an ACP occupant is already active`)
+  const endpoint = acpEndpointFor(scopeId)
+  const scopeDir = acpScopeDirFor(scopeId)
+  const facts = acpPathFacts(endpoint)
+  if (!facts.isSocket || facts.uid === null || facts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the live endpoint is not the owned socket`)
+  }
+  const saved = join(scopeDir, `.acp-sock.saved-${String(process.pid)}-${String(Date.now())}`)
+  if (existsSync(saved)) throw new Error(`${label}: the reserved saved path already exists`)
+  acpPathReplacement = {
+    hostId: handle.hostId, scopeId, endpoint, saved, dev: facts.dev, ino: facts.ino,
+    sentinelDev: undefined, sentinelIno: undefined, pending: true,
+  }
+  renameSync(endpoint, saved)
+  try {
+    writeFileSync(endpoint, ACP_FOREIGN_FILE_BYTES, { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    const savedNow = acpPathFacts(saved)
+    const destination = acpPathFacts(endpoint)
+    const safeRollback = savedNow.isSocket && savedNow.dev === facts.dev && savedNow.ino === facts.ino
+      && destination.present === false
+    if (!safeRollback) {
+      // The destination is not authoritatively absent or the saved socket is not
+      // the captured one. Keep the registered transaction; never overwrite an
+      // unknown occupant during compensation.
+      throw new Error(`${label}: the sentinel could not be created and rollback is not authorized: ${boundedError(error)}`)
+    }
+    try {
+      renameSync(saved, endpoint)
+      acpPathReplacement = undefined
+    } catch (rollbackError) {
+      throw new AggregateError([
+        new Error(`${label}: the sentinel could not be created: ${boundedError(error)}`),
+        new Error(`${label}: the saved socket rollback failed: ${boundedError(rollbackError)}`),
+      ], `${label}: sentinel and rollback both failed`)
+    }
+    throw new Error(`${label}: the sentinel could not be created: ${boundedError(error)}`)
+  }
+  const sentinel = acpPathFacts(endpoint)
+  const savedFacts = acpPathFacts(saved)
+  if (!sentinel.isFile || sentinel.isSymbolicLink || !savedFacts.isSocket
+    || savedFacts.dev !== facts.dev || savedFacts.ino !== facts.ino) {
+    // Do not unlink or rename through an unproven destination. The transaction
+    // stays registered for the exact restore path or NOT_QUIESCED evidence.
+    throw new Error(`${label}: the replaced path does not carry the exact saved socket/sentinel identity`)
+  }
+  acpPathReplacement = {
+    hostId: handle.hostId,
+    scopeId,
+    endpoint,
+    saved,
+    dev: facts.dev,
+    ino: facts.ino,
+    sentinelDev: sentinel.dev,
+    sentinelIno: sentinel.ino,
+    pending: false,
+  }
+  appendNote('acp-path-replaced', { scopeId, dev: facts.dev, ino: facts.ino })
+  writeReceipt({})
+  return acpEndpointFactsOf(scopeId)
+}
+
+async function restoreAcpPathInternal(reason) {
+  const replacement = acpPathReplacement
+  if (replacement === undefined) return undefined
+  const saved = acpPathFacts(replacement.saved)
+  const sentinel = acpPathFacts(replacement.endpoint)
+  if (!saved.isSocket || saved.dev !== replacement.dev || saved.ino !== replacement.ino) {
+    throw new Error(`${reason}: the saved live ACP socket identity changed`)
+  }
+  if (!sentinel.isFile || sentinel.isSymbolicLink
+    || sentinel.dev !== replacement.sentinelDev || sentinel.ino !== replacement.sentinelIno) {
+    throw new Error(`${reason}: the replaced ACP path sentinel identity changed`)
+  }
+  if (!readFileSync(replacement.endpoint).equals(ACP_FOREIGN_FILE_BYTES)) {
+    throw new Error(`${reason}: the replaced ACP path sentinel bytes changed`)
+  }
+  unlinkSync(replacement.endpoint)
+  renameSync(replacement.saved, replacement.endpoint)
+  const restored = acpPathFacts(replacement.endpoint)
+  if (!restored.isSocket || restored.dev !== replacement.dev || restored.ino !== replacement.ino) {
+    throw new Error(`${reason}: the restored ACP endpoint is not the saved live socket`)
+  }
+  acpPathReplacement = undefined
+  appendNote('acp-path-restored', { scopeId: replacement.scopeId, dev: replacement.dev, ino: replacement.ino })
+  writeReceipt({})
+  return acpEndpointFactsOf(replacement.scopeId)
+}
+
+async function handleRestoreAcpPath(message) {
+  requireProcessScene('RESTORE_ACP_PATH')
+  assertLifecycleOpen('RESTORE_ACP_PATH')
+  if (acpPathReplacement === undefined) throw new Error('RESTORE_ACP_PATH: no ACP path replacement is active')
+  return await restoreAcpPathInternal('RESTORE_ACP_PATH')
+}
+
+function handleAcpCarrierFacts(message) {
+  return carrierFacts(acpCarrierById(message.carrierId, 'ACP_CARRIER_FACTS'))
+}
+
+async function handleAcpCarrierRead(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_READ')
+  const timeoutMs = Number.isInteger(message.timeoutMs) && message.timeoutMs > 0 ? message.timeoutMs : 120_000
+  if (carrier.readWaiter !== undefined) throw new Error('ACP_CARRIER_READ: one outstanding read per carrier')
+  if (carrier.error !== undefined) {
+    throw new Error(`${carrier.label}: ${carrier.error.code}: ${carrier.error.message}`)
+  }
+  if (carrier.eof) return { data: '', eof: true, bytes: 0 }
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      carrier.readWaiter = undefined
+      reject(new Error(`${carrier.label}: no ACP output within ${String(timeoutMs)}ms (in=${String(carrier.bytesIn)} out=${String(carrier.bytesOut)} readable=${String(carrier.stream.readableLength)} eof=${String(carrier.eof)} child=${JSON.stringify(carrier.childExit)})`))
+    }, timeoutMs)
+    carrier.readWaiter = { resolve, reject, timer }
+    wakeAcpCarrierRead(carrier)
+    if (carrier.readWaiter !== undefined) {
+      // Node may have already emitted the persistent readable edge before the
+      // demand was installed. Re-check the paused buffer without adding a
+      // second reader or a data/resume pump.
+      setImmediate(() => { if (carrier.readWaiter !== undefined) wakeAcpCarrierRead(carrier) })
+    }
+  })
+}
+
+async function handleAcpCarrierWrite(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_WRITE')
+  const data = Buffer.from(String(message.data ?? ''), 'base64')
+  if (data.length === 0) throw new Error('ACP_CARRIER_WRITE: an empty write is never a frame')
+  if (data.length > ACP_CARRIER_CHUNK_BYTES) throw new Error('ACP_CARRIER_WRITE: one IPC write exceeds 64 KiB')
+  const target = carrier.kind === 'raw' ? carrier.stream : carrier.child?.stdin
+  if (target === undefined) throw new Error('ACP_CARRIER_WRITE: the carrier has no write side')
+  await new Promise((resolve, reject) => {
+    target.write(data, error => {
+      if (error !== undefined && error !== null) reject(new Error(`ACP_CARRIER_WRITE: ${boundedError(error)}`))
+      else resolve()
+    })
+  })
+  carrier.bytesOut += data.length
+  return { written: data.length, bytesOut: carrier.bytesOut }
+}
+
+async function handleAcpCarrierEnd(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_END')
+  if (carrier.kind === 'raw') carrier.stream.end()
+  else carrier.child?.stdin.end()
+  carrier.inputEnded = true
+  return { ended: true }
+}
+
+async function handleAcpCarrierWait(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_WAIT')
+  const terminal = await carrier.terminal.promise
+  if (carrier.kind === 'stdio') {
+    try {
+      await assertHostGroupGone(carrier.helper, 'ACP_CARRIER_WAIT')
+    } catch (error) {
+      throw new Error(`ACP_CARRIER_WAIT: ${boundedError(error)}`)
+    }
+    // The public child is now the same terminal fact the existing CLI helpers
+    // publish: its group is gone and FINALIZE may admit the Scene.
+    carrier.helper.finished = true
+    carrier.helper.terminal = {
+      outcome: 'cli',
+      exit: { code: terminal.code ?? null, signal: terminal.signal ?? null },
+    }
+    syncQualificationHelpersReceipt()
+  }
+  return { ...terminal, facts: carrierFacts(carrier) }
+}
+
+async function handleAcpCarrierOutputBreak(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_OUTPUT_BREAK')
+  if (carrier.kind !== 'stdio') throw new Error('ACP_CARRIER_OUTPUT_BREAK: raw has no child stdout to break')
+  carrier.outputBroken = true
+  carrier.eof = true
+  carrier.wireComplete = false
+  carrier.child.stdout.destroy()
+  wakeAcpCarrierRead(carrier)
+  maybeSettleAcpCarrierTerminal(carrier)
+  return { broken: true }
+}
+
+async function handleAcpCarrierSignalParent(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_SIGNAL_PARENT')
+  if (carrier.kind !== 'stdio') throw new Error('ACP_CARRIER_SIGNAL_PARENT: raw has no public parent')
+  if (!ENTRY_SIGNALS.has(message.signal) || message.signal === 'SIGKILL') {
+    throw new Error(`ACP_CARRIER_SIGNAL_PARENT: unsupported signal ${JSON.stringify(message.signal)}`)
+  }
+  if (carrier.child.exitCode !== null || carrier.child.signalCode !== null) {
+    throw new Error('ACP_CARRIER_SIGNAL_PARENT: the parent already exited')
+  }
+  if (typeof carrier.helper?.birth !== 'string' || carrier.helper.birth === '') {
+    throw new Error('ACP_CARRIER_SIGNAL_PARENT: the public parent has no saved kernel birth')
+  }
+  const observed = readKernelProcess(carrier.child.pid)
+  if (observed.kind !== 'alive' || serializeKernelIdentity(observed.identity) !== carrier.helper.birth) {
+    throw new Error('ACP_CARRIER_SIGNAL_PARENT: the public parent is not the saved kernel birth')
+  }
+  process.kill(carrier.child.pid, message.signal)
+  appendNote('acp-carrier-parent-signalled', { carrierId: carrier.carrierId, signal: message.signal })
+  return { signalled: message.signal }
+}
+
+async function handleAcpCarrierClose(message) {
+  const carrier = acpCarrierById(message.carrierId, 'ACP_CARRIER_CLOSE')
+  if (carrier.closed) return { closed: true, terminal: await carrier.terminal.promise }
+  carrier.closed = true
+  if (carrier.kind === 'raw') {
+    carrier.stream.destroy()
+    return { closed: true, terminal: await carrier.terminal.promise }
+  }
+  try { carrier.child.stdin.end() } catch { /* already closed */ }
+  // The public CLI owns its own exit; drain its actual stdout to EOF, then
+  // join the actual child terminal. Abnormal compensation is FINALIZE-owned.
+  const terminal = await carrier.terminal.promise
+  return { closed: true, terminal }
+}
+
+/** Kill the exact owned stdio parent/relay group on abnormal teardown only. */
+function forceCloseAcpStdioCarrier(carrier, reason) {
+  const child = carrier.child
+  if (child === undefined || child.exitCode !== null || child.signalCode !== null) return
+  if (typeof carrier.helper?.birth !== 'string' || carrier.helper.birth === '') {
+    throw new Error(`${reason}: the public stdio parent has no saved kernel birth`)
+  }
+  assertKernelGroupSignalOwnership(processKernelReaders(), child.pid, carrier.helper.birth, reason)
+  process.kill(-child.pid, 'SIGKILL')
+}
+
+async function handleProbeAcpCarrierLive(message) {
+  const label = 'PROBE_ACP_CARRIER_LIVE'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const raw = acpCarrierById(message.rawCarrierId, label)
+  const stdio = acpCarrierById(message.stdioCarrierId, label)
+  if (raw.kind !== 'raw' || stdio.kind !== 'stdio') {
+    throw new Error(`${label}: the carrier kinds are not raw+stdio`)
+  }
+  if (raw.terminalSettled || stdio.terminalSettled || raw.closed || stdio.closed) {
+    throw new Error(`${label}: a carrier is already terminal`)
+  }
+  if (raw.bytesIn <= 0 || raw.bytesOut <= 0 || stdio.bytesIn <= 0 || stdio.bytesOut <= 0) {
+    throw new Error(`${label}: both carriers must have completed a real initialized exchange`)
+  }
+  if (raw.hostPid === null || raw.hostBirth === null || raw.endpoint === null
+    || raw.scopeId === null || stdio.hostPid !== raw.hostPid || stdio.hostBirth !== raw.hostBirth) {
+    throw new Error(`${label}: the raw/stdio carriers do not share one captured Host identity`)
+  }
+  const hostObservation = readKernelProcess(raw.hostPid)
+  if (hostObservation.kind !== 'alive'
+    || serializeKernelIdentity(hostObservation.identity) !== raw.hostBirth) {
+    throw new Error(`${label}: the shared Host is not the live kernel birth`)
+  }
+  captureAcpEndpointReservation(raw.scopeId, raw.endpoint, `${label}: live raw carrier`)
+  if (stdio.child.exitCode !== null || stdio.child.signalCode !== null) {
+    throw new Error(`${label}: the public stdio parent already exited`)
+  }
+  const relay = tryCaptureAcpStdioRelay(stdio)
+  if (relay === undefined) throw new Error(`${label}: the installed public relay identity is not captured`)
+  if (relay.pid === stdio.child.pid) throw new Error(`${label}: the relay identity is not distinct from the public parent`)
+  const relayObservation = readKernelProcess(relay.pid)
+  if (relayObservation.kind !== 'alive'
+    || serializeKernelIdentity(relayObservation.identity) !== relay.birth) {
+    throw new Error(`${label}: the public relay is not the live kernel birth`)
+  }
+  const rawFacts = carrierFacts(raw)
+  const stdioFacts = carrierFacts(stdio)
+  await processProbeHold('acp-carrier-live', {
+    workerPid: receipt.worker?.pid,
+    workerPpid: receipt.worker?.ppid,
+    workerBirth: receipt.worker?.birth,
+    hostPid: raw.hostPid,
+    hostBirth: raw.hostBirth,
+    endpoint: raw.endpoint,
+    scopeId: raw.scopeId,
+    raw: rawFacts,
+    stdio: stdioFacts,
+    relay: { pid: relay.pid, birth: relay.birth, entry: relay.entry, parentPid: stdio.child.pid },
+  })
+  return { point: 'acp-carrier-live', raw: rawFacts, stdio: stdioFacts }
+}
+
+async function handleProbeAcpBoundBeforeReady(message) {
+  const label = 'PROBE_ACP_BOUND_BEFORE_READY'
+  requireProcessScene(label)
+  assertLifecycleOpen(label)
+  const handle = findHostAttemptById(message.entryId, label)
+  if (handle.mode !== 'acp-bound') throw new Error(`${label}: the attempt is not an acp-bound generation`)
+  if (handle.ready !== undefined || handle.readyRecord !== undefined) {
+    throw new Error(`${label}: the attempt already reached Ready`)
+  }
+  if (handle.exited || handle.child.exitCode !== null || handle.child.signalCode !== null) {
+    throw new Error(`${label}: the bound attempt already exited`)
+  }
+  if (typeof handle.birth !== 'string' || handle.birth === '') {
+    throw new Error(`${label}: the bound attempt has no captured kernel birth`)
+  }
+  const scopeId = handle.expectedScopeId
+  if (typeof scopeId !== 'string' || !/^[0-9a-f]{64}$/u.test(scopeId)) {
+    throw new Error(`${label}: the bound attempt has no canonical scope id`)
+  }
+  const endpoint = acpEndpointFor(scopeId)
+  const endpointFacts = acpPathFacts(endpoint)
+  if (!endpointFacts.isSocket) throw new Error(`${label}: the native endpoint is not bound`)
+  captureAcpEndpointReservation(scopeId, endpoint, `${label}: pre-Ready boundary`)
+  const registryPath = join(processScope.dir, 'instance.json')
+  const launchPath = join(processScope.dir, 'launch.json')
+  if (acpPathFacts(registryPath).present) {
+    throw new Error(`${label}: a pre-Ready generation already published the registry`)
+  }
+  if (acpPathFacts(launchPath).present) {
+    throw new Error(`${label}: a pre-Ready generation already published launch material`)
+  }
+  const autostart = (handle.records ?? []).find(record => record?.m4a0 === 'acp-autostart'
+    && record?.pid === handle.child.pid && record?.phase === 'pre-ready' && record?.status === 'enabled')
+  if (autostart === undefined) throw new Error(`${label}: the matching pre-ready acp-autostart record is missing`)
+  const rootFacts = acpPathFacts(acpScopeDirFor(scopeId))
+  const socketFacts = acpPathFacts(endpoint)
+  const privateBindPath = join(acpScopeDirFor(scopeId), '.acp-priv', 'acp.sock')
+  if (acpPathFacts(privateBindPath).present) throw new Error(`${label}: the private bind socket was not retired`)
+  if (rootFacts.mode !== 0o700 || rootFacts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the bound ACP root is not the owned 0700 directory`)
+  }
+  if (socketFacts.mode !== 0o600 || socketFacts.uid !== process.getuid?.()) {
+    throw new Error(`${label}: the bound ACP socket is not the owned 0600 socket`)
+  }
+  const endpointBytes = Buffer.byteLength(endpoint, 'utf8')
+  if (process.platform === 'linux' && endpointBytes <= ACP_SUN_PATH_BYTES) {
+    throw new Error(`${label}: the Linux bound probe is not the long logical path`)
+  }
+  const barrier = handle.barriers?.bound
+  if (typeof barrier !== 'string' || barrier === '') {
+    throw new Error(`${label}: the bound attempt has no registered barrier`)
+  }
+  if (existsSync(barrier)) throw new Error(`${label}: the bound barrier is already released`)
+  assertProcessHostSignalOwnership(handle, label)
+  await processProbeHold('acp-bound-before-ready', {
+    workerPid: receipt.worker?.pid,
+    workerPpid: receipt.worker?.ppid,
+    workerBirth: receipt.worker?.birth,
+    attemptId: handle.entryId,
+    hostId: handle.hostId,
+    pid: handle.child.pid,
+    birth: handle.birth,
+    pgid: hostPgid(handle),
+    scopeId,
+    endpoint,
+    endpointBytes,
+    registryPath,
+    launchPath,
+    rootMode: rootFacts.mode,
+    rootUid: rootFacts.uid,
+    socketMode: socketFacts.mode,
+    socketUid: socketFacts.uid,
+    privateBindAbsent: true,
+    autostartPid: autostart.pid,
+    barrier: basename(barrier),
+    barrierPath: barrier,
+    ready: false,
+    registryAbsent: true,
+  })
+  return { point: 'acp-bound-before-ready', attemptId: handle.entryId, pid: handle.child.pid, birth: handle.birth, scopeId }
+}
+
+/** Normal FINALIZE: prove the product retired its endpoint; only reclaim an exact owned empty Darwin root. */
+function assertAcpNormalTerminal(reason) {
+  for (const carrier of acpCarriers.values()) {
+    if (carrier.terminalSettled !== true) {
+      throw new Error(`${reason}: ACP carrier ${carrier.label} has no proven terminal`)
+    }
+  }
+  const scope = acpScopeReservation
+  if (scope === undefined) return
+  if (acpPathFacts(scope.endpoint).present) {
+    throw new Error(`${reason}: the ACP endpoint is still present after the Host terminal`)
+  }
+  const privateDir = join(scope.root, '.acp-priv')
+  const privateSocket = join(privateDir, 'acp.sock')
+  if (acpPathFacts(privateSocket).present) {
+    throw new Error(`${reason}: the private ACP bind socket is still present after the Host terminal`)
+  }
+  if (process.platform !== 'darwin') {
+    if (acpPathFacts(privateDir).present) {
+      const facts = acpPathFacts(privateDir)
+      if (!facts.isDirectory || facts.isSymbolicLink || facts.uid !== process.getuid?.() || readdirSync(privateDir).length !== 0) {
+        throw new Error(`${reason}: the private ACP directory is not empty and owned`)
+      }
+      rmdirSync(privateDir)
+    }
+    return
+  }
+  const rootFacts = acpPathFacts(scope.root)
+  if (!rootFacts.present) return
+  if (scope.ownedRoot !== true || scope.ownedRootFacts === undefined) {
+    throw new Error(`${reason}: the Darwin ACP root has no captured creator identity`)
+  }
+  if (!rootFacts.isDirectory || rootFacts.isSymbolicLink || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700
+    || rootFacts.dev !== scope.ownedRootFacts.dev || rootFacts.ino !== scope.ownedRootFacts.ino) {
+    throw new Error(`${reason}: the Darwin ACP root is not the captured owned 0700 directory`)
+  }
+  if (acpPathFacts(privateDir).present) {
+    const privFacts = acpPathFacts(privateDir)
+    if (!privFacts.isDirectory || privFacts.isSymbolicLink || privFacts.uid !== process.getuid?.()) {
+      throw new Error(`${reason}: the Darwin private ACP directory is not owned`)
+    }
+    if (readdirSync(privateDir).length !== 0) throw new Error(`${reason}: the Darwin private ACP directory is not empty`)
+    rmdirSync(privateDir)
+  }
+  if (readdirSync(scope.root).length !== 0) throw new Error(`${reason}: the Darwin ACP root is not empty`)
+  rmdirSync(scope.root)
+}
+
+async function closeAcpCarriers(reason) {
+  const failures = []
+  for (const pending of [...acpPendingConnects]) {
+    if (pending.settled) continue
+    try {
+      try { pending.socket.destroy() } catch { /* already gone */ }
+      await Promise.race([pending.done, sleep(5_000).then(() => {
+        throw new Error(`${reason}: a pending ACP connect did not close`)
+      })])
+      pending.settled = true
+      acpPendingConnects.delete(pending)
+      pending.release()
+    } catch (error) {
+      failures.push(new Error(`pending ACP connect: ${boundedError(error)}`))
+    }
+  }
+  const allCarriers = [...acpCarriers.values()]
+  const live = allCarriers.filter(carrier => carrier.terminalSettled !== true)
+  for (const carrier of live) {
+    carrier.closed = true
+    try {
+      if (carrier.kind === 'raw') {
+        carrier.stream.destroy()
+      } else {
+        try { carrier.child.stdin.end() } catch { /* already closed */ }
+        forceCloseAcpStdioCarrier(carrier, `${reason}: ACP stdio`)
+      }
+    } catch (error) {
+      failures.push(new Error(`${carrier.label}: ${boundedError(error)}`))
+    }
+  }
+  for (const carrier of live) {
+    if (carrier.terminalSettled) continue
+    try {
+      let timer
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${carrier.label}: ACP carrier terminal did not settle after close`)), 15_000)
+      })
+      try {
+        await Promise.race([carrier.terminal.promise, timeout])
+      } finally {
+        clearTimeout(timer)
+      }
+      if (!carrier.terminalSettled) throw new Error(`${carrier.label}: ACP carrier terminal remains unproven`)
+    } catch (error) {
+      failures.push(new Error(`${carrier.label}: ${boundedError(error)}`))
+    }
+  }
+  for (const carrier of allCarriers) {
+    if (carrier.kind !== 'stdio') continue
+    try {
+      await assertHostGroupGone(carrier.helper, `${reason}: ACP stdio group`)
+      carrier.helper.finished = true
+      syncQualificationHelpersReceipt()
+    } catch (error) {
+      failures.push(new Error(`${carrier.label}: ${boundedError(error)}`))
+    }
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, `${reason}: ACP carrier shutdown is not terminal`)
+  }
+  if (reason !== undefined) appendNote('acp-carriers-closed', { reason, count: live.length })
 }
 
 /** The Herdr carrier-gap hold is the SAME slot/owner with a narrower admission. */
@@ -14306,6 +15963,27 @@ async function handleFinalize(message) {
     }
     if (processBootstrapCliPatch !== undefined) preconditions.push('the inherited profile patch is not restored')
     if (message.clientsClosed !== true) preconditions.push('the Worker did not confirm its Clients closed')
+    for (const carrier of acpCarriers.values()) {
+      if (!carrier.closed && !carrier.terminalSettled) {
+        preconditions.push(`the ACP carrier ${carrier.label} is not terminal`)
+      }
+    }
+    if (acpOccupant !== undefined) {
+      preconditions.push(`the ACP occupant ${String(acpOccupant.kind)} is still active`)
+      try {
+        await releaseAcpOccupantInternal('FINALIZE')
+      } catch (error) {
+        preconditions.push(boundedErrorText(error))
+      }
+    }
+    if (acpPathReplacement !== undefined) {
+      preconditions.push('the ACP logical path replacement is still active')
+      try {
+        await restoreAcpPathInternal('FINALIZE')
+      } catch (error) {
+        preconditions.push(boundedErrorText(error))
+      }
+    }
     for (const handle of hosts) {
       if (handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true) {
         preconditions.push(`the Host attempt ${String(handle.label)} is not finished`)
@@ -14465,6 +16143,12 @@ async function handleFinalize(message) {
     }
   }
   if (hostStopError !== undefined) throw hostStopError
+  try {
+    assertAcpNormalTerminal('FINALIZE')
+  } catch (error) {
+    hostStopError = hostStopError ?? error
+  }
+  if (hostStopError !== undefined) throw hostStopError
   if (scene !== undefined) {
     await cleanupSceneRoot('FINALIZE')
   }
@@ -14600,6 +16284,7 @@ const HOST_ATTEMPT_MODES = new Set([
   'early-exit',
   'stop-during-publication',
   'deepseek-account-disabled',
+  'acp-bound',
 ])
 
 const QUALIFICATION_CLIENT_MODES = new Set([
@@ -14618,6 +16303,7 @@ const QUALIFICATION_CLIENT_MODES = new Set([
   'peer-stale-question',
   'peer-stale-approval',
   'peer-preferences',
+  'peer-acp',
 ])
 
 /**
@@ -14724,6 +16410,7 @@ function publicEntryFacts(handle) {
   const pid = typeof child === 'object' ? child?.pid ?? null : child
   return {
     entryId: handle.entryId,
+    hostId: handle.hostId ?? handle.entryId,
     kind: handle.kind,
     label: handle.label ?? null,
     mode: handle.mode ?? null,
@@ -14995,6 +16682,10 @@ async function handleStartHostAttempts(message) {
     if (!ENTRY_SIGNALS.has(signal) || signal === 'SIGKILL') {
       throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} requires SIGTERM or SIGINT`)
     }
+  } else if (mode === 'acp-bound') {
+    if (signal !== undefined && signal !== 'SIGTERM') {
+      throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} accepts only an optional SIGTERM`)
+    }
   } else if (signal !== undefined) {
     throw codedInputError('INPUT_HOST_ATTEMPT_SIGNAL', `START_HOST_ATTEMPTS: ${mode} does not accept a signal`)
   }
@@ -15045,6 +16736,13 @@ async function handleStartHostAttempts(message) {
       barriers.stop = join(attemptDir, 'shutdown.barrier')
       env.SPLIT_PROCESS_HOST_PUBLISH_BARRIER = barriers.publish
       env.SPLIT_PROCESS_HOST_STOP_BARRIER = barriers.stop
+    }
+    if (mode === 'acp-bound') {
+      // The fixed capacity value is the test's own bounded control, never a
+      // Worker-supplied environment override.
+      env.DSH_PI_TUI_ACP_MAX_CONNECTIONS = '4'
+      barriers.bound = join(attemptDir, 'acp-bound.barrier')
+      env.SPLIT_PROCESS_HOST_ACP_BOUND_BARRIER = barriers.bound
     }
     if (scratchTarget !== undefined) env.SPLIT_PROCESS_SCRATCH = scratchTarget
     assertLifecycleOpen('START_HOST_ATTEMPTS before spawn')
@@ -15387,6 +17085,15 @@ async function handleStartQualificationClients(message) {
     throw codedInputError('INPUT_FOUNDATION_BARRIER',
       'START_QUALIFICATION_CLIENTS: peer-preferences does not accept foundationBarrier')
   }
+  if (mode === 'peer-acp') {
+    // The ACP control Peer must be bound to the stable accepted Host, never a
+    // fallback/discovered candidate, and it has no foundation hold.
+    if (message.foundationBarrier !== undefined) {
+      throw codedInputError('INPUT_FOUNDATION_BARRIER',
+        'START_QUALIFICATION_CLIENTS: peer-acp does not accept foundationBarrier')
+    }
+    requireReadyHost('START_QUALIFICATION_CLIENTS peer-acp')
+  }
   const crossHome = mode === CROSS_HOME_MODE
   let fixedPrimary
   if (crossHome) {
@@ -15606,7 +17313,9 @@ async function handleQualificationClientControl(message) {
   const op = control.op
   if (op !== 'qualification-host-foundation'
     && op !== 'qualification-drop-websocket'
-    && op !== 'qualification-tui-preferences') {
+    && op !== 'qualification-tui-preferences'
+    && op !== 'qualification-acp-access'
+    && op !== 'qualification-acp-autostart') {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL: unsupported op ${JSON.stringify(op)}`)
   }
   const requestId = control.requestId
@@ -15653,6 +17362,47 @@ async function handleQualificationClientControl(message) {
       body.tuiPreferencesRevision = revision
     }
     handle.child.stdin.write(`${JSON.stringify(body)}\n`)
+    return { sent: true, op, requestId }
+  }
+  if (op === 'qualification-acp-access' || op === 'qualification-acp-autostart') {
+    if (handle.mode !== 'peer-acp') {
+      throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+        `QUALIFICATION_CLIENT_CONTROL: ${String(op)} requires a peer-acp Peer`)
+    }
+    const ready = handle.readyRecord ?? (handle.records ?? []).find(record => record?.m4a0 === 'ready')
+    if (ready?.phase !== 'peer-ready' || ready.mode !== 'peer') {
+      throw new Error(`QUALIFICATION_CLIENT_CONTROL: the ACP Peer has no real peer-ready record for ${String(op)}`)
+    }
+    const host = requireReadyHost('QUALIFICATION_CLIENT_CONTROL')
+    if (handle.expectedHostId !== host.hostId
+      || ready.hostPid !== host.child.pid
+      || ready.hostInstanceId !== host.ready?.localHost?.instanceId) {
+      throw new Error('QUALIFICATION_CLIENT_CONTROL: the ACP Peer is not bound to the same stable ready Host')
+    }
+    const body = { op, requestId }
+    if (op === 'qualification-acp-access') {
+      if (control.acpAutoStart !== undefined) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-access accepts no acpAutoStart field')
+      }
+      if (control.acpEnabled !== undefined && typeof control.acpEnabled !== 'boolean') {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-access acpEnabled must be a boolean when supplied')
+      }
+      if (control.acpEnabled !== undefined) body.acpEnabled = control.acpEnabled
+    } else {
+      if (control.acpEnabled !== undefined) {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-autostart accepts no acpEnabled field')
+      }
+      if (control.acpAutoStart !== undefined && typeof control.acpAutoStart !== 'boolean') {
+        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
+          'QUALIFICATION_CLIENT_CONTROL: acp-autostart acpAutoStart must be a boolean when supplied')
+      }
+      if (control.acpAutoStart !== undefined) body.acpAutoStart = control.acpAutoStart
+    }
+    handle.child.stdin.write(`${JSON.stringify(body)}\n`)
+    appendNote('qualification-control-sent', { entryId: handle.entryId, requestId, op })
     return { sent: true, op, requestId }
   }
   if (handle.mode === 'peer-preferences') {
@@ -15935,6 +17685,21 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(failure === undefined, 'the synchronous forced exit must not be rewritten as a reported failure')
     return { outcome: 'early-exit', readyEmitted: false }
   }
+  if (mode === 'acp-bound') {
+    // A pre-Ready SIGTERM stop must prove no publication and one real cleanup;
+    // the only accepted bound→ready attempt is normally stopped by STOP_HOST.
+    if (handle.acceptedHost === true) {
+      expect(exit.code === 0 && exit.signal === null, 'the accepted acp-bound Host did not stop normally')
+      return { outcome: 'normal-exit', readyEmitted: ready !== undefined }
+    }
+    expect(exit.code === 0 && exit.signal === null, 'the pre-Ready acp-bound stop must exit 0 with no signal')
+    expect(ready === undefined, 'a pre-Ready acp-bound stop must never emit Ready')
+    expect(failure === undefined, 'a pre-Ready acp-bound stop reported a failure record')
+    expect(stopRequests.length === 1, 'exactly one stop-requested record is required')
+    expect(cleanupCompleted.length === 1, 'exactly one completed cleanup record is required')
+    expect(cleanupFailures.length === 0, 'the pre-Ready acp-bound stop reported a cleanup failure')
+    return { outcome: 'signal-stop', signal: 'SIGTERM', readyEmitted: false }
+  }
   // Every remaining attempt mode is a declared startup refusal.
   expect(exit.code === 1 && exit.signal === null, 'a refused Host startup must exit 1 with no signal')
   expect(ready === undefined, 'a refused Host startup emitted Ready')
@@ -15989,6 +17754,7 @@ const QUALIFICATION_SUCCESS_MODES = new Set([
   'peer-stale-question',
   'peer-stale-approval',
   'peer-preferences',
+  'peer-acp',
 ])
 
 async function validateQualificationClientTerminal(handle, exit) {
@@ -16045,6 +17811,31 @@ async function validateQualificationClientTerminal(handle, exit) {
     return { outcome: 'normal-exit', readyEmitted: true, generationId: ready.generationId ?? null }
   }
   if (QUALIFICATION_SUCCESS_MODES.has(mode)) {
+    const stoppedHost = mode === 'peer-acp'
+      ? hosts.find(candidate => candidate.hostId === handle.expectedHostId)
+      : undefined
+    const hostTerminalOk = stoppedHost?.finished === true
+      && stoppedHost.terminal?.exit?.code === 0 && stoppedHost.terminal?.exit?.signal === null
+    const launchAbsent = mode === 'peer-acp' && processScope !== undefined
+      && !acpPathFacts(join(processScope.dir, 'launch.json')).present
+    const exactStoppedPeer = mode === 'peer-acp'
+      && stoppedHost !== undefined
+      && stoppedHost.signalIntent === 'SIGTERM'
+      && hostTerminalOk
+      && ready !== undefined && ready.phase === 'peer-ready'
+      && ready.hostPid === stoppedHost.child.pid
+      && ready.hostInstanceId === stoppedHost.ready?.localHost?.instanceId
+      && failure?.code === 'LOCAL_FILE_UNSAFE'
+      && failure?.phase === 'after-context'
+      && typeof failure?.error === 'string'
+      && failure.error.includes('instance.json has no matching launch.json')
+      && launchAbsent
+    if (exactStoppedPeer && exit.code === 1 && exit.signal === null
+      && cleanupCompleted.length === 1 && cleanupFailures.length === 0) {
+      // Only the exact stopped generation may consume its actual recorded fatal
+      // failure and completed cleanup; normal Peer success remains strict exit0.
+      return { outcome: 'failure-after-ready', readyEmitted: true, code: failure.code }
+    }
     expect(exit.code === 0 && exit.signal === null, 'the live qualification Client did not exit 0 with no signal')
     expect(failure === undefined, 'the live qualification Client reported a failure record')
     if (mode === 'client-bootstrap-drift' || mode === 'refresh-unresponsive-once'
@@ -16207,7 +17998,9 @@ async function handleAcceptHostWinner(message) {
   requireProcessScene('ACCEPT_HOST_WINNER')
   assertLifecycleOpen('ACCEPT_HOST_WINNER')
   const handle = findHostAttemptById(message.entryId, 'ACCEPT_HOST_WINNER')
-  if (handle.mode !== 'seat-race') throw new Error('ACCEPT_HOST_WINNER: only a seat-race contender can be accepted')
+  if (handle.mode !== 'seat-race' && handle.mode !== 'acp-bound') {
+    throw new Error('ACCEPT_HOST_WINNER: only a seat-race or acp-bound contender can be accepted')
+  }
   if (activeHost !== undefined) throw new Error('ACCEPT_HOST_WINNER: a Host is already active')
   handle.readyRecord = handle.readyRecord ?? (handle.records ?? []).find(record => record?.m4a0 === 'ready')
   if (handle.readyRecord === undefined) throw new Error('ACCEPT_HOST_WINNER: the contender has no ready record')
@@ -16224,21 +18017,38 @@ async function handleAcceptHostWinner(message) {
   if (!pidAlive(handle.child.pid) || !processGroupAlive(hostPgid(handle))) {
     throw new Error('ACCEPT_HOST_WINNER: the ready contender is not alive')
   }
-  const winners = hosts.filter(candidate => candidate.readyRecord !== undefined)
-  if (winners.length !== 1 || winners[0] !== handle) {
-    throw new Error(`ACCEPT_HOST_WINNER: ${String(winners.length)} contenders reached Ready; exactly one is required`)
-  }
   const liveOthers = hosts.filter(candidate => candidate !== handle && !candidate.exited)
   if (liveOthers.length > 0) {
     throw new Error('ACCEPT_HOST_WINNER: a non-winner contender is still live')
   }
-  for (const candidate of hosts) {
-    if (candidate === handle) continue
-    if (candidate.finished !== true) {
-      throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} has not finished its declared conflict terminal`)
+  if (handle.mode === 'seat-race') {
+    const winners = hosts.filter(candidate => candidate.readyRecord !== undefined)
+    if (winners.length !== 1 || winners[0] !== handle) {
+      throw new Error(`ACCEPT_HOST_WINNER: ${String(winners.length)} contenders reached Ready; exactly one is required`)
     }
-    if (candidate.terminal?.outcome !== 'seat-conflict') {
-      throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} did not report a seat conflict`)
+    for (const candidate of hosts) {
+      if (candidate === handle) continue
+      if (candidate.finished !== true) {
+        throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} has not finished its declared conflict terminal`)
+      }
+      if (candidate.terminal?.outcome !== 'seat-conflict') {
+        throw new Error(`ACCEPT_HOST_WINNER: contender ${String(candidate.entryId)} did not report a seat conflict`)
+      }
+    }
+  } else {
+    // The bound attempt is the ONLY live attempt of this generation; earlier
+    // generations must already have reached their real terminal. A normal Host
+    // generation is stopped through STOP_HOST (not FINISH_ENTRY), so its proof
+    // is the clean real exit, while a mode-bearing attempt must be finished.
+    for (const candidate of hosts) {
+      if (candidate === handle) continue
+      if (candidate.mode !== undefined) {
+        if (candidate.finished !== true && candidate.acceptedHost !== true) {
+          throw new Error(`ACCEPT_HOST_WINNER: previous Host attempt ${String(candidate.entryId)} has not finished`)
+        }
+      } else if (!candidate.exited || candidate.exitResult?.code !== 0 || candidate.exitResult?.signal !== null) {
+        throw new Error(`ACCEPT_HOST_WINNER: previous Host generation ${String(candidate.hostId)} did not stop cleanly`)
+      }
     }
   }
   handle.ready = handle.readyRecord
@@ -16646,7 +18456,8 @@ async function handleSetInstallationFault(message) {
   }
   const fault = message.fault
   if (fault !== 'host-runtime-absent' && fault !== 'host-bootstrap-absent'
-    && fault !== 'client-bootstrap-drift' && fault !== 'client-domain-module-absent') {
+    && fault !== 'client-bootstrap-drift' && fault !== 'client-domain-module-absent'
+    && fault !== 'acp-stdio-entry-absent') {
     throw codedInputError('INPUT_INSTALLATION_FAULT', `SET_INSTALLATION_FAULT: unknown fault ${JSON.stringify(fault)}`)
   }
   if (processCandidate === undefined || scene.installFacts === undefined) {
@@ -16767,6 +18578,47 @@ async function handleSetInstallationFault(message) {
       writeReceipt({ installationMutation: { fault, target: chunkPath, recordedAt: now() } })
       appendNote('installation-mutation-committed', { fault, target: chunkPath })
       return { ...base, target: chunkPath, hostEntryPresent: true }
+    } catch (error) {
+      try {
+        await mutation.restore()
+        processInstallationMutation = undefined
+      } catch (restoreError) {
+        appendNote('installation-mutation-rollback-failed', { fault, reason: boundedError(restoreError) })
+      }
+      throw error
+    }
+  }
+  if (fault === 'acp-stdio-entry-absent') {
+    requireReadyHost('SET_INSTALLATION_FAULT acp-stdio-entry-absent')
+    await assertNoLiveMutationConsumers({ allowStableHost: true, label: 'SET_INSTALLATION_FAULT acp-stdio-entry-absent' })
+    const artifact = join(packageRoot, 'dist', 'acp-stdio.mjs')
+    const absent = `${artifact}.absent`
+    const artifactStat = statSync(artifact)
+    if (!artifactStat.isFile() || artifactStat.isSymbolicLink()) {
+      throw new Error('SET_INSTALLATION_FAULT: the installed ACP stdio entry is not a regular file')
+    }
+    const mutation = {
+      ...base,
+      target: artifact,
+      absentPath: absent,
+      sha256: createHash('sha256').update(readFileSync(artifact)).digest('hex'),
+      mode: artifactStat.mode & 0o777,
+      renamed: false,
+      restore: async () => {
+        if (mutation.renamed) {
+          renameSync(absent, artifact)
+          mutation.renamed = false
+        }
+      },
+    }
+    processInstallationMutation = mutation
+    try {
+      renameSync(artifact, absent)
+      mutation.renamed = true
+      if (existsSync(artifact)) throw new Error('SET_INSTALLATION_FAULT: the absent ACP stdio entry still exists')
+      writeReceipt({ installationMutation: { fault, target: artifact, recordedAt: now() } })
+      appendNote('installation-mutation-committed', { fault, target: artifact, sha256: mutation.sha256 })
+      return { ...base, target: artifact, absentPath: absent, sha256: mutation.sha256, mode: mutation.mode, entryPresent: false }
     } catch (error) {
       try {
         await mutation.restore()
@@ -16963,14 +18815,16 @@ async function restoreInstallationMutation({ compensating = false } = {}) {
   const mutation = processInstallationMutation
   if (mutation === undefined) throw new Error('RESTORE_INSTALLATION: no scoped installation mutation is active')
   if (mutation.fault !== 'client-bootstrap-drift' && mutation.fault !== 'client-domain-module-absent'
-    && activeHost !== undefined) {
+    && mutation.fault !== 'acp-stdio-entry-absent' && activeHost !== undefined) {
     throw new Error('RESTORE_INSTALLATION: the Host artifact mutation cannot be restored under a live Host')
   }
   if (!compensating) {
     if (hosts.some(handle => handle.mode !== undefined && handle.finished !== true && handle.acceptedHost !== true)) {
       throw new Error('RESTORE_INSTALLATION: a Host attempt is not finished')
     }
-    const allowStableHost = mutation.fault === 'client-bootstrap-drift' || mutation.fault === 'client-domain-module-absent'
+    const allowStableHost = mutation.fault === 'client-bootstrap-drift'
+      || mutation.fault === 'client-domain-module-absent'
+      || mutation.fault === 'acp-stdio-entry-absent'
     await assertNoLiveMutationConsumers({ allowStableHost, label: 'RESTORE_INSTALLATION' })
     await assertClientSeatFree(scene.installation, processScope.scopeId, 'RESTORE_INSTALLATION')
     if (!allowStableHost) await assertSceneHostSeatFree('RESTORE_INSTALLATION')
@@ -17623,6 +19477,11 @@ async function dispatch(message) {
         if (requestId !== undefined) reply(requestId, payload)
         break
       }
+      case 'ACP_CONTROL_NEGATIVES': {
+        const payload = await handleAcpControlNegatives(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
       case 'ACCOUNT_CALLBACK_CONTROL': {
         const payload = await handleAccountCallback(message)
         if (requestId !== undefined) reply(requestId, payload)
@@ -17636,6 +19495,111 @@ async function dispatch(message) {
       case 'RELEASE_ACCOUNT_HOST_CARRIER_GAP': {
         await handleReleaseAccountHost(message)
         if (requestId !== undefined) reply(requestId, { released: true })
+        break
+      }
+      case 'REARM_ACP_MUTATION_BARRIER': {
+        const payload = await handleRearmAcpMutationBarrier(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RELEASE_ACP_MUTATION_BARRIER': {
+        const payload = await handleReleaseAcpMutationBarrier(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'OPEN_ACP_RAW': {
+        const payload = await handleOpenAcpCarrierRaw(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'OPEN_ACP_STDIO': {
+        const payload = await handleOpenAcpCarrierStdio(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_ENDPOINT_FACTS': {
+        const payload = await handleAcpEndpointFacts(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PREPARE_ACP_OCCUPANT': {
+        const payload = await handlePrepareAcpOccupant(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RELEASE_ACP_OCCUPANT': {
+        const payload = await handleReleaseAcpOccupant(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROBE_ACP_CONNECT': {
+        const payload = await handleProbeAcpConnect(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROBE_ACP_CARRIER_LIVE': {
+        const payload = await handleProbeAcpCarrierLive(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROBE_ACP_BOUND_BEFORE_READY': {
+        const payload = await handleProbeAcpBoundBeforeReady(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RUN_ACP_CLI': {
+        const payload = await handleRunAcpCli(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'REPLACE_ACP_PATH': {
+        const payload = await handleReplaceAcpPath(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'RESTORE_ACP_PATH': {
+        const payload = await handleRestoreAcpPath(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_FACTS': {
+        const payload = handleAcpCarrierFacts(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_READ': {
+        const payload = await handleAcpCarrierRead(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_WRITE': {
+        const payload = await handleAcpCarrierWrite(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_END': {
+        const payload = await handleAcpCarrierEnd(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_WAIT': {
+        const payload = await handleAcpCarrierWait(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_OUTPUT_BREAK': {
+        const payload = await handleAcpCarrierOutputBreak(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_SIGNAL_PARENT': {
+        const payload = await handleAcpCarrierSignalParent(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'ACP_CARRIER_CLOSE': {
+        const payload = await handleAcpCarrierClose(message)
+        if (requestId !== undefined) reply(requestId, payload)
         break
       }
       case 'HOLD_HERDR_HOST_FOR_CARRIER_GAP': {

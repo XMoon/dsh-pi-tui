@@ -15,7 +15,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { closeSync, openSync } from 'node:fs'
 import { connect, createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
@@ -24,6 +24,9 @@ import { agent, methods, ndJsonStream, PROTOCOL_VERSION, type SessionConfigOptio
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { type LocalScope } from '../../src/app/remote-process/local-scope.ts'
+import { createAcpController, type AcpControlController } from '../../src/app/remote-process/local-host-entry.ts'
+import { createLocalAcpStatusHandler } from '../../src/app/remote-process/local-acp-status.ts'
+import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import {
   createBoundedInput,
   createBoundedOutput,
@@ -1476,6 +1479,25 @@ async function openWithCapacity(listener: LocalAcpListener, _timeoutMs: number):
     await new Promise<void>(resolveTick => setImmediate(resolveTick))
   }
   throw new Error('openWithCapacity: the listener never freed a connection slot')
+}
+
+async function waitForAcpStatus(
+  controller: AcpControlController,
+  predicate: (status: AcpAccessStatus) => boolean,
+  label: string,
+  timeoutMs = 10_000,
+): Promise<AcpAccessStatus> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const status = await controller.getStatus()
+    if (predicate(status)) return status
+    if (Date.now() >= deadline) {
+      assert.fail(`${label}: the real controller never reached the expected status; last=${JSON.stringify(status)}`)
+    }
+    // Yield to the controller's own transition; the predicate is the real
+    // status fact, never a fixed-duration assumption.
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
 }
 
 function pathExists(path: string): boolean {
@@ -5867,4 +5889,98 @@ test('PR4D wire: the connection frozen frame budget bounds a load file and the v
   } finally {
     bigClient.close()
   }
+})
+
+
+test('the live ACP status route reports changing while a real controller mutation is unsettled', async t => {
+  const dir = testLifecycle(t).tempDir('acp-controller-changing-')
+  const scope = makeScope(dir)
+  const barrier = join(dir, 'acp-mutation.barrier')
+  const previousBarrier = process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
+  let controller: AcpControlController | undefined
+  let released = false
+  t.after(async () => {
+    let closed = false
+    try {
+      if (controller !== undefined) {
+        if (!released) {
+          try { writeFileSync(barrier, 'release\n', { mode: 0o600 }) } catch { /* the barrier may already exist */ }
+          released = true
+        }
+        await controller.close()
+        controller.cleanupSync()
+        closed = true
+      }
+    } finally {
+      if (previousBarrier === undefined) delete process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
+      else process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = previousBarrier
+      rmSync(barrier, { force: true })
+      if (closed && IS_DARWIN) {
+        const root = darwinAcpSocketPaths(scope, process.getuid?.() as number).privateRoot
+        if (pathExists(root)) {
+          const facts = lstatSync(root)
+          if (!facts.isDirectory() || facts.isSymbolicLink() || facts.uid !== process.getuid?.() || (facts.mode & 0o777) !== 0o700) {
+            throw new Error('the test-owned Darwin ACP root is not the expected owned 0700 directory')
+          }
+          const priv = join(root, '.acp-priv')
+          if (pathExists(priv)) {
+            const privFacts = lstatSync(priv)
+            if (!privFacts.isDirectory() || privFacts.isSymbolicLink() || readdirSync(priv).length !== 0) {
+              throw new Error('the test-owned Darwin private ACP directory is not empty and owned')
+            }
+            rmdirSync(priv)
+          }
+          if (readdirSync(root).length !== 0) throw new Error('the test-owned Darwin ACP root is not empty')
+          rmdirSync(root)
+        }
+      }
+    }
+  })
+
+  delete process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
+  controller = createAcpController({ scope, maxConnections: 4, diag: QUIET_DIAG })
+  assert.deepEqual(await controller.setEnabled(true), { state: 'enabled' })
+
+  // The existing production barrier is pending ONLY for the next mutation. The
+  // controller has already bound its real socket; no Host or CLI is started.
+  process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER = barrier
+  assert.equal(pathExists(barrier), false, 'the mutation barrier begins pending')
+  let settled = false
+  const pending = controller.setEnabled(false).then(status => {
+    settled = true
+    return status
+  })
+  const changing = await waitForAcpStatus(controller, status => status.state === 'changing', 'changing mutation')
+  assert.deepEqual(changing, { state: 'changing' })
+  assert.equal(settled, false, 'the accepted mutation is still unsettled while changing is observed')
+  assert.equal(pathExists(barrier), false, 'the barrier is still pending while changing is observed')
+
+  const handler = createLocalAcpStatusHandler('instance-current', controller)
+  const changingResponse = await handler(new Request('http://127.0.0.1/api/pi-tui.acp-status'))
+  assert.equal(changingResponse.status, 200)
+  assert.equal(changingResponse.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await changingResponse.json(), {
+    schema: 1,
+    instanceId: 'instance-current',
+    status: { state: 'changing' },
+  })
+
+  // Release the SAME real barrier and await the controller's actual transition.
+  writeFileSync(barrier, 'release\n', { mode: 0o600 })
+  released = true
+  assert.deepEqual(await pending, { state: 'disabled' })
+  assert.equal(settled, true)
+  assert.deepEqual(await controller.getStatus(), { state: 'disabled' })
+
+  const disabledResponse = await createLocalAcpStatusHandler('instance-current', controller)(
+    new Request('http://127.0.0.1/api/pi-tui.acp-status'),
+  )
+  assert.equal(disabledResponse.status, 200)
+  assert.deepEqual(await disabledResponse.json(), {
+    schema: 1,
+    instanceId: 'instance-current',
+    status: { state: 'disabled' },
+  })
+  assert.equal(pathExists(publicSocketPath(scope)), false, 'the settled disable retired the public socket')
+  assert.equal(pathExists(privateBindPathOf(scope)), false, 'the settled disable retired the private bind name')
 })
