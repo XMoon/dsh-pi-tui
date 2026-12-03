@@ -1439,7 +1439,11 @@ Session creation has exactly ONE directory authority. A Client's local directory
 or immutable-header directory, an official `workspace-id`, or the captured
 source Session — through the Host Workspace Controller, and the resulting
 official WorkspaceId, never a `cwd`, is the sole directory input to Session
-create. The Host registry realpaths and validates the proposed directory, and
+create. This WorkspaceId-only rule is the TUI/surface creation contract: the
+headless Native Client may also pass one explicit absolute Host POSIX `cwd` to
+the same official Session create without any Client-side resolution, as owned
+by the [Native Client guide](../guides/native-client.md). The Host registry
+realpaths and validates the proposed directory, and
 the Session Controller reads the durable directory from its own Workspace
 record, so the persisted `header.cwd` and the Workspace membership always agree
 and a Client can never make its own filesystem authoritative. The source-Session

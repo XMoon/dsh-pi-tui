@@ -23,6 +23,7 @@ import type {
   NativeClient,
   NativeClientStatus,
   NativeCommandAttachment,
+  NativeCreateResult,
   NativeHostIdentity,
   NativeFileBytes,
   NativeImageAttachmentRef,
@@ -36,6 +37,7 @@ import type {
   NativePromptResolution,
   NativePromptResolutionResult,
   NativeSession,
+  NativeSessionArchiveResult,
   NativeSessionChange,
   NativeSessionConfiguration,
   NativeSessionEvent,
@@ -45,8 +47,10 @@ import type {
   NativeSessionSummary,
   NativeSessionView,
   NativeSessionWaitResult,
+  NativeSubagentModelSelection,
+  NativeSubagentModelSettings,
   NativeSubagentSnapshot,
-  NativeWorkspaceSummary,
+  NativeWorkspaceRoster,
 } from '../../../../src/app/remote-process/native-client.ts'
 
 const fixtureHelpers = await import(
@@ -1098,6 +1102,140 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // 2. Workspace/Session/two handles/cold history/typed text+tool stream/config/commands.
         const initialWorkspaces = ok(await first.listWorkspaces(), 'Workspace discovery before explicit create')
         const created = await createSession(scene, first, 'basic')
+
+        // C1: one explicit absolute Host cwd creates an ungrouped Session with
+        // the exact request field, an official id and the real Host directory.
+        {
+          const cwdCreateDir = join(scene.workDir, 'native-cwd-create-private')
+          mkdirSync(cwdCreateDir, { recursive: true, mode: 0o700 })
+          const workspacesBeforeCwd = ok(await first.listWorkspaces(), 'Workspace baseline before cwd create')
+          const cwdCreateBodies: Array<Record<string, any>> = []
+          const cwdCreateFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'session/create' && typeof init?.body === 'string') {
+              cwdCreateBodies.push(JSON.parse(init.body) as Record<string, any>)
+            }
+            return await cwdCreateFetch(input, init)
+          }
+          let cwdCreated: NativeCreateResult
+          let cwdInfo: NativeCancellableReadResult<NativeSessionInfo>
+          try {
+            cwdCreated = await first.createSession({ cwd: cwdCreateDir, agentPreset: 'standard' })
+            cwdInfo = cwdCreated.kind === 'committed'
+              ? await first.readSessionInfo(cwdCreated.value.sessionId)
+              : { kind: 'unavailable', code: 'TEST_UNREACHED', message: 'the cwd create was not committed' }
+          } finally {
+            globalThis.fetch = cwdCreateFetch
+          }
+          expect(cwdCreated.kind, resultSummary(cwdCreated)).toBe('committed')
+          assert(cwdCreated.kind === 'committed')
+          expect(cwdCreateBodies, 'one explicit cwd create dispatches exactly once').toHaveLength(1)
+          const cwdRequest = defined(cwdCreateBodies[0]?.payload?.args?.request, 'real cwd create request') as Record<string, any>
+          expect(cwdRequest?.cwd).toBe(cwdCreateDir)
+          expect(cwdRequest).not.toHaveProperty('workspaceId')
+          expect(ok(cwdInfo, 'cwd-created Session header').cwd).toBe(cwdCreateDir)
+          const cwdRoster = ok(await first.listSessions(), 'Session roster containing cwd create')
+          expect(cwdRoster.some(row => row.sessionId === cwdCreated.value.sessionId)).toBe(true)
+          const workspacesAfterCwd = ok(await first.listWorkspaces(), 'Workspace baseline after cwd create')
+          expect(workspacesAfterCwd.items.map(row => row.workspaceId)).toEqual(workspacesBeforeCwd.items.map(row => row.workspaceId))
+          expect(workspacesAfterCwd.items.some(row => row.sessionIds.includes(cwdCreated.value.sessionId)),
+            'an ungrouped cwd create must not be attached to any Workspace').toBe(false)
+
+          // Same fresh blank id with the same cwd/preset is the official
+          // reuse path: one dispatch, the same actual id, one roster row.
+          const reuseBodies: Array<Record<string, any>> = []
+          const reuseFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'session/create' && typeof init?.body === 'string') {
+              reuseBodies.push(JSON.parse(init.body) as Record<string, any>)
+            }
+            return await reuseFetch(input, init)
+          }
+          let reused: NativeCreateResult
+          try {
+            reused = await first.createSession({
+              cwd: cwdCreateDir,
+              sessionId: cwdCreated.value.sessionId,
+              agentPreset: 'standard',
+            })
+          } finally {
+            globalThis.fetch = reuseFetch
+          }
+          expect(reused.kind, resultSummary(reused)).toBe('committed')
+          assert(reused.kind === 'committed')
+          expect(reused.value.sessionId).toBe(cwdCreated.value.sessionId)
+          expect(reuseBodies, 'the blank reuse create dispatches exactly once').toHaveLength(1)
+          const rosterAfterReuse = ok(await first.listSessions(), 'Session roster after blank cwd reuse')
+          expect(rosterAfterReuse.filter(row => row.sessionId === cwdCreated.value.sessionId)).toHaveLength(1)
+
+          // The no-location create sends neither field and takes the official
+          // Host process default cwd, witnessed by the Host itself.
+          const hostCwdProof = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'native-pr3-host-cwd',
+            'Host process cwd proof')
+          expect(hostCwdProof.pid).toBe(host.ready.localHost.hostPid)
+          const defaultCwdBodies: Array<Record<string, any>> = []
+          const defaultCwdFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'session/create' && typeof init?.body === 'string') {
+              defaultCwdBodies.push(JSON.parse(init.body) as Record<string, any>)
+            }
+            return await defaultCwdFetch(input, init)
+          }
+          let defaultCreated: NativeCreateResult
+          let defaultInfo: NativeCancellableReadResult<NativeSessionInfo>
+          try {
+            defaultCreated = await first.createSession({ agentPreset: 'standard' })
+            defaultInfo = defaultCreated.kind === 'committed'
+              ? await first.readSessionInfo(defaultCreated.value.sessionId)
+              : { kind: 'unavailable', code: 'TEST_UNREACHED', message: 'the default create was not committed' }
+          } finally {
+            globalThis.fetch = defaultCwdFetch
+          }
+          expect(defaultCreated.kind, resultSummary(defaultCreated)).toBe('committed')
+          assert(defaultCreated.kind === 'committed')
+          expect(defaultCwdBodies, 'one default-location create dispatches exactly once').toHaveLength(1)
+          const defaultRequest = defined(defaultCwdBodies[0]?.payload?.args?.request, 'real default-cwd create request') as Record<string, any>
+          expect(defaultRequest).not.toHaveProperty('cwd')
+          expect(defaultRequest).not.toHaveProperty('workspaceId')
+          expect(ok(defaultInfo, 'default-cwd Session header').cwd).toBe(hostCwdProof.cwd)
+
+          // Input exclusivity and Host POSIX shape refuse before dispatch.
+          const invalidCreateFetch = globalThis.fetch
+          let invalidCreateDispatches = 0
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'session/create') invalidCreateDispatches += 1
+            return await invalidCreateFetch(input, init)
+          }
+          try {
+            for (const invalid of [
+              { workspaceId: created.workspaceId, cwd: cwdCreateDir },
+              { workspaceId: '', cwd: cwdCreateDir },
+              { cwd: 'relative/path' },
+              { cwd: '' },
+              { cwd: `${cwdCreateDir}\u0000suffix` },
+              { cwd: 'C:\\Users\\native' },
+            ]) {
+              await expect(first.createSession(invalid as never)).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
+            }
+            expect(invalidCreateDispatches, 'invalid create input must dispatch no session/create').toBe(0)
+          } finally {
+            globalThis.fetch = invalidCreateFetch
+          }
+          pass('session-create-explicit-cwd', {
+            sessionId: cwdCreated.value.sessionId,
+            cwd: cwdCreateDir,
+            hostDefaultCwd: hostCwdProof.cwd,
+            hostPid: hostCwdProof.pid,
+            requestCwd: cwdRequest?.cwd,
+            requestWorkspaceId: cwdRequest?.workspaceId,
+            reusedSameId: reused.value.sessionId,
+            defaultCwdSessionId: defaultCreated.value.sessionId,
+            defaultHeaderCwd: ok(defaultInfo, 'default-cwd Session header').cwd,
+            ungrouped: true,
+            invalidDispatches: invalidCreateDispatches,
+          })
+        }
         const binaryPath = 'files/native-resource.bin'
         const baseFilePath = 'files/native-base.txt'
         const siblingPath = 'files/native-sibling.bin'
@@ -1140,6 +1278,52 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const toolCall = await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'c1_foreground_tool',
           'foreground tool/call')
+        // A1: while the real tool call is still held, the Registry refuses an
+        // active Session without stopActivity. The SDK neither pre-stops nor
+        // retries, and the held tool remains owned by the original Turn.
+        {
+          const beforeRefusal = ok(await first.listWorkspaces(), 'Workspace baseline before active archive refusal')
+          expect(beforeRefusal.archivedSessionIds).not.toContain(created.sessionId)
+          const archiveBodies: Array<Record<string, any>> = []
+          const dispatched: string[] = []
+          const refusalFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method !== undefined) dispatched.push(method)
+            if (method === 'workspace/archiveSession' && typeof init?.body === 'string') {
+              archiveBodies.push(JSON.parse(init.body) as Record<string, any>)
+            }
+            return await refusalFetch(input, init)
+          }
+          let refusal: Awaited<ReturnType<NativeClient['setSessionArchived']>>
+          try {
+            refusal = await first.setSessionArchived(created.sessionId, true)
+          } finally {
+            globalThis.fetch = refusalFetch
+          }
+          expect(refusal.kind, resultSummary(refusal)).toBe('rejected')
+          expect(refusal.kind === 'rejected' ? refusal.code : undefined).toBe('workspace/session-active')
+          expect(archiveBodies, 'the active refusal dispatches exactly one archive').toHaveLength(1)
+          const archiveRequest = defined(archiveBodies[0]?.payload?.args?.request, 'real archive request') as Record<string, any>
+          expect(archiveRequest?.sessionId).toBe(created.sessionId)
+          expect(archiveRequest).not.toHaveProperty('stopActivity')
+          expect(dispatched.filter(method => method === 'session/cancel' || method === 'session/stop' || method === 'job/kill'),
+            'an active archive refusal must not auto-stop the Session').toEqual([])
+          const afterRefusal = ok(await first.listWorkspaces(), 'Workspace baseline after active archive refusal')
+          expect(afterRefusal.archivedSessionIds).not.toContain(created.sessionId)
+          expect(existsSync(host.toolReleasePath!), 'the held tool barrier must not be auto-released').toBe(false)
+          expect(durableEvents(scene, created.sessionId).some(event =>
+            event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId),
+          'the held tool must have no result after the refusal').toBe(false)
+          pass('archive-active-refusal', {
+            kind: refusal.kind,
+            code: refusal.kind === 'rejected' ? refusal.code : undefined,
+            archiveDispatched: archiveBodies.length,
+            stopDispatched: false,
+            toolStillHeld: true,
+            archivedSetContainsTarget: afterRefusal.archivedSessionIds.includes(created.sessionId),
+          })
+        }
         expect(host.toolReleasePath).toBeTypeOf('string')
         writeFileSync(host.toolReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const terminal = await waitForPromptTerminal(scene, created.sessionId, prompt.requestId, 'foreground prompt')
@@ -1212,13 +1396,165 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(await sibling.selectPreset('minimal')).toMatchObject({ kind: 'rejected', code: 'agent-preset/locked' })
         expect(ok(await first.readConfiguration(created.sessionId), 'configuration after locked preset').agentPreset).toBe(presetBeforeLocked)
 
+        // A2: after the second real terminal the target is idle. A real Host
+        // pin command produces a non-empty pin set; the SDK archive keeps the
+        // Workspace membership, drops the pin and does not physically delete.
+        {
+          const pinned = await sibling.command({ line: '/native-pr3-pin' })
+          expect(pinned.kind, resultSummary(pinned)).toBe('completed')
+          const pinProof = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'native-pr3-pin' && event.sessionId === created.sessionId,
+            'native PR3 pin registry proof')
+          expect(pinProof.pinnedSessionIds).toContain(created.sessionId)
+          const baselineWithPin = ok(await first.listWorkspaces(), 'Workspace baseline with real pin')
+          expect(baselineWithPin.pinnedSessionIds).toContain(created.sessionId)
+          const beforeMembership = defined(baselineWithPin.items.find(row => row.workspaceId === created.workspaceId),
+            'Archive target Workspace membership').sessionIds
+          const durableBefore = durableEvents(scene, created.sessionId)
+          const assistantIdsBefore = durableBefore.filter(event => event.type === 'assistant/message')
+            .map(event => (event.data as Record<string, any> | undefined)?.id)
+          const assistantSeqsBefore = durableBefore.filter(event => event.type === 'assistant/message').map(seqOf)
+          expect(assistantIdsBefore.length).toBeGreaterThanOrEqual(2)
+
+          const archiveBodies: Array<Record<string, any>> = []
+          const archiveFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'workspace/archiveSession' && typeof init?.body === 'string') {
+              archiveBodies.push(JSON.parse(init.body) as Record<string, any>)
+            }
+            return await archiveFetch(input, init)
+          }
+          let archived: Awaited<ReturnType<NativeClient['setSessionArchived']>>
+          try {
+            archived = await first.setSessionArchived(created.sessionId, true)
+          } finally {
+            globalThis.fetch = archiveFetch
+          }
+          expect(archived.kind, resultSummary(archived)).toBe('committed')
+          assert(archived.kind === 'committed')
+          expect(archiveBodies, 'archive dispatches exactly one official call').toHaveLength(1)
+          const archiveRequest = defined(archiveBodies[0]?.payload?.args?.request, 'real archive request') as Record<string, any>
+          expect(archiveRequest?.sessionId).toBe(created.sessionId)
+          expect(archiveRequest).not.toHaveProperty('stopActivity')
+          expect(archived.value.archivedSessionIds).toContain(created.sessionId)
+          const archivedBaseline = ok(await first.listWorkspaces(), 'Workspace baseline after archive')
+          expect(archivedBaseline.archivedSessionIds).toContain(created.sessionId)
+          expect(archivedBaseline.pinnedSessionIds).not.toContain(created.sessionId)
+          const archivedMembership = defined(archivedBaseline.items.find(row => row.workspaceId === created.workspaceId),
+            'Archived target Workspace membership')
+          expect(archivedMembership.sessionIds).toEqual(beforeMembership)
+          expect(archivedMembership.sessionIds).toContain(created.sessionId)
+          const archivedRead = ok(await first.readSession(created.sessionId, { maxMessages: 20 }), 'archived Session durable read')
+          const archivedEvents = archivedRead.records.filter(entry => entry.type === 'event').map(entry => entry.event)
+          expect(archivedEvents.some(event => assistantIdsBefore.includes((event.data as Record<string, any> | undefined)?.id)),
+            'archive retains the original durable assistant messages').toBe(true)
+          expect(archivedEvents.filter(event => event.type === 'assistant/message').map(event => event.seq))
+            .toEqual(expect.arrayContaining(assistantSeqsBefore))
+          expect(sibling.snapshot().kind, 'the SDK never auto-closes the existing owner').toBe('ok')
+
+          const unarchiveBodies: Array<Record<string, any>> = []
+          const unarchiveFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'workspace/unarchiveSession' && typeof init?.body === 'string') {
+              unarchiveBodies.push(JSON.parse(init.body) as Record<string, any>)
+            }
+            return await unarchiveFetch(input, init)
+          }
+          let unarchived: Awaited<ReturnType<NativeClient['setSessionArchived']>>
+          let idempotent: Awaited<ReturnType<NativeClient['setSessionArchived']>>
+          try {
+            unarchived = await first.setSessionArchived(created.sessionId, false)
+            idempotent = await first.setSessionArchived(created.sessionId, false)
+          } finally {
+            globalThis.fetch = unarchiveFetch
+          }
+          expect(unarchived.kind, resultSummary(unarchived)).toBe('committed')
+          assert(unarchived.kind === 'committed')
+          expect(unarchived.value.archivedSessionIds).not.toContain(created.sessionId)
+          expect(idempotent.kind, resultSummary(idempotent)).toBe('committed')
+          assert(idempotent.kind === 'committed')
+          expect(unarchiveBodies, 'both explicit unarchive calls reach the Host').toHaveLength(2)
+          const restoredBaseline = ok(await first.listWorkspaces(), 'Workspace baseline after unarchive')
+          expect(restoredBaseline.archivedSessionIds).not.toContain(created.sessionId)
+          expect(restoredBaseline.pinnedSessionIds).not.toContain(created.sessionId)
+          const restoredMembership = defined(restoredBaseline.items.find(row => row.workspaceId === created.workspaceId),
+            'Restored target Workspace membership')
+          expect(restoredMembership.sessionIds).toEqual(beforeMembership)
+
+          const beforeMissing = ok(await first.listWorkspaces(), 'Workspace baseline before missing archive')
+          const missing = await first.setSessionArchived('session-native-pr3-missing', true)
+          expect(missing.kind, resultSummary(missing)).toBe('rejected')
+          expect(missing.kind === 'rejected' ? missing.code : undefined).toBe('session/not-found')
+          const afterMissing = ok(await first.listWorkspaces(), 'Workspace baseline after missing archive')
+          expect(afterMissing).toEqual(beforeMissing)
+          pass('archive-unarchive-durable', {
+            sessionId: created.sessionId,
+            pinSet: pinProof.pinnedSessionIds,
+            archivedSet: archived.value.archivedSessionIds,
+            membershipPreserved: true,
+            pinRemoved: !archivedBaseline.pinnedSessionIds.includes(created.sessionId),
+            durableAssistantIds: assistantIdsBefore.length,
+            durableAssistantSeqs: assistantSeqsBefore,
+            archivedReadRecords: archivedRead.records.length,
+            unarchiveCalls: unarchiveBodies.length,
+            idempotentKind: idempotent.kind,
+            missingCode: missing.kind === 'rejected' ? missing.code : undefined,
+            unchangedAfterMissing: true,
+          })
+
+          // A3: a real Host archive whose HTTP response is observed and then
+          // lost settles unknown; a fresh baseline proves the durable effect
+          // and an explicit unarchive restores the scene.
+          const baselineBeforeLoss = ok(await first.listWorkspaces(), 'Workspace baseline before lost archive ACK')
+          expect(baselineBeforeLoss.archivedSessionIds).not.toContain(created.sessionId)
+          let actualArchiveSet: readonly string[] | undefined
+          let lossArchiveDispatches = 0
+          const lossyFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) !== 'workspace/archiveSession') return await lossyFetch(input, init)
+            lossArchiveDispatches += 1
+            const response = await lossyFetch(input, init)
+            return await rewriteRemoteResponse(response, payload => {
+              assert(payload.result?.ok === true)
+              actualArchiveSet = Array.isArray(payload.result.value?.archivedSessionIds)
+                ? [...payload.result.value.archivedSessionIds as string[]]
+                : undefined
+              throw new Error('native PR3 controlled archive ACK loss')
+            })
+          }
+          let lost: Awaited<ReturnType<NativeClient['setSessionArchived']>>
+          try {
+            lost = await first.setSessionArchived(created.sessionId, true)
+          } finally {
+            globalThis.fetch = lossyFetch
+          }
+          expect(lost.kind, resultSummary(lost)).toBe('unknown')
+          expect(lossArchiveDispatches, 'a lost-ACK archive dispatches exactly once').toBe(1)
+          expect(actualArchiveSet, 'the observed Host response carried the real archive set').toBeDefined()
+          expect(actualArchiveSet).toContain(created.sessionId)
+          const baselineAfterLoss = ok(await first.listWorkspaces(), 'Workspace baseline after lost archive ACK')
+          expect(baselineAfterLoss.archivedSessionIds).toContain(created.sessionId)
+          const restoredAfterLoss = committed(await first.setSessionArchived(created.sessionId, false), 'restore target after lost archive ACK')
+          expect(restoredAfterLoss.archivedSessionIds).not.toContain(created.sessionId)
+          const baselineRestored = ok(await first.listWorkspaces(), 'Workspace baseline after lost-ACK restore')
+          expect(baselineRestored.archivedSessionIds).not.toContain(created.sessionId)
+          expect(baselineRestored.pinnedSessionIds).not.toContain(created.sessionId)
+          pass('archive-lost-ack', {
+            kind: lost.kind,
+            dispatches: lossArchiveDispatches,
+            observedResponseArchiveSet: actualArchiveSet,
+            freshBaselineArchived: true,
+            restored: true,
+          })
+        }
+
         const configured = await createSession(scene, first, 'config')
         const rosterBeforeDiscovery = ok(await first.listSessions(), 'Session roster before Workspace discovery')
         const discoveredWorkspaces = ok(await first.listWorkspaces(), 'Workspace discovery after two registrations')
         const rosterAfterDiscovery = ok(await first.listSessions(), 'Session roster after Workspace discovery')
         expect(rosterAfterDiscovery.map(row => row.sessionId)).toEqual(rosterBeforeDiscovery.map(row => row.sessionId))
-        const basicWorkspace = defined(discoveredWorkspaces.find(row => row.workspaceId === created.workspaceId), 'basic Workspace receipt in baseline')
-        const configWorkspace = defined(discoveredWorkspaces.find(row => row.workspaceId === configured.workspaceId), 'config Workspace receipt in baseline')
+        const basicWorkspace = defined(discoveredWorkspaces.items.find(row => row.workspaceId === created.workspaceId), 'basic Workspace receipt in baseline')
+        const configWorkspace = defined(discoveredWorkspaces.items.find(row => row.workspaceId === configured.workspaceId), 'config Workspace receipt in baseline')
         expect(basicWorkspace).toEqual({
           workspaceId: created.workspaceId,
           path: created.workspacePath,
@@ -1233,16 +1569,16 @@ test('qualifies the installed Native Client business and interaction paths', { t
         })
         expect(basicWorkspace.sessionIds).not.toContain(configured.sessionId)
         expect(configWorkspace.sessionIds).not.toContain(created.sessionId)
-        const selectedWorkspace = defined(discoveredWorkspaces[1], 'second listed Workspace selected by official id')
+        const selectedWorkspace = defined(discoveredWorkspaces.items[1], 'second listed Workspace selected by official id')
         expect([created.workspaceId, configured.workspaceId]).toContain(selectedWorkspace.workspaceId)
         const selectedCreated = committed(await first.createSession({ workspaceId: selectedWorkspace.workspaceId, agentPreset: 'standard' }), 'createSession in discovered Workspace')
         const afterSelectedCreate = ok(await first.listWorkspaces(), 'Workspace discovery after selected create')
-        const selectedAfterCreate = defined(afterSelectedCreate.find(row => row.workspaceId === selectedWorkspace.workspaceId), 'selected Workspace after create')
+        const selectedAfterCreate = defined(afterSelectedCreate.items.find(row => row.workspaceId === selectedWorkspace.workspaceId), 'selected Workspace after create')
         const otherWorkspaceId = selectedWorkspace.workspaceId === created.workspaceId ? configured.workspaceId : created.workspaceId
-        const otherAfterCreate = defined(afterSelectedCreate.find(row => row.workspaceId === otherWorkspaceId), 'other Workspace after selected create')
+        const otherAfterCreate = defined(afterSelectedCreate.items.find(row => row.workspaceId === otherWorkspaceId), 'other Workspace after selected create')
         expect(selectedAfterCreate.sessionIds).toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).not.toContain(selectedCreated.sessionId)
-        expect(otherAfterCreate.sessionIds).toEqual(discoveredWorkspaces.find(row => row.workspaceId === otherWorkspaceId)?.sessionIds)
+        expect(otherAfterCreate.sessionIds).toEqual(discoveredWorkspaces.items.find(row => row.workspaceId === otherWorkspaceId)?.sessionIds)
         const models = ok(await first.modelCatalog(), 'model catalog')
         const presets = ok(await first.listPresets(), 'preset roster')
         const permissions = ok(await first.permissionCatalog(), 'permission catalog')
@@ -1772,8 +2108,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
           genuineRefusals: { lockedPreset: 'agent-preset/locked', missingModel: 'session/model-unavailable' },
         })
         pass('workspace-discovery-and-selected-create', {
-          initialWorkspaceCount: initialWorkspaces.length,
-          discoveredWorkspaceIds: discoveredWorkspaces.map(row => row.workspaceId),
+          initialWorkspaceCount: initialWorkspaces.items.length,
+          discoveredWorkspaceIds: discoveredWorkspaces.items.map(row => row.workspaceId),
           selectedWorkspaceId: selectedWorkspace.workspaceId,
           selectedSessionId: selectedCreated.sessionId,
           selectedMembership: selectedAfterCreate.sessionIds,
@@ -2546,12 +2882,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const workspaceClient = defined(client, 'Native Client for Workspace discovery')
         const workspaceMux = defined(mux, 'Native mux control for Workspace discovery')
         const beforeWorkspaceDrop = ok(await workspaceClient.listWorkspaces(), 'Workspace baseline before held interruption')
-        const observedWorkspace = defined(beforeWorkspaceDrop.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace in official baseline')
+        const observedWorkspace = defined(beforeWorkspaceDrop.items.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace in official baseline')
         expect(observedWorkspace.sessionIds).toContain(sessionId)
         const beforeWorkspaceGeneration = ok(workspaceClient.status(), 'status before held Workspace baseline')
         const workspaceOpensBeforeHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
         workspaceMux.arm('workspace/follow')
-        let heldWorkspaceSettled: NativeResultLike<readonly NativeWorkspaceSummary[]> | undefined
+        let heldWorkspaceSettled: NativeResultLike<NativeWorkspaceRoster> | undefined
         const pendingWorkspaces = workspaceClient.listWorkspaces().then(result => {
           heldWorkspaceSettled = result
           return result
@@ -2584,7 +2920,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 1)
           const freshWorkspaces = ok(await workspaceClient.listWorkspaces(), 'Workspace baseline on replacement generation')
           const replacementGenerationId = ok(workspaceClient.status(), 'status on replacement generation').generationId
-          const freshObserved = defined(freshWorkspaces.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace after generation drop')
+          const freshObserved = defined(freshWorkspaces.items.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace after generation drop')
           expect(freshObserved.sessionIds).toContain(sessionId)
           expect(freshObserved.path).toBe(observedWorkspace.path)
           expect(oldWorkspaceSocket.readyState).not.toBe(1)
@@ -2607,8 +2943,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
           const workspaceOpensBeforeCloseHold = workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length
           workspaceMux.arm('workspace/follow')
-          let closedRead: NativeResultLike<readonly NativeWorkspaceSummary[]> | undefined
-          let closeWorkspaceSettled: NativeResultLike<readonly NativeWorkspaceSummary[]> | undefined
+          let closedRead: NativeResultLike<NativeWorkspaceRoster> | undefined
+          let closeWorkspaceSettled: NativeResultLike<NativeWorkspaceRoster> | undefined
           const pendingCloseRead = workspaceClient.listWorkspaces().then(result => {
             closeWorkspaceSettled = result
             return result
@@ -3465,7 +3801,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(workspaceUnknown.kind === 'unknown')
         expect(workspaceDispatches, 'an unproven Workspace create must not be retried').toBe(1)
         const afterWorkspace = ok(await client.listWorkspaces(), 'Workspace roster after controlled invalid-path')
-        expect(afterWorkspace.some(row => row.path === controlledWorkspacePath)).toBe(true)
+        expect(afterWorkspace.items.some(row => row.path === controlledWorkspacePath)).toBe(true)
 
         globalThis.fetch = originalFetch
         const beforeRejects = ok(await client.listSessions(), 'roster before missing-Workspace create')
@@ -3491,7 +3827,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             code: ambiguous.code,
             actualInRoster: ambiguousRoster.some(row => row.sessionId === ambiguousId),
           },
-          workspace: { kind: workspaceUnknown.kind, code: workspaceUnknown.code, listed: afterWorkspace.some(row => row.path === controlledWorkspacePath) },
+          workspace: { kind: workspaceUnknown.kind, code: workspaceUnknown.code, listed: afterWorkspace.items.some(row => row.path === controlledWorkspacePath) },
           missingWorkspace: { kind: missing.kind, code: missing.code, noNewSession: afterRejects.length === beforeRejects.length },
         })
       } finally {
@@ -5683,7 +6019,263 @@ test('qualifies the installed Native Client business and interaction paths', { t
           observeEndpoints: ['job/list', '$events', 'session/follow'],
         })
         client = await attach(scene, host)
+
+        // S1: two real typed reads of the original settings; the two captures
+        // stay distinct while the numeric revision is the same.
+        let initialSettingsDescribes = 0
+        let initialSettingsMutates = 0
+        const initialSettingsFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (method === 'settings/describe') initialSettingsDescribes += 1
+          if (method === 'settings/mutate') initialSettingsMutates += 1
+          return await initialSettingsFetch(input, init)
+        }
+        let settingsA: NativeSubagentModelSettings
+        let settingsB: NativeSubagentModelSettings
+        try {
+          settingsA = ok(await client.readSubagentModelSettings(), 'subagent Settings read A')
+          settingsB = ok(await client.readSubagentModelSettings(), 'subagent Settings read B')
+        } finally {
+          globalThis.fetch = initialSettingsFetch
+        }
+        expect(initialSettingsDescribes, 'each typed read dispatches one real settings/describe').toBe(2)
+        expect(initialSettingsMutates).toBe(0)
+        expect(settingsA.writable).toBe(true)
+        expect(settingsA.revision).toBe(settingsB.revision)
+        expect(settingsA.effective).toEqual({ enabled: false, allowedModels: [] })
+        expect(settingsA.inherited).toEqual({ enabled: false, allowedModels: [] })
+        expect(settingsA.expected).not.toBe(settingsB.expected)
+        expect(settingsA).not.toBe(settingsB)
+
+        // The old top-level parent is a real Agent with a real durable title
+        // and no model-selection policy before the setting is modified.
+        const oldPolicyCwd = join(scene.workDir, 'native-pr3-settings-old-cwd')
+        mkdirSync(oldPolicyCwd, { recursive: true, mode: 0o700 })
+        const oldParent = committed(await client.createSession({ cwd: oldPolicyCwd, agentPreset: 'standard' }), 'old policy parent create')
+        const oldOpened = ok(await client.openSession(oldParent.sessionId), 'old policy parent open')
+        const oldTitle = 'native pr3 old policy parent'
+        expect(committed(await oldOpened.rename(oldTitle), 'old policy parent rename').title).toBe(oldTitle)
+        await oldOpened.close()
+        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'agent-created' && event.agentId === oldParent.sessionId,
+          'old policy parent real Agent creation')
+        const oldTitleEvent = await scene.waitForSessionEvent(oldParent.sessionId, 0,
+          event => event.type === 'session/title' && event.data?.title === oldTitle,
+          'old parent durable title')
+        const oldEvents = durableEvents(scene, oldParent.sessionId)
+        expect(oldEvents.length, 'the old parent durable log must be readable').toBeGreaterThan(0)
+        expect(seqOf(oldTitleEvent)).toBeGreaterThan(0)
+        expect(oldEvents.some(event => event.type === 'session/title' && event.data?.title === oldTitle)).toBe(true)
+        expect(oldEvents.some(event => event.type === 'subagent/model-selection-policy')).toBe(false)
+
+        // A: one two-field CAS write at the original read revision; the ACK is
+        // then confirmed by exactly one fresh authoritative readback.
+        const writeABodies: Array<Record<string, any>> = []
+        let writeAMutates = 0
+        let describeBeforeMutation = 0
+        let describeAfterMutation = 0
+        let mutationSeen = false
+        const writeAFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (method === 'settings/mutate') {
+            writeAMutates += 1
+            mutationSeen = true
+            if (typeof init?.body === 'string') writeABodies.push(JSON.parse(init.body) as Record<string, any>)
+          } else if (method === 'settings/describe') {
+            if (mutationSeen) describeAfterMutation += 1
+            else describeBeforeMutation += 1
+          }
+          return await writeAFetch(input, init)
+        }
+        let writeA: Awaited<ReturnType<NativeClient['setSubagentModelSettings']>>
+        try {
+          writeA = await client.setSubagentModelSettings({
+            expected: settingsA.expected,
+            enabled: true,
+            allowedModels: [{ provider: 'c1-qualification', model: 'c1' }],
+          })
+        } finally {
+          globalThis.fetch = writeAFetch
+        }
+        expect(writeA.kind, resultSummary(writeA)).toBe('confirmed')
+        assert(writeA.kind === 'confirmed')
+        expect(writeAMutates, 'the two fields are one official mutate').toBe(1)
+        expect(describeBeforeMutation, 'the write never pre-reads a newer revision').toBe(0)
+        expect(describeAfterMutation, 'the ACK is confirmed by exactly one fresh describe').toBe(1)
+        const writeAArgs = writeABodies[0]?.payload?.args
+        expect(writeAArgs?.ns).toBe('subagent-model-selection-settings')
+        expect(writeAArgs?.expectedRevision).toBe(settingsA.revision)
+        expect(writeAArgs?.ops).toEqual([
+          { op: 'set', path: ['enabled'], value: true },
+          { op: 'set', path: ['allowedModels'], value: [{ provider: 'c1-qualification', model: 'c1' }] },
+        ])
+        expect(writeA.value.effective).toEqual({ enabled: true, allowedModels: [{ provider: 'c1-qualification', model: 'c1' }] })
+        expect(writeA.value.revision).toBeGreaterThanOrEqual(settingsA.revision)
+        expect(writeA.value.expected).not.toBe(settingsA.expected)
+
+        // B keeps the ORIGINAL revision: the Host CAS refuses it and the
+        // approved A value stays authoritative.
+        let conflictMutates = 0
+        let conflictDescribes = 0
+        const conflictFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          const method = methodOf(init)
+          if (method === 'settings/mutate') conflictMutates += 1
+          if (method === 'settings/describe') conflictDescribes += 1
+          return await conflictFetch(input, init)
+        }
+        let conflict: Awaited<ReturnType<NativeClient['setSubagentModelSettings']>>
+        try {
+          conflict = await client.setSubagentModelSettings({ expected: settingsB.expected, enabled: false, allowedModels: [] })
+        } finally {
+          globalThis.fetch = conflictFetch
+        }
+        expect(conflict).toMatchObject({ kind: 'rejected', code: 'settings/conflict' })
+        expect(conflictMutates, 'the stale write dispatches exactly once').toBe(1)
+        expect(conflictDescribes, 'a rejected conflict performs no readback').toBe(0)
+        const afterConflict = ok(await client.readSubagentModelSettings(), 'Settings read after conflict')
+        expect(afterConflict.effective).toEqual({ enabled: true, allowedModels: [{ provider: 'c1-qualification', model: 'c1' }] })
+
+        // Invalid input and a fabricated capture refuse before any mutate.
+        let invalidSettingsMutates = 0
+        const invalidSettingsFetch = globalThis.fetch
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'settings/mutate') invalidSettingsMutates += 1
+          return await invalidSettingsFetch(input, init)
+        }
+        try {
+          for (const invalid of [
+            { expected: settingsA.expected, enabled: true, allowedModels: [] },
+            { expected: settingsA.expected, enabled: false, allowedModels: [{ provider: 'c1', model: 'c1' }, { provider: 'c1', model: 'c1' }] },
+            { expected: settingsA.expected, enabled: 'yes', allowedModels: [] },
+          ]) {
+            await expect(client.setSubagentModelSettings(invalid as never)).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
+          }
+          const fabricated = await client.setSubagentModelSettings({
+            expected: {} as never,
+            enabled: false,
+            allowedModels: [],
+          })
+          expect(fabricated, resultSummary(fabricated)).toMatchObject({ kind: 'rejected', code: 'NATIVE_SETTINGS_EXPECTED_FOREIGN' })
+          expect(invalidSettingsMutates, 'invalid or fabricated input dispatches no mutate').toBe(0)
+        } finally {
+          globalThis.fetch = invalidSettingsFetch
+        }
+        pass('subagent-settings-cas', {
+          initialRevision: settingsA.revision,
+          confirmedRevision: writeA.value.revision,
+          effective: writeA.value.effective,
+          inherited: writeA.value.inherited,
+          mutateOps: writeAArgs?.ops,
+          conflictCode: conflict.kind === 'rejected' ? conflict.code : undefined,
+          conflictDispatches: conflictMutates,
+          invalidDispatches: invalidSettingsMutates,
+          oldParentNoPolicy: !oldEvents.some(event => event.type === 'subagent/model-selection-policy'),
+          oldTitle,
+        })
+
         const { sessionId, session, workspacePath } = await createSession(scene, client, 'child')
+
+        // S2: the existing parent was created under enabled A, so its durable
+        // policy is A; the delivery-controlled writes below never rewrite an
+        // existing Agent or Session policy.
+        const parentPolicy = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'subagent/model-selection-policy',
+          'new parent durable model-selection policy')
+        expect(parentPolicy.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
+        expect(durableEvents(scene, oldParent.sessionId).length,
+          'the old parent durable log stays readable').toBeGreaterThan(0)
+        expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
+          'the old parent policy must stay absent').toHaveLength(0)
+        {
+          // The official ACK is real; only the readback delivery is lost.
+          const freshBeforeUnverified = ok(await client.readSubagentModelSettings(), 'Settings capture before unverified readback')
+          let unverifiedMutates = 0
+          let unverifiedDescribes = 0
+          let mutationAcked = false
+          let readbackObserved = false
+          const unverifiedFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method === 'settings/mutate') {
+              unverifiedMutates += 1
+              const response = await unverifiedFetch(input, init)
+              const observed = await response.clone().json() as Record<string, any>
+              assert(observed.result?.ok === true)
+              mutationAcked = true
+              return response
+            }
+            if (method === 'settings/describe' && mutationAcked && !readbackObserved) {
+              unverifiedDescribes += 1
+              readbackObserved = true
+              // Observe the real Host descriptor, then drop only delivery.
+              const response = await unverifiedFetch(input, init)
+              await response.clone().json()
+              throw new Error('native PR3 controlled readback delivery loss')
+            }
+            return await unverifiedFetch(input, init)
+          }
+          let unverified: Awaited<ReturnType<NativeClient['setSubagentModelSettings']>>
+          try {
+            unverified = await client.setSubagentModelSettings({
+              expected: freshBeforeUnverified.expected,
+              enabled: false,
+              allowedModels: [{ provider: 'c1-qualification', model: 'c1' }],
+            })
+          } finally {
+            globalThis.fetch = unverifiedFetch
+          }
+          expect(unverified.kind, resultSummary(unverified)).toBe('accepted-unverified')
+          expect(unverifiedMutates).toBe(1)
+          expect(unverifiedDescribes).toBe(1)
+          expect(unverified).not.toHaveProperty('value')
+          const afterUnverified = ok(await client.readSubagentModelSettings(), 'independent read after unverified ACK')
+          expect(afterUnverified.effective).toEqual({ enabled: false, allowedModels: [{ provider: 'c1-qualification', model: 'c1' }] })
+
+          // The real success response is observed then dropped: the SDK stays
+          // unknown, dispatches once and performs no automatic readback.
+          const freshBeforeUnknown = ok(await client.readSubagentModelSettings(), 'Settings capture before lost ACK')
+          let unknownMutates = 0
+          let unknownDescribes = 0
+          let lostResponseObserved: Record<string, any> | undefined
+          const lostFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            const method = methodOf(init)
+            if (method === 'settings/mutate') {
+              unknownMutates += 1
+              const response = await lostFetch(input, init)
+              lostResponseObserved = await response.clone().json() as Record<string, any>
+              throw new Error('native PR3 controlled settings ACK loss')
+            }
+            if (method === 'settings/describe') unknownDescribes += 1
+            return await lostFetch(input, init)
+          }
+          let lost: Awaited<ReturnType<NativeClient['setSubagentModelSettings']>>
+          try {
+            lost = await client.setSubagentModelSettings({
+              expected: freshBeforeUnknown.expected,
+              enabled: false,
+              allowedModels: [],
+            })
+          } finally {
+            globalThis.fetch = lostFetch
+          }
+          expect(lost.kind, resultSummary(lost)).toBe('unknown')
+          expect(unknownMutates).toBe(1)
+          expect(unknownDescribes, 'a lost ACK is never converted by a readback').toBe(0)
+          expect(lostResponseObserved?.result?.ok, 'the lost response was a real official ACK').toBe(true)
+          const afterUnknown = ok(await client.readSubagentModelSettings(), 'independent read after lost ACK')
+          expect(afterUnknown.effective).toEqual({ enabled: false, allowedModels: [] })
+          pass('subagent-settings-delivery', {
+            acceptedUnverified: { kind: unverified.kind, mutates: unverifiedMutates, readbacks: unverifiedDescribes },
+            unknown: { kind: lost.kind, mutates: unknownMutates, describes: unknownDescribes, observedAck: lostResponseObserved?.result?.ok },
+            confirmedAfterUnverified: afterUnverified.effective,
+            confirmedAfterUnknown: afterUnknown.effective,
+          })
+        }
+
         const childPng = await sharp({
           create: { width: 3, height: 2, channels: 3, background: '#c04080' },
         }).png().toBuffer()
@@ -5703,6 +6295,31 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(child.kind === 'child')
         expect(child.id).not.toBe(sessionId)
         expect(child.parentId).toBe(sessionId)
+        // The discovered child inherits the exact parent policy A before its
+        // first model step; neither existing parent was rewritten by the later
+        // global setting changes.
+        const childPolicy = await scene.waitForSessionEvent(child.id, 0,
+          event => event.type === 'subagent/model-selection-policy',
+          'child inherited model-selection policy')
+        expect(childPolicy.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
+        const childFirstStep = await scene.waitForSessionEvent(child.id, 0,
+          event => event.type === 'step/start',
+          'child first model step')
+        expect(seqOf(childPolicy), 'the inherited policy initializes before the first model step').toBeLessThan(seqOf(childFirstStep))
+        const parentPolicyEvents = durableEvents(scene, sessionId).filter(event => event.type === 'subagent/model-selection-policy')
+        expect(parentPolicyEvents).toHaveLength(1)
+        expect(parentPolicyEvents[0]?.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
+        expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
+          'the old parent gained no policy from the later writes').toHaveLength(0)
+        pass('subagent-settings-consumer', {
+          parentSessionId: sessionId,
+          childSessionId: child.id,
+          parentPolicy: parentPolicyEvents[0]?.data,
+          childPolicy: childPolicy.data,
+          childPolicySeq: seqOf(childPolicy),
+          childFirstStepSeq: seqOf(childFirstStep),
+          oldParentPolicyAbsent: true,
+        })
         const call = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'subagent',
           'subagent tool/call')
@@ -5895,6 +6512,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await waitForPromptTerminal(scene, sessionId, parentPrompt.requestId, 'child parent prompt')
         const activeJobOpen = defined(await waitFor('last active subagent Job stream', () => mux?.opens().filter(open => open.endpoint === 'job/list').at(-1),
           open => open !== undefined), 'last active subagent Job stream')
+        // S3: save the final original-root capture before the reentrant close;
+        // no settings write happens after this point until the fresh root.
+        const finalSettings = ok(await client.readSubagentModelSettings(), 'final Settings snapshot before reentrant close')
+        expect(finalSettings.effective).toEqual({ enabled: false, allowedModels: [] })
         const callbacksAtClose = snapshots.length
         const closing = session.close()
         expect(session.close()).toBe(closing)
@@ -5981,6 +6602,24 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const freshStatus = ok(freshClient.status(), 'fresh root after child generation loss')
           expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
           expect(freshStatus.identity.instanceId).toBe(host.ready.localHost.instanceId)
+          // The old root capture is foreign to this fresh root even though the
+          // numeric revision is identical; zero mutate is dispatched.
+          const freshSettings = ok(await freshClient.readSubagentModelSettings(), 'fresh root Settings read')
+          expect(freshSettings.revision).toBe(finalSettings.revision)
+          let foreignMutates = 0
+          const foreignFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'settings/mutate') foreignMutates += 1
+            return await foreignFetch(input, init)
+          }
+          let foreign: Awaited<ReturnType<NativeClient['setSubagentModelSettings']>>
+          try {
+            foreign = await freshClient.setSubagentModelSettings({ expected: finalSettings.expected, enabled: false, allowedModels: [] })
+          } finally {
+            globalThis.fetch = foreignFetch
+          }
+          expect(foreign, resultSummary(foreign)).toMatchObject({ kind: 'rejected', code: 'NATIVE_SETTINGS_EXPECTED_FOREIGN' })
+          expect(foreignMutates, 'a foreign-root capture dispatches no mutate').toBe(0)
           const freshSession = ok(await freshClient.openSession(sessionId), 'fresh parent open after child generation loss')
           const freshSnapshots: Array<NativeResultLike<NativeSubagentSnapshot>> = []
           const offFresh = freshSession.observeSubagents(result => { freshSnapshots.push(result) })
@@ -6003,6 +6642,42 @@ test('qualifies the installed Native Client business and interaction paths', { t
           await waitFor('fresh child resource generation replaced', () => freshClient.status(),
             result => result?.kind === 'ok' && result.value.transport === 'connected'
               && result.value.generationId !== beforeFreshLoss.generationId)
+          // The old-generation capture stays stale; the new generation's own
+          // capture may write the same current value through the official CAS.
+          const afterGenerationSettings = ok(await freshClient.readSubagentModelSettings(), 'Settings read on replaced generation')
+          expect(afterGenerationSettings.revision).toBe(freshSettings.revision)
+          let staleMutates = 0
+          const staleFetch = globalThis.fetch
+          globalThis.fetch = async (input, init) => {
+            if (methodOf(init) === 'settings/mutate') staleMutates += 1
+            return await staleFetch(input, init)
+          }
+          let stale: Awaited<ReturnType<NativeClient['setSubagentModelSettings']>>
+          try {
+            stale = await freshClient.setSubagentModelSettings({ expected: freshSettings.expected, enabled: false, allowedModels: [] })
+          } finally {
+            globalThis.fetch = staleFetch
+          }
+          expect(stale, resultSummary(stale)).toMatchObject({ kind: 'stale', code: 'NATIVE_GENERATION_STALE' })
+          expect(staleMutates, 'an old-generation capture dispatches no mutate').toBe(0)
+          const sameValue = await freshClient.setSubagentModelSettings({
+            expected: afterGenerationSettings.expected,
+            enabled: false,
+            allowedModels: [],
+          })
+          expect(sameValue.kind, resultSummary(sameValue)).toBe('confirmed')
+          assert(sameValue.kind === 'confirmed')
+          expect(sameValue.value.effective).toEqual({ enabled: false, allowedModels: [] })
+          pass('subagent-settings-root-generation', {
+            oldRevision: finalSettings.revision,
+            freshRevision: freshSettings.revision,
+            foreignKind: foreign.kind,
+            foreignDispatches: foreignMutates,
+            staleKind: stale.kind,
+            staleDispatches: staleMutates,
+            sameValueKind: sameValue.kind,
+            sameValueRevision: sameValue.value.revision,
+          })
           const freshOldFetch = globalThis.fetch
           let staleImageDispatches = 0
           globalThis.fetch = async (input, init) => {
