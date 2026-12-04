@@ -259,7 +259,6 @@ export interface SessionBrowserReadOwnerOptions {
     intent: SessionRenameIntent,
     rawTitle: string,
     liveAdmission?: import('./session-archive-action.ts').SessionRenameLiveAdmission,
-    exactTitle?: import('./session-browser-presentation.ts').SessionBrowserRenameTitle,
     signal?: AbortSignal,
   ) => Promise<SessionRenameActionOutcome>
   /** The pre-editor backend admission. The read owner adds the accepted
@@ -381,10 +380,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       : { kind: 'known', value: snapshot.data.title }
   }
 
-  const sameRenameTitle = (left: SessionBrowserRenameTitle, right: SessionBrowserRenameTitle): boolean =>
-    left.kind === right.kind
-    && (left.kind === 'empty' || (right.kind === 'known' && left.value === right.value))
-
   /** The live origin of one admitted editor: the SAME panel/target row and the
    *  same accepted title/format/archive. This is synchronous and is re-run at
    *  every final dispatch cut; it is never a new target lookup. */
@@ -392,12 +387,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (witness.panel !== panel || !isActive(panel)) return false
     const row = renameRowOf(panel, witness.target)
     if (row === undefined || row.id !== witness.target.sessionId) return false
-    if (row.formatStatus !== witness.formatStatus || row.archive !== witness.archive) return false
-    // When the exact Inspector cut is still present it is part of the live
-    // proof; if the UI has legitimately cleared it, the final adapter still
-    // compares the original exact title with its acquired authority.
-    const exactNow = exactRenameTitleOf(panel, witness.target)
-    return exactNow === undefined || sameRenameTitle(exactNow, witness.title)
+    return row.formatStatus === witness.formatStatus && row.archive === witness.archive
   }
 
   const snapshotOf = (panel: ActiveRead): SessionBrowserReadSnapshot => ({
@@ -931,9 +921,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           if (projection === undefined) return row
           return {
             ...row,
-            ...(projection.titleKnown === true
-              ? { title: projection.title, titleKnown: true }
-              : projection.title === undefined ? {} : { title: projection.title }),
+            ...(projection.title === undefined ? {} : { title: projection.title }),
             ...(projection.preset === undefined ? {} : { preset: projection.preset }),
           }
         })
@@ -1084,7 +1072,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
    *  observation channel, so a status update never bumps the roster revision,
    *  restarts projections or re-runs a content search. */
   const rowMetadataSemanticsOf = (row: SessionBrowserRow): string => [
-    row.id, row.updatedAt, row.title ?? '', row.titleKnown === true ? '1' : '0', row.preset ?? '', row.presetKnown === true ? '1' : '0', row.cwd ?? '',
+    row.id, row.updatedAt, row.title ?? '', row.preset ?? '', row.presetKnown === true ? '1' : '0', row.cwd ?? '',
     row.formatStatus ?? '', row.parentSession ?? '', row.origin ?? '',
   ].join('\u0000')
 
@@ -1116,11 +1104,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       if (kept === undefined) return { ...row }
       return {
         ...row,
-        ...(row.title === undefined && kept.title !== undefined && row.titleKnown !== true
-          ? { title: kept.title, ...(kept.titleKnown === true ? { titleKnown: true } : {}) }
-          : {}),
-        ...(row.titleKnown === true ? { titleKnown: true } : {}),
-        ...(row.titleKnown !== true && row.title === undefined && kept.titleKnown === true ? { titleKnown: true } : {}),
+        ...(row.title === undefined && kept.title !== undefined ? { title: kept.title } : {}),
         // A raw row with a READABLE preset projection is authoritative even when
         // it omits the value (a known "none"); only an unmeasured row inherits
         // the accepted enrichment.
@@ -1683,7 +1667,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
                 intent,
                 rawTitle,
                 liveAdmission,
-                witness.title,
                 panel.controller.signal,
               )
               if (outcome.kind === 'renamed'

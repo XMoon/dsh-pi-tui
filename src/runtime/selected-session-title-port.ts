@@ -28,10 +28,6 @@ export interface SelectedSessionTitleRequest {
    *  backend calls it synchronously at the final pre-dispatch cut, after any
    *  asynchronous binding/ready work. False means zero write. */
   readonly canDispatch?: () => boolean
-  /** The exact raw title proved at the original selected cut. The backend
-   *  compares it with the exact authority at its final sink cut; a changed or
-   *  unknown title means stale, not a write. `null` is a proved empty title. */
-  readonly expectedTitle?: string | null
 }
 
 /**
@@ -99,7 +95,6 @@ export interface SelectedSessionTitlePort {
     title: string,
     authority: SelectedSessionTitleAuthority,
     canDispatch?: () => boolean,
-    expectedTitle?: string | null,
   ): Promise<SelectedSessionTitleOutcome>
 
   /** A non-current selected target. The backend re-proves the ORIGINAL

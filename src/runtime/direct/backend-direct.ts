@@ -187,19 +187,11 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
   // stat/observeSession primitives). The facts adapter stays free of new Host
   // service coupling.
   const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections)
-  const readExactTitle = (agent: import('./selected-session-title-direct.ts').DirectSelectedTitleAgentLike) => {
-    // Reuse the ONE existing Direct exact reader (the same owner the selected
-    // Inspector consumes); do not add a second Host coupling here.
-    const values = sessionReader.inspectorSnapshot(agent.session, ['title'])?.values
-    if (values === undefined || !Object.prototype.hasOwnProperty.call(values, 'title')) return undefined
-    return values.title === null || typeof values.title === 'string' ? { title: values.title } : undefined
-  }
   const selectedSessionTitle = new DirectSelectedSessionTitle({
     titles: directSessionTitleService(deps.ctx),
     borrowedAgentFor: deps.borrowedAgentFor,
     liveAgentFor: sessionId => deps.liveResolvers.agentOf(sessionId as never) as import('./selected-session-title-direct.ts').DirectSelectedTitleAgentLike | undefined,
     liveSessionFor: sessionId => deps.liveResolvers.sessionOf(sessionId as never) as { readonly id: string } | undefined,
-    exactTitleFor: readExactTitle,
     archiveEligibility: deps.archiveEligibility ?? (() => 'unknown'),
   })
   const sessionMarkdown = new DirectSessionMarkdown(deps.ctx)

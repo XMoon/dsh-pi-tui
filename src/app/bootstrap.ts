@@ -3405,8 +3405,6 @@ export function applyRunnerWithRuntime(
       intent: SessionRenameStoredIntent,
       title: string,
       liveAdmission?: import('./command/session-archive-action.ts').SessionRenameLiveAdmission,
-      expectedTitle?: string | null,
-      signal?: AbortSignal,
     ) => {
       if (selectedSessionTitle === undefined) {
         return { kind: 'unavailable' as const, message: 'Selected Session rename is unavailable' }
@@ -3425,7 +3423,7 @@ export function applyRunnerWithRuntime(
       if (scope === undefined) return { kind: 'stale' as const }
       try {
         return await sessionRuntime.withWriter(scope, () =>
-          selectedSessionTitle.renameCurrent(sessionId, title, authority.backend!, liveAdmission, expectedTitle))
+          selectedSessionTitle.renameCurrent(sessionId, title, authority.backend!, liveAdmission))
       } catch (error) {
         if (error instanceof SessionScopeSupersededError || error instanceof SessionArchivedAdmissionError) {
           return { kind: 'stale' as const }

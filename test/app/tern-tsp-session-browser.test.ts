@@ -164,16 +164,12 @@ const detailTextRuns = (pane: TspPane): string[] => layerNodes(pane, BROWSER)
     return String(node.p.text ?? '')
   })
   .filter((text) => text !== '')
-type TestRow = SessionSummary & { readonly titleKnown?: boolean }
-const row = (id: string, overrides: Partial<TestRow> = {}): TestRow => ({
+const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
   id,
   updatedAt: 100,
   createdAt: 10,
   cwd: '/workspace/project',
   live: false,
-  // A fixture title is an explicit known title unless the case marks it
-  // unknown; production rows receive the same fact from projectionBatch.
-  ...(overrides.title !== undefined && overrides.titleKnown === undefined ? { titleKnown: true } : {}),
   ...overrides,
 })
 

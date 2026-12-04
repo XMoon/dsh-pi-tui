@@ -168,8 +168,6 @@ export interface SessionArchiveActionDeps {
     intent: SessionRenameStoredIntent,
     title: string,
     liveAdmission?: SessionRenameLiveAdmission,
-    expectedTitle?: string | null,
-    signal?: AbortSignal,
   ) => Promise<SelectedSessionTitleOutcome>
   readonly diag: Diag
 }
@@ -327,7 +325,6 @@ export class SessionArchiveActionOwner {
     intent: SessionRenameIntent,
     rawTitle: string,
     liveAdmission?: SessionRenameLiveAdmission,
-    exactTitle?: import('./session-browser-presentation.ts').SessionBrowserRenameTitle,
     signal?: AbortSignal,
   ): Promise<SessionRenameActionOutcome> {
     const witness = this.intents.get(intent)
@@ -355,20 +352,15 @@ export class SessionArchiveActionOwner {
     // Re-check the live original gesture immediately before entering the one
     // write admission. The backend repeats this check at its actual sink cut.
     if (liveAdmission !== undefined && !liveAdmission()) return { kind: 'stale' }
-    // The selected route has no write without the original exact title proof;
-    // a missing witness is a fail-closed stale, not an unverified success.
-    if (exactTitle === undefined) return { kind: 'stale' }
     this.inFlight.add(target.sessionId)
-    const expectedTitle = exactTitle.kind === 'empty' ? null : exactTitle.value
     try {
       const outcome = witness.current
-        ? await currentRename(witness, rawTitle, liveAdmission, expectedTitle, signal)
+        ? await currentRename(witness, rawTitle, liveAdmission)
         : await selected.renameNonCurrent({
           sessionId: target.sessionId,
           title: rawTitle,
           ...(target.formatStatus === undefined ? {} : { formatStatus: target.formatStatus }),
           ...(liveAdmission === undefined ? {} : { canDispatch: liveAdmission }),
-          ...(expectedTitle === undefined ? {} : { expectedTitle }),
           ...(signal === undefined ? {} : { signal }),
         }, witness.authority)
       return this.settleRename(outcome)

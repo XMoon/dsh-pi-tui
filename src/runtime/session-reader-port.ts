@@ -73,19 +73,14 @@ export interface SessionContentSearchPage {
 }
 
 /** The combined projection enrichment for one session row: the DSH `title`
- * and `agentPreset` projection values. An absent value means "not available
- * from this source for this row" — the caller keeps the short-id / preset-less
- * presentation. `titleKnown === true` is the separate proof that the source
- * settled the title outcome: a real string is a known title, while absent with
- * `titleKnown` is the official null/empty "no title yet". A missing
- * `titleKnown` is UNKNOWN (a cache miss/failed read), never an empty title. */
+ * and `agentPreset` projection values. An absent field means "not available
+ * from the projection for this row" (corrupt log, unusable identity) — the
+ * caller keeps the short-id / preset-less presentation. `title` is absent
+ * both when the session has no title and when the read failed; the official
+ * projection's `null` ("no title yet") normalizes to absent here. */
 export interface SessionProjectionSummary {
   readonly title?: string
   readonly preset?: string
-  /** True only when the official projection source proved this row's title
-   *  outcome (a real string, an official null/empty title, or an explicit
-   *  cached absence). Absent means the title remains UNKNOWN, never "empty". */
-  readonly titleKnown?: boolean
 }
 
 /** The arrival lifecycle of one observable roster snapshot. `loading` is "no

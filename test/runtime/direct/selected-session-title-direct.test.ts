@@ -25,7 +25,6 @@ function harness(options: {
     borrowedAgentFor: id => agents.get(id),
     liveAgentFor: id => agents.get(id),
     liveSessionFor: id => agents.get(id)?.session,
-    exactTitleFor: () => ({ title: null }),
     archiveEligibility: options.archive ?? (() => 'current'),
   })
   return { adapter, agents, calls, title }
@@ -105,7 +104,6 @@ test('Direct typed title-invalid is a refusal; another post-dispatch throw is in
     borrowedAgentFor: () => a,
     liveAgentFor: () => a,
     liveSessionFor: () => a.session,
-    exactTitleFor: () => ({ title: null }),
     archiveEligibility: () => 'current',
   })
   assert.deepEqual(absent.admitCurrent('a'),

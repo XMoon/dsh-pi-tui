@@ -27,9 +27,6 @@ export type SessionBrowserArchiveFact = 'current' | 'archived' | 'unknown'
 
 export type SessionBrowserRow = SessionSummary & {
   readonly title?: string
-  /** True only when the accepted projection proved the title outcome; absent
-   *  means unknown and must never open an empty editable title. */
-  readonly titleKnown?: boolean
   readonly workspace?: SessionBrowserWorkspaceMetadata
   /** The row's archive posture from the SAME accepted Workspace snapshot. */
   readonly archive?: SessionBrowserArchiveFact

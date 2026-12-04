@@ -363,8 +363,8 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     sessionWorkspaceFacts: facts,
     workspaceArchive,
     onRenameAdmission: target => action.renameAdmission(target),
-    onRenameSession: (intent, rawTitle, liveAdmission, exactTitle, signal) =>
-      action.rename(intent, rawTitle, liveAdmission, exactTitle, signal),
+    onRenameSession: (intent, rawTitle, liveAdmission, signal) =>
+      action.rename(intent, rawTitle, liveAdmission, signal),
   })
   t.after(() => owner.dispose())
   const ownerHandle = owner.open()

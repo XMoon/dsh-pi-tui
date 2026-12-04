@@ -359,31 +359,22 @@ export class RemoteSessionReader implements SessionReader {
       if (listed === undefined) continue
 
       let title = stringProjection(projectionValue(listed.projectionValues, 'title'))
-      let titleKnown = listed.projectionValues !== undefined
-        && Object.prototype.hasOwnProperty.call(listed.projectionValues, 'title')
       let preset = stringProjection(projectionValue(listed.projectionValues, 'agentPreset'))
       if (title === undefined || preset === undefined) {
         const binding = this.sessions.binding(row.id)
         if (binding !== undefined) {
           if (title === undefined) {
-            const rawTitle = binding.session.projections.faceOf('title').getSnapshot()
-            if (typeof rawTitle === 'string') {
-              title = rawTitle
-              titleKnown = true
-            } else if (rawTitle === null) {
-              titleKnown = true
-            }
+            title = stringProjection(binding.session.projections.faceOf('title').getSnapshot())
           }
           if (preset === undefined) {
             preset = stringProjection(binding.session.projections.faceOf('agentPreset').getSnapshot())
           }
         }
       }
-      if (title !== undefined || preset !== undefined || titleKnown) {
+      if (title !== undefined || preset !== undefined) {
         result.set(row.id, {
           ...(title === undefined ? {} : { title }),
           ...(preset === undefined ? {} : { preset }),
-          ...(titleKnown ? { titleKnown: true } : {}),
         })
       }
     }

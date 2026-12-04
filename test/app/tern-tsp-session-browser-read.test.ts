@@ -24,13 +24,12 @@ import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 
 const DIAG = () => createDiag({ stderrLevel: 'off' })
-const row = (id: string, overrides: Partial<SessionSummary & { titleKnown?: boolean }> = {}): SessionSummary & { titleKnown?: boolean } => ({
+const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
   id,
   updatedAt: 100,
   createdAt: 10,
   cwd: '/workspace/project',
   live: false,
-  ...(overrides.title !== undefined && overrides.titleKnown === undefined ? { titleKnown: true } : {}),
   ...overrides,
 })
 
@@ -1438,7 +1437,7 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
       return [row('session-current', { title: 'old title' }), row('session-other', { title: 'sibling' })]
     },
     projectionBatch: async rows => new Map(rows.map(entry => [entry.id, {
-      ...(entry.title === undefined ? {} : { title: entry.title, titleKnown: true }),
+      ...(entry.title === undefined ? {} : { title: entry.title }),
     }])),
   })
   const probe = new PresentationProbe()
@@ -1549,7 +1548,7 @@ test('Rename admission refuses an unknown title and never creates an editable wi
 
 test('a display-only title fallback is visible but never becomes an editable title witness', async (t) => {
   const read = reader({
-    list: async () => [row('session-display-title', { title: 'cached display title', titleKnown: false })],
+    list: async () => [row('session-display-title', { title: 'cached display title' })],
     projectionBatch: async () => new Map(),
   })
   const probe = new PresentationProbe()
@@ -1572,13 +1571,12 @@ test('a display-only title fallback is visible but never becomes an editable tit
   assert.equal(renameCalls, 0)
 })
 
-test('Rename uses a proved empty title, and a later title/roster change makes the original intent stale', async (t) => {
-  let rows = [row('session-empty', { titleKnown: true })]
+test('Rename uses a proved empty exact title and a removed target makes the original intent stale', async (t) => {
+  let rows = [row('session-empty')]
   let renameCalls = 0
   const read = reader({
     list: async () => rows,
     projectionBatch: async entries => new Map(entries.map(entry => [entry.id, {
-      ...((entry as SessionSummary & { titleKnown?: boolean }).titleKnown === true ? { titleKnown: true } : {}),
       ...(entry.title === undefined ? {} : { title: entry.title }),
     }])),
   })
@@ -1594,8 +1592,8 @@ test('Rename uses a proved empty title, and a later title/roster change makes th
   })
   t.after(() => { owner.dispose(); diag.dispose() })
   owner.open()
-  await waitUntil('the proved-empty row is accepted', () => probe.latest()?.rows.some(entry =>
-    entry.id === 'session-empty' && entry.titleKnown === true) === true)
+  await waitUntil('the empty-title row is accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-empty') === true)
   await selectExact(probe, 'session-empty')
   const admission = probe.requests[0]!.onRenameAdmission!({
     sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
@@ -1603,17 +1601,6 @@ test('Rename uses a proved empty title, and a later title/roster change makes th
   assert.equal(admission.kind, 'editable')
   if (admission.kind !== 'editable') assert.fail('empty title admission')
   assert.deepEqual(admission.title, { kind: 'empty' })
-
-  rows = [row('session-empty', { title: 'late title' })]
-  exactTitle = 'late title'
-  probe.requests[0]!.onInspectorSelection?.(undefined)
-  probe.requests[0]!.onInspectorSelection?.({ sessionId: 'session-empty', origin: 'browse' })
-  owner.refresh()
-  await waitUntil('the late exact title is accepted', () =>
-    probe.latest()?.inspector?.state === 'ready'
-    && (probe.latest()?.inspector as { data?: { title?: string } } | undefined)?.data?.title === 'late title')
-  assert.deepEqual(await probe.requests[0]!.onRenameSession!(admission.intent, 'new'), { kind: 'stale' })
-  assert.equal(renameCalls, 0, 'the changed title never reaches the title write')
 
   const fresh = probe.requests[0]!.onRenameAdmission!({
     sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
