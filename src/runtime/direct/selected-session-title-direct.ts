@@ -14,6 +14,7 @@
 import type {
   SelectedSessionTitleAdmission,
   SelectedSessionTitleAdmissionRequest,
+  SelectedSessionTitleAuthority,
   SelectedSessionTitleOutcome,
   SelectedSessionTitlePort,
   SelectedSessionTitleRequest,
@@ -50,6 +51,24 @@ export interface DirectSelectedSessionTitleDeps {
   readonly archiveEligibility: (sessionId: string) => 'current' | 'archived' | 'unknown'
 }
 
+interface DirectAuthority extends SelectedSessionTitleAuthority {
+  readonly kind: 'current' | 'non-current'
+  readonly agent: DirectSelectedTitleAgentLike
+  readonly session: { readonly id: string }
+}
+
+function directAuthorityOf(
+  authority: SelectedSessionTitleAuthority | undefined,
+  sessionId: string,
+  kind: 'current' | 'non-current',
+): DirectAuthority | undefined {
+  if (authority === undefined || authority.sessionId !== sessionId || authority.kind !== kind) return undefined
+  const candidate = authority as Partial<DirectAuthority>
+  if (candidate.agent === undefined || candidate.session === undefined) return undefined
+  if (candidate.agent.session.id !== sessionId || candidate.session.id !== sessionId) return undefined
+  return candidate as DirectAuthority
+}
+
 function isTitleInvalid(error: unknown): boolean {
   try {
     return error instanceof Error && error.name === 'SessionTitleInvalidError'
@@ -65,42 +84,75 @@ export class DirectSelectedSessionTitle implements SelectedSessionTitlePort {
     this.deps = deps
   }
 
+  private admissionOf(sessionId: string, kind: 'current' | 'non-current'): SelectedSessionTitleAdmission {
+    const agent = this.deps.borrowedAgentFor(sessionId)
+    if (agent === undefined) {
+      return kind === 'current'
+        ? { kind: 'unavailable', message: DIRECT_TITLE_UNAVAILABLE_NOTICE }
+        : { kind: 'open-required', message: DIRECT_OPEN_REQUIRED_NOTICE }
+    }
+    if (this.deps.liveAgentFor(sessionId) !== agent
+      || this.deps.liveSessionFor(sessionId) !== agent.session) {
+      return { kind: 'unavailable', message: DIRECT_TITLE_UNAVAILABLE_NOTICE }
+    }
+    const archive = this.deps.archiveEligibility(sessionId)
+    if (archive !== 'current') {
+      return { kind: 'unavailable', message: archive === 'archived' ? 'Archived sessions cannot be renamed' : 'Session archive state is unavailable' }
+    }
+    if (this.deps.titles === undefined) {
+      return { kind: 'unavailable', message: 'Renaming is unavailable: this deployment mounts no session-title service' }
+    }
+    const authority: DirectAuthority = { kind, sessionId, agent, session: agent.session }
+    return { kind: 'editable', authority }
+  }
+
+  admitCurrent(sessionId: string): SelectedSessionTitleAdmission {
+    return this.admissionOf(sessionId, 'current')
+  }
+
   admitNonCurrent(request: SelectedSessionTitleAdmissionRequest): SelectedSessionTitleAdmission {
-    if (this.deps.borrowedAgentFor(request.sessionId) !== undefined) return { kind: 'editable' }
+    if (this.deps.borrowedAgentFor(request.sessionId) !== undefined) {
+      return this.admissionOf(request.sessionId, 'non-current')
+    }
     if (request.formatStatus === 'migration-required') {
       return { kind: 'unavailable', message: DIRECT_TITLE_MIGRATION_NOTICE }
     }
     return { kind: 'open-required', message: DIRECT_OPEN_REQUIRED_NOTICE }
   }
 
-  async renameCurrent(sessionId: string, title: string): Promise<SelectedSessionTitleOutcome> {
-    return this.renameExact(sessionId, title)
+  async renameCurrent(
+    sessionId: string,
+    title: string,
+    authority: SelectedSessionTitleAuthority,
+  ): Promise<SelectedSessionTitleOutcome> {
+    const original = directAuthorityOf(authority, sessionId, 'current')
+    if (original === undefined) return { kind: 'stale' }
+    return this.renameExact(sessionId, title, original)
   }
 
-  async renameNonCurrent(request: SelectedSessionTitleRequest): Promise<SelectedSessionTitleOutcome> {
+  async renameNonCurrent(
+    request: SelectedSessionTitleRequest,
+    authority: SelectedSessionTitleAuthority,
+  ): Promise<SelectedSessionTitleOutcome> {
     if (request.signal?.aborted === true) return { kind: 'stale' }
-    const agent = this.deps.borrowedAgentFor(request.sessionId)
-    if (agent === undefined) {
-      // No exact app-owned current/parked owner: never fall back to an
-      // arbitrary registered Agent or to a cold acquisition.
-      if (request.formatStatus === 'migration-required') {
-        return { kind: 'refused', code: 'session/migration-required', message: DIRECT_TITLE_MIGRATION_NOTICE }
-      }
-      return { kind: 'open-required', message: DIRECT_OPEN_REQUIRED_NOTICE }
-    }
-    return this.renameExact(request.sessionId, request.title, agent)
+    const original = directAuthorityOf(authority, request.sessionId, 'non-current')
+    if (original === undefined) return { kind: 'stale' }
+    // The original exact parked/current pool membership must still be the same
+    // object. A same-id re-registration is a replacement, never this intent.
+    if (this.deps.borrowedAgentFor(request.sessionId) !== original.agent) return { kind: 'stale' }
+    return this.renameExact(request.sessionId, request.title, original)
   }
 
   private async renameExact(
     sessionId: string,
     title: string,
-    borrowed?: DirectSelectedTitleAgentLike,
+    authority: DirectAuthority,
   ): Promise<SelectedSessionTitleOutcome> {
-    const agent = borrowed ?? this.deps.borrowedAgentFor(sessionId)
-    if (agent === undefined) return { kind: 'open-required', message: DIRECT_OPEN_REQUIRED_NOTICE }
+    const agent = authority.agent
     // Re-prove the exact object identity and liveness in this synchronous cut.
     if (this.deps.liveAgentFor(sessionId) !== agent) return { kind: 'stale' }
     if (this.deps.liveSessionFor(sessionId) !== agent.session) return { kind: 'stale' }
+    if (this.deps.borrowedAgentFor(sessionId) !== agent) return { kind: 'stale' }
     const archive = this.deps.archiveEligibility(sessionId)
     if (archive === 'archived') {
       return { kind: 'refused', code: 'session/archived', message: 'Archived sessions cannot be renamed' }

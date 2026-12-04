@@ -19,6 +19,8 @@ import {
   type SessionBrowserListState,
   type SessionBrowserPanelHandle,
   type SessionBrowserReadSnapshot,
+  type SessionBrowserRenameAdmission,
+  type SessionBrowserRenameTitle,
   type SessionBrowserResumeIntent,
   type SessionBrowserRow,
   type SessionBrowserSearchResult,
@@ -43,6 +45,12 @@ import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../
 import type { SessionScope } from '../session/scope.ts'
 import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
 import type { SessionBrowserViewOwner } from './session-browser-view-owner.ts'
+import {
+  SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE,
+  type SessionRenameActionOutcome,
+  type SessionRenameIntent,
+  type SessionRenameTarget,
+} from './session-archive-action.ts'
 
 const FIRST_PROJECTION_BATCH = 20
 const PROJECTION_BATCH_SIZE = 50
@@ -244,15 +252,17 @@ export interface SessionBrowserReadOwnerOptions {
   /** SB-4A: the SAME root action owner's pin/unpin verbs, forwarded verbatim. */
   readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
-  /** SB-4B: the ONE selected Rename owner. The read owner only forwards it and
+  /** SB-4B: the ONE selected Rename owner. The read owner binds the original
+   *  panel/corpus/title witness before forwarding the SAME intent and
    *  schedules the coalesced post-write refresh; it never dispatches. */
   readonly onRenameSession?: (
-    target: import('./session-archive-action.ts').SessionRenameTarget,
+    intent: SessionRenameIntent,
     rawTitle: string,
-  ) => Promise<import('./session-archive-action.ts').SessionRenameActionOutcome>
-  /** The pre-editor admission; the read owner only forwards it. */
+  ) => Promise<SessionRenameActionOutcome>
+  /** The pre-editor backend admission. The read owner adds the accepted
+   *  title/roster/Search witness around its editable outcome. */
   readonly onRenameAdmission?: (
-    target: import('./session-archive-action.ts').SessionRenameTarget,
+    target: SessionRenameTarget,
   ) => import('./session-archive-action.ts').SessionRenameAdmissionOutcome
   /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
@@ -272,10 +282,23 @@ export interface SessionBrowserReadOwnerOptions {
   ) => void
 }
 
+interface RenameReadWitness {
+  readonly panel: ActiveRead
+  readonly target: SessionRenameTarget
+  readonly listRevision: number
+  readonly query: string
+  readonly title: SessionBrowserRenameTitle
+  readonly formatStatus: SessionRenameTarget['formatStatus']
+  readonly archive: SessionBrowserRow['archive']
+}
+
 /** Build one read owner. It owns every list, projection and search generation for its panel. */
 export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOptions): SessionBrowserReadOwner {
   let active: ActiveRead | undefined
   let disposed = false
+  /** Original edit intents of this owner. Weak keys mean a closed editor and
+   *  its intent leave no retained authority; no token/epoch registry. */
+  const renameWitnesses = new WeakMap<SessionRenameIntent, RenameReadWitness>()
   /** The ONE physical selected-Session Inspector read of this owner. It is
    *  released only when the actual promise settles, so a retire/reopen never
    *  treats an aborted-but-pending read as free capacity. */
@@ -328,6 +351,25 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       ...(panel.workspaceError === undefined ? {} : { error: panel.workspaceError }),
     }
   }
+
+  const renameRowOf = (panel: ActiveRead, target: SessionRenameTarget): SessionBrowserRow | undefined => {
+    const search = panel.searchResults.find(result => result.row.id === target.sessionId)?.row
+    const roster = panel.rows.find(row => row.id === target.sessionId)
+    if (target.origin === 'search-results') return search
+    if (target.origin === 'list') return roster
+    return roster ?? search
+  }
+
+  const renameTitleOf = (row: SessionBrowserRow | undefined): SessionBrowserRenameTitle | undefined => {
+    if (row === undefined) return undefined
+    if (row.title !== undefined && row.title !== '') return { kind: 'known', value: row.title }
+    if (row.titleKnown === true) return { kind: 'empty' }
+    return undefined
+  }
+
+  const sameRenameTitle = (left: SessionBrowserRenameTitle, right: SessionBrowserRenameTitle): boolean =>
+    left.kind === right.kind
+    && (left.kind === 'empty' || (right.kind === 'known' && left.value === right.value))
 
   const snapshotOf = (panel: ActiveRead): SessionBrowserReadSnapshot => ({
     listState: panel.listState,
@@ -860,7 +902,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           if (projection === undefined) return row
           return {
             ...row,
-            ...(projection.title === undefined ? {} : { title: projection.title }),
+            ...(projection.titleKnown === true
+              ? { title: projection.title, titleKnown: true }
+              : projection.title === undefined ? {} : { title: projection.title }),
             ...(projection.preset === undefined ? {} : { preset: projection.preset }),
           }
         })
@@ -1011,7 +1055,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
    *  observation channel, so a status update never bumps the roster revision,
    *  restarts projections or re-runs a content search. */
   const rowMetadataSemanticsOf = (row: SessionBrowserRow): string => [
-    row.id, row.updatedAt, row.title ?? '', row.preset ?? '', row.presetKnown === true ? '1' : '0', row.cwd ?? '',
+    row.id, row.updatedAt, row.title ?? '', row.titleKnown === true ? '1' : '0', row.preset ?? '', row.presetKnown === true ? '1' : '0', row.cwd ?? '',
     row.formatStatus ?? '', row.parentSession ?? '', row.origin ?? '',
   ].join('\u0000')
 
@@ -1043,7 +1087,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       if (kept === undefined) return { ...row }
       return {
         ...row,
-        ...(row.title === undefined && kept.title !== undefined ? { title: kept.title } : {}),
+        ...(row.title === undefined && kept.title !== undefined && row.titleKnown !== true
+          ? { title: kept.title, ...(kept.titleKnown === true ? { titleKnown: true } : {}) }
+          : {}),
+        ...(row.titleKnown === true ? { titleKnown: true } : {}),
+        ...(row.titleKnown !== true && row.title === undefined && kept.titleKnown === true ? { titleKnown: true } : {}),
         // A raw row with a READABLE preset projection is authoritative even when
         // it omits the value (a known "none"); only an unmeasured row inherits
         // the accepted enrichment.
@@ -1562,10 +1610,40 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
           ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
           ...(options.onPinSession === undefined ? {} : { onPinSession: options.onPinSession }),
-          ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
+          ...(options.onRenameAdmission === undefined ? {} : {
+            onRenameAdmission: (target: SessionRenameTarget): SessionBrowserRenameAdmission => {
+              if (!isActive(panel)) return { kind: 'stale' }
+              const admission = options.onRenameAdmission!(target)
+              if (admission.kind !== 'editable') return admission
+              const row = renameRowOf(panel, target)
+              if (row === undefined) return { kind: 'stale' }
+              const title = renameTitleOf(row)
+              if (title === undefined) {
+                return { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE }
+              }
+              renameWitnesses.set(admission.intent, {
+                panel,
+                target,
+                listRevision: panel.listRevision,
+                query: panel.query,
+                title,
+                formatStatus: row.formatStatus,
+                archive: row.archive,
+              })
+              return { kind: 'editable', intent: admission.intent, title }
+            },
+          }),
           ...(options.onRenameSession === undefined ? {} : {
-            onRenameSession: async (target, rawTitle) => {
-              const outcome = await options.onRenameSession!(target, rawTitle)
+            onRenameSession: async (intent: SessionRenameIntent, rawTitle: string): Promise<SessionRenameActionOutcome> => {
+              const witness = renameWitnesses.get(intent)
+              if (witness === undefined || witness.panel !== panel || !isActive(panel)) return { kind: 'stale' }
+              if (panel.listRevision !== witness.listRevision || panel.query !== witness.query) return { kind: 'stale' }
+              const row = renameRowOf(panel, witness.target)
+              if (row === undefined || row.id !== witness.target.sessionId) return { kind: 'stale' }
+              if (row.formatStatus !== witness.formatStatus || row.archive !== witness.archive) return { kind: 'stale' }
+              const title = renameTitleOf(row)
+              if (title === undefined || !sameRenameTitle(title, witness.title)) return { kind: 'stale' }
+              const outcome = await options.onRenameSession!(intent, rawTitle)
               if (outcome.kind === 'renamed'
                 || outcome.kind === 'indeterminate'
                 || outcome.kind === 'committed-with-cleanup-issue') {

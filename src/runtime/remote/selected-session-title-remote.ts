@@ -13,10 +13,13 @@
 import type {
   SelectedSessionTitleAdmission,
   SelectedSessionTitleAdmissionRequest,
+  SelectedSessionTitleAuthority,
+  SelectedSessionTitleFormat,
   SelectedSessionTitleOutcome,
   SelectedSessionTitlePort,
   SelectedSessionTitleRequest,
 } from '../selected-session-title-port.ts'
+import { SESSION_WRITER_HELD_GUIDANCE } from './write-failure.ts'
 import { pinExistingGeneration } from './session-reference.ts'
 
 interface RemoteTitleResult {
@@ -72,6 +75,35 @@ function sameGeneration(left: unknown, right: unknown): boolean {
   return Object.is(left, right)
 }
 
+interface RemoteAuthority extends SelectedSessionTitleAuthority {
+  readonly kind: 'current' | 'non-current'
+  readonly generation: unknown
+  readonly binding: RemoteTitleBindingLike | undefined
+  readonly formatStatus: SelectedSessionTitleFormat | undefined
+}
+
+function remoteAuthorityOf(
+  authority: SelectedSessionTitleAuthority,
+  sessionId: string,
+  kind: 'current' | 'non-current',
+): RemoteAuthority | undefined {
+  if (authority.sessionId !== sessionId || authority.kind !== kind) return undefined
+  const candidate = authority as Partial<RemoteAuthority>
+  if (!Object.prototype.hasOwnProperty.call(candidate, 'generation')) return undefined
+  if (!Object.prototype.hasOwnProperty.call(candidate, 'binding')) return undefined
+  return candidate as RemoteAuthority
+}
+
+function remoteAuthority(
+  kind: 'current' | 'non-current',
+  sessionId: string,
+  generation: unknown,
+  binding: RemoteTitleBindingLike | undefined,
+  formatStatus: SelectedSessionTitleFormat | undefined,
+): RemoteAuthority {
+  return { kind, sessionId, generation, binding, formatStatus }
+}
+
 export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
   private readonly deps: RemoteSelectedSessionTitleDeps
 
@@ -79,34 +111,71 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
     this.deps = deps
   }
 
+  admitCurrent(sessionId: string): SelectedSessionTitleAdmission {
+    const generation = this.deps.generation.getSnapshot()
+    const binding = this.deps.sessions.binding(sessionId)
+    if (binding === undefined) {
+      return { kind: 'unavailable', message: 'the current Session has no retained binding' }
+    }
+    if (binding.session.getSnapshot().openState !== 'open') {
+      return { kind: 'unavailable', message: 'the current Session history is not open' }
+    }
+    if (this.deps.archiveEligibility(sessionId) !== 'current') {
+      return { kind: 'unavailable', message: 'Session archive state is unavailable' }
+    }
+    return { kind: 'editable', authority: remoteAuthority('current', sessionId, generation, binding, 'current') }
+  }
+
   admitNonCurrent(request: SelectedSessionTitleAdmissionRequest): SelectedSessionTitleAdmission {
     const format = this.deps.sessions.list.getSnapshot().byId[request.sessionId]?.formatStatus
-    if (format === 'migration-required') {
+    const formatStatus: SelectedSessionTitleFormat | undefined = format === 'current' || format === 'migration-required'
+      ? format
+      : undefined
+    if (formatStatus === 'migration-required') {
       return { kind: 'unavailable', message: 'Open this session to complete migration before renaming' }
     }
     if (this.deps.archiveEligibility(request.sessionId) !== 'current') {
       return { kind: 'unavailable', message: 'Session archive state is unavailable' }
     }
     const existing = this.deps.sessions.binding(request.sessionId)
-    if (format === undefined && existing?.session.getSnapshot().openState !== 'open') {
+    const existingOpen = existing?.session.getSnapshot().openState === 'open'
+    if (formatStatus === undefined && !existingOpen) {
       return { kind: 'unavailable', message: 'Session format state is unknown' }
     }
-    return { kind: 'editable' }
+    return {
+      kind: 'editable',
+      authority: remoteAuthority('non-current', request.sessionId, this.deps.generation.getSnapshot(), existing, formatStatus),
+    }
   }
 
-  async renameCurrent(sessionId: string, title: string): Promise<SelectedSessionTitleOutcome> {
+  async renameCurrent(
+    sessionId: string,
+    title: string,
+    authority: SelectedSessionTitleAuthority,
+  ): Promise<SelectedSessionTitleOutcome> {
+    const original = remoteAuthorityOf(authority, sessionId, 'current')
+    if (original === undefined) return { kind: 'stale' }
     const generationBefore = this.deps.generation.getSnapshot()
+    const currentBinding = this.deps.sessions.binding(sessionId)
+    if (currentBinding === undefined || currentBinding !== original.binding) return { kind: 'stale' }
+    if (!sameGeneration(generationBefore, original.generation)) return { kind: 'stale' }
     const pinned = pinExistingGeneration(this.deps.sessions, sessionId)
     if (pinned === undefined) return { kind: 'unavailable', message: 'the current Session has no retained binding' }
+    if (pinned.binding !== original.binding) {
+      pinned.release()
+      return { kind: 'stale' }
+    }
     let outcome: SelectedSessionTitleOutcome | undefined
     let cleanupError: unknown
     try {
       const binding = pinned.binding as unknown as RemoteTitleBindingLike
-      if (binding.session.getSnapshot().openState !== 'open') {
+      if (this.deps.sessions.binding(sessionId) !== original.binding) {
+        outcome = { kind: 'stale' }
+      } else if (binding.session.getSnapshot().openState !== 'open') {
         outcome = { kind: 'unavailable', message: 'the current Session history is not open' }
       } else if (this.deps.archiveEligibility(sessionId) !== 'current') {
         outcome = { kind: 'stale' }
-      } else if (!sameGeneration(generationBefore, this.deps.generation.getSnapshot())) {
+      } else if (!sameGeneration(original.generation, this.deps.generation.getSnapshot())) {
         outcome = { kind: 'stale' }
       } else {
         outcome = await this.renameBinding(binding, title)
@@ -121,9 +190,14 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
     return this.withCleanupIssue(outcome, cleanupError)
   }
 
-  async renameNonCurrent(request: SelectedSessionTitleRequest): Promise<SelectedSessionTitleOutcome> {
+  async renameNonCurrent(
+    request: SelectedSessionTitleRequest,
+    authority: SelectedSessionTitleAuthority,
+  ): Promise<SelectedSessionTitleOutcome> {
     const aborted = (): boolean => request.signal?.aborted === true
     if (aborted()) return { kind: 'stale' }
+    const original = remoteAuthorityOf(authority, request.sessionId, 'non-current')
+    if (original === undefined) return { kind: 'stale' }
     const formatBefore = this.deps.sessions.list.getSnapshot().byId[request.sessionId]?.formatStatus
     if (formatBefore === 'migration-required') {
       return { kind: 'refused', code: 'session/migration-required', message: 'Open this session to complete migration before renaming' }
@@ -137,6 +211,8 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
     if (formatBefore === undefined && !existingOpen) {
       return { kind: 'unavailable', message: 'Session format state is unknown' }
     }
+    if (!sameGeneration(original.generation, this.deps.generation.getSnapshot())) return { kind: 'stale' }
+    if (original.binding !== undefined && existing !== original.binding) return { kind: 'stale' }
     const capturedGeneration = this.deps.generation.getSnapshot()
     let reference: RemoteTitleReferenceLike
     try {
@@ -160,11 +236,13 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
       }
       if (outcome === undefined) {
         const binding = reference.binding
-        if (this.deps.sessions.binding(request.sessionId) !== binding) {
+        if (original.binding !== undefined && binding !== original.binding) {
+          outcome = { kind: 'stale' }
+        } else if (this.deps.sessions.binding(request.sessionId) !== binding) {
           outcome = { kind: 'stale' }
         } else if (binding.session.getSnapshot().openState !== 'open') {
           outcome = { kind: 'unavailable', message: 'the Session history did not open' }
-        } else if (!sameGeneration(capturedGeneration, this.deps.generation.getSnapshot())) {
+        } else if (!sameGeneration(original.generation, this.deps.generation.getSnapshot())) {
           outcome = { kind: 'stale' }
         } else if (this.deps.archiveEligibility(request.sessionId) !== 'current') {
           outcome = { kind: 'stale' }
@@ -228,7 +306,9 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
       return {
         kind: 'refused',
         code: result.error?.code ?? 'session/title-invalid',
-        message: result.error?.message ?? 'the Host refused the title',
+        message: result.error?.code === 'session/writer-held'
+          ? SESSION_WRITER_HELD_GUIDANCE
+          : result.error?.message ?? 'the Host refused the title',
       }
     }
     return {

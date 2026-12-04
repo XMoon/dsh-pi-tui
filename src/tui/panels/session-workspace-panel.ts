@@ -56,8 +56,13 @@ import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
   type SessionArchiveActionOutcome,
   type SessionRenameActionOutcome,
+  type SessionRenameIntent,
   type SessionRenameTarget,
 } from '../../app/command/session-archive-action.ts'
+import type {
+  SessionBrowserRenameAdmission,
+  SessionBrowserRenameTitle,
+} from '../../app/command/session-browser-presentation.ts'
 import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
 import type {
   SessionActivityFact,
@@ -182,12 +187,12 @@ export interface SessionWorkspacePanelHost {
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
   /** SB-4B: the ONE selected Rename owner. Absent = no Rename item/editor. */
   readonly onRenameSession?: (
-    target: import('../../app/command/session-archive-action.ts').SessionRenameTarget,
+    intent: SessionRenameIntent,
     rawTitle: string,
-  ) => Promise<import('../../app/command/session-archive-action.ts').SessionRenameActionOutcome>
+  ) => Promise<SessionRenameActionOutcome>
   readonly onRenameAdmission?: (
-    target: import('../../app/command/session-archive-action.ts').SessionRenameTarget,
-  ) => import('../../app/command/session-archive-action.ts').SessionRenameAdmissionOutcome
+    target: SessionRenameTarget,
+  ) => SessionBrowserRenameAdmission
   /** SB-3: the ONE Client-local archive-filter write. Absent = this
    *  composition has no filter owner, so F4/the View page is not painted. */
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
@@ -350,6 +355,8 @@ interface SessionRenamePage {
   readonly returnFocus: 'list' | 'search-results'
   readonly viewRevision: number
   readonly formatStatus: 'current' | 'migration-required' | undefined
+  /** The ORIGINAL backend/read authority admitted for this editor. */
+  readonly intent: SessionRenameIntent
 }
 
 /** One actions-page item. The letters are the menu-local bare shortcuts. */
@@ -1875,10 +1882,11 @@ export class SessionWorkspacePanel implements Component {
         sessionId: page.sessionId,
         viewRevision: page.viewRevision,
         ...(page.formatStatus === undefined ? {} : { formatStatus: page.formatStatus }),
+        origin: page.returnFocus,
       })
       if (admission === undefined) return
       if (admission.kind === 'editable') {
-        this.openRename(page)
+        this.openRename(page, admission)
         return
       }
       this.actionsPage = undefined
@@ -1962,17 +1970,16 @@ export class SessionWorkspacePanel implements Component {
 
   /** Open the raw title editor for the exact painted Actions target. The
    *  Actions page stays as the return context; Save re-proves its revision. */
-  private openRename(page: SessionActionsPage): void {
+  private openRename(page: SessionActionsPage, admission: { readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }): void {
     if (this.host.onRenameSession === undefined || page.busy) return
-    const row = this.rowOf(page.sessionId)
-    if (row === undefined) return
     this.renamePage = {
       sessionId: page.sessionId,
       returnFocus: page.returnFocus,
       viewRevision: page.viewRevision,
       formatStatus: page.formatStatus,
+      intent: admission.intent,
     }
-    this.renameInput.setValue(row.title ?? '')
+    this.renameInput.setValue(admission.title.kind === 'known' ? admission.title.value : '')
     this.renameInput.focused = true
     this.renameSubmitting = false
     this.renameInputPainted = false
@@ -2033,17 +2040,22 @@ export class SessionWorkspacePanel implements Component {
       this.statusMessage = 'Rename unavailable — view changed'
       return
     }
+    const intent = page.intent
     this.renameSubmitting = true
     this.statusMessage = undefined
     this.host.requestRender()
-    const target: SessionRenameTarget = {
-      sessionId: page.sessionId,
-      viewRevision: page.viewRevision,
-      ...(page.formatStatus === undefined ? {} : { formatStatus: page.formatStatus }),
+    // Reentrant final seat: a busy repaint may have retired/replaced this
+    // editor or the painted target. Never dispatch on the old page then.
+    if (this.disposed || this.renamePage !== page || this.focus !== 'rename'
+      || !this.actionTargetAdmitted(page.sessionId, page.returnFocus)) {
+      this.renameSubmitting = false
+      this.statusMessage = 'Rename unavailable — view changed'
+      this.host.requestRender()
+      return
     }
     let pending: Promise<SessionRenameActionOutcome>
     try {
-      pending = rename(target, rawTitle)
+      pending = rename(intent, rawTitle)
     } catch (error) {
       this.renameSubmitting = false
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))

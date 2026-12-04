@@ -99,8 +99,8 @@ function harness(options: {
   readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
-  readonly onRenameSession?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget, rawTitle: string) => Promise<import('../../src/app/command/session-archive-action.ts').SessionRenameActionOutcome>
-  readonly onRenameAdmission?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget) => import('../../src/app/command/session-archive-action.ts').SessionRenameAdmissionOutcome
+  readonly onRenameSession?: (intent: import('../../src/app/command/session-archive-action.ts').SessionRenameIntent, rawTitle: string) => Promise<import('../../src/app/command/session-archive-action.ts').SessionRenameActionOutcome>
+  readonly onRenameAdmission?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget) => import('../../src/app/command/session-browser-presentation.ts').SessionBrowserRenameAdmission
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
   readonly isCurrent?: () => boolean
@@ -8103,12 +8103,21 @@ test('a reentrant snapshot during the busy repaint revokes the PiTUI pin dispatc
 
 test('F3 Rename edits the exact selected title, saves once and never writes the row optimistically', async () => {
   const calls: Array<{ readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget; readonly title: string }> = []
+  let admittedTarget: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget | undefined
   const h = harness({
-    onRenameSession: async (target, rawTitle) => {
-      calls.push({ target, title: rawTitle })
+    onRenameSession: async (_intent, rawTitle) => {
+      assert.ok(admittedTarget)
+      calls.push({ target: admittedTarget, title: rawTitle })
       return { kind: 'renamed', title: rawTitle.trim(), notice: 'Session renamed' }
     },
-    onRenameAdmission: () => ({ kind: 'editable' }),
+    onRenameAdmission: target => {
+      admittedTarget = target
+      return {
+        kind: 'editable',
+        intent: { kind: 'selected-session-rename-intent' },
+        title: { kind: 'known', value: 'Other session' },
+      }
+    },
   })
   const workspace = {
     revision: 4, state: 'ready' as const,
@@ -8141,7 +8150,7 @@ test('F3 Rename edits the exact selected title, saves once and never writes the 
   h.vt.sendInput('\r')
   await h.paint()
   assert.deepEqual(calls, [{
-    target: { sessionId: OTHER, viewRevision: 4, formatStatus: 'current' },
+    target: { sessionId: OTHER, viewRevision: 4, formatStatus: 'current', origin: 'list' },
     title: 'Other session updated',
   }], 'Save dispatches exactly one exact-target title write')
   assert.ok(h.view().includes('Session renamed'), 'the committed notice is shown')
@@ -8153,12 +8162,16 @@ test('Rename Cancel writes nothing and a typed refusal keeps the raw input in th
   const calls: string[] = []
   let refuse = false
   const h = harness({
-    onRenameSession: async (_target, rawTitle) => {
+    onRenameSession: async (_intent, rawTitle) => {
       calls.push(rawTitle)
       if (refuse) return { kind: 'refused', notice: 'Not renamed · session title invalid' }
       return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
     },
-    onRenameAdmission: () => ({ kind: 'editable' }),
+    onRenameAdmission: () => ({
+      kind: 'editable',
+      intent: { kind: 'selected-session-rename-intent' },
+      title: { kind: 'known', value: 'Other session' },
+    }),
   })
   const workspace = {
     revision: 1, state: 'ready' as const,
@@ -8242,15 +8255,24 @@ test('Rename on a cold target shows the Open-required notice and never opens a f
 // packed fallback by itself.
 test('F3 Rename from a typed Search result keeps the result row title/format and saves it', async () => {
   const calls: Array<{ readonly title: string; readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget }> = []
+  let admittedTarget: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget | undefined
   const h = harness({
     columns: 100,
     rows: 24,
     initialMode: 'search',
-    onRenameSession: async (target, rawTitle) => {
-      calls.push({ title: rawTitle, target })
+    onRenameSession: async (_intent, rawTitle) => {
+      assert.ok(admittedTarget)
+      calls.push({ title: rawTitle, target: admittedTarget })
       return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
     },
-    onRenameAdmission: () => ({ kind: 'editable' }),
+    onRenameAdmission: target => {
+      admittedTarget = target
+      return {
+        kind: 'editable',
+        intent: { kind: 'selected-session-rename-intent' },
+        title: { kind: 'known', value: 'Searchable sibling title' },
+      }
+    },
   })
   const hit = row(OTHER, 2_000, { title: 'Searchable sibling title', formatStatus: 'current' })
   h.handle.setSnapshot(snapshot({
@@ -8274,18 +8296,22 @@ test('F3 Rename from a typed Search result keeps the result row title/format and
   await h.paint()
   assert.deepEqual(calls, [{
     title: 'Searchable sibling title updated',
-    target: { sessionId: OTHER, viewRevision: 0, formatStatus: 'current' },
+    target: { sessionId: OTHER, viewRevision: 0, formatStatus: 'current', origin: 'search-results' },
   }])
 })
 
 test('Rename Save is a real painted bar target for pointer down/up', async () => {
   const calls: string[] = []
   const h = harness({
-    onRenameSession: async (_target, rawTitle) => {
+    onRenameSession: async (_intent, rawTitle) => {
       calls.push(rawTitle)
       return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
     },
-    onRenameAdmission: () => ({ kind: 'editable' }),
+    onRenameAdmission: () => ({
+      kind: 'editable',
+      intent: { kind: 'selected-session-rename-intent' },
+      title: { kind: 'known', value: 'Pointer session' },
+    }),
   })
   h.handle.setSnapshot(snapshot({
     rows: [

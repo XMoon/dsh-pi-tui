@@ -291,7 +291,7 @@ test('live preset falls back to the materialized agentPreset cell only when comp
     agentOf: id => String(id) === 'session-live-fallback' ? liveAgent : undefined,
   }, NO_DURABLE_MODEL_SELECTION)
   const rows = await reader.list(undefined)
-  assert.deepEqual((await reader.projectionBatch(rows!)).get('session-live-fallback'), { title: 'live title', preset: 'cordis' })
+  assert.deepEqual((await reader.projectionBatch(rows!)).get('session-live-fallback'), { title: 'live title', preset: 'cordis', titleKnown: true })
 })
 
 test('live projection uses cached cells and never falls back to cold metadata', async () => {
@@ -410,7 +410,7 @@ test('projectionBatch classifies live rows from the attached Session without col
     agentOf: id => attached && String(id) === 'session-toctou' ? agent : undefined,
   }, NO_DURABLE_MODEL_SELECTION)
   const liveNow = await reader.projectionBatch([{ id: 'session-toctou', updatedAt: 500, createdAt: 500, live: false }])
-  assert.deepEqual(liveNow.get('session-toctou'), { title: 'attached title', preset: 'attached' })
+  assert.deepEqual(liveNow.get('session-toctou'), { title: 'attached title', preset: 'attached', titleKnown: true })
   attached = false
   const staleRows = await reader.projectionBatch([{ id: 'session-toctou', updatedAt: 500, createdAt: 500, live: true }])
   assert.deepEqual(staleRows, new Map())
@@ -461,7 +461,7 @@ test('projectionBatch reads a fully cached row through the header-only face', as
   assert.deepEqual(calls.map(call => call.keys), [['sessionListMetadata'], ['title', 'agentPreset']])
   assert.ok(calls.every(call => call.arity === 2), 'no listing read may carry an inherited-cut argument')
   assert.ok(calls.every(call => call.meta === persisted), 'every cache read uses the exact listed header')
-  assert.deepEqual(projections.get('session-cached'), { title: 'cached title', preset: 'ptc' })
+  assert.deepEqual(projections.get('session-cached'), { title: 'cached title', preset: 'ptc', titleKnown: true })
 })
 
 test('projectionBatch uses the predecessor title hint without a cold observation', async () => {
@@ -516,7 +516,7 @@ test('projectionBatch keeps partial cache values and leaves misses unknown', asy
   }), undefined, NO_DURABLE_MODEL_SELECTION)
   const rows = await reader.list(undefined)
   const projections = await reader.projectionBatch(rows!)
-  assert.deepEqual(projections.get('session-partial'), { title: 'partial title' })
+  assert.deepEqual(projections.get('session-partial'), { title: 'partial title', titleKnown: true })
   assert.equal(projections.has('session-miss'), false)
   assert.equal(observed, 0)
   // A partial current block must not consult the predecessor hint to fill
@@ -546,7 +546,7 @@ test('projectionBatch surfaces a lifecycle-matched seeded cache row', async () =
   }), undefined, NO_DURABLE_MODEL_SELECTION)
   const rows = await reader.list(undefined)
   const projections = await reader.projectionBatch(rows!)
-  assert.deepEqual(projections.get('session-seeded'), { title: 'seeded title', preset: 'ptc' })
+  assert.deepEqual(projections.get('session-seeded'), { title: 'seeded title', preset: 'ptc', titleKnown: true })
   assert.equal(cacheReads, 2, 'the activity pass and the batch pass both read the cache')
   assert.equal(observed, 0)
 })
@@ -564,7 +564,7 @@ test('projectionBatch preserves a native cached code projection', async () => {
     },
   }), undefined, NO_DURABLE_MODEL_SELECTION)
   const rows = await reader.list(undefined)
-  assert.deepEqual((await reader.projectionBatch(rows!)).get('session-code'), { title: 'kept title', preset: 'code' })
+  assert.deepEqual((await reader.projectionBatch(rows!)).get('session-code'), { title: 'kept title', preset: 'code', titleKnown: true })
 })
 
 test('projectionBatch keeps cached preset values without a roster resolver', async () => {
@@ -580,8 +580,8 @@ test('projectionBatch keeps cached preset values without a roster resolver', asy
   }), undefined, NO_DURABLE_MODEL_SELECTION)
   const rows = await reader.list(undefined)
   const projections = await reader.projectionBatch(rows!)
-  assert.deepEqual(projections.get('session-healthy'), { title: 'healthy title', preset: 'ptc' })
-  assert.deepEqual(projections.get('session-native-code'), { title: 'kept title', preset: 'code' })
+  assert.deepEqual(projections.get('session-healthy'), { title: 'healthy title', preset: 'ptc', titleKnown: true })
+  assert.deepEqual(projections.get('session-native-code'), { title: 'kept title', preset: 'code', titleKnown: true })
 })
 
 test('projectionBatch rejects an already-aborted signal before reading', async () => {
@@ -959,4 +959,46 @@ test('no durable child fact reads UNKNOWN (never parent/default); A→B→A foll
   assert.deepEqual(reader.sessionStatus('child-a')?.model, { provider: 'deepseek', model: 'model-a' },
     'returning to A must not carry B’s model')
   assert.equal(reader.sessionStatus('child-missing'), undefined, 'an unmounted Session is still unavailable')
+})
+
+test('projectionBatch distinguishes a proved title absence from an unknown live projection', async () => {
+  const provedHeader = header('session-title-proved', 400)
+  const provedSession = { header: provedHeader }
+  const proved = new DirectSessionReader(host({
+    sessionQuery: query([{ header: provedHeader, live: true }]),
+    sessionProjections: { cachedSnapshot: (target: unknown) => target === provedSession ? { values: {} } : undefined },
+    agentPresets: { composedPreset: () => undefined },
+  }), {
+    sessionOf: id => String(id) === 'session-title-proved' ? provedSession : undefined,
+    agentOf: () => undefined,
+  }, NO_DURABLE_MODEL_SELECTION)
+  const provedRows = await proved.list(undefined)
+  assert.deepEqual((await proved.projectionBatch(provedRows!)).get('session-title-proved'), { titleKnown: true },
+    'a real live projection with no title is a proved absence')
+
+  const unknownHeader = header('session-title-unknown', 400)
+  const unknownSession = { header: unknownHeader }
+  const unknown = new DirectSessionReader(host({
+    sessionQuery: query([{ header: unknownHeader, live: true }]),
+    sessionProjections: { cachedSnapshot: () => undefined },
+    agentPresets: { composedPreset: () => undefined },
+  }), {
+    sessionOf: id => String(id) === 'session-title-unknown' ? unknownSession : undefined,
+    agentOf: () => undefined,
+  }, NO_DURABLE_MODEL_SELECTION)
+  const unknownRows = await unknown.list(undefined)
+  assert.equal((await unknown.projectionBatch(unknownRows!)).has('session-title-unknown'), false,
+    'a missing projection snapshot remains unknown, never an empty title')
+})
+
+test('projectionBatch treats a real cold cache checkpoint as a proved title outcome', async () => {
+  const coldHeader = header('session-cold-title-known', 100)
+  const reader = new DirectSessionReader(host({
+    sessionQuery: query([{ header: coldHeader, live: false }]),
+    sessionProjectionCache: {
+      cachedSnapshot: () => ({ values: { title: null } }),
+    },
+  }), undefined, NO_DURABLE_MODEL_SELECTION)
+  const rows = await reader.list(undefined)
+  assert.deepEqual((await reader.projectionBatch(rows!)).get('session-cold-title-known'), { titleKnown: true })
 })

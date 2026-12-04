@@ -81,6 +81,10 @@ export interface SessionContentSearchPage {
 export interface SessionProjectionSummary {
   readonly title?: string
   readonly preset?: string
+  /** True only when the official projection source proved this row's title
+   *  outcome (a real string, an official null/empty title, or an explicit
+   *  cached absence). Absent means the title remains UNKNOWN, never "empty". */
+  readonly titleKnown?: boolean
 }
 
 /** The arrival lifecycle of one observable roster snapshot. `loading` is "no

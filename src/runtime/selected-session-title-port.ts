@@ -53,10 +53,19 @@ export type SelectedSessionTitleOutcome = (
   readonly cleanupIssue?: string
 }
 
-/** The pre-editor admission of a non-current target. It performs NO
- *  acquisition and writes nothing; the editor/Save still re-proves everything. */
+/** One immutable backend admission witness. Only the adapter that minted it
+ *  may inspect its payload; the app/renderers carry it as an opaque token. It
+ *  is NOT a Host surface: no Agent/binding/session field is exposed here. */
+export interface SelectedSessionTitleAuthority {
+  readonly sessionId: string
+  readonly kind: 'current' | 'non-current'
+}
+
+/** The pre-editor admission of one exact target. It performs no acquisition
+ *  and writes nothing; the editable outcome carries the original authority the
+ *  Save must re-prove. */
 export type SelectedSessionTitleAdmission =
-  | { readonly kind: 'editable' }
+  | { readonly kind: 'editable'; readonly authority: SelectedSessionTitleAuthority }
   | { readonly kind: 'open-required'; readonly message: string }
   | { readonly kind: 'unavailable'; readonly message: string }
 
@@ -67,16 +76,27 @@ export interface SelectedSessionTitleAdmissionRequest {
 
 /** The selected title capability served by a backend. */
 export interface SelectedSessionTitlePort {
+  /** Read-only pre-editor admission of the exact CURRENT owner. The
+   *  composition combines this witness with its live Session scope. */
+  admitCurrent(sessionId: string): SelectedSessionTitleAdmission
+
   /** Read-only pre-editor admission of a non-current target. */
   admitNonCurrent(request: SelectedSessionTitleAdmissionRequest): SelectedSessionTitleAdmission
 
   /** The exact CURRENT owner's title write. The caller has already entered the
-   *  existing `withWriter(scope)` admission; this method re-proves the exact
-   *  current owner in the same synchronous stack before dispatch. */
-  renameCurrent(sessionId: string, title: string): Promise<SelectedSessionTitleOutcome>
+   *  existing `withWriter(scope)` admission; this method re-proves the ORIGINAL
+   *  authority, not a freshly resolved Agent. */
+  renameCurrent(
+    sessionId: string,
+    title: string,
+    authority: SelectedSessionTitleAuthority,
+  ): Promise<SelectedSessionTitleOutcome>
 
-  /** A non-current selected target. The backend either borrows the exact
-   *  existing parked owner (Direct) or acquires exactly one official
-   *  `tuiOperation` reference (Remote); it never expands the ordinary writer. */
-  renameNonCurrent(request: SelectedSessionTitleRequest): Promise<SelectedSessionTitleOutcome>
+  /** A non-current selected target. The backend re-proves the ORIGINAL
+   *  admission witness (exact parked Agent or exact bound Remote identity) and
+   *  never substitutes a same-id replacement. */
+  renameNonCurrent(
+    request: SelectedSessionTitleRequest,
+    authority: SelectedSessionTitleAuthority,
+  ): Promise<SelectedSessionTitleOutcome>
 }

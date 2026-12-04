@@ -254,8 +254,8 @@ test('projectionBatch prefers list projection values and falls back to bound Cli
     directRow('session-missing', 8),
   ])
   assert.deepEqual([...result], [
-    ['session-listed', { title: 'listed title', preset: 'listed-preset' }],
-    ['session-bound', { title: 'bound title', preset: 'bound-preset' }],
+    ['session-listed', { title: 'listed title', preset: 'listed-preset', titleKnown: true }],
+    ['session-bound', { title: 'bound title', preset: 'bound-preset', titleKnown: true }],
   ])
   assert.deepEqual(bindCalls, ['session-bound', 'session-missing'])
 })
@@ -715,4 +715,29 @@ test('the durable title is mapped from the real rc.5 row shape and the display f
   // The observable (push) snapshot uses the SAME mapping.
   const snapshot = reader.observableList?.getSnapshot()
   assert.deepEqual(snapshot?.rows, rows)
+})
+
+test('projectionBatch distinguishes a proved title absence from a missing projection', async () => {
+  const generations = createObservableGenerationHarness()
+  const source = remoteSource({
+    state: state(
+      ['listed-null', 'bound-null', 'missing'],
+      {
+        'listed-null': listRow('listed-null', 10, { projectionValues: { title: null } }),
+        'bound-null': listRow('bound-null', 20),
+        missing: listRow('missing', 30),
+      },
+    ),
+    bindings: {
+      'bound-null': binding({ title: null }),
+    },
+  })
+  const reader = new RemoteSessionReader(source, generations.source)
+  const rows = await reader.list(undefined)
+  const projections = await reader.projectionBatch(rows!)
+  assert.deepEqual(projections.get('listed-null'), { titleKnown: true },
+    'the official row projection with a null title is a proved absence')
+  assert.deepEqual(projections.get('bound-null'), { titleKnown: true },
+    'the exact binding face null is the same proved absence')
+  assert.equal(projections.has('missing'), false, 'a missing projection is unknown, never an empty title')
 })

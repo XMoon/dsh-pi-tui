@@ -17,8 +17,13 @@ import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
   type SessionArchiveActionOutcome,
   type SessionRenameActionOutcome,
+  type SessionRenameIntent,
   type SessionRenameTarget,
 } from '../../app/command/session-archive-action.ts'
+import type {
+  SessionBrowserRenameAdmission,
+  SessionBrowserRenameTitle,
+} from '../../app/command/session-browser-presentation.ts'
 import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
@@ -83,6 +88,7 @@ interface SessionMenuTarget {
   readonly archive: SessionBrowserArchiveFact
   readonly pin: SessionWorkspacePin
   readonly formatStatus?: 'current' | 'migration-required'
+  readonly origin?: 'list' | 'search-results'
   readonly folderWorkspaceId?: string
   readonly viewRevision: number
 }
@@ -175,6 +181,7 @@ interface SessionBrowserPanel {
   renameTitle: string
   renameCursor: number
   renameSubmitting: boolean
+  renameIntent: SessionRenameIntent | undefined
   actionsPage: ActionsPage | undefined
   viewPage: ViewPage | undefined
   confirmPage: ConfirmPage | undefined
@@ -602,7 +609,7 @@ function captureMenuTarget(panel: SessionBrowserPanel): SessionMenuTarget {
     archive: row?.archive ?? 'current',
     pin: row === undefined ? 'unknown' : pinFactOf(panel, row),
     ...(row?.formatStatus === undefined ? {} : { formatStatus: row.formatStatus }),
-    ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row) }),
+    ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row), origin: queryMode(panel) ? 'search-results' : 'list' }),
     ...(folderId === undefined ? {} : { folderWorkspaceId: folderId }),
     viewRevision: panel.snapshot.workspace?.revision ?? 0,
   }
@@ -883,6 +890,7 @@ function normalize(panel: SessionBrowserPanel): void {
       panel.actionsPage = undefined
       panel.viewPage = undefined
       panel.confirmPage = undefined
+      panel.renameIntent = undefined
       panel.zone = 'list'
       panel.footerFocus = 'close'
       panel.pageVisit += 1
@@ -1582,6 +1590,7 @@ export class TspSessionBrowser {
       renameTitle: '',
       renameCursor: 0,
       renameSubmitting: false,
+      renameIntent: undefined,
       actionsPage: undefined,
       viewPage: undefined,
       confirmPage: undefined,
@@ -1751,13 +1760,14 @@ export class TspSessionBrowser {
   }
 
   /** Open the same-layer raw title editor for the exact Actions target. */
-  private openRename(panel: SessionBrowserPanel, page: ActionsPage): void {
+  private openRename(panel: SessionBrowserPanel, page: ActionsPage, admission: { readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }): void {
     if (panel.page !== 'actions' || panel.actionsPage !== page || page.busy) return
     const target = page.target
     if (target.sessionId === undefined || panel.request.onRenameSession === undefined) return
     const row = selectedSessionRow(panel)
     if (row === undefined || row.id !== target.sessionId) return
-    panel.renameTitle = row.title ?? ''
+    panel.renameIntent = admission.intent
+    panel.renameTitle = admission.title.kind === 'known' ? admission.title.value : ''
     panel.renameCursor = panel.renameTitle.length
     panel.renameSubmitting = false
     panel.page = 'rename'
@@ -1782,6 +1792,7 @@ export class TspSessionBrowser {
       panel.zone = 'list'
       panel.footerFocus = 'close'
     }
+    panel.renameIntent = undefined
     this.change(panel)
   }
 
@@ -1789,8 +1800,9 @@ export class TspSessionBrowser {
     const page = panel.actionsPage
     const target = page?.target
     const run = panel.request.onRenameSession
+    const intent = panel.renameIntent
     if (panel.page !== 'rename' || page === undefined || target?.sessionId === undefined
-      || run === undefined || panel.renameSubmitting) return
+      || intent === undefined || run === undefined || panel.renameSubmitting) return
     const rawTitle = panel.renameTitle
     if (rawTitle.trim() === '') {
       this.notify('Session title must contain visible characters', 'error')
@@ -1804,14 +1816,19 @@ export class TspSessionBrowser {
     }
     panel.renameSubmitting = true
     this.change(panel)
-    const request: SessionRenameTarget = {
-      sessionId: target.sessionId,
-      viewRevision: target.viewRevision,
-      ...(target.formatStatus === undefined ? {} : { formatStatus: target.formatStatus }),
+    // Reentrant final seat: a repaint may have retired the page/target or
+    // replaced this editor. The ORIGINAL intent is never retargeted.
+    if (this.current() !== panel || panel.page !== 'rename' || panel.actionsPage !== page
+      || panel.renameIntent !== intent || selectedSessionRow(panel)?.id !== target.sessionId) {
+      panel.renameSubmitting = false
+      panel.renameIntent = undefined
+      this.closeRename(panel, false)
+      this.notify('Rename unavailable — view changed', 'error')
+      return
     }
     let pending: Promise<SessionRenameActionOutcome>
     try {
-      pending = run(request, rawTitle)
+      pending = run(intent, rawTitle)
     } catch (error) {
       panel.renameSubmitting = false
       this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
@@ -2152,10 +2169,11 @@ export class TspSessionBrowser {
           sessionId: page.target.sessionId!,
           viewRevision: page.target.viewRevision,
           ...(page.target.formatStatus === undefined ? {} : { formatStatus: page.target.formatStatus }),
+          ...(page.target.origin === undefined ? {} : { origin: page.target.origin }),
         })
         if (admission === undefined) return
         if (admission.kind === 'editable') {
-          this.openRename(panel, page)
+          this.openRename(panel, page, admission)
           return
         }
         this.finishMenuPage(

@@ -3603,6 +3603,7 @@ test('Only keeps a folded non-empty archived Workspace expandable instead of cla
 
 test('the native Rename editor edits the exact title and Save dispatches one typed title write', async (t) => {
   const calls: Array<{ readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget; readonly title: string }> = []
+  let admittedTarget: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget | undefined
   const facts: SessionWorkspaceFactsPort = {
     observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
@@ -3625,11 +3626,15 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
     ],
   }), false, 'ready', {}, { sessionBrowser: true }, facts, {
     onCopySessionId: async () => true,
-    onRenameSession: async (target, title) => {
-      calls.push({ target, title })
+    onRenameSession: async (_intent, title) => {
+      assert.ok(admittedTarget)
+      calls.push({ target: admittedTarget, title })
       return { kind: 'renamed', title, notice: 'Session renamed' }
     },
-    onRenameAdmission: () => ({ kind: 'editable' }),
+    onRenameAdmission: target => {
+      admittedTarget = target
+      return { kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }
+    },
   })
   const { pane } = m
   await waitUntil('the rename row is listed', () => items(pane).some(item => item.id === 'session:session-rename'))
@@ -3645,7 +3650,7 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
   await pane.input.type('\r')
   await waitUntil('the editor returns to the Browser after the commit', () => String(props(pane).title) !== 'Rename session')
   assert.deepEqual(calls, [{
-    target: { sessionId: 'session-rename', viewRevision: 1, formatStatus: 'current' },
+    target: { sessionId: 'session-rename', viewRevision: 1, formatStatus: 'current', origin: 'list' },
     title: 'Other title updated',
   }], 'Save dispatches one exact-target title write')
   assert.equal(String(items(pane).find(item => item.id === 'session:session-rename')?.label), 'Other title',

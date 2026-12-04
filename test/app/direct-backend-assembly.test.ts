@@ -54,6 +54,8 @@ test('the Direct assembly exposes the Job observation port through the Backend',
   assert.equal(typeof backend.jobObservation.open, 'function')
   assert.equal(typeof backend.pluginManager.snapshot, 'function')
   assert.ok(backend.capabilities.has('job-observation'))
+  assert.notEqual(backend.selectedSessionTitle, undefined,
+    'SB-4B: the real Direct assembly must expose the selected-title capability')
   assert.equal(typeof backend.schedule.catalog, 'function', 'S5-PR4: the Host Schedule port is a required backend member')
   assert.deepEqual([...backend.capabilities].sort(), [...DIRECT_IMPLEMENTED_CAPABILITIES].sort())
 })

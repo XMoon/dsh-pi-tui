@@ -297,5 +297,9 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     cuaAccess,
     // SB-3: the official in-process Workspace archive mutation.
     new DirectSessionArchiveMutation(deps.ctx),
+    // SB-4B: the selected-title adapter constructed above is the actual
+    // production capability; omitting it here silently removes Rename from
+    // the whole Direct application even though its adapter exists.
+    selectedSessionTitle,
   )
 }

@@ -161,6 +161,8 @@ import { createRemoteHistoryOpenScope } from './remote/history-scope.ts'
 import { createSessionScopeAuthority, SessionScopeSupersededError, type LiveSessionScope } from '../app/session/scope.ts'
 import { SessionArchivedAdmissionError } from '../app/session/archive-admission.ts'
 import { TransitionInProgressError } from '../app/session/operation-barrier.ts'
+import type { SelectedSessionTitleAdmission } from '../runtime/selected-session-title-port.ts'
+import type { SessionRenameStoredIntent } from './command/session-archive-action.ts'
 import type { NavigationIntent } from '../app/session/transition.ts'
 import { bindSubmissionRuntime, type SubmissionRuntime } from '../app/submission/runtime.ts'
 import type { SessionOwnerRef, SessionSubject } from '../app/session/subject.ts'
@@ -3364,14 +3366,48 @@ export function applyRunnerWithRuntime(
     // and its content predicate is late-bound to the runner's draft owners
     // (they are initialized later in this same composition).
     const selectedSessionTitle = backend.selectedSessionTitle
-    const currentRename = async (sessionId: string, title: string) => {
+    interface CurrentRenameAuthority {
+      readonly kind: 'current'
+      readonly sessionId: string
+      readonly scope: ReturnType<typeof sessionScope.captureLive>
+      readonly backend: import('../runtime/selected-session-title-port.ts').SelectedSessionTitleAuthority
+    }
+    const admitCurrentRename = (sessionId: string): SelectedSessionTitleAdmission => {
+      if (selectedSessionTitle === undefined) {
+        return { kind: 'unavailable', message: 'Selected Session rename is unavailable' }
+      }
+      const scope = sessionScope.captureLive()
+      if (scope === undefined || scope.sessionId !== sessionId) {
+        return { kind: 'unavailable', message: 'Session scope changed before the title edit' }
+      }
+      const admission = selectedSessionTitle.admitCurrent(sessionId)
+      if (admission.kind !== 'editable') return admission
+      const authority: CurrentRenameAuthority = {
+        kind: 'current',
+        sessionId,
+        scope,
+        backend: admission.authority,
+      }
+      return { kind: 'editable', authority }
+    }
+    const currentRename = async (intent: SessionRenameStoredIntent, title: string) => {
       if (selectedSessionTitle === undefined) {
         return { kind: 'unavailable' as const, message: 'Selected Session rename is unavailable' }
       }
-      const scope = sessionScope.captureLive()
-      if (scope === undefined || scope.sessionId !== sessionId) return { kind: 'stale' as const }
+      if (!intent.current) return { kind: 'stale' as const }
+      const authority = intent.authority as Partial<CurrentRenameAuthority>
+      const sessionId = intent.target.sessionId
+      if (authority.kind !== 'current'
+        || authority.sessionId !== sessionId
+        || authority.scope === undefined
+        || authority.scope.sessionId !== sessionId
+        || authority.backend === undefined) {
+        return { kind: 'stale' as const }
+      }
+      const scope = authority.scope
+      if (scope === undefined) return { kind: 'stale' as const }
       try {
-        return await sessionRuntime.withWriter(scope, () => selectedSessionTitle.renameCurrent(sessionId, title))
+        return await sessionRuntime.withWriter(scope, () => selectedSessionTitle.renameCurrent(sessionId, title, authority.backend!))
       } catch (error) {
         if (error instanceof SessionScopeSupersededError || error instanceof SessionArchivedAdmissionError) {
           return { kind: 'stale' as const }
@@ -3386,6 +3422,7 @@ export function applyRunnerWithRuntime(
       hasUnresolvedContent: hasUnresolvedCurrentContent,
       currentSessionId: () => ownership.currentSessionId(),
       ...(selectedSessionTitle === undefined ? {} : { selectedTitle: selectedSessionTitle }),
+      admitCurrent: admitCurrentRename,
       currentRename,
       diag,
     })

@@ -19,11 +19,12 @@ import type {
   SessionWorkspaceFactsPort,
 } from '../../src/runtime/session-workspace-facts-port.ts'
 import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
+import { SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE } from '../../src/app/command/session-archive-action.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 
 const DIAG = () => createDiag({ stderrLevel: 'off' })
-const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
+const row = (id: string, overrides: Partial<SessionSummary & { titleKnown?: boolean }> = {}): SessionSummary & { titleKnown?: boolean } => ({
   id,
   updatedAt: 100,
   createdAt: 10,
@@ -97,6 +98,7 @@ function ownerFor(
     readonly onResumeIntent?: (intent: SessionBrowserResumeIntent, scope: SessionScope, settle: (outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void) => void
     readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
     readonly onRenameSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameSession']
+    readonly onRenameAdmission?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameAdmission']
   } = {},
 ) {
   const diag = DIAG()
@@ -109,6 +111,7 @@ function ownerFor(
     ...(options.onResumeIntent === undefined ? {} : { onResumeIntent: options.onResumeIntent }),
     ...(options.sessionWorkspaceFacts === undefined ? {} : { sessionWorkspaceFacts: options.sessionWorkspaceFacts }),
     ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
+    ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
   })
   return { owner, diag }
 }
@@ -1402,6 +1405,10 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
   const probe = new PresentationProbe()
   let renameCalls = 0
   const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => ({
+      kind: 'editable',
+      intent: { kind: 'selected-session-rename-intent' },
+    }),
     onRenameSession: async () => {
       renameCalls += 1
       return { kind: 'renamed', title: 'new title', notice: 'Session renamed' }
@@ -1415,10 +1422,12 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
   // A refresh is already in flight when the title settlement arrives.
   owner.refresh()
   await waitUntil('the in-flight refresh starts', () => listCalls === 2)
-  const outcome = await probe.requests[0]!.onRenameSession!(
+  const admission = probe.requests[0]!.onRenameAdmission!(
     { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
-    'new title',
   )
+  assert.equal(admission.kind, 'editable')
+  if (admission.kind !== 'editable') assert.fail('read-owner rename admission')
+  const outcome = await probe.requests[0]!.onRenameSession!(admission.intent, 'new title')
   assert.deepEqual(outcome, { kind: 'renamed', title: 'new title', notice: 'Session renamed' })
   assert.equal(renameCalls, 1)
   second.resolve([
@@ -1445,17 +1454,100 @@ test('a refused rename does not schedule a roster refresh', async (t) => {
   })
   const probe = new PresentationProbe()
   const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => ({
+      kind: 'editable',
+      intent: { kind: 'selected-session-rename-intent' },
+    }),
     onRenameSession: async () => ({ kind: 'refused', notice: 'Not renamed · invalid' }),
   })
   t.after(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
   assert.equal(listCalls, 1)
-  const outcome = await probe.requests[0]!.onRenameSession!(
+  const admission = probe.requests[0]!.onRenameAdmission!(
     { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
-    'bad',
   )
+  assert.equal(admission.kind, 'editable')
+  if (admission.kind !== 'editable') assert.fail('read-owner rename admission')
+  const outcome = await probe.requests[0]!.onRenameSession!(admission.intent, 'bad')
   assert.equal(outcome.kind, 'refused')
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(listCalls, 1, 'a proven pre-write refusal never triggers a roster read')
+})
+
+test('Rename admission refuses an unknown title and never creates an editable witness', async (t) => {
+  let admissionCalls = 0
+  let renameCalls = 0
+  const read = reader({
+    list: async () => [row('session-unknown-title')],
+    projectionBatch: async () => new Map(),
+  })
+  const probe = new PresentationProbe()
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => {
+      admissionCalls += 1
+      return { kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }
+    },
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the unknown-title row is listed', () => probe.latest()?.rows.some(entry => entry.id === 'session-unknown-title') === true)
+  const admission = probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-unknown-title', viewRevision: 1, formatStatus: 'current',
+  })
+  assert.deepEqual(admission, { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE })
+  assert.equal(admissionCalls, 1, 'the backend admission was consulted before the title gate')
+  assert.equal(renameCalls, 0)
+})
+
+test('Rename uses a proved empty title, and a later title/roster change makes the original intent stale', async (t) => {
+  let rows = [row('session-empty', { titleKnown: true })]
+  let renameCalls = 0
+  const read = reader({
+    list: async () => rows,
+    projectionBatch: async entries => new Map(entries.map(entry => [entry.id, {
+      ...((entry as SessionSummary & { titleKnown?: boolean }).titleKnown === true ? { titleKnown: true } : {}),
+      ...(entry.title === undefined ? {} : { title: entry.title }),
+    }])),
+  })
+  const probe = new PresentationProbe()
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => ({ kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }),
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the proved-empty row is accepted', () => probe.latest()?.rows.some(entry =>
+    entry.id === 'session-empty' && entry.titleKnown === true) === true)
+  const admission = probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
+  })
+  assert.equal(admission.kind, 'editable')
+  if (admission.kind !== 'editable') assert.fail('empty title admission')
+  assert.deepEqual(admission.title, { kind: 'empty' })
+
+  rows = [row('session-empty', { title: 'late title' })]
+  owner.refresh()
+  await waitUntil('the late title is accepted', () => probe.latest()?.rows.some(entry =>
+    entry.id === 'session-empty' && entry.title === 'late title') === true)
+  assert.deepEqual(await probe.requests[0]!.onRenameSession!(admission.intent, 'new'), { kind: 'stale' })
+  assert.equal(renameCalls, 0, 'the changed title never reaches the title write')
+
+  const fresh = probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
+  })
+  assert.equal(fresh.kind, 'editable')
+  if (fresh.kind !== 'editable') assert.fail('fresh title admission')
+  rows = []
+  owner.refresh()
+  await waitUntil('the target leaves the roster', () => (probe.latest()?.rows.length ?? 0) === 0)
+  assert.deepEqual(await probe.requests[0]!.onRenameSession!(fresh.intent, 'new'), { kind: 'stale' })
+  assert.equal(renameCalls, 0, 'a removed target never reaches the title write')
 })

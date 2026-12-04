@@ -3,7 +3,12 @@ import type { SessionSummary } from '../../runtime/session-reader-port.ts'
 import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
-import type { SessionArchiveActionOutcome } from './session-archive-action.ts'
+import type {
+  SessionArchiveActionOutcome,
+  SessionRenameActionOutcome,
+  SessionRenameIntent,
+  SessionRenameTarget,
+} from './session-archive-action.ts'
 
 export interface SessionBrowserWorkspaceMetadata {
   readonly workspaceId: string
@@ -22,10 +27,26 @@ export type SessionBrowserArchiveFact = 'current' | 'archived' | 'unknown'
 
 export type SessionBrowserRow = SessionSummary & {
   readonly title?: string
+  /** True only when the accepted projection proved the title outcome; absent
+   *  means unknown and must never open an empty editable title. */
+  readonly titleKnown?: boolean
   readonly workspace?: SessionBrowserWorkspaceMetadata
   /** The row's archive posture from the SAME accepted Workspace snapshot. */
   readonly archive?: SessionBrowserArchiveFact
 }
+
+/** The exact title fact carried by a pre-editor admission. `empty` is a
+ *  proved no-title outcome; `unknown` never reaches an editable editor. */
+export type SessionBrowserRenameTitle =
+  | { readonly kind: 'known'; readonly value: string }
+  | { readonly kind: 'empty' }
+
+export type SessionBrowserRenameAdmission =
+  | { readonly kind: 'editable'; readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }
+  | { readonly kind: 'open-required'; readonly notice: string }
+  | { readonly kind: 'stale' }
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  | { readonly kind: 'busy'; readonly notice: string }
 
 export type SessionBrowserPriority = 'needs' | 'working' | 'unread' | 'recent'
 export type SessionBrowserPending =
@@ -331,13 +352,13 @@ export interface SessionBrowserPanelRequest {
   /** SB-4B: the ONE selected Rename owner of this composition. Absent = the
    *  presenter paints no Rename entry and dispatches nothing. */
   readonly onRenameSession?: (
-    target: import('./session-archive-action.ts').SessionRenameTarget,
+    intent: SessionRenameIntent,
     rawTitle: string,
-  ) => Promise<import('./session-archive-action.ts').SessionRenameActionOutcome>
+  ) => Promise<SessionRenameActionOutcome>
   /** The pre-editor admission; absent = no Rename entry. */
   readonly onRenameAdmission?: (
-    target: import('./session-archive-action.ts').SessionRenameTarget,
-  ) => import('./session-archive-action.ts').SessionRenameAdmissionOutcome
+    target: SessionRenameTarget,
+  ) => SessionBrowserRenameAdmission
   /** SB-3: copy the complete canonical Session id through the ONE shared
    *  client clipboard policy; `true` only when that policy delivered. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>

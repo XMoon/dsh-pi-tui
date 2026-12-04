@@ -138,20 +138,27 @@ function liveProjection(
     // (or the short-id presentation) still applies.
   }
   let title: string | undefined
+  let titleKnown = false
   if (projections !== undefined) {
     try {
       const values = projections.cachedSnapshot(liveSession, ['title', 'agentPreset'])?.values
-      if (typeof values?.title === 'string') title = values.title
+      if (values !== undefined) {
+        // The official live projection's absent/null title is a proved
+        // absence; a missing snapshot is still UNKNOWN, never empty.
+        titleKnown = true
+        if (typeof values.title === 'string') title = values.title
+      }
       if (preset === undefined && typeof values?.agentPreset === 'string') preset = values.agentPreset
     } catch {
       // A live session being torn down is not a picker error; the preset or
       // the short-id presentation still applies.
     }
   }
-  if (title === undefined && preset === undefined) return undefined
+  if (title === undefined && preset === undefined && !titleKnown) return undefined
   return {
     ...(title === undefined ? {} : { title }),
     ...(preset === undefined ? {} : { preset }),
+    ...(titleKnown ? { titleKnown: true } : {}),
   }
 }
 
@@ -199,12 +206,15 @@ export async function projectionBatch(
     const cached = header === undefined ? undefined : safeCachedSnapshot(cache, header)
     if (cached === undefined) continue
     const values = cached.values ?? {}
-    if (typeof values.title === 'string') {
-      result.set(row.id, { ...result.get(row.id), title: values.title })
-    }
-    if (typeof values.agentPreset === 'string') {
-      result.set(row.id, { ...result.get(row.id), preset: values.agentPreset })
-    }
+    // A real cached checkpoint proves the title outcome, including the
+    // official null/absent "no title yet"; a cold cache miss stays unknown.
+    const title = typeof values.title === 'string' ? values.title : undefined
+    result.set(row.id, {
+      ...result.get(row.id),
+      ...(title === undefined ? {} : { title }),
+      titleKnown: true,
+      ...(typeof values.agentPreset === 'string' ? { preset: values.agentPreset } : {}),
+    })
   }
   return result
 }
