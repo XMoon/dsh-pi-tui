@@ -289,7 +289,6 @@ interface RenameReadWitness {
   readonly target: SessionRenameTarget
   readonly listRevision: number
   readonly query: string
-  readonly title: SessionBrowserRenameTitle
   readonly formatStatus: SessionRenameTarget['formatStatus']
   readonly archive: SessionBrowserRow['archive']
 }
@@ -1639,7 +1638,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
                 target,
                 listRevision: panel.listRevision,
                 query: panel.query,
-                title,
                 formatStatus: row.formatStatus,
                 archive: row.archive,
               })
