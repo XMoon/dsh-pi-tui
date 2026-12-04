@@ -259,6 +259,8 @@ export interface SessionBrowserReadOwnerOptions {
     intent: SessionRenameIntent,
     rawTitle: string,
     liveAdmission?: import('./session-archive-action.ts').SessionRenameLiveAdmission,
+    exactTitle?: import('./session-browser-presentation.ts').SessionBrowserRenameTitle,
+    signal?: AbortSignal,
   ) => Promise<SessionRenameActionOutcome>
   /** The pre-editor backend admission. The read owner adds the accepted
    *  title/roster/Search witness around its editable outcome. */
@@ -367,6 +369,23 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     return { kind: 'empty' }
   }
 
+  /** The selected EXACT cut is the only edit-authority source. A list row,
+   *  cache, predecessor hint or Inspector display label is not enough: the one
+   *  existing Inspector source must have proved its own title cell for this
+   *  exact Session. */
+  const exactRenameTitleOf = (panel: ActiveRead, target: SessionRenameTarget): SessionBrowserRenameTitle | undefined => {
+    if (panel.inspectorId !== target.sessionId) return undefined
+    const snapshot = panel.inspectorSnapshot
+    if (snapshot === undefined || snapshot.sessionId !== target.sessionId || snapshot.state !== 'ready') return undefined
+    // A refreshing cut is an older exact value after a real source change; it
+    // is not current edit authority until the one trailing read commits.
+    if (snapshot.refreshing) return undefined
+    if (snapshot.data.titleKnown !== true) return undefined
+    return snapshot.data.title === undefined
+      ? { kind: 'empty' }
+      : { kind: 'known', value: snapshot.data.title }
+  }
+
   const sameRenameTitle = (left: SessionBrowserRenameTitle, right: SessionBrowserRenameTitle): boolean =>
     left.kind === right.kind
     && (left.kind === 'empty' || (right.kind === 'known' && left.value === right.value))
@@ -379,8 +398,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const row = renameRowOf(panel, witness.target)
     if (row === undefined || row.id !== witness.target.sessionId) return false
     if (row.formatStatus !== witness.formatStatus || row.archive !== witness.archive) return false
-    const title = renameTitleOf(row)
-    return title !== undefined && sameRenameTitle(title, witness.title)
+    // When the exact Inspector cut is still present it is part of the live
+    // proof; if the UI has legitimately cleared it, the final adapter still
+    // compares the original exact title with its acquired authority.
+    const exactNow = exactRenameTitleOf(panel, witness.target)
+    return exactNow === undefined || sameRenameTitle(exactNow, witness.title)
   }
 
   const snapshotOf = (panel: ActiveRead): SessionBrowserReadSnapshot => ({
@@ -1629,7 +1651,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
               if (admission.kind !== 'editable') return admission
               const row = renameRowOf(panel, target)
               if (row === undefined) return { kind: 'stale' }
-              const title = renameTitleOf(row)
+              const title = exactRenameTitleOf(panel, target)
               if (title === undefined) {
                 return { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE }
               }
@@ -1662,7 +1684,13 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
               const liveAdmission = (): boolean =>
                 (liveSeat === undefined || liveSeat()) && renameReadLive(panel, witness)
               if (!liveAdmission()) return { kind: 'stale' }
-              const outcome = await options.onRenameSession!(intent, rawTitle, liveAdmission)
+              const outcome = await options.onRenameSession!(
+                intent,
+                rawTitle,
+                liveAdmission,
+                witness.title,
+                panel.controller.signal,
+              )
               if (outcome.kind === 'renamed'
                 || outcome.kind === 'indeterminate'
                 || outcome.kind === 'committed-with-cleanup-issue') {

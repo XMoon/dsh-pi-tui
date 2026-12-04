@@ -168,6 +168,8 @@ export interface SessionArchiveActionDeps {
     intent: SessionRenameStoredIntent,
     title: string,
     liveAdmission?: SessionRenameLiveAdmission,
+    expectedTitle?: string | null,
+    signal?: AbortSignal,
   ) => Promise<SelectedSessionTitleOutcome>
   readonly diag: Diag
 }
@@ -325,6 +327,8 @@ export class SessionArchiveActionOwner {
     intent: SessionRenameIntent,
     rawTitle: string,
     liveAdmission?: SessionRenameLiveAdmission,
+    exactTitle?: import('./session-browser-presentation.ts').SessionBrowserRenameTitle,
+    signal?: AbortSignal,
   ): Promise<SessionRenameActionOutcome> {
     const witness = this.intents.get(intent)
     if (witness === undefined) return { kind: 'stale' }
@@ -352,14 +356,19 @@ export class SessionArchiveActionOwner {
     // write admission. The backend repeats this check at its actual sink cut.
     if (liveAdmission !== undefined && !liveAdmission()) return { kind: 'stale' }
     this.inFlight.add(target.sessionId)
+    const expectedTitle = exactTitle === undefined
+      ? undefined
+      : exactTitle.kind === 'empty' ? null : exactTitle.value
     try {
       const outcome = witness.current
-        ? await currentRename(witness, rawTitle, liveAdmission)
+        ? await currentRename(witness, rawTitle, liveAdmission, expectedTitle, signal)
         : await selected.renameNonCurrent({
           sessionId: target.sessionId,
           title: rawTitle,
           ...(target.formatStatus === undefined ? {} : { formatStatus: target.formatStatus }),
           ...(liveAdmission === undefined ? {} : { canDispatch: liveAdmission }),
+          ...(expectedTitle === undefined ? {} : { expectedTitle }),
+          ...(signal === undefined ? {} : { signal }),
         }, witness.authority)
       return this.settleRename(outcome)
     } finally {

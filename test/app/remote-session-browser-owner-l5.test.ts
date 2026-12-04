@@ -12,6 +12,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
 import { SessionArchiveActionOwner } from '../../src/app/command/session-archive-action.ts'
@@ -128,7 +129,14 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
   // The first accepted turn clears the official summary bit. The Client store
   // pushes that same row through RemoteSessionReader.rowsOf; no renderer-side
   // blank lookup or optimistic false is involved.
-  currentSession.append('turn/start', { turn: 0 })
+  currentSession.append('turn/start', { turn: 1 })
+  currentSession.append('user/message', {
+    id: MessageId('l5-rename-current-user'),
+    role: 'user',
+    content: [{ type: 'text', text: 'current seed turn' }],
+    source: { kind: 'user' },
+  }, { surfaceOp: 'append' })
+  currentSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   await waitFor('the official nonblank push reaches the owner', () =>
     presentation.latest()?.rows.find(entry => entry.id === CURRENT)?.blank === false)
 
@@ -236,7 +244,11 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   const host = await createRemoteApplicationHostFixture(life, 'l5-selected-rename')
   const currentSessionId = SessionId('l5-rename-current')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
-    create(header: unknown, options?: unknown): Promise<{ flush(): Promise<void>; close(): Promise<void> }>
+    create(header: unknown, options?: unknown): Promise<{
+      append(events: readonly unknown[]): Promise<void>
+      flush(): Promise<void>
+      close(): Promise<void>
+    }>
     open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown; seq?: number }[] }>; close(): Promise<void> }>
   }
   const coldId = SessionId('l5-rename-cold')
@@ -248,6 +260,19 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     isSeeded: false,
     delegationDepth: 0,
   })
+  await cold.append([
+    { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+    {
+      type: 'user/message', seq: 1, time: 1, surfaceOp: 'append',
+      data: {
+        id: MessageId('l5-rename-cold-user'),
+        role: 'user',
+        content: [{ type: 'text', text: 'cold seed turn' }],
+        source: { kind: 'user' },
+      },
+    },
+    { type: 'turn/end', seq: 2, time: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+  ])
   await cold.flush()
   await cold.close()
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
@@ -269,6 +294,14 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   await client.sessions.refresh()
   const currentSession = host.ctx.sessions.get(currentSessionId)
   assert.ok(currentSession, 'the current Session is created through the official post-controller lifecycle')
+  currentSession.append('turn/start', { turn: 1 })
+  currentSession.append('user/message', {
+    id: MessageId('l5-rename-current-user'),
+    role: 'user',
+    content: [{ type: 'text', text: 'current seed turn' }],
+    source: { kind: 'user' },
+  }, { surfaceOp: 'append' })
+  currentSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   t.after(async () => {
     await allocation.dispose()
     await client.dispose()
@@ -278,22 +311,6 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   await waitFor('the official list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await client.sessions.refresh()
   await waitFor('the cold row is listed', () => client.sessions.list.getSnapshot().ids.includes(coldId))
-  // Give the cold Session a real durable title and projection in this Client
-  // without keeping any reference: it is still COLD from A's perspective (no
-  // retained binding at admission), but the title fact is now known rather
-  // than an unproved empty editor.
-  const seedRef = client.sessions.retain(coldId, { source: 'tuiOperation' })
-  await seedRef.ready
-  const seedBinding = client.sessions.binding(coldId)
-  assert.ok(seedBinding, 'the seed cold title uses the official binding')
-  const seeded = await seedBinding.session.rename('cold seed title')
-  assert.equal(seeded.ok, true, JSON.stringify(seeded))
-  seedRef.release()
-  await client.sessions.refresh()
-  assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 0,
-    'the seeded cold target has no retained reference at admission')
-  assert.equal(client.sessions.binding(coldId), undefined,
-    'the seeded cold target is genuinely unbound from A at admission')
   const generation = client.connection.generation
   const forwarded = client.remote.$on.bind(client.remote)
   const reader = new RemoteSessionReader(client.sessions, generation)
@@ -346,16 +363,26 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     sessionWorkspaceFacts: facts,
     workspaceArchive,
     onRenameAdmission: target => action.renameAdmission(target),
-    onRenameSession: (intent, rawTitle, liveAdmission) => action.rename(intent, rawTitle, liveAdmission),
+    onRenameSession: (intent, rawTitle, liveAdmission, exactTitle, signal) =>
+      action.rename(intent, rawTitle, liveAdmission, exactTitle, signal),
   })
   t.after(() => owner.dispose())
   const ownerHandle = owner.open()
   await waitFor('the current row is listed', () => presentation.latest()?.rows.some(row => row.id === String(currentSessionId)) === true)
   await waitFor('the cold row is listed', () => presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
+  const selectExact = async (id: ReturnType<typeof SessionId>): Promise<void> => {
+    const request = presentation.requests.at(-1)!
+    request.onInspectorSelection?.({ sessionId: String(id), origin: 'browse' })
+    await waitFor('the exact Inspector title is ready', () => {
+      const inspector = presentation.latest()?.inspector
+      return inspector?.sessionId === String(id) && inspector.state === 'ready'
+    })
+  }
   const revision = workspaceArchive.revision()
   const rowCold = presentation.latest()!.rows.find(row => row.id === String(coldId))!
   assert.equal(rowCold.formatStatus, 'current', 'the cold row carries the official current format fact')
 
+  await selectExact(currentSessionId)
   const currentAdmission = presentation.requests[0]!.onRenameAdmission!(
     { sessionId: String(currentSessionId), viewRevision: revision, formatStatus: 'current' },
   )
@@ -374,6 +401,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     'the current selected rename leaves the pre-existing reference count unchanged')
   await waitFor('the post-mutation refresh adopts the current title', () =>
     presentation.latest()?.rows.find(row => row.id === String(currentSessionId))?.title === 'bound selected title')
+  await selectExact(coldId)
   const coldAdmission = presentation.requests[0]!.onRenameAdmission!(
     { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
   )
@@ -391,14 +419,15 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   let coldTitles: readonly { type: string; data?: unknown }[] = []
   try { coldTitles = (await coldEvents.read()).events } finally { await coldEvents.close() }
   assert.equal(coldTitles.filter(event => event.type === 'session/title'
-    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 2,
-  'the seed title + selected title are the two durable user title events')
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 1,
+  'the cold selected title is the one durable user title event')
   await waitFor('the open roster refreshes the accepted cold title', () =>
     presentation.latest()?.rows.find(row => row.id === String(coldId))?.title === 'cold selected title')
 
   // A REAL carrier reconnect after admission, before Save: the original
   // intent can never be re-targeted to the recovered generation and writes
   // nothing. This is the live-graph pre-dispatch stale boundary, not a fake.
+  await selectExact(currentSessionId)
   const staleAdmission = presentation.requests[0]!.onRenameAdmission!(
     { sessionId: String(currentSessionId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
   )
@@ -429,6 +458,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   const originalRename = liveBinding.session.rename
   liveBinding.session.rename = (async () => ({ ok: false, error: { code: 'gateway/cancelled' } })) as unknown as typeof liveBinding.session.rename
   try {
+    await selectExact(currentSessionId)
     const unknownAdmission = presentation.requests[0]!.onRenameAdmission!(
       { sessionId: String(currentSessionId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
     )
@@ -461,6 +491,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   }) as typeof client.sessions.retain
   try {
     injectCleanupFailure = true
+    await selectExact(currentSessionId)
     const cleanupAdmission = presentation.requests[0]!.onRenameAdmission!(
       { sessionId: String(currentSessionId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
     )
@@ -490,6 +521,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   // operation reference; a fresh intent afterwards must still succeed.
   await waitFor('the accepted cold title is painted before the ready-window case', () =>
     presentation.latest()?.rows.find(row => row.id === String(coldId))?.title === 'cold selected title')
+  await selectExact(coldId)
   const readyAdmission = presentation.requests[0]!.onRenameAdmission!(
     { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
   )
@@ -518,10 +550,23 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
       originalRelease()
     }
     const originalReady = reference.ready
+    const retainSignal = retainOptions.signal
+    const officialReady = readyGate.then(() => originalReady)
+    // The held official opening is a controlled test seam; the production
+    // signal must still cancel THIS waiter before the held gate is released.
+    officialReady.catch(() => {})
+    const aborted = new Promise<never>((_, reject) => {
+      if (retainSignal === undefined) return
+      if (retainSignal.aborted) {
+        reject(retainSignal.reason)
+        return
+      }
+      retainSignal.addEventListener('abort', () => reject(retainSignal.reason), { once: true })
+    })
     signalReadyStart()
     return {
       ...reference,
-      ready: (async () => { await readyGate; return originalReady })(),
+      ready: (async () => await Promise.race([officialReady, aborted]))(),
     } as unknown as typeof reference
   }) as typeof client.sessions.retain
   let readyOutcome: { readonly kind: string } | undefined
@@ -529,10 +574,14 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     const readyPromise = presentation.requests[0]!.onRenameSession!(readyAdmission.intent, 'must not write')
     await readyStarted
     ownerHandle.close()
-    releaseReady()
+    // The panel retirement aborts the existing read-owner controller. The
+    // selected waiter must settle and release BEFORE the held opening gate is
+    // released; the gate is only a test seam for the official pending open.
     readyOutcome = await readyPromise
     assert.deepEqual(readyOutcome, { kind: 'stale' })
+    assert.equal(controlledReleaseCalls, 1, 'retirement releases before the held opening settles')
   } finally {
+    releaseReady()
     client.sessions.retain = originalRetainForReady
   }
   assert.equal(controlledRenameCalls, 0, 'the closed original panel reaches no official rename')
@@ -556,6 +605,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   owner.open()
   await waitFor('the reopened panel lists the cold target', () =>
     presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
+  await selectExact(coldId)
   const freshReadyAdmission = presentation.requests.at(-1)!.onRenameAdmission!(
     { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
   )

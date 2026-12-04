@@ -32,6 +32,10 @@ interface RemoteTitleBindingLike {
   readonly session: {
     getSnapshot(): { readonly openState?: string }
     rename(title: string): Promise<RemoteTitleResult>
+    readonly projections?: {
+      seqOf(key: string): number | undefined
+      get(key: string): unknown
+    }
   }
 }
 
@@ -153,6 +157,7 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
     title: string,
     authority: SelectedSessionTitleAuthority,
     canDispatch?: () => boolean,
+    expectedTitle?: string | null,
   ): Promise<SelectedSessionTitleOutcome> {
     const original = remoteAuthorityOf(authority, sessionId, 'current')
     if (original === undefined) return { kind: 'stale' }
@@ -179,6 +184,8 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
       } else if (!sameGeneration(original.generation, this.deps.generation.getSnapshot())) {
         outcome = { kind: 'stale' }
       } else if (canDispatch !== undefined && !canDispatch()) {
+        outcome = { kind: 'stale' }
+      } else if (expectedTitle !== undefined && !this.matchesExactTitle(binding, expectedTitle)) {
         outcome = { kind: 'stale' }
       } else {
         outcome = await this.renameBinding(binding, title)
@@ -260,6 +267,8 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
           outcome = { kind: 'stale' }
         } else if (request.canDispatch !== undefined && !request.canDispatch()) {
           outcome = { kind: 'stale' }
+        } else if (request.expectedTitle !== undefined && !this.matchesExactTitle(binding, request.expectedTitle)) {
+          outcome = { kind: 'stale' }
         } else {
           const formatAtDispatch = this.deps.sessions.list.getSnapshot().byId[request.sessionId]?.formatStatus
           if (formatAtDispatch === 'migration-required') {
@@ -277,6 +286,13 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
       }
     }
     return this.withCleanupIssue(outcome, cleanupError)
+  }
+
+  private matchesExactTitle(binding: RemoteTitleBindingLike, expected: string | null): boolean {
+    const projections = binding.session.projections
+    if (projections === undefined || projections.seqOf('title') === undefined) return false
+    const title = projections.get('title')
+    return (title === null || typeof title === 'string') && Object.is(title, expected)
   }
 
   private withCleanupIssue(

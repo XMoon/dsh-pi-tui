@@ -272,6 +272,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   let presentedInitialDirectoryPath: string | undefined
   let presentedHandleDisposed: boolean | undefined
   let latestPresentedHandle: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelHandle | undefined
+  let latestReadSnapshot: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserReadSnapshot | undefined
   const inspectorSelections: Array<import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined> = []
   const readPresentation = {
     open: (request: Parameters<typeof browserPresentation.open>[0]) => {
@@ -288,7 +289,18 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
           own(selection)
         },
       }
-      const handle = browserPresentation.open(observed)
+      const rawHandle = browserPresentation.open(observed)
+      const handle = {
+        isDisposed: () => rawHandle.isDisposed(),
+        setSnapshot: (
+          snapshot: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserReadSnapshot,
+          options?: { readonly initialQuery?: string; readonly inspectorOnly?: boolean },
+        ) => {
+          latestReadSnapshot = snapshot
+          rawHandle.setSnapshot(snapshot, options)
+        },
+        close: () => rawHandle.close(),
+      }
       latestPresentedHandle = handle
       presentedHandleDisposed = handle.isDisposed()
       return handle
@@ -353,6 +365,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     presentedInitialDirectoryPath: () => presentedInitialDirectoryPath,
     presentedHandleDisposed: () => presentedHandleDisposed,
     presentedHandleIsDisposed: () => latestPresentedHandle?.isDisposed(),
+    latestInspector: () => latestReadSnapshot?.inspector,
     publishSnapshot: (
       snapshot: SessionBrowserReadSnapshot,
       options?: { readonly initialQuery?: string; readonly inspectorOnly?: boolean },
@@ -3622,6 +3635,18 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
     }),
+    openInspector: (sessionId) => ({
+      read: async () => ({
+        kind: 'ready',
+        data: {
+          sessionId,
+          asOfSeq: 0,
+          titleKnown: true,
+          title: sessionId === 'session-rename' ? 'Other title' : 'Current title',
+        },
+      }),
+      dispose: () => {},
+    }),
   }
   const m = await mounted(t, reader({
     list: async () => [
@@ -3644,6 +3669,7 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
   await waitUntil('the rename row is listed', () => items(pane).some(item => item.id === 'session:session-rename'))
   sendSelect(pane, 'session:session-rename', picker(pane)!.id)
   await waitUntil('the rename row is selected', () => props(pane).selected === 'session:session-rename')
+  await waitUntil('the exact title is proved before Rename', () => m.latestInspector()?.state === 'ready')
   await openActions(pane)
   assert.ok(items(pane).some(item => item.label === 'Rename session [R]'), JSON.stringify(items(pane).map(item => item.label)))
   await chooseMenuItem(pane, 'Rename session [R]')
@@ -3680,6 +3706,18 @@ test('a modal seat taken during the Rename busy repaint suppresses the TSP Save'
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
     }),
+    openInspector: (sessionId) => ({
+      read: async () => ({
+        kind: 'ready',
+        data: {
+          sessionId,
+          asOfSeq: 0,
+          titleKnown: true,
+          title: sessionId === 'session-seat' ? 'Seat title' : 'Current',
+        },
+      }),
+      dispose: () => {},
+    }),
   }
   const m = await mounted(t, reader({
     list: async () => [
@@ -3702,6 +3740,7 @@ test('a modal seat taken during the Rename busy repaint suppresses the TSP Save'
   await waitUntil('the Rename row is listed', () => items(pane).some(item => item.id === 'session:session-seat'))
   sendSelect(pane, 'session:session-seat', picker(pane)!.id)
   await waitUntil('the Rename row is selected', () => props(pane).selected === 'session:session-seat')
+  await waitUntil('the exact title is proved before Rename', () => m.latestInspector()?.state === 'ready')
   await openActions(pane)
   await chooseMenuItem(pane, 'Rename session [R]')
   await waitUntil('the Rename editor opens', () => String(props(pane).title) === 'Rename session')

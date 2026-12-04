@@ -461,18 +461,22 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   migration-required, unknown-format, subagent and stale targets dispatch
   nothing. Admission mints ONE opaque original intent: Save must present that
   same intent, never a re-resolved target, and the exact current scope, parked
-  Agent/Session, Remote binding/generation, active read panel and accepted
-  roster/Search title fact are re-proved at dispatch and again after any busy
+  Agent/Session, Remote binding/generation, active read panel and original
+  exact title proof are re-proved at dispatch and again after any busy
   repaint/`ready` wait. A same-id replacement, lost/changed target, revoked
-  panel or title change is stale and writes nothing. The editor opens only
-  when the accepted selected projection proves the raw title (a real value or
-  a proved absence); an unknown/loading title is a truthful unavailable
-  notice, never an apparently authoritative empty buffer, and a late title
-  never rewrites user input. Save/Cancel never rewrites the main draft or
-  optimistically rewrites the roster; the Host normalizes the accepted title,
-  an empty local title is refused, and a post-dispatch cancellation/transport
-  loss is reported as indeterminate (never retried or rolled back). A settled
-  title write
+  panel or exact title change is stale and writes nothing. The editor opens
+  only from the selected exact Inspector cut's own raw title cell (a real value
+  or a proved null); list/cache/predecessor labels are display hints and never
+  edit authority. An unknown/loading title is a truthful unavailable notice,
+  never an apparently authoritative empty buffer, and a late title never
+  rewrites user input. The exact raw title is carried to the sink: Direct
+  re-reads the official live title projection of the admitted Agent/Session;
+  Remote re-reads the exact opened binding's sequenced title projection after
+  `ready`, including its own accepted cold retain. Save/Cancel never rewrites
+  the main draft or optimistically rewrites the roster; the Host normalizes the
+  accepted title, an empty local title is refused, and a post-dispatch
+  cancellation/transport loss is reported as indeterminate (never retried or
+  rolled back). A settled title write
   requests the ONE read owner's authoritative refresh, which reconciles the
   row/title and Search metadata through the existing generation; it never
   creates a second roster, title store or search index.

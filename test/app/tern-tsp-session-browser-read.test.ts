@@ -1030,6 +1030,42 @@ function inspectorFactsOf(probe: InspectorProbe): SessionWorkspaceFactsPort {
   }
 }
 
+function exactTitleFacts(readTitle: () => string | null): SessionWorkspaceFactsPort {
+  return {
+    readActivity: async () => [],
+    observeActivity: () => inertActivityObservation(),
+    followWorkspaces: () => ({
+      isCurrent: () => true,
+      dispose: () => {},
+      [Symbol.asyncIterator]: async function* (): AsyncGenerator<never> {
+        await new Promise<void>(() => {})
+      },
+    }),
+    openInspector: (sessionId) => ({
+      read: async () => {
+        const title = readTitle()
+        return {
+          kind: 'ready',
+          data: {
+            sessionId,
+            asOfSeq: 0,
+            titleKnown: true,
+            ...(title === null ? {} : { title }),
+          },
+        }
+      },
+      dispose: () => {},
+    }),
+  }
+}
+
+async function selectExact(probe: PresentationProbe, sessionId: string): Promise<void> {
+  probe.requests[0]!.onInspectorSelection?.({ sessionId, origin: 'browse' })
+  await waitUntil('the exact Inspector title is ready', () =>
+    probe.latest()?.inspector?.state === 'ready'
+    && probe.latest()?.inspector?.sessionId === sessionId)
+}
+
 function inspectorData(sessionId: string, turns: number, asOfSeq = turns): SessionInspectorData {
   return {
     sessionId,
@@ -1408,6 +1444,7 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
   const probe = new PresentationProbe()
   let renameCalls = 0
   const { owner, diag } = ownerFor(probe, read, {
+    sessionWorkspaceFacts: exactTitleFacts(() => 'sibling'),
     onRenameAdmission: () => ({
       kind: 'editable',
       intent: { kind: 'selected-session-rename-intent' },
@@ -1422,6 +1459,7 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
   await waitUntil('the first roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
   assert.equal(listCalls, 1)
 
+  await selectExact(probe, 'session-other')
   // A refresh is already in flight when the title settlement arrives.
   owner.refresh()
   await waitUntil('the in-flight refresh starts', () => listCalls === 2)
@@ -1457,6 +1495,7 @@ test('a refused rename does not schedule a roster refresh', async (t) => {
   })
   const probe = new PresentationProbe()
   const { owner, diag } = ownerFor(probe, read, {
+    sessionWorkspaceFacts: exactTitleFacts(() => 'other'),
     onRenameAdmission: () => ({
       kind: 'editable',
       intent: { kind: 'selected-session-rename-intent' },
@@ -1467,6 +1506,7 @@ test('a refused rename does not schedule a roster refresh', async (t) => {
   owner.open()
   await waitUntil('the roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
   assert.equal(listCalls, 1)
+  await selectExact(probe, 'session-other')
   const admission = probe.requests[0]!.onRenameAdmission!(
     { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
   )
@@ -1543,7 +1583,9 @@ test('Rename uses a proved empty title, and a later title/roster change makes th
     }])),
   })
   const probe = new PresentationProbe()
+  let exactTitle: string | null = null
   const { owner, diag } = ownerFor(probe, read, {
+    sessionWorkspaceFacts: exactTitleFacts(() => exactTitle),
     onRenameAdmission: () => ({ kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }),
     onRenameSession: async () => {
       renameCalls += 1
@@ -1554,6 +1596,7 @@ test('Rename uses a proved empty title, and a later title/roster change makes th
   owner.open()
   await waitUntil('the proved-empty row is accepted', () => probe.latest()?.rows.some(entry =>
     entry.id === 'session-empty' && entry.titleKnown === true) === true)
+  await selectExact(probe, 'session-empty')
   const admission = probe.requests[0]!.onRenameAdmission!({
     sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
   })
@@ -1562,9 +1605,13 @@ test('Rename uses a proved empty title, and a later title/roster change makes th
   assert.deepEqual(admission.title, { kind: 'empty' })
 
   rows = [row('session-empty', { title: 'late title' })]
+  exactTitle = 'late title'
+  probe.requests[0]!.onInspectorSelection?.(undefined)
+  probe.requests[0]!.onInspectorSelection?.({ sessionId: 'session-empty', origin: 'browse' })
   owner.refresh()
-  await waitUntil('the late title is accepted', () => probe.latest()?.rows.some(entry =>
-    entry.id === 'session-empty' && entry.title === 'late title') === true)
+  await waitUntil('the late exact title is accepted', () =>
+    probe.latest()?.inspector?.state === 'ready'
+    && (probe.latest()?.inspector as { data?: { title?: string } } | undefined)?.data?.title === 'late title')
   assert.deepEqual(await probe.requests[0]!.onRenameSession!(admission.intent, 'new'), { kind: 'stale' })
   assert.equal(renameCalls, 0, 'the changed title never reaches the title write')
 

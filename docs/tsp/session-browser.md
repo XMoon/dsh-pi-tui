@@ -288,9 +288,12 @@ production default; TSP keeps the experimental opt-in described in
   `edit` event (when a client emits it) updates the same raw buffer. `Save`
   (Enter/`Save`) presents the SAME admission intent to the shared
   selected-title owner; `Cancel` (Esc) writes nothing and returns to Actions.
-  A title the accepted projection has not proved, a changed roster/Search
-  target or a late title makes Save stale; a proved empty title prefill stays
-  empty. The row title is never optimistically rewritten; the shared read
+  A title only a list/cache/predecessor hint shows, a changed roster/Search
+  target or a changed exact raw-title cut makes Save stale; the selected exact
+  Inspector cut's own value or proved null is the prefill, and the final sink
+  re-proves the exact raw title against the admitted Direct Agent/Session or
+  the Remote opened binding. A proved empty title prefill stays empty. The row
+  title is never optimistically rewritten; the shared read
   owner's post-settlement authoritative refresh owns the visible title and
   Search metadata. Save/Cancel are the actual native footer actions; no new
   overlay or page is introduced.

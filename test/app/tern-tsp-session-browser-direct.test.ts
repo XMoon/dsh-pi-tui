@@ -20,6 +20,7 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 import { createDirectTspFixture, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+import { unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
 import { pickerNode, pickerProps, sendPickerAction, sendSelect, wireNodes } from '../support/tsp-picker-wire.ts'
 
 const BROWSER = 'session-browser-'
@@ -629,6 +630,7 @@ test('REAL_DIRECT_HEADLESS: the selected action writes the current title and ref
       borrowedAgentFor: id => agents.get(id),
       liveAgentFor: id => agents.get(id),
       liveSessionFor: id => sessions.get(id) as { readonly id: string } | undefined,
+      exactTitleFor: agent => exactProjection(agent.session.id),
       archiveEligibility: () => 'current',
     })
     const action = new SessionArchiveActionOwner({
@@ -638,7 +640,8 @@ test('REAL_DIRECT_HEADLESS: the selected action writes the current title and ref
       currentSessionId: () => a,
       selectedTitle,
       admitCurrent: sessionId => selectedTitle.admitCurrent(sessionId),
-      currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
+      currentRename: (intent, title, liveAdmission, expectedTitle) =>
+        selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority, liveAdmission, expectedTitle),
       diag,
     })
     const directReader = new DirectSessionReader(
@@ -649,6 +652,35 @@ test('REAL_DIRECT_HEADLESS: the selected action writes the current title and ref
       },
       { durableProjectionForSession: () => ({ lastUsed: null, next: null }) },
     )
+    const exactProjection = (sessionId: string): { readonly title: string | null } | undefined => {
+      const agent = agents.get(sessionId)
+      if (agent === undefined) return undefined
+      const projections = ctx.get('sessionProjections') as
+        | { snapshot(session: unknown, keys: readonly string[]): { readonly values?: Readonly<Record<string, unknown>> } | undefined }
+        | undefined
+      const values = projections?.snapshot(agent.session, ['title'])?.values
+      if (values === undefined || !Object.prototype.hasOwnProperty.call(values, 'title')) return undefined
+      return values.title === null || typeof values.title === 'string' ? { title: values.title } : undefined
+    }
+    const exactFacts = {
+      ...unconfiguredSessionWorkspaceFacts(),
+      openInspector: (sessionId: string) => ({
+        read: async () => {
+          const exact = exactProjection(sessionId)
+          if (exact === undefined) return { kind: 'unavailable' as const, message: 'exact title unavailable' }
+          return {
+            kind: 'ready' as const,
+            data: {
+              sessionId,
+              asOfSeq: 0,
+              titleKnown: true,
+              ...(exact.title === null || exact.title === '' ? {} : { title: exact.title }),
+            },
+          }
+        },
+        dispose: () => {},
+      }),
+    }
     const snapshots: SessionBrowserReadSnapshot[] = []
     const probe = {
       open: (request: SessionBrowserPanelRequest) => {
@@ -667,8 +699,10 @@ test('REAL_DIRECT_HEADLESS: the selected action writes the current title and ref
       }),
       diag,
       sessionId: () => a,
+      sessionWorkspaceFacts: exactFacts,
       onRenameAdmission: target => action.renameAdmission(target),
-      onRenameSession: (intent, rawTitle) => action.rename(intent, rawTitle),
+      onRenameSession: (intent, rawTitle, liveAdmission, exactTitle, signal) =>
+        action.rename(intent, rawTitle, liveAdmission, exactTitle, signal),
     })
     owner.open()
     await waitFor('both persisted rows reach the read owner', () => {
@@ -678,6 +712,8 @@ test('REAL_DIRECT_HEADLESS: the selected action writes the current title and ref
     const rowB = snapshots.at(-1)!.rows.find(row => row.id === b)!
     assert.equal(rowB.formatStatus, 'current', 'the persisted cold target carries the official current-format fact')
 
+    probeRequest!.onInspectorSelection?.({ sessionId: a, origin: 'browse' })
+    await waitFor('the exact Inspector title is ready', () => snapshots.at(-1)?.inspector?.state === 'ready')
     const currentAdmission = probeRequest!.onRenameAdmission!({ sessionId: a, viewRevision: 0, formatStatus: 'current' })
     assert.equal(currentAdmission.kind, 'editable', JSON.stringify(currentAdmission))
     if (currentAdmission.kind !== 'editable') assert.fail('current read-owner admission')
@@ -744,6 +780,9 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     assert.ok(entry, JSON.stringify((props(fixture.pane).items as Array<{ id?: string }>).map(item => item.id)))
     sendSelect(fixture.pane, String(entry!.id), pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the current Session row is selected', () => props(fixture.pane).selected === `session:${currentId}`)
+    // The existing 150ms selected-Inspector debounce; bounded observation
+    // window for the real asynchronous exact cut, not a blind sleep.
+    await new Promise<void>(resolve => setTimeout(resolve, 350))
     fixture.pane.key('\x1bOR')
     await waitFor('the production Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
     assert.ok((props(fixture.pane).items as Array<{ label?: string }>).some(item => item.label === 'Rename session [R]'),

@@ -84,6 +84,7 @@ test('INSPECTOR-01 the full legal cut maps every fixed Inspector field with its 
     model: { provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'high' },
     preset: 'reviewer',
     title: 'Inspector fixture',
+    titleKnown: true,
     effectiveCwd: '/host/project',
     goal: { objective: 'finish PR2', phase: 'active' },
     todos: { pending: 2, inProgress: 1, completed: 1 },
@@ -209,6 +210,7 @@ test('INSPECTOR-05 the existing detached status fields keep null/absent/unknown 
   assert.equal(explicitEmpty.goal, null, 'the official legal null goal is a known no-goal answer')
   assert.equal(explicitEmpty.todos, null, 'the official legal null todos is a known empty list')
   assert.equal(explicitEmpty.title, undefined, 'an empty title is absent, never an empty title fact')
+  assert.equal(explicitEmpty.titleKnown, true, 'an own empty title cell is a proved-empty title')
   assert.equal(explicitEmpty.preset, undefined)
   assert.equal(explicitEmpty.effectiveCwd, undefined, 'an empty workingDirectory never becomes an effective cwd')
 
@@ -225,4 +227,8 @@ test('INSPECTOR-05 the existing detached status fields keep null/absent/unknown 
   const unknown = detachSessionInspector(SESSION, 0, {})
   assert.deepEqual(unknown, { sessionId: SESSION, asOfSeq: 0 },
     'an empty projection dictionary carries only identity and the exact cut')
+  assert.equal(unknown.titleKnown, undefined, 'an omitted title cell is unknown, never empty')
+  const explicitNull = detachSessionInspector(SESSION, 0, fixture({ title: null }))
+  assert.equal(explicitNull.title, undefined)
+  assert.equal(explicitNull.titleKnown, true, 'the official legal null title cell is a proved-empty title')
 })
