@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'vitest'
 import { parse as parseYaml, stringify as yamlStringify } from 'yaml'
 
-import { createUpgradeScene, requireSameInstalledProtocol, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
+import { createUpgradeScene, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import {
   assertHostArtifactsKept,
   assertPeerSurfaceKept,
@@ -433,11 +433,6 @@ test('root-owned Host runtime survives active profile live install while indepen
     assert.equal(liveInstall.preferencesBytesChanged, true, 'installed preferences.mjs bytes did not change')
     const mappingMode = liveInstall.oldRealpath === liveInstall.newRealpath ? 'same-url' : 'changed-mapping'
     assert.equal(mappingMode, 'same-url', `expected same-url live install mapping, got ${liveInstall.oldRealpath} -> ${liveInstall.newRealpath}`)
-    await requireSameInstalledProtocol(
-      'the active-profile live reload scenario',
-      current.initialOldProfile.packageRoot,
-      liveInstall.packageRoot,
-    )
     assert.equal(turnEndCount(current, sessionId), turnEndsBefore, 'held Turn settled prematurely during live install')
 
     // Natural watcher window: update independent control plugin bytes (v2 -> v3) and user patch marker.

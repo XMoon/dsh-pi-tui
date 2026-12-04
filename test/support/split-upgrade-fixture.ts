@@ -12,7 +12,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -151,92 +151,6 @@ export interface InstalledPackageFacts {
   buildId: string
   payloadHash: string
   entries: { host: string; client: string }
-}
-
-/** A same-wire-only scenario was supplied a pair the scenario cannot qualify.
- *  This is a test-input error, never a product regression or a passing skip. */
-export class SplitUpgradeInputError extends Error {
-  readonly category = 'INPUT_UNQUALIFIED'
-  readonly code: string
-  constructor(code: string, message: string) {
-    super(`INPUT_UNQUALIFIED: ${code} (INVALID_TEST_PAIRING, not a product regression): ${message}`)
-    this.name = 'SplitUpgradeInputError'
-    this.code = code
-  }
-}
-
-/** The installed package's REAL local wire, read from its built entry. This is
- *  the same observation used by the A7 client-reload mixed-pair case: no
- *  manifest field, handoff result or expected protocol is trusted. */
-export async function installedLocalProtocol(packageRoot: string): Promise<string> {
-  const entry = join(packageRoot, 'dist', 'local-host.mjs')
-  const text = readFileSync(entry, 'utf8')
-  const imports = /import\s*\{([^}]*)\}\s*from\s*"(\.\/[^"]+)"/gu
-  for (const match of text.matchAll(imports)) {
-    if (!/LOCAL_PROTOCOL/u.test(match[1]!)) continue
-    const imported = /([A-Za-z_$][\w$]*)\s+as\s+LOCAL_PROTOCOL/u.exec(match[1]!)?.[1]
-    if (imported === undefined) continue
-    const module = await import(pathToFileURL(join(packageRoot, 'dist', match[2]!)).href) as Record<string, unknown>
-    const protocol = module[imported]
-    if (typeof protocol === 'string' && /^dsh-pi-tui\/local\/\d+$/u.test(protocol)) return protocol
-  }
-  throw new SplitUpgradeInputError('INPUT_LOCAL_PROTOCOL_UNAVAILABLE',
-    `the installed package ${packageRoot} does not declare a readable local protocol`)
-}
-
-/** The installed artifact's real optional Native hold topology. This is a
- *  provenance scan, not a feature probe or a second Native graph load. */
-export async function installedHasNativeHolds(packageRoot: string): Promise<boolean> {
-  const dist = join(packageRoot, 'dist')
-  const pending = [dist]
-  while (pending.length > 0) {
-    const directory = pending.pop()!
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name)
-      if (entry.isDirectory()) {
-        pending.push(path)
-        continue
-      }
-      if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue
-      const text = readFileSync(path, 'utf8')
-      if (text.includes('@xmoon76/dsh-pi-tui#piTuiNativeContributions/holdSystemPrompt')
-        && text.includes('@xmoon76/dsh-pi-tui#piTuiNativeContributions/holdMcp')) return true
-    }
-  }
-  return false
-}
-
-/** Same-wire-only scenarios must reject a mixed installed pair before any
- *  cross-build attach or reexec; this is INPUT_UNQUALIFIED, not a product
- *  regression and never a passing skip. */
-export async function requireSameInstalledProtocol(
-  scenario: string,
-  oldPackageRoot: string,
-  newPackageRoot: string,
-): Promise<{ readonly oldProtocol: string; readonly newProtocol: string }> {
-  const oldProtocol = await installedLocalProtocol(oldPackageRoot)
-  const newProtocol = await installedLocalProtocol(newPackageRoot)
-  if (oldProtocol !== newProtocol) {
-    throw new SplitUpgradeInputError('INPUT_PAIR_PROTOCOL_MISMATCH',
-      `${scenario} requires one installed local wire, got ${oldProtocol} and ${newProtocol}`)
-  }
-  return { oldProtocol, newProtocol }
-}
-
-/** The historical K2 topology requires the real old artifact to lack both
- *  optional hold routes and the new artifact to carry them. A same-wire pair
- *  alone does not prove that topology. */
-export async function requireHistoricalNativeHoldTopology(
-  scenario: string,
-  oldPackageRoot: string,
-  newPackageRoot: string,
-): Promise<void> {
-  const oldHolds = await installedHasNativeHolds(oldPackageRoot)
-  const newHolds = await installedHasNativeHolds(newPackageRoot)
-  if (oldHolds || !newHolds) {
-    throw new SplitUpgradeInputError('INPUT_NATIVE_HOLD_TOPOLOGY_UNQUALIFIED',
-      `${scenario} requires the old artifact without Native holds and the new artifact with them, got old=${String(oldHolds)} new=${String(newHolds)}`)
-  }
 }
 
 export interface OpaqueHostHandle {

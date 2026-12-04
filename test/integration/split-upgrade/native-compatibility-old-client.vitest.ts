@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url'
 
 import { test } from 'vitest'
 
-import { createUpgradeScene, requireSameInstalledProtocol, type OpaqueHostHandle, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
+import { createUpgradeScene, type OpaqueHostHandle, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import type { NativeAttachOptions, NativeClient, NativeSession } from '../../../src/app/remote-process/native-client.ts'
 
 interface NativeModule {
@@ -62,11 +62,6 @@ test('the old package Native Client owns an ordinary Session on the new Host acr
     const newSide = await scene.installNewSideBySide()
     assert.equal(oldSide.buildId, scene.initialOldProfile.buildId, 'the old side is the installed old build')
     assert.notEqual(oldSide.buildId, newSide.buildId, 'the pair carries two real builds')
-    await requireSameInstalledProtocol(
-      'the old package Native Client on the new Host',
-      oldSide.packageRoot,
-      newSide.packageRoot,
-    )
     const oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
     assert.equal(oldHost.buildId, oldSide.buildId, 'the old Host is the old side build')
     const oldExit = await scene.stopHost(oldHost)

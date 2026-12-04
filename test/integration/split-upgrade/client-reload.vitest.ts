@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { test } from 'vitest'
 
-import { createUpgradeScene, installedLocalProtocol, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
+import { createUpgradeScene, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import {
   RELOAD_NOTICE,
   assertHostArtifactsKept,
@@ -33,12 +35,32 @@ import {
 
 const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
 
+/** The installed candidate's REQUIRED local protocol, read from its real
+ *  artifact (the entry's LOCAL_PROTOCOL import), never from the handoff result.
+ *  This fixes the expected old/new pairing BEFORE the command under test. */
+async function installedLocalProtocol(packageRoot: string): Promise<string> {
+  const entry = join(packageRoot, 'dist', 'local-host.mjs')
+  const text = await readFile(entry, 'utf8')
+  const imports = /import\s*\{([^}]*)\}\s*from\s*"(\.\/[^"]+)"/gu
+  for (const match of text.matchAll(imports)) {
+    if (!/LOCAL_PROTOCOL/u.test(match[1]!)) continue
+    const imported = /([A-Za-z_$][\w$]*)\s+as\s+LOCAL_PROTOCOL/u.exec(match[1]!)?.[1]
+    if (imported === undefined) continue
+    const module = await import(pathToFileURL(join(packageRoot, 'dist', match[2]!)).href) as Record<string, unknown>
+    const protocol = module[imported]
+    if (typeof protocol === 'string' && /^dsh-pi-tui\/local\/\d+$/u.test(protocol)) return protocol
+  }
+  throw new Error(`the installed package ${packageRoot} does not declare a local protocol`)
+}
+
 async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<void> {
   let scene: UpgradeScene | undefined
   let primary: unknown
   try {
-    // The compatibility project supplies a genuine same-wire local/3 pair;
-    // the default project keeps its different-version admission.
+    // The default selected A7 pair uses different versions. A genuinely
+    // compatible local/3 pair shares SemVer, so this one explicit input
+    // selection opts that selected run into the existing compatibility policy;
+    // it does not change the default project or pair admission.
     scene = await createUpgradeScene({
       policy: process.env.SPLIT_VITEST_UPGRADE_POLICY === 'compatibility' ? 'compatibility' : 'default',
     })

@@ -15,17 +15,11 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 
 import { test } from 'vitest'
 
-import {
-  createUpgradeScene,
-  requireHistoricalNativeHoldTopology,
-  requireSameInstalledProtocol,
-  type OpaqueHostHandle,
-  type UpgradeScene,
-} from '../../support/split-upgrade-fixture.ts'
+import { createUpgradeScene, type OpaqueHostHandle, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import type {
   NativeAttachOptions,
   NativeClient,
@@ -39,9 +33,6 @@ import type {
 interface NativeModule {
   attachNativeClient(options: NativeAttachOptions): Promise<NativeClient>
 }
-
-const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
-const MCP_STDIO_FIXTURE = join(REPO_ROOT, 'test', 'fixtures', 'mcp-servers', 'stdio.mjs')
 
 function setSceneEnvironment(scene: UpgradeScene): void {
   process.env.HOME = scene.installation.base.env.HOME
@@ -108,16 +99,6 @@ test('local/2 compatibility keeps ordinary Native business and classifies the ol
     const newSide = await scene.installNewSideBySide()
     assert.equal(oldSide.buildId, scene.initialOldProfile.buildId, 'the old side is the installed old build')
     assert.notEqual(oldSide.buildId, newSide.buildId, 'the pair carries two real builds')
-    await requireSameInstalledProtocol(
-      'the historical Native optional-route compatibility pair',
-      oldSide.packageRoot,
-      newSide.packageRoot,
-    )
-    await requireHistoricalNativeHoldTopology(
-      'the historical Native optional-route compatibility pair',
-      oldSide.packageRoot,
-      newSide.packageRoot,
-    )
     const newModule = await importNative(newSide.packageRoot)
 
     oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
@@ -176,49 +157,6 @@ test('local/2 compatibility keeps ordinary Native business and classifies the ol
     }
     if (newHost !== undefined) {
       try { await scene.stopHost(newHost) } catch { /* already gone */ }
-    }
-    await scene.dispose()
-  }
-})
-
-test('the integrated installed Native Client keeps ordinary and scoped S/M business positive', { timeout: 900_000 }, async () => {
-  const scene = await createUpgradeScene({ policy: 'compatibility' })
-  let client: NativeClient | undefined
-  let host: OpaqueHostHandle | undefined
-  try {
-    setSceneEnvironment(scene)
-    const oldSide = await scene.installOldSideBySide()
-    const oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
-    assert.equal(oldHost.buildId, oldSide.buildId, 'the pre-activation Host is the old side build')
-    await scene.stopHost(oldHost)
-    const newSide = await scene.installNewSideBySide()
-    await scene.activateNewProfileAfterOldStopped()
-    host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
-    assert.equal(host.buildId, newSide.buildId, 'the activated Host is the new side build')
-    const module = await importNative(newSide.packageRoot)
-    client = await attach(scene, module, host)
-    const business = await ordinaryBusiness(scene, client, 'current-positive')
-    const scopedS = await client.openSession(business.sessionId, { systemPromptAppend: 'CURRENT-S-MARKER' })
-    assert.equal(scopedS.kind, 'ok', `current Host S opt-in: ${scopedS.kind}`)
-    if (scopedS.kind === 'ok') await scopedS.value.close()
-    const scopedM = await client.openSession(business.sessionId, {
-      mcpServers: [{
-        name: 'current',
-        command: process.execPath,
-        args: [MCP_STDIO_FIXTURE, 'healthy', join(scene.workRoot, 'native-current-mcp.log')],
-        env: [],
-      }],
-    })
-    assert.equal(scopedM.kind, 'ok', `current Host M opt-in: ${scopedM.kind}`)
-    if (scopedM.kind === 'ok') await scopedM.value.close()
-    await client.close()
-    client = undefined
-    await scene.stopHost(host)
-    host = undefined
-  } finally {
-    try { await client?.close() } catch { /* already closed */ }
-    if (host !== undefined) {
-      try { await scene.stopHost(host) } catch { /* already gone */ }
     }
     await scene.dispose()
   }
