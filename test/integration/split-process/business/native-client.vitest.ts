@@ -763,7 +763,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
         expect(identity.hostPid).toBe(host.ready.localHost.hostPid)
         expect(identity.buildId).toBe(host.ready.localHost.buildId)
         expect(identity.dshVersion).toBe('0.2.2-rc.5')
-        expect(identity.protocol).toBe('dsh-pi-tui/local/2')
+        expect(identity.protocol).toBe('dsh-pi-tui/local/3')
         if (process.platform === 'darwin') {
           expect(identity.kernel).toEqual({ ...host.ready.localHost.hostKernelIdentity, platform: 'darwin' })
         } else {

@@ -31,6 +31,7 @@ import {
 } from './presentation-source.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 
 /** The ONE shared composition stage: Backend + owner registry + presentation. */
 export interface ComposedRemoteApplicationStage {
@@ -97,6 +98,8 @@ export async function composeRemoteApplicationStage(input: {
   /** SB-3: whether the ONE root follow is terminally unavailable. */
   readonly archiveTerminal?: () => boolean
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). */
+  readonly allocation?: SessionAllocationClientPort
 }): Promise<ComposedRemoteApplicationStage> {
   let backendRuntime: RemoteBackendRuntime | undefined
   let ownerServices: ReturnType<typeof createRemoteSessionOwnerServices> | undefined
@@ -134,6 +137,7 @@ export async function composeRemoteApplicationStage(input: {
       ...(input.archiveSubscribe === undefined ? {} : { archiveSubscribe: input.archiveSubscribe }),
       ...(input.archiveTerminal === undefined ? {} : { archiveTerminal: input.archiveTerminal }),
       ...(input.onQualification === undefined ? {} : { onQualification: input.onQualification }),
+      ...(input.allocation === undefined ? {} : { allocation: input.allocation }),
     })
     // ONE owner registry shared by owners + retirement (never constructed
     // independently — that would create a second owner truth).

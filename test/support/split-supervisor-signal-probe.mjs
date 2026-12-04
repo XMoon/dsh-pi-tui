@@ -2266,7 +2266,7 @@ try {
           }
           if (registry?.hostPid !== launch.host.pid || registry?.instanceId !== launch.host.instanceId
             || registry?.scopeId !== launch.host.scopeId || registry?.buildId !== launch.host.buildId
-            || registry?.protocol !== 'dsh-pi-tui/local/2'
+            || registry?.protocol !== 'dsh-pi-tui/local/3'
             || registry?.profileRealpath !== receipt.installation.profileDir
             || launchMaterial?.instanceId !== launch.host.instanceId
             || launchMaterial?.schema !== 1) {
@@ -2378,7 +2378,7 @@ try {
           || refusedRegistryFacts?.instanceId !== refusedHost.instanceId
           || refusedRegistryFacts?.scopeId !== refusedHost.scopeId
           || refusedRegistryFacts?.buildId !== refusedHost.buildId
-          || refusedRegistryFacts?.protocol !== 'dsh-pi-tui/local/2'
+          || refusedRegistryFacts?.protocol !== 'dsh-pi-tui/local/3'
           || refusedRegistryFacts?.profileRealpath !== refused.installation.profileDir
           || refusedLaunchFacts?.instanceId !== refusedHost.instanceId
           || refusedLaunchFacts?.schema !== 1) {

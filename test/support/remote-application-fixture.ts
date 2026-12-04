@@ -92,6 +92,7 @@ import { PreferencesConfig as CanonicalPreferencesConfig } from '../../src/app/c
 import * as performanceHost from '../../src/app/host/performance-host.ts'
 import type { RemotePromptSerializer } from '../../src/runtime/remote/session-writer-remote.ts'
 import { testLifecycle, type TestLifecycle } from './temp-lifecycle.ts'
+import { installRealKernelReader } from './session-allocation-stub.ts'
 
 /** The unsupported prompt serializer stand-in: the plan-sanctioned
  *  prompt-serializer substitution (the only PR1-specific SEMANTIC
@@ -516,6 +517,9 @@ export async function createRemoteApplicationHostFixture(
     ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({ ...(options.preferences ?? {}) } as never))
     if (options.beforeHostRuntime !== undefined) await options.beforeHostRuntime(ctx)
     if (options.withoutHostRuntime !== true) await ctx.plugin(piTuiHostRuntimeOwner)
+    // The in-process Host shares this test process: keep its allocation kernel
+    // reads on the REAL platform even while a UI suite stubs `process.platform`.
+    installRealKernelReader(ctx)
     await ctx.plugin(performanceHost)
     // The official `workspace` Remote owner (the `workspace-controller` Host
     // row): an ordinary Remote create names a Host WorkspaceId, so the Host must

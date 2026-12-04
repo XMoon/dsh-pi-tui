@@ -1754,15 +1754,17 @@ test('the capable native TSP model control refuses the held pre-C activation, th
         }
         life.defer(() => { lifecycle.resolveWorkspace = origResolve })
 
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
+        // RBS blank allocation: observe the ONE official Host create the
+        // allocation service delegates, not the removed Client create.
+        const controller = host.ctx.get('sessionController') as unknown as {
+          create(request: unknown): Promise<{ readonly sessionId: string }>
         }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        const origHostCreate = controller.create
+        controller.create = async function patchedHostCreate(this: unknown, request: unknown) {
           creates += 1
-          return origCreate.call(this, input)
+          return await origHostCreate.call(this, request)
         }
-        life.defer(() => { sessions.create = origCreate })
+        life.defer(() => { controller.create = origHostCreate })
 
         const models = aggregate.selected.backend.catalog.models
         const origLoad = models.loadDirectory
