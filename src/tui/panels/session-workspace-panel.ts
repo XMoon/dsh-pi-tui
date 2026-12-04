@@ -1705,8 +1705,15 @@ export class SessionWorkspacePanel implements Component {
     }
   }
 
+  /** The SAME selected row may be a roster row or a typed Search result; a
+   *  Search result must keep its real format/title facts for the Actions page. */
+  private rowOf(sessionId: string): SessionBrowserRow | undefined {
+    return this.snapshot.rows.find(row => row.id === sessionId)
+      ?? this.snapshot.searchResults.find(result => result.row.id === sessionId)?.row
+  }
+
   private sessionTitleOf(sessionId: string): string | undefined {
-    const title = this.snapshot.rows.find(row => row.id === sessionId)?.title
+    const title = this.rowOf(sessionId)?.title
     if (title === undefined || title === '') return undefined
     return sanitizedPhysicalLine(title)
   }
@@ -1720,7 +1727,7 @@ export class SessionWorkspacePanel implements Component {
     const pinVerb = target.fact.pin === 'pinned'
       ? this.host.onUnpinSession
       : target.fact.pin === 'unpinned' ? this.host.onPinSession : undefined
-    const row = this.snapshot.rows.find(candidate => candidate.id === target.sessionId)
+    const row = this.rowOf(target.sessionId)
     const formatStatus = row?.formatStatus
     const renameOffered = this.host.onRenameSession !== undefined
       && this.host.onRenameAdmission !== undefined
@@ -1957,7 +1964,7 @@ export class SessionWorkspacePanel implements Component {
    *  Actions page stays as the return context; Save re-proves its revision. */
   private openRename(page: SessionActionsPage): void {
     if (this.host.onRenameSession === undefined || page.busy) return
-    const row = this.snapshot.rows.find(candidate => candidate.id === page.sessionId)
+    const row = this.rowOf(page.sessionId)
     if (row === undefined) return
     this.renamePage = {
       sessionId: page.sessionId,

@@ -8233,3 +8233,84 @@ test('Rename on a cold target shows the Open-required notice and never opens a f
   assert.equal(dispatched, 0)
   h.dispose()
 })
+
+test('F3 Rename from a typed Search result keeps the result row title/format and saves it', async () => {
+  const calls: Array<{ readonly title: string; readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget }> = []
+  const h = harness({
+    columns: 100,
+    rows: 24,
+    initialMode: 'search',
+    onRenameSession: async (target, rawTitle) => {
+      calls.push({ title: rawTitle, target })
+      return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
+    },
+    onRenameAdmission: () => ({ kind: 'editable' }),
+  })
+  const hit = row(OTHER, 2_000, { title: 'Searchable sibling title', formatStatus: 'current' })
+  h.handle.setSnapshot(snapshot({
+    rows: [hit],
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [{ row: hit, source: 'Content', snippet: 'needle found' }],
+  }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Rename session [R]'), `the Search result owns the Rename fact:\n${h.view()}`)
+  h.vt.sendInput('r')
+  await h.paint()
+  assert.ok(h.view().includes('Title: Searchable sibling title'), 'the raw Search-result title is prefilled')
+  h.vt.sendInput(' updated')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [{
+    title: 'Searchable sibling title updated',
+    target: { sessionId: OTHER, viewRevision: 0, formatStatus: 'current' },
+  }])
+})
+
+test('Rename Save is a real painted bar target for pointer down/up', async () => {
+  const calls: string[] = []
+  const h = harness({
+    onRenameSession: async (_target, rawTitle) => {
+      calls.push(rawTitle)
+      return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
+    },
+    onRenameAdmission: () => ({ kind: 'editable' }),
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Pointer session', formatStatus: 'current' }),
+    ],
+    workspace: {
+      revision: 3, state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('r')
+  await h.paint()
+  h.vt.sendInput(' updated')
+  await h.paint()
+  const frame = panelFrame(h)
+  const bar = frame.at(-1)!
+  const x = bar.indexOf('Save [Enter]')
+  assert.ok(x >= 0, `the rename bar paints Save:\n${frame.join('\n')}`)
+  h.vt.sendInput(`\x1b[<0;${x + 1};${frame.length}M`)
+  await h.paint()
+  h.vt.sendInput(`\x1b[<0;${x + 1};${frame.length}m`)
+  await h.paint()
+  assert.deepEqual(calls, ['Pointer session updated'])
+})
