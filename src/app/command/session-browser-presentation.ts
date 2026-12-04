@@ -328,6 +328,16 @@ export interface SessionBrowserPanelRequest {
    *  verb is painted. */
   readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-4B: the ONE selected Rename owner of this composition. Absent = the
+   *  presenter paints no Rename entry and dispatches nothing. */
+  readonly onRenameSession?: (
+    target: import('./session-archive-action.ts').SessionRenameTarget,
+    rawTitle: string,
+  ) => Promise<import('./session-archive-action.ts').SessionRenameActionOutcome>
+  /** The pre-editor admission; absent = no Rename entry. */
+  readonly onRenameAdmission?: (
+    target: import('./session-archive-action.ts').SessionRenameTarget,
+  ) => import('./session-archive-action.ts').SessionRenameAdmissionOutcome
   /** SB-3: copy the complete canonical Session id through the ONE shared
    *  client clipboard policy; `true` only when that policy delivered. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>

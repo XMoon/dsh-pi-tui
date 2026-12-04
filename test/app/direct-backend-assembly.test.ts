@@ -41,6 +41,7 @@ function makeDeps(overrides: Partial<DirectBackendDeps> = {}): DirectBackendDeps
     compose: async () => ({ setup: () => {} }),
     agentFor: () => undefined,
     queueAgentFor: () => undefined,
+    borrowedAgentFor: () => undefined,
     shellCandidates: async () => [],
     liveResolvers: { sessionOf: () => undefined, agentOf: () => undefined },
     ...overrides,

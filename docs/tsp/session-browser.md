@@ -282,6 +282,21 @@ production default; TSP keeps the experimental opt-in described in
   action ids; Cancel is the initial focus, Stop & Archive is withheld once its
   exact target is no longer painted, and a stale/closed/replaced surface
   dispatches nothing.
+- **Rename is the last Actions verb of the same native Picker layer.** It opens
+  a native editor with the raw durable title prefilled at its real cursor; the
+  Picker `query`/`cursor` are program-owned and the native `edit` event (when a
+  client emits it) updates the same raw buffer. `Save` (Enter/`Save`) goes
+  through the ONE root selected-title owner; `Cancel` (Esc) writes nothing and
+  returns to Actions. The current Session uses the existing writer admission;
+  a non-current Remote target uses exactly one official `tuiOperation`
+  reference; a cold Direct target is the explicit `Open this session before
+  renaming (Direct mode)` refusal and is never implicitly opened. Archived,
+  known migration-required, unknown-format, subagent and stale targets paint no
+  editor entry. The row title is never optimistically rewritten; the shared
+  read owner's post-settlement authoritative refresh owns the visible title and
+  Search metadata, and a post-dispatch cancellation is indeterminate. The
+  visual/pointer acceptance of this editor remains an Owner gate on the real
+  client.
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a

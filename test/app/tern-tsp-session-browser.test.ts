@@ -232,7 +232,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     SessionBrowserReadOwnerOptions,
     'onAddDirectory' | 'onUseDirectory' | 'onWorkspaceNewSession'
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
-    | 'onPinSession' | 'onUnpinSession'
+    | 'onPinSession' | 'onUnpinSession' | 'onRenameSession' | 'onRenameAdmission'
     | 'archiveCurrentSupported'
   > = {},
   currentSessionId: string | null = 'session-current',
@@ -3599,4 +3599,91 @@ test('Only keeps a folded non-empty archived Workspace expandable instead of cla
     items(pane).some((item) => item.id === 'session:session-archived'))
   assert.ok(items(pane).some((item) => String(item.label).startsWith('Archived · ')),
     'the revealed row keeps the archived marker')
+})
+
+test('the native Rename editor edits the exact title and Save dispatches one typed title write', async (t) => {
+  const calls: Array<{ readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget; readonly title: string }> = []
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
+          { workspaceId: 'ws-rename', path: '/srv/rename', title: 'Rename', sessionIds: ['session-current', 'session-rename'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [
+      row('session-current', { live: true, title: 'Current title', formatStatus: 'current' }),
+      row('session-rename', { title: 'Other title', formatStatus: 'current' }),
+    ],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onCopySessionId: async () => true,
+    onRenameSession: async (target, title) => {
+      calls.push({ target, title })
+      return { kind: 'renamed', title, notice: 'Session renamed' }
+    },
+    onRenameAdmission: () => ({ kind: 'editable' }),
+  })
+  const { pane } = m
+  await waitUntil('the rename row is listed', () => items(pane).some(item => item.id === 'session:session-rename'))
+  sendSelect(pane, 'session:session-rename', picker(pane)!.id)
+  await waitUntil('the rename row is selected', () => props(pane).selected === 'session:session-rename')
+  await openActions(pane)
+  assert.ok(items(pane).some(item => item.label === 'Rename session [R]'), JSON.stringify(items(pane).map(item => item.label)))
+  await chooseMenuItem(pane, 'Rename session [R]')
+  await waitUntil('the native Rename editor is painted', () => String(props(pane).title) === 'Rename session')
+  assert.equal(props(pane).query, 'Other title', 'the raw durable title is prefilled')
+  await pane.input.type(' updated')
+  await waitUntil('the native edit updates the picker query', () => props(pane).query === 'Other title updated')
+  await pane.input.type('\r')
+  await waitUntil('the editor returns to the Browser after the commit', () => String(props(pane).title) !== 'Rename session')
+  assert.deepEqual(calls, [{
+    target: { sessionId: 'session-rename', viewRevision: 1, formatStatus: 'current' },
+    title: 'Other title updated',
+  }], 'Save dispatches one exact-target title write')
+  assert.equal(String(items(pane).find(item => item.id === 'session:session-rename')?.label), 'Other title',
+    'the row title is not optimistically rewritten; the authoritative refresh owns it')
+})
+
+test('the native Rename entry on a cold target stays an Open-required notice with no editor', async (t) => {
+  let dispatched = 0
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
+          { workspaceId: 'ws-cold', path: '/srv/cold', title: 'Cold', sessionIds: ['session-current', 'session-cold'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [
+      row('session-current', { live: true, title: 'Current', formatStatus: 'current' }),
+      row('session-cold', { title: 'Cold', formatStatus: 'current' }),
+    ],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onRenameSession: async () => { dispatched += 1; return { kind: 'renamed', title: 'x', notice: 'Session renamed' } },
+    onRenameAdmission: () => ({ kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' }),
+  })
+  const { pane } = m
+  await waitUntil('the cold row is listed', () => items(pane).some(item => item.id === 'session:session-cold'))
+  sendSelect(pane, 'session:session-cold', picker(pane)!.id)
+  await waitUntil('the cold row is selected', () => props(pane).selected === 'session:session-cold')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Rename session [R]')
+  await waitUntil('the editor is not painted', () => String(props(pane).title) !== 'Rename session')
+  assert.equal(dispatched, 0, 'the cold entry dispatches no title write')
 })

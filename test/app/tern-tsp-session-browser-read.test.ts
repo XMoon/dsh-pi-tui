@@ -96,6 +96,7 @@ function ownerFor(
     readonly isCurrent?: () => boolean
     readonly onResumeIntent?: (intent: SessionBrowserResumeIntent, scope: SessionScope, settle: (outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void) => void
     readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
+    readonly onRenameSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameSession']
   } = {},
 ) {
   const diag = DIAG()
@@ -107,6 +108,7 @@ function ownerFor(
     sessionId: () => 'session-current',
     ...(options.onResumeIntent === undefined ? {} : { onResumeIntent: options.onResumeIntent }),
     ...(options.sessionWorkspaceFacts === undefined ? {} : { sessionWorkspaceFacts: options.sessionWorkspaceFacts }),
+    ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
   })
   return { owner, diag }
 }
@@ -1382,4 +1384,78 @@ test('INS-O8 a typed direct resume that closes the panel starts no Inspector rea
   await waitUntil('the direct-match close', () => presentation.closed[0] === true)
   await delay(INS_DEBOUNCE_MS + 50)
   assert.equal(probe.states.length, 0, 'a typed direct resume that retires the panel never starts a read')
+})
+
+test('a settled selected rename requests ONE coalesced trailing authoritative refresh', async (t) => {
+  let listCalls = 0
+  const second = deferred<SessionSummary[]>()
+  const third = deferred<SessionSummary[]>()
+  const read = reader({
+    list: async () => {
+      listCalls += 1
+      if (listCalls === 2) return second.promise
+      if (listCalls === 3) return third.promise
+      return [row('session-current', { title: 'old title' }), row('session-other', { title: 'sibling' })]
+    },
+    projectionBatch: async rows => new Map(rows.map(entry => [entry.id, { title: entry.title }])),
+  })
+  const probe = new PresentationProbe()
+  let renameCalls = 0
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'new title', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the first roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  assert.equal(listCalls, 1)
+
+  // A refresh is already in flight when the title settlement arrives.
+  owner.refresh()
+  await waitUntil('the in-flight refresh starts', () => listCalls === 2)
+  const outcome = await probe.requests[0]!.onRenameSession!(
+    { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
+    'new title',
+  )
+  assert.deepEqual(outcome, { kind: 'renamed', title: 'new title', notice: 'Session renamed' })
+  assert.equal(renameCalls, 1)
+  second.resolve([
+    row('session-current', { title: 'old title' }),
+    row('session-other', { title: 'sibling' }),
+  ])
+  await waitUntil('the coalesced trailing refresh starts', () => listCalls === 3)
+  third.resolve([
+    row('session-current', { title: 'old title' }),
+    row('session-other', { title: 'new title' }),
+  ])
+  await waitUntil('the authoritative new title reaches the open snapshot', () =>
+    probe.latest()?.rows.find(entry => entry.id === 'session-other')?.title === 'new title')
+  assert.equal(listCalls, 3, 'exactly one trailing refresh; no parallel second read')
+})
+
+test('a refused rename does not schedule a roster refresh', async (t) => {
+  let listCalls = 0
+  const read = reader({
+    list: async () => {
+      listCalls += 1
+      return [row('session-other', { title: 'other' })]
+    },
+  })
+  const probe = new PresentationProbe()
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameSession: async () => ({ kind: 'refused', notice: 'Not renamed · invalid' }),
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  assert.equal(listCalls, 1)
+  const outcome = await probe.requests[0]!.onRenameSession!(
+    { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
+    'bad',
+  )
+  assert.equal(outcome.kind, 'refused')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(listCalls, 1, 'a proven pre-write refusal never triggers a roster read')
 })

@@ -99,6 +99,8 @@ function harness(options: {
   readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onRenameSession?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget, rawTitle: string) => Promise<import('../../src/app/command/session-archive-action.ts').SessionRenameActionOutcome>
+  readonly onRenameAdmission?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget) => import('../../src/app/command/session-archive-action.ts').SessionRenameAdmissionOutcome
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
   readonly isCurrent?: () => boolean
@@ -139,6 +141,8 @@ function harness(options: {
     ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
     ...(options.onPinSession === undefined ? {} : { onPinSession: options.onPinSession }),
     ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
+    ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
+    ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
     ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
     ...(options.onSetArchiveFilter === undefined ? {} : { onSetArchiveFilter: options.onSetArchiveFilter }),
     onClose: () => { state.closes += 1 },
@@ -8095,4 +8099,137 @@ test('a reentrant snapshot during the busy repaint revokes the PiTUI pin dispatc
   assert.ok(paint().includes('Pin session [P]'), 'the fresh page offers the legal Pin verb')
   panel.handleInput('p')
   assert.deepEqual(pins, [OTHER], 'the fresh page dispatches exactly once')
+})
+
+test('F3 Rename edits the exact selected title, saves once and never writes the row optimistically', async () => {
+  const calls: Array<{ readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget; readonly title: string }> = []
+  const h = harness({
+    onRenameSession: async (target, rawTitle) => {
+      calls.push({ target, title: rawTitle })
+      return { kind: 'renamed', title: rawTitle.trim(), notice: 'Session renamed' }
+    },
+    onRenameAdmission: () => ({ kind: 'editable' }),
+  })
+  const workspace = {
+    revision: 4, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' }),
+    ],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Rename session [R]'), `the Actions page paints the local Rename item:\n${h.view()}`)
+  h.vt.sendInput('r')
+  await h.paint()
+  assert.ok(h.view().includes('Rename session · other-se'), `the same-lease editor opens on the exact row:\n${h.view()}`)
+  assert.ok(h.view().includes('Title: Other session'), 'the raw durable title is prefilled')
+  h.vt.sendInput(' updated')
+  await h.paint()
+  assert.ok(h.view().includes('Title: Other session updated'), 'the editor keeps the raw input')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [{
+    target: { sessionId: OTHER, viewRevision: 4, formatStatus: 'current' },
+    title: 'Other session updated',
+  }], 'Save dispatches exactly one exact-target title write')
+  assert.ok(h.view().includes('Session renamed'), 'the committed notice is shown')
+  assert.ok(h.view().includes('Other session'), 'the roster row is not optimistically rewritten by the editor')
+  h.dispose()
+})
+
+test('Rename Cancel writes nothing and a typed refusal keeps the raw input in the editor', async () => {
+  const calls: string[] = []
+  let refuse = false
+  const h = harness({
+    onRenameSession: async (_target, rawTitle) => {
+      calls.push(rawTitle)
+      if (refuse) return { kind: 'refused', notice: 'Not renamed · session title invalid' }
+      return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
+    },
+    onRenameAdmission: () => ({ kind: 'editable' }),
+  })
+  const workspace = {
+    revision: 1, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' }),
+    ],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('r')
+  await h.paint()
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.deepEqual(calls, [], 'Cancel dispatches no title write')
+  assert.ok(h.view().includes('Session Actions'), 'Cancel returns to the Actions context')
+
+  refuse = true
+  h.vt.sendInput('r')
+  await h.paint()
+  h.vt.sendInput(' changed')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, ['Other session changed'], 'the typed title reaches the action owner once')
+  assert.ok(h.view().includes('Not renamed · session title invalid'), 'the typed refusal is reported')
+  assert.ok(h.view().includes('Title: Other session changed'), 'the raw input remains editable')
+  h.dispose()
+})
+
+test('Rename on a cold target shows the Open-required notice and never opens a false editor', async () => {
+  let dispatched = 0
+  const h = harness({
+    onRenameSession: async () => { dispatched += 1; return { kind: 'renamed', title: 'x', notice: 'Session renamed' } },
+    onRenameAdmission: () => ({ kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' }),
+  })
+  const workspace = {
+    revision: 2, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' }),
+    ],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('r')
+  await h.paint()
+  assert.ok(h.view().includes('Open this session before renaming (Direct mode)'), h.view())
+  assert.ok(!h.view().includes('Title: Other session'), 'a cold target never opens a writable editor')
+  assert.equal(dispatched, 0)
+  h.dispose()
 })

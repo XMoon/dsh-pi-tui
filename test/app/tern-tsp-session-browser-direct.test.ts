@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
 import type {
+  SessionBrowserPanelRequest,
   SessionBrowserPresentation,
   SessionBrowserReadSnapshot,
   SessionBrowserResumeIntent,
@@ -581,6 +582,123 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
   } finally {
     agents.resume = originalResume
     agents.create = originalCreate
+    await fixture.settle()
+  }
+})
+
+test('REAL_DIRECT_HEADLESS: the selected action writes the current title and refuses a cold target before acquisition', async (t) => {
+  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
+  const life = testLifecycle(t)
+  const fixture = await createDirectTspFixture(life, {
+    sessionBrowser: true,
+    officialServices: { sessionTitle: true },
+    persistedBlankSession: { id: 'cold-selected' },
+  })
+  const diag = createDiag({ stderrLevel: 'off' })
+  let owner: ReturnType<typeof createSessionBrowserReadOwner> | undefined
+  try {
+    await waitFor('the Direct runner owns its TSP pane', () => fixture.pane.output.text().includes('dock.composer'))
+    const ctx = fixture.ctx as unknown as { get(name: string): unknown }
+    const agents = ctx.get('agents') as {
+      get(id: string): { readonly session: { readonly id: string }; readonly status: string } | undefined
+      list(): readonly { readonly session: { readonly id: string }; readonly status: string }[]
+    }
+    const sessions = ctx.get('sessions') as { get(id: string): unknown; flush(session: unknown): Promise<void> }
+    const persistence = ctx.get('sessionPersistence') as {
+      list(): Promise<readonly { header: { id: string } }[]>
+      open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown; seq?: number }[] }>; close(): Promise<void> }>
+    }
+    const readEvents = async (id: string): Promise<readonly { type: string; data?: unknown; seq?: number }[]> => {
+      const handle = await persistence.open(id as never, 'read')
+      try { return (await handle.read()).events } finally { await handle.close() }
+    }
+    await waitForInputDelivery(fixture.pane)
+    fixture.pane.input.type('create the current selected target')
+    await waitFor('the prompt reaches the composer', () => composerText(fixture.pane) === 'create the current selected target')
+    fixture.pane.input.type('\r')
+    await waitFor('the scripted turn starts', () => fixture.modelCalls() === 1)
+    await waitFor('the current Agent finishes the scripted turn', () => agents.list()[0]?.status === 'idle')
+    const a = agents.list()[0]!.session.id
+    const b = (await persistence.list()).map(row => row.header.id).find(id => id !== a)!
+    await sessions.flush(agents.get(a)!.session)
+
+    const { DirectSelectedSessionTitle } = await import('../../src/runtime/direct/selected-session-title-direct.ts')
+    const { SessionArchiveActionOwner } = await import('../../src/app/command/session-archive-action.ts')
+    const selectedTitle = new DirectSelectedSessionTitle({
+      titles: ctx.get('sessionTitle') as never,
+      borrowedAgentFor: id => agents.get(id),
+      liveAgentFor: id => agents.get(id),
+      liveSessionFor: id => sessions.get(id) as { readonly id: string } | undefined,
+      archiveEligibility: () => 'current',
+    })
+    const action = new SessionArchiveActionOwner({
+      mutation: undefined,
+      observation: { archiveState: () => 'current', revision: () => 0 } as never,
+      hasUnresolvedContent: () => false,
+      currentSessionId: () => a,
+      selectedTitle,
+      currentRename: (sessionId, title) => selectedTitle.renameCurrent(sessionId, title),
+      diag,
+    })
+    const directReader = new DirectSessionReader(
+      ctx,
+      {
+        sessionOf: (id: never) => sessions.get(id as unknown as string),
+        agentOf: (id: never) => agents.get(id as unknown as string),
+      },
+      { durableProjectionForSession: () => ({ lastUsed: null, next: null }) },
+    )
+    const snapshots: SessionBrowserReadSnapshot[] = []
+    const probe = {
+      open: (request: SessionBrowserPanelRequest) => {
+        probeRequest = request
+        return { isDisposed: () => false, setSnapshot: (snapshot: SessionBrowserReadSnapshot) => { snapshots.push(snapshot) }, close: () => {} }
+      },
+      notify: () => {},
+    }
+    let probeRequest: SessionBrowserPanelRequest | undefined
+    owner = createSessionBrowserReadOwner({
+      reader: directReader,
+      presentation: probe,
+      captureSubject: () => ({
+        subject: { currentSessionId: a, currentCwd: fixture.workRoot, isCurrent: () => true },
+        scope: { sessionId: a } as SessionScope,
+      }),
+      diag,
+      sessionId: () => a,
+      onRenameSession: (target, rawTitle) => action.rename(target, rawTitle),
+    })
+    owner.open()
+    await waitFor('both persisted rows reach the read owner', () => {
+      const ids = snapshots.at(-1)?.rows.map(row => row.id) ?? []
+      return ids.includes(a) && ids.includes(b)
+    })
+    const rowB = snapshots.at(-1)!.rows.find(row => row.id === b)!
+    assert.equal(rowB.formatStatus, 'current', 'the persisted cold target carries the official current-format fact')
+
+    assert.deepEqual(action.renameAdmission({ sessionId: a, viewRevision: 0, formatStatus: 'current' }), { kind: 'editable' })
+    assert.deepEqual(action.renameAdmission({ sessionId: b, viewRevision: 0, formatStatus: 'current' }),
+      { kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' })
+    const current = await probeRequest!.onRenameSession!({ sessionId: a, viewRevision: 0, formatStatus: 'current' }, '  selected current title ')
+    assert.deepEqual(current, { kind: 'renamed', title: 'selected current title', notice: 'Session renamed' })
+    await sessions.flush(agents.get(a)!.session)
+    const titles = (await readEvents(a)).filter(event => event.type === 'session/title'
+      && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+    assert.equal(titles.length, 1)
+    assert.equal((titles[0]!.data as { title: string }).title, 'selected current title')
+    assert.equal(agents.get(a)?.session.id, a, 'the current exact Agent survives the selected title write')
+    await waitFor('the read owner refresh projects the accepted current title', () =>
+      snapshots.at(-1)?.rows.find(row => row.id === a)?.title === 'selected current title')
+
+    const coldEvents = await readEvents(b)
+    const cold = await probeRequest!.onRenameSession!({ sessionId: b, viewRevision: 0, formatStatus: 'current' }, 'cold must not write')
+    assert.deepEqual(cold, { kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' })
+    assert.equal(agents.get(b), undefined, 'the cold target acquires no Agent')
+    assert.equal((await readEvents(b)).length, coldEvents.length, 'the cold refusal appends no title/turn event')
+  } finally {
+    owner?.dispose()
+    diag.dispose()
+    // bounded teardown window owned by the real Direct fixture
     await fixture.settle()
   }
 })

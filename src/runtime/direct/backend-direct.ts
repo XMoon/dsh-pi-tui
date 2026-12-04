@@ -28,7 +28,8 @@ import type { DurableModelSelectionReader, SessionModelSelectionOwnerLike } from
 import { DirectSubagentPort } from './subagent-direct.ts'
 import { DirectSessionReader } from './session-direct.ts'
 import { DirectPendingInputReader } from './pending-input-reader-direct.ts'
-import { DirectSessionWriter } from './session-writer-direct.ts'
+import { DirectSessionWriter, directSessionTitleService } from './session-writer-direct.ts'
+import { DirectSelectedSessionTitle } from './selected-session-title-direct.ts'
 import { DirectSessionLifecycle } from './session-lifecycle-direct.ts'
 import { DirectInteractionPort } from './interaction-direct.ts'
 import { DirectCatalogPort } from './catalog-direct.ts'
@@ -95,6 +96,8 @@ export interface DirectBackendDeps {
   readonly compose: (presetId?: string) => Promise<CompositionLike>
   /** The exact live Agent of one Session, or undefined when not mounted. */
   readonly agentFor: (sessionId: string) => DirectLiveAgentLike | undefined
+  /** SB-4B: the exact current-or-parked app-owned Agent, never an arbitrary registry lookup. */
+  readonly borrowedAgentFor: (sessionId: string) => { readonly session: { readonly id: string } } | undefined
   /** The live Agent plus the interactive continuable child currently viewed. */
   readonly queueAgentFor: (sessionId: string) => DirectLiveAgentLike | undefined
   /** The existing Direct compgen implementation, injected across the composition boundary. */
@@ -184,6 +187,13 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
   // stat/observeSession primitives). The facts adapter stays free of new Host
   // service coupling.
   const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections)
+  const selectedSessionTitle = new DirectSelectedSessionTitle({
+    titles: directSessionTitleService(deps.ctx),
+    borrowedAgentFor: deps.borrowedAgentFor,
+    liveAgentFor: sessionId => deps.liveResolvers.agentOf(sessionId as never) as import('./selected-session-title-direct.ts').DirectSelectedTitleAgentLike | undefined,
+    liveSessionFor: sessionId => deps.liveResolvers.sessionOf(sessionId as never) as { readonly id: string } | undefined,
+    archiveEligibility: deps.archiveEligibility ?? (() => 'unknown'),
+  })
   const sessionMarkdown = new DirectSessionMarkdown(deps.ctx)
   // The Direct Windows Host shell completion reuses the SAME Host path bridge
   // as the split Host; POSIX Direct keeps its existing fork path provider.

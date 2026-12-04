@@ -105,6 +105,9 @@ interface ActiveRead {
   refreshTimer: ReturnType<typeof setTimeout> | undefined
   /** Whether a roster refresh read is in flight (never two in parallel). */
   refreshing: boolean
+  /** ONE coalesced trailing authoritative read requested by a settled title
+   *  write while a refresh was in flight. */
+  postMutationRefreshPending: boolean
   projectionError: string | undefined
   query: string
   userQueryChanged: boolean
@@ -241,6 +244,16 @@ export interface SessionBrowserReadOwnerOptions {
   /** SB-4A: the SAME root action owner's pin/unpin verbs, forwarded verbatim. */
   readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** SB-4B: the ONE selected Rename owner. The read owner only forwards it and
+   *  schedules the coalesced post-write refresh; it never dispatches. */
+  readonly onRenameSession?: (
+    target: import('./session-archive-action.ts').SessionRenameTarget,
+    rawTitle: string,
+  ) => Promise<import('./session-archive-action.ts').SessionRenameActionOutcome>
+  /** The pre-editor admission; the read owner only forwards it. */
+  readonly onRenameAdmission?: (
+    target: import('./session-archive-action.ts').SessionRenameTarget,
+  ) => import('./session-archive-action.ts').SessionRenameAdmissionOutcome
   /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
@@ -1089,6 +1102,24 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     }, options.autoRefreshMs)
   }
 
+  /** Request ONE authoritative read after a dispatched title write. If the
+   *  ordinary refresh is in flight, remember ONE trailing intent; the current
+   *  read's completion starts it (never a second parallel read). */
+  const requestPostMutationRefresh = (panel: ActiveRead): void => {
+    if (!isActive(panel)) return
+    if (panel.refreshing || panel.listState === 'loading') {
+      panel.postMutationRefreshPending = true
+      return
+    }
+    startRefresh(panel)
+  }
+
+  const flushPostMutationRefresh = (panel: ActiveRead): void => {
+    if (!isActive(panel) || !panel.postMutationRefreshPending) return
+    panel.postMutationRefreshPending = false
+    if (!panel.refreshing && panel.listState !== 'loading') startRefresh(panel)
+  }
+
   /** ONE explicit background roster refresh through the SAME reader/owner
    *  (the pull cadence and the explicit `refresh()` request). It never re-runs
    *  the direct match, never resolves a settlement, never rewrites the user's
@@ -1110,6 +1141,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           panel.refreshError = 'session persistence unavailable'
           publish(panel)
           scheduleRefresh(panel)
+          flushPostMutationRefresh(panel)
           return
         }
         const { changed, metadataChanged } = acceptRoster(panel, listed as readonly SessionBrowserRow[])
@@ -1129,6 +1161,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           startProjectionBatch(panel, 0, FIRST_PROJECTION_BATCH)
         }
         scheduleRefresh(panel)
+        flushPostMutationRefresh(panel)
       },
       onError: (error) => {
         panel.refreshing = false
@@ -1136,6 +1169,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         panel.refreshError = safeErrorMessage(error)
         publish(panel)
         scheduleRefresh(panel)
+        flushPostMutationRefresh(panel)
       },
     })
   }
@@ -1467,6 +1501,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         refreshError: undefined,
         refreshTimer: undefined,
         refreshing: false,
+        postMutationRefreshPending: false,
         projectionError: undefined,
         query: '',
         userQueryChanged: false,
@@ -1527,6 +1562,18 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
           ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
           ...(options.onPinSession === undefined ? {} : { onPinSession: options.onPinSession }),
+          ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
+          ...(options.onRenameSession === undefined ? {} : {
+            onRenameSession: async (target, rawTitle) => {
+              const outcome = await options.onRenameSession!(target, rawTitle)
+              if (outcome.kind === 'renamed'
+                || outcome.kind === 'indeterminate'
+                || outcome.kind === 'committed-with-cleanup-issue') {
+                requestPostMutationRefresh(panel)
+              }
+              return outcome
+            },
+          }),
           ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
           ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
           ...(options.sessionBrowserView === undefined

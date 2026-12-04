@@ -12,7 +12,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
+import { SessionArchiveActionOwner } from '../../src/app/command/session-archive-action.ts'
+import { RemoteSelectedSessionTitle } from '../../src/runtime/remote/selected-session-title-remote.ts'
+import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import type {
   SessionBrowserPanelRequest,
   SessionBrowserPresentation,
@@ -224,4 +228,137 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   await waitFor('the rebound binding drives its own exact read', () => calls.filter(id => id === CURRENT).length === 2)
   assert.equal(client.sessions.binding(SessionId(CURRENT)), secondBinding)
   assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 1)
+})
+
+test('L5 the selected Rename writes a bound current title and a cold exact reference title', async (t) => {
+  const life = testLifecycle(t)
+  const host = await createRemoteApplicationHostFixture(life, 'l5-selected-rename')
+  const currentSessionId = SessionId('l5-rename-current')
+  const persistence = host.ctx.get('sessionPersistence') as unknown as {
+    create(header: unknown, options?: unknown): Promise<{ flush(): Promise<void>; close(): Promise<void> }>
+    open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown; seq?: number }[] }>; close(): Promise<void> }>
+  }
+  const coldId = SessionId('l5-rename-cold')
+  const cold = await persistence.create({
+    id: coldId,
+    cwd: host.anchorDir,
+    createdAt: Date.now(),
+    version: SESSION_FORMAT_VERSION,
+    isSeeded: false,
+    delegationDepth: 0,
+  })
+  await cold.flush()
+  await cold.close()
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  await host.ctx.plugin(SessionTitleService as never, {
+    fallbackMaxWords: 5,
+    fallbackMaxBytes: 40,
+    maxTitleBytes: 80,
+  } as never)
+  const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
+  const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })
+  const created = await lifecycle.create({ sessionId: String(currentSessionId), workspaceId: workspace.workspaceId })
+  assert.equal(created.outcome.kind, 'created')
+  await client.sessions.refresh()
+  const currentSession = host.ctx.sessions.get(currentSessionId)
+  assert.ok(currentSession, 'the current Session is created through the official post-controller lifecycle')
+  t.after(async () => {
+    await client.dispose()
+    await hostRuntime.dispose()
+    await host.dispose()
+  })
+  await waitFor('the official list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
+  await client.sessions.refresh()
+  await waitFor('the cold row is listed', () => client.sessions.list.getSnapshot().ids.includes(coldId))
+  const generation = client.connection.generation
+  const forwarded = client.remote.$on.bind(client.remote)
+  const reader = new RemoteSessionReader(client.sessions, generation)
+  const facts = new RemoteSessionWorkspaceFacts({
+    sessions: client.sessions,
+    remote: { session: client.remote.session, workspace: client.remote.workspace },
+    connection: { generation },
+    events: { onSessionStatus: listener => forwarded('api-session/status', listener) },
+    workspaceStream: client.workspaceStream,
+    initialGeneration: client.initialGeneration,
+  })
+  const archiveController = new AbortController()
+  const workspaceArchive = new WorkspaceArchiveObservation({ facts, signal: archiveController.signal, diag: createDiag({ stderrLevel: 'off' }) })
+  workspaceArchive.start()
+  t.after(() => {
+    archiveController.abort()
+    workspaceArchive.dispose()
+  })
+  const selectedTitle = new RemoteSelectedSessionTitle({
+    sessions: client.sessions as never,
+    generation,
+    archiveEligibility: () => 'current',
+  })
+  const action = new SessionArchiveActionOwner({
+    mutation: undefined,
+    observation: workspaceArchive,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => String(currentSessionId),
+    selectedTitle,
+    currentRename: (sessionId, title) => selectedTitle.renameCurrent(sessionId, title),
+    diag: createDiag({ stderrLevel: 'off' }),
+  })
+  const currentRef = client.sessions.retain(currentSessionId, { source: 'tuiMainView' })
+  await currentRef.ready
+  t.after(() => currentRef.release())
+  const presentation = new ProbePresentation()
+  const diag = createDiag({ stderrLevel: 'off' })
+  t.after(() => diag.dispose())
+  const owner = createSessionBrowserReadOwner({
+    reader,
+    presentation,
+    captureSubject: () => ({
+      subject: { currentSessionId: String(currentSessionId), currentCwd: host.anchorDir, isCurrent: () => true },
+      scope: { sessionId: String(currentSessionId) } as unknown as SessionScope,
+    }),
+    diag,
+    sessionId: () => String(currentSessionId),
+    sessionWorkspaceFacts: facts,
+    workspaceArchive,
+    onRenameSession: (target, rawTitle) => action.rename(target, rawTitle),
+  })
+  t.after(() => owner.dispose())
+  owner.open()
+  await waitFor('the current row is listed', () => presentation.latest()?.rows.some(row => row.id === String(currentSessionId)) === true)
+  await waitFor('the cold row is listed', () => presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
+  const revision = workspaceArchive.revision()
+  const rowCold = presentation.latest()!.rows.find(row => row.id === String(coldId))!
+  assert.equal(rowCold.formatStatus, 'current', 'the cold row carries the official current format fact')
+
+  assert.deepEqual(action.renameAdmission({ sessionId: String(currentSessionId), viewRevision: revision, formatStatus: 'current' }), { kind: 'editable' })
+  assert.deepEqual(action.renameAdmission({ sessionId: String(coldId), viewRevision: revision, formatStatus: 'current' }), { kind: 'editable' })
+  const current = await presentation.requests[0]!.onRenameSession!(
+    { sessionId: String(currentSessionId), viewRevision: revision, formatStatus: 'current' },
+    'bound selected title',
+  )
+  assert.deepEqual(current, { kind: 'renamed', title: 'bound selected title', notice: 'Session renamed' })
+  await host.ctx.sessions.flush(currentSession)
+  const currentEvents = await persistence.open(currentSessionId as never, 'read')
+  let currentTitles: readonly { type: string; data?: unknown }[] = []
+  try { currentTitles = (await currentEvents.read()).events } finally { await currentEvents.close() }
+  assert.equal(currentTitles.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 1)
+  assert.equal(host.ctx.agents.get(currentSessionId)?.session, currentSession, 'the current exact Agent is unchanged')
+
+  const coldOutcome = await presentation.requests[0]!.onRenameSession!(
+    { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+    'cold selected title',
+  )
+  assert.deepEqual(coldOutcome, { kind: 'renamed', title: 'cold selected title', notice: 'Session renamed' })
+  const liveCold = host.ctx.sessions.get(coldId)
+  assert.ok(liveCold, 'the official Host activation is the accepted cold behavior')
+  await host.ctx.sessions.flush(liveCold)
+  const coldEvents = await persistence.open(coldId as never, 'read')
+  let coldTitles: readonly { type: string; data?: unknown }[] = []
+  try { coldTitles = (await coldEvents.read()).events } finally { await coldEvents.close() }
+  assert.equal(coldTitles.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 1)
+  await waitFor('the open roster refreshes the accepted cold title', () =>
+    presentation.latest()?.rows.find(row => row.id === String(coldId))?.title === 'cold selected title')
 })
