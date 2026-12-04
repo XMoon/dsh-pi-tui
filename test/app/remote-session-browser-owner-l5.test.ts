@@ -389,4 +389,28 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   'the seed title + selected title are the two durable user title events')
   await waitFor('the open roster refreshes the accepted cold title', () =>
     presentation.latest()?.rows.find(row => row.id === String(coldId))?.title === 'cold selected title')
+
+  // A REAL carrier reconnect after admission, before Save: the original
+  // intent can never be re-targeted to the recovered generation and writes
+  // nothing. This is the live-graph pre-dispatch stale boundary, not a fake.
+  const staleAdmission = presentation.requests[0]!.onRenameAdmission!(
+    { sessionId: String(currentSessionId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+  )
+  assert.equal(staleAdmission.kind, 'editable', JSON.stringify(staleAdmission))
+  if (staleAdmission.kind !== 'editable') assert.fail('pre-reconnect admission')
+  const revisionBeforeReconnect = presentation.latest()?.workspace?.revision ?? 0
+  client.connection.reconnect()
+  await waitFor('the live carrier re-proves a newer Workspace baseline', () => {
+    const workspace = presentation.latest()?.workspace
+    return workspace !== undefined && workspace.baselineProven && workspace.revision > revisionBeforeReconnect
+  })
+  assert.deepEqual(await presentation.requests[0]!.onRenameSession!(staleAdmission.intent, 'must not write'),
+    { kind: 'stale' })
+  await host.ctx.sessions.flush(currentSession)
+  const afterReconnect = await persistence.open(currentSessionId as never, 'read')
+  let afterReconnectEvents: readonly { type: string; data?: unknown }[] = []
+  try { afterReconnectEvents = (await afterReconnect.read()).events } finally { await afterReconnect.close() }
+  assert.equal(afterReconnectEvents.filter(event => event.type === 'session/title').length,
+    currentTitles.filter(event => event.type === 'session/title').length,
+  'the reconnect-stale intent appends no title event')
 })
