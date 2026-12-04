@@ -202,7 +202,7 @@ export async function runAcpSystemPromptAppend(context) {
     return { client, initialized }
   }
   const closeClient = async client => { await client.close().catch(() => {}) }
-  const openNewTui = async (client, label) => {
+  const openNewTui = async (client, label, previousSessionId) => {
     // Type, prove the command is painted, then submit as a separate real key
     // (a coalesced PTY write can keep the CR inside the editor's paste path).
     client.send('/new')
@@ -210,8 +210,13 @@ export async function runAcpSystemPromptAppend(context) {
     await sleep(100)
     client.send('\r')
     await sleep(100)
+    // The outgoing TUI main view stays open until the committed new Session
+    // replaces it (there is no false zero-occupancy gap). Waiting only for
+    // `sessionOpen` would accept the previous Session before the switch and
+    // then select a preset on an already-started Session.
     const status = await waitForSurfaceStatus(client, record => record.sessionOpen === true
       && typeof record.openSessionId === 'string' && record.openSessionId !== ''
+      && record.openSessionId !== previousSessionId
       && record.transport === 'connected', `${label} Session open`, 180_000)
     return status.openSessionId
   }
@@ -474,7 +479,7 @@ export async function runAcpSystemPromptAppend(context) {
     await closeClient(resender.client)
 
     // ASP-11: the official complete minimal preset keeps its authority.
-    sessionC = await openNewTui(tui, 'ASP-11 TUI C')
+    sessionC = await openNewTui(tui, 'ASP-11 TUI C', sessionA)
     // The complete-preset owner is the SAME official `agentPresets.select` the
     // TUI `/preset` command dispatches; the fixture invokes it through a narrow
     // run-owned control action, so this case never re-implements or races the
