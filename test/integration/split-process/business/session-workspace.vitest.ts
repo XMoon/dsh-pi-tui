@@ -742,6 +742,84 @@ test('paints a real running subagent as a parent Working count without a child r
   }
 })
 
+test('renames a non-current sibling through the real Actions page and reads the durable title across Clients', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-rename-a', ...clientDirectories(scene, 'workspace-rename-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'rename A own Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'rename A seed')
+    const clientB = await scene.startClient({ label: 'workspace-rename-b', ...clientDirectories(scene, 'workspace-rename-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'rename B sibling Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'rename B seed')
+    const durableXBefore = durableEvents(scene, sessionX)
+    const durableYBefore = durableEvents(scene, sessionY)
+    const inventoryBefore = new Set(await scene.sessionIds())
+    const hostBefore = await hostIdentity(scene, host)
+
+    // A opens the real PiTUI Workspace, selects B's non-current Session and
+    // enters the same-layer Actions page. Copy, Archive, Pin and then Rename
+    // is the accepted relative order; the selected target is still B's.
+    await openWorkspace(clientA, 'A opens the Workspace to rename the sibling')
+    await focusSearchResult(clientA, sessionX, 'A selects the sibling to rename')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A rename Actions page', 30_000)
+    await waitFrame(clientA, 'Rename session [R]', 'the Rename verb is painted', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Down')
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Rename session', 'the same-lease Rename editor opens', 30_000)
+    await clientA.press('Ctrl+U')
+    await clientA.type('renamed sibling')
+    await waitFrame(clientA, 'Title: renamed sibling', 'the raw selected title is edited in place', 30_000)
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Session renamed', 'the Host accepted the selected title', 60_000)
+    await waitFrame(clientA, 'renamed sibling', 'the accepted authoritative title reaches A', 60_000)
+    await scene.waitForSessionEvent(sessionX, durableXBefore.length,
+      event => event.type === 'session/title', 'the durable selected title event', 60_000)
+
+    // The durable write belongs to X only. A keeps its own current Session and
+    // B keeps its current Session; neither client was switched by the rename.
+    const titleEvents = durableEvents(scene, sessionX)
+      .filter(event => event.type === 'session/title')
+    expect(titleEvents.length - durableXBefore.filter(event => event.type === 'session/title').length,
+      'the selected rename appended exactly one durable title event').toBe(1)
+    expect((titleEvents.at(-1)?.data as { title?: string } | undefined)?.title).toBe('renamed sibling')
+    expect(durableEvents(scene, sessionY), 'the sibling rename mutated A history').toEqual(durableYBefore)
+    expect(new Set(await scene.sessionIds()), 'the sibling rename created or removed a Session').toEqual(inventoryBefore)
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'the sibling rename switched A').toBe(sessionY)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'the sibling rename switched B').toBe(sessionX)
+    await expectHostIdentityKept(scene, host, hostBefore, 'sibling rename')
+
+    // B independently reads the durable title from the same Host after opening
+    // its own Workspace; this is the cross-Client readback, not A's local ACK.
+    await openWorkspace(clientB, 'B opens its own Workspace after the sibling rename')
+    const title = await focusSearchResult(clientB, sessionX, 'B selects its renamed Session')
+    expect(title).toContain('renamed sibling')
+
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before exit')
+    await exitClientNormally(clientA, 'workspace rename A')
+    for (let step = 0; step < 3 && (await clientB.text()).includes('Sessions ·'); step += 1) {
+      await clientB.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientB, 'Sessions ·', 'B closes the Workspace before exit')
+    await exitClientNormally(clientB, 'workspace rename B')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace rename')
+  }
+})
+
 test('pins a sibling through the real Actions page, reads it back across Clients and a Host restart, and archive removes it', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
