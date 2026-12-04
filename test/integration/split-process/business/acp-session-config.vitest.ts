@@ -346,6 +346,8 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     // ── Initial committed facts: default/plan modes, default mode row, root
     //    Team=false and the real default model.
     const resumed = await acpMain.request(acp.methods.agent.session.resume, { sessionId: sessionA, cwd: workspaceA })
+    const knownModel = configOption(resumed.configOptions, 'model')?.currentValue
+    expect(typeof knownModel === 'string' && knownModel.length > 0, 'the root known model is a real value').toBe(true)
     expect(resumed.modes?.currentModeId, 'a fresh root reads its committed default mode').toBe('default')
     expect((resumed.modes?.availableModes ?? []).map((mode: Record<string, any>) => mode.id).join(','))
       .toBe('default,plan')
@@ -389,10 +391,18 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
         && updates.some(update => update.sessionUpdate === 'config_option_update'
           && configOption(update.configOptions, 'mode')?.currentValue === 'default'), 120_000)
 
+    const viaConfigMark = scene.sessionEvents(sessionA)?.length ?? 0
     const viaConfig = await acpMain.request(acp.methods.agent.session.setConfigOption, {
       sessionId: sessionA, configId: 'mode', value: 'plan',
     })
+    await scene.waitForSessionEvent(sessionA, viaConfigMark,
+      event => event.type === 'plan/mode' && eventData(event).active === true,
+      'the mode config write owns its fresh durable plan commit')
     expect(configOption(viaConfig.configOptions, 'mode')?.currentValue, 'the mode config write commits plan').toBe('plan')
+    expect(configOption(viaConfig.configOptions, 'model')?.currentValue,
+      'the mode reply preserves the known model row').toBe(knownModel)
+    expect(configOption(viaConfig.configOptions, 'agent_team')?.currentValue,
+      'the mode reply preserves the committed Team row').toBe(false)
     expect(configOption(viaConfig.configOptions, 'model') !== undefined
       && configOption(viaConfig.configOptions, 'agent_team') !== undefined,
     'the mode reply is the complete config list').toBe(true)
@@ -584,6 +594,14 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
       () => acpMain.updates(sessionA).slice(teamOffCut).map(entry => entry.update),
       updates => updates.some(update => update.sessionUpdate === 'config_option_update'
         && configOption(update.configOptions, 'agent_team')?.currentValue === false), 120_000)
+    const teamOffUpdate = acpMain.updates(sessionA).slice(teamOffCut).map(entry => entry.update)
+      .find(update => update.sessionUpdate === 'config_option_update'
+        && configOption(update.configOptions, 'agent_team')?.currentValue === false)
+    if (teamOffUpdate === undefined) throw new Error('the fresh Team-off full list is missing')
+    expect(configOption(teamOffUpdate.configOptions, 'model')?.currentValue,
+      'the TUI Team off full list preserves the known model row').toBe(knownModel)
+    expect(configOption(teamOffUpdate.configOptions, 'mode')?.currentValue,
+      'the TUI Team off full list preserves the plan row').toBe('plan')
     await waitForFrame(tuiClient, frame => frame.includes('[Off]'), 'the TUI reads the official Team off projection')
     await closeModelPicker(tuiClient, 'the session-config /model picker')
     const teamOnMark = scene.sessionEvents(sessionA)?.length ?? 0
@@ -593,6 +611,10 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     })
     expect(configOption(teamOn.configOptions, 'agent_team')?.currentValue,
       'a normal ACP Team=true write commits and reads back').toBe(true)
+    expect(configOption(teamOn.configOptions, 'model')?.currentValue,
+      'the normal Team=true reply preserves the known model row').toBe(knownModel)
+    expect(configOption(teamOn.configOptions, 'mode')?.currentValue,
+      'the normal Team=true reply preserves the plan row').toBe('plan')
     await scene.waitForSessionEvent(sessionA, teamOnMark,
       event => event.type === 'team/mode' && eventData(event).enabled === true,
       'the normal ACP Team=true appends its own durable fact')
@@ -600,6 +622,14 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
       () => acpMain.updates(sessionA).slice(teamOnCut).map(entry => entry.update),
       updates => updates.some(update => update.sessionUpdate === 'config_option_update'
         && configOption(update.configOptions, 'agent_team')?.currentValue === true), 120_000)
+    const teamOnUpdate = acpMain.updates(sessionA).slice(teamOnCut).map(entry => entry.update)
+      .find(update => update.sessionUpdate === 'config_option_update'
+        && configOption(update.configOptions, 'agent_team')?.currentValue === true)
+    if (teamOnUpdate === undefined) throw new Error('the fresh Team-on full update is missing')
+    expect(configOption(teamOnUpdate.configOptions, 'model')?.currentValue,
+      'the normal Team=true full update preserves the known model row').toBe(knownModel)
+    expect(configOption(teamOnUpdate.configOptions, 'mode')?.currentValue,
+      'the normal Team=true full update preserves the plan row').toBe('plan')
 
     // ── Model and real reasoning effort stay Session-only and complete.
     const routes = modelRouteValues(reattached.configOptions)
@@ -754,6 +784,8 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     const terminal = await stdio.waitTerminal(180_000)
     expect(terminal.kind, 'the public stdio carrier reaches its real exit').toBe('exit')
     expect(terminal.code, 'the public stdio carrier exits 0').toBe(0)
+    expect(terminal.facts?.wire.complete, 'the public stdio stdout is complete').toBe(true)
+    expect(terminal.facts?.wire.valid, 'the public stdio stdout is valid JSON-RPC').toBe(true)
     await main.close()
     await stdio.close()
     main = undefined

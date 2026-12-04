@@ -867,11 +867,29 @@ test('a manual compaction commits through the official engine and cancels only i
     expect(eventData(firstStart).sourceCommandId, 'ACP never fabricates a sourceCommandId').toBeUndefined()
     expect(firstEvents.filter(event => event.type === 'compaction/start'
       && eventData(event).compactionId === firstId)).toHaveLength(1)
-    expect(firstEvents.some(event => event.type === 'compaction/summary'
-      && eventData(event).compactionId === firstId), 'the same id owns its summary').toBe(true)
-    expect(firstEvents.some(event => event.type === 'compaction/end'
-      && eventData(event).compactionId === firstId && eventData(event).error === undefined),
-    'the same id closes cleanly').toBe(true)
+    const firstSummaryEvent = firstEvents.find(event => event.type === 'compaction/summary'
+      && eventData(event).compactionId === firstId)
+    const firstEndEvent = firstEvents.find(event => event.type === 'compaction/end'
+      && eventData(event).compactionId === firstId && eventData(event).error === undefined)
+    if (firstSummaryEvent === undefined || firstEndEvent === undefined) {
+      throw new Error('the first compaction has no summary or clean end')
+    }
+    expect(firstEvents.filter(event => event.type === 'compaction/summary'
+      && eventData(event).compactionId === firstId)).toHaveLength(1)
+    expect(firstEvents.filter(event => event.type === 'compaction/end'
+      && eventData(event).compactionId === firstId && eventData(event).error === undefined)).toHaveLength(1)
+    const firstCheckpoint = firstEvents.find(event => event.type === 'user/message'
+      && eventData(event).source?.kind === 'compact-checkpoint'
+      && eventData(event).source?.compactionId === firstId)
+    if (firstCheckpoint === undefined) throw new Error('the committed compaction has no replacement checkpoint')
+    expect(firstEvents.filter(event => event.type === 'user/message'
+      && eventData(event).source?.kind === 'compact-checkpoint'
+      && eventData(event).source?.compactionId === firstId)).toHaveLength(1)
+    if (firstStart === undefined) throw new Error('the first compaction has no start')
+    expect(Number(firstStart.seq) < Number(firstSummaryEvent.seq)
+      && Number(firstSummaryEvent.seq) < Number(firstCheckpoint.seq)
+      && Number(firstCheckpoint.seq) < Number(firstEndEvent.seq),
+    'the real bracket order is start -> summary -> checkpoint -> clean end').toBe(true)
     expect(commandRuns(firstEvents, 'compact'), 'ACP /compact is not the native command wrapper').toHaveLength(0)
     expect(firstEvents.some(event => event.type === 'command/done'),
       'ACP /compact fabricates neither a command run nor a command/done').toBe(false)
@@ -962,6 +980,10 @@ test('a manual compaction commits through the official engine and cancels only i
     expect(typeof eventData(secondEnd).error, 'the cancelled operation closes its failed bracket').toBe('string')
     expect(secondEvents.some(event => event.type === 'compaction/summary'
       && eventData(event).compactionId === secondId), 'a precommit cancel commits no summary').toBe(false)
+    expect(secondEvents.some(event => event.type === 'user/message'
+      && eventData(event).source?.kind === 'compact-checkpoint'
+      && eventData(event).source?.compactionId === secondId),
+    'a precommit cancel commits no replacement checkpoint').toBe(false)
     const secondReply = main.updates(sessionA).slice(secondFrameCut).map(entry => entry.update)
     const secondFrames = secondReply.filter(update => update.sessionUpdate === 'compaction_update'
       && update.compactionId === secondId)
