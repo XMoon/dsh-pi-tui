@@ -931,9 +931,8 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
     expect(countsAfterBoot.sessionCount, 'the failed admission created exactly one real Session')
       .toBe(countsBeforeInvalid.sessionCount + 1)
     const failedProbe = await probe(host, failedSession)
-    expect(failedProbe.agentId, 'the failed Session still names its authoritative live Agent').toBe(failedSession)
-    const failedTools = Array.isArray(failedProbe.toolNames) ? failedProbe.toolNames as string[] : []
-    expect(SCOPED_TOOLS.some(name => failedTools.includes(name)), 'the boot-fail child left no scoped tool').toBe(false)
+    const failedTools = probeToolNames(failedProbe, failedSession, 'failed Session probe')
+    expect(SCOPED_TOOLS.every(name => !failedTools.includes(name)), 'the boot-fail child left no scoped tool').toBe(true)
 
     const recovered = await attachWhenAttachable(openedConflict.view, acp.methods.agent.session.resume, {
       sessionId: failedSession,
