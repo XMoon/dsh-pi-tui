@@ -24,6 +24,9 @@ import {
 import type { RemoteApplicationSource } from '../../../src/app/remote/presentation-source.ts'
 import { createRemoteClientUiRuntime, type RemoteClientUiRuntime } from '../../../src/app/remote/client-ui-runtime.ts'
 import { createExperimentalRemoteRuntime, type ExperimentalRemoteRuntime } from './runtime.ts'
+import { createSessionAllocationClient } from '../../../src/app/remote/session-allocation.ts'
+import type { SessionAllocationClientPort } from '../../../src/runtime/remote/session-allocation-port.ts'
+import { capturedTestSelfIdentity } from '../session-allocation-stub.ts'
 
 /** Start input for the M3 Remote application runtime aggregate. */
 export interface RemoteApplicationRuntimeOptions {
@@ -44,6 +47,10 @@ export interface RemoteApplicationRuntimeOptions {
   readonly buildPromptSerializer?: (wire: ExperimentalRemoteRuntime) => RemotePromptSerializer
   /** The Client-local UI startup facts. */
   readonly clientUiStartup: ClientUiStartupFacts
+  /** Test composition: use this exact Client-root occupancy port (for example
+   *  two roots with distinct real helper-process identities). Production
+   *  builds its own in the split Client process root. */
+  readonly allocation?: SessionAllocationClientPort
 }
 
 /** The M3 Remote application runtime: the selected core plus its parts. */
@@ -70,6 +77,13 @@ export async function createRemoteApplicationRuntime(
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   })
 
+  const allocation = options.allocation ?? createSessionAllocationClient({
+    remote: wire.client.remote.piTuiSessionAllocation,
+    generation: wire.client.connection.generation,
+    // The test process's real identity, captured before any suite stubs the
+    // platform for a UI path. Production reads its own identity at its root.
+    identity: capturedTestSelfIdentity(),
+  })
   let stage: Awaited<ReturnType<typeof composeRemoteApplicationStage>>
   try {
     // Read the caller's serializer input INSIDE the post-wire unwind window:
@@ -81,9 +95,13 @@ export async function createRemoteApplicationRuntime(
       fetch: wire.host.carrier.fetch,
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
       ...(options.hostShellPathLiteralDialect === undefined ? {} : { hostShellPathLiteralDialect: options.hostShellPathLiteralDialect }),
+      allocation,
     })
   } catch (error) {
-    const disposeErrors = await collectDisposeErrors(() => wire.dispose())
+    const disposeErrors = [
+      ...await collectDisposeErrors(() => allocation.dispose()),
+      ...await collectDisposeErrors(() => wire.dispose()),
+    ]
     if (disposeErrors.length > 0) {
       const secondary = disposeErrors.length === 1
         ? disposeErrors[0]
@@ -102,6 +120,7 @@ export async function createRemoteApplicationRuntime(
   } catch (error) {
     const disposeErrors = [
       ...await collectDisposeErrors(() => stage.disposeAdapters()),
+      ...await collectDisposeErrors(() => allocation.dispose()),
       ...await collectDisposeErrors(() => wire.dispose()),
     ]
     if (disposeErrors.length > 0) {
@@ -127,6 +146,7 @@ export async function createRemoteApplicationRuntime(
         const errors = [
           ...await collectDisposeErrors(() => clientUi.dispose()),
           ...await collectDisposeErrors(() => stage.disposeAdapters()),
+          ...await collectDisposeErrors(() => allocation.dispose()),
           ...await collectDisposeErrors(() => wire.dispose()),
         ]
         if (errors.length > 0) {

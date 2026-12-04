@@ -124,6 +124,7 @@ export async function createRemoteClientUiRuntime(
     ...(options.startup.sessionId === undefined ? {} : { sessionId: options.startup.sessionId }),
     ...(options.startup.presetId === undefined ? {} : { presetId: options.startup.presetId }),
     ...(options.startup.sessionLaunch === undefined ? {} : { sessionLaunch: options.startup.sessionLaunch }),
+    ...(options.startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
   })
 
   // Each fiber is assigned BEFORE it is awaited (the client-runtime.ts

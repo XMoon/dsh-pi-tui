@@ -569,8 +569,8 @@ Linux CI lane. Its L0 input/opt-in guard is
 ### Split-process Vitest E2E
 
 `mise exec -- pnpm test:split:upgrade` selects only the `split-upgrade` project.
-The same-SemVer local/2 pair is the explicit `split-upgrade-compatibility`
-project, kept out of the default different-version admission. It requires
+The explicit `split-upgrade-compatibility` project is for same-SemVer pairs,
+kept out of the default different-version admission. It requires
 `SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz` artifacts
 from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
 `SPLIT_VITEST_UPGRADE_NEW_TGZ`. Both packages must name
@@ -578,8 +578,13 @@ from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
 `@deepseek-ai/dsh-agent` development pin as this checkout; the default project
 requires different package versions and different SHA256 digests. The pair is
 qualified before any Scene root, profile install or Host exists; an invalid
-pair is `INPUT_UNQUALIFIED`, not a product regression. The default project
-uses real file parallelism and starts no native manager. The native projects
+pair is `INPUT_UNQUALIFIED`, not a product regression. A selected scenario's
+input precondition governs qualification: same-wire positive scenarios require
+genuinely compatible installed artifacts, the historical missing-route scenario
+requires the actual appropriate old/new capability topology, and mixed-pair
+refusal is selected through the existing client-reload case. A wrong input
+topology is `INPUT_UNQUALIFIED`, never a PASS or a product regression. The
+default project uses real file parallelism and starts no native manager. The native projects
 (`test:split:upgrade:systemd`, `test:split:upgrade:launchd`) are explicit
 opt-in entries and serialize work in their own manager conflict domains.
 Systemd needs a usable current-user Linux manager; launchd needs a real macOS

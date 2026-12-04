@@ -49,6 +49,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { createRemoteApplicationHostFixture } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
 
 // The controlled browser/process zone. node:test runs each file in its own
 // process, so this cannot leak into another suite.
@@ -214,7 +215,12 @@ async function prepareTimeContextHost(
   })
   life.defer(() => runtime.dispose().catch(() => {}))
   const sessions = runtime.client.sessions
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session)
+  const allocation = createSessionAllocationClient({
+    remote: runtime.client.remote.piTuiSessionAllocation,
+    generation: runtime.client.connection.generation,
+  })
+  life.defer(() => allocation.dispose())
+  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
   const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId
   const created = await lifecycle.create({ sessionId: SESSION, workspaceId })
   assert.equal(created.outcome.kind, 'created',

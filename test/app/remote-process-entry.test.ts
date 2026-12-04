@@ -23,6 +23,7 @@ import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { hostShellPathLiteralDialectOf, startLocalClient, type LocalClientStatus } from '../../src/app/remote-process/client-bootstrap.ts'
 import { attachEntryControl, createControlDispatcher } from '../../src/app/remote-process/entry-control.ts'
 import {
+  surfaceStartupFacts,
   assertHandoffRestored,
   assertHandoffSignalExclusivity,
   clientFatalPrimaryWithCleanup,
@@ -789,6 +790,7 @@ test('the reexec preflight captures the authoritative Session and refuses an inc
       // A DIFFERENT running build: the standard fixture is a real replacement.
       currentBuildId: 'c'.repeat(64),
       targetPackageRootOverride: fixture.packageRoot,
+      hasMainSurfaceClaim: () => true,
       ...overrides,
     })
   const intent = prepare(CONNECTED_STATUS)
@@ -796,6 +798,12 @@ test('the reexec preflight captures the authoritative Session and refuses an inc
   assert.equal(intent.sessionId, 'session-s')
   assert.equal(intent.targetBuildId, fixture.intent.targetBuildId)
   assert.equal(intent.targetEntry, fixture.intent.targetEntry)
+  // A Session-bearing handoff may only proceed from a REAL current main-view
+  // claim: without it the old Client keeps running and the request is refused.
+  assert.throws(
+    () => prepare(CONNECTED_STATUS, { hasMainSurfaceClaim: () => false }),
+    (error: unknown) => error instanceof ClientReexecRefusal && error.reason === 'not-ready',
+  )
 
   // A sessionless Client is a legal handoff and carries no Session.
   const sessionless = prepare({ ...CONNECTED_STATUS, sessionOpen: false, openSessionId: undefined })
@@ -1489,6 +1497,35 @@ function withHandoffEnvironment(
     }
   }
 }
+
+
+test('a reexec child selects handoff restore only for the exact expected-instance Session envelope', () => {
+  const names = ['SPLIT_PROCESS_CLIENT_SESSION', 'SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID'] as const
+  const saved = new Map(names.map(name => [name, process.env[name]]))
+  const options = (mode: 'surface' | 'qualification') => ({ dshAnchor: '/tmp/anchor', profile: 'pi-tui', mode })
+  try {
+    for (const name of names) delete process.env[name]
+    // A public/internal exact `--session` launch has no expected instance and
+    // therefore never selects the handoff transfer.
+    process.env.SPLIT_PROCESS_CLIENT_SESSION = 'session-reexec'
+    assert.deepEqual(surfaceStartupFacts(options('surface'), undefined), { sessionId: 'session-reexec' })
+    // The real reexec envelope carries BOTH facts.
+    process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID = REEXEC_HOST_INSTANCE
+    assert.deepEqual(surfaceStartupFacts(options('surface'), undefined), {
+      sessionId: 'session-reexec',
+      handoffRestore: true,
+    })
+    // A sessionless handoff carries the expected instance only: no transfer.
+    delete process.env.SPLIT_PROCESS_CLIENT_SESSION
+    assert.deepEqual(surfaceStartupFacts(options('surface'), undefined), {})
+    assert.deepEqual(surfaceStartupFacts(options('qualification'), undefined), {})
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+})
 
 test('the handoff expectation is a surface-only UUID and rejects every SIGUSR2 conflict', () => {
   withHandoffEnvironment({}, () => {

@@ -30,6 +30,7 @@ import type { RemoteClientUiRuntime } from './client-ui-runtime.ts'
 import type { MountedRemoteClientDomains } from './client-runtime.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 import {
   collectDisposeErrors,
   composeRemoteApplicationStage,
@@ -87,6 +88,8 @@ export interface SplitRemoteApplicationRuntimeOptions {
   readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). */
+  readonly allocation?: SessionAllocationClientPort
 }
 
 /**
@@ -121,6 +124,7 @@ export async function createRemoteApplicationRuntimeFromClient(
     ...(options.archiveSubscribe === undefined ? {} : { archiveSubscribe: options.archiveSubscribe }),
     ...(options.archiveTerminal === undefined ? {} : { archiveTerminal: options.archiveTerminal }),
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
+    ...(options.allocation === undefined ? {} : { allocation: options.allocation }),
   })
   let transportDisposed = false
   return {

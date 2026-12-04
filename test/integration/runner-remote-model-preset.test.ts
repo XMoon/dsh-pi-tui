@@ -309,15 +309,17 @@ test('a true sessionless Remote default save stays owned while the picker closes
       productionSerializer: true,
       launchWorkspace: launchProof(host.anchorDir),
       beforeRunnerMount: (_presentation, aggregate) => {
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
+        // RBS blank allocation: observe the ONE official Host create the
+        // allocation service delegates, not the removed Client create.
+        const controller = host.ctx.get('sessionController') as unknown as {
+          create(request: unknown): Promise<{ readonly sessionId: string }>
         }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        const origHostCreate = controller.create
+        controller.create = async function patchedHostCreate(this: unknown, request: unknown) {
           creates += 1
-          return origCreate.call(this, input)
+          return await origHostCreate.call(this, request)
         }
-        life.defer(() => { sessions.create = origCreate })
+        life.defer(() => { controller.create = origHostCreate })
 
         // The REAL Remote default-write adapter boundary: hold its own settlement
         // (the caller's tracked raw promise) so the UI/new-create policy is
@@ -515,15 +517,17 @@ test('a first input that joins a held default save refuses pre-dispatch, restore
       productionSerializer: true,
       launchWorkspace: launchProof(host.anchorDir),
       beforeRunnerMount: (_presentation, aggregate) => {
-        const sessions = aggregate.wire.client.sessions as unknown as {
-          create(input: unknown): Promise<unknown>
+        // RBS blank allocation: observe the ONE official Host create the
+        // allocation service delegates, not the removed Client create.
+        const controller = host.ctx.get('sessionController') as unknown as {
+          create(request: unknown): Promise<{ readonly sessionId: string }>
         }
-        const origCreate = sessions.create
-        sessions.create = async function patchedCreate(this: unknown, input: unknown) {
+        const origHostCreate = controller.create
+        controller.create = async function patchedHostCreate(this: unknown, request: unknown) {
           creates += 1
-          return origCreate.call(this, input)
+          return await origHostCreate.call(this, request)
         }
-        life.defer(() => { sessions.create = origCreate })
+        life.defer(() => { controller.create = origHostCreate })
 
         const models = aggregate.selected.backend.catalog.models
         const origSave = models.saveDefaultSelection

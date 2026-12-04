@@ -54,6 +54,7 @@ import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-a
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { provideFakeHostWorkspaceRegistry } from '../support/workspace-registry.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
 
 /** Bounded wait on a real state, never a blind sleep. */
 async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 15_000, stepMs = 10): Promise<void> {
@@ -248,7 +249,12 @@ test('an official Remote running binding keeps the pre-mount idle wait open unti
   life.defer(() => runtime.dispose().catch(() => {}))
   const sessions = runtime.client.sessions
   await sessions.refresh()
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session)
+  const allocation = createSessionAllocationClient({
+    remote: runtime.client.remote.piTuiSessionAllocation,
+    generation: runtime.client.connection.generation,
+  })
+  life.defer(() => allocation.dispose())
+  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
   const id = 'prd-remote-startup-running'
   const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId
   const created = await lifecycle.create({ sessionId: id, workspaceId })

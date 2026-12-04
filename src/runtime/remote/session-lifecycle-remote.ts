@@ -8,13 +8,16 @@
  * and the Client's own current-selection slot is gone (navigation belongs to
  * the view owner). Three consequences shape this adapter:
  *
- * 1. Create maps to ONE official `ClientSessions.create()` for ordinary and
- *    explicit-preset creates alike: rc.2 takes `{sessionId, cwd, agentPreset}`
- *    and records the published catalog row itself, so there is no raw
- *    `session.create` path, no `sessions.refresh()` reconciliation and no
- *    `create()` + `agentPresets.select()` emulation. The adapter then RETAINS
- *    the returned id for the TUI's visible main surface. A locally superseded
+ * 1. Create delegates ONE atomic Host-side allocation (the private
+ *    `piTuiSessionAllocation` authority) which performs the official
+ *    `SessionController.create` once, under the Host FIFO that also owns the
+ *    per-process occupancy claims. The Client no longer calls
+ *    `ClientSessions.create()`: it admits the ACTUAL returned id through the
+ *    public official catalogue (at most two sequential refreshes) and THEN
+ *    retains it for the TUI's visible main surface. A locally superseded
  *    navigation still reports the real publication but takes no ownership.
+ *    Open reserves the exact explicit target first; a real reexec child restore
+ *    is the only path that transfers the parent claim instead.
  * 2. Open is the official Client semantic `select/open this Session`, now
  *    expressed as `sessions.retain(id, { source: 'tuiMainView' })`. An explicit
  *    open DOES await the initial history settlement and then reads the official
@@ -60,6 +63,11 @@ import type { SessionArchiveEligibility } from '../session-workspace-facts-port.
 import { createDiag } from '../process/diagnostics.ts'
 import { runDetached } from '../process/tasks.ts'
 import type { OperationOwnership } from '../write-outcome.ts'
+import type {
+  SessionAllocationAcquisition,
+  SessionAllocationClientPort,
+  SessionAllocationGrant,
+} from './session-allocation-port.ts'
 import { GATEWAY_PRE_INVOCATION_CODES } from '../write-outcome.ts'
 import type {
   RemoteConnectionGenerationSource,
@@ -118,17 +126,14 @@ export interface RemoteWorkspaceNamespaceLike {
  * RemoteResult is already unwrapped by ClientSessions.create/fork, so only the
  * returned identity crosses this boundary. */
 export interface RemoteLifecycleSessions {
-  /** The official rc.2 `create()`: ordinary and explicit-preset creates are
-   * the SAME call — `agentPreset` is a creation-time input the Host consumes
-   * atomically, and the Client records the published catalog row before
-   * resolving. The optional argument shape mirrors the published `ISessions`.
-   * The durable directory is NEVER an input: the Host resolves it from the
-   * named official Workspace. */
-  create(opts?: {
-    workspaceId?: string
-    sessionId?: string
-    agentPreset?: string
-  }): Promise<string>
+  /** The official Client list catalogue: the ONLY addressability authority for
+   * an actual Host-created identity. Membership proves only that this Client
+   * can address the Session — never blank, archive or fresh business state. */
+  readonly list: { getSnapshot(): { readonly ids: readonly string[] } }
+  /** Official Client projection refresh used after the Host declines a named
+   * blank candidate, and the bounded catalogue admission of an actual id. The
+   * Client owns the best-effort reload and its diagnostics. */
+  refresh(): Promise<void>
   /** The official rc.2 `fork()`. `allowMigration:false` refuses source
    * migration; omission preserves the Host default (which may migrate). */
   fork(opts: {
@@ -190,6 +195,14 @@ const CREATE_REFUSAL_CODES: ReadonlySet<string> = new Set([
   'agent-preset/conflict',
   'session/conflict',
   'session/agent-busy',
+  // The private allocation service refuses BEFORE dispatching the official
+  // create (or before any transfer). A create dispatched through it is never
+  // reported as a definite non-existence.
+  'session/allocation-owner-invalid',
+  'session/allocation-stale',
+  'session/allocation-claim-invalid',
+  'session/allocation-occupied',
+  'session/allocation-handoff-invalid',
 ])
 
 /**
@@ -235,6 +248,10 @@ function errorCode(error: unknown): string | undefined {
  */
 function classifyCreateFailure(error: unknown, requestedSessionId?: string): CreateOutcome {
   const code = errorCode(error)
+  // `gateway/cancelled` is NOT a definite pre-dispatch refusal: the official
+  // Gateway can return it after the Host already completed the call. Only the
+  // explicit pre-dispatch signal checks in `create` prove non-execution; a
+  // dispatched cancellation stays indeterminate unless publication is proven.
   const published = publishedSessionId(error)
   if (published !== undefined) {
     return {
@@ -330,12 +347,17 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
   private readonly archiveTerminal: (() => boolean) | undefined
   private readonly diag = createDiag()
   private readonly workspaceNewProofs = new WeakMap<WorkspaceNewConversationCapture, WorkspaceNewConversationProof>()
+  /** The ONE Client-root process occupancy port. A Remote Daemon composition
+   *  without it is a composition defect: creation/open fails closed instead of
+   *  silently sharing a blank with another window. */
+  private readonly allocation: SessionAllocationClientPort
 
   constructor(
     sessions: RemoteLifecycleSessions,
     generation: RemoteConnectionGenerationSource,
     workspace: RemoteWorkspaceNamespaceLike,
     sessionList: RemoteSessionListSourceLike,
+    allocation: SessionAllocationClientPort,
     archiveEligibility?: (sessionId: string) => SessionArchiveEligibility,
     archiveSubscribe?: (listener: () => void) => () => void,
     archiveTerminal?: () => boolean,
@@ -344,6 +366,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     this.generation = generation
     this.workspace = workspace
     this.sessionList = sessionList
+    this.allocation = allocation
     this.archiveEligibility = archiveEligibility ?? (() => 'current')
     this.archiveSubscribe = archiveSubscribe
     this.archiveTerminal = archiveTerminal
@@ -628,20 +651,24 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     return cwd
   }
 
-  private workspaceNewCandidate(
+  /** Every original eligible blank Session, in the raw official list order.
+   *  The HOST owns the occupancy choice; this adapter never picks the winner
+   *  and never re-reads or sorts the roster. */
+  private workspaceNewCandidates(
     proof: WorkspaceNewConversationProof,
     agentPreset: string | undefined,
-  ): string | undefined {
+  ): string[] {
     const members = new Set(proof.workspace.sessionIds)
     const archived = new Set(proof.archivedSessionIds)
+    const candidates: string[] = []
     for (const row of proof.rows) {
       if (row.blank !== true || row.origin === 'subagent' || archived.has(row.sessionId)) continue
       if (row.cwd !== proof.workspace.path || !members.has(row.sessionId)) continue
       const listedPreset = row.projections?.values?.agentPreset
       if (agentPreset !== undefined && typeof listedPreset === 'string' && listedPreset !== agentPreset) continue
-      return row.sessionId
+      candidates.push(row.sessionId)
     }
-    return undefined
+    return candidates
   }
 
   async create(request: CreateSessionRequest): Promise<CreateResult> {
@@ -661,7 +688,10 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       !Object.is(captured, this.generation.getSnapshot()) || isAborted(request.signal)
         ? 'superseded'
         : 'current'
-    let candidateId: string | undefined
+    // The explicit-New branch sends EVERY originally eligible candidate in the
+    // raw official order; the Host owns the occupancy choice. A fresh create
+    // names its pre-generated identity and keeps the ordinary named semantics.
+    let intent: Parameters<SessionAllocationAcquisition['allocate']>[0]
     if (request.capture !== undefined) {
       const proof = this.workspaceNewProofs.get(request.capture)
       if (proof === undefined || proof.workspace.workspaceId !== workspaceId) {
@@ -673,49 +703,86 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
           },
         }
       }
-      candidateId = this.workspaceNewCandidate(proof, request.agentPreset)
-    } else {
-      candidateId = request.sessionId
-    }
-    // ONE official Client create for every create: rc.2 `ClientSessions.create`
-    // accepts `agentPreset` as a creation-time input and records the published
-    // catalog row before resolving, so `retain()` below is immediately valid.
-    // The workspace id is the SINGLE directory authority; `cwd` is never sent.
-    let id: unknown
-    try {
-      id = await this.sessions.create({
+      const candidateIds = this.workspaceNewCandidates(proof, request.agentPreset)
+      intent = {
+        kind: 'workspace-new',
         workspaceId,
-        ...(candidateId === undefined ? {} : { sessionId: candidateId }),
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
-      })
-    } catch (error) {
-      return { ownership: ownership(), outcome: classifyCreateFailure(error, candidateId ?? request.sessionId) }
-    }
-    // The wire envelope parser does not validate the nested payload: a
-    // malformed success must not fake a created Session identity.
-    if (typeof id !== 'string' || id === '') {
-      return {
-        ownership: ownership(),
-        outcome: {
-          kind: 'indeterminate',
-          error: { code: 'session/create-result-invalid', message: 'the Host returned an unusable Session id' },
-          ...(candidateId === undefined && request.sessionId === undefined ? {} : { requestedSessionId: candidateId ?? request.sessionId }),
-        },
+        candidateIds,
+      }
+    } else {
+      intent = {
+        kind: 'fresh',
+        workspaceId,
+        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+        sessionId: request.sessionId,
       }
     }
-    const namedCandidate = candidateId
-    if (namedCandidate !== undefined && namedCandidate !== id && ownership() === 'current') {
-      runDetached('declined blank Session projection reload', () => this.sessions.refreshProjections(namedCandidate), {
-        diag: this.diag,
-        sessionId: () => namedCandidate,
-      })
+    const scope = this.allocation.beginAcquisition(request.signal)
+    let grant: SessionAllocationGrant
+    try {
+      // ONE private atomic Host allocation/create; the official
+      // `SessionController.create` inside it settles before the FIFO releases.
+      grant = await scope.allocate(intent)
+    } catch (error) {
+      // The acquisition scope must close on EVERY settlement: a lost reply may
+      // still have created a Host claim, and holding the scope would suppress
+      // the reclaim sync forever.
+      scope.end()
+      // Host allocation refusals are proven pre-create refusals; official
+      // create failures keep their own code/details; a dispatched unknown
+      // result stays indeterminate and is never retried.
+      return { ownership: ownership(), outcome: classifyCreateFailure(error, request.sessionId) }
     }
-    const handle: SessionHandle = { session: { id } }
-    // The Host success is the authoritative publication. A navigation that was
-    // superseded while the create was in flight must NOT take Client ownership:
-    // the child stays real and catalogued for a later explicit open.
-    if (ownership() === 'superseded') return { ownership: 'superseded', outcome: { kind: 'created', handle } }
-    return this.ownPublishedSession(id, ownership, request.signal)
+    try {
+      const actualId = grant.sessionId
+      // The Host success is the authoritative publication. A navigation that
+      // was superseded while the allocation was in flight must NOT take Client
+      // ownership: the child stays real and catalogued for a later open.
+      if (ownership() === 'superseded') {
+        scope.abort(grant)
+        return { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id: actualId } } } }
+      }
+      // The Host returned an actual id before it could have been catalogued:
+      // admit it through the public official catalogue (at most two sequential
+      // refreshes, never polling, never a second create).
+      const admission = await this.admitCatalogue(actualId, captured, request.signal)
+      if (admission !== 'admitted') {
+        scope.abort(grant)
+        if (admission === 'superseded') {
+          return { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id: actualId } } } }
+        }
+        return {
+          ownership: 'current',
+          outcome: {
+            kind: 'published-with-error',
+            sessionId: actualId,
+            error: {
+              code: 'session/reconcile-failed',
+              message: 'the published Session could not be admitted into Client state: the official catalogue does not list it',
+            },
+          },
+        }
+      }
+      // A declined named candidate keeps the existing best-effort projection
+      // reload. The actual identity is the only committed one.
+      const declined = grant.requestedSessionId
+      if (declined !== undefined && declined !== actualId && ownership() === 'current') {
+        runDetached('declined blank Session projection reload', () => this.sessions.refreshProjections(declined), {
+          diag: this.diag,
+          sessionId: () => declined,
+        })
+      }
+      if (ownership() === 'superseded') {
+        scope.abort(grant)
+        return { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id: actualId } } } }
+      }
+      return this.ownPublishedSession(actualId, ownership, request.signal, grant, scope)
+    } finally {
+      // Success binds the exact retained wrapper before the pending scope ends;
+      // failure abandons the provisional token, then sync may revoke it.
+      scope.end()
+    }
   }
 
   /**
@@ -736,11 +803,14 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     id: string,
     ownership: () => OperationOwnership,
     signal: AbortSignal | undefined,
+    grant: SessionAllocationGrant,
+    scope: SessionAllocationAcquisition,
   ): CreateResult {
     let owner: MainSurfaceReference
     try {
       owner = acquireMainSurfaceReference(this.sessions, id, signal)
     } catch (error) {
+      scope.abort(grant)
       return {
         ownership: ownership(),
         outcome: {
@@ -751,10 +821,67 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       }
     }
     if (ownership() === 'superseded') {
-      owner.release()
+      this.releaseThenAbort(owner, () => scope.abort(grant), 'published Session supersession')
       return { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id } } } }
     }
-    return { ownership: 'current', outcome: { kind: 'created', handle: { session: { id }, client: owner } } }
+    let bound: MainSurfaceReference
+    try {
+      bound = scope.bind(grant, owner)
+    } catch (error) {
+      this.releaseThenAbort(owner, () => scope.abort(grant), 'published Session binding')
+      return {
+        ownership: ownership(),
+        outcome: {
+          kind: 'published-with-error',
+          sessionId: id,
+          error: { code: 'session/reconcile-failed', message: `the created Session ownership could not be bound: ${remoteFailureMessage(error)}` },
+        },
+      }
+    }
+    return { ownership: 'current', outcome: { kind: 'created', handle: { session: { id }, client: bound } } }
+  }
+
+  /** Release the retained reference FIRST; only a PROVEN release may abandon
+   *  the provisional Host claim. A throwing official release keeps the exact
+   *  claim conservatively (the reference is not proven retired), so occupancy
+   *  is never lost while the reference may still be live. */
+  private releaseThenAbort(owner: MainSurfaceReference, abort: () => void, label: string): void {
+    try {
+      owner.release()
+    } catch (error) {
+      this.diag.error(`${label}: retained reference release failed; provisional claim kept`, {
+        error: remoteFailureMessage(error),
+      })
+      return
+    }
+    abort()
+  }
+
+  /**
+   * Bounded public catalogue admission for an actual Host-created identity:
+   * the current membership is authoritative; a missing row triggers at most two
+   * sequential official refreshes (the first may JOIN a pre-publication pull).
+   * No polling, placeholder write, private store access or second create.
+   */
+  private async admitCatalogue(
+    sessionId: string,
+    captured: unknown,
+    signal: AbortSignal | undefined,
+  ): Promise<'admitted' | 'superseded' | 'failed'> {
+    const member = (): boolean => this.sessions.list.getSnapshot().ids.some(id => String(id) === sessionId)
+    if (member()) return 'admitted'
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return 'superseded'
+      try {
+        await this.sessions.refresh()
+      } catch {
+        if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return 'superseded'
+        return 'failed'
+      }
+      if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return 'superseded'
+      if (member()) return 'admitted'
+    }
+    return 'failed'
   }
 
   async open(request: OpenSessionRequest): Promise<OpenResult> {
@@ -804,11 +931,50 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, knownBefore, false) },
       }
     }
+    // Explicit main-surface reservation: the Host admits THIS main view before
+    // the irreversible retain. The reexec child is the only transfer path.
+    const scope = this.allocation.beginAcquisition(request.signal)
+    let grant: SessionAllocationGrant
+    try {
+      grant = await scope.reserve(
+        request.sessionId,
+        request.handoffRestore === true ? { handoff: true } : undefined,
+      )
+    } catch (error) {
+      scope.end()
+      if (isAborted(request.signal)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+      if (!Object.is(captured, this.generation.getSnapshot())) {
+        return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
+      }
+      // A dispatched cancellation is NOT proof the Host refused the
+      // reservation; the open taxonomy has no indeterminate outcome, so report
+      // it as unavailable rather than claiming a definite client cancellation.
+      // A later owned cut revokes any claim the Host committed without a reply.
+      // A reserve refusal/unknown never proves the target opened; the explicit
+      // open taxonomy stays opened/unavailable/cancelled.
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: `session "${request.sessionId}" cannot be opened: ${remoteFailureMessage(error)}`,
+        },
+      }
+    }
+    let abandoned = false
+    const abandonGrant = (): void => {
+      if (abandoned) return
+      abandoned = true
+      scope.abort(grant)
+    }
+    try {
     // The SAME operation-local admission is consumed immediately before the
     // irreversible retain: a root fact observed while the readiness wait was
     // in flight refuses with zero acquisition.
     const refusedBeforeRetain = refuseArchiveBeforeRetain()
-    if (refusedBeforeRetain !== undefined) return refusedBeforeRetain
+    if (refusedBeforeRetain !== undefined) {
+      abandonGrant()
+      return refusedBeforeRetain
+    }
     // published acquisition IS `retain`: it materializes the exact generation
     // (and starts its initial history open) without moving any Client-global
     // selection. An unknown identity throws instead of silently succeeding.
@@ -816,6 +982,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     try {
       owner = acquireMainSurfaceReference(this.sessions, request.sessionId, request.signal)
     } catch (error) {
+      abandonGrant()
       // A mid-acquisition abort is a client-local cancellation; anything else
       // is an unavailable identity (never a fabricated Host outcome).
       if (isAborted(request.signal)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
@@ -825,7 +992,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // subscribers, so a navigation cancelled from that notification is a real
     // post-acquisition supersession: never leak the new generation's ownership.
     if (!Object.is(captured, this.generation.getSnapshot()) || isAborted(request.signal)) {
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open supersession')
       return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
     }
     // The official `Session.doOpen` records a failed initial history open as
@@ -844,7 +1011,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     try {
       await owner.ready
     } catch (error) {
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open readiness')
       if (!Object.is(captured, this.generation.getSnapshot())) {
         return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
       }
@@ -870,7 +1037,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       // `openState:'open'`, in which case the Host may have opened the target
       // and the operation is indeterminate, not a definite non-execution.
       const stateAtLoss = owner.openState()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open currentness loss')
       if (stateAtLoss.openState === 'open') {
         return {
           ownership: 'superseded',
@@ -884,7 +1051,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // once and never publishes it.
     const knownAfter = this.archiveEligibility(request.sessionId)
     if (knownAfter !== 'current') {
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open archive refusal')
       return {
         ownership: 'current',
         outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, knownAfter, true) },
@@ -897,7 +1064,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // classification (the official open may already have reached `open`).
     if (isAborted(request.signal) || !Object.is(captured, this.generation.getSnapshot())) {
       const stateAtLoss = owner.openState()
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open currentness loss')
       if (stateAtLoss.openState === 'open') {
         return {
           ownership: 'superseded',
@@ -908,7 +1075,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
     const finalState = this.archiveEligibility(request.sessionId)
     if (finalState !== 'current') {
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open final archive refusal')
       return {
         ownership: 'current',
         outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, finalState, true) },
@@ -916,7 +1083,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
     const opened = owner.openState()
     if (opened.openState !== 'open') {
-      owner.release()
+      this.releaseThenAbort(owner, abandonGrant, 'open history refusal')
       const reason = opened.openState === 'error'
         ? (opened.openError === undefined || opened.openError === null
             ? 'the official initial history open failed'
@@ -929,12 +1096,28 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         outcome: { kind: 'unavailable', message: `session "${request.sessionId}" failed to open: ${reason}` },
       }
     }
+    let bound: MainSurfaceReference
+    try {
+      bound = scope.bind(grant, owner)
+    } catch (error) {
+      this.releaseThenAbort(owner, abandonGrant, 'open ownership binding')
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: `session "${request.sessionId}" could not bind its main-surface ownership: ${remoteFailureMessage(error)}`,
+        },
+      }
+    }
     return {
       ownership: 'current',
       outcome: {
         kind: 'opened',
-        handle: { session: { id: request.sessionId }, client: owner, archiveCurrent },
+        handle: { session: { id: request.sessionId }, client: bound, archiveCurrent },
       },
+    }
+    } finally {
+      scope.end()
     }
   }
 

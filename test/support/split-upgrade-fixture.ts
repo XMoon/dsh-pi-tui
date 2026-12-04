@@ -203,6 +203,13 @@ export interface UpgradeClientHandle {
    * replacement-child fault may call it.
    */
   closeExpectedFailure(expectedCode: number): Promise<void>
+  /**
+   * Reclaim a normally started Client whose replacement child failed closed
+   * (for example the accepted `local/2` → `local/3` handoff refusal). The old
+   * Client exits with the replacement child's nonzero code; that is a product
+   * fact, not an injected startup fault.
+   */
+  closeAfterHandoffFailure(expectedCode: number): Promise<void>
   close(): Promise<void>
 }
 
@@ -477,6 +484,29 @@ class UpgradeClient implements UpgradeClientHandle {
 
   async waitForExit(timeoutMs = 120_000): Promise<{ code: number | null; signal: string | null }> {
     return await waitForTerminalExit(this.terminal, this.label, timeoutMs)
+  }
+
+  async closeAfterHandoffFailure(expectedCode: number): Promise<void> {
+    assert(Number.isInteger(expectedCode) && expectedCode !== 0,
+      `closeAfterHandoffFailure: ${this.label} requires a nonzero expected exit code`)
+    assert(!this.closed, `closeAfterHandoffFailure: ${this.label} is already closed`)
+    const errors: Error[] = []
+    try {
+      const exit = await this.waitForExit()
+      if (exit.code !== expectedCode || exit.signal !== null) {
+        errors.push(new Error(`${this.label} exited ${JSON.stringify(exit)}; expected code ${String(expectedCode)} with no signal`))
+      }
+    } catch (error) {
+      errors.push(asError(error))
+    }
+    await this.#teardownNative(errors)
+    try {
+      await this.#refreshBusinessPids()
+    } catch (error) {
+      errors.push(asError(error))
+    }
+    this.closed = true
+    if (errors.length > 0) throw new AggregateError(errors, `${this.label} refused-handoff close failed`)
   }
 
   async closeExpectedFailure(expectedCode: number): Promise<void> {

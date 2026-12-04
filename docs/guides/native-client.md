@@ -3,7 +3,7 @@
 `@xmoon76/dsh-pi-tui/native-client` is the typed, headless ESM entry for a
 same-user local process that attaches to an already-running PiTUI daemon Host.
 It is supported on Node 24, Linux and macOS with the exact qualified DSH
-`0.2.2-rc.5` runtime and the existing `local/2` Host/Client contract. It does not
+`0.2.2-rc.5` runtime and the existing `local/3` Host/Client contract. It does not
 change the package-wide DSH floor or the Windows/TUI/ACP support matrix.
 
 The entry imports inertly. It does not start a TUI, PTY, Web frontend, ACP
@@ -231,7 +231,10 @@ projections; a cached migration hint or an absent baseline stays unavailable.
 `readSessionPolicy` is the separate live-only policy read: a cold Session is
 `unavailable`, a Host that does not expose the optional method is `unsupported`,
 a missing individual policy service stays a ready read with that side
-`unavailable`, and no policy read gates configuration. `listSessions` projects
+`unavailable`, and no policy read gates configuration. Optional-method
+`unsupported` classification applies only after a compatible-protocol attach:
+an older Host on a different installed local protocol refuses the attach first
+and never turns that protocol refusal into an optional-method result. `listSessions` projects
 the official row's raw `agentAvailable` fact and title hint without turning a
 missing title into an identity.
 

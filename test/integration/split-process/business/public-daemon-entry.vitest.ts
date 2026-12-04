@@ -422,6 +422,133 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
   }
 })
 
+test('daemon blank allocation excludes a live window, reuses on serial open/exit and reclaims on real Client death', async () => {
+  const scene = await createSplitProcessScene()
+  const launches: PublicDaemonLaunch[] = []
+  let testError: unknown
+  try {
+    const beforeSeed = new Set(await scene.sessionIds())
+    // ONE eager quiet blank, created by the real cold launch and then left
+    // without a Turn by a normal Client exit.
+    const seed = await scene.startPublicDaemon({ label: 'alloc-seed', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(seed)
+    await waitForFrame(seed, '❯', 'allocation seed composer')
+    const hostIdentity = seed.host?.instanceId
+    expect(hostIdentity, 'the allocation seed authenticated one Host').toBeTruthy()
+    const blankId = await scene.waitForNewSessionId(beforeSeed, 'allocation seed quiet blank')
+    await seed.submit('/title Alloc Q')
+    await waitForFrame(seed, 'Alloc Q', 'allocation seed blank title')
+    await exitPublicLaunch(seed, 'allocation seed')
+    const rosterAfterSeed = [...await scene.sessionIds()].sort()
+    expect(rosterAfterSeed, 'the quiet blank exists as one durable roster row').toContain(blankId)
+
+    // Window one (normal preset) reuses the only eligible blank and holds it.
+    const first = await scene.startPublicDaemon({ label: 'alloc-first-window', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(first)
+    expect(first.host?.instanceId, 'the first window attaches the same Host').toBe(hostIdentity)
+    await waitForFrame(first, '❯', 'allocation first window composer')
+    await waitForFrame(first, 'Alloc Q', 'the first window reused the eligible blank')
+    expect([...await scene.sessionIds()].sort(), 'the first window creates no additional Session')
+      .toEqual(rosterAfterSeed)
+
+    // Window two is launched while window one is alive: the claimed blank is
+    // NOT an automatic candidate, so the Host creates a different actual Session.
+    const beforeSecond = new Set(await scene.sessionIds())
+    const second = await scene.startPublicDaemon({ label: 'alloc-second-window', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(second)
+    expect(second.host?.instanceId, 'the second window attaches the same Host').toBe(hostIdentity)
+    await waitForFrame(second, '❯', 'allocation second window composer')
+    const secondId = await scene.waitForNewSessionId(beforeSecond, 'allocation second window own Session')
+    expect(secondId, 'the second window may not take the first window\'s claimed blank').not.toBe(blankId)
+    await second.submit('second window keeps its own Session')
+    await scene.waitForSessionEvent(secondId, 0,
+      event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes('second window keeps its own Session'),
+      'allocation second window own prompt')
+    // The first window's quiet blank never starts a Turn.
+    expect((scene.sessionEvents(blankId) ?? []).some(event => event.type === 'turn/start'),
+      'the held blank stays quiet while the other window creates its own Session').toBe(false)
+    // The peer's real prompt must not disturb the quiet window's Session
+    // identity, blank title, composer or transcript.
+    const firstFrame = await first.text({ full: true })
+    expect(firstFrame, 'the quiet window still paints its blank title').toContain('Alloc Q')
+    expect(firstFrame, 'the quiet window still paints its composer').toContain('❯')
+    expect(firstFrame, 'the peer prompt is not echoed into the quiet transcript')
+      .not.toContain('second window keeps its own Session')
+    await exitPublicLaunch(second, 'allocation second window')
+    await exitPublicLaunch(first, 'allocation first window')
+
+    // Serial open/exit on the SAME quiet blank never grows the durable roster.
+    const serialRoster = [...await scene.sessionIds()].sort()
+    for (let iteration = 1; iteration <= 3; iteration += 1) {
+      const relaunch = await scene.startPublicDaemon({
+        label: `alloc-serial-${iteration}`,
+        backend: 'daemon',
+        cols: 140,
+        rows: 40,
+      })
+      launches.push(relaunch)
+      expect(relaunch.host?.instanceId, `serial ${iteration}: same authenticated Host`).toBe(hostIdentity)
+      await waitForFrame(relaunch, 'Alloc Q', `serial ${iteration}: the quiet blank is reused`)
+      expect([...await scene.sessionIds()].sort(), `serial ${iteration}: no durable Session growth`)
+        .toEqual(serialRoster)
+      await exitPublicLaunch(relaunch, `allocation serial ${iteration}`)
+    }
+
+    // Abrupt real Client death is the reclaim proof: the exact owned business
+    // PID is SIGKILLed once, its actual OS termination is observed, and the next
+    // cold launch may reuse the same quiet blank.
+    const killed = await scene.startPublicDaemon({ label: 'alloc-killed-window', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(killed)
+    await waitForFrame(killed, 'Alloc Q', 'the killed window first held the quiet blank')
+    // The public daemon's own fault control: ONE TERM to the exact CLI PID, with
+    // the Supervisor's real-kernel order oracle proving the Client became
+    // terminal while that CLI birth was still live. No guessed PID, no ad-hoc
+    // kill and no forced Host stop.
+    const term = await killed.signalCli()
+    expect(term.outcome.clientTerminalWhileCliLive,
+      `the real Client must be terminal while the CLI birth is live: ${JSON.stringify(term.outcome)}`).toBe(true)
+    expect(term.outcome.order).toBe('client-terminal-while-cli-live')
+    const killedState = await killed.state()
+    if (!killedState.exited) await killed.waitForExit(120_000).catch(() => undefined)
+    await killed.reclaim()
+    const stillReady = await killed.daemonStatus()
+    expect(stillReady.fields.host, `the Host survives the terminated Client (${JSON.stringify(stillReady.fields)})`).toBe('ready')
+
+    const afterDeath = await scene.startPublicDaemon({ label: 'alloc-after-death', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(afterDeath)
+    await waitForFrame(afterDeath, 'Alloc Q', 'the dead window\'s quiet blank is reusable again')
+    expect([...await scene.sessionIds()].sort(), 'real Client death does not create a replacement Session while the blank is reusable')
+      .toEqual(serialRoster)
+    await exitPublicLaunch(afterDeath, 'allocation after death')
+    await afterDeath.stopHost()
+  } catch (error) {
+    testError = error
+    throw error
+  } finally {
+    const teardown: Error[] = []
+    for (const launch of [...launches].reverse()) {
+      if (launch.closed) continue
+      try {
+        await launch.reclaim()
+      } catch (error) {
+        teardown.push(asError(error))
+      }
+    }
+    try {
+      await scene.dispose()
+    } catch (error) {
+      teardown.push(asError(error))
+    }
+    if (teardown.length > 0) {
+      if (testError !== undefined) {
+        throw new AggregateError([testError, ...teardown],
+          'the daemon blank-allocation business test failed and its Scene cleanup also failed')
+      }
+      throw new AggregateError(teardown, 'the daemon blank-allocation business test cleanup failed')
+    }
+  }
+})
+
 test('two cold public daemon launches converge on one authenticated Host', async () => {
   const scene = await createSplitProcessScene()
   const launches: PublicDaemonLaunch[] = []
