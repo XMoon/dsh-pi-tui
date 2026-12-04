@@ -26,7 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { test } from 'vitest'
 
-import { createUpgradeScene, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
+import { createUpgradeScene, requireSameInstalledProtocol, type UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import {
   RELOAD_NOTICE,
   assertHostArtifactsKept,
@@ -255,6 +255,11 @@ test('different packaged Client builds preserve one live Host and durable Sessio
     assert.equal(support.productionBuildId(oldProfile.packageRoot, scene.pair.targetDshVersion), oldProfile.buildId,
       'the side-by-side install changed the old Profile build identity')
     assertEntryInside(sideNew.packageRoot, sideNew.entries.client, 'side-new')
+    await requireSameInstalledProtocol(
+      'the cross-build compatible reload scenario',
+      oldProfile.packageRoot,
+      sideNew.packageRoot,
+    )
     await assertHostArtifactsKept(scene, hostA, beforeA, 'side-by-side new install')
     assert.ok(pidAlive(identityA.hostPid), 'Host A died on the side-by-side install')
     assert.ok(processGroupAlive(hostAPgid), 'Host A process group disappeared on the side-by-side install')

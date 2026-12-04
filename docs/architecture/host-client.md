@@ -621,10 +621,11 @@ A v3 peer guarantees the required official Session, Turn, Job, Question and
 Approval semantics plus this package's current required private Remotes (file
 references, terminal progress and session-view presence — the last one feeds
 the prompt admission gate and is REQUIRED, never degraded — plus the
-Session-allocation authority, which is also REQUIRED and never degraded). Optional read-only
+Session-allocation authority, which is also REQUIRED and never degraded). Optional
 functionality may be added without a protocol bump only when its consumers
-degrade safely: losing it must not lose, rewrite or duplicate a business write,
-and a genuinely unregistered optional Remote is classified by the official
+degrade safely after the same-protocol admission: losing it must not lose,
+rewrite or duplicate a business write, and a genuinely unregistered optional
+Remote is classified by the official
 `gateway/invocation-unavailable` answer, never by turning every network,
 authentication or service failure into "unsupported". The opt-in scoped
 contribution hold streams are such optional invocations: an old Host's real
@@ -633,7 +634,7 @@ a dispatched unknown, refusal or cleanup-unconfirmed fact keeps its own honest
 classification. A breaking change to a
 required wire API, or a new Client that cannot work without an RPC an old Host
 does not have, requires the next protocol version. Capability registries,
-version negotiation and probe-by-trial-write are not part of v2.
+version negotiation and probe-by-trial-write are not part of v3.
 
 Client admission and Host self-publication are different decisions: a Client
 compares only the protocol and exact DSH runtime, while the Host must publish

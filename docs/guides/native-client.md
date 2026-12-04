@@ -231,7 +231,10 @@ projections; a cached migration hint or an absent baseline stays unavailable.
 `readSessionPolicy` is the separate live-only policy read: a cold Session is
 `unavailable`, a Host that does not expose the optional method is `unsupported`,
 a missing individual policy service stays a ready read with that side
-`unavailable`, and no policy read gates configuration. `listSessions` projects
+`unavailable`, and no policy read gates configuration. Optional-method
+`unsupported` classification applies only after a compatible-protocol attach:
+an older Host on a different installed local protocol refuses the attach first
+and never turns that protocol refusal into an optional-method result. `listSessions` projects
 the official row's raw `agentAvailable` fact and title hint without turning a
 missing title into an identity.
 
