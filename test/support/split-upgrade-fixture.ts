@@ -33,7 +33,7 @@ interface SplitUpgradePairModule {
   inspectSplitUpgradePair(
     oldTgz: string,
     newTgz: string,
-    options?: { policy?: 'default' | 'native' },
+    options?: { policy?: 'default' | 'native' | 'compatibility' },
   ): UpgradePairFacts
   readSplitUpgradePairEnvironment(): { oldTgz: string; newTgz: string }
 }
@@ -60,7 +60,7 @@ export interface UpgradePairFacts {
   old: UpgradePackageFacts
   new: UpgradePackageFacts
   targetDshVersion: string
-  policy: 'default' | 'native'
+  policy: 'default' | 'native' | 'compatibility'
 }
 
 /** The two supported native manager kinds of the shared bridge. */
@@ -203,6 +203,13 @@ export interface UpgradeClientHandle {
    * replacement-child fault may call it.
    */
   closeExpectedFailure(expectedCode: number): Promise<void>
+  /**
+   * Reclaim a normally started Client whose replacement child failed closed
+   * (for example the accepted `local/2` → `local/3` handoff refusal). The old
+   * Client exits with the replacement child's nonzero code; that is a product
+   * fact, not an injected startup fault.
+   */
+  closeAfterHandoffFailure(expectedCode: number): Promise<void>
   close(): Promise<void>
 }
 
@@ -477,6 +484,29 @@ class UpgradeClient implements UpgradeClientHandle {
 
   async waitForExit(timeoutMs = 120_000): Promise<{ code: number | null; signal: string | null }> {
     return await waitForTerminalExit(this.terminal, this.label, timeoutMs)
+  }
+
+  async closeAfterHandoffFailure(expectedCode: number): Promise<void> {
+    assert(Number.isInteger(expectedCode) && expectedCode !== 0,
+      `closeAfterHandoffFailure: ${this.label} requires a nonzero expected exit code`)
+    assert(!this.closed, `closeAfterHandoffFailure: ${this.label} is already closed`)
+    const errors: Error[] = []
+    try {
+      const exit = await this.waitForExit()
+      if (exit.code !== expectedCode || exit.signal !== null) {
+        errors.push(new Error(`${this.label} exited ${JSON.stringify(exit)}; expected code ${String(expectedCode)} with no signal`))
+      }
+    } catch (error) {
+      errors.push(asError(error))
+    }
+    await this.#teardownNative(errors)
+    try {
+      await this.#refreshBusinessPids()
+    } catch (error) {
+      errors.push(asError(error))
+    }
+    this.closed = true
+    if (errors.length > 0) throw new AggregateError(errors, `${this.label} refused-handoff close failed`)
   }
 
   async closeExpectedFailure(expectedCode: number): Promise<void> {
@@ -1161,10 +1191,11 @@ function requireAbsoluteDirectory(name: string): string {
  * Supervisor is forked, so an invalid pairing creates no scene root, install
  * or Host process.
  */
-export async function createUpgradeScene(): Promise<UpgradeScene> {
+export async function createUpgradeScene(options: { policy?: 'default' | 'compatibility' } = {}): Promise<UpgradeScene> {
+  const policy = options.policy ?? 'default'
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const { oldTgz, newTgz } = splitUpgradePair.readSplitUpgradePairEnvironment()
-  const pair = splitUpgradePair.inspectSplitUpgradePair(oldTgz, newTgz, { policy: 'default' })
+  const pair = splitUpgradePair.inspectSplitUpgradePair(oldTgz, newTgz, { policy })
   const sceneId = randomUUID()
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
   const runId = `${parentRunId === undefined || parentRunId === '' ? 'split-upgrade' : parentRunId}-${sceneId}`
@@ -1174,6 +1205,7 @@ export async function createUpgradeScene(): Promise<UpgradeScene> {
       oldTgz: pair.old.path,
       newTgz: pair.new.path,
       expectedPairSha: { old: pair.old.sha256, new: pair.new.sha256 },
+      ...policy === 'default' ? {} : { policy },
       tmpBase,
       workerPid: process.pid,
       workerPpid: process.ppid,

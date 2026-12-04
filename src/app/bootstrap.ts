@@ -2002,6 +2002,7 @@ export function applyRunnerWithRuntime(
         handle = requireOpened(await backend.sessionLifecycle.open({
           sessionId: String(startupResumeSessionId),
           signal: lifecycleController.signal,
+          ...(startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
         }))
         resumeResolved = true
         // Suspend the pre-mount status before ANY ordinary log output
@@ -2158,6 +2159,13 @@ export function applyRunnerWithRuntime(
         const message = safeErrorMessage(error)
         ctx.logger.warn(`tui-runner: resume ${startupResumeSessionId} failed: ${message}`)
         diag.error('resume failed', { session: startupResumeSessionId, error: message })
+        if (startup.handoffRestore === true) {
+          // A replacement Client may NEVER degrade a failed transfer/restore
+          // into a sessionless surface: that would silently claim a reload
+          // succeeded after the old parent already stopped. Fail the process
+          // non-zero; the entry prints the fixed manual-recovery line.
+          throw new Error(`the handoff Session ${String(startupResumeSessionId)} could not be restored: ${message}`, { cause: error })
+        }
         resumeFailure = /already owned/i.test(message)
           ? `session ${startupResumeSessionId} is already owned by another DSH writer/process`
           : `session ${startupResumeSessionId} could not be resumed: ${message}`
@@ -2186,6 +2194,9 @@ export function applyRunnerWithRuntime(
       resumePublicationRefused = true
       resumeFailure = `session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`
       await sessionRuntime.releaseUnpublishedOwner(refused)
+      if (startup.handoffRestore === true) {
+        throw new Error(`the handoff Session ${String(startupResumeSessionId)} could not be published: it is archived or its archive state became unknown`)
+      }
       // The owner was never published: a lookup launch keeps its ONE manual
       // Browser recovery entry (the same settlement as a failed open), while
       // `-c` never retries another historical row.

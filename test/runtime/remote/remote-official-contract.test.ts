@@ -116,7 +116,7 @@ function officialSessionLifecycle(
   workspace: ClientRemote['workspace'],
   session: ClientRemote['session'],
 ): RemoteSessionLifecycle {
-  return new RemoteSessionLifecycle(sessions, generation, workspace, session)
+  return new RemoteSessionLifecycle(sessions, generation, workspace, session, passthroughSessionAllocation)
 }
 
 /** WS-2: the official generated `workspace` namespace satisfies the
@@ -455,6 +455,7 @@ const USER_QUESTIONS_REMOTE_NAMESPACE = 'userQuestions' as const
 /** The official `GET/HEAD /api/session.export` route the archive adapter
  *  addresses; a rename upstream must fail this gate. */
 import { SESSION_LOG_EXPORT_PATH } from '@deepseek-ai/dsh-session-log-export'
+import { passthroughSessionAllocation } from '../../support/session-allocation-stub.ts'
 
 /** The M3-3B Remote interaction adapter constructs from the REAL Client
  *  runtime faces with no cast: the published `userQuestions` namespace and

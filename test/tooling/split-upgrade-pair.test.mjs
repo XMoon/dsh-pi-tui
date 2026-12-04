@@ -83,7 +83,7 @@ test('a valid old/new pair is accepted with distinct versions, bytes and exact p
   assert.ok(!('manifest' in pair.old), 'raw manifest text must not leak into facts')
 })
 
-test('a same-SemVer pair passes only the trusted native policy', t => {
+test('a same-SemVer pair passes the explicit native and compatibility policies but not default', t => {
   const life = testLifecycle(t)
   const root = life.tempDir('split-upgrade-pair-')
   const oldPath = syntheticTarball(root, 'native-old', manifestOf('0.5.8', TARGET_PIN, { description: 'old' }))
@@ -93,6 +93,20 @@ test('a same-SemVer pair passes only the trusted native policy', t => {
   assert.equal(pair.old.version, pair.new.version)
   assert.notEqual(pair.old.sha256, pair.new.sha256)
   expectInputError(() => inspectSplitUpgradePair(oldPath, newPath), 'INPUT_PAIR_SAME_VERSION')
+})
+
+test('the compatibility policy accepts a same-SemVer distinct-build pair only', t => {
+  const life = testLifecycle(t)
+  const root = life.tempDir('split-upgrade-compatibility-pair-')
+  const oldPath = syntheticTarball(root, 'compat-old', manifestOf('0.5.8', TARGET_PIN, { description: 'old' }))
+  const newPath = syntheticTarball(root, 'compat-new', manifestOf('0.5.8', TARGET_PIN, { description: 'new' }))
+  const pair = inspectSplitUpgradePair(oldPath, newPath, { policy: 'compatibility' })
+  assert.equal(pair.policy, 'compatibility')
+  assert.equal(pair.old.version, pair.new.version)
+  assert.notEqual(pair.old.sha256, pair.new.sha256)
+  const otherVersion = syntheticTarball(root, 'compat-other', manifestOf('0.5.9', TARGET_PIN, { description: 'other' }))
+  expectInputError(() => inspectSplitUpgradePair(oldPath, otherVersion, { policy: 'compatibility' }),
+    'INPUT_PAIR_SAME_VERSION')
 })
 
 test('an environment flag cannot make the default pairing policy native', t => {

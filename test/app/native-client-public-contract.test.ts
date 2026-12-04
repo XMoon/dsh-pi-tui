@@ -36,6 +36,9 @@ import type {
   NativeModelCatalog,
   NativeMutationResult,
   NativeOpenResult,
+  NativeOpenSessionOptions,
+  NativeScopedMcpEntry,
+  NativeScopedMcpServer,
   NativePendingSubmission,
   NativePermissionCatalog,
   NativePresetRoster,
@@ -296,6 +299,30 @@ const _baseUnknownHasNoCorrelation: AssertEqual<
 const _createUnknownRequiresRequestedId: AssertEqual<
   { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeCreateResult ? true : false,
   false
+> = true
+/** The opt-in request is additive: the public options are closed readonly DTOs. */
+const _openOptionsShape: AssertAssignable<NativeOpenSessionOptions, {
+  readonly systemPromptAppend?: string
+  readonly mcpServers?: readonly NativeScopedMcpServer[]
+}> = true
+const _scopedMcpServerShape: AssertAssignable<NativeScopedMcpServer, {
+  readonly name: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly env: readonly NativeScopedMcpEntry[]
+} | {
+  readonly name: string
+  readonly type: 'http'
+  readonly url: string
+  readonly headers: readonly NativeScopedMcpEntry[]
+}> = true
+const _openAcceptsOptions: AssertAssignable<
+  NativeClient['openSession'],
+  (sessionId: string, options?: NativeOpenSessionOptions) => Promise<NativeOpenResult>
+> = true
+const _openUnsupportedArm: AssertAssignable<
+  { readonly kind: 'unsupported'; readonly code: string; readonly message: string },
+  NativeOpenResult
 > = true
 const _openUnknownRequiresRequestedId: AssertEqual<
   { readonly kind: 'unknown'; readonly code: string; readonly message: string } extends NativeOpenResult ? true : false,

@@ -36,6 +36,10 @@ import { createInputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type { RemoteApplicationOverride, RemotePromptPresenceCapability } from '../application-runtime.ts'
 import { Config as TuiConfigSchema } from '../config/schema.ts'
 import {
+  createSessionAllocationClient,
+  type SessionAllocationClientOptions,
+} from '../remote/session-allocation.ts'
+import {
   createRemoteApplicationRuntimeFromClient,
   type SplitRemoteApplicationRuntime,
 } from '../remote/application-runtime.ts'
@@ -87,6 +91,9 @@ export interface LocalClientStartupFacts {
    * with `sessionId` (the internal exact channel).
    */
   readonly sessionLaunch?: CliSessionLaunchIntent
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session; selects the private handoff transfer in the lifecycle open. */
+  readonly handoffRestore?: true
 }
 
 /** The authenticated Host facts projected into Client status. The schema
@@ -290,6 +297,13 @@ export interface LocalClientHandle {
    * second Session truth source. Bounded; used once before `handoff-restored`.
    */
   awaitHandoffOpen(sessionId?: string, signal?: AbortSignal): Promise<HandoffRestoreProof>
+  /** Whether this Client root still holds a real (retained-reference-bound)
+   *  main-surface claim for the exact Session. */
+  hasMainSurfaceClaim(sessionId: string): boolean
+  /** Keep the Session's real claims across an accepted Client reexec parent
+   *  teardown. Returns false when no bound claim exists (the request must be
+   *  refused instead of promising a transfer that cannot complete). */
+  holdSessionForHandoff(sessionId: string): boolean
   /**
    * Dispose the Client composition, then the official Client transport, then
    * the Client root. The caller still owns the process seat.
@@ -330,10 +344,18 @@ function hostFacts(record: LocalInstanceRecord): LocalClientHostFacts {
 function startupFactsOf(
   startup: LocalClientStartupFacts,
   includeLaunch = true,
-): { readonly sessionId?: string; readonly presetId?: string; readonly sessionLaunch?: CliSessionLaunchIntent } {
+): {
+  readonly sessionId?: string
+  readonly presetId?: string
+  readonly sessionLaunch?: CliSessionLaunchIntent
+  readonly handoffRestore?: true
+} {
   return {
     ...(startup.sessionId === undefined ? {} : { sessionId: startup.sessionId }),
     ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
+    // The reexec transfer is consumed by the FIRST revision only: a same-PID
+    // qualification revision is an ordinary re-open with its own reservation.
+    ...(includeLaunch && startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
     // The public launch intent is consumed by the FIRST revision only: an HMR
     // re-mount passes `includeLaunch: false` so an already-resolved lookup / `-c`
     // never re-runs and cannot open a second Session.
@@ -740,6 +762,22 @@ async function startSurfaceLocalClient(
   const domains = composition.domains
   const delivery = composition.interactionDelivery
   /**
+   * RBS daemon blank allocation: the ONE process-lifetime Client-root
+   * occupancy adapter. It lives OUTSIDE the per-revision loop (a same-PID
+   * surface revision and a transport reconnect re-borrow the SAME identity,
+   * revision and exact claims); a missing generated private namespace is a
+   * composition defect and fails closed — there is no shared-create fallback.
+   */
+  const sessionAllocationRemote = domains.remote.piTuiSessionAllocation
+  if (sessionAllocationRemote === undefined) {
+    throw new Error('local client entry: the Host does not provide the required piTuiSessionAllocation namespace')
+  }
+  const allocation = createSessionAllocationClient({
+    remote: sessionAllocationRemote,
+    generation: transport.connection.generation,
+    ...(composition.diag === undefined ? {} : { diag: composition.diag }),
+  } satisfies SessionAllocationClientOptions)
+  /**
    * Feature History PR2-A/PR2-C: the ONE process-lifetime input-recall memory
    * of this Client root. It lives OUTSIDE the per-revision loop: a same-PID HMR
    * replacement re-borrows this SAME object (never a fresh mount-local one, and
@@ -935,6 +973,7 @@ async function startSurfaceLocalClient(
     }
     revision.application = await createRemoteApplicationRuntimeFromClient({
       domains,
+      allocation,
       fetch: authenticatedFetch,
       trustedHostOrigin: host.origin,
       // The AUTHENTICATED Host publication's schema is the ONLY dialect source.
@@ -2001,6 +2040,7 @@ async function startSurfaceLocalClient(
     try { delivery.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     try { sessionBrowserStatus.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { await allocation.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     let primary = error instanceof Error ? error : new Error(String(error))
     for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
     throw primary
@@ -2018,6 +2058,12 @@ async function startSurfaceLocalClient(
         surfaceMounted: () => status().surfaceMounted === true,
       }, sessionId, abort)
     },
+    hasMainSurfaceClaim(sessionId: string): boolean {
+      return allocation.hasBoundClaim(sessionId)
+    },
+    holdSessionForHandoff(sessionId: string): boolean {
+      return allocation.holdForHandoff(sessionId)
+    },
     async replaceSurfaceForQualification(): Promise<void> {
       await enqueueRevision(async () => {
         if (disposed) throw new Error('local client entry: the surface revision owner is already disposed')
@@ -2027,6 +2073,10 @@ async function startSurfaceLocalClient(
         composition.onQualification?.({ op: 'hmr-revision-start', revision: revisionSequence + 1 })
         previous.surfaceMounted = false
         emitStatus()
+        // Keep the current Session's real claims across the revision gap: the
+        // new revision's ordinary reserve gets its own token, then the gap hold
+        // is released. A failed mount releases the gap too (no owner remains).
+        allocation.beginRevisionGap(previousSessionId)
         try {
           await disposeRevision(previous)
         } catch (error) {
@@ -2036,6 +2086,7 @@ async function startSurfaceLocalClient(
             revision: previous.id,
             error: error instanceof Error ? error.message : String(error),
           })
+          allocation.endRevisionGap()
           throw error
         }
         composition.onQualification?.({ op: 'hmr-revision-retired', revision: previous.id })
@@ -2064,6 +2115,8 @@ async function startSurfaceLocalClient(
           let primary = error instanceof Error ? error : new Error(String(error))
           for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
           throw primary
+        } finally {
+          allocation.endRevisionGap()
         }
       })
     },
@@ -2095,6 +2148,10 @@ async function startSurfaceLocalClient(
       try { sessionBrowserStatus.dispose() } catch (error) { errors.push(error) }
       try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (error) { errors.push(error) }
       try { archiveDiag.dispose() } catch (error) { errors.push(error) }
+      // The Client-root occupancy adapter dispatches ONE final held cut while
+      // the transport is still legal; an unconfirmed release never blocks exit
+      // (represented process death remains the Host's lazy reclaim path).
+      try { await allocation.dispose() } catch (error) { errors.push(error) }
       // Stop the official Gateway/Connection BEFORE the Session Client goes
       // away: while the pump is live its Agent resolver must stay mounted; the
       // transport disposal is what aborts any remaining delivery task.
@@ -2195,6 +2252,12 @@ export async function startLocalClient(
     },
     async replaceSurfaceForQualification(): Promise<void> {
       throw new Error('local client entry: surface replacement requires the internal surface mode')
+    },
+    hasMainSurfaceClaim(): boolean {
+      return false
+    },
+    holdSessionForHandoff(): boolean {
+      return false
     },
     async awaitHandoffOpen(): Promise<HandoffRestoreProof> {
       throw new Error('local client entry: the handoff restore proof requires the internal surface mode')

@@ -128,10 +128,15 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   paints no `New session` and no `Use directory` child row.
 - **Remote explicit New is reuse-or-create, not a second entry.** `/new` and the
   Folder `New session` action share the existing command-owned transaction and
-  commit only the official create's returned identity. Direct keeps its mandatory
-  pre-generated fresh identity; Browse/Close never creates. The Host candidate
-  authority and owner dispositions are owned by
-  [Host/Client workspace New](host-client.md) and
+  commit only the official create's returned identity. A blank is an automatic
+  reuse candidate only while no OTHER live Daemon TUI main view claims it; the
+  Host-owned allocation authority serializes the candidate choice with the
+  official create, and an explicit `--session`/`-c`/`/resume` share keeps the
+  Session's existing explicit-share contract instead of making it an automatic
+  candidate. Direct keeps its mandatory pre-generated fresh identity;
+  Browse/Close never creates. The Host candidate/occupancy authority and owner
+  dispositions are owned by
+  [Host/Client workspace New](host-client.md#daemon-tui-main-view-occupancy) and
   [actual-id adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).
 - **The cursor is ONE typed row identity.** `> ` marks the selection; the current
   opened Session carries the neutral `[current]` state chip on its own Session

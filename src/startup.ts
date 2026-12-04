@@ -342,6 +342,9 @@ export interface TuiStartupValues {
   /** The public CLI Session launch intent, absent on a plain cold start. It is
    *  mutually exclusive with the exact fields above. */
   sessionLaunch?: CliSessionLaunchIntent
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session through the private handoff transfer. */
+  handoffRestore?: true
   /**
    * Mark the TUI required surface as mounted. `src/index.ts` calls this once
    * its synchronous initialization succeeded and its async startup root is

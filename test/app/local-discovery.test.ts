@@ -520,7 +520,7 @@ test('Client admission accepts one protocol and DSH runtime across package build
     ), 'a different installed build must not block Client admission')
     assert.doesNotThrow(() => assertHostPublicationIdentity(record, scope))
     for (const [field, changed] of [
-      ['protocol', { protocol: 'dsh-pi-tui/local/3' as typeof LOCAL_PROTOCOL }],
+      ['protocol', { protocol: 'dsh-pi-tui/local/4' as typeof LOCAL_PROTOCOL }],
       ['bundleVersion', { bundleVersion: '9.9.9' }],
       ['dshVersion', { dshVersion: '0.2.1-rc.5' }],
       ['buildId', { buildId: 'a'.repeat(64) }],
@@ -542,8 +542,9 @@ test('Client admission refuses another protocol, the retired protocol name and a
     const scope = scopeFor(value)
     const record = recordFor(scope)
     for (const [label, changed] of [
-      ['a future protocol major', { protocol: 'dsh-pi-tui/local/3' as typeof LOCAL_PROTOCOL }],
-      ['the previous protocol major (local/1)', { protocol: 'dsh-pi-tui/local/1' as typeof LOCAL_PROTOCOL }],
+      ['a future protocol major', { protocol: 'dsh-pi-tui/local/4' as typeof LOCAL_PROTOCOL }],
+      ['the previous protocol major (local/2)', { protocol: 'dsh-pi-tui/local/2' as typeof LOCAL_PROTOCOL }],
+      ['the retired protocol major (local/1)', { protocol: 'dsh-pi-tui/local/1' as typeof LOCAL_PROTOCOL }],
       ['the retired internal protocol name', { protocol: 'm4-b1/1' as typeof LOCAL_PROTOCOL }],
       ['another DSH runtime', { dshVersion: '0.2.1-rc.5' }],
     ] as const) {
@@ -1296,7 +1297,7 @@ test('expected-instance handoff attaches only the exact authenticated Host and n
 
     // Negative: a protocol/DSH mismatch stays the existing refusal and no /connect happens.
     identity = hostRecord
-    const foreign = { ...hostRecord, protocol: 'dsh-pi-tui/local/3' as typeof LOCAL_PROTOCOL }
+    const foreign = { ...hostRecord, protocol: 'dsh-pi-tui/local/4' as typeof LOCAL_PROTOCOL }
     writeHost(foreign)
     await assert.rejects(
       ensureLocalHost({ ...options, expectedInstanceId: foreign.instanceId }),
@@ -1305,7 +1306,7 @@ test('expected-instance handoff attaches only the exact authenticated Host and n
     assert.equal(connectRequests, 3, 'an incompatible expected Host must not authenticate')
     // The PREVIOUS protocol major (local/1, an old live Host) is refused the
     // same way at connect: the Host and its running work are never touched.
-    const previousMajor = { ...hostRecord, protocol: 'dsh-pi-tui/local/1' as typeof LOCAL_PROTOCOL }
+    const previousMajor = { ...hostRecord, protocol: 'dsh-pi-tui/local/2' as typeof LOCAL_PROTOCOL }
     writeHost(previousMajor)
     await assert.rejects(
       ensureLocalHost({ ...options, expectedInstanceId: previousMajor.instanceId }),

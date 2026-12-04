@@ -337,7 +337,7 @@ it again — an already-running pre-migration Host does not gain retroactive
 live-upgrade protection. Once running a Host with the root-owned runtime, a
 normal same-DSH package install does not require stopping the Host first: the
 running Host keeps its actual build, and a compatible newer Client can attach to
-it under the same required Host/Client wire protocol (`dsh-pi-tui/local/2`) and
+it under the same required Host/Client wire protocol (`dsh-pi-tui/local/3`) and
 exact DSH runtime. This does not promise lossless hot-upgrade across arbitrary
 third-party plugins, cross-DSH runtime changes, or arbitrary package-mapping
 moves. To adopt the currently installed build as the Profile Host, restart it
@@ -362,6 +362,18 @@ is no rollback, retry, fallback or dry-run parser for user-owned directives; the
 failure is reported truthfully. `restart` is an explicit user interruption: it
 can interrupt a running Session, Job or Interaction and does not promise that
 in-flight work survives the Host change.
+
+**Across the `local/2` → `local/3` protocol boundary**, the same-protocol
+hot-upgrade path above does not apply. A newer Client refuses an older
+reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before authentication and never
+stops, replaces or starts a second Host. Finish important work first, use the
+OLD compatible CLI (or its normal daemon management path) to stop the old Host,
+then install the new package and start it. If the new CLI is already installed
+while the old Host is still running, use a still-available matching older
+installation or its original management command to stop it; do not guess the
+PID or force-kill it, and do not fabricate an incompatible stop bypass. The
+protocol bump does not change the Session JSONL/Workspace data format or the
+package SemVer.
 
 An old physical entry is never repaired automatically. Check the actual launch
 entry before upgrading or restarting. If it still runs an old Host, the product

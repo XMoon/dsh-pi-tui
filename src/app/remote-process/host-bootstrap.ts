@@ -32,6 +32,8 @@ import { PI_TUI_AUTHORIZATION_NAMESPACE } from '../../runtime/remote/pi-tui-auth
 import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE } from '../../runtime/remote/pi-tui-credential-records-contract.ts'
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import { PI_TUI_DEFAULT_MODEL_NAMESPACE } from '../../runtime/remote/pi-tui-default-model-contract.ts'
+import { PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
+import { PI_TUI_SCOPED_CONTRIBUTIONS_OWNER } from './local-scoped-contributions.ts'
 
 /** Cordis `FiberState.ACTIVE` (the enum is a const enum with no runtime value). */
 const FIBER_ACTIVE = 2
@@ -497,6 +499,11 @@ export function collectHostEntryStatus(
     PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
     PI_TUI_SESSION_POLICY_NAMESPACE,
     PI_TUI_DEFAULT_MODEL_NAMESPACE,
+    // The Host-entry-owned shared scoped-contribution owner and the private
+    // Native facade that forwards to it. Ready must prove the actual binding,
+    // not merely that the root-runtime feature fiber mounted.
+    PI_TUI_SCOPED_CONTRIBUTIONS_OWNER,
+    PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE,
     PI_TUI_HOST_READY_SERVICE,
     'piTuiPerformanceReady',
   ]) {

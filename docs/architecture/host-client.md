@@ -18,8 +18,9 @@ configuration and preserves the same semantic Host/Client contract. The former i
 `@xmoon76/dsh-pi-tui/native-client` is the public headless Client entry for
 same-user programmatic consumers on Linux and macOS. It uses the same installed
 DSH Client modules, authenticated transport, Store closure and Session/Writer
-authority as the Daemon TUI Client; it adds no Host RPC, no second composition
-root and no TUI/Surface state. `attachNativeClient` is attach-only: callers own
+authority as the Daemon TUI Client; beyond its explicit optional scoped-contribution
+holds it adds no Host RPC, and it adds no second composition root or TUI/Surface
+state. `attachNativeClient` is attach-only: callers own
 the Host lifecycle, and `close()` releases only the Client-owned resources and
 an officially claimed connection. The current DSH host may leave an unclaimed
 lightweight Peer issued before a lost `/connect` response until Host shutdown;
@@ -450,6 +451,9 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   is `indeterminate` and the next Client reconciles it from the Host's durable
   log instead of retrying. The protocol guarantees only a reconnect to the same
   Host; a Host crash is not a graceful migration.
+- **Daemon TUI main-view occupancy.** Automatic New reuse is bounded by the
+  Host-owned main-view occupancy contract below; an explicit
+  `--session`/`-c`/`/resume` remains an intentional share.
 - **Client-only reexec handoff.** Replacing the Client's own installed build
   never replaces the Host. The old Client captures its authoritative live facts
   (`connected` transport and current generation, mounted surface, the
@@ -536,6 +540,45 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   remain intact. The user may retry the cancelled operation after reload.
 
 
+### Daemon TUI main-view occupancy
+
+Automatic New (`/new`, Folder `New session`, sessionless first owner, chooser
+Use/Verify) may reuse a candidate blank Session only when no OTHER live Daemon
+TUI main view claims it. Each Daemon TUI Client root owns ONE process-lifetime
+occupancy adapter keyed by its exact kernel process identity (pid plus immutable
+birth facts); it is not a second current-Session authority, navigation gate,
+Session lifetime owner or persisted store.
+
+The ONE Host-owned `piTuiSessionAllocation` authority (inside the package's
+existing private contribution; no second Gateway, route or Loader row)
+serializes the admission, the official `SessionController.create` settlement and
+the per-process claim commit in ONE Host FIFO. The Client sends every originally
+eligible blank candidate in the official raw order and never picks the winner;
+after the actual identity returns, it admits that exact id through the public
+official catalogue (at most two sequential refreshes) and retains it. The
+official `SessionController.create` remains the only creation authority — its
+blank/attach/preset/archive semantics and its errors are never re-implemented,
+and a dispatched create is never retried.
+
+- An explicit `--session`/`-c`/`/resume` remains an intentional share: the
+  target is reserved before the retain, but another window's claim does not
+  refuse it. A blank claimed by another window is no longer an automatic
+  candidate for this one.
+- Claims are per exact process birth; `unknown` (permission/native failure) is
+  never death. A normal Client exit, crash or signal loss releases the claim
+  through real process termination (lazy Host reclaim), not through a
+  heartbeat/TTL, occupancy file or database.
+- A same-Host reconnect syncs only the existing held cut once — it never
+  re-acquires or creates. A late lower-revision sync is refused and cannot
+  delete a newer acquisition; a lost sync ACK never claims the Host released.
+- An accepted Client reexec holds the exact Session's real claims across the
+  parent teardown and transfers them to the replacement child through the real
+  kernel parent relationship; the child restore is the only path allowed to use
+  the transfer. A same-PID qualification surface revision holds the claims
+  across the revision gap.
+- The Host stays the execution and durability owner; no second Session owner,
+  global Session lock or Client-side claim of global exclusivity exists.
+
 ### Profile-scoped Host process manager
 
 The daemon process-manager lifecycle and profile ownership contract are now
@@ -553,15 +596,18 @@ The ACP transport and bounded connection/session-view contract are owned by
 
 ### Local protocol and version evolution
 
-`dsh-pi-tui/local/2` is the required Host/Client wire contract. It is
+`dsh-pi-tui/local/3` is the required Host/Client wire contract. It is
 independent of the `@xmoon76/dsh-pi-tui` package version and build fingerprint:
-two builds that both name `local/2` interoperate across versions. Both sides
+two builds that both name `local/3` interoperate across versions. Both sides
 must name exactly this protocol and the same DSH runtime version; the exact
 paired DSH version is owned by the package manifest, compatibility matrix and
-release data, not by this document. `local/2` is the protocol baseline of the
-first Split-mode opening; `local/1` pairs are refused at
-connect with `HOST_PROTOCOL_INCOMPATIBLE`, and a refusal never stops, replaces
-or mutates the live Host or its running Turns.
+release data, not by this document. `local/3` is the required baseline for the
+Daemon TUI main-view occupancy contract; `local/2` (the previous Split-mode
+baseline) and `local/1` pairs are refused at connect with
+`HOST_PROTOCOL_INCOMPATIBLE`, and a refusal never stops, replaces or mutates the
+live Host or its running Turns. There is no automatic reuse of an old-protocol
+Host: adopting a new release across a `local/2` → `local/3` boundary requires the
+explicit safe stop/install/start procedure in the daemon guide.
 
 The Client's DSH runtime identity is the DSH installation that owns the CLI in
 Direct, or the official Profile launcher's install anchor in a Split surface
@@ -571,18 +617,24 @@ reads that ONE Client-local source. The authenticated Host record's
 never a substitute for the Client's own installed runtime version; the TUI
 bundle version is always this package's own manifest version.
 
-A v2 peer guarantees the required official Session, Turn, Job, Question and
+A v3 peer guarantees the required official Session, Turn, Job, Question and
 Approval semantics plus this package's current required private Remotes (file
 references, terminal progress and session-view presence — the last one feeds
-the prompt admission gate and is REQUIRED, never degraded). Optional read-only
+the prompt admission gate and is REQUIRED, never degraded — plus the
+Session-allocation authority, which is also REQUIRED and never degraded). Optional
 functionality may be added without a protocol bump only when its consumers
-degrade safely: losing it must not lose, rewrite or duplicate a business write,
-and a genuinely unregistered optional Remote is classified by the official
+degrade safely after the same-protocol admission: losing it must not lose,
+rewrite or duplicate a business write, and a genuinely unregistered optional
+Remote is classified by the official
 `gateway/invocation-unavailable` answer, never by turning every network,
-authentication or service failure into "unsupported". A breaking change to a
+authentication or service failure into "unsupported". The opt-in scoped
+contribution hold streams are such optional invocations: an old Host's real
+pre-invocation missing-route answer is the only unsupported discriminator, and
+a dispatched unknown, refusal or cleanup-unconfirmed fact keeps its own honest
+classification. A breaking change to a
 required wire API, or a new Client that cannot work without an RPC an old Host
 does not have, requires the next protocol version. Capability registries,
-version negotiation and probe-by-trial-write are not part of v2.
+version negotiation and probe-by-trial-write are not part of v3.
 
 Client admission and Host self-publication are different decisions: a Client
 compares only the protocol and exact DSH runtime, while the Host must publish
@@ -611,6 +663,21 @@ package's ONE private Typert contribution, its private business services, the
 Host Agent prompt owner, and the `piTuiHostReady` readiness gate (published only
 after every required service binding is live). Its feature modules are not
 independent Loader rows, configurable plugins or package subpaths.
+
+Before that mount, the SAME entry constructs the ONE shared scoped-contribution
+owner on the settled root Context and provides it as
+`piTuiScopedContributionsOwner`. The ACP Session access and the root runtime's
+private `piTuiNativeContributions` facade forward to that ONE instance, so an
+exact Agent's MCP set is exclusive across ACP and Native in pending, active,
+retiring and unconfirmed-cleanup states, while the two ingresses may hold
+different kinds of contribution concurrently. The SystemPrompt append is the ONE
+ordinary official same-name section; the Native entry does not keep a second S
+map. The two Native hold methods are optional private stream invocations in the
+same ONE Typert contribution. A Native handle's explicit close only guarantees
+its local settlement; the exact Host MCP retirement terminal, its later real
+re-check and Host-stop settlement belong to the entry owner, never to a Client
+close or a facade withdrawal. The entry's readiness audit requires the owner and
+the facade binding before Ready.
 
 Because the private Host Runtime is root-owned rather than Loader-row-owned and
 reads canonical `piTuiPreferences` live per call instead of hard-injecting it, a
@@ -820,7 +887,7 @@ operation is the one deliberate token-output exception: the CLI prints the raw
 Host-returned URL on stdout for the user's explicit `web url` action; `web
 status`, `enable` and `disable` never receive or print the URL. The adapter
 holds no status, token, persisted flag or mutation queue of its own, does not
-change the Typert Web RPC descriptors or `local/2`, and all writes still flow
+change the Typert Web RPC descriptors or the local protocol, and all writes still flow
 through the ONE `PiTuiWebAccess.setEnabled()` serialization and the live Loader
 rows. A Host build without the private route answers `404`, which the CLI
 reports as unsupported (`WEB_CLI_UNAVAILABLE`) instead of inventing a state.
@@ -1144,7 +1211,7 @@ A Split Client re-projects its view after every navigation commit and every
 display mutation, and its prompt admission (ordinary, steer and queued) awaits
 the current revision's Host ACK before the Client starts its own new Turn; a
 refused or unconfirmed presence refuses that submission truthfully and never
-replays it. `syncView` is part of the required `dsh-pi-tui/local/2` baseline:
+replays it. `syncView` is part of the required `dsh-pi-tui/local/3` baseline:
 a same-protocol Host always serves it and the admission gate never degrades,
 while a different-protocol Host is refused at connect. Another Client is never
 delayed by an unACKed change — the Turn samples the most recent ACKed roster at
@@ -1466,10 +1533,13 @@ reads one complete `workspace.follow` baseline (including the archive set) and o
 raw `session.list` result. A failed or partial read never becomes an empty
 candidate set. Candidates are considered in raw official Session-list item order
 and must be main-origin, unarchived members with the canonical header cwd,
-`blank === true`, and no known different preset. The first eligible id is sent as
-the official create's optional reuse candidate; with none, `sessionId` is omitted.
-The Host may return that candidate or another actual identity, and only the
-returned identity is retained and committed. Every explicit New dispatches exactly
+`blank === true`, and no known different preset. Every eligible id is sent in
+that order to the Host-owned
+[Daemon TUI main-view occupancy](#daemon-tui-main-view-occupancy) authority; the
+Host skips candidates claimed by another live main view and delegates the first
+free one (or omits `sessionId` when none is free) to the ONE official create. The
+Host may return that candidate or another actual identity, and only the returned
+identity is retained and committed. Every explicit New dispatches exactly
 one official create. Owner disposition — exact-binding retention, replacement,
 first owner, stale release and degraded reporting — is owned by
 [actual-id create adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).

@@ -81,6 +81,7 @@ import { createRemoteHostRuntime, type RemoteHostRuntime } from '../../support/m
 import { mergeCause } from '../../../src/app/remote/dispose-cause.ts'
 import type { ExperimentalRemoteRuntime } from '../../support/m3-inprocess/runtime.ts'
 import { testLifecycle, type TestLifecycle } from '../../support/temp-lifecycle.ts'
+import { createSessionAllocationClient } from '../../../src/app/remote/session-allocation.ts'
 
 const SEED_SESSION_ID = 'm3-l5-seed'
 const PRESET = 'm3-l5-preset'
@@ -1477,11 +1478,17 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
   })
 
   await t.test('an ordinary Remote create names the Host WorkspaceId and attaches the Session', async () => {
+    const allocation = createSessionAllocationClient({
+      remote: composed.client.remote.piTuiSessionAllocation,
+      generation: composed.client.connection.generation,
+    })
+    t.after(() => allocation.dispose())
     const lifecycle = new RemoteSessionLifecycle(
       composed.client.sessions,
       composed.client.connection.generation,
       remote as never,
       composed.client.remote.session as never,
+      allocation,
     )
     // Pre-selection resolves the EXISTING Host Workspace by its canonical path.
     const resolved = await lifecycle.resolveWorkspace({ kind: 'host-path', path: target })

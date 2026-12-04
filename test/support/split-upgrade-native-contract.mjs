@@ -268,9 +268,9 @@ export async function loadNativeManagerAdapter(manager, options = {}) {
  * the real OS and a real non-root uid before any Scene root or install exists.
  */
 export function nativeBootstrapAdmission({ policy, manager, platform = process.platform, uid } = {}) {
-  if (policy === 'default') {
+  if (policy === 'default' || policy === 'compatibility') {
     if (manager !== undefined && manager !== null) {
-      fail('INPUT_UNQUALIFIED', 'the default upgrade policy does not accept a native manager')
+      fail('INPUT_UNQUALIFIED', `the ${policy} upgrade policy does not accept a native manager`)
     }
     return Object.freeze({ native: false, manager: null })
   }

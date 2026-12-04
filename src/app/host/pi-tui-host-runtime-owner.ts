@@ -67,11 +67,18 @@ import {
   type SessionLike,
 } from './features/session-policy.ts'
 import { PiTuiDefaultModelHostService } from './features/default-model.ts'
+import { NativeContributionsHostService } from './features/native-contributions.ts'
+import { PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
 import {
   PiTuiPromptPresenceHostService,
   type PromptPresenceAgentLike,
   type PromptPresenceSessionLike,
 } from './features/prompt-presence.ts'
+import {
+  PiTuiSessionAllocationHostService,
+  type SessionAllocationControllerLike,
+} from './features/session-allocation.ts'
+import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import { HostAgentPromptOwner } from './features/agent-prompt.ts'
 import {
   parseGitAttributionMode,
@@ -83,6 +90,7 @@ import {
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import { PI_TUI_DEFAULT_MODEL_NAMESPACE } from '../../runtime/remote/pi-tui-default-model-contract.ts'
 import { PI_TUI_PROMPT_PRESENCE_NAMESPACE } from '../../runtime/remote/pi-tui-prompt-presence-contract.ts'
+import { PI_TUI_SESSION_ALLOCATION_NAMESPACE } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
 import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../runtime/remote/pi-tui-history-search-contract.ts'
 import {
   PiTuiHistorySearchHostService,
@@ -324,6 +332,19 @@ export async function apply(ctx: Context): Promise<void> {
     })
     fibers.push(promptPresenceFiber)
     await promptPresenceFiber
+    // RBS daemon blank allocation: the ONE Host-owned atomic allocation
+    // service. It delegates the official `SessionController.create` unchanged
+    // and stores only per-process claim facts; the official controller is
+    // resolved per call so a Host that mounts it later (the test-only
+    // in-process carrier) still reaches the real business authority.
+    const sessionAllocationFiber = ctx.inject(PiTuiSessionAllocationHostService.inject, pluginCtx => {
+      new PiTuiSessionAllocationHostService(pluginCtx, {
+        sessionController: () => ctx.reflect.get('sessionController') as SessionAllocationControllerLike | undefined,
+        readProcess: readKernelProcess,
+      })
+    })
+    fibers.push(sessionAllocationFiber)
+    await sessionAllocationFiber
     // The Host accepted-input history search: ONE private child fiber inside
     // the built-in runtime. Its index bootstrap is owned by the service and
     // never blocks Host readiness; the exact binding is still asserted before
@@ -350,6 +371,25 @@ export async function apply(ctx: Context): Promise<void> {
     })
     fibers.push(historySearchFiber)
     await historySearchFiber
+    // The Native scoped-contribution facade forwards to the Host-entry-owned
+    // shared owner (`piTuiScopedContributionsOwner`). It is a stateless facade:
+    // a Host without that root service (an older/test composition) still mounts
+    // and answers a truthful `NATIVE_CONTRIBUTION_UNAVAILABLE` refusal.
+    // The named plugin is the exact test-only facade-identity fact the Split
+    // qualification uses to dispose THIS child without touching the root owner.
+    const nativeContributionsPlugin = {
+      name: 'pi-tui-native-contributions',
+      inject: NativeContributionsHostService.inject,
+      apply: (pluginCtx: Context) => {
+        new NativeContributionsHostService(pluginCtx, {
+          agents: () => ctx.reflect.get('agents') as { get(sessionId: string): unknown } | undefined,
+          sessions: () => ctx.reflect.get('sessions') as { get(sessionId: string): unknown } | undefined,
+        })
+      },
+    }
+    const nativeContributionsFiber = ctx.plugin(nativeContributionsPlugin)
+    fibers.push(nativeContributionsFiber)
+    await nativeContributionsFiber
     assertPrivateBinding(ctx, 'piTuiFileReferences', PI_TUI_FILE_REFERENCES_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiWebAccess', PI_TUI_WEB_ACCESS_NAMESPACE)
@@ -361,7 +401,9 @@ export async function apply(ctx: Context): Promise<void> {
     assertPrivateBinding(ctx, PI_TUI_SESSION_POLICY_NAMESPACE, PI_TUI_SESSION_POLICY_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_DEFAULT_MODEL_NAMESPACE, PI_TUI_DEFAULT_MODEL_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_PROMPT_PRESENCE_NAMESPACE, PI_TUI_PROMPT_PRESENCE_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_SESSION_ALLOCATION_NAMESPACE, PI_TUI_SESSION_ALLOCATION_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_HISTORY_SEARCH_NAMESPACE, PI_TUI_HISTORY_SEARCH_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE, PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE)
     // M6 PR-C C3: install the SAME per-Agent TUI prompt policy the Direct
     // branch installs, on every Host Agent (and every later one). The sampler
     // reads the presence service's current fold through the SAME canonical

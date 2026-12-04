@@ -33,6 +33,7 @@ import { mergeCause } from './dispose-cause.ts'
 import { createRemoteM3ASemantics, remoteM3ARuntimeSourceOf, type RemoteM3ARuntimeSource, type RemoteM3ASemantics } from './m3a-semantics.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 
 /** Compile-time proof that the shared Client runtime source satisfies the
  *  Remote ConfigPort's narrow source face (never called; referenced by the
@@ -72,6 +73,8 @@ export interface RemoteBackendRuntimeOptions {
   readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). */
+  readonly allocation?: SessionAllocationClientPort
   /** The ONE shared Client runtime source every adapter consumes: the M3-1
    *  Client runtime or the real split Client's mounted official Domains —
    *  never a second graph. */
@@ -171,6 +174,7 @@ export async function createRemoteBackendRuntime(
       ...(options.archiveSubscribe === undefined ? {} : { archiveSubscribe: options.archiveSubscribe }),
       ...(options.archiveTerminal === undefined ? {} : { archiveTerminal: options.archiveTerminal }),
       ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
+      ...(options.allocation === undefined ? {} : { allocation: options.allocation }),
     })
     unwind.push(() => semantics.dispose())
     // M6-1 F8: the ONE shared accepted-write lifetime. The ConfigPort's
