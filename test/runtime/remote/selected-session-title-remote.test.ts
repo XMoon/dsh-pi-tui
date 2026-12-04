@@ -135,6 +135,14 @@ test('Remote migration/unknown format refuse before retain, and abort/identity c
     { kind: 'stale' })
   assert.equal(changed.sessions.releaseCalls, 1, 'the stale reference is still released exactly once')
 
+  const appeared = harness({ formats: { a: { formatStatus: 'current' } } })
+  const appearedAuthority = editable(appeared.adapter.admitNonCurrent({ sessionId: 'a', formatStatus: 'current' })).authority
+  appeared.sessions.bindings.set('a', bindingFor(async title => ({ ok: true, value: { title, seq: 1 } })))
+  assert.deepEqual(await appeared.adapter.renameNonCurrent({ sessionId: 'a', title: 'x', formatStatus: 'current' }, appearedAuthority),
+    { kind: 'stale' })
+  assert.deepEqual(appeared.sessions.retainCalls, [],
+    'a binding that appeared after cold admission is never adopted')
+
   const replaced = harness({
     formats: { r: { formatStatus: 'current' } },
     bindings: new Map([['r', bindingFor(async title => ({ ok: true, value: { title, seq: 1 } }))]]),

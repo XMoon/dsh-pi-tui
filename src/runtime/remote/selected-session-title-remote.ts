@@ -212,7 +212,14 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
       return { kind: 'unavailable', message: 'Session format state is unknown' }
     }
     if (!sameGeneration(original.generation, this.deps.generation.getSnapshot())) return { kind: 'stale' }
-    if (original.binding !== undefined && existing !== original.binding) return { kind: 'stale' }
+    // Re-prove the ORIGINAL bound-or-cold witness at the Save cut. A cold
+    // admission (no binding) must not adopt a binding that appeared between
+    // admission and retain; only this operation's own retain may create one.
+    if (original.binding !== undefined) {
+      if (existing !== original.binding) return { kind: 'stale' }
+    } else if (existing !== undefined) {
+      return { kind: 'stale' }
+    }
     const capturedGeneration = this.deps.generation.getSnapshot()
     let reference: RemoteTitleReferenceLike
     try {
