@@ -102,19 +102,24 @@ async function startParentChildHelpers(life: TestLifecycle, label: string): Prom
   let childIdentity: KernelProcessIdentity | undefined
   life.defer(async () => {
     const parentWasAlive = parent.exitCode === null && parent.signalCode === null
+    let parentStoppedGracefully = false
     if (parentWasAlive) {
       try { parent.stdin?.write('stop\n') } catch { /* pipe already closed */ }
       try {
         await waitFor(`${label}: helper parent exits`, () =>
           parent.exitCode !== null || parent.signalCode !== null, 5_000)
+        parentStoppedGracefully = parent.exitCode === 0 && parent.signalCode === null
       } catch {
         parent.kill('SIGKILL')
         await once(parent, 'exit').catch(() => undefined)
       }
     }
     if (childPid === undefined || childIdentity === undefined) {
-      if (!parentWasAlive) throw new Error(`${label}: the parent died before the child identity was captured`)
-      return
+      // A graceful parent stop is the parent's own child-termination evidence.
+      // A forced parent kill can orphan the child; without a captured birth we
+      // cannot prove quiescence and must report a cleanup failure.
+      if (parentWasAlive && parentStoppedGracefully) return
+      throw new Error(`${label}: the child identity was not captured and the parent did not stop gracefully`)
     }
     const first = readKernelProcess(childPid)
     const classification = sameKernelProcess(childIdentity, first)
@@ -240,6 +245,52 @@ async function mountWindow(
     allocation,
   )
   return { client, lifecycle, allocation }
+}
+
+type Carrier = Parameters<typeof createRemoteClientRuntime>[0]['carrier']
+
+/** A test-local transport gate around the real in-process carrier. While
+ *  blocked, the holder's reconnect requests are not forwarded; this keeps the
+ *  holder's generation absent at the actual Host allocation admission, not
+ *  merely at the Client call. No production carrier or Host hook is involved. */
+function blockableCarrier(base: Carrier): {
+  readonly carrier: Carrier
+  block(): void
+  release(): void
+} {
+  let blocked = false
+  const waiters = new Set<() => void>()
+  const wait = (): Promise<void> => new Promise(resolve => {
+    if (!blocked) {
+      resolve()
+      return
+    }
+    waiters.add(resolve)
+  })
+  const carrier = {
+    ...base,
+    async fetch(...args: Parameters<Carrier['fetch']>): Promise<Awaited<ReturnType<Carrier['fetch']>>> {
+      await wait()
+      return await base.fetch(...args)
+    },
+    openStream(...args: Parameters<Carrier['openStream']>): ReturnType<Carrier['openStream']> {
+      return (async function* () {
+        await wait()
+        yield* base.openStream(...args)
+      })() as ReturnType<Carrier['openStream']>
+    },
+  } as Carrier
+  return {
+    carrier,
+    block(): void { blocked = true },
+    release(): void {
+      blocked = false
+      for (const resolve of [...waiters]) {
+        waiters.delete(resolve)
+        resolve()
+      }
+    },
+  }
 }
 
 async function seedWorkspace(
@@ -555,7 +606,8 @@ test('a same-Host reconnect keeps the live quiet claim; the blank is reusable on
 
   const holderHelper = await startHelper(life)
   const contenderHelper = await startHelper(life)
-  const holder = await mountWindow(life, hostRuntime.carrier, holderHelper.identity)
+  const holderTransport = blockableCarrier(hostRuntime.carrier)
+  const holder = await mountWindow(life, holderTransport.carrier, holderHelper.identity)
   const contender = await mountWindow(life, hostRuntime.carrier, contenderHelper.identity)
   // The contender's proof predates the holder's claim, so it still lists X.
   const staleCapture = contender.lifecycle.captureWorkspaceNewConversation()
@@ -565,37 +617,47 @@ test('a same-Host reconnect keeps the live quiet claim; the blank is reusable on
   const open = await holder.lifecycle.open({ sessionId: blankId })
   assert.equal(open.outcome.kind, 'opened', `holder open: ${open.ownership}/${open.outcome.kind}`)
   if (open.outcome.kind !== 'opened') return
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  const holderClaims = (): string[] => [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.values() ?? [])]
+  const oldToken = [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.entries() ?? [])]
+    .find(([, sessionId]) => sessionId === blankId)?.[0]
+  assert.ok(oldToken !== undefined, 'the holder has no exact Host token to preserve')
 
   // The holder's process stays alive; only its transport generation rolls
-  // over. The same-Host reconnect sync must keep the exact quiet claim.
+  // over. Block the test-local carrier so the reconnect cannot settle; the
+  // contender's Host admission is then observed while the holder generation is
+  // actually absent.
   const connection = holder.client.connection as unknown as {
     generation: { getSnapshot(): { readonly id: number } | undefined }
     reconnect(): void
   }
   const generationBefore = connection.generation.getSnapshot()?.id
+  holderTransport.block()
   connection.reconnect()
   await waitFor('the holder transport is absent', () => connection.generation.getSnapshot() === undefined, 5_000)
-  // The contender's proof is dispatched in the SAME synchronous stack as this
-  // call; the holder's generation must still be absent when the Host allocation
-  // request is actually issued.
+  const held = holdFirstHostCreate(host)
   const whileReconnecting = contender.lifecycle.create({ workspaceId, capture: staleCapture })
-  const generationAtDispatch = connection.generation.getSnapshot()?.id
-  assert.equal(generationAtDispatch, undefined,
-    'the contender allocation was not dispatched while the holder transport was absent')
+  await held.entered
+  assert.equal(connection.generation.getSnapshot(), undefined,
+    'the holder generation was absent at the actual Host allocation admission')
+  assert.deepEqual(held.requests, [{ workspaceId }],
+    'the Host skipped the holder-claimed candidate at admission')
+  held.release()
   const whileReconnected = await whileReconnecting
   assert.equal(whileReconnected.outcome.kind, 'created')
   if (whileReconnected.outcome.kind !== 'created') return
   assert.notEqual(whileReconnected.outcome.handle.session.id, blankId,
     'a disconnected-but-live holder still owns the quiet blank')
+  holderTransport.release()
   await waitFor('the holder reconnected on a new generation', () => {
     const id = connection.generation.getSnapshot()?.id
     return id !== undefined && id !== generationBefore
   }, 20_000)
-  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
-    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
-  }
-  const holderClaims = (): string[] => [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.values() ?? [])]
   assert.equal(holderClaims().includes(blankId), true, 'the reconnect did not lose the held claim')
+  assert.equal([...(allocationService.recordOf(holderHelper.identity.pid)?.claims.keys() ?? [])].includes(oldToken), true,
+    'the recovered claim is the same exact Host token')
 
   // Make the contender's new Session nonblank so the held X is the only
   // eligible blank when the third window proves again.
@@ -636,33 +698,47 @@ test('a held same-PID revision gap blocks a same-workspace competitor before the
   assert.ok(staleCapture !== undefined)
   await competitor.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, staleCapture)
 
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+  }
+  const holderClaims = (): string[] => [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.values() ?? [])]
   const first = await holder.lifecycle.open({ sessionId: blankId })
   assert.equal(first.outcome.kind, 'opened', `gap holder first open: ${first.ownership}/${first.outcome.kind}`)
   if (first.outcome.kind !== 'opened') return
+  const oldToken = [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.entries() ?? [])]
+    .find(([, sessionId]) => sessionId === blankId)?.[0]
+  assert.ok(oldToken !== undefined, 'the first open produced no exact Host token')
   holder.allocation.beginRevisionGap(blankId)
   // The old revision's exact wrapper releases normally. Its claim is held in
-  // the gap state, and the new revision has NOT reserved yet.
+  // the gap state, and the new revision has NOT reserved yet. The first open's
+  // reserve cut is the authoritative settled cut that put the old token in the
+  // Host record; the gap release does not schedule a removal.
   first.outcome.handle.client?.release()
+  assert.equal([...(allocationService.recordOf(holderHelper.identity.pid)?.claims.keys() ?? [])].includes(oldToken), true,
+    'the authoritative Host record no longer holds the gap-held old token')
 
   const competitorCreate = await competitor.lifecycle.create({ workspaceId, capture: staleCapture })
   assert.equal(competitorCreate.outcome.kind, 'created')
   if (competitorCreate.outcome.kind !== 'created') return
   assert.notEqual(competitorCreate.outcome.handle.session.id, blankId,
     'the gap-held blank is not an automatic candidate for another same-workspace window')
-
-  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
-    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
-  }
-  const holderClaims = (): string[] => [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.values() ?? [])]
   assert.equal(holderClaims().filter(value => value === blankId).length, 1,
     'the old released wrapper claim is still held before the new reserve')
 
   const second = await holder.lifecycle.open({ sessionId: blankId })
   assert.equal(second.outcome.kind, 'opened', `gap holder new reserve: ${second.ownership}/${second.outcome.kind}`)
   if (second.outcome.kind !== 'opened') return
+  const tokensAfterReserve = [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.entries() ?? [])]
+    .filter(([, sessionId]) => sessionId === blankId)
+  assert.equal(tokensAfterReserve.length, 2, 'the new reserve did not add a second exact token')
+  const newToken = tokensAfterReserve.find(([token]) => token !== oldToken)?.[0]
+  assert.ok(newToken !== undefined, 'the new reserve produced no new exact token')
   holder.allocation.endRevisionGap()
-  await waitFor('the gap retirement removes only the old token', () =>
-    holderClaims().filter(value => value === blankId).length === 1, 10_000)
+  await waitFor('the gap retirement removes only the old token', () => {
+    const tokens = [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.entries() ?? [])]
+      .filter(([, sessionId]) => sessionId === blankId)
+    return tokens.length === 1 && tokens[0]![0] === newToken
+  }, 10_000)
   assert.equal(holder.allocation.hasBoundClaim(blankId), true, 'the new revision bound the surviving claim')
   second.outcome.handle.client?.release()
   competitorCreate.outcome.handle.client?.release()
@@ -783,6 +859,14 @@ test('a handoff gap keeps the blank from a competitor and a dead child releases 
   if (parentOpen.outcome.kind !== 'opened') return
   assert.equal(parentWindow.allocation.holdForHandoff(blankId), true)
   parentOpen.outcome.handle.client?.release()
+  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string>; readonly handedOff: boolean } | undefined
+  }
+  const parentToken = [...(allocationService.recordOf(helpers.parentIdentity.pid)?.claims.entries() ?? [])]
+    .find(([, sessionId]) => sessionId === blankId)?.[0]
+  assert.ok(parentToken !== undefined, 'the parent gap hold has no exact Host token')
+  assert.equal([...(allocationService.recordOf(helpers.parentIdentity.pid)?.claims.keys() ?? [])].includes(parentToken), true,
+    'the authoritative Host record no longer holds the parent gap token')
 
   // While the parent is alive and holding X for the spawn gap, a same-workspace
   // competitor's stale proof must not take X.
@@ -797,14 +881,17 @@ test('a handoff gap keeps the blank from a competitor and a dead child releases 
   assert.equal(childOpen.outcome.kind, 'opened', `child handoff: ${childOpen.ownership}/${childOpen.outcome.kind}`)
   if (childOpen.outcome.kind !== 'opened') return
 
-  const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
-    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
-  }
   const childClaims = (): string[] => [...(allocationService.recordOf(helpers.childIdentity.pid)?.claims.values() ?? [])]
   assert.equal(childClaims().includes(blankId), true, 'the child received X in the transfer')
-  // A late parent cut after the transfer is a no-op for the handed-off parent
-  // and must not remove the child's token.
-  await parentWindow.allocation.dispose()
+  // A real generated parent sync after the transfer is a no-op for the
+  // handed-off parent and must not remove the child's token. Await its actual
+  // response; allocation.dispose() only launches the cut and returns.
+  const lateParentSync = await parentWindow.client.remote.piTuiSessionAllocation.sync({
+    identity: helpers.parentIdentity,
+    revision: parentToken + 1,
+    keep: [parentToken],
+  }, new AbortController().signal)
+  assert.equal(lateParentSync.ok, true, 'the late parent sync did not reach an authoritative response')
   assert.equal(childClaims().includes(blankId), true, 'the late parent cut removed the child claim')
 
   // The child process is the real terminal boundary while the parent stays
