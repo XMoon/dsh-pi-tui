@@ -873,6 +873,8 @@ test('a manual compaction commits through the official engine and cancels only i
       && eventData(event).compactionId === firstId && eventData(event).error === undefined),
     'the same id closes cleanly').toBe(true)
     expect(commandRuns(firstEvents, 'compact'), 'ACP /compact is not the native command wrapper').toHaveLength(0)
+    expect(firstEvents.some(event => event.type === 'command/done'),
+      'ACP /compact fabricates neither a command run nor a command/done').toBe(false)
     const firstFrames = main.updates(sessionA).slice(firstFrameCut)
       .filter(entry => entry.update.sessionUpdate === 'compaction_update'
         && entry.update.compactionId === firstId)
