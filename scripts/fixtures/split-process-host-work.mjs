@@ -1364,12 +1364,13 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
   // registry. The controller still creates the Agent through its normal path;
   // the wrapper only records the handle and returns the same value/receiver.
   const capturedAgentHandles = new Map()
+  let captureAgentHandles = false
   const rawAgents = ctx.agents[symbols.original] ?? ctx.agents
   const originalCreateAgent = rawAgents.create
   const originalResumeAgent = rawAgents.resume
   const captureAgentHandle = async (original, receiver, args) => {
     const agentHandle = await original.apply(receiver, args)
-    capturedAgentHandles.set(agentHandle.agent.id, agentHandle)
+    if (captureAgentHandles) capturedAgentHandles.set(agentHandle.agent.id, agentHandle)
     return agentHandle
   }
   const createAgentCapture = function (...args) {
@@ -1461,13 +1462,29 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
       fact(request.actionId, 'clear-global-shadow', { ok: true, ...sessionCounts() })
       return
     }
+    if (request.action === 'agent-capture-start') {
+      captureAgentHandles = true
+      fact(request.actionId, 'agent-capture-start', { ok: true, hostPid: process.pid })
+      return
+    }
+    if (request.action === 'agent-capture-stop') {
+      captureAgentHandles = false
+      fact(request.actionId, 'agent-capture-stop', { ok: true, hostPid: process.pid })
+      return
+    }
     if (request.action === 'agent-dispose') {
       const captured = capturedAgentHandles.get(request.sessionId)
       if (captured === undefined) {
         throw new Error(`m4-c1-host-work: no captured official AgentHandle for ${String(request.sessionId)}`)
       }
       const agentId = captured.agent.id
+      if (agentId !== request.sessionId
+        || ctx.agents.get(request.sessionId) !== captured.agent
+        || captured.agent.session.id !== request.sessionId) {
+        throw new Error(`m4-c1-host-work: the captured AgentHandle is not the exact live Agent ${String(request.sessionId)}`)
+      }
       await captured.dispose()
+      capturedAgentHandles.delete(request.sessionId)
       fact(request.actionId, 'agent-dispose', {
         ok: true,
         officialHandle: true,

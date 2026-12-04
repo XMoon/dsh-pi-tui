@@ -8710,6 +8710,7 @@ test('Agent disposal stales its opt-in handle, retires the exact M set and admit
     host = await startPr4B1Host(scene)
     const client = await attachInstalled(scene, host, attach)
     clients.push(client)
+    await b1Control(host, 'agent-capture-start')
     const a = await createPr4WorkspaceSession(scene, client, 'c6-a')
     const proof = join(host.workloadRoot!, 'b1-c6-server.jsonl')
     const optIn = ok(await client.openSession(a.sessionId, {
@@ -8758,6 +8759,7 @@ test('Agent disposal stales its opt-in handle, retires the exact M set and admit
     await successor.close()
     await client.close()
     clients.pop()
+    await b1Control(host, 'agent-capture-stop')
     const exit = await scene.stopHost(host)
     host = undefined
     expect(exit.code, 'the Host stops cleanly after the real Agent disposal').toBe(0)
@@ -8765,7 +8767,10 @@ test('Agent disposal stales its opt-in handle, retires the exact M set and admit
     for (const client of clients.reverse()) {
       await client.close()
     }
-    if (host !== undefined && !host.exited) await scene.stopHost(host)
+    if (host !== undefined && !host.exited) {
+      await b1Control(host, 'agent-capture-stop')
+      await scene.stopHost(host)
+    }
     restoreEnv()
     await scene.dispose()
   }
