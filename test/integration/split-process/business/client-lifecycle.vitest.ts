@@ -340,9 +340,10 @@ test('a quiet blank held across the same-PID HMR gap is not reusable by another 
   let primary: unknown
   try {
     host = await scene.startHost({ scenario: 'long-turn' })
+    const holderDirectories = clientDirectories(scene, 'hmr-blank-holder')
     holder = await scene.startClient({
       label: 'hmr-blank-holder',
-      ...clientDirectories(scene, 'hmr-blank-holder'),
+      ...holderDirectories,
       hmr: 'hold',
     })
     expect(holder.holdBarrierPath).not.toBeNull()
@@ -368,10 +369,19 @@ test('a quiet blank held across the same-PID HMR gap is not reusable by another 
     await holder.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired',
       'blank HMR retired')
 
-    // The old revision is retired and the new one is still held: the quiet
-    // blank's claim must survive this same-PID gap.
+    // The old revision is retired and the new one is still held. The peer uses
+    // the SAME canonical Workspace (the holder's cwd) and the same default
+    // preset, so X is a real automatic candidate for it. This packed case proves
+    // the production caller connects the gap methods and restores the same PID/
+    // Session; the decisive pre-reserve gap proof is the headless adapter test,
+    // because the surface hold sits after the new runner mount.
     const beforePeer = new Set(await scene.sessionIds())
-    peer = await scene.startClient({ label: 'hmr-blank-peer', ...clientDirectories(scene, 'hmr-blank-peer') })
+    const peerDirectories = clientDirectories(scene, 'hmr-blank-peer')
+    peer = await scene.startClient({
+      label: 'hmr-blank-peer',
+      home: peerDirectories.home,
+      cwd: holderDirectories.cwd,
+    })
     await waitFrame(peer, '❯', 'blank HMR peer composer')
     let peerId = peer.ready.sessionOpen && peer.ready.openSessionId !== undefined
       ? peer.ready.openSessionId
