@@ -168,7 +168,7 @@ test('an unconfirmed retirement keeps the record fenced until the real closure/a
   let retireAttempts = 0
   const verifyGate = deferred<void>()
   const { owner, disposeAgent, servers } = harness(live, {
-    mount: async () => makeLease(agent),
+    mount: async input => makeLease(input.agent as FakeAgent),
     retire: async lease => {
       retireAttempts += 1
       if (retireAttempts === 1) throw new AcpScopedMcpError('CLEANUP_UNCONFIRMED', 'cleanup unconfirmed', lease)
@@ -195,9 +195,31 @@ test('an unconfirmed retirement keeps the record fenced until the real closure/a
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(verifyCalls, 1, 'a disposed Agent triggers exactly one authoritative recheck')
   assert.equal(retired, false, 'the event alone never releases the fence')
+  // A DISTINCT successor Agent/Session may share only the id string. While the
+  // old record is still unconfirmed, the fresh object can acquire its own
+  // record (the owner is keyed by the exact Agent object), but a second
+  // acquisition for that fresh Agent is already exclusive.
+  const fresh = makeAgent('OWN2')
+  live.set(fresh.id, fresh)
+  const freshFirst = owner.reserveMcp({
+    agent: fresh, session: fresh.session, servers, stillCurrent: () => 'current',
+  })
+  await freshFirst.ready
+  assert.throws(
+    () => owner.reserveMcp({ agent: fresh, session: fresh.session, servers, stillCurrent: () => 'current' }),
+    (error: unknown) => error instanceof ScopedContributionError && error.code === 'CONFLICT',
+  )
   verifyGate.resolve()
   await first.retired
-  const successor = owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' })
+  assert.equal(retired, true, 'the old retired promise settles on its own verification')
+  // The old terminal does not release the fresh Agent's separate record.
+  assert.throws(
+    () => owner.reserveMcp({ agent: fresh, session: fresh.session, servers, stillCurrent: () => 'current' }),
+    (error: unknown) => error instanceof ScopedContributionError && error.code === 'CONFLICT',
+  )
+  freshFirst.retire()
+  await freshFirst.retired
+  const successor = owner.reserveMcp({ agent: fresh, session: fresh.session, servers, stillCurrent: () => 'current' })
   await successor.ready
   successor.retire()
   await successor.retired
@@ -210,7 +232,7 @@ test('a rejected disposed-Agent verification stays fenced after exactly ONE chec
   let verifyCalls = 0
   let retireAttempts = 0
   const { owner, disposeAgent, servers } = harness(live, {
-    mount: async () => makeLease(agent),
+    mount: async input => makeLease(input.agent as FakeAgent),
     retire: async () => { retireAttempts += 1 },
     verifyTerminal: async () => {
       verifyCalls += 1

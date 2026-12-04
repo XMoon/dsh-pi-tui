@@ -8060,6 +8060,7 @@ async function waitForDurableToolResult(
       && JSON.stringify((event.data as Record<string, any>)?.arguments ?? '').includes(nonce))
     if (call === undefined) return false
     const callId = (call.data as Record<string, any>)?.callId
+    if (typeof callId !== 'string' || callId === '') return false
     const result = events.find(event => {
       if (event.type !== 'tool/result') return false
       const message = (event.data as Record<string, any>)?.message
@@ -8411,6 +8412,7 @@ test('scoped M pending startup is exclusive, aborts honestly on root close and l
     await waitFor('hung MCP startup child', () => readJsonLines(hangProof), records => {
       return records.some(record => record.kind === 'startup-hang')
     })
+    const hungChild = await childKernelIdentityFromProof(hangProof)
     const pendingConflict = await acp.request('session/resume', {
       sessionId: a.sessionId,
       cwd: a.cwd,
@@ -8431,9 +8433,7 @@ test('scoped M pending startup is exclusive, aborts honestly on root close and l
     expect(openingResult.kind, 'the root close aborts the pending open honestly').not.toBe('ok')
     await closing
     clients.pop()
-    await waitFor('hung MCP child child-owned terminal proof', () => readJsonLines(hangProof), records => {
-      return records.some(record => record.kind === 'server-stdin-closed' || record.kind === 'server-exit')
-    })
+    await waitForChildTerminal(hungChild, 'hung MCP child terminal after root close')
     const probeAfterHang = await b1Control(host, 'probe', { sessionId: a.sessionId })
     expect(probeAfterHang.toolNames ?? [], 'the hung child never publishes a tool').not.toContain('mcp__b1scope__echo')
     // The aborted pending mount owned no Fiber; its reservation must be gone,
@@ -8628,12 +8628,36 @@ test('facade withdrawal stales only the opt-in handle, keeps the root current an
     })
     expect(acpM.error, 'the independent ACP M attaches on B before withdrawal').toBeUndefined()
 
+    // A SEPARATE exact Session has already acquired S and is still pending M
+    // when the same facade is withdrawn. The group must never publish; the
+    // previously acquired S ends while the M hold is pending, and the real
+    // child is gone before any successor may use this Session.
+    const pendingSession = await createPr4WorkspaceSession(scene, client, 'c5-pending')
+    const pendingHangProof = join(host.workloadRoot!, 'b1-c5-pending-hang.jsonl')
+    const pendingOpening = client.openSession(pendingSession.sessionId, {
+      systemPromptAppend: PR4_S_A_MARKER,
+      mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c5p-${randomUUID().slice(0, 8)}`,
+        pendingHangProof, [{ name: 'B0_HANG_STARTUP', value: '1' }])],
+    })
+    await waitFor('pending group M child startup', () => readJsonLines(pendingHangProof), records => {
+      return records.some(record => record.kind === 'startup-hang')
+    })
+    const pendingChild = await childKernelIdentityFromProof(pendingHangProof)
+
     const withdraw = await b1Control(host, 'facade-withdraw')
     expect(withdraw.ok, 'the exact facade child was withdrawn').toBe(true)
     expect(withdraw.serviceAfter, 'the facade service is gone after withdrawal').toBe(false)
     expect(withdraw.ownerFiberUidAfter, 'the root runtime owner fiber is unchanged').toBe(withdraw.ownerFiberUid)
     expect(withdraw.hostPidAfter, 'the Host process is unchanged').toBe(withdraw.hostPid)
     expect(withdraw.facadeFiberUidAfter, 'the facade fiber really terminated').toBeNull()
+
+    const pendingResult = await pendingOpening
+    expect(pendingResult.kind, 'a pending S+M acquisition never publishes after withdrawal').not.toBe('ok')
+    await waitForChildTerminal(pendingChild, 'pending group M child terminal after withdrawal')
+    await waitFor('pending group tool absence', async () => {
+      const probe = await b1Control(host, 'probe', { sessionId: pendingSession.sessionId })
+      return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
+    }, names => !names.includes('mcp__b1scope__echo'), 120_000)
 
     const lost = await waitFor('opt-in handle contribution loss', () => optIn.snapshot(), result => {
       return result.kind === 'stale' && result.code === 'NATIVE_CONTRIBUTION_LOST'
@@ -8889,12 +8913,11 @@ test('carrier loss stales the old root and its opt-in handle while one Host reti
     assert(nativeConflict.kind === 'unavailable')
     expect(nativeConflict.code, 'the Native retiring conflict uses the fixed public code').toBe('NATIVE_CONTRIBUTION_CONFLICT')
     expect(readJsonLines(nativeConflictProof), 'the refused retiring Native M starts no child').toHaveLength(0)
-    // Release the held tool; the old responsibility settles before a successor.
+    // Release the held tool; the requestId -> durable user/message -> exact
+    // turn/end join is the existing terminal authority, not a raceable cursor.
     writeFileSync(holdArm, 'armed\n', { mode: 0o600 })
     writeFileSync(holdRelease, 'release\n', { mode: 0o600 })
-    const eventsBefore = (scene.sessionEvents(a.sessionId) ?? []).length
-    await waitFor('held prompt turn end', () => (scene.sessionEvents(a.sessionId) ?? []).slice(eventsBefore),
-      events => events.some(event => event.type === 'turn/end'), 180_000)
+    await waitForPromptTerminal(scene, a.sessionId, heldPrompt.requestId, 'held prompt')
     await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__hold', holdNonce)
     await waitForChildTerminal(heldChild, 'held MCP child terminal after release')
     await waitFor('retired MCP tool absence', async () => {
