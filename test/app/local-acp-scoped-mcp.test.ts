@@ -33,6 +33,11 @@ import {
   type AcpScopedMcpAgent,
   type AcpScopedMcpLease,
 } from '../../src/app/remote-process/local-acp-scoped-mcp.ts'
+import {
+  readKernelProcess,
+  sameKernelProcess,
+  type KernelProcessIdentity,
+} from '../../src/runtime/native-process/identity.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const SERVER_PATH = fileURLToPath(new URL('../../scripts/fixtures/scoped-mcp-b0-server.mjs', import.meta.url))
@@ -210,6 +215,38 @@ async function waitForGone(pid: number, timeoutMs = 8_000): Promise<boolean> {
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   return !alive(pid)
+}
+
+/** Poll the official MCP connection state of one exact Fiber. */
+async function waitForConnectionState(
+  lease: AcpScopedMcpLease,
+  predicate: (state: string) => boolean,
+  timeoutMs: number,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const state = McpClient.connectionStatusOf(lease.fibers[0]!)?.current()?.state
+    if (typeof state === 'string' && predicate(state)) return state
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for the official MCP connection state; last=${JSON.stringify(state)}`)
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+/**
+ * Wait for the exact captured child to leave the kernel. `different` means the
+ * numeric pid was reused, which is also terminal for the captured process;
+ * `unknown` (an unverifiable read) is never treated as terminal.
+ */
+async function waitForKernelTerminal(identity: KernelProcessIdentity, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const classification = sameKernelProcess(identity, readKernelProcess(identity.pid))
+    if (classification === 'gone' || classification === 'different') return true
+    if (Date.now() >= deadline) return false
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
 }
 
 function setup(t: Parameters<typeof testLifecycle>[0], options: { readonly cwd?: string } = {}): {
@@ -570,4 +607,73 @@ test('an aborted pending MCP startup disposes the Fiber before maintenance relea
     stillCurrent: () => 'current',
   })
   await retireAcpScopedMcp(lease)
+})
+
+/**
+ * B0 Q10c's surviving provider-level failure class: a REAL connected stdio
+ * child killed by its exact captured kernel identity must turn the official
+ * connection status into `failed`, and the normal owner retirement must still
+ * reach the confirmed official closure. This is owner-kernel evidence, not an
+ * installed ACP admission proof.
+ */
+test('a connected scoped stdio child failure is observable and its lease retires with confirmed closure', async t => {
+  const { agent, temp } = setup(t)
+  temp.defer(() => agent.markIdle())
+  const proof = `${temp.tempDir('local-acp-mcp-crash-proof-')}/proof.jsonl`
+  const lease = await mountAcpScopedMcp({
+    agent,
+    session: agent.session,
+    servers: [serverDeclaration({ proof, tag: 'b0scope' })],
+    tools: agent.ctx.tools,
+    stillCurrent: () => 'current',
+  })
+  temp.defer(() => retireAcpScopedMcp(lease))
+  assert.equal(McpClient.connectionStatusOf(lease.fibers[0]!)?.current()?.state, 'connected')
+  assert.deepEqual(toolsOf(agent).filter(name => name.startsWith('mcp__b0scope__')).sort(), [
+    'mcp__b0scope__echo',
+    'mcp__b0scope__fail',
+    'mcp__b0scope__hold',
+  ])
+
+  const childPid = requirePid(namesOfProof(proof, 'server-start').at(-1))
+  const observed = readKernelProcess(childPid)
+  assert.equal(observed.kind, 'alive')
+  if (observed.kind !== 'alive') throw new Error('the connected scoped stdio child has no kernel identity')
+  const identity: KernelProcessIdentity = observed.identity
+  assert.equal(sameKernelProcess(identity, readKernelProcess(childPid)), 'same')
+  process.kill(childPid, 'SIGKILL')
+
+  // The official client observes the real transport failure; the lease tool
+  // names stay until the normal owner retirement confirms the closure.
+  assert.equal(await waitForConnectionState(lease, state => state === 'failed', 20_000), 'failed')
+  assert.equal(await waitForKernelTerminal(identity, 20_000), true,
+    'the exact killed child must leave the kernel')
+  assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), true)
+
+  await retireAcpScopedMcp(lease)
+  for (const fiber of lease.fibers) {
+    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+    assert.equal(closure?.closeConfirmed, true)
+    assert.equal(closure?.cleanupError, undefined)
+  }
+  assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), false)
+  assert.equal(agent.session.id, 'agent-a', 'the failed child must not replace the Agent')
+  assert.equal(agent.status, 'idle', 'the failed child must not leave the Agent in maintenance')
+
+  // The same Agent accepts one fresh, normally retired fixture afterwards.
+  const freshProof = `${temp.tempDir('local-acp-mcp-crash-retry-')}/proof.jsonl`
+  const fresh = await mountAcpScopedMcp({
+    agent,
+    session: agent.session,
+    servers: [serverDeclaration({ proof: freshProof, tag: 'b0scope' })],
+    tools: agent.ctx.tools,
+    stillCurrent: () => 'current',
+  })
+  assert.deepEqual(toolsOf(agent).filter(name => name.startsWith('mcp__b0scope__')).sort(), [
+    'mcp__b0scope__echo',
+    'mcp__b0scope__fail',
+    'mcp__b0scope__hold',
+  ])
+  await retireAcpScopedMcp(fresh)
+  assert.equal(await waitForGone(requirePid(namesOfProof(freshProof, 'server-start').at(-1))), true)
 })
