@@ -328,6 +328,7 @@ async function assertBlankListed(window: Window, sessionId: string): Promise<voi
 /** Hold ONE official Host create at the exact allocator→controller boundary. */
 function holdFirstHostCreate(
   host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>,
+  life: TestLifecycle,
 ): {
   readonly entered: Promise<void>
   readonly release: () => void
@@ -343,6 +344,16 @@ function holdFirstHostCreate(
   let releaseGate!: () => void
   const gate = new Promise<void>(resolve => { releaseGate = resolve })
   let armed = true
+  let released = false
+  const release = (): void => {
+    if (released) return
+    released = true
+    releaseGate()
+  }
+  // Own the gate before any wait/assertion: a failed test must release the
+  // Host allocator FIFO so its disposal can settle. LIFO puts this before the
+  // Host runtime disposal registered earlier.
+  life.defer(release)
   controller.create = async function heldCreate(this: unknown, request: unknown) {
     requests.push(request)
     if (armed) {
@@ -352,11 +363,7 @@ function holdFirstHostCreate(
     }
     return await original.call(this, request)
   }
-  return {
-    entered,
-    release: () => { releaseGate() },
-    requests,
-  }
+  return { entered, release, requests }
 }
 
 test('two overlapping automatic allocations reuse one blank for the first window only', async t => {
@@ -403,7 +410,7 @@ test('two overlapping automatic allocations reuse one blank for the first window
   assert.equal((await windowA.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, captureA)).workspaceId, workspaceId)
   assert.equal((await windowB.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, captureB)).workspaceId, workspaceId)
 
-  const held = holdFirstHostCreate(host)
+  const held = holdFirstHostCreate(host, life)
 
   const createA = windowA.lifecycle.create({ workspaceId, capture: captureA })
   await held.entered
@@ -526,7 +533,7 @@ test('a shared blank is never an automatic candidate for its own holder', async 
   const capture = windowA.lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
   await windowA.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
-  const heldShareCreate = holdFirstHostCreate(host)
+  const heldShareCreate = holdFirstHostCreate(host, life)
   const created = windowA.lifecycle.create({ workspaceId, capture })
   await heldShareCreate.entered
   heldShareCreate.release()
@@ -618,7 +625,7 @@ test('a same-Host reconnect keeps the live quiet claim; the blank is reusable on
   assert.equal(open.outcome.kind, 'opened', `holder open: ${open.ownership}/${open.outcome.kind}`)
   if (open.outcome.kind !== 'opened') return
   const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
-    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
+    recordOf(pid: number): { readonly claims: ReadonlyMap<number, string>; readonly highWaterRevision: number } | undefined
   }
   const holderClaims = (): string[] => [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.values() ?? [])]
   const oldToken = [...(allocationService.recordOf(holderHelper.identity.pid)?.claims.entries() ?? [])]
@@ -635,9 +642,10 @@ test('a same-Host reconnect keeps the live quiet claim; the blank is reusable on
   }
   const generationBefore = connection.generation.getSnapshot()?.id
   holderTransport.block()
+  life.defer(() => { holderTransport.release() })
   connection.reconnect()
   await waitFor('the holder transport is absent', () => connection.generation.getSnapshot() === undefined, 5_000)
-  const held = holdFirstHostCreate(host)
+  const held = holdFirstHostCreate(host, life)
   const whileReconnecting = contender.lifecycle.create({ workspaceId, capture: staleCapture })
   await held.entered
   assert.equal(connection.generation.getSnapshot(), undefined,
@@ -655,6 +663,8 @@ test('a same-Host reconnect keeps the live quiet claim; the blank is reusable on
     const id = connection.generation.getSnapshot()?.id
     return id !== undefined && id !== generationBefore
   }, 20_000)
+  await waitFor('the reconnect cut settled at the Host', () =>
+    (allocationService.recordOf(holderHelper.identity.pid)?.highWaterRevision ?? 0) > oldToken, 10_000)
   assert.equal(holderClaims().includes(blankId), true, 'the reconnect did not lose the held claim')
   assert.equal([...(allocationService.recordOf(holderHelper.identity.pid)?.claims.keys() ?? [])].includes(oldToken), true,
     'the recovered claim is the same exact Host token')
@@ -1127,7 +1137,7 @@ test('a post-dispatch gateway cancellation stays indeterminate and its unadopted
   const capture = window.lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
   await window.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
-  const held = holdFirstHostCreate(host)
+  const held = holdFirstHostCreate(host, life)
   const controller = new AbortController()
   const pending = window.lifecycle.create({ workspaceId, capture, signal: controller.signal })
   await held.entered
