@@ -188,6 +188,12 @@ async function waitForProofLine(
   throw new Error(`timed out waiting for ${label}`)
 }
 
+/** The real stdio connection child is the one that received `initialize`. */
+async function realScopedChildPid(proof: string, label: string): Promise<number> {
+  const record = await waitForProofLine(proof, line => line.kind === 'initialize', `${label}: real stdio initialize`)
+  return requirePid(Number(record.pid))
+}
+
 function namesOfProof(proof: string, kind: string): number[] {
   return readProof(proof)
     .filter(line => line.kind === kind && typeof line.pid === 'number')
@@ -635,7 +641,7 @@ test('a connected scoped stdio child failure is observable and its lease retires
     'mcp__b0scope__hold',
   ])
 
-  const childPid = requirePid(namesOfProof(proof, 'server-start').at(-1))
+  const childPid = await realScopedChildPid(proof, 'scoped failure')
   const observed = readKernelProcess(childPid)
   assert.equal(observed.kind, 'alive')
   if (observed.kind !== 'alive') throw new Error('the connected scoped stdio child has no kernel identity')
@@ -674,6 +680,12 @@ test('a connected scoped stdio child failure is observable and its lease retires
     'mcp__b0scope__fail',
     'mcp__b0scope__hold',
   ])
+  const freshPid = await realScopedChildPid(freshProof, 'fresh scoped mount')
+  const freshObserved = readKernelProcess(freshPid)
+  assert.equal(freshObserved.kind, 'alive')
+  if (freshObserved.kind !== 'alive') throw new Error('the fresh scoped stdio child has no kernel identity')
+  const freshIdentity: KernelProcessIdentity = freshObserved.identity
+  assert.equal(sameKernelProcess(freshIdentity, readKernelProcess(freshPid)), 'same')
   await retireAcpScopedMcp(fresh)
-  assert.equal(await waitForGone(requirePid(namesOfProof(freshProof, 'server-start').at(-1))), true)
+  assert.equal(await waitForKernelTerminal(freshIdentity, 20_000), true)
 })

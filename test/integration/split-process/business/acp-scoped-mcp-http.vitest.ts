@@ -86,6 +86,10 @@ interface Tracked<T> {
   settled(): boolean
 }
 
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
 function track<T>(promise: Promise<T>): Tracked<T> {
   let settled = false
   const pending = promise.then(
@@ -408,10 +412,23 @@ async function waitForChildTerminal(identity: KernelProcessIdentity, label: stri
   expect(classification === 'gone' || classification === 'different', `${label}: real child terminal`).toBe(true)
 }
 
-async function waitForPidTerminal(pid: number, label: string): Promise<void> {
-  await waitFor(label, () => readKernelProcess(pid), observed =>
-    observed.kind === 'gone'
-      || (observed.kind === 'alive' && observed.identity.platform === 'linux' && observed.identity.state === 'Z'))
+/**
+ * The child's own exit record. A production rollback can dispose the real
+ * child before the worker observes a live kernel identity, so the child's
+ * self-recorded SIGTERM/stdin-close exit is the available authoritative
+ * terminal fact for that rejected admission. Normal retirement paths use the
+ * captured kernel identity instead.
+ */
+async function waitForChildExitProof(
+  proofPath: string,
+  tag: string,
+  pid: number,
+  label: string,
+): Promise<void> {
+  await waitFor(label,
+    () => readProof(proofPath).find(line => (line.kind === 'server-stdin-closed' || line.kind === 'server-sigterm')
+      && line.tag === tag && Number(line.pid) === pid),
+    line => line !== undefined, 60_000)
 }
 
 function managerRow(status: Record<string, any>, label: string): Record<string, any> {
@@ -425,11 +442,16 @@ function managerRow(status: Record<string, any>, label: string): Record<string, 
 function hostIdentity(status: Record<string, any>): { readonly hostPid: number; readonly instanceId: string; readonly scopeId: string } {
   const localHost = status.localHost
   if (localHost === null || typeof localHost !== 'object') throw new Error('the Host status carries no live localHost identity')
-  return {
-    hostPid: Number(localHost.hostPid),
-    instanceId: String(localHost.instanceId),
-    scopeId: String(localHost.scopeId),
+  const hostPid = Number(localHost.hostPid)
+  const instanceId = typeof localHost.instanceId === 'string' ? localHost.instanceId : ''
+  const scopeId = typeof localHost.scopeId === 'string' ? localHost.scopeId : ''
+  if (!Number.isInteger(hostPid) || hostPid <= 0) {
+    throw new Error(`the Host status carries no real hostPid: ${JSON.stringify(localHost)}`)
   }
+  if (instanceId === '' || scopeId === '') {
+    throw new Error(`the Host status carries no real instanceId/scopeId: ${JSON.stringify(localHost)}`)
+  }
+  return { hostPid, instanceId, scopeId }
 }
 
 async function seedTui(
@@ -457,6 +479,8 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
   const fixtures: HttpFixture[] = []
   const views: SplitAcpViewClient[] = []
   const carriers: AcpCarrier[] = []
+  let primaryError: unknown
+  const cleanupErrors: Error[] = []
   try {
     host = await scene.startHost({ scenario: 'acp-scoped-mcp-b1' })
     expect(host.ready.localHost?.scopeId, 'the started Host is this Scene scope').toBe(scene.scope.scopeId)
@@ -740,18 +764,31 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
     expect(hostIdentity(statusAfter), 'the real Host identity survives every HTTP boundary').toEqual(identityBefore)
     expect(managerRow(statusAfter, 'final').fiberUid, 'the official mcp-manager row was not replaced').toBe(managerBefore.fiberUid)
     expect(await scene.acpAccess(peer), 'the peer still reads the enabled listener').toMatchObject({ ok: true, status: 'enabled' })
+  } catch (error) {
+    primaryError = error
   } finally {
     for (const view of views) {
-      try { await view.close() } catch { /* already terminal */ }
+      try { await view.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const carrier of carriers) {
-      try { await carrier.close() } catch { /* already terminal */ }
+      try { await carrier.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const fixture of fixtures) {
-      try { await fixture.close() } catch { /* already closed */ }
+      try { await fixture.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
-    try { await scene.dispose() } catch { /* Supervisor finalization owns leftovers */ }
+    if (peer !== undefined) {
+      try { await scene.finishEntry(peer) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
+    try { await scene.dispose() } catch (error) { cleanupErrors.push(asError(error)) }
   }
+  if (cleanupErrors.length === 0) {
+    if (primaryError !== undefined) throw primaryError
+    return
+  }
+  throw new AggregateError(
+    primaryError === undefined ? cleanupErrors : [primaryError, ...cleanupErrors],
+    primaryError === undefined ? 'ACP-D HTTP case cleanup failed' : 'ACP-D HTTP case and cleanup failed',
+  )
 })
 
 test('production mixed stdio and HTTP MCP admission rolls back real transports and classifies startup and declaration failures', async () => {
@@ -761,6 +798,8 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
   const fixtures: HttpFixture[] = []
   const views: SplitAcpViewClient[] = []
   const carriers: AcpCarrier[] = []
+  let primaryError: unknown
+  const cleanupErrors: Error[] = []
   try {
     host = await scene.startHost({ scenario: 'acp-scoped-mcp-b1' })
     expect(host.ready.localHost?.scopeId, 'the started Host is this Scene scope').toBe(scene.scope.scopeId)
@@ -801,11 +840,12 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     const failedSession = String(failed.data?.sessionId ?? '')
     expect(failedSession.length, 'the mixed rollback keeps the authoritative created Session id').toBeGreaterThan(0)
     // The production rollback disposes the real stdio child before the request
-    // rejects, so the child's own initialize proof plus its kernel terminal are
-    // the available honest facts (no live identity window survives the rollback).
+    // rejects, so the child's own initialize proof plus its self-recorded exit
+    // are the available authoritative facts (no live identity window survives).
     const rollbackInitialize = await waitForProof(proofPath,
       line => line.kind === 'initialize' && line.tag === stdioFailTag, 'mixed rollback real stdio initialize')
-    await waitForPidTerminal(Number(rollbackInitialize.pid), 'mixed rollback stdio terminal')
+    await waitForChildExitProof(proofPath, stdioFailTag, Number(rollbackInitialize.pid),
+      'mixed rollback stdio exit')
     await fixtureFail.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
       && event.path === '/mcp', 'mixed rollback normal tools/list')
     await fixtureFail.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
@@ -1020,16 +1060,29 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     expect(hostIdentity(statusAfter), 'the real Host identity survives the mixed boundaries').toEqual(identityBefore)
     expect(managerRow(statusAfter, 'final').fiberUid, 'the official mcp-manager row was not replaced').toBe(managerBefore.fiberUid)
     expect(await scene.acpAccess(peer), 'the peer still reads the enabled listener').toMatchObject({ ok: true, status: 'enabled' })
+  } catch (error) {
+    primaryError = error
   } finally {
     for (const view of views) {
-      try { await view.close() } catch { /* already terminal */ }
+      try { await view.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const carrier of carriers) {
-      try { await carrier.close() } catch { /* already terminal */ }
+      try { await carrier.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const fixture of fixtures) {
-      try { await fixture.close() } catch { /* already closed */ }
+      try { await fixture.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
-    try { await scene.dispose() } catch { /* Supervisor finalization owns leftovers */ }
+    if (peer !== undefined) {
+      try { await scene.finishEntry(peer) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
+    try { await scene.dispose() } catch (error) { cleanupErrors.push(asError(error)) }
   }
+  if (cleanupErrors.length === 0) {
+    if (primaryError !== undefined) throw primaryError
+    return
+  }
+  throw new AggregateError(
+    primaryError === undefined ? cleanupErrors : [primaryError, ...cleanupErrors],
+    primaryError === undefined ? 'ACP-D HTTP case cleanup failed' : 'ACP-D HTTP case and cleanup failed',
+  )
 })
