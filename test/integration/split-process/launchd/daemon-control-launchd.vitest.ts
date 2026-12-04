@@ -114,13 +114,12 @@ test(TEST_TITLE, async () => {
       expect(refusedScope.registry, 'the foreign refusal published a Host registry').toBe('absent')
       expect(refusedScope.launch, 'the foreign refusal published Host launch material').toBe('absent')
 
-      // Success path: restore this case's own stimulus before normal owner work.
-      restoreForeignStimulus(environment, reservation.unitName, alternatePath, ownEnvironment)
-      alternateLoaded = false
     } catch (error) {
       foreignFailure = error
       throw error
     } finally {
+      // The finally is the ONE restoration attempt for the successfully
+      // bootstrapped case; an inconclusive restore is never retried.
       if (alternateLoaded) {
         try {
           restoreForeignStimulus(environment, reservation.unitName, alternatePath, ownEnvironment)
