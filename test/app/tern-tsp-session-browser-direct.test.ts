@@ -757,6 +757,7 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     await waitFor('the production editor receives the raw edit', () => props(fixture.pane).query === 'Production seed updated')
     fixture.pane.input.type('\r')
     await waitFor('the production editor closes after save', () => String(props(fixture.pane).title) !== 'Rename session')
+    await sessions.flush(agents.get(currentId)!.session)
     const handle = await persistence.open(currentId as never, 'read')
     let events: readonly { type: string; data?: unknown }[] = []
     try { events = (await handle.read()).events } finally { await handle.close() }
