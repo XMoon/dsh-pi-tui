@@ -435,6 +435,11 @@ export async function runAcpScopedMcpB1(context) {
     const tuiBStarted = await scene.startC1Client('b1 tui B', {}, { cwd: hostCwd })
     tuiB = tuiBStarted.client
     sessionA = await openNewTuiSession(tuiA, 'Q01 tui A')
+    // The Host contract reuses an eligible blank same-workspace Session. Make
+    // A nonblank with a real settled turn before B asks for its own Session.
+    const seedEventsBefore = eventsOf(sessionA).length
+    await sendTuiPrompt(tuiA, `B1_PLAIN_A q01-seed-${Date.now()}`, 'Q01 tui A seed')
+    await waitForTurnEnd(sessionA, seedEventsBefore, 'Q01 tui A seed turn')
     sessionB = await openNewTuiSession(tuiB, 'Q01 tui B')
     assert(typeof sessionA === 'string' && typeof sessionB === 'string' && sessionA !== sessionB, 'Q01: two distinct TUI Sessions')
     const initialProbe = await control('probe', { sessionId: sessionA })

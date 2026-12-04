@@ -83,7 +83,7 @@ test('a valid old/new pair is accepted with distinct versions, bytes and exact p
   assert.ok(!('manifest' in pair.old), 'raw manifest text must not leak into facts')
 })
 
-test('a same-SemVer pair passes only the trusted native policy', t => {
+test('a same-SemVer pair passes the explicit native and compatibility policies but not default', t => {
   const life = testLifecycle(t)
   const root = life.tempDir('split-upgrade-pair-')
   const oldPath = syntheticTarball(root, 'native-old', manifestOf('0.5.8', TARGET_PIN, { description: 'old' }))
