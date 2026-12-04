@@ -189,6 +189,7 @@ export interface SessionWorkspacePanelHost {
   readonly onRenameSession?: (
     intent: SessionRenameIntent,
     rawTitle: string,
+    liveAdmission?: () => boolean,
   ) => Promise<SessionRenameActionOutcome>
   readonly onRenameAdmission?: (
     target: SessionRenameTarget,
@@ -2046,8 +2047,9 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
     // Reentrant final seat: a busy repaint may have retired/replaced this
     // editor or the painted target. Never dispatch on the old page then.
-    if (this.disposed || this.renamePage !== page || this.focus !== 'rename'
-      || !this.actionTargetAdmitted(page.sessionId, page.returnFocus)) {
+    const liveSeat = (): boolean => !this.disposed && this.renamePage === page
+      && this.focus === 'rename' && this.actionTargetAdmitted(page.sessionId, page.returnFocus)
+    if (!liveSeat()) {
       this.renameSubmitting = false
       this.statusMessage = 'Rename unavailable — view changed'
       this.host.requestRender()
@@ -2055,7 +2057,7 @@ export class SessionWorkspacePanel implements Component {
     }
     let pending: Promise<SessionRenameActionOutcome>
     try {
-      pending = rename(intent, rawTitle)
+      pending = rename(intent, rawTitle, liveSeat)
     } catch (error) {
       this.renameSubmitting = false
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))

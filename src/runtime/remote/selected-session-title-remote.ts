@@ -152,6 +152,7 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
     sessionId: string,
     title: string,
     authority: SelectedSessionTitleAuthority,
+    canDispatch?: () => boolean,
   ): Promise<SelectedSessionTitleOutcome> {
     const original = remoteAuthorityOf(authority, sessionId, 'current')
     if (original === undefined) return { kind: 'stale' }
@@ -176,6 +177,8 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
       } else if (this.deps.archiveEligibility(sessionId) !== 'current') {
         outcome = { kind: 'stale' }
       } else if (!sameGeneration(original.generation, this.deps.generation.getSnapshot())) {
+        outcome = { kind: 'stale' }
+      } else if (canDispatch !== undefined && !canDispatch()) {
         outcome = { kind: 'stale' }
       } else {
         outcome = await this.renameBinding(binding, title)
@@ -254,6 +257,8 @@ export class RemoteSelectedSessionTitle implements SelectedSessionTitlePort {
         } else if (this.deps.archiveEligibility(request.sessionId) !== 'current') {
           outcome = { kind: 'stale' }
         } else if (aborted()) {
+          outcome = { kind: 'stale' }
+        } else if (request.canDispatch !== undefined && !request.canDispatch()) {
           outcome = { kind: 'stale' }
         } else {
           const formatAtDispatch = this.deps.sessions.list.getSnapshot().byId[request.sessionId]?.formatStatus

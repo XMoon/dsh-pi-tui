@@ -258,6 +258,7 @@ export interface SessionBrowserReadOwnerOptions {
   readonly onRenameSession?: (
     intent: SessionRenameIntent,
     rawTitle: string,
+    liveAdmission?: import('./session-archive-action.ts').SessionRenameLiveAdmission,
   ) => Promise<SessionRenameActionOutcome>
   /** The pre-editor backend admission. The read owner adds the accepted
    *  title/roster/Search witness around its editable outcome. */
@@ -361,15 +362,26 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   }
 
   const renameTitleOf = (row: SessionBrowserRow | undefined): SessionBrowserRenameTitle | undefined => {
-    if (row === undefined) return undefined
+    if (row === undefined || row.titleKnown !== true) return undefined
     if (row.title !== undefined && row.title !== '') return { kind: 'known', value: row.title }
-    if (row.titleKnown === true) return { kind: 'empty' }
-    return undefined
+    return { kind: 'empty' }
   }
 
   const sameRenameTitle = (left: SessionBrowserRenameTitle, right: SessionBrowserRenameTitle): boolean =>
     left.kind === right.kind
     && (left.kind === 'empty' || (right.kind === 'known' && left.value === right.value))
+
+  /** The live origin of one admitted editor: the SAME panel/target row and the
+   *  same accepted title/format/archive. This is synchronous and is re-run at
+   *  every final dispatch cut; it is never a new target lookup. */
+  const renameReadLive = (panel: ActiveRead, witness: RenameReadWitness): boolean => {
+    if (witness.panel !== panel || !isActive(panel)) return false
+    const row = renameRowOf(panel, witness.target)
+    if (row === undefined || row.id !== witness.target.sessionId) return false
+    if (row.formatStatus !== witness.formatStatus || row.archive !== witness.archive) return false
+    const title = renameTitleOf(row)
+    return title !== undefined && sameRenameTitle(title, witness.title)
+  }
 
   const snapshotOf = (panel: ActiveRead): SessionBrowserReadSnapshot => ({
     listState: panel.listState,
@@ -1634,16 +1646,23 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
             },
           }),
           ...(options.onRenameSession === undefined ? {} : {
-            onRenameSession: async (intent: SessionRenameIntent, rawTitle: string): Promise<SessionRenameActionOutcome> => {
+            onRenameSession: async (
+              intent: SessionRenameIntent,
+              rawTitle: string,
+              liveSeat?: () => boolean,
+            ): Promise<SessionRenameActionOutcome> => {
               const witness = renameWitnesses.get(intent)
-              if (witness === undefined || witness.panel !== panel || !isActive(panel)) return { kind: 'stale' }
+              if (witness === undefined || !isActive(panel)) return { kind: 'stale' }
+              // The immediate pre-await guard also proves the original roster/
+              // query generation. The LATER live predicate below deliberately
+              // follows the exact target row/title, not an unrelated coalesced
+              // title refresh that happened while the official ready was open.
               if (panel.listRevision !== witness.listRevision || panel.query !== witness.query) return { kind: 'stale' }
-              const row = renameRowOf(panel, witness.target)
-              if (row === undefined || row.id !== witness.target.sessionId) return { kind: 'stale' }
-              if (row.formatStatus !== witness.formatStatus || row.archive !== witness.archive) return { kind: 'stale' }
-              const title = renameTitleOf(row)
-              if (title === undefined || !sameRenameTitle(title, witness.title)) return { kind: 'stale' }
-              const outcome = await options.onRenameSession!(intent, rawTitle)
+              if (!renameReadLive(panel, witness)) return { kind: 'stale' }
+              const liveAdmission = (): boolean =>
+                (liveSeat === undefined || liveSeat()) && renameReadLive(panel, witness)
+              if (!liveAdmission()) return { kind: 'stale' }
+              const outcome = await options.onRenameSession!(intent, rawTitle, liveAdmission)
               if (outcome.kind === 'renamed'
                 || outcome.kind === 'indeterminate'
                 || outcome.kind === 'committed-with-cleanup-issue') {

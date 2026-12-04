@@ -30,6 +30,7 @@ const row = (id: string, overrides: Partial<SessionSummary & { titleKnown?: bool
   createdAt: 10,
   cwd: '/workspace/project',
   live: false,
+  ...(overrides.title !== undefined && overrides.titleKnown === undefined ? { titleKnown: true } : {}),
   ...overrides,
 })
 
@@ -1400,7 +1401,9 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
       if (listCalls === 3) return third.promise
       return [row('session-current', { title: 'old title' }), row('session-other', { title: 'sibling' })]
     },
-    projectionBatch: async rows => new Map(rows.map(entry => [entry.id, { title: entry.title }])),
+    projectionBatch: async rows => new Map(rows.map(entry => [entry.id, {
+      ...(entry.title === undefined ? {} : { title: entry.title, titleKnown: true }),
+    }])),
   })
   const probe = new PresentationProbe()
   let renameCalls = 0
@@ -1501,6 +1504,31 @@ test('Rename admission refuses an unknown title and never creates an editable wi
   })
   assert.deepEqual(admission, { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE })
   assert.equal(admissionCalls, 1, 'the backend admission was consulted before the title gate')
+  assert.equal(renameCalls, 0)
+})
+
+test('a display-only title fallback is visible but never becomes an editable title witness', async (t) => {
+  const read = reader({
+    list: async () => [row('session-display-title', { title: 'cached display title', titleKnown: false })],
+    projectionBatch: async () => new Map(),
+  })
+  const probe = new PresentationProbe()
+  let renameCalls = 0
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => ({ kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }),
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the display fallback is painted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-display-title' && entry.title === 'cached display title') === true)
+  assert.deepEqual(probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-display-title', viewRevision: 1, formatStatus: 'current',
+  }), { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE },
+  'a non-authoritative label is not an edit admission')
   assert.equal(renameCalls, 0)
 })
 

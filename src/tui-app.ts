@@ -29551,11 +29551,14 @@ export class TuiApp {
         },
       }),
       ...(options.onRenameSession === undefined ? {} : {
-        onRenameSession: (target, rawTitle) => {
+        onRenameSession: (target, rawTitle, liveSeat) => {
           if (this.disposed || this.workspaceLease !== record) {
             return Promise.resolve({ kind: 'unavailable', notice: 'Rename unavailable' } as const)
           }
-          return options.onRenameSession!(target, rawTitle)
+          const live = (): boolean => (liveSeat === undefined || liveSeat())
+            && !this.disposed && this.workspaceLease === record
+          if (!live()) return Promise.resolve({ kind: 'stale' } as const)
+          return options.onRenameSession!(target, rawTitle, live)
         },
       }),
       ...(options.onRenameAdmission === undefined ? {} : {

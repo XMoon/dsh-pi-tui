@@ -354,6 +354,7 @@ export interface SessionBrowserPanelRequest {
   readonly onRenameSession?: (
     intent: SessionRenameIntent,
     rawTitle: string,
+    liveAdmission?: () => boolean,
   ) => Promise<SessionRenameActionOutcome>
   /** The pre-editor admission; absent = no Rename entry. */
   readonly onRenameAdmission?: (

@@ -124,10 +124,12 @@ export class DirectSelectedSessionTitle implements SelectedSessionTitlePort {
     sessionId: string,
     title: string,
     authority: SelectedSessionTitleAuthority,
+    canDispatch?: () => boolean,
   ): Promise<SelectedSessionTitleOutcome> {
+    if (canDispatch !== undefined && !canDispatch()) return { kind: 'stale' }
     const original = directAuthorityOf(authority, sessionId, 'current')
     if (original === undefined) return { kind: 'stale' }
-    return this.renameExact(sessionId, title, original)
+    return this.renameExact(sessionId, title, original, canDispatch)
   }
 
   async renameNonCurrent(
@@ -140,13 +142,14 @@ export class DirectSelectedSessionTitle implements SelectedSessionTitlePort {
     // The original exact parked/current pool membership must still be the same
     // object. A same-id re-registration is a replacement, never this intent.
     if (this.deps.borrowedAgentFor(request.sessionId) !== original.agent) return { kind: 'stale' }
-    return this.renameExact(request.sessionId, request.title, original)
+    return this.renameExact(request.sessionId, request.title, original, request.canDispatch)
   }
 
   private async renameExact(
     sessionId: string,
     title: string,
     authority: DirectAuthority,
+    canDispatch?: () => boolean,
   ): Promise<SelectedSessionTitleOutcome> {
     const agent = authority.agent
     // Re-prove the exact object identity and liveness in this synchronous cut.
@@ -164,6 +167,7 @@ export class DirectSelectedSessionTitle implements SelectedSessionTitlePort {
     if (titles === undefined) {
       return { kind: 'unavailable', message: 'Renaming is unavailable: this deployment mounts no session-title service' }
     }
+    if (canDispatch !== undefined && !canDispatch()) return { kind: 'stale' }
     // DISPATCHED: from here on a failure cannot be reported as a proven
     // pre-write refusal (except the official typed invalid-title error).
     try {

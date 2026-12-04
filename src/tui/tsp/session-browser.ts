@@ -1818,8 +1818,11 @@ export class TspSessionBrowser {
     this.change(panel)
     // Reentrant final seat: a repaint may have retired the page/target or
     // replaced this editor. The ORIGINAL intent is never retargeted.
-    if (this.current() !== panel || panel.page !== 'rename' || panel.actionsPage !== page
-      || panel.renameIntent !== intent || selectedSessionRow(panel)?.id !== target.sessionId) {
+    const liveSeat = (): boolean => this.current() === panel
+      && panel.page === 'rename' && panel.actionsPage === page
+      && panel.renameIntent === intent && selectedSessionRow(panel)?.id === target.sessionId
+      && this.canInteract()
+    if (!liveSeat()) {
       panel.renameSubmitting = false
       panel.renameIntent = undefined
       this.closeRename(panel, false)
@@ -1828,7 +1831,7 @@ export class TspSessionBrowser {
     }
     let pending: Promise<SessionRenameActionOutcome>
     try {
-      pending = run(intent, rawTitle)
+      pending = run(intent, rawTitle, liveSeat)
     } catch (error) {
       panel.renameSubmitting = false
       this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')

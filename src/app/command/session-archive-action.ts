@@ -64,6 +64,10 @@ export interface SessionRenameStoredIntent {
   readonly authority: SelectedSessionTitleAuthority
 }
 
+/** A presenter/read-owner's live proof of the ORIGINAL edit gesture. It is
+ *  local to this composition, never crosses into a Host or wire contract. */
+export type SessionRenameLiveAdmission = () => boolean
+
 /** The pre-editor admission of one selected Rename gesture. */
 export type SessionRenameAdmissionOutcome =
   | { readonly kind: 'editable'; readonly intent: SessionRenameIntent }
@@ -160,7 +164,11 @@ export interface SessionArchiveActionDeps {
   readonly admitCurrent?: (sessionId: string) => SelectedSessionTitleAdmission
   /** SB-4B: the CURRENT owner's write closure. It enters the existing
    *  `withWriter(scope)` admission and re-proves the ORIGINAL intent. */
-  readonly currentRename?: (intent: SessionRenameStoredIntent, title: string) => Promise<SelectedSessionTitleOutcome>
+  readonly currentRename?: (
+    intent: SessionRenameStoredIntent,
+    title: string,
+    liveAdmission?: SessionRenameLiveAdmission,
+  ) => Promise<SelectedSessionTitleOutcome>
   readonly diag: Diag
 }
 
@@ -313,7 +321,11 @@ export class SessionArchiveActionOwner {
     return { kind: 'editable', intent }
   }
 
-  async rename(intent: SessionRenameIntent, rawTitle: string): Promise<SessionRenameActionOutcome> {
+  async rename(
+    intent: SessionRenameIntent,
+    rawTitle: string,
+    liveAdmission?: SessionRenameLiveAdmission,
+  ): Promise<SessionRenameActionOutcome> {
     const witness = this.intents.get(intent)
     if (witness === undefined) return { kind: 'stale' }
     const target = witness.target
@@ -336,14 +348,18 @@ export class SessionArchiveActionOwner {
     if (!witness.current && target.formatStatus === undefined) {
       return { kind: 'unavailable', notice: SESSION_RENAME_MIGRATION_NOTICE }
     }
+    // Re-check the live original gesture immediately before entering the one
+    // write admission. The backend repeats this check at its actual sink cut.
+    if (liveAdmission !== undefined && !liveAdmission()) return { kind: 'stale' }
     this.inFlight.add(target.sessionId)
     try {
       const outcome = witness.current
-        ? await currentRename(witness, rawTitle)
+        ? await currentRename(witness, rawTitle, liveAdmission)
         : await selected.renameNonCurrent({
           sessionId: target.sessionId,
           title: rawTitle,
           ...(target.formatStatus === undefined ? {} : { formatStatus: target.formatStatus }),
+          ...(liveAdmission === undefined ? {} : { canDispatch: liveAdmission }),
         }, witness.authority)
       return this.settleRename(outcome)
     } finally {

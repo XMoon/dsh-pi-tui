@@ -103,17 +103,33 @@ export interface ProjectionBatchDeps {
  * inherited cut nor rejects seeded headers; a current-lifecycle block wins and
  * only its absence may consult the predecessor-title hint.
  */
+interface CachedProjectionHint {
+  readonly values?: { readonly title?: string | null; readonly agentPreset?: string | null }
+  /** True only for the CURRENT-lifecycle cache block. A predecessor title is a
+   *  display hint, never authoritative edit admission. */
+  readonly currentLifecycle: boolean
+}
+
 function safeCachedSnapshot(
   cache: SessionProjectionCacheLike | undefined,
   header: SessionHeader,
-): { readonly values?: { readonly title?: string | null; readonly agentPreset?: string | null } } | undefined {
+): CachedProjectionHint | undefined {
   if (cache === undefined) return undefined
   try {
-    return cache.cachedSnapshot(header, ['title', 'agentPreset'])
-      ?? cache.cachedPredecessorTitle?.(header)
+    const current = cache.cachedSnapshot(header, ['title', 'agentPreset'])
+    if (current !== undefined) return { values: current.values, currentLifecycle: true }
+    const predecessor = cache.cachedPredecessorTitle?.(header)
+    return predecessor === undefined ? undefined : { values: predecessor.values, currentLifecycle: false }
   } catch {
     return undefined
   }
+}
+
+/** The official cachedSnapshot view omits keys another read has not
+ *  materialized. Only an OWN `title` cell proves the title outcome; an object
+ *  carrying only another key must remain unknown. */
+function hasTitleCell(values: { readonly title?: string | null } | undefined): boolean {
+  return values !== undefined && Object.prototype.hasOwnProperty.call(values, 'title')
 }
 
 /** The live fast path: title and cached fallback preset from already-materialized
@@ -142,11 +158,11 @@ function liveProjection(
   if (projections !== undefined) {
     try {
       const values = projections.cachedSnapshot(liveSession, ['title', 'agentPreset'])?.values
-      if (values !== undefined) {
-        // The official live projection's absent/null title is a proved
-        // absence; a missing snapshot is still UNKNOWN, never empty.
+      if (hasTitleCell(values)) {
+        // The official live projection's absent/null title cell is a proved
+        // absence; an omitted title key is still UNKNOWN, never empty.
         titleKnown = true
-        if (typeof values.title === 'string') title = values.title
+        if (typeof values!.title === 'string') title = values!.title
       }
       if (preset === undefined && typeof values?.agentPreset === 'string') preset = values.agentPreset
     } catch {
@@ -206,13 +222,16 @@ export async function projectionBatch(
     const cached = header === undefined ? undefined : safeCachedSnapshot(cache, header)
     if (cached === undefined) continue
     const values = cached.values ?? {}
-    // A real cached checkpoint proves the title outcome, including the
-    // official null/absent "no title yet"; a cold cache miss stays unknown.
+    // Only a CURRENT-lifecycle cache block with an own title cell proves the
+    // current title outcome. A predecessor title remains a visible label but
+    // never authorizes an edit prefill; a current block that omitted the title
+    // key remains unknown.
+    const titleAuthoritative = cached.currentLifecycle && hasTitleCell(values)
     const title = typeof values.title === 'string' ? values.title : undefined
     result.set(row.id, {
       ...result.get(row.id),
       ...(title === undefined ? {} : { title }),
-      titleKnown: true,
+      ...(titleAuthoritative ? { titleKnown: true } : {}),
       ...(typeof values.agentPreset === 'string' ? { preset: values.agentPreset } : {}),
     })
   }

@@ -132,8 +132,6 @@ export interface DirectApplicationRuntime {
   readonly queueAgentFor: (sessionId: string) => Agent | undefined
   /** The registered Host Agent for a session id (exact identity comparison). */
   readonly registeredAgentFor: (sessionId: string) => Agent | undefined
-  /** SB-4B: the exact current-or-parked app-owned Agent, never an arbitrary registry lookup. */
-  readonly borrowedAgentFor: (sessionId: string) => Agent | undefined
   /** The shared per-Agent model-selection / image prompt-admission window. */
   readonly withPromptAdmission: <T>(agent: Agent, hasImage: boolean, operation: () => Promise<T>) => Promise<T>
   /** Install the Direct live assistant-stream listener (returns its handle). */
@@ -335,7 +333,6 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
     compose,
     agentFor,
     queueAgentFor,
-    borrowedAgentFor,
     registeredAgentFor: host.registeredAgentFor,
     withPromptAdmission,
     installAssistantStream,

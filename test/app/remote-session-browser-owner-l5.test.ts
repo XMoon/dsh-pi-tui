@@ -346,10 +346,10 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     sessionWorkspaceFacts: facts,
     workspaceArchive,
     onRenameAdmission: target => action.renameAdmission(target),
-    onRenameSession: (intent, rawTitle) => action.rename(intent, rawTitle),
+    onRenameSession: (intent, rawTitle, liveAdmission) => action.rename(intent, rawTitle, liveAdmission),
   })
   t.after(() => owner.dispose())
-  owner.open()
+  const ownerHandle = owner.open()
   await waitFor('the current row is listed', () => presentation.latest()?.rows.some(row => row.id === String(currentSessionId)) === true)
   await waitFor('the cold row is listed', () => presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
   const revision = workspaceArchive.revision()
@@ -481,4 +481,97 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   'the cleanup-issue result keeps its real committed title exactly once')
   assert.equal(client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount,
     currentReferencesBefore, 'the cleanup failure still released the operation reference once')
+
+  // The original edit intent must be re-proved at the ACTUAL dispatch cut, not
+  // only before the async title owner is entered. Hold the real official
+  // binding/ready acquisition for a cold target, retire the original panel
+  // while the binding and Connection generation remain unchanged, then release.
+  // The selected write must do zero official rename and release its ONE
+  // operation reference; a fresh intent afterwards must still succeed.
+  await waitFor('the accepted cold title is painted before the ready-window case', () =>
+    presentation.latest()?.rows.find(row => row.id === String(coldId))?.title === 'cold selected title')
+  const readyAdmission = presentation.requests[0]!.onRenameAdmission!(
+    { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+  )
+  assert.equal(readyAdmission.kind, 'editable', JSON.stringify(readyAdmission))
+  if (readyAdmission.kind !== 'editable') assert.fail('ready-window admission')
+  const generationBeforeReadyWindow = client.connection.generation.getSnapshot()
+  const originalRetainForReady = client.sessions.retain.bind(client.sessions)
+  let signalReadyStart!: () => void
+  const readyStarted = new Promise<void>(resolve => { signalReadyStart = resolve })
+  let releaseReady!: () => void
+  const readyGate = new Promise<void>(resolve => { releaseReady = resolve })
+  let controlledReleaseCalls = 0
+  let controlledRenameCalls = 0
+  client.sessions.retain = ((target, retainOptions) => {
+    const reference = originalRetainForReady(target, retainOptions)
+    if (String(target) !== String(coldId)) return reference
+    const binding = reference.binding
+    const originalRename = binding.session.rename.bind(binding.session)
+    ;(binding.session as { rename: typeof binding.session.rename }).rename = (async (...args) => {
+      controlledRenameCalls += 1
+      return originalRename(...args)
+    }) as typeof binding.session.rename
+    const originalRelease = reference.release.bind(reference)
+    ;(reference as { release: () => void }).release = () => {
+      controlledReleaseCalls += 1
+      originalRelease()
+    }
+    const originalReady = reference.ready
+    signalReadyStart()
+    return {
+      ...reference,
+      ready: (async () => { await readyGate; return originalReady })(),
+    } as unknown as typeof reference
+  }) as typeof client.sessions.retain
+  let readyOutcome: { readonly kind: string } | undefined
+  try {
+    const readyPromise = presentation.requests[0]!.onRenameSession!(readyAdmission.intent, 'must not write')
+    await readyStarted
+    ownerHandle.close()
+    releaseReady()
+    readyOutcome = await readyPromise
+    assert.deepEqual(readyOutcome, { kind: 'stale' })
+  } finally {
+    client.sessions.retain = originalRetainForReady
+  }
+  assert.equal(controlledRenameCalls, 0, 'the closed original panel reaches no official rename')
+  assert.equal(controlledReleaseCalls, 1, 'the held acquisition releases its one reference once')
+  assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 0,
+    'the ready-window stale leaves no operation reference')
+  assert.equal(client.connection.generation.getSnapshot(), generationBeforeReadyWindow,
+    'the ready-window stale is not a generation change')
+  const readyCold = host.ctx.sessions.get(coldId)
+  assert.ok(readyCold, 'the cold Session remains persisted after the stale')
+  await host.ctx.sessions.flush(readyCold)
+  const afterReadyStale = await persistence.open(coldId as never, 'read')
+  let afterReadyStaleEvents: readonly { type: string; data?: unknown }[] = []
+  try { afterReadyStaleEvents = (await afterReadyStale.read()).events } finally { await afterReadyStale.close() }
+  assert.equal(afterReadyStaleEvents.filter(event => event.type === 'session/title').length,
+    coldTitles.filter(event => event.type === 'session/title').length,
+    'a pre-dispatch ready-window stale appends no title event')
+
+  // A fresh admission after the stale must still write through the same
+  // production read owner -> action owner -> official sink.
+  owner.open()
+  await waitFor('the reopened panel lists the cold target', () =>
+    presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
+  const freshReadyAdmission = presentation.requests.at(-1)!.onRenameAdmission!(
+    { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+  )
+  assert.equal(freshReadyAdmission.kind, 'editable', JSON.stringify(freshReadyAdmission))
+  if (freshReadyAdmission.kind !== 'editable') assert.fail('fresh ready admission')
+  const freshReadyOutcome = await presentation.requests.at(-1)!.onRenameSession!(
+    freshReadyAdmission.intent, 'ready window recovered',
+  )
+  assert.deepEqual(freshReadyOutcome, { kind: 'renamed', title: 'ready window recovered', notice: 'Session renamed' })
+  const freshCold = host.ctx.sessions.get(coldId)
+  assert.ok(freshCold, 'the cold Session remains persisted after the fresh write')
+  await host.ctx.sessions.flush(freshCold)
+  const afterFresh = await persistence.open(coldId as never, 'read')
+  let afterFreshEvents: readonly { type: string; data?: unknown }[] = []
+  try { afterFreshEvents = (await afterFresh.read()).events } finally { await afterFresh.close() }
+  assert.equal(afterFreshEvents.filter(event => event.type === 'session/title').length,
+    coldTitles.filter(event => event.type === 'session/title').length + 1,
+    'a fresh admitted intent appends exactly one durable title')
 })

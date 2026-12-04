@@ -24,6 +24,10 @@ export interface SelectedSessionTitleRequest {
   readonly formatStatus?: SelectedSessionTitleFormat
   /** Local cancellation of the pre-dispatch admission (never a Host cancel). */
   readonly signal?: AbortSignal
+  /** The presenter/read-owner's live proof of the ORIGINAL edit intent. The
+   *  backend calls it synchronously at the final pre-dispatch cut, after any
+   *  asynchronous binding/ready work. False means zero write. */
+  readonly canDispatch?: () => boolean
 }
 
 /**
@@ -90,6 +94,7 @@ export interface SelectedSessionTitlePort {
     sessionId: string,
     title: string,
     authority: SelectedSessionTitleAuthority,
+    canDispatch?: () => boolean,
   ): Promise<SelectedSessionTitleOutcome>
 
   /** A non-current selected target. The backend re-proves the ORIGINAL

@@ -109,3 +109,17 @@ test('Direct typed title-invalid is a refusal; another post-dispatch throw is in
   assert.deepEqual(absent.admitCurrent('a'),
     { kind: 'unavailable', message: 'Renaming is unavailable: this deployment mounts no session-title service' })
 })
+
+test('Direct refuses at the final cut when the live edit admission is gone', async () => {
+  const a: Agent = { session: { id: 'a' } }
+  const b: Agent = { session: { id: 'b' } }
+  const h = harness({ agents: new Map([['a', a], ['b', b]]) })
+  const currentAuthority = editable(h.adapter.admitCurrent('a')).authority
+  assert.deepEqual(await h.adapter.renameCurrent('a', 'must not write', currentAuthority, () => false),
+    { kind: 'stale' })
+  const parkedAdmission = editable(h.adapter.admitNonCurrent({ sessionId: 'b', formatStatus: 'current' }))
+  assert.deepEqual(await h.adapter.renameNonCurrent({
+    sessionId: 'b', title: 'must not write', formatStatus: 'current', canDispatch: () => false,
+  }, parkedAdmission.authority), { kind: 'stale' })
+  assert.deepEqual(h.calls, [], 'a lost live seat reaches no official title sink')
+})

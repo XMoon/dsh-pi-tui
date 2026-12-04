@@ -164,12 +164,16 @@ const detailTextRuns = (pane: TspPane): string[] => layerNodes(pane, BROWSER)
     return String(node.p.text ?? '')
   })
   .filter((text) => text !== '')
-const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
+type TestRow = SessionSummary & { readonly titleKnown?: boolean }
+const row = (id: string, overrides: Partial<TestRow> = {}): TestRow => ({
   id,
   updatedAt: 100,
   createdAt: 10,
   cwd: '/workspace/project',
   live: false,
+  // A fixture title is an explicit known title unless the case marks it
+  // unknown; production rows receive the same fact from projectionBatch.
+  ...(overrides.title !== undefined && overrides.titleKnown === undefined ? { titleKnown: true } : {}),
   ...overrides,
 })
 
@@ -3657,6 +3661,63 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
     'the row title is not optimistically rewritten; the authoritative refresh owns it')
 })
 
+test('a modal seat taken during the Rename busy repaint suppresses the TSP Save', async (t) => {
+  let mountedResult: Awaited<ReturnType<typeof mounted>> | undefined
+  let liveSeatAtDispatch: boolean | undefined
+  let approval: Promise<unknown> | undefined
+  const calls: string[] = []
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const, items: [
+          { workspaceId: 'ws-seat', path: '/srv/seat', title: 'Seat', sessionIds: ['session-current', 'session-seat'] },
+        ] }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const m = await mounted(t, reader({
+    list: async () => [
+      row('session-current', { live: true, title: 'Current', formatStatus: 'current' }),
+      row('session-seat', { title: 'Seat title', formatStatus: 'current' }),
+    ],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onRenameSession: async (_intent, title, liveSeat) => {
+      approval = mountedResult!.renderer.interaction.showApprovalPrompt({ toolName: 'bash' }, true)
+      liveSeatAtDispatch = liveSeat?.()
+      calls.push(title)
+      return liveSeatAtDispatch === true
+        ? { kind: 'renamed', title, notice: 'Session renamed' }
+        : { kind: 'stale' }
+    },
+    onRenameAdmission: () => ({ kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }),
+  })
+  mountedResult = m
+  const { pane } = m
+  await waitUntil('the Rename row is listed', () => items(pane).some(item => item.id === 'session:session-seat'))
+  sendSelect(pane, 'session:session-seat', picker(pane)!.id)
+  await waitUntil('the Rename row is selected', () => props(pane).selected === 'session:session-seat')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Rename session [R]')
+  await waitUntil('the Rename editor opens', () => String(props(pane).title) === 'Rename session')
+  await pane.input.type(' updated')
+  await waitUntil('the raw Rename edit is painted', () => props(pane).query === 'Seat title updated')
+  pane.key('\r')
+  await waitUntil('the modal takes the seat during the busy repaint', () => approval !== undefined)
+  await waitUntil('the modal overlay is painted', () => layerNodes(pane, 'modal-').some(node => node.k === 'overlay'))
+  assert.equal(liveSeatAtDispatch, false, 'the TSP live seat is already gone at the callback cut')
+  pane.key('y')
+  await approval
+  await waitUntil('the Browser returns after the modal', () => picker(pane) !== undefined)
+  assert.deepEqual(calls, ['Seat title updated'], 'the raw Save reached the callback once')
+  assert.equal(String(items(pane).find(item => item.id === 'session:session-seat')?.label), 'Seat title',
+    'the suppressed Save never optimistically rewrites the row')
+})
 test('the native Rename entry on a cold target stays an Open-required notice with no editor', async (t) => {
   let dispatched = 0
   const facts: SessionWorkspaceFactsPort = {
