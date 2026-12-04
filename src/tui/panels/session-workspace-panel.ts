@@ -906,6 +906,29 @@ export class SessionWorkspacePanel implements Component {
         : this.view().listIds.includes(page.sessionId)
       return listed ? { sessionId: page.sessionId, origin: page.origin } : undefined
     }
+    if (this.focus === 'actions') {
+      const page = this.actionsPage
+      if (page === undefined || page.busy || this.lastPaintedActionItems.length === 0) return undefined
+      if (!this.actionTargetAdmitted(page.sessionId, page.returnFocus)) return undefined
+      const workspace = this.snapshot.workspace
+      if (workspace !== undefined && workspace.baselineProven && workspace.revision !== page.viewRevision) return undefined
+      const fact = this.frameView().rowsById.get(page.sessionId)
+      if (fact === undefined || fact.archive !== page.archive || fact.pin !== page.pin) return undefined
+      return {
+        sessionId: page.sessionId,
+        origin: page.returnFocus === 'search-results' ? 'search' : 'browse',
+      }
+    }
+    if (this.focus === 'rename') {
+      const page = this.renamePage
+      if (page === undefined || !this.actionTargetAdmitted(page.sessionId, page.returnFocus)) return undefined
+      const workspace = this.snapshot.workspace
+      if (workspace !== undefined && workspace.baselineProven && workspace.revision !== page.viewRevision) return undefined
+      return {
+        sessionId: page.sessionId,
+        origin: page.returnFocus === 'search-results' ? 'search' : 'browse',
+      }
+    }
     if (this.searchMode) {
       const selected = this.selectedSearchSessionId
       return selected !== undefined && this.lastPaintedResultIds.includes(selected)

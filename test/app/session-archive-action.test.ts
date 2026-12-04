@@ -619,17 +619,19 @@ test('rename routes the current target through the existing writer closure and a
   const currentAdmission = h.owner.renameAdmission({ sessionId: CURRENT, viewRevision: revision })
   assert.equal(currentAdmission.kind, 'editable')
   if (currentAdmission.kind !== 'editable') assert.fail('current admission')
-  const current = await h.owner.rename(currentAdmission.intent, '  current title ')
+  const current = await h.owner.rename(currentAdmission.intent, '  current title ', undefined, { kind: 'empty' })
   assert.deepEqual(current, { kind: 'renamed', title: '  current title ', notice: SESSION_RENAMED_NOTICE })
   const siblingAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision, formatStatus: 'current' })
   assert.equal(siblingAdmission.kind, 'editable')
   if (siblingAdmission.kind !== 'editable') assert.fail('sibling admission')
-  const sibling = await h.owner.rename(siblingAdmission.intent, 'sibling title')
+  const sibling = await h.owner.rename(siblingAdmission.intent, 'sibling title', undefined, { kind: 'empty' })
   assert.deepEqual(sibling, { kind: 'renamed', title: 'sibling title', notice: SESSION_RENAMED_NOTICE })
   assert.deepEqual(calls, [
     { op: 'current', sessionId: CURRENT, title: '  current title ' },
     { op: 'selected', sessionId: TARGET, title: 'sibling title' },
   ], 'the current closure and the non-current selected operation are distinct and dispatch once each')
+  assert.deepEqual(await h.owner.rename(siblingAdmission.intent, 'no exact witness'), { kind: 'stale' })
+  assert.equal(calls.length, 2, 'no selected sink is reached without the exact original title witness')
 })
 
 test('rename refuses a migration-required or unknown non-current format before any acquisition', async () => {
@@ -678,15 +680,15 @@ test('rename maps stale, busy, open-required, indeterminate and cleanup-issue ou
   assert.equal(staleAdmission.kind, 'editable')
   if (staleAdmission.kind !== 'editable') assert.fail('stale admission')
   await h.publish([])
-  assert.deepEqual(await h.owner.rename(staleAdmission.intent, 'stale'), { kind: 'stale' })
+  assert.deepEqual(await h.owner.rename(staleAdmission.intent, 'stale', undefined, { kind: 'empty' }), { kind: 'stale' })
 
   const firstAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: h.revision(), formatStatus: 'current' })
   const secondAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: h.revision(), formatStatus: 'current' })
   assert.equal(firstAdmission.kind, 'editable')
   assert.equal(secondAdmission.kind, 'editable')
   if (firstAdmission.kind !== 'editable' || secondAdmission.kind !== 'editable') assert.fail('busy admissions')
-  const first = h.owner.rename(firstAdmission.intent, 'one')
-  assert.deepEqual(await h.owner.rename(secondAdmission.intent, 'two'),
+  const first = h.owner.rename(firstAdmission.intent, 'one', undefined, { kind: 'empty' })
+  assert.deepEqual(await h.owner.rename(secondAdmission.intent, 'two', undefined, { kind: 'empty' }),
     { kind: 'busy', notice: SESSION_RENAME_BUSY_NOTICE })
   release!({ kind: 'committed', title: 'one' })
   assert.equal((await first).kind, 'renamed')
@@ -699,7 +701,7 @@ test('rename maps stale, busy, open-required, indeterminate and cleanup-issue ou
     const admission = h.owner.renameAdmission({ sessionId, viewRevision: h.revision(), formatStatus: 'current' })
     assert.equal(admission.kind, 'editable')
     if (admission.kind !== 'editable') assert.fail(`${sessionId} admission`)
-    assert.deepEqual(await h.owner.rename(admission.intent, 'outcome'), expected)
+    assert.deepEqual(await h.owner.rename(admission.intent, 'outcome', undefined, { kind: 'empty' }), expected)
   }
 })
 

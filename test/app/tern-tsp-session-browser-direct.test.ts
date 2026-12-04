@@ -780,9 +780,13 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     assert.ok(entry, JSON.stringify((props(fixture.pane).items as Array<{ id?: string }>).map(item => item.id)))
     sendSelect(fixture.pane, String(entry!.id), pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the current Session row is selected', () => props(fixture.pane).selected === `session:${currentId}`)
-    // The existing 150ms selected-Inspector debounce; bounded observation
-    // window for the real asynchronous exact cut, not a blind sleep.
-    await new Promise<void>(resolve => setTimeout(resolve, 350))
+    await waitFor('the exact Inspector cut is painted in the current frame', () => {
+      const preview = wireNodes(fixture.pane)
+        .filter(node => node.id.includes('session-browser-preview'))
+        .map(node => typeof node.p.text === 'string' ? node.p.text : JSON.stringify(node.p))
+        .join(' ')
+      return !preview.includes('Loading statistics') && preview.includes('Model & Context')
+    })
     fixture.pane.key('\x1bOR')
     await waitFor('the production Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
     assert.ok((props(fixture.pane).items as Array<{ label?: string }>).some(item => item.label === 'Rename session [R]'),
@@ -803,6 +807,77 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     const titles = events.filter(event => event.type === 'session/title'
       && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
     assert.equal((titles.at(-1)?.data as { title?: string } | undefined)?.title, 'Production seed updated')
+
+    // An exact title change AFTER editor admission but from outside the editor
+    // must be re-proved at the actual sink; the earlier accepted cut may be
+    // cleared/refreshing by its own source invalidation.
+    titleService.rename(agents.get(currentId)!.session, 'External changed before edit')
+    await sessions.flush(agents.get(currentId)!.session)
+    if (pickerNode(fixture.pane, BROWSER) === undefined) await submitCommand(fixture.pane, '/sessions')
+    await waitFor('the Browser reopens for the exact-title change', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    sendSelect(fixture.pane, `session:${currentId}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the exact-title row is selected', () => props(fixture.pane).selected === `session:${currentId}`)
+    await waitFor('the exact title is painted before the stale edit', () => {
+      const preview = wireNodes(fixture.pane)
+        .filter(node => node.id.includes('session-browser-preview'))
+        .map(node => typeof node.p.text === 'string' ? node.p.text : JSON.stringify(node.p))
+        .join(' ')
+      return !preview.includes('Loading statistics') && preview.includes('Model & Context')
+        && preview.includes('External changed before edit')
+    })
+    fixture.pane.key('\x1bOR')
+    await waitFor('the stale-edit Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
+    sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the stale-edit Rename action is highlighted', () => props(fixture.pane).selected === 'action:rename')
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the stale-edit editor opens on the old exact title', () => String(props(fixture.pane).title) === 'Rename session'
+      && props(fixture.pane).query === 'External changed before edit')
+    titleService.rename(agents.get(currentId)!.session, 'External changed while editing')
+    await sessions.flush(agents.get(currentId)!.session)
+    await fixture.pane.input.type(' must not write')
+    await waitFor('the stale raw edit paints', () => props(fixture.pane).query === 'External changed before edit must not write')
+    fixture.pane.input.type('\r')
+    await waitFor('the stale exact-title Save leaves the editor', () => String(props(fixture.pane).title) !== 'Rename session')
+    await sessions.flush(agents.get(currentId)!.session)
+    const staleHandle = await persistence.open(currentId as never, 'read')
+    let staleEvents: readonly { type: string; data?: unknown }[] = []
+    try { staleEvents = (await staleHandle.read()).events } finally { await staleHandle.close() }
+    const staleTitles = staleEvents.filter(event => event.type === 'session/title'
+      && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+    assert.equal((staleTitles.at(-1)?.data as { title?: string } | undefined)?.title, 'External changed while editing',
+      'the stale editor write reaches no official title sink')
+    assert.ok(!staleTitles.some(event => (event.data as { title?: string }).title === 'External changed before edit must not write'))
+
+    // A fresh exact admission after the stale still writes normally.
+    if (pickerNode(fixture.pane, BROWSER) === undefined) await submitCommand(fixture.pane, '/sessions')
+    await waitFor('the Browser reopens after the stale', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    sendSelect(fixture.pane, `session:${currentId}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the fresh row is selected', () => props(fixture.pane).selected === `session:${currentId}`)
+    await waitFor('the fresh exact title is painted', () => {
+      const preview = wireNodes(fixture.pane)
+        .filter(node => node.id.includes('session-browser-preview'))
+        .map(node => typeof node.p.text === 'string' ? node.p.text : JSON.stringify(node.p))
+        .join(' ')
+      return !preview.includes('Loading statistics') && preview.includes('Model & Context')
+        && preview.includes('External changed while editing')
+    })
+    fixture.pane.key('\x1bOR')
+    await waitFor('the fresh Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
+    sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the fresh Rename action is highlighted', () => props(fixture.pane).selected === 'action:rename')
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the fresh editor opens', () => String(props(fixture.pane).title) === 'Rename session')
+    assert.equal(props(fixture.pane).query, 'External changed while editing')
+    await fixture.pane.input.type(' recovered')
+    await fixture.pane.input.type('\r')
+    await waitFor('the fresh editor closes', () => String(props(fixture.pane).title) !== 'Rename session')
+    await sessions.flush(agents.get(currentId)!.session)
+    const freshHandle = await persistence.open(currentId as never, 'read')
+    let freshEvents: readonly { type: string; data?: unknown }[] = []
+    try { freshEvents = (await freshHandle.read()).events } finally { await freshHandle.close() }
+    const freshTitles = freshEvents.filter(event => event.type === 'session/title'
+      && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+    assert.equal((freshTitles.at(-1)?.data as { title?: string } | undefined)?.title, 'External changed while editing recovered')
   } finally {
     diag.dispose()
     // bounded teardown window owned by the real Direct fixture

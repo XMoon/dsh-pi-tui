@@ -498,8 +498,8 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         onUnpinSession: (sessionId: string, viewRevision: number) =>
           runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
         ...(!runner.sessionArchiveAction!.renameAvailable ? {} : {
-          onRenameSession: (target, rawTitle, liveAdmission) =>
-            runner.sessionArchiveAction!.rename(target, rawTitle, liveAdmission),
+          onRenameSession: (target, rawTitle, liveAdmission, exactTitle, signal) =>
+            runner.sessionArchiveAction!.rename(target, rawTitle, liveAdmission, exactTitle, signal),
           onRenameAdmission: target => runner.sessionArchiveAction!.renameAdmission(target),
         }),
       }),

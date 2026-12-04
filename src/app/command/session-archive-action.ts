@@ -355,10 +355,11 @@ export class SessionArchiveActionOwner {
     // Re-check the live original gesture immediately before entering the one
     // write admission. The backend repeats this check at its actual sink cut.
     if (liveAdmission !== undefined && !liveAdmission()) return { kind: 'stale' }
+    // The selected route has no write without the original exact title proof;
+    // a missing witness is a fail-closed stale, not an unverified success.
+    if (exactTitle === undefined) return { kind: 'stale' }
     this.inFlight.add(target.sessionId)
-    const expectedTitle = exactTitle === undefined
-      ? undefined
-      : exactTitle.kind === 'empty' ? null : exactTitle.value
+    const expectedTitle = exactTitle.kind === 'empty' ? null : exactTitle.value
     try {
       const outcome = witness.current
         ? await currentRename(witness, rawTitle, liveAdmission, expectedTitle, signal)

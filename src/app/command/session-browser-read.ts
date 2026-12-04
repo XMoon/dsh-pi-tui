@@ -363,11 +363,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     return roster ?? search
   }
 
-  const renameTitleOf = (row: SessionBrowserRow | undefined): SessionBrowserRenameTitle | undefined => {
-    if (row === undefined || row.titleKnown !== true) return undefined
-    if (row.title !== undefined && row.title !== '') return { kind: 'known', value: row.title }
-    return { kind: 'empty' }
-  }
 
   /** The selected EXACT cut is the only edit-authority source. A list row,
    *  cache, predecessor hint or Inspector display label is not enough: the one
