@@ -20,11 +20,13 @@ import { expect, test } from 'vitest'
 import { createSplitProcessScene } from '../../../support/split-process-fixture.ts'
 import {
   fileMode,
+  parseStatusFields,
+  requireStatusFields,
+} from '../../../support/split-native-process-qualification.ts'
+import {
   kernelBirth,
   kernelState,
   observeUnitState,
-  parseStatusFields,
-  requireStatusFields,
   requireSystemdEnvironment,
   systemctlUser,
   unitFilePath,

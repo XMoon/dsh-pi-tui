@@ -18,9 +18,9 @@ import { expect, test } from 'vitest'
 
 import { readWorkProof, waitForWorkProofEvent } from '../../../support/split-work-proof.ts'
 import { createSplitProcessScene } from '../../../support/split-process-fixture.ts'
+import { requireStatusFields } from '../../../support/split-native-process-qualification.ts'
 import {
   kernelBirth,
-  requireStatusFields,
   requireSystemdEnvironment,
   waitForKernelTerminal,
   waitForUnitState,

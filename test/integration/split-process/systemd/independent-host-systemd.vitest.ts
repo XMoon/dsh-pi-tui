@@ -19,9 +19,11 @@ import { expect, test } from 'vitest'
 
 import { createSplitProcessScene, type PublicDaemonLaunch } from '../../../support/split-process-fixture.ts'
 import {
-  kernelState,
   parseStatusFields,
   requireStatusFields,
+} from '../../../support/split-native-process-qualification.ts'
+import {
+  kernelState,
   requireSystemdEnvironment,
   systemctlUser,
   unitFilePath,

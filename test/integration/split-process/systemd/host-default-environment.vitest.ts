@@ -13,35 +13,34 @@
  * its existing owner.
  */
 
-import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
 
 import { readWorkProof, waitForWorkProof } from '../../../support/split-work-proof.ts'
 import {
   createSplitProcessScene,
-  type ProcessNativeWorkloadFacts,
   type PublicDaemonLaunch,
-  type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 import {
+  assertProbeOutput,
+  assertRawShellControl,
   fileMode,
   findExactToolResult,
-  kernelBirth,
-  kernelState,
-  messageText,
   parseStatusFields,
-  renderSystemdEnvironment,
   requireStatusFields,
-  requireSystemdEnvironment,
-  systemctlUser,
+  runForegroundProbe,
   toolResultText,
   waitForExactTurn,
+} from '../../../support/split-native-process-qualification.ts'
+import {
+  kernelBirth,
+  kernelState,
+  renderSystemdEnvironment,
+  requireSystemdEnvironment,
+  systemctlUser,
   waitForKernelTerminal,
-  waitForPaintedText,
   waitForUnitState,
 } from './qualification.ts'
 
@@ -344,87 +343,6 @@ test(TEST_TITLE, async () => {
     }
   }
 }, TEST_TIMEOUT_MS)
-
-/** The fixed foreground probe on a real public surface with a fresh Session. */
-async function runForegroundProbe(
-  scene: SplitProcessScene,
-  launch: PublicDaemonLaunch,
-  facts: ProcessNativeWorkloadFacts,
-  label: string,
-): Promise<{ sessionId: string; events: Array<Record<string, any>>; text: string }> {
-  const seed = `pr1-seed-${facts.nonce!}-${label}`
-  await launch.submit(seed)
-  // A public launcher activates its Session eagerly at startup, so the correct
-  // identity is the Session that received THIS seed, not a Session-count delta.
-  const sessionId = await resolveSeedSession(scene, seed, `${label} activated Session`)
-  await waitForExactTurn(scene, sessionId, seed, `${label} seed settlement`)
-  await launch.submit('/yolo')
-  await waitForPaintedText(launch, '[yolo]', `${label} full-access footer`)
-  const prompt = `pr1-foreground-probe ${label}-${facts.nonce!}`
-  await launch.submit(prompt)
-  const turn = await waitForExactTurn(scene, sessionId, prompt, `${label} foreground settlement`)
-  const result = findExactToolResult(turn.events, `pr1-foreground-${sessionId}`)
-  expect((result.data as Record<string, any>)?.message?.isError, `${label}: the bash tool result is an error`).not.toBe(true)
-  return { sessionId, events: turn.events as Array<Record<string, any>>, text: toolResultText(result) }
-}
-
-/** Resolve the ONE real Session that persisted this exact seed prompt. */
-async function resolveSeedSession(scene: SplitProcessScene, seed: string, label: string, timeoutMs = 180_000): Promise<string> {
-  const started = Date.now()
-  for (;;) {
-    const matches = (await scene.sessionIds()).filter(sessionId => (scene.sessionEvents(sessionId) ?? [])
-      .some(event => event.type === 'user/message' && messageText(event).includes(seed)))
-    if (matches.length === 1) return matches[0]!
-    if (matches.length > 1) throw new Error(`${label}: the seed prompt reached ${String(matches.length)} Sessions`)
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the seed prompt was not persisted within ${String(timeoutMs)}ms`)
-    }
-    await sleep(100)
-  }
-}
-
-/** The real raw shell must execute only the explicit directory, with no Host. */
-function assertRawShellControl(facts: ProcessNativeWorkloadFacts, env: Record<string, string>, label: string): void {
-  const result = spawnSync('/bin/sh', ['-c', facts.rawShellControl!], {
-    cwd: facts.hostHome!,
-    env,
-    encoding: 'utf8',
-    timeout: 30_000,
-  })
-  expect(result.error, `${label}: the raw-shell control could not run`).toBeUndefined()
-  expect(result.status, `${label}: the raw-shell control exited ${String(result.status)}: ${String(result.stderr).slice(-800)}`).toBe(0)
-  const text = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
-  expect(text, `${label}: the raw shell could not execute the explicit program`).toContain(facts.markers!.explicitShadow!)
-  expect(text, `${label}: the raw shell executed the default same-name program`).not.toContain('DEFAULT_SHADOWED')
-  expect(text, `${label}: a default/shims program was discoverable before the Host started`).not.toContain('PR1_RAW_PRESENT=')
-  for (const key of ['user', 'mise', 'cargo', 'pnpm', 'clientOnly'] as const) {
-    expect(text, `${label}: the raw shell did not report ${facts.probeCommands![key]} absent`)
-      .toContain(`PR1_ABSENT=${facts.probeCommands![key]}`)
-  }
-  expect(text, `${label}: the raw shell unexpectedly carried the managed DSH shell environment`).toContain('PR1_RAW_SHELL=unset')
-}
-
-/** The official foreground tool output contract for one Host environment. */
-function assertProbeOutput(
-  text: string,
-  facts: ProcessNativeWorkloadFacts,
-  options: { augmented: boolean; label: string },
-): void {
-  expect(text, `${options.label}: the explicit same-name program did not win`).toContain(facts.markers!.explicitShadow!)
-  expect(text, `${options.label}: the default same-name program executed`).not.toContain('DEFAULT_SHADOWED')
-  expect(text, `${options.label}: the official DSH managed shell marker is missing`).toContain('PR1_SHELL=1')
-  expect(text, `${options.label}: the sensitive test variable was not scrubbed`).toContain('PR1_SECRET=unset')
-  expect(text, `${options.label}: a Client-only program was visible to the Host shell`).toContain('PR1_ABSENT=dsh-pr1-client-only-probe')
-  for (const key of ['user', 'mise', 'cargo', 'pnpm'] as const) {
-    if (options.augmented) {
-      expect(text, `${options.label}: the augmented ${key} probe did not resolve`).toContain(facts.markers![key]!)
-    } else {
-      expect(text, `${options.label}: the ${key} probe resolved without augmentation`)
-        .toContain(`PR1_ABSENT=${facts.probeCommands![key]}`)
-    }
-  }
-  expect(text, `${options.label}: the synthetic sensitive value leaked into the tool output`).not.toContain(facts.sentinel!)
-}
 
 function processEnvironment(pid: number): string[] {
   return readFileSync(`/proc/${String(pid)}/environ`, 'utf8').split('\0')

@@ -161,6 +161,12 @@ const PROCESS_CASE_TARGETS = new Map([
     title: 'starts and recovers an installed systemd Host through the public daemon entry',
     project: 'split-process-systemd',
   }],
+  ['launchd-managed-client', {
+    at: 'managed-host-client-attached',
+    file: 'test/integration/split-process/launchd/managed-host-lifecycle.vitest.ts',
+    title: 'starts an installed LaunchAgent through the public daemon entry and preserves Host lifetime',
+    project: 'split-process-launchd',
+  }],
 ])
 const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs'
 const PROCESS_TARGET_FILE = 'test/integration/split-process/business/host-file-completion.vitest.ts'
@@ -963,8 +969,11 @@ function checkProcessReceiptResources(receipt, kernel, options = {}) {
  */
 /**
  * The managed-Host Worker-loss terminal proof. The native cleanup must have
- * removed the run-owned unit through the official path, the manager must no
- * longer load it, and every recorded managed Host generation must be terminal.
+ * removed the run-owned service definition through the official path, the
+ * manager must no longer load it, and every recorded managed Host generation
+ * must be terminal. The platform branch uses the REAL native manager query —
+ * `default.target.wants` on systemd, `launchctl print` exit 113 on launchd —
+ * instead of assuming one platform's cleanup shape.
  */
 function verifyManagedHostProbeTerminal(receipt, kernel) {
   const native = receipt.native
@@ -975,7 +984,7 @@ function verifyManagedHostProbeTerminal(receipt, kernel) {
     fail(`managed-host-client-attached: the native lifecycle is ${String(native.lifecycle)}`)
   }
   if (native.observed?.state !== 'removed' || native.observed?.file !== 'absent') {
-    fail(`managed-host-client-attached: the run-owned unit was not observed removed (${String(native.observed?.state)})`)
+    fail(`managed-host-client-attached: the run-owned service was not observed removed (${String(native.observed?.state)})`)
   }
   if (native.cleanup?.attempted !== true) fail('managed-host-client-attached: the native cleanup was not attempted')
   if (native.cleanup?.reason !== undefined) {
@@ -983,16 +992,44 @@ function verifyManagedHostProbeTerminal(receipt, kernel) {
   }
   const reservation = native.reservation
   if (reservation === null || typeof reservation !== 'object' || typeof reservation.unitPath !== 'string') {
-    fail('managed-host-client-attached: the terminal record carries no run-owned unit path')
+    fail('managed-host-client-attached: the terminal record carries no run-owned service path')
   }
-  exactPathAbsent(reservation.unitPath, 'managed-host-client-attached: the run-owned unit after cleanup')
-  const wantsLink = join(dirname(reservation.unitPath), 'default.target.wants', String(reservation.unitName))
-  exactPathAbsent(wantsLink, 'managed-host-client-attached: the run-owned enablement registration after cleanup')
+  if (reservation.manager === 'launchd') {
+    if (process.platform !== 'darwin') {
+      fail('managed-host-client-attached: a launchd reservation was recorded on another platform')
+    }
+    if (!Number.isInteger(reservation.uid) || typeof reservation.unitName !== 'string') {
+      fail('managed-host-client-attached: the launchd reservation carries no real uid/label')
+    }
+    exactPathAbsent(reservation.unitPath, 'managed-host-client-attached: the run-owned plist after cleanup')
+    const status = launchctlPrintExitStatus(reservation.uid, reservation.unitName)
+    if (status !== 113) {
+      fail(`managed-host-client-attached: the run-owned launchd job print exited ${String(status)}, not 113`)
+    }
+  } else {
+    exactPathAbsent(reservation.unitPath, 'managed-host-client-attached: the run-owned unit after cleanup')
+    const wantsLink = join(dirname(reservation.unitPath), 'default.target.wants', String(reservation.unitName))
+    exactPathAbsent(wantsLink, 'managed-host-client-attached: the run-owned enablement registration after cleanup')
+  }
   for (const identity of native.hostIdentities ?? []) {
     const state = identityLiveness(kernel, identity.pid, identity.kernelIdentity)
     if (state !== 'gone' && state !== 'foreign') {
       fail(`managed-host-client-attached: managed Host PID ${String(identity.pid)} is ${state}`)
     }
+  }
+}
+
+/** The real launchd query exit status for one verified label. */
+function launchctlPrintExitStatus(uid, label) {
+  try {
+    execFileSync('/bin/launchctl', ['print', `gui/${String(uid)}/${String(label)}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 10_000,
+    })
+    return 0
+  } catch (error) {
+    return typeof error?.status === 'number' ? error.status : null
   }
 }
 

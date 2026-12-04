@@ -25,12 +25,14 @@ import { expect, test } from 'vitest'
 import { createSplitProcessScene, type PublicDaemonLaunch } from '../../../support/split-process-fixture.ts'
 import {
   fileMode,
+  parseStatusFields,
+  requireStatusFields,
+  waitForManagedAuthentication,
+} from '../../../support/split-native-process-qualification.ts'
+import {
   kernelBirth,
   kernelState,
   observeUnitState,
-  waitForManagedAuthentication,
-  parseStatusFields,
-  requireStatusFields,
   requireSystemdEnvironment,
   systemctlUser,
   unitFilePath,

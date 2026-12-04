@@ -1131,6 +1131,60 @@ test('the bounded logs verb receives the fixed line bound and no caller argv', a
   assert.deepEqual(result, { exitCode: 0, stdout: '', stderr: '' })
 })
 
+test('the fresh Darwin autostart install appends ONLY the fixed --autostart flag', async () => {
+  const calls = []
+  const child = fakeChild()
+  const darwin = {
+    ...INSTALLATION,
+    platform: 'darwin',
+    runtimeDir: null,
+    busPath: null,
+  }
+  const result = await runFixedDaemonVerb({
+    installation: darwin,
+    verb: 'install',
+    autostart: true,
+    spawnImpl: (executable, argv, options) => {
+      calls.push({ executable, argv, options })
+      process.nextTick(child.emitOutput)
+      return child
+    },
+  })
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].argv, [
+    '/tmp/harness/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    '--profile', 'pi-tui', 'daemon', 'install', '--autostart',
+  ])
+  assert.ok(!('XDG_RUNTIME_DIR' in calls[0].options.env))
+  assert.deepEqual(result, { exitCode: 0, stdout: '', stderr: '' })
+})
+
+test('an autostart flag on another verb/platform is refused before any spawn', async () => {
+  let spawned = false
+  const spawnImpl = () => {
+    spawned = true
+    return fakeChild()
+  }
+  const assertAutostartRefused = promise => assert.rejects(promise, error => {
+    assert.equal(error?.name, 'NativeContractError')
+    assert.equal(error?.code, 'NATIVE_DAEMON_AUTOSTART_INVALID')
+    return true
+  })
+  await assertAutostartRefused(runFixedDaemonVerb({
+    installation: INSTALLATION,
+    verb: 'install',
+    autostart: true,
+    spawnImpl,
+  }))
+  await assertAutostartRefused(runFixedDaemonVerb({
+    installation: { ...INSTALLATION, platform: 'darwin', runtimeDir: null, busPath: null },
+    verb: 'start',
+    autostart: true,
+    spawnImpl,
+  }))
+  assert.equal(spawned, false)
+})
+
 test('a stale inherited DBus address is removed when no real bus socket was proven', () => {
   const env = buildNativeDaemonEnvironment({
     baseEnv: { HOME: '/tmp/home', DSH_HOME: '/tmp/dsh-home', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/stale' },
