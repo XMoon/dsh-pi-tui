@@ -106,7 +106,19 @@ async function openStdioView(
 ): Promise<{ readonly carrier: AcpCarrier; readonly view: SplitAcpViewClient }> {
   const carrier = await scene.openAcpStdio(host)
   const view = new SplitAcpViewClient(carrier, { name: label })
-  await view.initialize(capabilities)
+  try {
+    await view.initialize(capabilities)
+  } catch (error) {
+    const cleanup: Error[] = []
+    try {
+      await carrier.endInput()
+      await carrier.waitTerminal(60_000)
+    } catch (failure) { cleanup.push(asError(failure)) }
+    try { await view.close() } catch (failure) { cleanup.push(asError(failure)) }
+    try { await carrier.close() } catch (failure) { cleanup.push(asError(failure)) }
+    if (cleanup.length > 0) throw new AggregateError([error, ...cleanup], `${label}: ACP initialize and cleanup failed`)
+    throw error
+  }
   return { carrier, view }
 }
 
@@ -118,7 +130,15 @@ async function openRawView(
 ): Promise<{ readonly carrier: AcpCarrier; readonly view: SplitAcpViewClient }> {
   const carrier = await scene.openAcpRaw(host)
   const view = new SplitAcpViewClient(carrier, { name: label })
-  await view.initialize(capabilities)
+  try {
+    await view.initialize(capabilities)
+  } catch (error) {
+    const cleanup: Error[] = []
+    try { await view.close() } catch (failure) { cleanup.push(asError(failure)) }
+    try { await carrier.close() } catch (failure) { cleanup.push(asError(failure)) }
+    if (cleanup.length > 0) throw new AggregateError([error, ...cleanup], `${label}: ACP initialize and cleanup failed`)
+    throw error
+  }
   return { carrier, view }
 }
 
@@ -235,13 +255,16 @@ function modelValue(modelId: string): string {
 }
 
 
-/** Close the real model/config picker with bounded Escape keystrokes. */
+/** Close the real model/config picker with bounded Escape keystrokes and painted observation. */
 async function closeModelPicker(client: SplitProcessClient, label: string): Promise<void> {
   for (let attempt = 0; attempt < 6; attempt += 1) {
     await client.press('Escape')
-    await sleep(150)
-    const frame = await client.text()
-    if (!frame.includes('Tab Team') && !frame.includes('Tab model') && !frame.includes('Toggle [Enter]')) return
+    try {
+      await waitForFrame(client, frame => !frame.includes('Tab Team')
+        && !frame.includes('Tab model') && !frame.includes('Toggle [Enter]'),
+      `${label}: the picker is painted closed`, 5_000)
+      return
+    } catch { /* still open: one bounded keystroke at a time */ }
   }
   throw new Error(`${label}: the model picker stayed open after bounded Escape keystrokes`)
 }
@@ -277,6 +300,7 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
   let primaryError: unknown
   const cleanupErrors: Error[] = []
   const owned: Tracked<Record<string, any>>[] = []
+  let teamHoldPath: string | undefined
   const extraViews: SplitAcpViewClient[] = []
   const extraCarriers: AcpCarrier[] = []
   const releaseExtra = async (view: SplitAcpViewClient, ownedCarrier: AcpCarrier): Promise<void> => {
@@ -354,13 +378,16 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     await waitForFrame(tuiClient, frame => frame.includes('Plan mode'), 'the shared TUI observes the committed plan mode')
 
     const planOffMark = scene.sessionEvents(sessionA)?.length ?? 0
+    const planOffCut = acpMain.updates(sessionA).length
     await submitTuiLine(tuiClient, '/plan off', 'the TUI /plan off')
     await scene.waitForSessionEvent(sessionA, planOffMark,
       event => event.type === 'plan/mode' && eventData(event).active === false, 'the TUI /plan off commits default')
     await waitFor('the TUI reverse write reaches ACP',
-      () => acpMain.updates(sessionA).map(entry => entry.update),
+      () => acpMain.updates(sessionA).slice(planOffCut).map(entry => entry.update),
       updates => updates.some(update => update.sessionUpdate === 'current_mode_update'
-        && update.currentModeId === 'default'), 120_000)
+        && update.currentModeId === 'default')
+        && updates.some(update => update.sessionUpdate === 'config_option_update'
+          && configOption(update.configOptions, 'mode')?.currentValue === 'default'), 120_000)
 
     const viaConfig = await acpMain.request(acp.methods.agent.session.setConfigOption, {
       sessionId: sessionA, configId: 'mode', value: 'plan',
@@ -373,6 +400,7 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     // ── The real exit-plan review reaches exactly one standard Form and the
     //    accepted pre-step commits the approved exit.
     const exitMark = scene.sessionEvents(sessionA)?.length ?? 0
+    const exitCut = acpMain.updates(sessionA).length
     // The turn is held by the standard reverse Form; settle it concurrently,
     // then await the SAME original prompt.
     const exitPromptRequest = track(acpMain.request(acp.methods.agent.session.prompt, {
@@ -394,10 +422,12 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     await scene.waitForSessionEvent(sessionA, exitMark,
       event => event.type === 'plan/mode' && eventData(event).active === false,
       'the approved pre-step commits the exit')
-    await waitFor('the approved exit notifies the default mode',
-      () => acpMain.updates(sessionA).map(entry => entry.update),
+    await waitFor('the approved exit notifies the fresh default mode and full config',
+      () => acpMain.updates(sessionA).slice(exitCut).map(entry => entry.update),
       updates => updates.some(update => update.sessionUpdate === 'current_mode_update'
-        && update.currentModeId === 'default'), 120_000)
+        && update.currentModeId === 'default')
+        && updates.some(update => update.sessionUpdate === 'config_option_update'
+          && configOption(update.configOptions, 'mode')?.currentValue === 'default'), 120_000)
     expect(acpMain.formRequests(sessionA), 'exactly one standard Form was required').toHaveLength(1)
     const replan = await acpMain.request(acp.methods.agent.session.setConfigOption, {
       sessionId: sessionA, configId: 'mode', value: 'plan',
@@ -436,6 +466,7 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     // ── Held official Team flush: the committed true is delivered while the
     //    reply stays pending; the released flush rejection stays indeterminate.
     const teamHold = join(hostHandle.workloadRoot!, 'session-config-team-flush-hold')
+    teamHoldPath = teamHold
     const teamModeMark = scene.sessionEvents(sessionA)?.length ?? 0
     const teamFrameCut = acpMain.updates(sessionA).length
     rmSync(teamHold, { force: true })
@@ -488,9 +519,9 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     owned.push(closeRequest)
     const closeBarrier = await acpMain.request(acp.methods.agent.session.list, {})
     expect(closeBarrier.sessions, 'the close handler was entered before the later list response').toBeDefined()
-    const otherCarrier = await scene.openAcpRaw(hostHandle)
-    const otherView = new SplitAcpViewClient(otherCarrier, { name: 'session-config-other' })
-    await otherView.initialize({})
+    const otherOpened = await openRawView(scene, hostHandle, 'session-config-other', {})
+    const otherView = otherOpened.view
+    const otherCarrier = otherOpened.carrier
     extraViews.push(otherView)
     extraCarriers.push(otherCarrier)
     await expectAcpFailure(
@@ -532,11 +563,15 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     let teamFocused = false
     for (let tab = 0; tab < 6 && !teamFocused; tab += 1) {
       await tuiClient.press('Tab')
-      await sleep(120)
-      teamFocused = (await tuiClient.text()).includes('[On]')
+      try {
+        await waitForFrame(tuiClient, frame => frame.includes('[On]'),
+          'the TUI focuses the Agent Team row and paints its committed On state', 5_000)
+        teamFocused = true
+      } catch { /* the next bounded Tab moves the focus */ }
     }
     expect(teamFocused, 'the TUI focused the real Agent Team row with its committed On state').toBe(true)
     const teamOffMark = scene.sessionEvents(sessionA)?.length ?? 0
+    const teamOffCut = acpMain.updates(sessionA).length
     await tuiClient.press('Enter')
     await waitForFrame(tuiClient, frame => frame.includes('Team collaboration will be disabled'),
       'the official Team disable confirmation is painted')
@@ -545,23 +580,33 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     await scene.waitForSessionEvent(sessionA, teamOffMark,
       event => event.type === 'team/mode' && eventData(event).enabled === false,
       'the TUI confirmation commits the official Team off')
-    await waitFor('the TUI Team off reaches the ACP full list',
-      () => acpMain.updates(sessionA).map(entry => entry.update),
+    await waitFor('the TUI Team off reaches a fresh ACP full list',
+      () => acpMain.updates(sessionA).slice(teamOffCut).map(entry => entry.update),
       updates => updates.some(update => update.sessionUpdate === 'config_option_update'
         && configOption(update.configOptions, 'agent_team')?.currentValue === false), 120_000)
     await waitForFrame(tuiClient, frame => frame.includes('[Off]'), 'the TUI reads the official Team off projection')
     await closeModelPicker(tuiClient, 'the session-config /model picker')
+    const teamOnMark = scene.sessionEvents(sessionA)?.length ?? 0
+    const teamOnCut = acpMain.updates(sessionA).length
     const teamOn = await acpMain.request(acp.methods.agent.session.setConfigOption, {
       sessionId: sessionA, configId: 'agent_team', type: 'boolean', value: true,
     })
     expect(configOption(teamOn.configOptions, 'agent_team')?.currentValue,
       'a normal ACP Team=true write commits and reads back').toBe(true)
+    await scene.waitForSessionEvent(sessionA, teamOnMark,
+      event => event.type === 'team/mode' && eventData(event).enabled === true,
+      'the normal ACP Team=true appends its own durable fact')
+    await waitFor('the normal ACP Team=true delivers a fresh full update',
+      () => acpMain.updates(sessionA).slice(teamOnCut).map(entry => entry.update),
+      updates => updates.some(update => update.sessionUpdate === 'config_option_update'
+        && configOption(update.configOptions, 'agent_team')?.currentValue === true), 120_000)
 
     // ── Model and real reasoning effort stay Session-only and complete.
     const routes = modelRouteValues(reattached.configOptions)
     expect(routes, 'the real extra route is selectable').toContain(modelValue(EXTRA_MODEL))
     const defaultRoute = configOption(reattached.configOptions, 'model')?.currentValue
     expect(typeof defaultRoute === 'string' && defaultRoute.length > 0, 'the real root default route is defined').toBe(true)
+    const modelMark = scene.sessionEvents(sessionA)?.length ?? 0
     const modelReply = await acpMain.request(acp.methods.agent.session.setConfigOption, {
       sessionId: sessionA, configId: 'model', value: modelValue(EXTRA_MODEL),
     })
@@ -569,7 +614,6 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
       .toBe(modelValue(EXTRA_MODEL))
     expect(configOption(modelReply.configOptions, 'mode')?.currentValue, 'the model reply keeps the plan row').toBe('plan')
     expect(configOption(modelReply.configOptions, 'agent_team')?.currentValue, 'the model reply keeps the Team row').toBe(true)
-    const modelMark = scene.sessionEvents(sessionA)?.length ?? 0
     await scene.waitForSessionEvent(sessionA, modelMark,
       event => event.type === 'model/selection' && eventData(event).provider === MODEL_PROVIDER
         && eventData(event).model === EXTRA_MODEL, 'the official Session model selection')
@@ -684,7 +728,17 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     expect(configOption(warmLoad.configOptions, 'mode')?.currentValue).toBe('plan')
     expect(configOption(warmLoad.configOptions, 'agent_team')?.currentValue).toBe(true)
     expect(configOption(warmLoad.configOptions, 'model')?.currentValue).toBe(modelValue(EXTRA_MODEL))
+    expect(configOption(warmLoad.configOptions, 'thought_level')?.currentValue).toBe(targetEffort)
     expect(warmLoad.configOptions, 'the warm load response carries the complete current config').toBeDefined()
+    const warmKnownUser = (scene.sessionEvents(sessionA) ?? [])
+      .find(event => event.type === 'user/message' && userText(event) === 'f1 seeded root')
+    if (warmKnownUser === undefined) throw new Error('the seeded root user message is missing')
+    const warmKnownId = String(eventData(warmKnownUser).id)
+    const warmReplay = warmOpened.view.updates(sessionA).map(entry => entry.update)
+    const warmKnownText = warmReplay.filter(update => update.sessionUpdate === 'user_message_chunk'
+      && update.messageId === warmKnownId)
+      .map(update => String(update.content?.text ?? '')).join('')
+    expect(warmKnownText, 'the warm load replays the known canonical human message, not another resume').toBe('f1 seeded root')
     await warmOpened.view.request(acp.methods.agent.session.close, { sessionId: sessionA })
     await releaseExtra(warmOpened.view, warmOpened.carrier)
 
@@ -751,6 +805,19 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
   } catch (error) {
     primaryError = error
   } finally {
+    // Release every armed owned hold and settle pending reverse requests before
+    // joining requests that depend on them.
+    if (teamHoldPath !== undefined) {
+      try { releaseFile(teamHoldPath) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
+    for (const form of main?.formRequests() ?? []) {
+      if (form.settled) continue
+      try { form.settle({ action: 'cancel' }) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
+    for (const permission of main?.permissionRequests() ?? []) {
+      if (permission.settled) continue
+      try { permission.settle('cancelled') } catch (error) { cleanupErrors.push(asError(error)) }
+    }
     for (const tracked of owned) {
       if (tracked.settled()) continue
       try {

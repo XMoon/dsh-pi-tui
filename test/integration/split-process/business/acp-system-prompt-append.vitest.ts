@@ -113,8 +113,22 @@ async function openRawView(
 ): Promise<{ readonly carrier: AcpCarrier; readonly view: SplitAcpViewClient; readonly initialized: Record<string, any> }> {
   const carrier = await scene.openAcpRaw(host)
   const view = new SplitAcpViewClient(carrier, { name: label })
-  const initialized = await view.initialize(capabilities)
+  let initialized: Record<string, any>
+  try {
+    initialized = await view.initialize(capabilities)
+  } catch (error) {
+    const cleanup: Error[] = []
+    try { await view.close() } catch (failure) { cleanup.push(asError(failure)) }
+    try { await carrier.close() } catch (failure) { cleanup.push(asError(failure)) }
+    if (cleanup.length > 0) throw new AggregateError([error, ...cleanup], `${label}: ACP initialize and cleanup failed`)
+    throw error
+  }
   return { carrier, view, initialized }
+}
+
+function releaseFile(path: string): void {
+  rmSync(path, { force: true })
+  writeFileSync(path, 'release\n', { mode: 0o600 })
 }
 
 async function submitTuiLine(client: SplitProcessClient, text: string, label: string): Promise<void> {
@@ -150,17 +164,28 @@ function assertOnlyMarker(
   expectedLiteral = true,
   expectedHarness = true,
 ): void {
+  const markers = request.markers
+  const systemChannels = request.systemChannelMarkers
+  const historyChannels = request.historyChannelMarkers
+  if (markers === null || typeof markers !== 'object'
+    || systemChannels === null || typeof systemChannels !== 'object'
+    || historyChannels === null || typeof historyChannels !== 'object') {
+    throw new Error(`${label}: the provider witness carries no real marker maps`)
+  }
   for (const id of MARKER_IDS) {
-    const count = Number(request.markers?.[id] ?? 0)
+    const count = markers[id]
+    expect(typeof count, `${label}: marker ${id} is a real producer count`).toBe('number')
     expect(count, `${label}: marker ${id} count`).toBe(expected === id ? 1 : 0)
+    const systemCount = systemChannels[id]
+    const historyCount = historyChannels[id]
+    expect(typeof systemCount, `${label}: system-channel ${id} is a real producer count`).toBe('number')
+    expect(typeof historyCount, `${label}: history-channel ${id} is a real producer count`).toBe('number')
+    expect(systemCount + historyCount,
+      `${label}: the effective system channels carry marker ${id} ${expected === id ? 'once' : 'zero times'}`)
+      .toBe(expected === id ? 1 : 0)
   }
-  if (expected !== undefined) {
-    const channels = Number(request.systemChannelMarkers?.[expected] ?? 0)
-      + Number(request.historyChannelMarkers?.[expected] ?? 0)
-    expect(channels, `${label}: the append is present exactly once across the effective system channels`).toBe(1)
-  }
-  expect(request.literalPreserved, `${label}: the literal append is preserved`).toBe(expectedLiteral)
-  expect(request.harnessIdentity, `${label}: the default Host instructions are present`).toBe(expectedHarness)
+  expect(request.literalPreserved, `${label}: the literal append presence is the real witness`).toBe(expectedLiteral)
+  expect(request.harnessIdentity, `${label}: the default Host instructions are the real witness`).toBe(expectedHarness)
 }
 
 async function sendTuiPrompt(
@@ -202,6 +227,7 @@ test('a client system prompt append follows the exact Agent scope and retires at
   let siblingCarrier: AcpCarrier | undefined
   let tui: SplitProcessClient | undefined
   let primaryError: unknown
+  let systemPromptHoldPath: string | undefined
   const cleanupErrors: Error[] = []
   const extraViews: SplitAcpViewClient[] = []
   const extraCarriers: AcpCarrier[] = []
@@ -221,6 +247,7 @@ test('a client system prompt append follows the exact Agent scope and retires at
     const otherWorkspace = makeProjectRoot(join(scene.workDir, 'system-prompt-other-workspace'))
     const controlPath = join(hostHandle.workloadRoot!, 'acp-system-prompt-control.json')
     const holdBarrier = join(hostHandle.workloadRoot!, 'acp-system-prompt-hold.release')
+    systemPromptHoldPath = holdBarrier
     const identityBefore = hostIdentity(await scene.hostStatus(hostHandle))
     peer = await enableAcp(scene)
     const openedMain = await openRawView(scene, hostHandle, 'system-prompt-main')
@@ -339,9 +366,20 @@ test('a client system prompt append follows the exact Agent scope and retires at
       event => event.kind === 'acp-system-prompt-held' && event.sessionId === sessionA
         && event.promptTag === 'asp-hold-a', 'the held foreign request witness')
     assertOnlyMarker(heldWitness, 'A', 'held request')
+    const heldUser = await scene.waitForSessionEvent(sessionA, heldTurnMark,
+      event => event.type === 'user/message' && userText(event) === 'asp-hold-a',
+      'the held turn exact durable user message')
+    const heldUserIndex = (scene.sessionEvents(sessionA) ?? [])
+      .findIndex(event => event.type === 'user/message' && eventData(event).id === eventData(heldUser).id)
+    const heldTurnStart = (scene.sessionEvents(sessionA) ?? [])
+      .slice(heldTurnMark, heldUserIndex).findLast(event => event.type === 'turn/start')
+    const heldTurn = Number(eventData(heldTurnStart).turn)
+    expect(Number.isInteger(heldTurn) && heldTurn > 0, 'the held prompt owns a real turn identity').toBe(true)
     expect(await main.request(acp.methods.agent.session.close, { sessionId: sessionA }),
       'close during the foreign turn detaches the contribution').toEqual({})
-    writeFileSync(holdBarrier, 'release\n', { mode: 0o600 })
+    expect((scene.sessionEvents(sessionA) ?? []).some(event => event.type === 'turn/end'
+      && eventData(event).turn === heldTurn), 'the ACP close never cancels the foreign held turn').toBe(false)
+    releaseFile(holdBarrier)
     // The already-sampled request is held while the View detaches. After the
     // barrier the SAME turn executes one real todo_write tool call; the next
     // provider request after that durable tool/result is the post-tool step.
@@ -371,10 +409,13 @@ test('a client system prompt append follows the exact Agent scope and retires at
       throw new Error(`${asError(error).message}; holdRecords=${JSON.stringify(holdRecords)}; turnTail=${JSON.stringify(turnTail)}`)
     }
     assertOnlyMarker(postHold, undefined, 'post-retirement step', false, true)
-    await scene.waitForSessionEvent(sessionA, heldTurnMark,
-      event => event.type === 'turn/end', 'the held foreign turn completes')
+    const heldEnd = await scene.waitForSessionEvent(sessionA, heldTurnMark,
+      event => event.type === 'turn/end' && eventData(event).turn === heldTurn,
+      'the held foreign turn reaches its exact completed terminal')
+    expect(eventData(heldEnd).reason?.kind, 'the held foreign turn completed normally').toBe('completed')
     expect((scene.sessionEvents(sessionA) ?? []).slice(heldTurnMark)
-      .some(event => event.type === 'assistant/message'), 'the foreign turn still produced its real answer').toBe(true)
+      .some(event => event.type === 'assistant/message' && eventData(event).turn === heldTurn),
+    'the foreign turn still produced the real answer of that exact turn').toBe(true)
     expect(await main.request(acp.methods.agent.session.close, { sessionId: sessionA }),
       'a repeated close stays idempotent').toEqual({})
     const afterCloseStart = workEvents(hostHandle).length
@@ -683,6 +724,9 @@ test('a client system prompt append follows the exact Agent scope and retires at
   } catch (error) {
     primaryError = error
   } finally {
+    if (systemPromptHoldPath !== undefined) {
+      try { releaseFile(systemPromptHoldPath) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
     try { await tui?.exitGracefully() } catch (error) { cleanupErrors.push(asError(error)) }
     try { await main?.close() } catch (error) { cleanupErrors.push(asError(error)) }
     try { await sibling?.close() } catch (error) { cleanupErrors.push(asError(error)) }

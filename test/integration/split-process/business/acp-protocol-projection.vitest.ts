@@ -60,6 +60,7 @@ const PROJECTION_CONTEXT_WINDOW = 200_000
 const PROJECTION_PRESSURE_TOKENS = 150_000
 const HISTORY_KINDS = new Set([
   'user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update',
+  'session_message',
 ])
 const SUPPLEMENTAL_KINDS = [
   'plan_update', 'plan_removed', 'compaction_update', 'subagent_update', 'session_message', 'notice',
@@ -178,18 +179,47 @@ async function waitForPromptTurn(
   return { turn, end }
 }
 
-/** One real durable log cut, stable over consecutive reads. */
-async function stableEventCount(scene: SplitProcessScene, sessionId: string): Promise<number> {
-  let stable = 0
-  let previous = -1
-  for (let attempt = 0; attempt < 120; attempt += 1) {
-    const current = scene.sessionEvents(sessionId)?.length ?? 0
-    stable = current > 0 && current === previous ? stable + 1 : 0
-    if (stable >= 3) return current
-    previous = current
-    await sleep(150)
+/** The exact ACP text-block replacement of one durable compaction summary. */
+function wireSummaryBlocks(summary: unknown): Array<{ readonly type: 'text'; readonly text: string }> {
+  if (!Array.isArray(summary)) throw new Error('the durable compaction summary is not a block array')
+  return summary
+    .filter((block: Record<string, any>) => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
+    .map((block: Record<string, any>) => ({ type: 'text' as const, text: String(block.text) }))
+}
+
+/** The exact ordered wire frames one durable compaction bracket implies. */
+function compactionWireFrames(
+  events: readonly SessionEvent[],
+  compactionId: string,
+): Array<Record<string, any>> {
+  const frames: Array<Record<string, any>> = []
+  for (const event of events) {
+    const data = eventData(event)
+    if (data.compactionId !== compactionId) continue
+    if (event.type === 'compaction/start') {
+      frames.push({ sessionUpdate: 'compaction_update', compactionId, status: 'in_progress' })
+      continue
+    }
+    if (event.type === 'compaction/summary') {
+      frames.push({
+        sessionUpdate: 'compaction_update',
+        compactionId,
+        status: 'in_progress',
+        summary: wireSummaryBlocks(data.summary),
+      })
+      continue
+    }
+    if (event.type === 'compaction/end') {
+      const error = data.error
+      frames.push({
+        sessionUpdate: 'compaction_update',
+        compactionId,
+        status: typeof error === 'string' && error.length > 0 ? 'failed' : 'completed',
+        ...(typeof error === 'string' && error.length > 0 ? { error } : {}),
+      })
+    }
   }
-  throw new Error(`the ${sessionId} durable log never settled`)
+  return frames
 }
 
 function updateKinds(records: readonly AcpUpdateRecord[]): string[] {
@@ -373,11 +403,16 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       .toBe(childId)
     const agentMessageText = messageText(eventData(agentMessage))
     expect(agentMessageText).toContain('projection child message')
+    const agentMessageBlocks = (eventData(agentMessage).content ?? [])
+      .filter((part: Record<string, any>) => part?.type === 'text' && typeof part.text === 'string')
+      .map((part: Record<string, any>) => ({ type: 'text', text: String(part.text) }))
+    expect(agentMessageBlocks.length, 'the durable child message carries real text blocks').toBeGreaterThan(0)
     const sessionMessage = await capable.view.waitForUpdate(sessionP,
       entry => entry.update.sessionUpdate === 'session_message', 'P live session_message')
     expect(sessionMessage.update.senderSessionId, 'the projected author is the child Session').toBe(childId)
     expect(sessionMessage.update.recipientSessionId, 'the projected recipient is P').toBe(sessionP)
-    expect(JSON.stringify(sessionMessage.update.content)).toContain('projection child message')
+    expect(sessionMessage.update.content, 'the live child message content equals its durable blocks')
+      .toEqual(agentMessageBlocks)
 
     const durableUser = (scene.sessionEvents(sessionP) ?? [])
       .find(event => event.type === 'user/message' && userText(event) === FIRST_PROMPT)
@@ -402,16 +437,21 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       event => event.type === 'compaction/end' && eventData(event).compactionId === compactionId,
       'P durable compaction/end')
     expect(eventData(compactionEnd).error, 'the official compaction ends cleanly').toBeUndefined()
-    const summaryText = JSON.stringify(eventData(compactionSummary).summary ?? '')
-    expect(summaryText.length, 'the durable summary carries the canonical bracket content').toBeGreaterThan(2)
-    const liveCompaction = await capable.view.waitForUpdate(sessionP,
+    const expectedLiveCompaction = compactionWireFrames(
+      [compactionStart, compactionSummary, compactionEnd], compactionId)
+    expect(expectedLiveCompaction, 'the durable bracket has an exact start/summary/end wire mapping')
+      .toHaveLength(3)
+    expect(expectedLiveCompaction[1].summary.length,
+      'the durable summary carries canonical text content').toBeGreaterThan(0)
+    await capable.view.waitForUpdate(sessionP,
       entry => entry.update.sessionUpdate === 'compaction_update'
         && entry.update.compactionId === compactionId && entry.update.status === 'completed',
       'P live compaction completed')
-    expect(liveCompaction.update.error, 'the completed frame carries no error').toBeUndefined()
-    expect((capable.view.updates(sessionP) ?? []).some(entry => entry.update.sessionUpdate === 'compaction_update'
-      && entry.update.compactionId === compactionId && entry.update.status === 'in_progress'
-      && entry.update.summary !== undefined), 'the summary replacement is delivered before completion').toBe(true)
+    const liveCompactionFrames = capable.view.updates(sessionP)
+      .map(entry => entry.update)
+      .filter(update => update.sessionUpdate === 'compaction_update' && update.compactionId === compactionId)
+    expect(liveCompactionFrames, 'the live wire carries exactly the durable start/summary/completed frames')
+      .toEqual(expectedLiveCompaction)
     const removed = await capable.view.waitForUpdate(sessionP,
       entry => entry.update.sessionUpdate === 'plan_removed', 'P live plan reset')
     expect(removed.update.planId, 'the plan reset names the announced plan id').toBe(`dsh-todos:${sessionP}`)
@@ -487,8 +527,9 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     })).sessionId)
     expect(await controlConn.view.request(acp.methods.agent.session.close, { sessionId: sessionC }),
       'the isolated control Session detaches normally').toEqual({})
-    const pCutBeforeList = await stableEventCount(scene, sessionP)
-    const cCutBeforeList = await stableEventCount(scene, sessionC)
+    await scene.waitForHostSessionHeader(sessionC, 'the closed control root durable header')
+    const pCutBeforeList = scene.sessionEvents(sessionP)?.length ?? 0
+    const cCutBeforeList = scene.sessionEvents(sessionC)?.length ?? 0
     const firstPage = await capable.view.request(acp.methods.agent.session.list, {})
     const listedIds = (firstPage.sessions ?? []).map((row: Record<string, any>) => row.sessionId)
     expect(listedIds, 'the authorized roster contains P').toContain(sessionP)
@@ -513,8 +554,8 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     const repeatPage = await capable.view.request(acp.methods.agent.session.list, {})
     expect((repeatPage.sessions ?? []).map((row: Record<string, any>) => row.sessionId),
       'the roster read is deterministic at a static cut').toEqual(listedIds)
-    expect(await stableEventCount(scene, sessionP), 'listing appends no event to P').toBe(pCutBeforeList)
-    expect(await stableEventCount(scene, sessionC), 'listing appends no event to C').toBe(cCutBeforeList)
+    expect(scene.sessionEvents(sessionP)?.length ?? 0, 'listing appends no event to P').toBe(pCutBeforeList)
+    expect(scene.sessionEvents(sessionC)?.length ?? 0, 'listing appends no event to C').toBe(cCutBeforeList)
     const cLoader = await openView(scene, host, 'projection-c-loader')
     views.push(cLoader.view)
     carriers.push(cLoader.carrier)
@@ -533,7 +574,7 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     // ── Same-connection P reattach: resume replays nothing, repeat load
     //    replays exactly the canonical durable facts before its response.
     expect(childRunEnd.runId, 'the real child already settled before the reattach').toBe(runId)
-    const canonicalCut = await stableEventCount(scene, sessionP)
+    const canonicalCut = scene.sessionEvents(sessionP)?.length ?? 0
     const canonicalEvents = (scene.sessionEvents(sessionP) ?? []).slice(0, canonicalCut)
     const expectedTexts = canonicalTexts(canonicalEvents)
     expect(expectedTexts.filter(expected => expected.kind === 'user_message_chunk').length,
@@ -554,14 +595,11 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       }
     }
     expect(canonicalToolStatus.size, 'the canonical cut owns the real tool calls').toBeGreaterThan(0)
-    const canonicalCompactions = new Map<string, { summary: boolean; cleanEnd: boolean }>()
+    const canonicalCompactions = new Map<string, Array<Record<string, any>>>()
     for (const event of canonicalEvents) {
       const id = String(eventData(event).compactionId ?? '')
       if (id === '') continue
-      const entry = canonicalCompactions.get(id) ?? { summary: false, cleanEnd: false }
-      if (event.type === 'compaction/summary') entry.summary = true
-      if (event.type === 'compaction/end' && eventData(event).error === undefined) entry.cleanEnd = true
-      canonicalCompactions.set(id, entry)
+      if (!canonicalCompactions.has(id)) canonicalCompactions.set(id, compactionWireFrames(canonicalEvents, id))
     }
     expect(canonicalCompactions.size, 'the canonical cut owns the real compaction').toBeGreaterThan(0)
 
@@ -616,15 +654,13 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     const replayedMessages = replay.filter(update => update.sessionUpdate === 'session_message')
     expect(replayedMessages.length, 'the known child message is replayed once').toBe(1)
     expect(replayedMessages[0]?.senderSessionId).toBe(childId)
+    expect(replayedMessages[0]?.recipientSessionId).toBe(sessionP)
     expect(replayedMessages[0]?.messageId).toBe(eventData(agentMessage).id)
-    for (const [id, facts] of canonicalCompactions) {
+    expect(replayedMessages[0]?.content, 'the replayed child message content equals its durable blocks')
+      .toEqual(agentMessageBlocks)
+    for (const [id, expectedFrames] of canonicalCompactions) {
       const frames = replay.filter(update => update.sessionUpdate === 'compaction_update' && update.compactionId === id)
-      expect(frames[0]?.status, `compaction ${id} starts in_progress`).toBe('in_progress')
-      expect(frames[0]?.summary, `compaction ${id} start carries no summary`).toBeUndefined()
-      expect(frames.some(frame => frame.status === 'in_progress' && Array.isArray(frame.summary)
-        && frame.summary.length > 0), `compaction ${id} replays its complete summary`).toBe(facts.summary)
-      expect(frames.some(frame => frame.status === 'completed' && frame.error === undefined),
-        `compaction ${id} replays its clean terminal`).toBe(facts.cleanEnd)
+      expect(frames, `compaction ${id} replays exactly the canonical start/summary/end frames`).toEqual(expectedFrames)
     }
     // A following independent prompt must not be needed to fill any history.
     const followupText = `projection reattach follow-up ${randomUUID().slice(0, 8)}`
@@ -679,8 +715,17 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     //    title, and boot a genuine second Host on the same profile scope.
     const restartCwd = workspace
     const restartTitle = String(rowP.title)
-    const pCanonicalCut = await stableEventCount(scene, sessionP)
-    const pCanonicalJson = JSON.stringify((scene.sessionEvents(sessionP) ?? []).slice(0, pCanonicalCut))
+    const pCanonicalCut = scene.sessionEvents(sessionP)?.length ?? 0
+    const pCanonicalEvents = (scene.sessionEvents(sessionP) ?? []).slice(0, pCanonicalCut)
+    const pCanonicalJson = JSON.stringify(pCanonicalEvents)
+    const pExpectedTexts = canonicalTexts(pCanonicalEvents)
+    const pCanonicalCompactions = new Map<string, Array<Record<string, any>>>()
+    for (const event of pCanonicalEvents) {
+      const id = String(eventData(event).compactionId ?? '')
+      if (id !== '' && !pCanonicalCompactions.has(id)) {
+        pCanonicalCompactions.set(id, compactionWireFrames(pCanonicalEvents, id))
+      }
+    }
     await scene.finishEntry(peer)
     peer = undefined
     await scene.stopHost(host)
@@ -711,9 +756,10 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       prompt: [{ type: 'text', text: `${FIRST_PROMPT} projection-registry-marker:before` }],
     })
     expect(beforeTurn.stopReason, 'the pre-roster registry turn completes').toBe('end_turn')
-    const beforeSample = await waitForWorkEvent(coldWorkRoot!, beforeIndex,
-      event => event.kind === 'live-registry' && event.phase === 'before',
-      'the live registry before the cold roster read')
+    const beforeSample = await waitFor('the final live-registry sample of the before probe',
+      () => workEvents(coldWorkRoot!).slice(beforeIndex)
+        .filter(event => event.kind === 'live-registry' && event.phase === 'before').at(-1),
+      sample => sample !== undefined, 120_000) as WorkEvent
     expect(beforeSample.watched, 'the registry watches the exact cold Session').toBe(sessionP)
     expect(beforeSample.selfSessionLive, 'the positive control Session is really live').toBe(true)
     expect(beforeSample.selfAgentLive, 'the positive control Agent is really live').toBe(true)
@@ -722,7 +768,7 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     expect(Number(beforeSample.sessionCount) > 0 && Number(beforeSample.agentCount) > 0,
       'the official registries are populated before the roster read').toBe(true)
 
-    const coldCut = await stableEventCount(scene, sessionP)
+    const coldCut = scene.sessionEvents(sessionP)?.length ?? 0
     const coldPage = await coldConn.view.request(acp.methods.agent.session.list, {})
     const coldRow = (coldPage.sessions ?? []).find((row: Record<string, any>) => row.sessionId === sessionP)
     expect(coldRow, 'the cold Session appears in the new Host roster').toBeDefined()
@@ -730,8 +776,7 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     expect(coldRow?.title, 'the cold row keeps its durable title').toBe(restartTitle)
     expect((coldPage.sessions ?? []).some((row: Record<string, any>) => row.sessionId === childId),
       'the subagent child is hidden from the cold roster').toBe(false)
-    expect(await stableEventCount(scene, sessionP), 'the cold roster read appends no event to P')
-      .toBe(coldCut)
+    expect(scene.sessionEvents(sessionP)?.length ?? 0, 'the cold roster read appends no event to P').toBe(coldCut)
 
     const afterIndex = workEvents(coldWorkRoot!).length
     const afterTurn = await coldConn.view.request(acp.methods.agent.session.prompt, {
@@ -739,9 +784,10 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       prompt: [{ type: 'text', text: `${SECOND_PROMPT} projection-registry-marker:after` }],
     })
     expect(afterTurn.stopReason, 'the post-roster registry turn completes').toBe('end_turn')
-    const afterSample = await waitForWorkEvent(coldWorkRoot!, afterIndex,
-      event => event.kind === 'live-registry' && event.phase === 'after',
-      'the live registry after the cold roster read')
+    const afterSample = await waitFor('the final live-registry sample of the after probe',
+      () => workEvents(coldWorkRoot!).slice(afterIndex)
+        .filter(event => event.kind === 'live-registry' && event.phase === 'after').at(-1),
+      sample => sample !== undefined, 120_000) as WorkEvent
     expect(afterSample.watched).toBe(sessionP)
     expect(afterSample.selfSessionLive, 'the positive control Session stays live').toBe(true)
     expect(afterSample.selfAgentLive, 'the positive control Agent stays live').toBe(true)
@@ -770,12 +816,34 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     })
     expect(coldLoad !== null && typeof coldLoad === 'object', 'the cold Session loads through the official Query').toBe(true)
     const coldHistory = coldLoader.view.updates(sessionP).map(entry => entry.update)
-    const coldKinds = coldHistory.map(update => String(update.sessionUpdate))
-    expect(coldKinds.includes('user_message_chunk') && coldKinds.includes('agent_message_chunk'),
-      'the cold load replays the real human/assistant text').toBe(true)
-    expect(coldKinds.includes('subagent_update') && coldKinds.includes('session_message'),
-      'the cold load replays the verified child association and authored message').toBe(true)
-    expect(coldKinds.includes('compaction_update'), 'the cold load replays the real compaction lifecycle').toBe(true)
+    expect(coldHistory.some(update => update.sessionUpdate === 'subagent_update'),
+      'the cold load replays the verified child association').toBe(true)
+    const coldTextUpdates = coldHistory.filter(update => update.sessionUpdate === 'user_message_chunk'
+      || update.sessionUpdate === 'agent_message_chunk')
+    const coldMerged = new Map<string, string>()
+    const coldOrder: string[] = []
+    for (const update of coldTextUpdates) {
+      const key = `${String(update.sessionUpdate)}:${String(update.messageId)}`
+      if (!coldMerged.has(key)) coldOrder.push(key)
+      coldMerged.set(key, (coldMerged.get(key) ?? '') + String(update.content?.text ?? ''))
+    }
+    expect(coldOrder, 'the cold load preserves the complete canonical text identity order')
+      .toEqual(pExpectedTexts.map(expected => `${expected.kind}:${expected.messageId}`))
+    for (const expected of pExpectedTexts) {
+      expect(coldMerged.get(`${expected.kind}:${expected.messageId}`),
+        `the cold load carries the complete canonical text of ${expected.messageId}`).toBe(expected.text)
+    }
+    const coldMessages = coldHistory.filter(update => update.sessionUpdate === 'session_message')
+    expect(coldMessages, 'the cold load replays exactly the known child message').toHaveLength(1)
+    expect(coldMessages[0]?.senderSessionId).toBe(childId)
+    expect(coldMessages[0]?.recipientSessionId).toBe(sessionP)
+    expect(coldMessages[0]?.messageId).toBe(eventData(agentMessage).id)
+    expect(coldMessages[0]?.content).toEqual(agentMessageBlocks)
+    for (const [id, expectedFrames] of pCanonicalCompactions) {
+      const frames = coldHistory.filter(update => update.sessionUpdate === 'compaction_update'
+        && update.compactionId === id)
+      expect(frames, `the cold load replays the exact canonical compaction ${id} frames`).toEqual(expectedFrames)
+    }
     const coldPromptText = `projection cold healthy ${randomUUID().slice(0, 8)}`
     const coldPrompt = await coldLoader.view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionP,

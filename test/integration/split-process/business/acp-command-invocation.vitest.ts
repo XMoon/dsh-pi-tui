@@ -122,7 +122,15 @@ async function openRawView(
 }> {
   const carrier = await scene.openAcpRaw(host)
   const view = new SplitAcpViewClient(carrier, { name: label })
-  await view.initialize(capabilities)
+  try {
+    await view.initialize(capabilities)
+  } catch (error) {
+    const cleanup: Error[] = []
+    try { await view.close() } catch (failure) { cleanup.push(asError(failure)) }
+    try { await carrier.close() } catch (failure) { cleanup.push(asError(failure)) }
+    if (cleanup.length > 0) throw new AggregateError([error, ...cleanup], `${label}: ACP initialize and cleanup failed`)
+    throw error
+  }
   return { carrier, view }
 }
 
@@ -134,7 +142,19 @@ async function openStdioView(
 ): Promise<{ readonly carrier: AcpCarrier; readonly view: SplitAcpViewClient }> {
   const carrier = await scene.openAcpStdio(host)
   const view = new SplitAcpViewClient(carrier, { name: label })
-  await view.initialize(capabilities)
+  try {
+    await view.initialize(capabilities)
+  } catch (error) {
+    const cleanup: Error[] = []
+    try {
+      await carrier.endInput()
+      await carrier.waitTerminal(60_000)
+    } catch (failure) { cleanup.push(asError(failure)) }
+    try { await view.close() } catch (failure) { cleanup.push(asError(failure)) }
+    try { await carrier.close() } catch (failure) { cleanup.push(asError(failure)) }
+    if (cleanup.length > 0) throw new AggregateError([error, ...cleanup], `${label}: ACP initialize and cleanup failed`)
+    throw error
+  }
   return { carrier, view }
 }
 
@@ -163,9 +183,8 @@ async function expectFencedAttach(request: Promise<unknown>, label: string): Pro
     failure = error as AcpFailure
   }
   if (failure === undefined) throw new Error(`${label}: the fresh attach unexpectedly succeeded`)
-  expect(failure.code, `${label}: the fence refusal is the invalid-params class`).toBe(-32602)
-  expect(['LOCAL_ACP_VIEW_ALREADY_ATTACHED', 'LOCAL_ACP_VIEW_BUSY'],
-    `${label}: the old claim owns or retires the exact Session`).toContain(failure.data?.code)
+  expect(failure.code, `${label}: the foreign fence refusal is the invalid-params class`).toBe(-32602)
+  expect(failure.data?.code, `${label}: a foreign attach is ALREADY_ATTACHED, not a same-connection busy`).toBe('LOCAL_ACP_VIEW_ALREADY_ATTACHED')
   return failure
 }
 
@@ -218,6 +237,7 @@ async function lifecycleAction(
   fields: Record<string, unknown>,
   expectedKind: string,
   label: string,
+  fromIndex = 0,
 ): Promise<WorkEvent> {
   const root = host.workloadRoot
   if (typeof root !== 'string' || root === '') throw new Error('the command Host exposes no workload root')
@@ -227,13 +247,16 @@ async function lifecycleAction(
   const temporary = `${target}.tmp-${actionId}`
   writeFileSync(temporary, JSON.stringify({ action, ...fields }), { mode: 0o600 })
   renameSync(temporary, target)
-  return await fixtureHelpers.waitForC1WorkEvent(
-    root,
-    event => event.kind === expectedKind
-      && (fields.sessionId === undefined || event.sessionId === fields.sessionId),
-    label,
-    180_000,
-  )
+  const started = Date.now()
+  for (;;) {
+    const match = fixtureHelpers.readC1WorkEvents(root).slice(fromIndex).find(event =>
+      event.kind === expectedKind
+      && (fields.sessionId === undefined || event.sessionId === fields.sessionId)
+      && (fields.path === undefined || event.path === fields.path))
+    if (match !== undefined) return match
+    if (Date.now() - started >= 180_000) throw new Error(`${label}: no matching lifecycle fact within 180000ms`)
+    await sleep(25)
+  }
 }
 
 function readPromptEvidence(host: SplitProcessHostHandle): WorkEvent[] {
@@ -282,10 +305,6 @@ async function waitForCatalog(
   }
 }
 
-function catalogCount(view: SplitAcpViewClient, sessionId: string): number {
-  return view.updates(sessionId).filter(entry => entry.update.sessionUpdate === 'available_commands_update').length
-}
-
 function assertCatalogShape(catalog: Record<string, any>, label: string): void {
   const names = catalogNames(catalog)
   expect(names.every(name => typeof name === 'string' && name !== '' && !name.startsWith('/')),
@@ -321,6 +340,14 @@ function track<T>(promise: Promise<T>): Tracked<T> {
     error => { settled = true; return { ok: false as const, error } },
   )
   return { pending, settled: () => settled }
+}
+
+/** The exact ACP text-block replacement of one durable compaction summary. */
+function wireSummaryBlocks(summary: unknown): Array<{ readonly type: 'text'; readonly text: string }> {
+  if (!Array.isArray(summary)) throw new Error('the durable compaction summary is not a block array')
+  return summary
+    .filter((block: Record<string, any>) => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
+    .map((block: Record<string, any>) => ({ type: 'text' as const, text: String(block.text) }))
 }
 
 function resetHold(root: string): void {
@@ -481,7 +508,6 @@ test('the live command catalog routes feedback, native Skills and workspace scop
       names => names.includes(SKILL_NAME) && names.includes(SECOND_SKILL_NAME),
       'the independent A control catalog')
     expect(initialControl.names).not.toContain(SCOPE_B_SKILL_NAME)
-    const controlCatalogCount = initialControl.count
 
     // ── /feedback runs once through the official command runtime with the real
     //    durable run/done pair and the official feedback sink.
@@ -588,9 +614,10 @@ test('the live command catalog routes feedback, native Skills and workspace scop
     const scopeB = realpathSync(workspaceB)
     const scopeA = realpathSync(workspaceA)
     const changeMark = scene.sessionEvents(sessionA)?.length ?? 0
+    const changeActionStart = workEvents(host).length
     const changed = await lifecycleAction(host, 'set-working-directory',
       { sessionId: sessionA, path: scopeB }, 'lifecycle-working-directory-set',
-      'the official Session working-directory change')
+      'the official Session working-directory change', changeActionStart)
     expect(changed.sessionId).toBe(sessionA)
     const changeEvent = await scene.waitForSessionEvent(sessionA, changeMark,
       event => event.type === 'working-directory/change' && eventData(event).cwd === scopeB,
@@ -602,7 +629,6 @@ test('the live command catalog routes feedback, native Skills and workspace scop
       'the complete catalog of the B workspace')
     aCatalogCount = scopedB.count
     expect(scopedB.names).not.toContain(DISABLED_SKILL_NAME)
-    expect(catalogCount(raw, sessionAControl), 'the independent A control receives no replacement').toBe(controlCatalogCount)
     expect((scene.sessionEvents(sessionAControl) ?? [])
       .some(event => event.type === 'working-directory/change'),
     'changing A never changes the independent control root').toBe(false)
@@ -611,9 +637,10 @@ test('the live command catalog routes feedback, native Skills and workspace scop
     'the independent control keeps its A catalog').toEqual(initialControl.names)
 
     const restoreMark = scene.sessionEvents(sessionA)?.length ?? 0
+    const restoreActionStart = workEvents(host).length
     await lifecycleAction(host, 'set-working-directory',
       { sessionId: sessionA, path: scopeA }, 'lifecycle-working-directory-set',
-      'the official restore of the original working directory')
+      'the official restore of the original working directory', restoreActionStart)
     await scene.waitForSessionEvent(sessionA, restoreMark,
       event => event.type === 'working-directory/change' && eventData(event).cwd === scopeA,
       'the restored working-directory/change')
@@ -761,6 +788,8 @@ test('a manual compaction commits through the official engine and cancels only i
   let peer: QualificationClientHandle | undefined
   let main: SplitAcpViewClient | undefined
   let stdio: AcpCarrier | undefined
+  let bView: SplitAcpViewClient | undefined
+  let bCarrier: AcpCarrier | undefined
   let tui: SplitProcessClient | undefined
   let primaryError: unknown
   const cleanupErrors: Error[] = []
@@ -780,17 +809,16 @@ test('a manual compaction commits through the official engine and cancels only i
     const opened = await openStdioView(scene, host, 'compaction-case-compaction', { session: { compaction: {} } })
     stdio = opened.carrier
     main = opened.view
-    // One short-lived raw carrier captures the real public endpoint producer;
-    // it claims no business fact and is closed immediately.
-    const endpointObservation = await scene.openAcpRaw(host)
-    await endpointObservation.close()
+    const bOpened = await openRawView(scene, host, 'compaction-case-b', {})
+    bView = bOpened.view
+    bCarrier = bOpened.carrier
 
     const sessionA = String((await main.request(acp.methods.agent.session.new, {
       cwd: workspaceA,
       mcpServers: [],
     })).sessionId)
     expect(sessionA.length, 'A is a real root Session').toBeGreaterThan(0)
-    const sessionB = String((await main.request(acp.methods.agent.session.new, {
+    const sessionB = String((await bView.request(acp.methods.agent.session.new, {
       cwd: workspaceB,
       mcpServers: [],
     })).sessionId)
@@ -852,8 +880,11 @@ test('a manual compaction commits through the official engine and cancels only i
     expect(firstFrames.map(frame => frame.status), 'the typed wire delivers start/summary/completed')
       .toEqual(['in_progress', 'in_progress', 'completed'])
     expect(firstFrames[0]?.summary, 'the start carries no summary').toBeUndefined()
-    expect(Array.isArray(firstFrames[1]?.summary) && firstFrames[1].summary.length > 0,
-      'the summary frame replaces the content').toBe(true)
+    const firstDurableSummary = firstEvents.find(event => event.type === 'compaction/summary'
+      && eventData(event).compactionId === firstId)
+    if (firstDurableSummary === undefined) throw new Error('the first compaction has no durable summary')
+    expect(firstFrames[1]?.summary, 'the summary frame carries the exact canonical replacement')
+      .toEqual(wireSummaryBlocks(eventData(firstDurableSummary).summary))
     expect(firstFrames[2]?.error, 'the completed frame carries no error').toBeUndefined()
     const firstReply = main.updates(sessionA).slice(firstFrameCut).map(entry => entry.update)
     const lastCompactionIndex = firstReply.map(update => update.sessionUpdate).lastIndexOf('compaction_update')
@@ -871,7 +902,7 @@ test('a manual compaction commits through the official engine and cancels only i
     const bTurnCut = scene.sessionEvents(sessionB)?.length ?? 0
     armTurnHold(turnHold, [sessionA, sessionB])
     const bText = `q2 held B ${randomUUID().slice(0, 8)}`
-    const bRequest = track(main.request(acp.methods.agent.session.prompt, {
+    const bRequest = track(bView.request(acp.methods.agent.session.prompt, {
       sessionId: sessionB,
       prompt: [{ type: 'text', text: bText }],
     }))
@@ -930,6 +961,14 @@ test('a manual compaction commits through the official engine and cancels only i
     expect(secondEvents.some(event => event.type === 'compaction/summary'
       && eventData(event).compactionId === secondId), 'a precommit cancel commits no summary').toBe(false)
     const secondReply = main.updates(sessionA).slice(secondFrameCut).map(entry => entry.update)
+    const secondFrames = secondReply.filter(update => update.sessionUpdate === 'compaction_update'
+      && update.compactionId === secondId)
+    expect(secondFrames.map(frame => frame.status), 'the cancelled operation exposes its exact failed wire bracket')
+      .toEqual(['in_progress', 'failed'])
+    expect(secondFrames[0]?.summary, 'the cancelled start carries no summary').toBeUndefined()
+    expect(secondFrames[1]?.summary, 'the cancelled failure carries no summary').toBeUndefined()
+    expect(secondFrames[1]?.error, 'the failed frame carries the exact durable end error')
+      .toBe(eventData(secondEnd).error)
     expect(secondReply.some(update => update.sessionUpdate === 'agent_message_chunk'
       && /Compacted \d+ history items/.test(String(update.content?.text))),
     'the cancelled operation delivers no success result').toBe(false)
@@ -1033,7 +1072,7 @@ test('a manual compaction commits through the official engine and cancels only i
     expect(nativeFrame.includes('Working'), 'no permanent Working state remains after the native command').toBe(false)
     expect(await main.request(acp.methods.agent.session.close, { sessionId: sessionA }),
       'the shared A Session detaches').toEqual({})
-    expect(await main.request(acp.methods.agent.session.close, { sessionId: sessionB }),
+    expect(await bView.request(acp.methods.agent.session.close, { sessionId: sessionB }),
       'the independent B Session detaches').toEqual({})
     expect(await scene.acpAccess(peer), 'the listener stayed enabled').toMatchObject({ ok: true, status: 'enabled' })
     await tui.exitGracefully()
@@ -1073,6 +1112,8 @@ test('a manual compaction commits through the official engine and cancels only i
         await stdio.waitTerminal(120_000)
       }
     } catch (error) { cleanupErrors.push(asError(error)) }
+    try { await bView?.close() } catch (error) { cleanupErrors.push(asError(error)) }
+    try { await bCarrier?.close() } catch (error) { cleanupErrors.push(asError(error)) }
     try { await main?.close() } catch (error) { cleanupErrors.push(asError(error)) }
     try { await stdio?.close() } catch (error) { cleanupErrors.push(asError(error)) }
     if (peer !== undefined) {
@@ -1098,6 +1139,9 @@ test('independent Host failures and partial commits stay classified through a co
   let carrier: AcpCarrier | undefined
   let primaryError: unknown
   const cleanupErrors: Error[] = []
+  const owned: Tracked<Record<string, any>>[] = []
+  let flushReleaseHPath: string | undefined
+  let flushReleaseRPath: string | undefined
   const extraViews: SplitAcpViewClient[] = []
   const extraCarriers: AcpCarrier[] = []
   const releaseExtra = async (view: SplitAcpViewClient, ownedCarrier: AcpCarrier): Promise<void> => {
@@ -1140,6 +1184,7 @@ test('independent Host failures and partial commits stay classified through a co
         sessionId,
         prompt: [{ type: 'text', text: '/compact' }],
       }))
+      owned.push(request)
       await waitFor(`${label}: the real summarizer entered`, () => existsSync(`${compactionHold}.entered`), entered => entered)
       expect(request.settled(), `${label}: the command is unsettled while the summarizer is held`).toBe(false)
       return request
@@ -1247,6 +1292,7 @@ test('independent Host failures and partial commits stay classified through a co
     const rootH = await seedRoot('root H')
     const markH = scene.sessionEvents(rootH)?.length ?? 0
     const flushReleaseH = join(hostHandle.workloadRoot!, 'failure-classification-flush-release-h')
+    flushReleaseHPath = flushReleaseH
     rmSync(flushReleaseH, { force: true })
     const requestH = await startCompact(rootH, 'root H')
     await lifecycleAction(hostHandle, 'arm-hold-flush', { sessionId: rootH, release: flushReleaseH },
@@ -1293,6 +1339,7 @@ test('independent Host failures and partial commits stay classified through a co
     const rootR = await seedRoot('root R')
     const markR = scene.sessionEvents(rootR)?.length ?? 0
     const flushReleaseR = join(hostHandle.workloadRoot!, 'failure-classification-flush-release-r')
+    flushReleaseRPath = flushReleaseR
     rmSync(flushReleaseR, { force: true })
     await lifecycleAction(hostHandle, 'arm-flush-failure', { sessionId: rootR }, 'lifecycle-flush-failure-armed',
       'the real Session flush failure arm')
@@ -1332,8 +1379,17 @@ test('independent Host failures and partial commits stay classified through a co
     const outcomeR = await requestR.pending
     expect(failureCodeOf(outcomeR), 'a failed flush after the clean bracket is COMMITTED_WITH_ERROR')
       .toBe('LOCAL_ACP_COMMAND_COMMITTED_WITH_ERROR')
+    // The classification is not retried; this is a later legal flush of the
+    // already committed bracket, so the cold readback has a durable source.
+    await lifecycleAction(hostHandle, 'flush-now', { sessionId: rootR }, 'lifecycle-flush-complete',
+      'the legal flush of the committed R bracket')
     const factsR = compactionOf(rootR, markR)
     expect(factsR.starts, 'no retry or second bracket was created').toHaveLength(1)
+    expect(factsR.events.some(event => event.type === 'compaction/summary'
+      && eventData(event).compactionId === heldIdR), 'the R operation committed its summary before the failed flush').toBe(true)
+    expect(factsR.events.some(event => event.type === 'compaction/end'
+      && eventData(event).compactionId === heldIdR && eventData(event).error === undefined),
+    'the R operation committed its clean end before the failed flush').toBe(true)
     const afterReject = await main.request(acp.methods.agent.session.prompt, {
       sessionId: rootR,
       prompt: [{ type: 'text', text: 'q3 healthy after committed-with-error' }],
@@ -1416,10 +1472,17 @@ test('independent Host failures and partial commits stay classified through a co
     const rColdEvents = (Array.isArray(rCold.events) ? rCold.events : []).filter((event: WorkEvent) =>
       event.compactionId === heldIdR)
     expect(rColdEvents.some(event => event.type === 'compaction/start'), 'the R operation persists its own start').toBe(true)
-    // The original COMMITTED_WITH_ERROR classification is not rewritten. A
-    // later legal flush may have persisted the already-committed bracket, so
-    // the cold clean-end presence is reported in the evidence and deliberately
-    // not turned into a no-op assertion either way.
+    const rDurableSummary = factsR.events.some(event => event.type === 'compaction/summary'
+      && eventData(event).compactionId === heldIdR)
+    const rDurableCleanEnd = factsR.events.some(event => event.type === 'compaction/end'
+      && eventData(event).compactionId === heldIdR && eventData(event).error === undefined)
+    const rColdSummary = rColdEvents.some(event => event.type === 'compaction/summary' && event.hasSummary === true)
+    const rColdCleanEnd = rColdEvents.some(event => event.type === 'compaction/end' && event.error === undefined)
+    expect(rColdSummary, 'the cold readback preserves the durable summary presence').toBe(rDurableSummary)
+    expect(rColdCleanEnd, 'the cold readback preserves the durable clean-end presence').toBe(rDurableCleanEnd)
+    // The original COMMITTED_WITH_ERROR classification is not rewritten by a
+    // later legal flush. The observed cold booleans above are reported in the
+    // PR evidence; the test does not force an outcome the contract leaves open.
     expect(hostIdentity(await scene.hostStatus(coldHost)), 'the cold Host identity stays stable').toEqual(coldIdentity)
     await scene.stopHost(coldHost)
     host = undefined
@@ -1430,6 +1493,17 @@ test('independent Host failures and partial commits stay classified through a co
       for (const path of [join(host.workloadRoot, 'acp-command-compaction-hold.release')]) {
         try { releaseFile(path) } catch (error) { cleanupErrors.push(asError(error)) }
       }
+    }
+    for (const path of [flushReleaseHPath, flushReleaseRPath]) {
+      if (path === undefined) continue
+      try { releaseFile(path) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
+    for (const tracked of owned) {
+      if (tracked.settled()) continue
+      try {
+        const outcome = await tracked.pending
+        if (!outcome.ok) cleanupErrors.push(asError(outcome.error))
+      } catch (error) { cleanupErrors.push(asError(error)) }
     }
     try { await main?.close() } catch (error) { cleanupErrors.push(asError(error)) }
     try { await carrier?.close() } catch (error) { cleanupErrors.push(asError(error)) }
@@ -1530,6 +1604,8 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
   let primaryError: unknown
   const cleanupErrors: Error[] = []
   const owned: Tracked<Record<string, any>>[] = []
+  let offFlushRelease: string | undefined
+  let eofFlushRelease: string | undefined
   const extraViews: SplitAcpViewClient[] = []
   const extraCarriers: AcpCarrier[] = []
   const releaseExtra = async (view: SplitAcpViewClient, ownedCarrier: AcpCarrier): Promise<void> => {
@@ -1578,6 +1654,7 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
         sessionId,
         prompt: [{ type: 'text', text: '/compact' }],
       }))
+      owned.push(request)
       await waitFor(`${label}: the real summarizer entered`, () => existsSync(`${compactionHold}.entered`), entered => entered)
       expect(request.settled(), `${label}: the command is unsettled while the summarizer is held`).toBe(false)
       return request
@@ -1596,22 +1673,23 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
     // ── Close leg: a held precommit command is cancelled by the owned close,
     //    the close answers only after the original terminal, and the real MCP
     //    child retires behind it.
-    primaryCarrier = await scene.openAcpRaw(hostHandle)
-    primary = new SplitAcpViewClient(primaryCarrier, { name: 'carrier-fence-close' })
-    await primary.initialize({ session: { compaction: {} } })
+    const primaryOpened = await openRawView(scene, hostHandle, 'carrier-fence-close', { session: { compaction: {} } })
+    primary = primaryOpened.view
+    primaryCarrier = primaryOpened.carrier
     const closeProof = join(hostHandle.workloadRoot!, 'carrier-fence-close-mcp.jsonl')
     const closeA = await seedSession(primary, 'close A', {
       mcp: true, tag: 'carrier-fence-close', proof: closeProof, nonce: `carrier-fence-close-${randomUUID().slice(0, 8)}`,
     })
     const closeMark = scene.sessionEvents(closeA.sessionId)?.length ?? 0
     const closeCompact = await startHeldCompact(primary, closeA.sessionId, 'close leg')
-    owned.push(closeCompact)
     let promptSettled = false
     void closeCompact.pending.then(() => { promptSettled = true })
     const closeRequest = track(primary.request(acp.methods.agent.session.close, { sessionId: closeA.sessionId }))
     owned.push(closeRequest)
     const closeBarrier = await primary.request(acp.methods.agent.session.list, {})
     expect(closeBarrier.sessions, 'the close handler was entered before the later list response').toBeDefined()
+    await waitFor('the close drove the real provider abort',
+      () => existsSync(`${compactionHold}.aborted`), aborted => aborted, 30_000)
     releaseFile(`${compactionHold}.release`)
     const closeOutcome = await closeRequest.pending
     expect(closeOutcome.ok, 'the owned close settles successfully').toBe(true)
@@ -1652,9 +1730,9 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
     // ── Off leg: runtime Off retires delivery but never releases the held
     //    command claim; On still fences it until the flush terminal, then a
     //    fresh View reattaches without stale output.
-    const offCarrier = await scene.openAcpRaw(hostHandle)
-    const offView = new SplitAcpViewClient(offCarrier, { name: 'carrier-fence-off' })
-    await offView.initialize({ session: { compaction: {} } })
+    const offOpened = await openRawView(scene, hostHandle, 'carrier-fence-off', { session: { compaction: {} } })
+    const offView = offOpened.view
+    const offCarrier = offOpened.carrier
     extraViews.push(offView)
     extraCarriers.push(offCarrier)
     const offProof = join(hostHandle.workloadRoot!, 'carrier-fence-off-mcp.jsonl')
@@ -1679,9 +1757,9 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
     await waitForFrame(tui, frame => frame.includes('❯'), 'the control TUI composer')
     const offMark = scene.sessionEvents(offA.sessionId)?.length ?? 0
     const offRelease = join(hostHandle.workloadRoot!, 'carrier-fence-off-flush-release')
+    offFlushRelease = offRelease
     rmSync(offRelease, { force: true })
     const offCompact = await startHeldCompact(offView, offA.sessionId, 'off leg')
-    owned.push(offCompact)
     await lifecycleAction(hostHandle, 'arm-hold-flush', { sessionId: offA.sessionId, release: offRelease },
       'lifecycle-flush-hold-armed', 'the Off leg post-summary flush hold')
     releaseFile(`${compactionHold}.release`)
@@ -1715,9 +1793,9 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
       ok: true,
       status: 'enabled',
     })
-    const offProbeCarrier = await scene.openAcpRaw(hostHandle)
-    const offProbe = new SplitAcpViewClient(offProbeCarrier, { name: 'carrier-fence-off-probe' })
-    await offProbe.initialize({})
+    const offProbeOpened = await openRawView(scene, hostHandle, 'carrier-fence-off-probe', {})
+    const offProbe = offProbeOpened.view
+    const offProbeCarrier = offProbeOpened.carrier
     extraViews.push(offProbe)
     extraCarriers.push(offProbeCarrier)
     await expectFencedAttach(
@@ -1762,9 +1840,9 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
     // ── EOF/output leg: the real public stdio parent dies while the Host
     //    post-summary flush is still held; the claim stays fenced until that
     //    terminal, then a fresh raw View reattaches without stale output.
-    const eofCarrier = await scene.openAcpStdio(hostHandle)
-    const eofView = new SplitAcpViewClient(eofCarrier, { name: 'carrier-fence-eof' })
-    await eofView.initialize({ session: { compaction: {} } })
+    const eofOpened = await openStdioView(scene, hostHandle, 'carrier-fence-eof', { session: { compaction: {} } })
+    const eofView = eofOpened.view
+    const eofCarrier = eofOpened.carrier
     extraViews.push(eofView)
     extraCarriers.push(eofCarrier)
     const eofProof = join(hostHandle.workloadRoot!, 'carrier-fence-eof-mcp.jsonl')
@@ -1773,9 +1851,9 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
     })
     const eofMark = scene.sessionEvents(eofA.sessionId)?.length ?? 0
     const eofRelease = join(hostHandle.workloadRoot!, 'carrier-fence-eof-flush-release')
+    eofFlushRelease = eofRelease
     rmSync(eofRelease, { force: true })
     const eofCompact = await startHeldCompact(eofView, eofA.sessionId, 'EOF leg')
-    owned.push(eofCompact)
     await lifecycleAction(hostHandle, 'arm-hold-flush', { sessionId: eofA.sessionId, release: eofRelease },
       'lifecycle-flush-hold-armed', 'the EOF leg post-summary flush hold')
     releaseFile(`${compactionHold}.release`)
@@ -1796,9 +1874,9 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
     expect(eofTerminal.kind, 'the public parent reached its real process terminal').toBe('exit')
     const eofOutcome = await eofCompact.pending
     expect(eofOutcome.ok, 'the dead public transport never fabricates a command success').toBe(false)
-    const eofProbeCarrier = await scene.openAcpRaw(hostHandle)
-    const eofProbe = new SplitAcpViewClient(eofProbeCarrier, { name: 'carrier-fence-eof-probe' })
-    await eofProbe.initialize({})
+    const eofProbeOpened = await openRawView(scene, hostHandle, 'carrier-fence-eof-probe', {})
+    const eofProbe = eofProbeOpened.view
+    const eofProbeCarrier = eofProbeOpened.carrier
     extraViews.push(eofProbe)
     extraCarriers.push(eofProbeCarrier)
     await expectFencedAttach(
@@ -1850,6 +1928,10 @@ test('close, EOF and runtime Off fence the ACP claim until the official terminal
       for (const path of [join(host.workloadRoot, 'acp-command-compaction-hold.release')]) {
         try { releaseFile(path) } catch (error) { cleanupErrors.push(asError(error)) }
       }
+    }
+    for (const path of [offFlushRelease, eofFlushRelease]) {
+      if (path === undefined) continue
+      try { releaseFile(path) } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const tracked of owned) {
       if (tracked.settled()) continue

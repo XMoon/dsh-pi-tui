@@ -355,17 +355,18 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
     views.push(extra.view)
     carriers.push(extra.carrier)
     const extraCaps = extra.initialized.agentCapabilities ?? {}
-    const semantic = (value: Record<string, any>) => ({
+    const semantic = (value: Record<string, any>, authMethods: unknown) => ({
       loadSession: value.loadSession,
-      authMethods: extra.initialized.authMethods,
+      authMethods,
       sessionCapabilities: value.sessionCapabilities,
       promptCapabilities: value.promptCapabilities,
       mcpCapabilities: value.mcpCapabilities,
       fs: value.fs,
       terminal: value.terminal,
     })
-    expect(semantic(extraCaps), 'client-declared fs/terminal/auth claims change no Agent capability')
-      .toEqual(semantic(caps))
+    expect(semantic(extraCaps, extra.initialized.authMethods),
+      'client-declared fs/terminal/auth claims change no Agent capability')
+      .toEqual(semantic(caps, mainInit.authMethods))
     const extraCreated = await extra.view.request(acp.methods.agent.session.new, {
       cwd: otherWorkspace,
       mcpServers: [],
@@ -465,6 +466,7 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
 
     // A real invalid mode and an unsupported audio prompt are refused before
     // any Host write.
+    const modeMark = scene.sessionEvents(sessionMain)?.length ?? 0
     const invalidMode = await expectAcpFailure(
       main.view.request(acp.methods.agent.session.setMode, { sessionId: sessionMain, modeId: 'stable-v1-invalid-mode' }),
       { rpcCode: -32602, dataCode: 'LOCAL_ACP_CONFIG_INVALID_OPTION' },
@@ -472,6 +474,8 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
     )
     expect(invalidMode.message ?? invalidMode.data?.text, 'the invalid-mode refusal carries a real message')
       .toBeTruthy()
+    expect((scene.sessionEvents(sessionMain) ?? []).slice(modeMark)
+      .some(event => event.type === 'plan/mode'), 'the invalid mode appends no plan/mode fact').toBe(false)
     const beforeAudio = scene.sessionEvents(sessionMain)?.length ?? 0
     await expectAcpFailure(
       main.view.request(acp.methods.agent.session.prompt, {
@@ -517,19 +521,26 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
 
     // ── The session-lifecycle append refusals keep their own invalid-params
     //    class without creating a Session, Agent, MCP child or durable write.
-    const probePath = join(workRoot!, 'b1-control.json')
-    expect(probePath.endsWith('b1-control.json'), 'the acceptance probe names the existing B1 control file').toBe(true)
     const targetBefore = probeFacts(await control(host, 'probe', { sessionId: sessionMain }), sessionMain, 'append refusals before')
     const sessionIdsBefore = new Set(await scene.sessionIds())
     const logCountBefore = scene.hostSessionLogCount()
     const durableBefore = JSON.stringify(scene.sessionEvents(sessionMain) ?? [])
-    const mcpStartsBefore = readProof(join(workRoot!, 'scoped-mcp-server.jsonl'))
-      .filter(line => line.kind === 'server-start').length
-
+    const refusalProof = join(workRoot!, 'stable-v1-refusal-mcp.jsonl')
+    const refusalDeclaration = {
+      name: 'stable-v1-refusal',
+      command: process.execPath,
+      args: [host.scopedMcpServerPath],
+      env: [
+        { name: 'B0_FIXTURE_PROOF', value: refusalProof },
+        { name: 'B0_SERVER_TAG', value: 'stable-v1-refusal' },
+        { name: 'B0_RUN_NONCE', value: `stable-v1-refusal-${randomUUID().slice(0, 8)}` },
+      ],
+    }
+    const refusalUpdateCut = other.view.updates(sessionMain).length
     const refusals = [
       ['new override mode', acp.methods.agent.session.new, {
         cwd: otherWorkspace,
-        mcpServers: [],
+        mcpServers: [refusalDeclaration],
         systemPrompt: { mode: 'override', content: [{ type: 'text', text: 'stable-v1-override' }] },
       }],
       ['resume empty append', acp.methods.agent.session.resume, {
@@ -554,6 +565,11 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
       expect(failure.data?.sessionId === undefined || typeof failure.data.sessionId === 'string',
         `${label}: any Session id in the refusal is a real wire value`).toBe(true)
     }
+    expect(other.view.updates(sessionMain).slice(refusalUpdateCut)
+      .filter(entry => ['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk',
+        'tool_call', 'tool_call_update', 'session_message', 'compaction_update']
+        .includes(String(entry.update.sessionUpdate))),
+    'the refused lifecycle entries deliver no historical replay on the foreign connection').toEqual([])
     const targetAfter = probeFacts(await control(host, 'probe', { sessionId: sessionMain }), sessionMain, 'append refusals after')
     expect(targetAfter.hostPid, 'the refused appends never replace the Host').toBe(targetBefore.hostPid)
     expect(targetAfter.agentId, 'the refused appends keep the exact live Agent').toBe(targetBefore.agentId)
@@ -565,25 +581,25 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
     expect(new Set(sessionIdsAfter), 'the refused appends create no new durable Session').toEqual(sessionIdsBefore)
     expect(scene.hostSessionLogCount(), 'the refused appends add no Session log').toBe(logCountBefore)
     expect(JSON.stringify(scene.sessionEvents(sessionMain) ?? []), 'the refused appends alter no durable record').toBe(durableBefore)
-    expect(readProof(join(workRoot!, 'scoped-mcp-server.jsonl'))
-      .filter(line => line.kind === 'server-start').length, 'the refused appends start no MCP child').toBe(mcpStartsBefore)
+    expect(readProof(refusalProof), 'the refused append with a real scoped MCP declaration starts no MCP child').toEqual([])
 
-    // The refused lifecycle entries leave no residual claim: a legal attach and
-    // prompt on the exact closed Session still works.
-    const legal = await other.view.request(acp.methods.agent.session.resume, {
+    // The refused lifecycle entries leave no residual claim on the foreign
+    // connection: the ALREADY-OPEN main connection must acquire the exact
+    // Session, prompt and close.
+    const legal = await main.view.request(acp.methods.agent.session.resume, {
       sessionId: sessionMain,
       cwd: otherWorkspace,
       mcpServers: [],
     })
     expect(legal !== null && typeof legal === 'object', 'a legal resume still settles').toBe(true)
     const legalBefore = scene.sessionEvents(sessionMain)?.length ?? 0
-    const legalPrompt = await other.view.request(acp.methods.agent.session.prompt, {
+    const legalPrompt = await main.view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionMain,
       prompt: [{ type: 'text', text: 'stable-v1-legal-attach-prompt' }],
     })
     expect(legalPrompt.stopReason, 'the legal attach serves an ordinary turn').toBe('end_turn')
     await waitForPromptTurn(scene, sessionMain, legalBefore, 'stable-v1-legal-attach-prompt', 'legal attach turn')
-    expect(await other.view.request(acp.methods.agent.session.close, { sessionId: sessionMain }),
+    expect(await main.view.request(acp.methods.agent.session.close, { sessionId: sessionMain }),
       'the legal attach detaches').toEqual({})
 
     // ── The Host identity and its real consumer session survive every refusal.

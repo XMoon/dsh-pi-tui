@@ -8215,6 +8215,28 @@ async function handleOpenAcpCarrierStdio(message) {
   const bound = typeof message.hostId === 'string'
     ? resolveAcpCarrierHost(message.hostId, label)
     : undefined
+  // The stdio bridge is a real consumer of the existing ACP root; capture the
+  // creator identity before any initialize response can fail, so a failed
+  // SDK initialization still has deterministic FINALIZE ownership. This is
+  // test-only ownership evidence, not a product endpoint fact.
+  if (bound !== undefined) {
+    const scope = acpScopeReservation
+    if (scope !== undefined && scope.scopeId === bound.scopeId) {
+      const rootFacts = acpPathFacts(scope.root)
+      if (rootFacts.present) {
+        if (!rootFacts.isDirectory || rootFacts.isSymbolicLink
+          || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700) {
+          throw new Error(`${label}: the ACP root is not the owned 0700 directory`)
+        }
+        if (scope.ownedRootFacts !== undefined
+          && (scope.ownedRootFacts.dev !== rootFacts.dev || scope.ownedRootFacts.ino !== rootFacts.ino)) {
+          throw new Error(`${label}: the ACP root identity changed after capture`)
+        }
+        scope.ownedRoot = true
+        scope.ownedRootFacts = { dev: rootFacts.dev, ino: rootFacts.ino }
+      }
+    }
+  }
   const program = scene.installation.dshInvocation[0]
   const argv = [...scene.installation.dshInvocation.slice(1), '--profile', 'pi-tui', 'acp', 'stdio']
   const env = { ...scene.installation.env }
