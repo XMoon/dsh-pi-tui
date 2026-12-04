@@ -2233,6 +2233,9 @@ export interface SessionWorkspaceOpenOptions {
   readonly onConfirmArchiveStop?: SessionWorkspacePanelHost['onConfirmArchiveStop']
   /** SB-3: restore one proven archived Session. */
   readonly onUnarchiveSession?: SessionWorkspacePanelHost['onUnarchiveSession']
+  /** SB-4A: pin/unpin the exact painted Session through the ONE root owner. */
+  readonly onPinSession?: SessionWorkspacePanelHost['onPinSession']
+  readonly onUnpinSession?: SessionWorkspacePanelHost['onUnpinSession']
   /** SB-3: copy the complete canonical Session id through the shared policy. */
   readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
   /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
@@ -29526,6 +29529,22 @@ export class TuiApp {
             return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
           }
           return options.onUnarchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onPinSession === undefined ? {} : {
+        onPinSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
+          }
+          return options.onPinSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onUnpinSession === undefined ? {} : {
+        onUnpinSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
+          }
+          return options.onUnpinSession!(sessionId, viewRevision)
         },
       }),
       ...(options.onCopySessionId === undefined ? {} : {

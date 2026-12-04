@@ -218,6 +218,10 @@ test('the first complete baseline is the ONLY ready proof and opens exactly ONE 
   assert.equal(observation.archiveState('s1'), 'archived')
   assert.equal(observation.archiveState('s2'), 'current')
   assert.equal(observation.archiveState('unknown-session'), 'current', 'a ready view proves unarchived')
+  assert.equal(observation.pinState('s2'), 'pinned')
+  assert.equal(observation.pinState('s1'), 'unpinned')
+  assert.equal(observation.pinState('unknown-session'), 'unpinned', 'a ready view proves not pinned')
+  assert.equal(observation.pinState('s2'), 'pinned', 'the pin proof is independent of the archive posture')
 })
 
 test('archive and pin increments replace their OWN complete set and never the other', async () => {
@@ -418,6 +422,7 @@ test('a transport generation replacement withdraws the ready proof synchronously
   for (const listener of facts.generationListeners) listener()
   assert.equal(observation.snapshot().state, 'unknown', 'the stale ready view is withdrawn synchronously')
   assert.equal(observation.archiveState('s1'), 'unknown', 'a stale transport generation proves no archive fact')
+  assert.equal(observation.pinState('s1'), 'unknown', 'a stale transport generation proves no pin fact either')
   assert.equal(facts.follows(), 1, 'a non-terminal replacement keeps the ONE recovering follow')
 
   changed = nextChange()

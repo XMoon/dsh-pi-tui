@@ -19,6 +19,13 @@ import {
   SESSION_ARCHIVE_STOP_REQUESTED_NOTICE,
   SESSION_ARCHIVE_UNKNOWN_NOTICE,
   SESSION_ARCHIVE_UNAVAILABLE_NOTICE,
+  SESSION_PINNED_NOTICE,
+  SESSION_PIN_BUSY_NOTICE,
+  SESSION_PIN_STATE_UNKNOWN_NOTICE,
+  SESSION_PIN_UNKNOWN_NOTICE,
+  SESSION_PIN_UNAVAILABLE_NOTICE,
+  SESSION_UNPINNED_NOTICE,
+  SESSION_UNPIN_UNKNOWN_NOTICE,
   SESSION_UNARCHIVED_NOTICE,
   SessionArchiveActionOwner,
 } from '../../src/app/command/session-archive-action.ts'
@@ -110,12 +117,15 @@ interface Harness {
   readonly owner: SessionArchiveActionOwner
   readonly observation: WorkspaceArchiveObservation
   readonly calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }>
+  readonly pinCalls: Array<{ readonly op: 'pin' | 'unpin'; readonly sessionId: string }>
   readonly revision: () => number
-  readonly publish: (archive: readonly string[]) => Promise<void>
+  readonly publish: (archive: readonly string[], pinned?: readonly string[]) => Promise<void>
 }
 
 function harness(options: {
-  readonly mutation?: SessionArchiveMutationPort
+  readonly mutation?: Omit<SessionArchiveMutationPort, 'pin' | 'unpin'>
+  readonly pin?: SessionArchiveMutationPort['pin']
+  readonly unpin?: SessionArchiveMutationPort['unpin']
   readonly unresolved?: (sessionId: string) => boolean
   readonly current?: () => string | undefined
 } = {}): Harness {
@@ -136,7 +146,8 @@ function harness(options: {
     diag.dispose()
   })
   const calls: Harness['calls'] = []
-  const mutation: SessionArchiveMutationPort | undefined = options.mutation ?? {
+  const pinCalls: Harness['pinCalls'] = []
+  const base: Omit<SessionArchiveMutationPort, 'pin' | 'unpin'> = options.mutation ?? {
     archiveCurrentSupported: true,
     archive: async (sessionId, archiveOptions) => {
       calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
@@ -147,20 +158,31 @@ function harness(options: {
       return { kind: 'unarchived' }
     },
   }
+  const mutation: SessionArchiveMutationPort = {
+    ...base,
+    pin: options.pin ?? (async (sessionId) => {
+      pinCalls.push({ op: 'pin', sessionId })
+      return { kind: 'pinned' }
+    }),
+    unpin: options.unpin ?? (async (sessionId) => {
+      pinCalls.push({ op: 'unpin', sessionId })
+      return { kind: 'unpinned' }
+    }),
+  }
   const owner = new SessionArchiveActionOwner({
-    mutation: options.mutation ?? mutation,
+    mutation,
     observation,
     hasUnresolvedContent: options.unresolved ?? (() => false),
     currentSessionId: options.current ?? (() => CURRENT),
     diag,
   })
-  const publish = async (archived: readonly string[]): Promise<void> => {
+  const publish = async (archived: readonly string[], pinned: readonly string[] = []): Promise<void> => {
     const changed = new Promise<void>(resolve => { pending.push(resolve) })
     facts.handle().push({
       type: 'baseline',
       items: [{ workspaceId: 'ws-a', path: '/ws', title: 'A', sessionIds: [TARGET, CURRENT] }],
       archivedSessionIds: archived,
-      pinnedSessionIds: [],
+      pinnedSessionIds: pinned,
     })
     await changed
   }
@@ -168,6 +190,7 @@ function harness(options: {
     owner,
     observation,
     calls,
+    pinCalls,
     revision: () => observation.revision(),
     publish,
   }
@@ -199,7 +222,7 @@ test('a non-current target keeps its archive right even when the current Session
 
 test('Direct refuses the actual current archive and stop; a sibling still archives and Unarchive stays free', async () => {
   const calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }> = []
-  const directMutation: SessionArchiveMutationPort = {
+  const directMutation: Omit<SessionArchiveMutationPort, 'pin' | 'unpin'> = {
     archiveCurrentSupported: false,
     archive: async (sessionId, archiveOptions): Promise<SessionArchiveMutationResult> => {
       calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
@@ -418,4 +441,132 @@ test('the confirmed stop re-reads the exact current target and unresolved conten
   const confirmed = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
   assert.equal(confirmed.kind, 'archived')
   assert.equal(stopDispatches, 1, 'the cleared target dispatches the ONE explicit stop')
+})
+
+test('pin and unpin dispatch ONE metadata verb each and ignore the archive-only draft precheck', async () => {
+  const h = harness({ unresolved: () => true, current: () => TARGET })
+  await h.publish([])
+  const pinned = await h.owner.pin({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(pinned, { kind: 'pinned', notice: SESSION_PINNED_NOTICE })
+  assert.deepEqual(h.pinCalls, [{ op: 'pin', sessionId: TARGET }],
+    'the current Session with a nonempty draft still admits Pin: it is metadata, not a writer or archive')
+  await h.publish([], [TARGET])
+  const unpinned = await h.owner.unpin({ sessionId: TARGET, viewRevision: h.revision() })
+  assert.deepEqual(unpinned, { kind: 'unpinned', notice: SESSION_UNPINNED_NOTICE })
+  assert.deepEqual(h.pinCalls, [
+    { op: 'pin', sessionId: TARGET },
+    { op: 'unpin', sessionId: TARGET },
+  ])
+  assert.deepEqual(h.calls, [], 'pin/unpin never dispatches an archive write')
+})
+
+test('pin requires the accepted view to prove the exact opposite state on a current unarchived row', async () => {
+  const h = harness()
+  await h.publish([], [TARGET])
+  assert.deepEqual(await h.owner.pin({ sessionId: TARGET, viewRevision: h.revision() }), { kind: 'stale' },
+    'an already pinned row offers Unpin, not a second Pin')
+  const painted = h.revision()
+  await h.publish([], [])
+  assert.deepEqual(await h.owner.unpin({ sessionId: TARGET, viewRevision: painted }), { kind: 'stale' },
+    'a newer accepted view invalidates the captured pin verb')
+  assert.deepEqual(h.pinCalls, [], 'no stale pin/unpin dispatched')
+
+  const archivedHarness = harness()
+  await archivedHarness.publish([TARGET], [TARGET])
+  assert.deepEqual(await archivedHarness.owner.pin({ sessionId: TARGET, viewRevision: archivedHarness.revision() }),
+    { kind: 'stale' }, 'archive takes precedence over a stale pin frame')
+  assert.deepEqual(await archivedHarness.owner.unpin({ sessionId: TARGET, viewRevision: archivedHarness.revision() }),
+    { kind: 'stale' })
+  assert.deepEqual(archivedHarness.pinCalls, [])
+
+  const unknown = harness()
+  assert.deepEqual(await unknown.owner.pin({ sessionId: TARGET, viewRevision: unknown.revision() }), {
+    kind: 'unavailable',
+    notice: SESSION_PIN_STATE_UNKNOWN_NOTICE,
+  })
+  assert.deepEqual(await unknown.owner.unpin({ sessionId: TARGET, viewRevision: unknown.revision() }), {
+    kind: 'unavailable',
+    notice: SESSION_PIN_STATE_UNKNOWN_NOTICE,
+  })
+  assert.deepEqual(unknown.pinCalls, [], 'an unprovable Workspace state dispatches no pin write')
+})
+
+test('pin shares the ONE per-target in-flight latch with archive and releases it at settlement', async () => {
+  let release!: (result: { readonly kind: 'pinned' }) => void
+  const gate = new Promise<{ readonly kind: 'pinned' }>(resolve => { release = resolve })
+  let dispatches = 0
+  const h = harness({
+    pin: async () => {
+      dispatches += 1
+      return await gate
+    },
+  })
+  await h.publish([])
+  const target = { sessionId: TARGET, viewRevision: h.revision() }
+  const first = h.owner.pin(target)
+  assert.deepEqual(await h.owner.pin(target), { kind: 'busy', notice: SESSION_PIN_BUSY_NOTICE })
+  assert.deepEqual(await h.owner.unpin(target), { kind: 'busy', notice: SESSION_PIN_BUSY_NOTICE })
+  assert.deepEqual(await h.owner.archive(target), { kind: 'busy', notice: SESSION_ARCHIVE_BUSY_NOTICE },
+    'the archive verb keeps its own busy wording while sharing the SAME per-target latch')
+  assert.equal(dispatches, 1, 'only the first pin entry dispatched')
+  release({ kind: 'pinned' })
+  assert.deepEqual(await first, { kind: 'pinned', notice: SESSION_PINNED_NOTICE })
+  await h.publish([], [TARGET])
+  assert.deepEqual(await h.owner.unpin({ sessionId: TARGET, viewRevision: h.revision() }), {
+    kind: 'unpinned',
+    notice: SESSION_UNPINNED_NOTICE,
+  }, 'the real settlement releases the admission for a legal follow-up')
+})
+
+test('refused and indeterminate pin settlements keep verb-scoped truthful notices', async () => {
+  const refused = harness({
+    pin: async () => ({ kind: 'refused', code: 'session/not-found', message: 'gone' }),
+    unpin: async () => ({ kind: 'refused', code: 'gateway/bad-request', message: 'archived' }),
+  })
+  await refused.publish([])
+  assert.deepEqual(await refused.owner.pin({ sessionId: TARGET, viewRevision: refused.revision() }), {
+    kind: 'refused',
+    notice: 'Pin refused: gone',
+  })
+  await refused.publish([], [TARGET])
+  assert.deepEqual(await refused.owner.unpin({ sessionId: TARGET, viewRevision: refused.revision() }), {
+    kind: 'refused',
+    notice: 'Unpin refused: archived',
+  })
+
+  const unknown = harness({
+    pin: async () => ({ kind: 'indeterminate', message: 'transport lost' }),
+    unpin: async () => ({ kind: 'indeterminate', message: 'transport lost' }),
+  })
+  await unknown.publish([])
+  assert.deepEqual(await unknown.owner.pin({ sessionId: TARGET, viewRevision: unknown.revision() }), {
+    kind: 'indeterminate',
+    notice: SESSION_PIN_UNKNOWN_NOTICE,
+  })
+  await unknown.publish([], [TARGET])
+  assert.deepEqual(await unknown.owner.unpin({ sessionId: TARGET, viewRevision: unknown.revision() }), {
+    kind: 'indeterminate',
+    notice: SESSION_UNPIN_UNKNOWN_NOTICE,
+  })
+})
+
+test('an absent mutation capability keeps pin unavailable instead of faking a result', async () => {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  observation.start()
+  cleanups.push(() => { controller.abort(); observation.dispose(); diag.dispose() })
+  const owner = new SessionArchiveActionOwner({
+    mutation: undefined,
+    observation,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => CURRENT,
+    diag,
+  })
+  assert.deepEqual(await owner.pin({ sessionId: TARGET, viewRevision: 0 }), {
+    kind: 'unavailable',
+    notice: SESSION_PIN_UNAVAILABLE_NOTICE,
+  })
+  assert.equal((await owner.unpin({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
 })

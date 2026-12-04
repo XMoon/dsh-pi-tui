@@ -75,6 +75,7 @@ function view(input: {
   readonly status?: ReadonlyMap<string, SessionBrowserStatusRow>
   readonly workspaces?: readonly SessionWorkspaceFact[]
   readonly proven?: boolean
+  readonly pinnedSessionIds?: readonly string[]
   readonly scope?: SessionWorkspaceScope
   readonly currentSessionId?: string
   readonly priorIdOrder?: readonly string[]
@@ -88,6 +89,7 @@ function view(input: {
     status: input.status,
     workspaces: input.workspaces ?? [],
     workspaceBaselineProven: input.proven ?? false,
+    pinnedSessionIds: input.pinnedSessionIds ?? [],
     scope: input.scope ?? ALL,
     currentSessionId: input.currentSessionId,
     ...(input.priorIdOrder === undefined ? {} : { priorIdOrder: input.priorIdOrder }),
@@ -507,7 +509,7 @@ test('unread never widens a quiet blank or search eligibility', () => {
   assert.equal(built.rowsById.has('blank'), false, 'unread alone does not force a quiet blank back into Browse')
   assert.equal(buildSessionWorkspaceView({
     rows: [blank], activity: undefined, answerEligibility: undefined, workspaces: [],
-    workspaceBaselineProven: false, scope: ALL, currentSessionId: undefined,
+    workspaceBaselineProven: false, pinnedSessionIds: [], scope: ALL, currentSessionId: undefined,
   }).listIds.length, 0)
 })
 
@@ -622,4 +624,150 @@ test('equal updatedAt keeps the roster order, and the previous order breaks the 
     activity: rows.map(entry => activity(entry.id, { attention: 'none', attentionSourceState: 'known' })),
   })
   assert.deepEqual(reordered.listIds, ['session-c', 'session-a', 'session-b'])
+})
+
+test('a proven pin set leads each group in its own MRU order across Activity priorities', () => {
+  const rows = [
+    row('unpinned-needs', 9_000),
+    row('recent-a', 8_000),
+    row('pinned-recent', 7_000),
+    row('pinned-working', 6_000),
+    row('pinned-needs', 5_000),
+  ]
+  const built = view({
+    rows,
+    activity: [
+      question('unpinned-needs'),
+      question('pinned-needs'),
+      activity('pinned-working', { running: true, attention: 'none', attentionSourceState: 'known' }),
+      activity('recent-a', { attention: 'none', attentionSourceState: 'known' }),
+      activity('pinned-recent', { attention: 'none', attentionSourceState: 'known' }),
+    ],
+    eligibility: [live('unpinned-needs'), live('pinned-needs')],
+    workspaces: [workspace('ws-a', rows.map(entry => entry.id))],
+    proven: true,
+    pinnedSessionIds: ['pinned-recent', 'pinned-working', 'pinned-needs'],
+  })
+  // The pinned section is the official MRU list, not Activity then time; every
+  // unpinned row keeps the original Activity -> updatedAt -> roster order.
+  assert.deepEqual(built.groups[0]!.ids, [
+    'pinned-recent', 'pinned-working', 'pinned-needs', 'unpinned-needs', 'recent-a',
+  ])
+  assert.equal(built.rowsById.get('pinned-recent')!.pin, 'pinned')
+  assert.equal(built.rowsById.get('pinned-working')!.pin, 'pinned')
+  assert.equal(built.rowsById.get('pinned-needs')!.pin, 'pinned')
+  assert.equal(built.rowsById.get('unpinned-needs')!.pin, 'unpinned')
+  assert.equal(built.rowsById.get('pinned-needs')!.priority, 'needs',
+    'leading never relabels the real Activity priority')
+
+  const visible = visibleWorkspaceBrowserRows(built, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => entry.sessionId), [
+    'pinned-recent', 'pinned-working', 'pinned-needs', 'unpinned-needs',
+  ], 'a pinned ordinary row is visible beyond the zero non-current watermark and costs no quota')
+  assert.ok(visible.some(entry => entry.kind === 'showMore'), 'Show more counts the remaining ordinary rows')
+
+  const unpinned = view({
+    rows,
+    activity: [
+      question('unpinned-needs'),
+      question('pinned-needs'),
+      activity('pinned-working', { running: true, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    eligibility: [live('unpinned-needs'), live('pinned-needs')],
+    workspaces: [workspace('ws-a', rows.map(entry => entry.id))],
+    proven: true,
+    pinnedSessionIds: [],
+  })
+  assert.deepEqual(unpinned.groups[0]!.ids, [
+    'unpinned-needs', 'pinned-needs', 'pinned-working', 'recent-a', 'pinned-recent',
+  ], 'unpin restores the ordinary Activity -> updatedAt -> roster order')
+  assert.ok([...unpinned.rowsById.values()].every(fact => fact.pin === 'unpinned'))
+})
+
+test('a legal pin default-expands its inactive Folder without consuming ordinary history', () => {
+  const ordinary = Array.from({ length: 10 }, (_, index) => row(`ordinary-${index}`, 9_000 - index))
+  const rows = [row('pinned-ordinary', 1_000), row('pinned-second', 900), ...ordinary]
+  const built = view({
+    rows,
+    workspaces: [workspace('ws-b', rows.map(entry => entry.id))],
+    proven: true,
+    pinnedSessionIds: ['pinned-ordinary', 'pinned-second'],
+  })
+  assert.equal(built.groups[0]!.ids.slice(0, 2).join(','), 'pinned-ordinary,pinned-second',
+    'the two pinned ordinary rows lead by official MRU')
+  const visible = visibleWorkspaceBrowserRows(built, { expanded: new Map(), historyLimit: new Map() })
+  const folder = visible[0]
+  assert.equal(folder?.kind, 'folder')
+  if (folder?.kind === 'folder') assert.equal(folder.expanded, true,
+    'an otherwise inactive Folder defaults open when it has a legal pinned row')
+  assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => entry.sessionId), [
+    'pinned-ordinary', 'pinned-second',
+  ], 'the zero non-current watermark hides ordinary rows but never a pinned one')
+  const more = visible.find(entry => entry.kind === 'showMore')
+  assert.equal(more?.kind === 'showMore' ? more.remaining : undefined, 10,
+    'Show more counts only the unpinned ordinary rows')
+
+  const collapsed = visibleWorkspaceBrowserRows(built, {
+    expanded: new Map([['ws-b', false]]),
+    historyLimit: new Map(),
+  })
+  assert.deepEqual(collapsed.map(entry => entry.id), ['workspace:ws-b'],
+    'explicit collapse still wins over the pin default-expansion')
+
+  const expandedLimit = visibleWorkspaceBrowserRows(built, {
+    expanded: new Map([['ws-b', true]]),
+    historyLimit: new Map([['ws-b', 3]]),
+  })
+  assert.deepEqual(expandedLimit.filter(entry => entry.kind === 'session').map(entry => entry.sessionId), [
+    'pinned-ordinary', 'pinned-second', 'ordinary-0', 'ordinary-1', 'ordinary-2',
+  ], 'the limit reveals ordinary rows after the ordered pin section')
+  const remaining = expandedLimit.find(entry => entry.kind === 'showMore')
+  assert.equal(remaining?.kind === 'showMore' ? remaining.remaining : undefined, 7)
+
+  const withoutPin = view({
+    rows,
+    workspaces: [workspace('ws-b', rows.map(entry => entry.id))],
+    proven: true,
+    pinnedSessionIds: [],
+  })
+  const collapsedByDefault = visibleWorkspaceBrowserRows(withoutPin, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(collapsedByDefault.map(entry => entry.id), ['workspace:ws-b'],
+    'without a pinned row the inactive Folder keeps its collapsed default')
+})
+
+test('unknown, unproven and archived pin facts never fabricate a marker or reorder', () => {
+  const rows = [row('session-b', 900), row('session-a', 1_000)]
+  const unproven = view({
+    rows,
+    proven: false,
+    pinnedSessionIds: ['session-b'],
+  })
+  assert.ok([...unproven.rowsById.values()].every(fact => fact.pin === 'unknown'),
+    'an unproven baseline never converts a pin id into a row fact')
+  assert.deepEqual(unproven.listIds, ['session-a', 'session-b'], 'the flat fallback keeps its official order')
+
+  const archived = view({
+    rows: [row('archived-but-stale-pin', 500, { archive: 'archived' }), row('ordinary', 1_000)],
+    workspaces: [workspace('ws-a', ['archived-but-stale-pin', 'ordinary'])],
+    proven: true,
+    pinnedSessionIds: ['archived-but-stale-pin'],
+    archiveFilter: 'show',
+  })
+  assert.equal(archived.rowsById.get('archived-but-stale-pin')!.archive, 'archived')
+  assert.equal(archived.rowsById.get('archived-but-stale-pin')!.pin, 'unknown',
+    'archive takes precedence over a stale pin frame')
+  assert.deepEqual(archived.groups[0]!.ids, ['ordinary', 'archived-but-stale-pin'],
+    'an archived row never leads through a stale pin id')
+
+  const blank = view({
+    rows: [row('quiet-blank', 500, { blank: true }), row('ordinary', 400)],
+    workspaces: [workspace('ws-a', ['quiet-blank', 'ordinary'])],
+    proven: true,
+    pinnedSessionIds: ['quiet-blank'],
+  })
+  assert.equal(blank.rowsById.has('quiet-blank'), false, 'a pinned quiet blank never revives an independent row')
+  const visible = visibleWorkspaceBrowserRows(blank, { expanded: new Map(), historyLimit: new Map() })
+  const folder = visible[0]
+  if (folder?.kind === 'folder') assert.equal(folder.expanded, false,
+    'a hidden pinned blank does not default-expand its Folder')
 })

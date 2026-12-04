@@ -359,6 +359,22 @@ export async function waitFor(label: string, predicate: () => boolean, timeoutMs
   throw new Error(`timed out waiting for ${label}`)
 }
 
+/** The async-predicate sibling of {@link waitFor}: the predicate itself reads a
+ *  REAL authoritative seam (for example a persistence handle) and the bounded
+ *  polling stays here instead of becoming a blind sleep in a test body. */
+export async function waitForAsync(
+  label: string,
+  predicate: () => Promise<boolean>,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
 /**
  * Wait until the TTY input is DELIVERABLE.
  *

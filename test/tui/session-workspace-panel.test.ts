@@ -94,8 +94,11 @@ function harness(options: {
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onInspectorSelection?: (selection: import('../../src/app/command/session-browser-presentation.ts').SessionInspectorSelection | undefined) => void
   readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly archiveCurrentSupported?: boolean
   readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
+  readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
   readonly isCurrent?: () => boolean
@@ -131,8 +134,11 @@ function harness(options: {
     ...(options.onUseDirectory === undefined ? {} : { onUseDirectory: options.onUseDirectory }),
     ...(options.onInspectorSelection === undefined ? {} : { onInspectorSelection: options.onInspectorSelection }),
     ...(options.onArchiveSession === undefined ? {} : { onArchiveSession: options.onArchiveSession }),
+    ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
     ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
     ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
+    ...(options.onPinSession === undefined ? {} : { onPinSession: options.onPinSession }),
+    ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
     ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
     ...(options.onSetArchiveFilter === undefined ? {} : { onSetArchiveFilter: options.onSetArchiveFilter }),
     onClose: () => { state.closes += 1 },
@@ -7014,8 +7020,9 @@ test('F3 opens the same-lease Actions page and copies the complete canonical Ses
   await h.paint()
   const page = h.view()
   assert.ok(page.includes('Session Actions · other-se'), `F3 opens the same-lease Actions page:\n${page}`)
-  assert.ok(page.includes('Copy Session ID') && page.includes('Archive session'), `only the SB-3 actions are painted:\n${page}`)
-  assert.ok(!page.includes('Pin session') && !page.includes('Fork session'), 'no future action is advertised')
+  assert.ok(page.includes('Copy Session ID') && page.includes('Archive session'), `only the installed actions are painted:\n${page}`)
+  assert.ok(!page.includes('Pin session') && !page.includes('Fork session'),
+    'a composition without the pin owner paints no pin verb, and no unimplemented Fork action is fabricated')
   h.vt.sendInput('\r')
   await h.paint()
   assert.deepEqual(copies, [OTHER], 'Copy sends the COMPLETE canonical id, never the short display id')
@@ -7081,6 +7088,98 @@ test('a typed active refusal opens the danger confirmation; Cancel writes nothin
   await h.paint()
   assert.deepEqual(stops, [{ sessionId: OTHER, revision: 7 }], 'the explicit Stop and Archive dispatches exactly once')
   assert.ok(h.view().includes('Archived · Stop requested'), 'the durable archive + stop request is stated, never "stopped"')
+  h.dispose()
+})
+
+test('an unrelated pin revision never retires the danger confirmation; Cancel drops the stale pin page and a pending stop settles', async () => {
+  const pins: string[] = []
+  const unpins: string[] = []
+  const stops: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  let resolveStop!: (outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void
+  const stopPending = new Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>(resolve => {
+    resolveStop = resolve
+  })
+  const h = harness({
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId) => {
+      unpins.push(sessionId)
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+    onArchiveSession: async () => ({ kind: 'needs-confirmation', activity: [{ kind: 'turn' }] }),
+    onConfirmArchiveStop: async (sessionId, revision) => {
+      stops.push({ sessionId, revision })
+      return stopPending
+    },
+  })
+  const workspace = (revision: number, pinned: readonly string[] = []) => ({
+    revision, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: pinned, baselineProven: true,
+    answerEligibility: undefined,
+  })
+  const rows = [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })]
+  h.handle.setSnapshot(snapshot({ rows, workspace: workspace(7) }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Pin session [P]'), 'the unpinned target has a pin offer behind the archive page')
+  assert.ok(/^> +Archive session/m.test(h.view()), 'Archive is the initial safe action without Copy')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Stop and archive?'), 'the active refusal owns the danger confirmation')
+
+  // An unrelated current-Session pin advances the Workspace revision while
+  // Confirm owns the seat. The confirmation must not be retired by the pin
+  // page's stale rule; the target is still present and the stop is not refused.
+  h.handle.setSnapshot(snapshot({ rows, workspace: workspace(8, [CURRENT]) }))
+  await h.paint()
+  assert.ok(h.view().includes('Stop and archive?'), 'the confirmation survives the unrelated pin revision')
+  assert.deepEqual(pins, [], 'a hidden pin offer never dispatches while Confirm owns the seat')
+  assert.deepEqual(unpins, [])
+  assert.deepEqual(stops, [], 'the confirmation remains a deliberate decision')
+
+  // Cancel returns to the parent Actions page only through the SAME stale-page
+  // normalization; because the parent pin page belongs to revision 7 it is
+  // retired to Browse instead of painting a stale Pin.
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(stops, [], 'Cancel still dispatches no stop/archive')
+  assert.ok(!h.view().includes('Session Actions'), 'Cancel does not resurrect the stale pin page')
+  assert.ok(!h.view().includes('Pin session [P]'), 'the stale pin verb is withdrawn')
+  assert.ok(h.view().includes('Sessions · 2'), 'the original legal Browse context is restored')
+  assert.deepEqual(pins, [])
+  assert.deepEqual(unpins, [])
+
+  // The same fixture now exercises the admitted Stop path: while the stop
+  // request is pending, another unrelated pin revision must not cancel or
+  // duplicate it; its own settlement remains authoritative.
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(/^> +Archive session/m.test(h.view()), 'the fresh page still starts on Archive')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Stop and archive?'), 'the fresh revision offers the danger confirmation again')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Requesting stop and archive…'), 'the explicit Stop is pending')
+  h.handle.setSnapshot(snapshot({ rows, workspace: workspace(9, [CURRENT]) }))
+  await h.paint()
+  assert.ok(h.view().includes('Requesting stop and archive…'), 'a pending stop is not cancelled by an unrelated pin revision')
+  assert.deepEqual(stops, [{ sessionId: OTHER, revision: 8 }], 'the pending stop keeps its captured revision and dispatches once')
+  resolveStop({ kind: 'archived', stopRequested: true, notice: 'Archived · Stop requested' })
+  await h.paint()
+  assert.ok(h.view().includes('Archived · Stop requested'), 'the admitted stop settles with its real outcome')
+  assert.deepEqual(pins, [])
+  assert.deepEqual(unpins, [])
   h.dispose()
 })
 
@@ -7604,4 +7703,396 @@ test('an unprovable archive row Actions page offers only the read-only Copy', as
   assert.ok(!page.includes('Archive session'), 'an unprovable archive fact offers no Archive')
   assert.ok(!/^> +Unarchive/m.test(page), 'an unprovable archive fact offers no Unarchive')
   h.dispose()
+})
+
+test('F3 pins and unpins the exact painted row through [P], and the proven marker/order follow', async () => {
+  const pins: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const unpins: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    onPinSession: async (sessionId, revision) => {
+      pins.push({ sessionId, revision })
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId, revision) => {
+      unpins.push({ sessionId, revision })
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    onCopySessionId: async () => true,
+  })
+  const workspace = {
+    revision: 4, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [] as readonly string[], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  // `p` on the browse list is ordinary query text / no action, never a pin.
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(pins, [], 'the local shortcut only exists while Actions owns input')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const page = h.view()
+  assert.ok(page.includes('Copy Session ID') && page.includes('Archive session'), `the SB-3 order is kept:\n${page}`)
+  assert.ok(page.includes('Pin session [P]'), `Pin is the explicit trailing verb:\n${page}`)
+  assert.ok(!page.includes('Unpin session'), 'one verb at a time: an unpinned row never paints Unpin')
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(pins, [{ sessionId: OTHER, revision: 4 }], 'p dispatches the SAME explicit pin sink once')
+  assert.ok(h.view().includes('Session pinned'), 'the truthful pin ACK is reported')
+  assert.ok(!h.view().includes('Session Actions'), 'the settled page returns to Browse')
+
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: { ...workspace, revision: 5, pinnedSessionIds: [OTHER] },
+  }))
+  await h.paint()
+  assert.match(h.view(), /Other session \[pinned\]/u, `the accepted pin set paints the whole state chip:\n${h.view()}`)
+  const frame = panelFrame(h)
+  const otherLine = lineIndexOf(frame, 'Other session [pinned]')
+  const currentLine = lineIndexOf(frame, 'Current session [current]')
+  assert.ok(otherLine >= 0 && currentLine >= 0 && otherLine < currentLine,
+    'the pinned row leads its group over the unpinned current row while keeping the current chip')
+
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Unpin session [P]'), `the pinned row offers Unpin only:\n${h.view()}`)
+  assert.ok(!h.view().includes('Pin session [P]'), 'both pin verbs are never painted together')
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(unpins, [{ sessionId: OTHER, revision: 5 }], 'Unpin dispatches the SAME captured target once')
+  assert.ok(h.view().includes('Session unpinned'))
+  h.dispose()
+})
+
+test('an accepted pin frame retires a stale PiTUI pin page, and the fresh offer dispatches once', async () => {
+  const pins: string[] = []
+  const unpins: string[] = []
+  const h = harness({
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId) => {
+      unpins.push(sessionId)
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+    onCopySessionId: async () => true,
+  })
+  const workspace = {
+    revision: 2, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [] as readonly string[], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace,
+  }))
+  await h.paint()
+  h.vt.sendInput('[B')
+  await h.paint()
+  h.vt.sendInput('[B')
+  await h.paint()
+  h.vt.sendInput('OR')
+  await h.paint()
+  assert.ok(h.view().includes('Pin session [P]'))
+
+  // A newer accepted snapshot changes the proven pin fact while the row lives.
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: { ...workspace, revision: 3, pinnedSessionIds: [OTHER] },
+  }))
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the stale page retires instead of showing a captured Pin')
+  assert.match(h.view(), /Other session \[pinned\]/u, 'the surviving row paints the accepted pin fact')
+  assert.deepEqual(pins, [], 'the retired page never dispatches pin')
+
+  // The old p is Browse/Search text, never a hidden action.
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(pins, [], 'Browse p is ordinary query text')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+
+  // Positive control: the fresh page reads the accepted fact and offers Unpin.
+  h.vt.sendInput('OR')
+  await h.paint()
+  assert.ok(h.view().includes('Unpin session [P]'), 'the fresh page offers the accepted Unpin verb')
+  assert.ok(!h.view().includes('Pin session [P]'), 'the stale Pin verb is never reversed in place')
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(unpins, [OTHER], 'the fresh Unpin dispatches once through the same local key')
+  assert.deepEqual(pins, [])
+  h.dispose()
+})
+
+test('a Direct current Actions page paints Pin without Archive, and an unknown fact paints neither', async () => {
+  const direct = harness({
+    archiveCurrentSupported: false,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    onPinSession: async () => ({ kind: 'pinned', notice: 'Session pinned' }),
+    onCopySessionId: async () => true,
+  })
+  direct.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' })],
+    workspace: {
+      revision: 1, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await direct.paint()
+  direct.vt.sendInput('\x1bOR')
+  await direct.paint()
+  assert.ok(direct.view().includes('Pin session [P]'), `Direct current still admits the metadata Pin:\n${direct.view()}`)
+  assert.ok(!direct.view().includes('Archive session'), 'the existing Direct current Archive limit is unchanged')
+  direct.dispose()
+
+  const unknown = harness({
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    onPinSession: async () => ({ kind: 'pinned', notice: 'Session pinned' }),
+    onCopySessionId: async () => true,
+  })
+  unknown.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session', archive: 'unknown' })],
+    archiveFilter: 'show',
+    workspace: {
+      revision: 2, state: 'unavailable', facts: [],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: false,
+      answerEligibility: undefined,
+    },
+  }))
+  await unknown.paint()
+  unknown.vt.sendInput('\x1b[B')
+  await unknown.paint()
+  unknown.vt.sendInput('\x1b[B')
+  await unknown.paint()
+  unknown.vt.sendInput('\x1bOR')
+  await unknown.paint()
+  assert.ok(unknown.view().includes('Copy Session ID'))
+  assert.ok(!unknown.view().includes('Pin session'), 'an unknown Workspace fact offers no pin verb')
+  assert.ok(!unknown.view().includes('Unpin session'))
+  unknown.dispose()
+})
+
+test('a pending Pin keeps the real Pinning label and refuses a second commit; 44x20 admits the pointer row', async () => {
+  let release!: (outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void
+  const calls: string[] = []
+  const h = harness({
+    columns: 44,
+    rows: 20,
+    onPinSession: async (sessionId) => {
+      calls.push(sessionId)
+      return new Promise(resolve => { release = resolve })
+    },
+    onCopySessionId: async () => true,
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 3, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const frame = panelFrame(h)
+  const pinLine = lineIndexOf(frame, 'Pin session [P]')
+  assert.ok(pinLine >= 0, `the complete Pin row is reachable at 44x20:\n${h.view()}`)
+  await clickCell(h, 2, pinLine)
+  await h.paint()
+  assert.deepEqual(calls, [OTHER], 'the visible Pin row pointer target opens the same sink once')
+  assert.ok(h.view().includes('Pinning…'), `the pending state names its own verb:\n${h.view()}`)
+  h.vt.sendInput('\r')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 1, 'a busy page never dispatches a second pin')
+  release({ kind: 'pinned', notice: 'Session pinned' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.view().includes('Session pinned') || h.raw().includes('Session pinned'),
+    'the terminal pin result is reported')
+  h.dispose()
+})
+
+test('a pinned Search result keeps the same marker and exact Unpin verb without changing the query', async () => {
+  const unpins: Array<{ readonly sessionId: string; readonly revision: number }> = []
+  const h = harness({
+    initialMode: 'search',
+    onUnpinSession: async (sessionId, revision) => {
+      unpins.push({ sessionId, revision })
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+    onPinSession: async () => ({ kind: 'pinned', notice: 'Session pinned' }),
+    onCopySessionId: async () => true,
+  })
+  h.handle.setSnapshot(snapshot({
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle found' }],
+    workspace: {
+      revision: 6, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [OTHER], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }), 'needle')
+  await h.paint()
+  assert.match(h.view(), /Other session \[pinned\]/u, `the Search row paints the same atomic chip:\n${h.view()}`)
+  h.vt.sendInput('\r') // editor -> the first real result
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Unpin session [P]'), `the Search target reaches the SAME Actions page:\n${h.view()}`)
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.deepEqual(unpins, [{ sessionId: OTHER, revision: 6 }], 'the exact Search id and revision dispatch once')
+  assert.ok(h.view().includes('Search: needle'), 'the query survives the Actions round trip')
+  h.dispose()
+})
+
+test('the pin feed and the ACK settle independently in both orders with no optimistic marker', async () => {
+  const releases: Array<(outcome: import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome) => void> = []
+  const h = harness({
+    onPinSession: async () => new Promise(resolve => { releases.push(resolve) }),
+    onCopySessionId: async () => true,
+  })
+  const workspace = {
+    revision: 10, state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [] as readonly string[], baselineProven: true,
+    answerEligibility: undefined,
+  }
+  const snap = (pinned: readonly string[], revision: number) => snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: { ...workspace, revision, pinnedSessionIds: pinned },
+  })
+  h.handle.setSnapshot(snap([], 10))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('p')
+  await h.paint()
+  assert.ok(h.view().includes('Pinning…'))
+  assert.doesNotMatch(h.view(), /Other session \[pinned\]/u, 'the ACK is never painted as an optimistic chip')
+
+  // Feed first: the page still owns the in-flight request, so the accepted
+  // official frame is not visible as a list row yet; after the real ACK closes
+  // the page the row is already pinned without a second feed.
+  h.handle.setSnapshot(snap([OTHER], 11))
+  await h.paint()
+  assert.ok(h.view().includes('Pinning…'), 'the same page still owns the in-flight pin')
+  releases.shift()!({ kind: 'pinned', notice: 'Session pinned' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.view().includes('Session pinned'))
+  assert.ok(!h.view().includes('Session Actions'))
+  assert.match(h.view(), /Other session \[pinned\]/u,
+    'the feed accepted before the ACK is visible immediately when the page closes')
+
+  // ACK first: the Host result is reported without inventing the order/state it
+  // did not prove; the later official frame is the only source of the paint.
+  h.handle.setSnapshot(snap([], 12))
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('p')
+  await h.paint()
+  releases.shift()!({ kind: 'pinned', notice: 'Session pinned' })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await h.paint()
+  assert.ok(h.view().includes('Session pinned'))
+  assert.doesNotMatch(h.view(), /Other session \[pinned\]/u,
+    'the ACK alone never paints the pin fact/order it did not prove')
+  h.handle.setSnapshot(snap([OTHER], 13))
+  await h.paint()
+  assert.match(h.view(), /Other session \[pinned\]/u, 'the later official feed paints the accepted chip')
+  h.dispose()
+})
+
+test('a reentrant snapshot during the busy repaint revokes the PiTUI pin dispatch; a fresh page still pins', () => {
+  const pins: string[] = []
+  let inject: (() => void) | undefined
+  let panel!: SessionWorkspacePanel
+  const readSnapshot = (revision: number, pinned: readonly string[]): SessionBrowserReadSnapshot => snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session' }),
+    ],
+    workspace: {
+      revision,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: pinned,
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  const host: SessionWorkspacePanelHost = {
+    rows: () => 30,
+    columns: () => 100,
+    requestRender: () => {
+      const run = inject
+      inject = undefined
+      run?.()
+    },
+    notice: () => undefined,
+    onQueryChange: () => {},
+    onResume: () => {},
+    readMarkdown: async () => ({ kind: 'unavailable' }),
+    onClose: () => {},
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onCopySessionId: async () => true,
+  }
+  panel = new SessionWorkspacePanel(host, { initialMode: 'browse', initialBrowseScope: 'all', currentSessionId: CURRENT })
+  panel.setSnapshot(readSnapshot(4, []))
+  const paint = (): string => stripTerminalSequences(panel.render(100).join('\n'))
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(paint()); step += 1) {
+    panel.handleInput('\x1b[B')
+  }
+  assert.match(paint(), /^> .*Other session/m, 'Other is the painted selected row')
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Session Actions') && paint().includes('Pin session [P]'))
+
+  // The busy repaint synchronously accepts a newer root revision. The page's
+  // final admission must re-check the exact captured revision/fact and stop
+  // before the sink, even though the page itself was busy and not auto-retired.
+  inject = () => panel.setSnapshot(readSnapshot(5, [OTHER]))
+  panel.handleInput('p')
+  const after = paint()
+  assert.deepEqual(pins, [], 'the reentrant retirement never dispatches the pin sink')
+  assert.ok(!after.includes('Session Actions'), 'the revoked page returns to its legal context')
+  assert.ok(after.includes('Pin unavailable — view changed'), 'the stale attempt is stated truthfully')
+
+  // Positive control: the fresh accepted view offers Pin and dispatches once.
+  panel.setSnapshot(readSnapshot(6, []))
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Pin session [P]'), 'the fresh page offers the legal Pin verb')
+  panel.handleInput('p')
+  assert.deepEqual(pins, [OTHER], 'the fresh page dispatches exactly once')
 })

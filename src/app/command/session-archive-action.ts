@@ -1,12 +1,13 @@
 /**
- * The Session Browser archive/unarchive action owner (SB-3).
+ * The Session Browser archive and pin action owner (SB-3 / SB-4A).
  *
  * One gesture = ONE dispatch. The owner captures the painted target's
  * observation revision, re-proves it synchronously, applies the current-A
- * unresolved-content pre-check, dispatches the ONE official mutation and
- * reports its outcome. It never writes a second archive store: the Client-root
- * observation remains the only local archive fact, and the Host reply is
- * reported as THIS operation's result, never as a registry readback.
+ * unresolved-content pre-check for archive, dispatches the ONE official
+ * mutation and reports its outcome. It never writes a second archive/pin
+ * store: the Client-root observation remains the only local metadata fact,
+ * and the Host reply is reported as THIS operation's result, never as a
+ * registry readback.
  *
  * A typed active refusal is the ONLY path that offers a second, explicitly
  * confirmed `stopActivity: true` call. Cancel/Back dispatch nothing.
@@ -19,6 +20,7 @@ import type {
   SessionArchiveActivity,
   SessionArchiveMutationPort,
   SessionArchiveMutationResult,
+  SessionPinMutationResult,
 } from '../../runtime/session-archive-mutation-port.ts'
 import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
 
@@ -34,6 +36,8 @@ export interface SessionArchiveTarget {
 export type SessionArchiveActionOutcome =
   | { readonly kind: 'archived'; readonly stopRequested: boolean; readonly notice: string }
   | { readonly kind: 'unarchived'; readonly notice: string }
+  | { readonly kind: 'pinned'; readonly notice: string }
+  | { readonly kind: 'unpinned'; readonly notice: string }
   /** A typed active refusal: the caller may now present the danger
    *  confirmation and, only if the user explicitly confirms, call
    *  {@link SessionArchiveActionOwner.confirmStop}. */
@@ -60,6 +64,10 @@ export const SESSION_ARCHIVED_NOTICE = 'Session archived'
 export const SESSION_ARCHIVE_STOP_REQUESTED_NOTICE = 'Archived · Stop requested'
 export const SESSION_UNARCHIVED_NOTICE = 'Session unarchived'
 export const SESSION_ARCHIVE_UNKNOWN_NOTICE = 'Archive outcome unknown'
+export const SESSION_PINNED_NOTICE = 'Session pinned'
+export const SESSION_UNPINNED_NOTICE = 'Session unpinned'
+export const SESSION_PIN_UNKNOWN_NOTICE = 'Pin outcome unknown'
+export const SESSION_UNPIN_UNKNOWN_NOTICE = 'Unpin outcome unknown'
 /** Direct's fixed capability limit: the actual current Session must be left
  *  explicitly; no second retirement or mutation path is created for it. */
 export const SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE = 'Leave the current session before archiving (Direct mode)'
@@ -71,6 +79,9 @@ export const SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE =
 export const SESSION_ARCHIVE_UNAVAILABLE_NOTICE = 'Archive unavailable'
 export const SESSION_ARCHIVE_BUSY_NOTICE = 'Archive operation already in progress'
 export const SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE = 'Archived · resolve draft'
+export const SESSION_PIN_STATE_UNKNOWN_NOTICE = 'Workspace state unavailable'
+export const SESSION_PIN_BUSY_NOTICE = 'Session action already in progress'
+export const SESSION_PIN_UNAVAILABLE_NOTICE = 'Pin unavailable'
 
 /** The narrow dependencies of the action owner (no Browser/TUI coupling). */
 export interface SessionArchiveActionDeps {
@@ -155,6 +166,39 @@ export class SessionArchiveActionOwner {
     return this.dispatch(target, 'unarchive', () => mutation.unarchive(target.sessionId))
   }
 
+  /** Pin one painted Session the accepted view proved unarchived and unpinned.
+   *  Pin never consults the current-A draft/active/writer state: it is a
+   *  metadata write, not a stop, navigation or archive. */
+  async pin(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
+    return this.pinVerb(target, 'pin')
+  }
+
+  /** Unpin one painted Session the accepted view proved pinned. */
+  async unpin(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
+    return this.pinVerb(target, 'unpin')
+  }
+
+  private async pinVerb(
+    target: SessionArchiveTarget,
+    verb: 'pin' | 'unpin',
+  ): Promise<SessionArchiveActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined) return { kind: 'unavailable', notice: SESSION_PIN_UNAVAILABLE_NOTICE }
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_PIN_BUSY_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    // Archive state takes precedence: an archived or unprovable row offers no
+    // pin verb even when a stale pin frame still names it.
+    const archive = this.deps.observation.archiveState(target.sessionId)
+    if (archive === 'unknown') return { kind: 'unavailable', notice: SESSION_PIN_STATE_UNKNOWN_NOTICE }
+    if (archive === 'archived') return { kind: 'stale' }
+    const state = this.deps.observation.pinState(target.sessionId)
+    if (state === 'unknown') return { kind: 'unavailable', notice: SESSION_PIN_STATE_UNKNOWN_NOTICE }
+    if ((verb === 'pin') !== (state === 'unpinned')) return { kind: 'stale' }
+    return this.dispatchPin(target, verb, () => verb === 'pin'
+      ? mutation.pin(target.sessionId)
+      : mutation.unpin(target.sessionId))
+  }
+
   private busy(target: SessionArchiveTarget): boolean {
     return this.inFlight.has(target.sessionId)
   }
@@ -167,6 +211,19 @@ export class SessionArchiveActionOwner {
     this.inFlight.add(target.sessionId)
     try {
       return this.settle(await run(), operation)
+    } finally {
+      this.inFlight.delete(target.sessionId)
+    }
+  }
+
+  private async dispatchPin(
+    target: SessionArchiveTarget,
+    verb: 'pin' | 'unpin',
+    run: () => Promise<SessionPinMutationResult>,
+  ): Promise<SessionArchiveActionOutcome> {
+    this.inFlight.add(target.sessionId)
+    try {
+      return this.settlePin(await run(), verb)
     } finally {
       this.inFlight.delete(target.sessionId)
     }
@@ -199,6 +256,30 @@ export class SessionArchiveActionOwner {
       case 'indeterminate':
         this.deps.diag.warn('session archive outcome unknown', { error: result.message })
         return { kind: 'indeterminate', notice: SESSION_ARCHIVE_UNKNOWN_NOTICE }
+    }
+  }
+
+  private settlePin(
+    result: SessionPinMutationResult,
+    verb: 'pin' | 'unpin',
+  ): SessionArchiveActionOutcome {
+    switch (result.kind) {
+      case 'pinned':
+        return { kind: 'pinned', notice: SESSION_PINNED_NOTICE }
+      case 'unpinned':
+        return { kind: 'unpinned', notice: SESSION_UNPINNED_NOTICE }
+      case 'refused':
+        this.deps.diag.warn('session pin refused', { code: result.code, error: result.message })
+        return {
+          kind: 'refused',
+          notice: `${verb === 'pin' ? 'Pin' : 'Unpin'} refused: ${result.message}`,
+        }
+      case 'indeterminate':
+        this.deps.diag.warn('session pin outcome unknown', { error: result.message })
+        return {
+          kind: 'indeterminate',
+          notice: verb === 'pin' ? SESSION_PIN_UNKNOWN_NOTICE : SESSION_UNPIN_UNKNOWN_NOTICE,
+        }
     }
   }
 }

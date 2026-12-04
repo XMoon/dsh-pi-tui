@@ -1,11 +1,11 @@
 /**
- * The semantic Workspace archive mutation port (SB-3).
+ * The semantic Workspace metadata mutation port (SB-3 archive, SB-4A pin).
  *
- * Archive and unarchive are official Host Workspace-registry metadata writes.
- * This port is the ONE transport-neutral seam for them: the Direct adapter
- * calls `ctx.workspaceRegistry`, the Remote adapter calls the generated
- * `remote.workspace` namespace, and both report the SAME detached outcome
- * taxonomy. It is NOT the session-tree export (`SessionArchivePort`).
+ * Archive/unarchive and pin/unpin are official Host Workspace-registry
+ * metadata writes. This port is the ONE transport-neutral seam for them: the
+ * Direct adapter calls `ctx.workspaceRegistry`, the Remote adapter calls the
+ * generated `remote.workspace` namespace, and both report the SAME detached
+ * outcome taxonomy. It is NOT the session-tree export (`SessionArchivePort`).
  *
  * The outcome taxonomy is deliberately narrow:
  *
@@ -70,6 +70,14 @@ export type SessionArchiveMutationResult =
   | { readonly kind: 'refused'; readonly code: string; readonly message: string }
   | { readonly kind: 'indeterminate'; readonly message: string }
 
+/** The terminal answer of one pin/unpin mutation. An already-pinned pin and an
+ *  already-absent unpin are the official no-op ACKs (`pinned` / `unpinned`). */
+export type SessionPinMutationResult =
+  | { readonly kind: 'pinned' }
+  | { readonly kind: 'unpinned' }
+  | { readonly kind: 'refused'; readonly code: string; readonly message: string }
+  | { readonly kind: 'indeterminate'; readonly message: string }
+
 /** Caller choices for one archive write. */
 export interface SessionArchiveOptions {
   /**
@@ -92,4 +100,12 @@ export interface SessionArchiveMutationPort {
   archive(sessionId: string, options?: SessionArchiveOptions): Promise<SessionArchiveMutationResult>
   /** Restore one archived Session to the grouping surfaces. */
   unarchive(sessionId: string): Promise<SessionArchiveMutationResult>
+  /** Pin one known unarchived Session ahead of its ordinary group order. An
+   *  archived or unknown Session is a typed refusal; an existing pin is the
+   *  official no-write `pinned` ACK. */
+  pin(sessionId: string): Promise<SessionPinMutationResult>
+  /** Drop one Session from the registry-global pin set. An absent pin is the
+   *  official no-write `unpinned` ACK; unpinning never requires the Session to
+   *  still exist. */
+  unpin(sessionId: string): Promise<SessionPinMutationResult>
 }

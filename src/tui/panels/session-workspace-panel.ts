@@ -78,9 +78,11 @@ import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import {
   buildSessionWorkspaceView,
   currentWorkspaceOf,
+  isOrdinaryRecentRow,
   visibleWorkspaceBrowserRows,
   type SessionWorkspacePriority,
   type SessionWorkspaceGroupView,
+  type SessionWorkspacePin,
   type SessionWorkspaceRowFact,
   type SessionWorkspaceView,
 } from '../presentation/session-workspace-view.ts'
@@ -169,6 +171,11 @@ export interface SessionWorkspacePanelHost {
   /** SB-3: copy the complete canonical Session id through the ONE shared
    *  client clipboard policy; `true` only when that policy delivered. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
+  /** SB-4A: pin/unpin the exact painted Session through the ONE root action
+   *  owner. Absent = this composition cannot prove the metadata capability, so
+   *  the Actions page paints no pin verb. */
+  readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
   /** SB-3: the ONE Client-local archive-filter write. Absent = this
    *  composition has no filter owner, so F4/the View page is not painted. */
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
@@ -291,15 +298,18 @@ interface SessionInspectorPage {
 }
 
 /** One same-lease Actions page of the painted selected Session row. The
- *  observation revision is captured with the row; a newer accepted view makes
- *  the gesture stale before any dispatch. */
+ *  observation revision and the two metadata facts are captured with the row;
+ *  a newer accepted view makes the gesture stale before any dispatch. */
 interface SessionActionsPage {
   readonly sessionId: string
   readonly returnFocus: 'list' | 'search-results'
   readonly viewRevision: number
   readonly archive: SessionBrowserArchiveFact
+  readonly pin: SessionWorkspacePin
   index: number
   busy: boolean
+  /** The ONE verb whose real request is in flight (busy presentation only). */
+  pending: SessionActionItem | undefined
 }
 
 /** The SB-3-only View page: Archived sessions Hide/Show/Only. */
@@ -320,7 +330,7 @@ interface SessionConfirmPage {
 }
 
 /** One actions-page item. The letters are the menu-local bare shortcuts. */
-type SessionActionItem = 'copy' | 'archive' | 'unarchive'
+type SessionActionItem = 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin'
 
 const ARCHIVE_FILTER_OPTIONS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
 const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
@@ -411,38 +421,50 @@ function projectInputLine(rawLine: string, width: number, value: string): SafeIn
  *  sliced and never recoloured by selection. */
 const CURRENT_CHIP_TEXT = '[current]'
 const CURRENT_CHIP_CELLS = 1 + visibleWidth(CURRENT_CHIP_TEXT)
+/** SB-4A: the neutral pinned state chip. ONE whole device with the SAME atomic
+ *  / non-recolouring rules as `[current]`; it yields whole before a readable
+ *  identity or the key status group. */
+const PINNED_CHIP_TEXT = '[pinned]'
+const PINNED_CHIP_CELLS = 1 + visibleWidth(PINNED_CHIP_TEXT)
 
 /** How an existing identity budget is split between the title and the optional
- *  disambiguating short id / current chip. A title-less row paints its canonical
- *  short id as the identity. */
+ *  disambiguating short id / whole state chips. A title-less row paints its
+ *  canonical short id as the identity. `[current]` outranks `[pinned]`: the
+ *  lower-priority chip yields whole instead of shrinking the title below a
+ *  readable prefix. */
 function identityCells(
   cells: number,
   shortId: string,
   current: boolean,
+  pinned: boolean,
   showId: boolean,
   titled: boolean,
-): { readonly label: number; readonly id: number; readonly chip: number } {
+): { readonly label: number; readonly id: number; readonly chip: number; readonly pinnedChip: number } {
   const chip = current && cells >= CURRENT_CHIP_CELLS + 1 ? CURRENT_CHIP_CELLS : 0
   const id = titled && showId && cells > chip + 2 + visibleWidth(shortId)
     ? 2 + visibleWidth(shortId)
     : 0
-  return { label: Math.max(0, cells - chip - id), id, chip }
+  // The pinned chip is the LOWEST-priority identity device: it yields whole
+  // before the disambiguating id or a readable title, never the reverse.
+  const minimumLabel = titled ? MIN_TITLE_CELLS : 1
+  const pinnedChip = pinned && cells - chip - id >= PINNED_CHIP_CELLS + minimumLabel ? PINNED_CHIP_CELLS : 0
+  return { label: Math.max(0, cells - chip - pinnedChip - id), id, chip, pinnedChip }
 }
 
 /** Compose the title-first identity: title (or the canonical short id when the
  *  sanitized title is empty), then only the necessary short id, then the whole
- *  current chip. The caller has already reserved the cells. */
+ *  current/pinned state chips. The caller has already reserved the cells. */
 function composeIdentity(
   title: string | undefined,
   shortId: string,
   cells: number,
-  options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean },
+  options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean; readonly pinned: boolean },
 ): string {
   const titled = title !== undefined && title.trim() !== ''
-  const split = identityCells(Math.max(0, cells), shortId, options.current, options.showId, titled)
-  const chip = split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)
+  const split = identityCells(Math.max(0, cells), shortId, options.current, options.pinned, options.showId, titled)
+  const chip = `${split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)}${split.pinnedChip === 0 ? '' : color.textMuted(` ${PINNED_CHIP_TEXT}`)}`
   if (!titled) {
-    const label = truncateToWidth(shortId, Math.max(0, cells - split.chip), '…', false)
+    const label = truncateToWidth(shortId, Math.max(0, cells - split.chip - split.pinnedChip), '…', false)
     return `${options.selected ? color.textStrong(label) : color.text(label)}${chip}`
   }
   const label = truncateToWidth(title, split.label, '…', false)
@@ -459,9 +481,10 @@ function identityTitlePrefix(
   shortId: string,
   cells: number,
   current: boolean,
+  pinned: boolean,
 ): string {
   if (title === undefined || title.trim() === '') return shortId
-  const split = identityCells(Math.max(0, cells), shortId, current, false, true)
+  const split = identityCells(Math.max(0, cells), shortId, current, pinned, false, true)
   return truncateToWidth(title, split.label, '…', false)
 }
 
@@ -494,6 +517,10 @@ function rebaseOffset(offset: number, selected: number, count: number, viewport:
 interface WorkspaceProjection {
   readonly order: readonly string[]
   readonly byId: ReadonlyMap<string, SessionWorkspaceFact>
+  /** The complete registry-global pin set of the accepted view, most recent
+   *  first. It is a projection of the official frames/snapshot, never a
+   *  second store; `proven:false` withdraws it with the membership proof. */
+  readonly pinned: readonly string[]
   /** Whether a valid official baseline was received and has not been lost. */
   readonly proven: boolean
 }
@@ -501,6 +528,7 @@ interface WorkspaceProjection {
 const EMPTY_PROJECTION: WorkspaceProjection = {
   order: [],
   byId: new Map(),
+  pinned: [],
   proven: false,
 }
 
@@ -519,6 +547,7 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order,
         byId,
+        pinned: frame.pinnedSessionIds,
         proven: true,
       }
     }
@@ -531,6 +560,7 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order,
         byId,
+        pinned: projection.pinned,
         proven: projection.proven,
       }
     }
@@ -541,6 +571,7 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order: projection.order.filter((id) => id !== frame.workspaceId),
         byId,
+        pinned: projection.pinned,
         proven: projection.proven,
       }
     }
@@ -550,14 +581,18 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order: [...known, ...projection.order.filter((id) => !listed.has(id))],
         byId: projection.byId,
+        pinned: projection.pinned,
         proven: projection.proven,
       }
     }
     case 'archived':
-    case 'pinned':
       // The accepted rows carry their own archive state; this renderer-local
-      // membership projection never needs a second archive/pin copy.
+      // membership projection never needs a second archive copy.
       return projection
+    case 'pinned':
+      // SB-4A: the pin set drives group leading/quota, so this projection must
+      // carry the SAME official complete list the snapshot does.
+      return { ...projection, pinned: frame.pinnedSessionIds }
     case 'invalidated':
       // The current generation's membership is no longer proven: drop it now
       // and keep the panel's flat fallback until a fresh baseline arrives.
@@ -891,6 +926,7 @@ export class SessionWorkspacePanel implements Component {
       const projection: WorkspaceProjection = {
         order: snapshot.workspace.facts.map(fact => fact.workspaceId),
         byId: new Map(snapshot.workspace.facts.map(fact => [fact.workspaceId, fact] as const)),
+        pinned: snapshot.workspace.pinnedSessionIds,
         proven: snapshot.workspace.baselineProven,
       }
       this.workspaces = projection
@@ -1034,6 +1070,7 @@ export class SessionWorkspacePanel implements Component {
       answerEligibility: this.answerEligibility,
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
+      pinnedSessionIds: this.workspaces.pinned,
       scope: { kind: 'all' },
       currentSessionId: this.options.currentSessionId,
       ...(this.options.currentSessionId === undefined && this.nextCreateWorkspaceId !== undefined
@@ -1179,6 +1216,42 @@ export class SessionWorkspacePanel implements Component {
       : this.view().listIds.includes(sessionId)
   }
 
+  /** Whether this captured page actually paints a pin/unpin verb. Pages whose
+   *  pin fact was unknown (or whose capability is absent) keep the existing
+   *  archive-only page behavior. */
+  private pinOfferedBy(page: SessionActionsPage): boolean {
+    if (page.pin === 'pinned') return this.host.onUnpinSession !== undefined
+    if (page.pin === 'unpinned') return this.host.onPinSession !== undefined
+    return false
+  }
+
+  /** A non-busy pin page belongs to the exact accepted view revision and pin
+   *  fact it captured. A newer revision, lost proof, or changed archive/pin
+   *  fact makes the painted verb stale. */
+  private stalePinPage(view: SessionWorkspaceView, page: SessionActionsPage): boolean {
+    if (page.busy || !this.pinOfferedBy(page)) return false
+    const workspace = this.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven) return true
+    if (workspace.revision !== page.viewRevision) return true
+    const fact = view.rowsById.get(page.sessionId)
+    if (fact === undefined) return false
+    return fact.archive !== page.archive || fact.pin !== page.pin
+  }
+
+  /** Final synchronous admission after the busy repaint: the page, seat,
+   *  captured revision, corpus target and both metadata facts must still be
+   *  exactly the ones the user committed. This never promotes a newer live
+   *  revision as proof for the earlier painted row. */
+  private pinAdmissionCurrent(page: SessionActionsPage): boolean {
+    if (this.disposed || this.actionsPage !== page || this.focus !== 'actions') return false
+    const workspace = this.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven || workspace.revision !== page.viewRevision) return false
+    const fact = this.view().rowsById.get(page.sessionId)
+    if (fact === undefined) return false
+    if (fact.archive !== page.archive || fact.pin !== page.pin) return false
+    return this.actionTargetAdmitted(page.sessionId, page.returnFocus)
+  }
+
   private archiveOutcomeStatus(outcome: SessionArchiveActionOutcome): string {
     if (outcome.kind === 'stale') return 'Archive unavailable — view changed'
     if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
@@ -1195,6 +1268,21 @@ export class SessionWorkspacePanel implements Component {
       && !this.actionTargetAdmitted(confirmPage.sessionId, confirmPage.returnFocus)) {
       this.confirmPage = undefined
       if (this.focus === 'confirm') this.focus = confirmPage.returnFocus
+    }
+    // SB-4A: a non-busy pin/unpin page is a snapshot of the accepted root
+    // revision and pin fact. Once a newer accepted view (or a lost proof)
+    // makes that offer stale, retire the page back to its legal context
+    // instead of painting the old verb as still legal. The selection survives;
+    // a pending request keeps its page until its own settlement.
+    const stalePin = this.actionsPage
+    // Scope this SB-4A rule to the ACTUAL Actions seat. A danger confirmation
+    // is a different owner with its own lifetime and pending stop settlement;
+    // an unrelated pin/Workspace revision must never retire it. The same
+    // normalization runs when Cancel returns to the parent Actions page.
+    if (this.focus === 'actions' && this.confirmPage === undefined
+      && stalePin !== undefined && this.stalePinPage(view, stalePin)) {
+      this.actionsPage = undefined
+      this.focus = stalePin.returnFocus
     }
     const actionsPage = this.actionsPage
     if (actionsPage !== undefined
@@ -1573,17 +1661,22 @@ export class SessionWorkspacePanel implements Component {
     if (target === undefined) return
     const archived = target.fact.archive === 'archived'
     const hasCopy = this.host.onCopySessionId !== undefined
+    const pinVerb = target.fact.pin === 'pinned'
+      ? this.host.onUnpinSession
+      : target.fact.pin === 'unpinned' ? this.host.onPinSession : undefined
     const hasMutation = archived
       ? this.host.onUnarchiveSession !== undefined
-      : this.host.onArchiveSession !== undefined
+      : this.host.onArchiveSession !== undefined || pinVerb !== undefined
     if (!hasCopy && !hasMutation) return
     this.actionsPage = {
       sessionId: target.sessionId,
       returnFocus: target.returnFocus,
       viewRevision: target.viewRevision,
       archive: target.fact.archive,
+      pin: target.fact.pin,
       index: 0,
       busy: false,
+      pending: undefined,
     }
     this.focus = 'actions'
     this.host.requestRender()
@@ -1603,6 +1696,8 @@ export class SessionWorkspacePanel implements Component {
     return this.host.onCopySessionId !== undefined
       || this.host.onArchiveSession !== undefined
       || this.host.onUnarchiveSession !== undefined
+      || this.host.onPinSession !== undefined
+      || this.host.onUnpinSession !== undefined
   }
 
   private actionItems(page: SessionActionsPage): readonly SessionActionItem[] {
@@ -1616,9 +1711,14 @@ export class SessionWorkspacePanel implements Component {
     if (this.host.onCopySessionId !== undefined) items.push('copy')
     // An unprovable archive fact is not permission to write either way: only
     // the read-only Copy remains.
-    if (page.archive === 'current' && this.host.onArchiveSession !== undefined
+    const archiveKnownCurrent = page.archive === 'current'
+    if (archiveKnownCurrent && this.host.onArchiveSession !== undefined
       && (this.host.archiveCurrentSupported !== false
         || page.sessionId !== this.options.currentSessionId)) items.push('archive')
+    if (archiveKnownCurrent) {
+      if (page.pin === 'unpinned' && this.host.onPinSession !== undefined) items.push('pin')
+      else if (page.pin === 'pinned' && this.host.onUnpinSession !== undefined) items.push('unpin')
+    }
     return items
   }
 
@@ -1627,6 +1727,8 @@ export class SessionWorkspacePanel implements Component {
       case 'copy': return 'Copy Session ID'
       case 'archive': return 'Archive session'
       case 'unarchive': return 'Unarchive'
+      case 'pin': return 'Pin session [P]'
+      case 'unpin': return 'Unpin session [P]'
     }
   }
 
@@ -1657,14 +1759,18 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     // The menu owns input while it is open: the bare letters are only the
-    // same semantic items, never a second action taxonomy.
+    // same semantic items, never a second action taxonomy. `p` is the ONE
+    // local pin/unpin shortcut and only exists while this exact page paints
+    // the applicable verb.
     const shortcut: SessionActionItem | undefined = data === 'c'
       ? 'copy'
       : data === 'a'
         ? 'archive'
         : data === 'u'
           ? 'unarchive'
-          : undefined
+          : data === 'p'
+            ? page.pin === 'pinned' ? 'unpin' : page.pin === 'unpinned' ? 'pin' : undefined
+            : undefined
     if (shortcut === undefined) return
     const index = items.indexOf(shortcut)
     if (index < 0 || !this.lastPaintedActionItems.includes(shortcut)) return
@@ -1688,12 +1794,14 @@ export class SessionWorkspacePanel implements Component {
       const copy = this.host.onCopySessionId
       if (copy === undefined) return
       page.busy = true
+      page.pending = item
       this.host.requestRender()
       let pending: Promise<boolean>
       try {
         pending = copy(page.sessionId)
       } catch (error) {
         page.busy = false
+        page.pending = undefined
         this.statusMessage = 'Copy failed'
         this.host.requestRender()
         return
@@ -1701,6 +1809,7 @@ export class SessionWorkspacePanel implements Component {
       pending.then((delivered) => {
         if (this.disposed || this.actionsPage !== page) return
         page.busy = false
+        page.pending = undefined
         // OSC 52 emission has no ACK; the shared policy's boolean is the one
         // truthful "delivered" result it can report.
         this.statusMessage = delivered ? 'Session ID copied' : 'Copy failed'
@@ -1708,15 +1817,39 @@ export class SessionWorkspacePanel implements Component {
       }, () => {
         if (this.disposed || this.actionsPage !== page) return
         page.busy = false
+        page.pending = undefined
         this.statusMessage = 'Copy failed'
         this.host.requestRender()
       })
       return
     }
-    const run = item === 'archive' ? this.host.onArchiveSession : this.host.onUnarchiveSession
+    const run = item === 'archive'
+      ? this.host.onArchiveSession
+      : item === 'unarchive'
+        ? this.host.onUnarchiveSession
+        : item === 'pin'
+          ? this.host.onPinSession
+          : this.host.onUnpinSession
     if (run === undefined) return
     page.busy = true
+    page.pending = item
     this.host.requestRender()
+    // The busy repaint can synchronously run editor/renderer reconciliation.
+    // Pin/unpin therefore re-admits the exact page, seat, captured revision,
+    // corpus target and both facts in ONE synchronous cut immediately before
+    // the callback; a reentrant retirement/seat change dispatches nothing.
+    if ((item === 'pin' || item === 'unpin') && !this.pinAdmissionCurrent(page)) {
+      if (this.actionsPage === page) {
+        page.busy = false
+        page.pending = undefined
+        this.actionsPage = undefined
+        this.confirmPage = undefined
+        if (this.focus === 'actions') this.focus = page.returnFocus
+        this.statusMessage = item === 'pin' ? 'Pin unavailable — view changed' : 'Unpin unavailable — view changed'
+        this.host.requestRender()
+      }
+      return
+    }
     let pending: Promise<SessionArchiveActionOutcome>
     try {
       pending = run(page.sessionId, page.viewRevision)
@@ -1725,7 +1858,7 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     pending.then(
-      outcome => this.settleActionOutcome(page, outcome),
+      outcome => this.settleActionOutcome(page, outcome, item),
       error => this.failActionPage(page, error),
     )
   }
@@ -1738,6 +1871,7 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     page.busy = false
+    page.pending = undefined
     this.actionsPage = undefined
     this.confirmPage = undefined
     this.focus = page.returnFocus
@@ -1745,17 +1879,22 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
-  private settleActionOutcome(page: SessionActionsPage, outcome: SessionArchiveActionOutcome): void {
+  private settleActionOutcome(
+    page: SessionActionsPage,
+    outcome: SessionArchiveActionOutcome,
+    item: SessionActionItem,
+  ): void {
     if (this.disposed) return
     if (this.actionsPage !== page) {
       // The accepted corpus retired this page while the mutation was in flight.
       // Report the ONE terminal result without touching the successor page or
       // reopening a confirmation for the gone target.
-      this.statusMessage = this.archiveOutcomeStatus(outcome)
+      this.statusMessage = this.actionOutcomeStatus(outcome, item)
       this.host.requestRender()
       return
     }
     page.busy = false
+    page.pending = undefined
     if (outcome.kind === 'needs-confirmation') {
       // The Host proved active work: only an explicit confirmation may dispatch
       // the ONE `stopActivity:true` follow-up. Cancel dispatches nothing.
@@ -1773,10 +1912,33 @@ export class SessionWorkspacePanel implements Component {
     }
     this.actionsPage = undefined
     this.focus = page.returnFocus
-    this.statusMessage = outcome.kind === 'stale'
-      ? 'Archive unavailable — view changed'
-      : outcome.notice
+    this.statusMessage = this.actionOutcomeStatus(outcome, item)
     this.host.requestRender()
+  }
+
+  /** The ONE truthful status of a settled Actions verb. A stale view is never
+   *  reported with another verb's wording. */
+  private actionOutcomeStatus(outcome: SessionArchiveActionOutcome, item: SessionActionItem): string {
+    if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
+    if (outcome.kind !== 'stale') return outcome.notice
+    switch (item) {
+      case 'pin': return 'Pin unavailable — view changed'
+      case 'unpin': return 'Unpin unavailable — view changed'
+      default: return 'Archive unavailable — view changed'
+    }
+  }
+
+  /** The busy row of the in-flight Actions verb, so a pin never claims it is
+   *  archiving. */
+  private actionPendingLabel(page: SessionActionsPage): string {
+    switch (page.pending) {
+      case 'copy': return 'Copying…'
+      case 'archive': return 'Archiving…'
+      case 'unarchive': return 'Unarchiving…'
+      case 'pin': return 'Pinning…'
+      case 'unpin': return 'Unpinning…'
+      default: return page.archive === 'archived' ? 'Unarchiving…' : 'Archiving…'
+    }
   }
 
   /** F4: open the Archived-sessions Hide/Show/Only page. */
@@ -1842,6 +2004,10 @@ export class SessionWorkspacePanel implements Component {
     if (page === undefined) return
     this.confirmPage = undefined
     this.focus = this.actionsPage === undefined ? page.returnFocus : 'actions'
+    // Cancel returns to the parent Actions page; apply the existing stale-page
+    // normalization BEFORE painting the old pin offer. If the captured pin
+    // page is stale it is retired to the original legal Browse/Search context.
+    this.ensureSelection()
     this.host.requestRender()
   }
 
@@ -2366,9 +2532,15 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     const view = this.view()
+    // The ordinary Recent sequence is `priority === 'recent' && !pinned`: a
+    // known pin is always visible and never consumes the history quota, so it
+    // must not lengthen or anchor a `Show more` page.
     const orderedRecentIds = view.groups
       .find(group => group.workspaceId === workspaceId)?.ids
-      .filter(id => view.rowsById.get(id)?.priority === 'recent') ?? []
+      .filter((id) => {
+        const fact = view.rowsById.get(id)
+        return fact !== undefined && isOrdinaryRecentRow(fact)
+      }) ?? []
     const old = this.effectiveHistoryLimit(view, workspaceId)
     const batch = Math.max(5, this.lastPaintedListRows)
     const target = Math.min(orderedRecentIds.length, old + batch)
@@ -3114,8 +3286,13 @@ export class SessionWorkspacePanel implements Component {
     for (const group of view.groups) {
       if (!expanded.has(group.workspaceId)) continue
       // Only an already drained watermark skips the roster filter; the real
-      // recent count is the ONE growth ceiling, never a fixed automatic cap.
-      const ids = group.ids.filter(id => view.rowsById.get(id)?.priority === 'recent')
+      // ordinary recent count is the ONE growth ceiling, never a fixed
+      // automatic cap. A known pin is always visible and never charges the
+      // history quota, so it is excluded from the grown sequence.
+      const ids = group.ids.filter((id) => {
+        const fact = view.rowsById.get(id)
+        return fact !== undefined && isOrdinaryRecentRow(fact)
+      })
       if (this.effectiveHistoryLimit(view, group.workspaceId) < ids.length) {
         recentIds.set(group.workspaceId, ids)
       }
@@ -3985,7 +4162,7 @@ export class SessionWorkspacePanel implements Component {
       : `${title} · ${shortSessionId(page.sessionId)}`
     if (budget >= 3) lines.push(fit(color.textDim(sanitizedPhysicalLine(identity)), width))
     if (page.busy) {
-      lines.push(fit(color.textDim(page.archive === 'archived' ? 'Unarchiving…' : 'Archiving…'), width))
+      lines.push(fit(color.textDim(this.actionPendingLabel(page)), width))
       return { lines: lines.slice(0, budget), regions }
     }
     const painted: SessionActionItem[] = []
@@ -4003,12 +4180,16 @@ export class SessionWorkspacePanel implements Component {
     }
     // The one-line explanation is optional chrome: it never pushes an action
     // out of the frame (the action rows were granted first).
-    if (items.length > 0 && lines.length < budget && page.archive === 'current') {
+    if (items.includes('archive') && lines.length < budget) {
       lines.push(fit(color.textMuted('Session history is kept; the Session leaves ordinary Browse.'), width))
-    } else if (items.length > 0 && lines.length < budget && page.archive === 'archived') {
+    } else if (items.includes('unarchive') && lines.length < budget) {
       lines.push(fit(color.textMuted('Unarchive makes the Session available to Open again.'), width))
+    } else if (items.includes('pin') && lines.length < budget) {
+      lines.push(fit(color.textMuted('A pinned Session leads its Workspace; its history and activity are unchanged.'), width))
+    } else if (items.includes('unpin') && lines.length < budget) {
+      lines.push(fit(color.textMuted('Unpin returns the Session to its ordinary Workspace order.'), width))
     } else if (items.length > 0 && lines.length < budget) {
-      lines.push(fit(color.textMuted('Archive state is unknown — no archive or unarchive action is available.'), width))
+      lines.push(fit(color.textMuted('Archive state is unknown — no archive or pin action is available.'), width))
     }
     return { lines: lines.slice(0, budget), regions }
   }
@@ -4269,6 +4450,7 @@ export class SessionWorkspacePanel implements Component {
     selected: boolean,
   ): { readonly line: string; readonly titlePrefix: string } {
     const current = row.id === this.options.currentSessionId
+    const pinned = fact.pin === 'pinned'
     const marker = selected ? color.primary('> ') : '  '
     // SB-3: an archived row carries the explicit shared marker; it consumes
     // the row's own cells, never the status/current identity reservation.
@@ -4282,25 +4464,26 @@ export class SessionWorkspacePanel implements Component {
     const baseIdentity = (titled ? visibleWidth(title) : visibleWidth(shortId))
       + (showId && titled ? 2 + visibleWidth(shortId) : 0)
       + (current ? CURRENT_CHIP_CELLS : 0)
+      + (pinned ? PINNED_CHIP_CELLS : 0)
     const status = this.browseStatusParts(fact)
     if (status === undefined) {
       const meta = [age, ...(cwd === undefined ? [] : [cwd])].join(color.textMuted(' · '))
       const metaCells = visibleWidth(meta)
       if (metaCells > 0 && baseIdentity + 2 + metaCells <= contentWidth) {
         const identityBudget = contentWidth - 2 - metaCells
-        const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+        const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
         return {
           line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${padColumn(identity, identityBudget)}  ${meta}`, width),
-          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current),
+          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current, pinned),
         }
       }
       return {
-        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
-        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
+        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned),
       }
     }
     // The status group is reserved WHOLE at the right edge before the identity
-    // is laid out: key status and the current chip outrank the title tail. The
+    // is laid out: key status and the state chips outrank the title tail. The
     // title gets the remaining cells (a long title yields), and age/cwd only
     // use cells left after the real identity. A collision id is part of that
     // identity reservation, never an optional afterthought.
@@ -4308,6 +4491,8 @@ export class SessionWorkspacePanel implements Component {
       ? status.primary
       : `${status.primary}${color.textMuted(' · ')}${status.secondary}`
     const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    // Only the current chip is a hard identity reservation. The pinned chip is
+    // optional decoration inside the identity and yields before key status.
     const chipCells = current ? CURRENT_CHIP_CELLS : 0
     const minimumTitle = titled ? Math.min(visibleWidth(title), MIN_TITLE_CELLS) : Math.min(visibleWidth(shortId), 1)
     const candidates = [
@@ -4330,7 +4515,7 @@ export class SessionWorkspacePanel implements Component {
       : Math.max(0, contentWidth - visibleWidth(statusText) - 2)
     let identityCellsBudget = identityBudget
     let tail = ''
-    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
+    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
     let room = identityBudget - visibleWidth(identityFull)
     for (const factText of [age, ...(cwd === undefined ? [] : [cwd])]) {
       const cost = 3 + visibleWidth(factText)
@@ -4339,11 +4524,11 @@ export class SessionWorkspacePanel implements Component {
       room -= cost
     }
     identityCellsBudget = Math.max(0, identityBudget - visibleWidth(tail))
-    const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current })
+    const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current, pinned })
     const left = `${identity}${tail}`
     return {
       line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
-      titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current),
+      titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current, pinned),
     }
   }
 
@@ -4362,6 +4547,7 @@ export class SessionWorkspacePanel implements Component {
   ): { readonly line: string; readonly titlePrefix: string } {
     const row = result.row
     const current = row.id === this.options.currentSessionId
+    const pinned = this.frameView().rowsById.get(row.id)?.pin === 'pinned'
     const marker = selected ? color.primary('> ') : '  '
     const archiveMark = row.archive === 'archived' ? color.textDim('Archived · ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
@@ -4370,6 +4556,7 @@ export class SessionWorkspacePanel implements Component {
     const contentWidth = Math.max(1, width - 2 - visibleWidth(archiveMark))
     const source = result.source
     const idCells = showId && titled ? 2 + visibleWidth(shortId) : 0
+    // The pinned chip is optional; source/title/ID outrank it.
     const chipCells = current ? CURRENT_CHIP_CELLS : 0
     const minimumTitle = titled ? 1 : Math.min(visibleWidth(shortId), 1)
     const fixedIdentity = idCells + chipCells + minimumTitle
@@ -4379,16 +4566,16 @@ export class SessionWorkspacePanel implements Component {
     // before it. Only an actual extreme-width impossibility drops the source.
     if (sourceCells + fixedIdentity > contentWidth) {
       return {
-        line: fit(`${marker}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current })}`, width),
-        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current),
+        line: fit(`${marker}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned),
       }
     }
     if (result.snippet === undefined) {
       // Metadata-only Search never reserves a nonexistent excerpt. The source
       // word is whole; age/cwd use only cells left after the real identity.
       const identityBudget = contentWidth - sourceCells
-      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
-      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
+      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
+      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned)
       const meta = [color.textMuted(formatSessionAge(row.updatedAt))]
       if (row.cwd !== undefined) meta.push(color.textDim(workspaceKey(row.cwd)))
       let extra = ''
@@ -4409,8 +4596,8 @@ export class SessionWorkspacePanel implements Component {
     const excerptReserve = 8
     const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
     const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
-    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current })
-    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current)
+    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
+    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned)
     const snippet = sanitizedPhysicalLine(result.snippet)
     const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
     let line = excerptCells > 0 ? `${marker}${identity}${sourcePrefix}${color.textMuted(' · ')}` : `${marker}${identity}${sourcePrefix}`
@@ -4577,7 +4764,9 @@ export class SessionWorkspacePanel implements Component {
       const page = this.focus === 'actions' ? this.actionsPage : this.viewPage
       if (page === undefined) return []
       const busy = this.focus === 'actions' && this.actionsPage?.busy === true
-      if (busy) return [{ text: this.actionsPage?.archive === 'archived' ? 'Unarchiving…' : 'Archiving…', priority: 9, short: 'Working' }]
+      if (busy && this.actionsPage !== undefined) {
+        return [{ text: this.actionPendingLabel(this.actionsPage), priority: 9, short: 'Working' }]
+      }
       const rowsPainted = this.focus === 'actions'
         ? this.lastPaintedActionItems.length > 0
         : this.lastPaintedFilterOptions.length > 0

@@ -31,6 +31,8 @@ export interface FakeHostWorkspaceRegistry {
   readonly pinnedSessionIds: readonly string[]
   archiveSession(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   unarchiveSession(sessionId: string): Promise<void>
+  pinSession(sessionId: string): Promise<void>
+  unpinSession(sessionId: string): Promise<void>
 }
 
 /**
@@ -85,6 +87,21 @@ export function createFakeHostWorkspaceRegistry(options: {
       const text = String(sessionId)
       const at = archived.indexOf(text)
       if (at !== -1) archived.splice(at, 1)
+    },
+    async pinSession(sessionId) {
+      const text = String(sessionId)
+      if (pinned.includes(text)) return
+      if (archived.includes(text)) {
+        const error = new Error(`session '${text}' is archived`)
+        error.name = 'WorkspaceArchivedSessionPinError'
+        throw error
+      }
+      pinned.unshift(text)
+    },
+    async unpinSession(sessionId) {
+      const text = String(sessionId)
+      const at = pinned.indexOf(text)
+      if (at !== -1) pinned.splice(at, 1)
     },
   }
   return { registry, workspaces, archived, pinned }

@@ -2407,6 +2407,8 @@ test('a sessionless extension command cannot settle the queue recall owned by a 
     pinnedSessionIds: [],
     archiveSession: async () => {},
     unarchiveSession: async () => {},
+    pinSession: async () => {},
+    unpinSession: async () => {},
   }
   let extensionRuns = 0
   const { harness, mounted } = await bootCommandHarness(t, {

@@ -18,7 +18,7 @@ import { findSessionMatch, formatSessionAge, shortSessionId } from '../../src/tu
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
-import type { SessionInspectorData, SessionWorkspaceFactsPort } from '../../src/runtime/session-workspace-facts-port.ts'
+import type { SessionInspectorData, SessionWorkspaceFactsPort, WorkspaceFactsFrame, WorkspaceFactsHandle } from '../../src/runtime/session-workspace-facts-port.ts'
 import {
   layerNodes,
   pickerActionByBase,
@@ -232,6 +232,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     SessionBrowserReadOwnerOptions,
     'onAddDirectory' | 'onUseDirectory' | 'onWorkspaceNewSession'
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
+    | 'onPinSession' | 'onUnpinSession'
     | 'archiveCurrentSupported'
   > = {},
   currentSessionId: string | null = 'session-current',
@@ -2234,7 +2235,7 @@ test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', a
 const ARCHIVE_WORKSPACE = 'ws-archive-test'
 
 /** One official Workspace baseline with a proven archived Session. */
-function archiveWorkspaceFacts(): SessionWorkspaceFactsPort {
+function archiveWorkspaceFacts(pinnedSessionIds: readonly string[] = []): SessionWorkspaceFactsPort {
   return {
     observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
@@ -2245,7 +2246,7 @@ function archiveWorkspaceFacts(): SessionWorkspaceFactsPort {
         yield {
           type: 'baseline',
           archivedSessionIds: ['session-archived'],
-          pinnedSessionIds: [] as const,
+          pinnedSessionIds,
           items: [{
             workspaceId: ARCHIVE_WORKSPACE,
             path: '/srv/archive',
@@ -2257,6 +2258,86 @@ function archiveWorkspaceFacts(): SessionWorkspaceFactsPort {
         await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
       },
     }),
+  }
+}
+
+/** The SB-4A read source: one baseline, then caller-published complete pin sets
+ *  through the SAME official frame seam the production observation consumes.
+ *  The iterator settles its local waiter when the observation aborts/disposes. */
+function pinWorkspaceFacts(initialPinned: readonly string[] = []): {
+  readonly facts: SessionWorkspaceFactsPort
+  publishPinned(pinned: readonly string[]): void
+  dispose(): void
+} {
+  const queue: WorkspaceFactsFrame[] = []
+  let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
+  let disposed = false
+  const end = (): void => {
+    disposed = true
+    const resolve = resolveNext
+    resolveNext = undefined
+    resolve?.({ done: true, value: undefined })
+    queue.length = 0
+  }
+  const handle: WorkspaceFactsHandle = {
+    dispose: end,
+    isCurrent: () => !disposed,
+    async *[Symbol.asyncIterator]() {
+      yield {
+        type: 'baseline',
+        archivedSessionIds: [] as const,
+        pinnedSessionIds: initialPinned,
+        items: [{
+          workspaceId: ARCHIVE_WORKSPACE,
+          path: '/srv/pin',
+          title: 'Pin',
+          sessionIds: ['session-current', 'session-other'],
+        }],
+      }
+      while (!disposed) {
+        const queued = queue.shift()
+        if (queued !== undefined) {
+          yield queued
+          continue
+        }
+        const next = await new Promise<IteratorResult<WorkspaceFactsFrame>>(resolve => { resolveNext = resolve })
+        resolveNext = undefined
+        if (disposed || next.done === true) return
+        yield next.value
+      }
+    },
+  }
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => {
+      const onAbort = (): void => { end() }
+      if (signal?.aborted === true) end()
+      else signal?.addEventListener('abort', onAbort, { once: true })
+      return {
+        dispose: () => {
+          signal?.removeEventListener('abort', onAbort)
+          end()
+        },
+        isCurrent: () => !disposed,
+        [Symbol.asyncIterator]: () => handle[Symbol.asyncIterator](),
+      }
+    },
+  }
+  return {
+    facts,
+    publishPinned: (pinned) => {
+      if (disposed) return
+      const frame: WorkspaceFactsFrame = { type: 'pinned', pinnedSessionIds: pinned }
+      const resolve = resolveNext
+      if (resolve !== undefined) {
+        resolveNext = undefined
+        resolve({ done: false, value: frame })
+        return
+      }
+      queue.push(frame)
+    },
+    dispose: end,
   }
 }
 
@@ -2440,7 +2521,7 @@ test('F3/F4 open the same-layer pages only from the root list and are inert else
   assert.equal(m.fatals.length, 0)
 })
 
-test('the same-layer Actions page lists the exact SB-3 actions and select only highlights', async (t) => {
+test('the same-layer Actions page lists the installed actions and select only highlights', async (t) => {
   const view = new SessionBrowserViewOwner()
   view.setFilter('show')
   const archiveCalls: Array<{ readonly sessionId: string; readonly viewRevision: number }> = []
@@ -2465,7 +2546,7 @@ test('the same-layer Actions page lists the exact SB-3 actions and select only h
   await openActions(pane)
   assert.deepEqual(items(pane).map((item) => item.label), [
     'Read-only Details [F2]', 'Copy Session ID', 'Archive session', 'View Options [F4]', 'Add directory',
-  ], 'a normal Session offers the full SB-3 action set with no future action')
+  ], 'a composition without the pin owner offers the installed Actions with no fabricated pin verb')
   assert.deepEqual(items(pane).map((item) => item.id), [
     'action:details', 'action:copy', 'action:archive', 'action:view', 'action:add-directory',
   ])
@@ -2510,6 +2591,216 @@ test('the same-layer Actions page lists the exact SB-3 actions and select only h
   sendPickerAction(pane, 'back', BROWSER)
   await waitUntil('Back returns to the archived row', () => props(pane).selected === 'session:session-archived')
   assert.deepEqual(m.resumeIntents, [], 'an archived row is never resumed')
+})
+
+test('the native Actions page pins and unpins the exact row through Select/p, and the badge/order follow', async (t) => {
+  const facts = pinWorkspaceFacts()
+  const pins: Array<{ readonly sessionId: string; readonly viewRevision: number }> = []
+  const unpins: Array<{ readonly sessionId: string; readonly viewRevision: number }> = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, facts.facts, {
+    onAddDirectory: () => {},
+    onCopySessionId: async () => true,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    sessionBrowserView: new SessionBrowserViewOwner(),
+    onPinSession: async (sessionId, viewRevision) => {
+      pins.push({ sessionId, viewRevision })
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId, viewRevision) => {
+      unpins.push({ sessionId, viewRevision })
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+  })
+  const { pane } = m
+  const openPage = async (): Promise<void> => {
+    pane.key('\x1bOR')
+    await waitUntil('the same-layer Actions page opens', () => props(pane).title === 'Session Actions')
+  }
+  await waitUntil('the ordinary row is listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the ordinary row is selected', () => props(pane).selected === 'session:session-other')
+  await openPage()
+  assert.deepEqual(items(pane).map((item) => item.label), [
+    'Read-only Details [F2]', 'Copy Session ID', 'Archive session', 'Pin session [P]',
+    'View Options [F4]', 'Add directory',
+  ], 'the pin verb is appended after the existing ordered actions, never replacing Archive')
+  assert.ok(items(pane).some((item) => item.id === 'action:pin'))
+
+  // `select` and a mutation-row activate are highlight-only for the new verb.
+  sendSelect(pane, 'action:pin', picker(pane)!.id)
+  await waitUntil('the pin item is highlighted', () => props(pane).selected === 'action:pin')
+  assert.deepEqual(pins, [], 'select dispatches no pin write')
+  sendActivate(pane, 'action:pin', picker(pane)!.id)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(pins, [], 'a native activate of a mutation item only selects it')
+  assert.equal(props(pane).title, 'Session Actions', 'activate never leaves the page')
+  sendPickerAction(pane, 'select', BROWSER)
+  await waitUntil('explicit Select dispatches exactly one pin', () => pins.length === 1)
+  assert.deepEqual(pins[0], { sessionId: 'session-other', viewRevision: 1 })
+  await waitUntil('the pin returns to Browse', () => props(pane).title === 'Sessions')
+  await waitUntil('the pin notice is visible', () => sheetText(pane, 'dock').includes('Session pinned'))
+
+  // The local unmodified `p` commits the SAME explicit sink without a click.
+  await openPage()
+  pane.key('p')
+  await waitUntil('the local p commits the pin sink', () => pins.length === 2)
+  assert.deepEqual(pins[1], { sessionId: 'session-other', viewRevision: 1 })
+  await waitUntil('p returns to Browse', () => props(pane).title === 'Sessions')
+
+  // A proven external pin repaints the row badge/leading order from the SAME
+  // official frame; the page then offers exactly Unpin.
+  facts.publishPinned(['session-other'])
+  await waitUntil('the accepted pin set repaints the row', () => {
+    const entry = items(pane).find(item => item.id === 'session:session-other')
+    return entry !== undefined && Array.isArray(entry.badges)
+      && (entry.badges as Array<{ text?: unknown }>).some(badge => badge.text === 'Pinned')
+  })
+  const ids = items(pane).map(item => String(item.id))
+  assert.ok(ids.indexOf('session:session-other') < ids.indexOf('session:session-current'),
+    `the pinned row leads its group in the official MRU order:\n${JSON.stringify(ids)}`)
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the pinned row is selected', () => props(pane).selected === 'session:session-other')
+  await openPage()
+  assert.deepEqual(items(pane).map((item) => item.id), [
+    'action:details', 'action:copy', 'action:archive', 'action:unpin', 'action:view', 'action:add-directory',
+  ], 'a pinned row offers Unpin and never both verbs')
+  sendSelect(pane, 'action:unpin', picker(pane)!.id)
+  await waitUntil('the unpin item is highlighted', () => props(pane).selected === 'action:unpin')
+  pane.key('\r')
+  await waitUntil('the explicit Enter dispatches exactly one unpin', () => unpins.length === 1)
+  assert.deepEqual(unpins[0], { sessionId: 'session-other', viewRevision: 2 })
+  await waitUntil('the unpin notice is visible', () => sheetText(pane, 'dock').includes('Session unpinned'))
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an archived or unknown pin fact offers no native pin verb', async (t) => {
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(['session-archived']), {
+      onAddDirectory: () => {},
+      onCopySessionId: async () => true,
+      onArchiveSession: async () => ({ kind: 'stale' }),
+      onUnarchiveSession: async () => ({ kind: 'stale' }),
+      onPinSession: async () => ({ kind: 'pinned', notice: 'Session pinned' }),
+      onUnpinSession: async () => ({ kind: 'unpinned', notice: 'Session unpinned' }),
+      sessionBrowserView: (() => {
+        const view = new SessionBrowserViewOwner()
+        view.setFilter('show')
+        return view
+      })(),
+    })
+  const { pane } = m
+  await waitUntil('the archived row is visible under Show', () =>
+    items(pane).some((item) => item.id === 'session:session-archived'))
+  sendSelect(pane, 'session:session-archived', picker(pane)!.id)
+  await waitUntil('the archived row is selected', () => props(pane).selected === 'session:session-archived')
+  const rowLabel = String(items(pane).find((item) => item.id === 'session:session-archived')?.label ?? '')
+  assert.match(rowLabel, /^Archived · /u, 'the archived shared marker still owns the label')
+  await openActions(pane)
+  assert.ok(!items(pane).some((item) => item.id === 'action:pin' || item.id === 'action:unpin'),
+    'an archived row offers neither pin verb even when a stale pin frame names it')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Direct current native Actions page keeps Pin while Archive stays capability-limited', async (t) => {
+  const pins: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      onArchiveSession: async () => ({ kind: 'stale' }),
+      archiveCurrentSupported: false,
+      onPinSession: async (sessionId) => {
+        pins.push(sessionId)
+        return { kind: 'pinned', notice: 'Session pinned' }
+      },
+      onUnpinSession: async () => ({ kind: 'unpinned', notice: 'Session unpinned' }),
+    })
+  const { pane } = m
+  await waitUntil('the current row is listed', () => items(pane).some((item) => item.id === 'session:session-current'))
+  sendSelect(pane, 'session:session-current', picker(pane)!.id)
+  await waitUntil('the current row is selected', () => props(pane).selected === 'session:session-current')
+  pane.key('\x1bOR')
+  await waitUntil('the Direct current Actions page opens', () => props(pane).title === 'Session Actions')
+  assert.ok(items(pane).some((item) => item.id === 'action:pin'),
+    'the Direct current metadata Pin is still offered')
+  assert.equal(items(pane).some((item) => item.id === 'action:archive'), false,
+    'the Direct current Archive capability limit is unchanged')
+  sendSelect(pane, 'action:pin', picker(pane)!.id)
+  await waitUntil('the current pin item is highlighted', () => props(pane).selected === 'action:pin')
+  sendPickerAction(pane, 'select', BROWSER)
+  await waitUntil('the current Session pin dispatches once', () => pins.length === 1)
+  assert.deepEqual(pins, ['session-current'])
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an accepted pin frame retires a stale native pin page while the row survives', async (t) => {
+  const facts = pinWorkspaceFacts()
+  const pins: string[] = []
+  const unpins: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, facts.facts, {
+    onAddDirectory: () => {},
+    onCopySessionId: async () => true,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId) => {
+      unpins.push(sessionId)
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+  })
+  const { pane } = m
+  await waitUntil('the ordinary row is listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the ordinary row is selected', () => props(pane).selected === 'session:session-other')
+  await openActions(pane)
+  assert.ok(items(pane).some((item) => item.id === 'action:pin'))
+  const staleSelect = pickerActionByBase(pane, 'select', BROWSER)?.id
+
+  // A newer accepted root frame changes the proven pin fact while the target
+  // row survives. The non-busy page is retired instead of repainting Pin from
+  // the captured revision; no old p/Select can reach the sink.
+  facts.publishPinned(['session-other'])
+  await waitUntil('the accepted pin frame retires the stale Actions page', () => props(pane).title === 'Sessions')
+  assert.ok(items(pane).some((item) => item.id === 'session:session-other'),
+    'the target row survives the retirement')
+  const pinnedRow = items(pane).find((item) => item.id === 'session:session-other')
+  assert.ok(((pinnedRow?.badges ?? []) as Array<{ text?: unknown }>).some(badge => badge.text === 'Pinned'),
+    'the accepted frame paints the Pinned badge after the page retires')
+  if (typeof staleSelect === 'string') sendAction(pane, staleSelect, undefined, pickerNode(pane, BROWSER)!.id)
+  assert.deepEqual(pins, [], 'the retired page never dispatches pin, including through its old Select id')
+  assert.deepEqual(unpins, [], 'the retired page never dispatches unpin, including through its old Select id')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a fresh pinned native page offers Unpin and dispatches it once', async (t) => {
+  const facts = pinWorkspaceFacts(['session-other'])
+  const pins: string[] = []
+  const unpins: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, facts.facts, {
+    onAddDirectory: () => {},
+    onCopySessionId: async () => true,
+    onPinSession: async (sessionId) => {
+      pins.push(sessionId)
+      return { kind: 'pinned', notice: 'Session pinned' }
+    },
+    onUnpinSession: async (sessionId) => {
+      unpins.push(sessionId)
+      return { kind: 'unpinned', notice: 'Session unpinned' }
+    },
+  })
+  const { pane } = m
+  await waitUntil('the pinned row is listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the pinned row is selected', () => props(pane).selected === 'session:session-other')
+  await openActions(pane)
+  assert.ok(items(pane).some((item) => item.id === 'action:unpin'), 'the fresh page offers the accepted Unpin verb')
+  assert.ok(!items(pane).some((item) => item.id === 'action:pin'), 'the stale Pin verb is never reversed in place')
+  pane.key('p')
+  await waitUntil('the fresh Unpin dispatches exactly once', () => unpins.length === 1)
+  assert.deepEqual(unpins, ['session-other'])
+  assert.deepEqual(pins, [])
+  assert.equal(m.fatals.length, 0)
 })
 
 test('the only-known empty archived view states No archived sessions and never fakes an unknown one', async (t) => {

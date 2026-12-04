@@ -1,11 +1,13 @@
 /**
- * The Remote Workspace archive mutation adapter (SB-3).
+ * The Remote Workspace metadata mutation adapter (SB-3 archive, SB-4A pin).
  *
  * It addresses the official generated `remote.workspace` namespace over the
  * SAME authenticated Client Connection and reports the ONE detached outcome
  * taxonomy. The wire facts are preserved: `workspace/session-active` keeps its
- * real `details.activity`, `session/not-found` is a proven refusal, and every
- * other failure of a DISPATCHED call is `indeterminate` — never retried.
+ * real `details.activity`, `session/not-found` is a proven refusal, the pin
+ * request rejection documented as `gateway/bad-request` is a proven refusal,
+ * and every other failure of a DISPATCHED call is `indeterminate` — never
+ * retried.
  *
  * A reply from a superseded Connection generation is not applied to the new
  * scope; it is `indeterminate` because the call was already dispatched.
@@ -23,9 +25,11 @@ import type {
   SessionArchiveMutationPort,
   SessionArchiveMutationResult,
   SessionArchiveOptions,
+  SessionPinMutationResult,
 } from '../session-archive-mutation-port.ts'
 import type { RemoteConnectionGenerationSource } from './session-reader-remote.ts'
 import type { RemoteReadResult } from './session-reader-remote.ts'
+import type { RemoteConnectionGeneration } from './session-reader-remote.ts'
 
 /** The official generated `workspace` mutation face (`WorkspaceController`). */
 export interface RemoteWorkspaceArchiveNamespaceLike {
@@ -36,12 +40,27 @@ export interface RemoteWorkspaceArchiveNamespaceLike {
   unarchiveSession(request: {
     readonly sessionId: string
   }): Promise<RemoteReadResult<{ readonly archivedSessionIds: readonly string[] }>>
+  pinSession(request: {
+    readonly sessionId: string
+  }): Promise<RemoteReadResult<{ readonly pinnedSessionIds: readonly string[] }>>
+  unpinSession(request: {
+    readonly sessionId: string
+  }): Promise<RemoteReadResult<{ readonly pinnedSessionIds: readonly string[] }>>
 }
 
 /** Proved refusals that never dispatched a business write. */
 const REMOTE_ARCHIVE_REFUSAL_CODES = new Set([
   'session/not-found',
   'workspace/not-found',
+  'remote-access/denied',
+  'gateway/invocation-unavailable',
+])
+
+/** Proved pin refusals: the official unknown/archived rejections plus the same
+ *  pre-write denial/unavailable codes the archive mutation proves. */
+const REMOTE_PIN_REFUSAL_CODES = new Set([
+  'session/not-found',
+  'gateway/bad-request',
   'remote-access/denied',
   'gateway/invocation-unavailable',
 ])
@@ -69,6 +88,16 @@ export function remoteArchiveFailureOf(error: unknown): SessionArchiveMutationRe
   return { kind: 'indeterminate', message }
 }
 
+/** Classify one failed pin/unpin reply. */
+export function remotePinFailureOf(error: unknown): SessionPinMutationResult {
+  const code = remoteFailureCode(error)
+  const message = remoteFailureMessage(error)
+  if (code !== undefined && REMOTE_PIN_REFUSAL_CODES.has(code)) {
+    return { kind: 'refused', code, message }
+  }
+  return { kind: 'indeterminate', message }
+}
+
 /** The Remote archive mutation adapter. */
 export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort {
   /** Remote keeps the ordinary current-Session archive; the archive fact can
@@ -91,7 +120,8 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
     return this.settle(async () => await this.workspace.archiveSession({
       sessionId,
       ...(stopActivity ? { stopActivity: true } : {}),
-    }), captured, { kind: 'archived', stopRequested: stopActivity })
+    }), captured, () => ({ kind: 'archived', stopRequested: stopActivity }), remoteArchiveFailureOf,
+    message => ({ kind: 'indeterminate', message }))
   }
 
   async unarchive(sessionId: string): Promise<SessionArchiveMutationResult> {
@@ -99,33 +129,54 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
     if (captured === undefined) {
       return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
     }
-    return this.settle(async () => await this.workspace.unarchiveSession({ sessionId }), captured, { kind: 'unarchived' })
+    return this.settle(async () => await this.workspace.unarchiveSession({ sessionId }),
+      captured, () => ({ kind: 'unarchived' }), remoteArchiveFailureOf,
+      message => ({ kind: 'indeterminate', message }))
   }
 
-  private async settle(
-    dispatch: () => Promise<RemoteReadResult<{ readonly archivedSessionIds: readonly string[] }>>,
-    captured: NonNullable<ReturnType<RemoteConnectionGenerationSource['getSnapshot']>>,
-    success: SessionArchiveMutationResult,
-  ): Promise<SessionArchiveMutationResult> {
-    let result: RemoteReadResult<{ readonly archivedSessionIds: readonly string[] }>
+  async pin(sessionId: string): Promise<SessionPinMutationResult> {
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.pinSession({ sessionId }),
+      captured, () => ({ kind: 'pinned' }), remotePinFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
+  async unpin(sessionId: string): Promise<SessionPinMutationResult> {
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.unpinSession({ sessionId }),
+      captured, () => ({ kind: 'unpinned' }), remotePinFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
+  private async settle<T, Result>(
+    dispatch: () => Promise<RemoteReadResult<T>>,
+    captured: RemoteConnectionGeneration,
+    success: () => Result,
+    failure: (error: unknown) => Result,
+    indeterminate: (message: string) => Result,
+  ): Promise<Result> {
+    let result: RemoteReadResult<T>
     try {
       result = await dispatch()
     } catch (error) {
       // The call was dispatched: a thrown carrier failure leaves the durable
       // result unprovable. It is never a definite refusal.
-      return { kind: 'indeterminate', message: safeErrorMessage(error) }
+      return indeterminate(safeErrorMessage(error))
     }
     // The dispatched call belongs to the captured generation even when the
     // reply reports a typed failure: an old-carrier refusal must not become a
     // definite refusal for the new generation.
     const current = this.generation.getSnapshot()
     if (current === undefined || !Object.is(current, captured)) {
-      return {
-        kind: 'indeterminate',
-        message: 'the Host connection changed while the Workspace write settled',
-      }
+      return indeterminate('the Host connection changed while the Workspace write settled')
     }
-    if (!result.ok) return remoteArchiveFailureOf(result.error)
-    return success
+    if (!result.ok) return failure(result.error)
+    return success()
   }
 }

@@ -1735,6 +1735,8 @@ test('commands submitted before /new publishes its Session run on the new Sessio
     pinnedSessionIds: [],
     archiveSession: async () => {},
     unarchiveSession: async () => {},
+    pinSession: async () => {},
+    unpinSession: async () => {},
   }
   context = new Context()
   // `/preset status` needs a preset roster to answer; the read itself is not
@@ -1883,6 +1885,8 @@ test('/exit is not deferred behind a pending /new pre-gate Workspace resolution'
     pinnedSessionIds: [],
     archiveSession: async () => {},
     unarchiveSession: async () => {},
+    pinSession: async () => {},
+    unpinSession: async () => {},
   }
   context = new Context()
   context.provide('agentPresets', {
@@ -1953,6 +1957,8 @@ test('a refused /new Workspace pre-selection restores a deferred queue pull-back
     pinnedSessionIds: [],
     archiveSession: async () => {},
     unarchiveSession: async () => {},
+    pinSession: async () => {},
+    unpinSession: async () => {},
   }
   context = new Context()
   context.provide('agentPresets', {

@@ -33,6 +33,11 @@ import type {
 /** The archive posture of one Session id under the current proven view. */
 export type WorkspaceArchiveState = SessionArchiveEligibility
 
+/** The pin posture of one Session id under the current proven view. `unknown`
+ *  is never "unpinned": no pin assertion and no pin action may be derived from
+ *  a missing proof. */
+export type WorkspacePinState = 'pinned' | 'unpinned' | 'unknown'
+
 /** One complete accepted view. `revision` advances on every accepted change;
  *  `generation` advances only when a new baseline opens a new generation. */
 export interface WorkspaceArchiveView {
@@ -184,6 +189,15 @@ export class WorkspaceArchiveObservation {
   archiveState(sessionId: string): WorkspaceArchiveState {
     if (this.disposed || this.view.state !== 'ready' || !this.transportCurrent()) return 'unknown'
     return this.view.archivedSessionIds.has(sessionId) ? 'archived' : 'current'
+  }
+
+  /** The pin posture of one Session id under the LAST accepted view. The
+   *  registry-global pin set is part of the SAME proven snapshot, so a ready
+   *  view proves either membership or absence; an unproven/replaced generation
+   *  proves neither. */
+  pinState(sessionId: string): WorkspacePinState {
+    if (this.disposed || this.view.state !== 'ready' || !this.transportCurrent()) return 'unknown'
+    return this.view.pinnedSessionIds.includes(sessionId) ? 'pinned' : 'unpinned'
   }
 
   /** Whether the accepted ready view still belongs to the live transport.
