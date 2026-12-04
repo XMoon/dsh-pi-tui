@@ -689,8 +689,6 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     expect(onlyWindow[0]!.update.sessionUpdate, 'standard image chunk').toBe('agent_message_chunk')
     expect(onlyWindow[0]!.update.messageId, 'durable message identity').toBe(onlyCommitted.id)
     assertImageContent(onlyWindow[0]!.update.content, onlyRef, 'image-only output')
-    expect(recorder.view.updates().filter(update => update.update?.messageId === onlyCommitted.id),
-      'the settled image-only message received no late live content before load replay').toHaveLength(1)
 
     const failedText = 'po4c:tool-failed:v1'
     const failedFlight = await beginPrompt(scene, view, sessionId, [{ type: 'text', text: failedText }], failedText, 'failed tool output', recorder)
@@ -767,6 +765,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const toolFileWindow = contentUpdatesFrom(recorder, sessionId, toolFileFlight.fromUpdates, toolFileSettled.typedCut, 'tool generic file')
     expect(toolFileWindow.length, 'one file tool start, one result and the final answer').toBeGreaterThanOrEqual(3)
     expect(toolFileWindow[0]!.update.sessionUpdate, 'file tool start').toBe('tool_call')
+    expect(toolFileWindow[0]!.update.toolCallId, 'file start call id').toBe(toolFileCall.callId)
     expect(toolFileWindow[1]!.update.sessionUpdate, 'file tool result').toBe('tool_call_update')
     expect(toolFileWindow.slice(2).every(update => update.update.sessionUpdate === 'agent_message_chunk'),
       'all remaining file-tool updates are standard assistant chunks').toBe(true)
@@ -870,8 +869,9 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const missingImageError = missingImageSettled.error as Record<string, any>
     expect(missingImageError, 'official SDK RequestError').toBeInstanceOf(acp.RequestError)
     expect(missingImageError.data?.code, 'stable business code').toBe('LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED')
-    expect(contentUpdatesFrom(recorder, sessionId, missingImageFlight.fromUpdates, missingImageSettled.typedCut,
-      'missing image output'), 'no partial image content').toHaveLength(0)
+    const missingImageWindow = contentUpdatesFrom(recorder, sessionId, missingImageFlight.fromUpdates,
+      missingImageSettled.typedCut, 'missing image output')
+    expect(missingImageWindow, 'no partial image content').toHaveLength(0)
     const missingImageEvents = turnEventsOf(scene, sessionId, missingImageFlight.turn)
     const missingImageRef = missingImageEvents.find(event => event.type === 'assistant/message')!
       .data!.message.content[0].attachment
@@ -888,8 +888,9 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     const missingFileError = missingFileSettled.error as Record<string, any>
     expect(missingFileError, 'official SDK RequestError').toBeInstanceOf(acp.RequestError)
     expect(missingFileError.data?.code, 'stable business code').toBe('LOCAL_ACP_PROMPT_ATTACHMENT_READ_FAILED')
-    expect(contentUpdatesFrom(recorder, sessionId, missingFileFlight.fromUpdates, missingFileSettled.typedCut,
-      'missing file output'), 'no partial resource content').toHaveLength(0)
+    const missingFileWindow = contentUpdatesFrom(recorder, sessionId, missingFileFlight.fromUpdates,
+      missingFileSettled.typedCut, 'missing file output')
+    expect(missingFileWindow, 'no partial resource content').toHaveLength(0)
     const missingFileEvents = turnEventsOf(scene, sessionId, missingFileFlight.turn)
     const missingFileRef = missingFileEvents.find(event => event.type === 'assistant/message')!
       .data!.message.content[0].attachment
@@ -906,12 +907,15 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
       healthSettled.typedCut, 'output health')
     assertTextChunks(healthWindow, assistantText(turnEventsOf(scene, sessionId, healthFlight.turn)
       .filter(event => event.type === 'assistant/message').at(-1)), 'output health')
+    const observedBusinessUpdates = recorder.view.updates()
+      .filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
+    const attributedBusinessUpdates = mixedWindow.length + toolWindow.length + onlyWindow.length
+      + failedWindow.length + assistantFileWindow.length + toolFileWindow.length
+      + loadContent.length + healthWindow.length + missingImageWindow.length + missingFileWindow.length
+    expect(observedBusinessUpdates.length,
+      'every observed business update belongs to exactly one validated request/replay window')
+      .toBe(attributedBusinessUpdates)
     assertDecodedTypedCorrespondence(recorder, sessionId, 'output connection')
-    const postLoadWindow = typedUpdatesWindow(recorder, sessionId, loadReply.typedCut, recorder.view.updates().length, 'post-load')
-    const postLoadOccurrences = contentOccurrencesOf(postLoadWindow
-      .filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate))))
-    expect(postLoadOccurrences.some(occurrence => occurrence.content.type === 'resource'
-      || occurrence.content.type === 'image'), 'no late load attachment appears after the load response').toBe(false)
     const finalStatus = await scene.hostStatus(host)
     expect(finalStatus.localHost?.hostPid, 'the Host process is unchanged').toBe(hostPid)
     expect(finalStatus.localHost?.instanceId, 'the Host instance is unchanged').toBe(hostIdentity.instanceId)

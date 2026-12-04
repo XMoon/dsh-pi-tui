@@ -423,9 +423,17 @@ test('real ACP streams settle only on the exact durable commit and reject a rewr
       'every raw decoded B update belongs to Session B').toBe(true)
     expect(viewA.permissionRequests(), 'no reverse request reached connection A').toHaveLength(0)
     expect(viewB.permissionRequests(), 'no reverse request reached connection B').toHaveLength(0)
-    expect(viewA.updates(sessionA).filter(update => update.update?.sessionUpdate === 'agent_message_chunk'
-      && update.update.messageId === attemptId).length,
-    'the settled committed attempt was never re-sent after its response').toBe(settledChunkCount)
+    const observedABusiness = viewA.updates()
+      .filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
+    const attributedABusiness = settledChunks.length + divergentChunks.length + recoveredChunks.length
+    expect(observedABusiness.length,
+      'every observed Session A business update belongs to exactly one validated response window')
+      .toBe(attributedABusiness)
+    const observedBBusiness = viewB.updates()
+      .filter(update => CONTENT_UPDATE_KINDS.has(String(update.update?.sessionUpdate)))
+    expect(observedBBusiness.length,
+      'every observed Session B business update belongs to exactly one validated response window')
+      .toBe(siblingChunks.length)
     const finalStatus = await scene.hostStatus(host)
     expect(finalStatus.localHost?.hostPid, 'the Host process is unchanged').toBe(hostPid)
     expect(finalStatus.localHost?.instanceId, 'the Host instance is unchanged').toBe(hostIdentity.instanceId)
