@@ -144,6 +144,7 @@ export type ProcessHostScenario =
   | 'mcp-server-lifecycle' | 'mcp-server-config'
   | 'skills-catalog' | 'skills-recovery'
   | 'acp-interaction' | 'acp-question'
+  | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read' | 'backend-stale-event'
 
