@@ -29,6 +29,7 @@ import { RemoteSessionReader } from '../../src/runtime/remote/session-reader-rem
 import { RemoteSessionWorkspaceFacts } from '../../src/runtime/remote/session-workspace-facts-remote.ts'
 import { createRemoteApplicationHostFixture, testLifecycle } from '../support/remote-application-fixture.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
+import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 
 const CURRENT = 'l5-browser-owner-row'
@@ -251,13 +252,17 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   await cold.close()
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  const allocation = createSessionAllocationClient({
+    remote: client.remote.piTuiSessionAllocation,
+    generation: client.connection.generation,
+  })
   await host.ctx.plugin(SessionTitleService as never, {
     fallbackMaxWords: 5,
     fallbackMaxBytes: 40,
     maxTitleBytes: 80,
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
-  const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session)
+  const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
   const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })
   const created = await lifecycle.create({ sessionId: String(currentSessionId), workspaceId: workspace.workspaceId })
   assert.equal(created.outcome.kind, 'created')
@@ -265,6 +270,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   const currentSession = host.ctx.sessions.get(currentSessionId)
   assert.ok(currentSession, 'the current Session is created through the official post-controller lifecycle')
   t.after(async () => {
+    await allocation.dispose()
     await client.dispose()
     await hostRuntime.dispose()
     await host.dispose()
