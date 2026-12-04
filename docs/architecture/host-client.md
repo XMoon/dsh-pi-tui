@@ -18,8 +18,9 @@ configuration and preserves the same semantic Host/Client contract. The former i
 `@xmoon76/dsh-pi-tui/native-client` is the public headless Client entry for
 same-user programmatic consumers on Linux and macOS. It uses the same installed
 DSH Client modules, authenticated transport, Store closure and Session/Writer
-authority as the Daemon TUI Client; it adds no Host RPC, no second composition
-root and no TUI/Surface state. `attachNativeClient` is attach-only: callers own
+authority as the Daemon TUI Client; beyond its explicit optional scoped-contribution
+holds it adds no Host RPC, and it adds no second composition root or TUI/Surface
+state. `attachNativeClient` is attach-only: callers own
 the Host lifecycle, and `close()` releases only the Client-owned resources and
 an officially claimed connection. The current DSH host may leave an unclaimed
 lightweight Peer issued before a lost `/connect` response until Host shutdown;
@@ -574,12 +575,16 @@ bundle version is always this package's own manifest version.
 A v2 peer guarantees the required official Session, Turn, Job, Question and
 Approval semantics plus this package's current required private Remotes (file
 references, terminal progress and session-view presence — the last one feeds
-the prompt admission gate and is REQUIRED, never degraded). Optional read-only
+the prompt admission gate and is REQUIRED, never degraded). Optional
 functionality may be added without a protocol bump only when its consumers
 degrade safely: losing it must not lose, rewrite or duplicate a business write,
 and a genuinely unregistered optional Remote is classified by the official
 `gateway/invocation-unavailable` answer, never by turning every network,
-authentication or service failure into "unsupported". A breaking change to a
+authentication or service failure into "unsupported". The opt-in scoped
+contribution hold streams are such optional invocations: an old Host's real
+pre-invocation missing-route answer is the only unsupported discriminator, and
+a dispatched unknown, refusal or cleanup-unconfirmed fact keeps its own honest
+classification. A breaking change to a
 required wire API, or a new Client that cannot work without an RPC an old Host
 does not have, requires the next protocol version. Capability registries,
 version negotiation and probe-by-trial-write are not part of v2.
@@ -611,6 +616,21 @@ package's ONE private Typert contribution, its private business services, the
 Host Agent prompt owner, and the `piTuiHostReady` readiness gate (published only
 after every required service binding is live). Its feature modules are not
 independent Loader rows, configurable plugins or package subpaths.
+
+Before that mount, the SAME entry constructs the ONE shared scoped-contribution
+owner on the settled root Context and provides it as
+`piTuiScopedContributionsOwner`. The ACP Session access and the root runtime's
+private `piTuiNativeContributions` facade forward to that ONE instance, so an
+exact Agent's MCP set is exclusive across ACP and Native in pending, active,
+retiring and unconfirmed-cleanup states, while the two ingresses may hold
+different kinds of contribution concurrently. The SystemPrompt append is the ONE
+ordinary official same-name section; the Native entry does not keep a second S
+map. The two Native hold methods are optional private stream invocations in the
+same ONE Typert contribution. A Native handle's explicit close only guarantees
+its local settlement; the exact Host MCP retirement terminal, its later real
+re-check and Host-stop settlement belong to the entry owner, never to a Client
+close or a facade withdrawal. The entry's readiness audit requires the owner and
+the facade binding before Ready.
 
 Because the private Host Runtime is root-owned rather than Loader-row-owned and
 reads canonical `piTuiPreferences` live per call instead of hard-injecting it, a

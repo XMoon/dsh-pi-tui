@@ -147,6 +147,7 @@ export type ProcessHostScenario =
   | 'skills-catalog' | 'skills-recovery'
   | 'acp-interaction' | 'acp-question'
   | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
+  | 'acp-scoped-mcp-b1'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read' | 'backend-stale-event'
 
@@ -277,6 +278,10 @@ export interface SplitProcessHostHandle {
   readonly crashSignal?: 'SIGHUP' | 'SIGKILL' | null
   readonly workloadRoot?: string | null
   readonly holdReleasePath?: string | null
+  /** The B1 scenario's Supervisor-owned control/lifecycle directories. */
+  readonly lifecycleControlPath?: string | null
+  /** The B1 scenario's real installed scoped-MCP stdio server path. */
+  readonly scopedMcpServerPath?: string | null
   readonly jobWorkRoot?: string | null
   readonly toolReleasePath?: string | null
   readonly childReleasePath?: string | null
@@ -2267,6 +2272,8 @@ class ProcessScene implements SplitProcessScene {
       crashSignal: payload.crashSignal ?? null,
       workloadRoot: payload.workloadRoot ?? null,
       holdReleasePath: payload.holdReleasePath ?? null,
+      lifecycleControlPath: payload.lifecycleControlPath ?? null,
+      scopedMcpServerPath: payload.scopedMcpServerPath ?? null,
       jobWorkRoot: payload.jobWorkRoot ?? null,
       toolReleasePath: payload.toolReleasePath ?? null,
       childReleasePath: payload.childReleasePath ?? null,

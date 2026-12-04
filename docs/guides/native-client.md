@@ -122,6 +122,59 @@ stops the Host. `close()` is idempotent and returns the same settlement; a
 failed Client-owned cleanup keeps the realm reservation occupied rather than
 allowing a second composition over a partially disposed resolver.
 
+## Scoped contributions
+
+`openSession(sessionId, options?)` can additionally request two explicit
+contributions for the exact live Agent:
+
+```ts
+const opened = await client.openSession(sessionId, {
+  systemPromptAppend: 'literal text assembled into the ordinary system prompt',
+  mcpServers: [
+    { name: 'local-tools', command: '/absolute/host/command', args: ['--stdio'], env: [] },
+    { name: 'remote-tools', type: 'http', url: 'http://127.0.0.1:9000/mcp', headers: [] },
+  ],
+})
+if (opened.kind !== 'ok') switch (opened.kind) {
+  case 'unsupported': /* an older Host has no contribution route */ break
+  case 'unavailable': /* a real Host refusal code */ break
+  case 'unknown': /* dispatched; the outcome could not be proven */ break
+}
+```
+
+An undefined or empty string/array requests nothing. The append is one literal
+ordinary SystemPrompt section with the same official name/order as the ACP
+append and a 1 MiB UTF-8 budget; it is never trimmed, interpolated or rewritten.
+The MCP declaration is the standard stdio or Streamable HTTP shape; the Host is
+the authority for capacity, normalized-name uniqueness, absolute command, URL
+and header legality, and it mounts through the official Agent-scoped MCP
+Fiber/maintenance path. The append is acquired before the MCP set; both must
+become ready before the handle is published. A refusal or failure releases only
+what THIS open requested and never another handle's contribution.
+
+Same-kind exclusivity is exact-Agent scoped: another ACP or Native MCP set on
+the same live Agent is refused while the first is pending, active, retiring or
+cleanup-unconfirmed, and the official same-section rule is the only SystemPrompt
+append exclusivity. Different kinds may coexist across ingresses, and a plain
+no-option open never conflicts with an existing contribution.
+
+An explicit handle `close()` only guarantees the local settlement: it releases
+this handle's observers, holds and retained reference but does not stop the
+Host Agent/Turn/Tool and does not claim that a remote MCP server is quiescent.
+The Host retires its exact MCP set at the real Agent terminal or true idle
+maintenance and re-checks the official Fiber closure/tool absence; an
+unconfirmed cleanup stays fenced and is not reported as success. If a hold ends
+without an explicit close, only THAT handle becomes stale
+(`NATIVE_CONTRIBUTION_LOST`); its subscribers receive one terminal result, its
+sibling holds are retired, and ordinary handles, other ingresses and the root's
+`sessionAccess` are unaffected. A normal explicit close is silent to the owned
+observers. A standard stdio declaration starts from the exact Host Session
+`header.cwd`; HTTP does not read that directory. Existing ACP HTTP redirect/TLS
+and remote-process limitations are unchanged. A same-generation local
+contribution loss is not a carrier generation loss: the root `sessionAccess`
+stays `current`, while a real Connection generation loss keeps the existing
+session-wide `NATIVE_GENERATION_STALE` / expired behavior.
+
 ## Root resource access
 
 File, image and Job access address the real Session id and do not need an owned

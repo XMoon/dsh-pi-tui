@@ -546,6 +546,30 @@ function acpSystemPromptRequestFacts(options, sessionId) {
   }
 }
 
+/** The Native S qualification markers the B1 model witness counts. */
+const NATIVE_S_A_MARKER = 'NATIVE_S_A_MARKER'
+const NATIVE_S_B_MARKER = 'NATIVE_S_B_MARKER'
+const NATIVE_S_LITERAL = 'NATIVE_S_{{literal}}_MARKER'
+
+/** Sanitized Native-append facts of ONE real B1 model request. */
+function nativeAppendRequestFacts(options) {
+  const systemChannel = textOf(options.system)
+  const historyChannel = (options.messages ?? [])
+    .filter(message => message?.role === 'system')
+    .map(message => textOf(message.content)).join('\n')
+  const systemText = [systemChannel, historyChannel].join('\n')
+  const counts = text => ({
+    a: text.split(NATIVE_S_A_MARKER).length - 1,
+    b: text.split(NATIVE_S_B_MARKER).length - 1,
+  })
+  return {
+    markers: counts(systemText),
+    systemChannelMarkers: counts(systemChannel),
+    historyChannelMarkers: counts(historyChannel),
+    literalPreserved: systemText.includes(NATIVE_S_LITERAL),
+  }
+}
+
 /** G-ACP1B/B0 prompt markers and the official MCP public tool names. */
 const B0_HOLD_MARKER = 'B0_HOLD_A'
 const B0_FAIL_MARKER = 'B0_FAIL_A'
@@ -1336,12 +1360,73 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
   let globalDispose
   let timer
   let current
+  // Capture the EXACT official AgentHandle returned by the real factory-backed
+  // registry. The controller still creates the Agent through its normal path;
+  // the wrapper only records the handle and returns the same value/receiver.
+  const capturedAgentHandles = new Map()
+  let captureAgentHandles = false
+  const rawAgents = ctx.agents[symbols.original] ?? ctx.agents
+  const originalCreateAgent = rawAgents.create
+  const originalResumeAgent = rawAgents.resume
+  const captureAgentHandle = async (original, receiver, args) => {
+    const agentHandle = await original.apply(receiver, args)
+    if (captureAgentHandles) capturedAgentHandles.set(agentHandle.agent.id, agentHandle)
+    return agentHandle
+  }
+  const createAgentCapture = function (...args) {
+    return captureAgentHandle(originalCreateAgent, this, args)
+  }
+  const resumeAgentCapture = function (...args) {
+    return captureAgentHandle(originalResumeAgent, this, args)
+  }
+  rawAgents.create = createAgentCapture
+  rawAgents.resume = resumeAgentCapture
+  ctx.effect(() => () => {
+    rawAgents.create = originalCreateAgent
+    rawAgents.resume = originalResumeAgent
+  }, 'b1-official-agent-handle-capture')
   const fact = (actionId, action, fields = {}) => {
     record('b1-fact', { actionId, action, hostPid: process.pid, ...fields })
   }
   const sessionCounts = () => {
     const sessions = ctx.reflect.get('sessions')
     return { agentCount: ctx.agents.list().length, sessionCount: sessions?.list().length }
+  }
+  const hostEntryPath = process.env.DSH_PI_TUI_HOST_ENTRY
+  const ownerModuleUrl = typeof hostEntryPath === 'string' && hostEntryPath !== ''
+    ? pathToFileURL(join(dirname(hostEntryPath), 'host-runtime-owner.mjs')).href
+    : null
+  let resolvedOwnerPlugin
+  const resolveRootOwnerPlugin = async () => {
+    if (resolvedOwnerPlugin !== undefined) return resolvedOwnerPlugin
+    if (ownerModuleUrl === null) throw new Error('m4-c1-host-work: DSH_PI_TUI_HOST_ENTRY is unavailable')
+    const loader = ctx.reflect.get('loader')
+    if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
+      throw new Error('m4-c1-host-work: the official Loader service is unavailable')
+    }
+    const namespace = await loader.import(ownerModuleUrl)
+    const plugin = loader.unwrapExports(namespace)
+    if (plugin === null || typeof plugin !== 'object' || typeof plugin.apply !== 'function') {
+      throw new Error('m4-c1-host-work: failed to unwrap the exact host-runtime-owner plugin')
+    }
+    resolvedOwnerPlugin = plugin
+    return plugin
+  }
+  const findRootOwnerFiber = async () => {
+    const plugin = await resolveRootOwnerPlugin()
+    const runtime = ctx.root.registry.get(plugin)
+    if (runtime === undefined || runtime.callback !== plugin.apply) return undefined
+    const fibers = [...(runtime.fibers ?? [])]
+    return fibers.length === 1 ? fibers[0] : undefined
+  }
+  const childFibersOf = parentFiber => {
+    const children = []
+    for (const runtime of ctx.root.registry.values()) {
+      for (const fiber of runtime.fibers ?? []) {
+        if (fiber?.parent?.fiber === parentFiber) children.push(fiber)
+      }
+    }
+    return children
   }
   const handle = async request => {
     if (request.action === 'probe') {
@@ -1375,6 +1460,89 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
       globalDispose()
       globalDispose = undefined
       fact(request.actionId, 'clear-global-shadow', { ok: true, ...sessionCounts() })
+      return
+    }
+    if (request.action === 'agent-capture-start') {
+      captureAgentHandles = true
+      fact(request.actionId, 'agent-capture-start', { ok: true, hostPid: process.pid })
+      return
+    }
+    if (request.action === 'agent-capture-stop') {
+      captureAgentHandles = false
+      fact(request.actionId, 'agent-capture-stop', { ok: true, hostPid: process.pid })
+      return
+    }
+    if (request.action === 'agent-dispose') {
+      const captured = capturedAgentHandles.get(request.sessionId)
+      if (captured === undefined) {
+        throw new Error(`m4-c1-host-work: no captured official AgentHandle for ${String(request.sessionId)}`)
+      }
+      const agentId = captured.agent.id
+      if (agentId !== request.sessionId
+        || ctx.agents.get(request.sessionId) !== captured.agent
+        || captured.agent.session.id !== request.sessionId) {
+        throw new Error(`m4-c1-host-work: the captured AgentHandle is not the exact live Agent ${String(request.sessionId)}`)
+      }
+      await captured.dispose()
+      capturedAgentHandles.delete(request.sessionId)
+      fact(request.actionId, 'agent-dispose', {
+        ok: true,
+        officialHandle: true,
+        sessionId: request.sessionId,
+        agentId,
+        liveAfter: ctx.agents.get(request.sessionId) !== undefined,
+        hostPid: process.pid,
+      })
+      return
+    }
+    if (request.action === 'prompt-sections') {
+      const agent = request.sessionId === undefined ? undefined : ctx.agents.get(request.sessionId)
+      if (agent === undefined) {
+        fact(request.actionId, 'prompt-sections', { ok: true, sessionId: request.sessionId, agentPresent: false, sections: [] })
+        return
+      }
+      const systemPrompt = ctx.reflect.get('systemPrompt')
+      if (systemPrompt === undefined) throw new Error('m4-c1-host-work: the official systemPrompt service is unavailable')
+      const assembly = await systemPrompt.assemble({ scope: agent })
+      const sections = assembly.sections.map(section => ({
+        name: section.name,
+        text: typeof section.text === 'string' ? section.text : '',
+      }))
+      fact(request.actionId, 'prompt-sections', {
+        ok: true,
+        sessionId: request.sessionId,
+        agentPresent: true,
+        names: sections.map(section => section.name),
+        hasA: sections.some(section => section.text.includes('NATIVE_S_A_MARKER')),
+        hasB: sections.some(section => section.text.includes('NATIVE_S_B_MARKER')),
+        hasLiteral: sections.some(section => section.text.includes('NATIVE_S_{{literal}}_MARKER')),
+      })
+      return
+    }
+    if (request.action === 'facade-withdraw') {
+      const ownerFiber = await findRootOwnerFiber()
+      if (ownerFiber === undefined) throw new Error('m4-c1-host-work: the exact root runtime owner fiber is unavailable')
+      const facade = childFibersOf(ownerFiber).find(fiber => fiber?.runtime?.name === 'pi-tui-native-contributions')
+      if (facade === undefined) throw new Error('m4-c1-host-work: the named native-contributions facade fiber is unavailable')
+      const siblingFiberUids = childFibersOf(ownerFiber)
+        .filter(fiber => fiber !== facade)
+        .map(fiber => fiber.uid ?? null)
+      const serviceBefore = ctx.reflect.get('piTuiNativeContributions') !== undefined
+      const ownerFiberUid = ownerFiber.uid ?? null
+      const facadeFiberUid = facade.uid ?? null
+      await facade.dispose()
+      fact(request.actionId, 'facade-withdraw', {
+        ok: true,
+        hostPid: process.pid,
+        hostPidAfter: process.pid,
+        ownerFiberUid,
+        ownerFiberUidAfter: ownerFiber.uid ?? null,
+        facadeFiberUid,
+        facadeFiberUidAfter: facade.uid ?? null,
+        serviceBefore,
+        serviceAfter: ctx.reflect.get('piTuiNativeContributions') !== undefined,
+        siblingFiberUids,
+      })
       return
     }
     throw new Error(`m4-c1-host-work: unknown B1 control action ${JSON.stringify(request.action)}`)
@@ -2963,6 +3131,7 @@ class C1Model extends LlmAdapter {
         hasHoldTool: toolNames.includes(B1_HOLD_TOOL),
         hasFailTool: toolNames.includes(B1_FAIL_TOOL),
         afterTool,
+        nativeSystemPrompt: nativeAppendRequestFacts(options),
       })
       if ((prompt.marker === B1_APPROVAL_A_MARKER || prompt.marker === B1_APPROVAL_B_MARKER) && !afterTool) {
         const approvalKey = `b1-approval:${sessionId}`

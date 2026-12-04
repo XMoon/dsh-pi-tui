@@ -30,6 +30,8 @@ import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE } from '../../src/runtime/remote/pi
 import { PI_TUI_WEB_ACCESS_ROWS } from '../../src/app/host/features/web-roster.ts'
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../src/runtime/remote/pi-tui-session-policy-contract.ts'
 import { PI_TUI_DEFAULT_MODEL_NAMESPACE } from '../../src/runtime/remote/pi-tui-default-model-contract.ts'
+import { PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE } from '../../src/runtime/remote/pi-tui-native-contributions-contract.ts'
+import { PI_TUI_SCOPED_CONTRIBUTIONS_OWNER } from '../../src/app/remote-process/local-scoped-contributions.ts'
 
 /** One row of a real patch file (in-place override or `insert` entry). */
 interface OverlayRow {
@@ -1094,6 +1096,8 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   services.set(PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, {})
   services.set(PI_TUI_SESSION_POLICY_NAMESPACE, {})
   services.set(PI_TUI_DEFAULT_MODEL_NAMESPACE, {})
+  services.set(PI_TUI_SCOPED_CONTRIBUTIONS_OWNER, {})
+  services.set(PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE, {})
   services.set(PI_TUI_HOST_READY_SERVICE, {})
   services.set('piTuiPerformanceReady', {})
   services.set('piTuiPreferences', {})

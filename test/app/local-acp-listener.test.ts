@@ -72,6 +72,7 @@ import {
 } from '../../src/app/remote-process/local-acp-commands.ts'
 import type { AcpModelCurrentness, AcpModelOptionRequest } from '../../src/app/remote-process/local-acp-model-selection.ts'
 import type { AcpScopedMcpCurrentness, AcpScopedMcpLease } from '../../src/app/remote-process/local-acp-scoped-mcp.ts'
+import type { ScopedMcpReservation } from '../../src/app/remote-process/local-scoped-contributions.ts'
 import { AcpModelError } from '../../src/app/remote-process/local-acp-model-selection.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -1693,6 +1694,11 @@ test('a stale PRIVATE bind socket left by SIGKILL is recovered on the next start
   assert.equal(pathExists(privSock), false, 'the private bind name stays gone after close')
 })
 
+/** One already-settled shared-owner reservation for the listener fakes. */
+function readyScopedReservation(lease: AcpScopedMcpLease): ScopedMcpReservation {
+  return { ready: Promise.resolve(), retired: Promise.resolve(), retire: () => {} }
+}
+
 /** A minimal in-memory Host Session access that keeps EXACT object identity. */
 function makeFakeAccess(options: {
   readonly fileInput?: boolean
@@ -1717,14 +1723,14 @@ function makeFakeAccess(options: {
     signal: AbortSignal,
     stillCurrent: () => 'current' | 'stale',
   ) => Promise<AcpSessionPolicyState>
-  readonly mountScopedMcp?: (
+  readonly reserveScopedMcp?: (
     agent: LiveAgentViewIdentity,
     session: object,
     servers: readonly unknown[],
     stillCurrent: () => AcpScopedMcpCurrentness,
     signal?: AbortSignal,
-  ) => Promise<AcpScopedMcpLease | undefined>
-  readonly requestRetireScopedMcp?: (lease: AcpScopedMcpLease) => Promise<void>
+  ) => ScopedMcpReservation
+  readonly requestRetireScopedMcp?: (reservation: ScopedMcpReservation) => Promise<void>
   readonly questionService?: boolean
   readonly questionSnapshot?: (sessionId: string, agent: LiveAgentViewIdentity, session: object) => AcpQuestionSnapshot
   readonly answerContinued?: (
@@ -1848,13 +1854,14 @@ function makeFakeAccess(options: {
       currentSession(sessionId: string) {
         return agents.get(sessionId)?.session
       },
-      async mountScopedMcp(agent: LiveAgentViewIdentity, session: object, servers: readonly unknown[], stillCurrent: () => AcpScopedMcpCurrentness, signal?: AbortSignal) {
-        return options.mountScopedMcp === undefined
-          ? undefined
-          : await options.mountScopedMcp(agent, session, servers, stillCurrent, signal)
+      reserveScopedMcp(agent: LiveAgentViewIdentity, session: object, servers: readonly unknown[], stillCurrent: () => AcpScopedMcpCurrentness, signal?: AbortSignal): ScopedMcpReservation {
+        return options.reserveScopedMcp !== undefined
+          ? options.reserveScopedMcp(agent, session, servers, stillCurrent, signal)
+          : readyScopedReservation({ agent: agent as never, session, serverNames: [], fibers: [] })
       },
-      async requestRetireScopedMcp(lease: AcpScopedMcpLease) {
-        if (options.requestRetireScopedMcp !== undefined) await options.requestRetireScopedMcp(lease)
+      async requestRetireScopedMcp(reservation: ScopedMcpReservation) {
+        reservation.retire()
+        if (options.requestRetireScopedMcp !== undefined) await options.requestRetireScopedMcp(reservation)
       },
       imageLimits() {
         return options.imageLimits
@@ -2885,7 +2892,7 @@ test('a claim still detached-with-fence answers the retryable busy class instead
   const { scope } = newScope(t)
   const retireGate = Promise.withResolvers<void>()
   const fake = makeFakeAccess({
-    mountScopedMcp: async (agent, session) => ({ agent: agent as never, session, serverNames: ['s1'], fibers: [] }),
+    reserveScopedMcp: (agent, session) => readyScopedReservation({ agent: agent as never, session, serverNames: ['s1'], fibers: [] }),
     requestRetireScopedMcp: async () => { await retireGate.promise },
   })
   fake.seed('session-fenced', '/host/fenced')
@@ -3220,8 +3227,8 @@ test('session/new carries the authoritative created session id in JSON-RPC error
     sessionTodos() {
       return undefined
     },
-    async mountScopedMcp() {
-      return undefined
+    reserveScopedMcp(agent: LiveAgentViewIdentity, session: object) {
+      return readyScopedReservation({ agent: agent as never, session, serverNames: ['s1'], fibers: [] })
     },
     async requestRetireScopedMcp() {},
     imageLimits() {
@@ -3306,9 +3313,9 @@ test('session/new advertises HTTP MCP only with a View and forwards stdio+HTTP d
   const { scope } = newScope(t)
   const mounted: Array<{ readonly servers: readonly unknown[] }> = []
   const { access } = makeFakeAccess({
-    async mountScopedMcp(agent, session, servers) {
+    reserveScopedMcp(agent, session, servers) {
       mounted.push({ servers })
-      return { agent: agent as never, session, serverNames: ['mcp-one'], fibers: [] }
+      return readyScopedReservation({ agent: agent as never, session, serverNames: ['mcp-one'], fibers: [] })
     },
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: access })

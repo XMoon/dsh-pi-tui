@@ -107,6 +107,23 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'split-upgrade-compatibility',
+          include: [
+            'test/integration/split-upgrade/native-contributions-compatibility.vitest.ts',
+            'test/integration/split-upgrade/native-compatibility-old-client.vitest.ts',
+          ],
+          environment: 'node',
+          pool: 'forks',
+          maxWorkers: 1,
+          fileParallelism: false,
+          retry: 0,
+          testTimeout: 900_000,
+          hookTimeout: 120_000,
+          teardownTimeout: 60_000,
+        },
+      },
+      {
+        test: {
           name: 'split-upgrade-systemd',
           include: ['test/integration/split-upgrade/managed-daemon-systemd.vitest.ts'],
           environment: 'node',

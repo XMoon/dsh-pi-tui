@@ -432,7 +432,11 @@ export async function runAcpScopedMcpB1(context) {
 
     const tuiAStarted = await scene.startC1Client('b1 tui A', {}, { cwd: hostCwd })
     tuiA = tuiAStarted.client
-    const tuiBStarted = await scene.startC1Client('b1 tui B', {}, { cwd: hostCwd })
+    // A and B live in different Host Workspaces: the contract reuses an
+    // eligible blank only within one Workspace, so Q01 needs no model turn.
+    const hostCwdB = join(hostCwd, 'b1-b')
+    mkdirSync(hostCwdB, { recursive: true, mode: 0o700 })
+    const tuiBStarted = await scene.startC1Client('b1 tui B', {}, { cwd: hostCwdB })
     tuiB = tuiBStarted.client
     sessionA = await openNewTuiSession(tuiA, 'Q01 tui A')
     sessionB = await openNewTuiSession(tuiB, 'Q01 tui B')
