@@ -649,12 +649,11 @@ test('a connected scoped stdio child failure is observable and its lease retires
   assert.equal(sameKernelProcess(identity, readKernelProcess(childPid)), 'same')
   process.kill(childPid, 'SIGKILL')
 
-  // The official client observes the real transport failure; the lease tool
-  // names stay until the normal owner retirement confirms the closure.
+  // The official client observes the real transport failure; the failed
+  // connection is settled by the normal owner retirement below.
   assert.equal(await waitForConnectionState(lease, state => state === 'failed', 20_000), 'failed')
   assert.equal(await waitForKernelTerminal(identity, 20_000), true,
     'the exact killed child must leave the kernel')
-  assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), true)
 
   await retireAcpScopedMcp(lease)
   for (const fiber of lease.fibers) {
@@ -688,4 +687,10 @@ test('a connected scoped stdio child failure is observable and its lease retires
   assert.equal(sameKernelProcess(freshIdentity, readKernelProcess(freshPid)), 'same')
   await retireAcpScopedMcp(fresh)
   assert.equal(await waitForKernelTerminal(freshIdentity, 20_000), true)
+  assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), false)
+  for (const fiber of fresh.fibers) {
+    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+    assert.equal(closure?.closeConfirmed, true)
+    assert.equal(closure?.cleanupError, undefined)
+  }
 })

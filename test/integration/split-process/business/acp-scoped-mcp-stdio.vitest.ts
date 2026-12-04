@@ -74,11 +74,16 @@ function toolResultText(event: SessionEvent | undefined): string {
 }
 
 function toolCallIdOf(event: SessionEvent | undefined): string {
-  return String(eventData(event).callId ?? '')
+  const callId = eventData(event).callId
+  if (typeof callId !== 'string' || callId === '') {
+    throw new Error('the durable tool/call carries no real callId')
+  }
+  return callId
 }
 
 function toolResultCallIdOf(event: SessionEvent | undefined): string {
-  return String(eventData(event).message?.toolCallId ?? '')
+  const callId = eventData(event).message?.toolCallId
+  return typeof callId === 'string' ? callId : ''
 }
 
 function toolResultCode(event: SessionEvent | undefined): unknown {
@@ -90,6 +95,7 @@ function findToolCall(events: readonly SessionEvent[], name: string): SessionEve
 }
 
 function findToolResult(events: readonly SessionEvent[], callId: string): SessionEvent | undefined {
+  if (callId === '') throw new Error('a real tool call id is required to correlate its result')
   return events.find(event => event.type === 'tool/result' && toolResultCallIdOf(event) === callId)
 }
 
@@ -280,6 +286,24 @@ async function probe(host: SplitProcessHostHandle, sessionId: string): Promise<W
   return await control(host, 'probe', { sessionId })
 }
 
+/** Validate the real B1 control probe before any presence/absence decision. */
+function probeToolNames(result: WorkEvent, sessionId: string, label: string): string[] {
+  expect(result.ok, `${label}: the control probe succeeded`).toBe(true)
+  expect(result.sessionId, `${label}: the probe names the exact Session`).toBe(sessionId)
+  expect(result.agentId, `${label}: the probe resolves the exact live Agent`).toBe(sessionId)
+  expect(Number.isInteger(result.hostPid) && result.hostPid > 0, `${label}: the probe names the real Host pid`).toBe(true)
+  expect(Array.isArray(result.toolNames), `${label}: the probe carries the real tool schema array`).toBe(true)
+  return result.toolNames as string[]
+}
+
+/** Validate the real Host Agent/Session counts before comparing two snapshots. */
+function probeCounts(result: WorkEvent, label: string): { readonly agentCount: number; readonly sessionCount: number } {
+  expect(result.ok, `${label}: the control probe succeeded`).toBe(true)
+  expect(Number.isInteger(result.agentCount) && result.agentCount >= 0, `${label}: real Agent count`).toBe(true)
+  expect(Number.isInteger(result.sessionCount) && result.sessionCount >= 0, `${label}: real Session count`).toBe(true)
+  return { agentCount: result.agentCount, sessionCount: result.sessionCount }
+}
+
 async function waitForToolPresence(
   host: SplitProcessHostHandle,
   sessionId: string,
@@ -288,8 +312,7 @@ async function waitForToolPresence(
   label: string,
 ): Promise<WorkEvent> {
   return await waitFor(label, async () => await probe(host, sessionId), result => {
-    if (result.ok !== true || result.agentId !== sessionId) return false
-    const toolNames = Array.isArray(result.toolNames) ? result.toolNames as string[] : []
+    const toolNames = probeToolNames(result, sessionId, label)
     return present
       ? names.every(name => toolNames.includes(name))
       : names.every(name => !toolNames.includes(name))
@@ -365,22 +388,59 @@ async function waitForChildTerminal(identity: KernelProcessIdentity, label: stri
 }
 
 /**
- * The child's own exit record. A production rollback can dispose the real
- * child before the worker observes a live kernel identity, so the child's
- * self-recorded SIGTERM/stdin-close exit is the available authoritative
- * terminal fact for that rejected admission. Normal retirement paths use the
- * captured kernel identity instead.
+ * Prove every child this rejected admission actually spawned reached a real
+ * kernel terminal. The unique attempt tag correlates the child-written proof
+ * records; a still-live child must be owned by the Host (ppid) before its
+ * captured identity may authorize the terminal wait. A `gone` observation is
+ * the positive absence; an unverifiable or foreign identity is a failure, and
+ * a self-written SIGTERM/stdin-close record is never accepted as the physical
+ * terminal by itself.
  */
-async function waitForChildExitProof(
+async function assertAttemptChildrenTerminal(
   proofPath: string,
   tag: string,
-  pid: number,
+  hostPid: number,
   label: string,
 ): Promise<void> {
-  await waitFor(label,
-    () => readProof(proofPath).find(line => (line.kind === 'server-stdin-closed' || line.kind === 'server-sigterm')
-      && line.tag === tag && Number(line.pid) === pid),
-    line => line !== undefined, 60_000)
+  const records = await waitFor(`${label}: child proof records`,
+    () => readProof(proofPath).filter(line => line.tag === tag),
+    lines => lines.length > 0, 120_000)
+  const pids = [...new Set(records
+    .map(line => Number(line.pid))
+    .filter(pid => Number.isInteger(pid) && pid > 0))]
+  expect(pids.length, `${label}: the attempt published at least one real child pid`).toBeGreaterThan(0)
+  for (const pid of pids) {
+    const deadline = Date.now() + 120_000
+    let captured: KernelProcessIdentity | undefined
+    for (;;) {
+      const observed = readKernelProcess(pid)
+      if (observed.kind === 'gone') break
+      if (observed.kind === 'unknown') {
+        if (Date.now() >= deadline) {
+          throw new Error(`${label}: child ${pid} kernel observation stayed unverifiable (${observed.code})`)
+        }
+      } else {
+        if (captured === undefined) {
+          const identity = observed.identity
+          if (identity.platform === 'win32') {
+            throw new Error(`${label}: live child ${pid} has no verifiable parent fact on win32`)
+          }
+          if (identity.ppid !== hostPid) {
+            throw new Error(`${label}: live child ${pid} is not owned by the Host `
+              + `(ppid=${identity.ppid}, host=${hostPid})`)
+          }
+          captured = identity
+        } else if (sameKernelProcess(captured, observed) === 'different') {
+          break
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`${label}: child ${pid} did not reach a kernel terminal within the bound; `
+            + `last=${JSON.stringify(observed)}`)
+        }
+      }
+      await sleep(25)
+    }
+  }
 }
 
 function managerRow(status: Record<string, any>, label: string): Record<string, any> {
@@ -406,6 +466,80 @@ function hostIdentity(status: Record<string, any>): { readonly hostPid: number; 
   return { hostPid, instanceId, scopeId }
 }
 
+function contentText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block: Record<string, any>) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block: Record<string, any>) => String(block.text))
+    .join('')
+}
+
+function userText(event: SessionEvent | undefined): string {
+  return contentText(eventData(event).content)
+}
+
+/**
+ * Join one prompt's durable user message to its exact claiming turn and
+ * terminal, rather than accepting any later `turn/end` in the suffix.
+ */
+async function waitForPromptTurn(
+  scene: SplitProcessScene,
+  sessionId: string,
+  start: number,
+  promptText: string,
+  label: string,
+): Promise<{ readonly turn: number; readonly end: SessionEvent }> {
+  const user = await scene.waitForSessionEvent(sessionId, start,
+    event => event.type === 'user/message' && userText(event) === promptText, `${label}: durable user/message`)
+  const events = scene.sessionEvents(sessionId) ?? []
+  const userIndex = events.findIndex(event => event.type === 'user/message' && eventData(event).id === eventData(user).id)
+  expect(userIndex, `${label}: the durable user message belongs to this cut`).toBeGreaterThanOrEqual(start)
+  const turnStart = events.slice(start, userIndex).findLast(event => event.type === 'turn/start')
+  const turn = Number(eventData(turnStart).turn)
+  expect(Number.isInteger(turn) && turn > 0, `${label}: the claiming turn is a real identity`).toBe(true)
+  const end = await scene.waitForSessionEvent(sessionId, start,
+    event => event.type === 'turn/end' && eventData(event).turn === turn, `${label}: exact turn/end`)
+  return { turn, end }
+}
+
+async function waitForModelRecord(
+  workRoot: string,
+  sessionId: string,
+  marker: string,
+  nonce: string,
+  label: string,
+  afterTool = false,
+): Promise<WorkEvent> {
+  return await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'b1-model-tools'
+    && event.sessionId === sessionId && event.marker === marker && event.nonce === nonce
+    && event.afterTool === afterTool, label, 180_000)
+}
+
+/** The real SDK tool start and its exact terminal attribution by call id. */
+async function waitForTypedToolUpdate(
+  view: SplitAcpViewClient,
+  sessionId: string,
+  callId: string,
+  expectedStatus: 'completed' | 'failed',
+  label: string,
+): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const updates = view.updates(sessionId).map(entry => entry.update)
+    const start = updates.find(update => update.sessionUpdate === 'tool_call' && update.toolCallId === callId)
+    const terminal = updates.find(update => update.sessionUpdate === 'tool_call_update'
+      && update.toolCallId === callId && update.status === expectedStatus)
+    if (start !== undefined && terminal !== undefined) return
+    if (Date.now() - started >= 120_000) {
+      throw new Error(`${label}: no matched typed tool_call/tool_call_update for call ${callId} (${expectedStatus}); `
+        + `updates=${JSON.stringify(updates.filter(update =>
+          update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update'))}`)
+    }
+    await sleep(20)
+  }
+}
+
 async function sendTuiPrompt(client: SplitProcessClient, text: string): Promise<void> {
   await client.submit(text)
 }
@@ -424,8 +558,10 @@ async function seedTui(
   const sessionId = await scene.waitForNewSessionId(before, `${label}: Session creation`)
   const header = await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
   expect((header as Record<string, any>).cwd, `${label}: the TUI workspace is the Session cwd`).toBe(workspace)
-  await scene.waitForSessionEvent(sessionId, 0,
-    event => event.type === 'turn/end', `${label}: seed turn terminal`)
+  await client.waitForSurfaceStatus(record => record.sessionOpen === true
+    && record.openSessionId === sessionId && record.surfaceMounted === true
+    && record.transport === 'connected', `${label}: the TUI mounted the exact Session`)
+  await waitForPromptTurn(scene, sessionId, 0, seedPrompt, `${label}: seed turn`)
   return { client, sessionId, workspace }
 }
 
@@ -486,18 +622,17 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       prompt: [{ type: 'text', text: `B1_ECHO_A ${nonceA}` }],
     })
     expect(echoA.stopReason, 'A echo answers a real ACP stop reason').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeEcho,
-      event => event.type === 'turn/end', 'A echo turn/end')
+    await waitForPromptTurn(scene, sessionA, beforeEcho, `B1_ECHO_A ${nonceA}`, 'A echo')
     const echoEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeEcho)
     const echoCall = findToolCall(echoEvents, ECHO_TOOL)
     expect(echoCall, 'the real Agent Loop emitted the scoped echo tool/call').toBeDefined()
-    const echoResult = findToolResult(echoEvents, toolCallIdOf(echoCall))
+    const echoCallId = toolCallIdOf(echoCall)
+    const echoResult = findToolResult(echoEvents, echoCallId)
     expect(echoResult, 'the real MCP tool/result was committed').toBeDefined()
     expect(eventData(echoResult).message?.isError, 'the echo tool result is a success').not.toBe(true)
     expect(toolResultText(echoResult), 'the real MCP child answered the exact nonce').toContain(`b0-echo:${nonceA}`)
-    const modelA = await fixtureHelpers.waitForC1WorkEvent(workRoot!, event => event.kind === 'b1-model-tools'
-      && event.sessionId === sessionA && event.marker === 'B1_ECHO_A' && event.nonce === nonceA
-      && event.afterTool === false, 'A echo model observation')
+    await waitForTypedToolUpdate(openedMain.view, sessionA, echoCallId, 'completed', 'A echo typed tool update')
+    const modelA = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', nonceA, 'A echo model')
     expect(modelA.hasEchoTool, 'A model input saw its scoped tool').toBe(true)
     const echoProof = await waitForProof(proofPath,
       line => line.kind === 'tools/call' && line.tag === 'd-stdio-a' && line.rawName === 'echo', 'A MCP echo call')
@@ -511,12 +646,15 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       prompt: [{ type: 'text', text: `B1_FAIL_A ${nonceFail}` }],
     })
     expect(failPrompt.stopReason, 'the MCP isError turn still answers end_turn').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeFail,
-      event => event.type === 'turn/end', 'A fail turn/end')
+    await waitForPromptTurn(scene, sessionA, beforeFail, `B1_FAIL_A ${nonceFail}`, 'A fail')
     const failEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeFail)
     const failCall = findToolCall(failEvents, FAIL_TOOL)
-    const failResult = findToolResult(failEvents, toolCallIdOf(failCall))
+    const failCallId = toolCallIdOf(failCall)
+    const failResult = findToolResult(failEvents, failCallId)
     expect(eventData(failResult).message?.isError, 'the MCP isError flag survives into the durable result').toBe(true)
+    await waitForTypedToolUpdate(openedMain.view, sessionA, failCallId, 'failed', 'A fail typed tool update')
+    const failModel = await waitForModelRecord(workRoot!, sessionA, 'B1_FAIL_A', nonceFail, 'A fail model')
+    expect(failModel.hasFailTool, 'A model input saw its scoped fail tool').toBe(true)
     const failProof = await waitForProof(proofPath,
       line => line.kind === 'tools/call' && line.tag === 'd-stdio-a' && line.rawName === 'fail', 'A MCP fail call')
     expect(failProof.rpcId, 'the real child received this exact fail call').toBeDefined()
@@ -540,17 +678,17 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       prompt: [{ type: 'text', text: `B1_ECHO_B ${nonceB}` }],
     })
     expect(echoB.stopReason, 'B settles its own turn').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionB, beforeB, event => event.type === 'turn/end', 'B turn/end')
+    await waitForPromptTurn(scene, sessionB, beforeB, `B1_ECHO_B ${nonceB}`, 'B isolation turn')
     const bEvents = (scene.sessionEvents(sessionB) ?? []).slice(beforeB)
     const bCall = findToolCall(bEvents, ECHO_TOOL)
     expect(bCall, 'B really attempted the same public tool name').toBeDefined()
-    const bResult = findToolResult(bEvents, toolCallIdOf(bCall))
+    const bCallId = toolCallIdOf(bCall)
+    const bResult = findToolResult(bEvents, bCallId)
     expect(eventData(bResult).message?.isError, 'B same-name call is an error result').toBe(true)
     expect(toolResultCode(bResult), 'B same-name call is UNKNOWN_TOOL').toBe('UNKNOWN_TOOL')
+    await waitForTypedToolUpdate(openedMain.view, sessionB, bCallId, 'failed', 'B unknown-tool typed update')
     expect(serverCallCount(proofPath, 'd-stdio-a'), 'B never reached A scoped child').toBe(serverCallsBeforeB)
-    const bModel = await fixtureHelpers.waitForC1WorkEvent(workRoot!, event => event.kind === 'b1-model-tools'
-      && event.sessionId === sessionB && event.marker === 'B1_ECHO_B' && event.nonce === nonceB
-      && event.afterTool === false, 'B model observation')
+    const bModel = await waitForModelRecord(workRoot!, sessionB, 'B1_ECHO_B', nonceB, 'B model')
     expect(bModel.hasEchoTool, 'B model input never carried A scoped tool').toBe(false)
 
     // ── Close A: child terminal and exact tool absence; B survives the close.
@@ -565,7 +703,7 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       prompt: [{ type: 'text', text: `B1_PLAIN_A ${plainNonceB}` }],
     })
     expect(plainB.stopReason, 'B still works on the same physical ACP connection').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionB, beforePlainB, event => event.type === 'turn/end', 'B plain turn/end')
+    await waitForPromptTurn(scene, sessionB, beforePlainB, `B1_PLAIN_A ${plainNonceB}`, 'B plain turn')
     expect((scene.sessionEvents(sessionB) ?? []).slice(beforePlainB)
       .some(event => event.type === 'assistant/message'), 'B plain turn produced a real answer').toBe(true)
     expect(await openedMain.view.request(acp.methods.agent.session.close, { sessionId: sessionB }),
@@ -596,8 +734,16 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       prompt: [{ type: 'text', text: `B1_ECHO_A ${primeNonce}` }],
     })
     expect(primeEcho.stopReason, 'A prime echo answers end_turn').toBe('end_turn')
-    await scene.waitForSessionEvent(aPrime.sessionId, beforePrimeEcho,
-      event => event.type === 'turn/end', 'A prime echo turn/end')
+    await waitForPromptTurn(scene, aPrime.sessionId, beforePrimeEcho, `B1_ECHO_A ${primeNonce}`, 'A prime echo')
+    const primeEvents = (scene.sessionEvents(aPrime.sessionId) ?? []).slice(beforePrimeEcho)
+    const primeCall = findToolCall(primeEvents, ECHO_TOOL)
+    expect(primeCall, 'A prime emitted the real scoped echo tool/call').toBeDefined()
+    const primeCallId = toolCallIdOf(primeCall)
+    const primeResult = findToolResult(primeEvents, primeCallId)
+    expect(toolResultText(primeResult), 'A prime echo returned the exact nonce').toContain(`b0-echo:${primeNonce}`)
+    await waitForTypedToolUpdate(openedPrime.view, aPrime.sessionId, primeCallId, 'completed', 'A prime typed tool update')
+    const primeModel = await waitForModelRecord(workRoot!, aPrime.sessionId, 'B1_ECHO_A', primeNonce, 'A prime echo model')
+    expect(primeModel.hasEchoTool, 'A prime model input saw its scoped tool').toBe(true)
     await waitForProof(proofPath,
       line => line.kind === 'tools/call' && line.tag === 'd-stdio-prime' && line.nonceDigest === digest16(primeNonce),
       'A prime echo call')
@@ -613,14 +759,19 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       sessionId: aPrime.sessionId,
       prompt: [{ type: 'text', text: `B1_ECHO_A ${scopedShadowNonce}` }],
     })
-    await scene.waitForSessionEvent(aPrime.sessionId, beforeShadowA,
-      event => event.type === 'turn/end', 'A prime shadow turn/end')
+    await waitForPromptTurn(scene, aPrime.sessionId, beforeShadowA,
+      `B1_ECHO_A ${scopedShadowNonce}`, 'A prime shadow')
     const shadowEvents = (scene.sessionEvents(aPrime.sessionId) ?? []).slice(beforeShadowA)
     const shadowCall = findToolCall(shadowEvents, ECHO_TOOL)
-    const shadowResult = findToolResult(shadowEvents, toolCallIdOf(shadowCall))
+    const shadowCallId = toolCallIdOf(shadowCall)
+    const shadowResult = findToolResult(shadowEvents, shadowCallId)
     expect(toolResultText(shadowResult), 'A prime still executes its scoped child under the global shadow')
       .toContain(`b0-echo:${scopedShadowNonce}`)
     expect(toolResultText(shadowResult), 'A prime never executes the global body').not.toContain(GLOBAL_MARKER)
+    await waitForTypedToolUpdate(openedPrime.view, aPrime.sessionId, shadowCallId, 'completed', 'A prime shadow typed update')
+    const shadowModel = await waitForModelRecord(workRoot!, aPrime.sessionId, 'B1_ECHO_A', scopedShadowNonce,
+      'A prime shadow model')
+    expect(shadowModel.hasEchoTool, 'A prime model input kept the scoped tool').toBe(true)
     expect(serverCallCount(proofPath, 'd-stdio-prime'), 'A prime scoped child received the shadowed call')
       .toBeGreaterThan(shadowCallsBefore)
 
@@ -632,22 +783,24 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
     expect(globalSession.sessionId === undefined || globalSession.sessionId === sessionB).toBe(true)
     await waitForToolPresence(host, sessionB, [ECHO_TOOL], true, 'B sees the global shadow tool')
     const globalNonce = `d-stdio-global-b-${randomUUID().slice(0, 8)}`
+    const scopedCallsBeforeGlobalB = serverCallCount(proofPath, 'd-stdio-prime')
     const beforeGlobalB = scene.sessionEvents(sessionB)?.length ?? 0
     const globalB = await openedPrime.view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionB,
       prompt: [{ type: 'text', text: `B1_ECHO_B ${globalNonce}` }],
     })
     expect(globalB.stopReason, 'B global turn settles').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionB, beforeGlobalB, event => event.type === 'turn/end', 'B global turn/end')
+    await waitForPromptTurn(scene, sessionB, beforeGlobalB, `B1_ECHO_B ${globalNonce}`, 'B global shadow turn')
     const globalEvents = (scene.sessionEvents(sessionB) ?? []).slice(beforeGlobalB)
     const globalCall = findToolCall(globalEvents, ECHO_TOOL)
-    const globalResult = findToolResult(globalEvents, toolCallIdOf(globalCall))
+    const globalCallId = toolCallIdOf(globalCall)
+    const globalResult = findToolResult(globalEvents, globalCallId)
     expect(toolResultText(globalResult), 'B executes the real global tool body').toContain(GLOBAL_MARKER)
-    const globalModel = await fixtureHelpers.waitForC1WorkEvent(workRoot!, event => event.kind === 'b1-model-tools'
-      && event.sessionId === sessionB && event.marker === 'B1_ECHO_B' && event.nonce === globalNonce
-      && event.afterTool === false, 'B global model observation')
+    await waitForTypedToolUpdate(openedPrime.view, sessionB, globalCallId, 'completed', 'B global typed update')
+    const globalModel = await waitForModelRecord(workRoot!, sessionB, 'B1_ECHO_B', globalNonce, 'B global model')
     expect(globalModel.hasEchoTool, 'B model input saw the global shadow tool').toBe(true)
-    const scopedCallsAfterGlobalB = serverCallCount(proofPath, 'd-stdio-prime')
+    expect(serverCallCount(proofPath, 'd-stdio-prime'), 'B global call never reached A prime scoped child')
+      .toBe(scopedCallsBeforeGlobalB)
 
     const cleared = await control(host, 'clear-global-shadow')
     expect(cleared.ok, 'the global shadow tool was removed').toBe(true)
@@ -658,15 +811,21 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       sessionId: sessionB,
       prompt: [{ type: 'text', text: `B1_ECHO_B ${afterClearNonce}` }],
     })
-    await scene.waitForSessionEvent(sessionB, beforeAfterClear,
-      event => event.type === 'turn/end', 'B after-clear turn/end')
+    await waitForPromptTurn(scene, sessionB, beforeAfterClear, `B1_ECHO_B ${afterClearNonce}`, 'B after-clear turn')
     const afterClearEvents = (scene.sessionEvents(sessionB) ?? []).slice(beforeAfterClear)
     const afterClearCall = findToolCall(afterClearEvents, ECHO_TOOL)
-    const afterClearResult = findToolResult(afterClearEvents, toolCallIdOf(afterClearCall))
+    const afterClearCallId = toolCallIdOf(afterClearCall)
+    const afterClearResult = findToolResult(afterClearEvents, afterClearCallId)
     expect(toolResultCode(afterClearResult), 'B is back to UNKNOWN_TOOL after the global clear').toBe('UNKNOWN_TOOL')
-    expect(serverCallCount(proofPath, 'd-stdio-prime'), 'B never reached A prime scoped child').toBe(scopedCallsAfterGlobalB)
+    await waitForTypedToolUpdate(openedPrime.view, sessionB, afterClearCallId, 'failed', 'B after-clear typed update')
+    const afterClearModel = await waitForModelRecord(workRoot!, sessionB, 'B1_ECHO_B', afterClearNonce,
+      'B after-clear model')
+    expect(afterClearModel.hasEchoTool, 'B model input no longer carried the global shadow').toBe(false)
+    expect(serverCallCount(proofPath, 'd-stdio-prime'), 'B never reached A prime scoped child')
+      .toBe(scopedCallsBeforeGlobalB)
     const primeProbe = await probe(host, aPrime.sessionId)
-    expect(primeProbe.toolNames, 'A prime still owns its scoped tool').toContain(ECHO_TOOL)
+    expect(probeToolNames(primeProbe, aPrime.sessionId, 'A prime probe'), 'A prime still owns its scoped tool')
+      .toContain(ECHO_TOOL)
 
     // ── Close A' after the global clear: no scoped residual is left behind.
     expect(await openedPrime.view.request(acp.methods.agent.session.close, { sessionId: aPrime.sessionId }),
@@ -696,13 +855,9 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       'global-shadow scoped admission',
     )
     expect(conflict.data?.sessionId, 'the refused admission names the existing Session').toBe(sessionB)
-    const conflictStart = await waitForProof(proofPath,
-      line => line.kind === 'initialize' && line.tag === 'd-stdio-conflict', 'conflict real child initialize')
-    // The rollback disposes the real child before a live identity window
-    // survives; the child's own exit record (SIGTERM/stdin-close) plus the
-    // request failure and exact tool absence are the available terminal facts.
-    await waitForChildExitProof(proofPath, 'd-stdio-conflict', Number(conflictStart.pid),
-      'conflict child rollback exit')
+    // Every child this rejected admission actually spawned must reach a real
+    // kernel terminal before the global-tool reattach is credited.
+    await assertAttemptChildrenTerminal(proofPath, 'd-stdio-conflict', identityBefore.hostPid, 'conflict rollback')
     // The refused mount owns no View; a fresh attachment on the same Session
     // proves the pre-existing global tool is still executable.
     const conflictReattach = await attachWhenAttachable(openedConflict.view, acp.methods.agent.session.resume, {
@@ -733,7 +888,7 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
 
     // ── M06's surviving class: invalid declaration creates nothing; a created
     //    Session whose real boot fails keeps its authoritative identity.
-    const countsBeforeInvalid = await control(host, 'probe')
+    const countsBeforeInvalid = probeCounts(await control(host, 'probe'), 'invalid declaration before')
     const startsBeforeInvalid = readProof(proofPath).filter(line => line.kind === 'server-start').length
     await expectAcpFailure(
       openedConflict.view.request(acp.methods.agent.session.new, {
@@ -743,7 +898,7 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       { rpcCode: -32602, dataCode: 'LOCAL_ACP_MCP_INVALID_DECLARATION' },
       'relative command declaration',
     )
-    const countsAfterInvalid = await control(host, 'probe')
+    const countsAfterInvalid = probeCounts(await control(host, 'probe'), 'invalid declaration after')
     expect(countsAfterInvalid.sessionCount, 'invalid declaration created no Session').toBe(countsBeforeInvalid.sessionCount)
     expect(countsAfterInvalid.agentCount, 'invalid declaration created no Agent').toBe(countsBeforeInvalid.agentCount)
     expect(readProof(proofPath).filter(line => line.kind === 'server-start').length,
@@ -771,7 +926,8 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
     await waitFor('real boot-fail proof',
       () => proofOfTag(proofPath, 'server-boot-fail', 'd-stdio-boot'),
       lines => lines.length > 0, 120_000)
-    const countsAfterBoot = await control(host, 'probe')
+    await assertAttemptChildrenTerminal(proofPath, 'd-stdio-boot', identityBefore.hostPid, 'boot-fail rollback')
+    const countsAfterBoot = probeCounts(await control(host, 'probe'), 'boot-fail after')
     expect(countsAfterBoot.sessionCount, 'the failed admission created exactly one real Session')
       .toBe(countsBeforeInvalid.sessionCount + 1)
     const failedProbe = await probe(host, failedSession)
@@ -792,8 +948,7 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
       prompt: [{ type: 'text', text: `B1_PLAIN_A ${recoveryNonce}` }],
     })
     expect(recovery.stopReason, 'the recovered Session runs a real plain turn').toBe('end_turn')
-    await scene.waitForSessionEvent(failedSession, beforeRecovery,
-      event => event.type === 'turn/end', 'recovered Session turn/end')
+    await waitForPromptTurn(scene, failedSession, beforeRecovery, `B1_PLAIN_A ${recoveryNonce}`, 'recovered Session turn')
     expect(await openedConflict.view.request(acp.methods.agent.session.close, { sessionId: failedSession }),
       'the recovered Session closes').toEqual({})
     await openedConflict.view.close()
@@ -848,6 +1003,9 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
   const children: KernelProcessIdentity[] = []
   let primaryError: unknown
   const cleanupErrors: Error[] = []
+  let ownedPrompt: Tracked<Record<string, any>> | undefined
+  let ownedClose: Tracked<Record<string, any>> | undefined
+  let hangPending: Tracked<Record<string, any>> | undefined
   try {
     host = await scene.startHost({ scenario: 'acp-scoped-mcp-b1' })
     expect(host.ready.localHost?.scopeId, 'the started Host is this Scene scope').toBe(scene.scope.scopeId)
@@ -912,8 +1070,8 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     expect(busy.data?.sessionId, 'the busy refusal names the real running Session').toBe(sessionB)
     expect(proofOfTag(proofPath, 'server-start', 'd-retire-busy'), 'the busy attempt started no MCP child').toHaveLength(0)
     releaseBarrier(host.holdReleasePath!)
-    await scene.waitForSessionEvent(sessionB, beforeLongB,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'B long turn terminal')
+    const longTurn = await waitForPromptTurn(scene, sessionB, beforeLongB, `B1_HOLD_B ${busyNonce}`, 'B long turn')
+    expect(eventData(longTurn.end).reason?.kind, 'B long turn completed normally').toBe('completed')
     const retryNonce = `d-retire-busy-retry-${randomUUID().slice(0, 8)}`
     await attachWhenAttachable(openedMain.view, acp.methods.agent.session.resume, {
       sessionId: sessionB,
@@ -980,8 +1138,8 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     const peerNonce = `d-retire-peer-${randomUUID().slice(0, 8)}`
     const beforePeer = scene.sessionEvents(sessionB)?.length ?? 0
     await sendTuiPrompt(seedB.client, `B1_PLAIN_A ${peerNonce}`)
-    await scene.waitForSessionEvent(sessionB, beforePeer,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'B sibling plain turn terminal')
+    const peerTurn = await waitForPromptTurn(scene, sessionB, beforePeer, `B1_PLAIN_A ${peerNonce}`, 'B sibling plain turn')
+    expect(eventData(peerTurn.end).reason?.kind, 'B sibling turn completed').toBe('completed')
     expect((scene.sessionEvents(sessionB) ?? []).slice(beforePeer)
       .some(event => event.type === 'assistant/message'), 'the sibling TUI turn produced a real answer').toBe(true)
 
@@ -991,15 +1149,16 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     const holdResult = await scene.waitForSessionEvent(sessionA, beforeHold,
       event => event.type === 'tool/result' && toolResultCallIdOf(event) === holdCallId, 'A held TUI tool/result')
     expect(toolResultText(holdResult), 'the held TUI result carries its exact nonce').toContain(`b0-hold:${holdNonce}`)
-    await scene.waitForSessionEvent(sessionA, beforeHold,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'A held TUI turn terminal')
+    const heldTurn = await waitForPromptTurn(scene, sessionA, beforeHold, `B1_HOLD_A ${holdNonce}`, 'A held TUI turn')
+    expect(eventData(heldTurn.end).reason?.kind, 'A held TUI turn completed normally').toBe('completed')
     await waitForChildTerminal(leaseChild, 'A deferred lease child terminal')
     await waitForScoped(host, sessionA, false, 'A scoped tools absent after deferred retirement')
     const afterHoldNonce = `d-retire-after-hold-${randomUUID().slice(0, 8)}`
     const beforeAfterHold = scene.sessionEvents(sessionA)?.length ?? 0
     await sendTuiPrompt(seedA.client, `B1_PLAIN_A ${afterHoldNonce}`)
-    await scene.waitForSessionEvent(sessionA, beforeAfterHold,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'A TUI plain turn terminal')
+    const afterHoldTurn = await waitForPromptTurn(scene, sessionA, beforeAfterHold, `B1_PLAIN_A ${afterHoldNonce}`,
+      'A TUI plain turn')
+    expect(eventData(afterHoldTurn.end).reason?.kind, 'A TUI plain turn completed').toBe('completed')
     const reborrow = await openView(scene, host, 'retire-reborrow')
     views.push(reborrow.view)
     carriers.push(reborrow.carrier)
@@ -1034,30 +1193,40 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     rmSync(holdRelease, { force: true })
     writeFileSync(holdArm, 'armed\n', { mode: 0o600 })
     const beforeOwned = scene.sessionEvents(sessionA)?.length ?? 0
-    const ownedPrompt = track(openedMain.view.request(acp.methods.agent.session.prompt, {
+    const ownedPromptText = `B1_HOLD_A ${ownedNonce}`
+    ownedPrompt = track(openedMain.view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionA,
-      prompt: [{ type: 'text', text: `B1_HOLD_A ${ownedNonce}` }],
+      prompt: [{ type: 'text', text: ownedPromptText }],
     }))
     await scene.waitForSessionEvent(sessionA, beforeOwned,
       event => event.type === 'tool/call' && eventData(event).name === HOLD_TOOL, 'ACP-owned hold tool/call')
     await waitForProof(proofPath,
       line => line.kind === 'hold-armed' && line.tag === 'd-retire-owned', 'ACP-owned child hold armed')
     expect(ownedPrompt.settled(), 'the ACP-owned request is still unsettled before close').toBe(false)
-    const ownedClose = openedMain.view.request(acp.methods.agent.session.close, { sessionId: sessionA })
+    // Same-carrier dispatch cut: the later list response proves the close was
+    // written to the carrier while the held tool was still live.
+    ownedClose = track(openedMain.view.request(acp.methods.agent.session.close, { sessionId: sessionA }))
+    const closeCut = await openedMain.view.request(acp.methods.agent.session.list, {})
+    expect(closeCut, 'the close handler was entered before the later list response').toBeTypeOf('object')
     releaseBarrier(holdRelease)
     const ownedOutcome = await ownedPrompt.pending
     if (!ownedOutcome.ok) throw ownedOutcome.error
+    const ownedTurn = await waitForPromptTurn(scene, sessionA, beforeOwned, ownedPromptText, 'ACP-owned turn')
     expect(['end_turn', 'cancelled'], 'the closed ACP prompt answered its legal settlement')
       .toContain(ownedOutcome.value.stopReason)
-    expect(await ownedClose, 'the ACP-owned close returns a real detach').toEqual({})
-    await scene.waitForSessionEvent(sessionA, beforeOwned,
-      event => event.type === 'turn/end', 'ACP-owned turn real terminal')
+    const ownedCloseOutcome = await ownedClose.pending
+    expect(ownedCloseOutcome.ok, 'the ACP-owned close settles successfully').toBe(true)
+    if (!ownedCloseOutcome.ok) throw ownedCloseOutcome.error
+    expect(ownedCloseOutcome.value, 'the ACP-owned close returns a real detach').toEqual({})
+    expect(typeof eventData(ownedTurn.end).reason?.kind, 'the owned turn terminal carries a real reason').toBe('string')
     await waitForChildTerminal(ownedChild, 'ACP-owned child terminal')
     await waitForScoped(host, sessionA, false, 'ACP-owned scoped tools absent')
     const beforeOwnedAfter = scene.sessionEvents(sessionA)?.length ?? 0
-    await sendTuiPrompt(seedA.client, `B1_PLAIN_A ${randomUUID().slice(0, 8)}`)
-    await scene.waitForSessionEvent(sessionA, beforeOwnedAfter,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'A TUI after owned close')
+    const ownedAfterNonce = `d-retire-owned-after-${randomUUID().slice(0, 8)}`
+    await sendTuiPrompt(seedA.client, `B1_PLAIN_A ${ownedAfterNonce}`)
+    const ownedAfterTurn = await waitForPromptTurn(scene, sessionA, beforeOwnedAfter,
+      `B1_PLAIN_A ${ownedAfterNonce}`, 'A TUI after owned close')
+    expect(eventData(ownedAfterTurn.end).reason?.kind, 'A TUI after owned close completed').toBe('completed')
     await openedMain.view.close()
     await openedMain.carrier.close()
 
@@ -1067,7 +1236,8 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     views.push(openedHang.view)
     carriers.push(openedHang.carrier)
     const hangNonce = `d-retire-hang-${randomUUID().slice(0, 8)}`
-    const hangPending = track(attachWhenAttachable(openedHang.view, acp.methods.agent.session.resume, {
+    const requestDispatchAt = Date.now()
+    hangPending = track(attachWhenAttachable(openedHang.view, acp.methods.agent.session.resume, {
       sessionId: sessionA,
       cwd: workspaceA,
       mcpServers: [stdioDeclaration(host, {
@@ -1079,14 +1249,22 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     }, 'A hang resume'))
     const hangChild = await childIdentityOfKind(proofPath, 'startup-hang', 'd-retire-hang', 'real pending startup')
     children.push(hangChild)
-    expect(hangPending.settled(), 'the pending startup request is still unsettled').toBe(false)
+    expect(hangPending.settled(), 'the pending startup request is still unsettled after the live hang witness').toBe(false)
     await waitForScoped(host, sessionA, false, 'the pending startup published no tool')
-    const eofAt = Date.now()
+    expect(hangPending.settled(), 'the pending startup request is still unsettled immediately before EOF').toBe(false)
+    const hangCarrierTerminal = track(openedHang.carrier.waitTerminal(30_000))
     await openedHang.carrier.close()
     const hangOutcome = await hangPending.pending
     expect(hangOutcome.ok, 'the physical EOF rejects the pending SDK request').toBe(false)
+    if (!hangOutcome.ok) {
+      const failure = hangOutcome.error as AcpFailure
+      expect(failure.data?.code, 'the EOF rejection is not a classified START_FAILED result')
+        .not.toBe('LOCAL_ACP_MCP_START_FAILED')
+    }
+    const hangTerminal = await hangCarrierTerminal.pending
+    expect(hangTerminal.ok, 'the physical EOF carrier reached a real terminal').toBe(true)
     await waitForChildTerminal(hangChild, 'pending startup child terminal after EOF')
-    expect(Date.now() - eofAt, 'the EOF cancellation settles before the independent 20s startup budget')
+    expect(Date.now() - requestDispatchAt, 'the EOF cancellation settles before the independent 20s startup budget')
       .toBeLessThan(20_000)
     await waitForScoped(host, sessionA, false, 'hang startup left no scoped tool')
     const openedAfterHang = await openView(scene, host, 'retire-after-hang')
@@ -1104,8 +1282,8 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
       prompt: [{ type: 'text', text: `B1_PLAIN_A ${afterHangNonce}` }],
     })
     expect(afterHang.stopReason, 'the same Agent runs a real plain turn after the EOF cancellation').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeAfterHang,
-      event => event.type === 'turn/end', 'A plain turn after hang EOF')
+    await waitForPromptTurn(scene, sessionA, beforeAfterHang, `B1_PLAIN_A ${afterHangNonce}`,
+      'A plain turn after hang EOF')
     expect(await openedAfterHang.view.request(acp.methods.agent.session.close, { sessionId: sessionA }),
       'the post-hang view closes').toEqual({})
     await openedAfterHang.view.close()
@@ -1130,8 +1308,19 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
       prompt: [{ type: 'text', text: `B1_ECHO_A ${eofNonce}` }],
     })
     expect(eofEcho.stopReason, 'the EOF lease really executed a scoped echo').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeEofEcho,
-      event => event.type === 'turn/end', 'A EOF lease echo turn terminal')
+    await waitForPromptTurn(scene, sessionA, beforeEofEcho, `B1_ECHO_A ${eofNonce}`, 'A EOF lease echo')
+    const eofEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeEofEcho)
+    const eofCall = findToolCall(eofEvents, ECHO_TOOL)
+    expect(eofCall, 'the EOF lease emitted the real scoped echo tool/call').toBeDefined()
+    const eofCallId = toolCallIdOf(eofCall)
+    const eofResult = findToolResult(eofEvents, eofCallId)
+    expect(toolResultText(eofResult), 'the EOF lease echo returned the exact nonce').toContain(`b0-echo:${eofNonce}`)
+    await waitForTypedToolUpdate(openedEof.view, sessionA, eofCallId, 'completed', 'A EOF lease typed update')
+    const eofModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', eofNonce, 'A EOF lease model')
+    expect(eofModel.hasEchoTool, 'A EOF lease model input saw its scoped tool').toBe(true)
+    await waitForProof(proofPath,
+      line => line.kind === 'tools/call' && line.tag === 'd-retire-eof' && line.nonceDigest === digest16(eofNonce),
+      'A EOF lease echo call')
     const eofTerminal = track(openedEof.carrier.waitTerminal(120_000))
     await openedEof.carrier.close()
     expect((await eofTerminal.pending).ok, 'the physical EOF carrier reached a real terminal').toBe(true)
@@ -1187,8 +1376,19 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
       prompt: [{ type: 'text', text: `B1_ECHO_A ${onNonce}` }],
     })
     expect(onEcho.stopReason, 'the re-enabled listener admits a real scoped echo').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeOnEcho,
-      event => event.type === 'turn/end', 'A On echo turn terminal')
+    await waitForPromptTurn(scene, sessionA, beforeOnEcho, `B1_ECHO_A ${onNonce}`, 'A On echo')
+    const onEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeOnEcho)
+    const onCall = findToolCall(onEvents, ECHO_TOOL)
+    expect(onCall, 'the On lease emitted the real scoped echo tool/call').toBeDefined()
+    const onCallId = toolCallIdOf(onCall)
+    const onResult = findToolResult(onEvents, onCallId)
+    expect(toolResultText(onResult), 'the On lease echo returned the exact nonce').toContain(`b0-echo:${onNonce}`)
+    await waitForTypedToolUpdate(openedOn.view, sessionA, onCallId, 'completed', 'A On typed update')
+    const onModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', onNonce, 'A On model')
+    expect(onModel.hasEchoTool, 'A On model input saw its scoped tool').toBe(true)
+    await waitForProof(proofPath,
+      line => line.kind === 'tools/call' && line.tag === 'd-retire-on' && line.nonceDigest === digest16(onNonce),
+      'A On echo call')
     expect(await openedOn.view.request(acp.methods.agent.session.close, { sessionId: sessionA }),
       'the On lease closes with a real detach').toEqual({})
     await waitForChildTerminal(onChild, 'On lease child terminal')
@@ -1210,15 +1410,32 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
   } catch (error) {
     primaryError = error
   } finally {
+    // Release every owned case barrier first so held prompts/turns can settle;
+    // only then close the physical carriers and join the tracked promises.
+    if (typeof host?.workloadRoot === 'string') {
+      for (const path of [join(host.workloadRoot, 'd-stdio-hold.arm'),
+        join(host.workloadRoot, 'd-stdio-hold.release')]) {
+        try { releaseBarrier(path) } catch (error) { cleanupErrors.push(asError(error)) }
+      }
+    }
+    if (typeof host?.holdReleasePath === 'string') {
+      try { releaseBarrier(host.holdReleasePath) } catch (error) { cleanupErrors.push(asError(error)) }
+    }
     for (const view of views) {
       try { await view.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const carrier of carriers) {
       try { await carrier.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
-    if (typeof host?.workloadRoot === 'string') {
-      try { releaseBarrier(join(host.workloadRoot, 'd-stdio-hold.release')) } catch (error) { cleanupErrors.push(asError(error)) }
+    if (ownedPrompt !== undefined) {
+      const outcome = await ownedPrompt.pending
+      if (!outcome.ok) cleanupErrors.push(asError(outcome.error))
     }
+    if (ownedClose !== undefined) {
+      const outcome = await ownedClose.pending
+      if (!outcome.ok) cleanupErrors.push(asError(outcome.error))
+    }
+    if (hangPending !== undefined) await hangPending.pending
     if (peer !== undefined) {
       try { await scene.finishEntry(peer) } catch (error) { cleanupErrors.push(asError(error)) }
     }

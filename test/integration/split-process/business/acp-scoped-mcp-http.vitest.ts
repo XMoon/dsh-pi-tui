@@ -117,11 +117,16 @@ function toolResultText(event: SessionEvent | undefined): string {
 }
 
 function toolCallIdOf(event: SessionEvent | undefined): string {
-  return String(eventData(event).callId ?? '')
+  const callId = eventData(event).callId
+  if (typeof callId !== 'string' || callId === '') {
+    throw new Error('the durable tool/call carries no real callId')
+  }
+  return callId
 }
 
 function toolResultCallIdOf(event: SessionEvent | undefined): string {
-  return String(eventData(event).message?.toolCallId ?? '')
+  const callId = eventData(event).message?.toolCallId
+  return typeof callId === 'string' ? callId : ''
 }
 
 function toolResultCode(event: SessionEvent | undefined): unknown {
@@ -133,6 +138,7 @@ function findToolCall(events: readonly SessionEvent[], name: string): SessionEve
 }
 
 function findToolResult(events: readonly SessionEvent[], callId: string): SessionEvent | undefined {
+  if (callId === '') throw new Error('a real tool call id is required to correlate its result')
   return events.find(event => event.type === 'tool/result' && toolResultCallIdOf(event) === callId)
 }
 
@@ -351,6 +357,24 @@ async function probe(host: SplitProcessHostHandle, sessionId: string): Promise<W
   return await control(host, 'probe', { sessionId })
 }
 
+/** Validate the real B1 control probe before any presence/absence decision. */
+function probeToolNames(result: WorkEvent, sessionId: string, label: string): string[] {
+  expect(result.ok, `${label}: the control probe succeeded`).toBe(true)
+  expect(result.sessionId, `${label}: the probe names the exact Session`).toBe(sessionId)
+  expect(result.agentId, `${label}: the probe resolves the exact live Agent`).toBe(sessionId)
+  expect(Number.isInteger(result.hostPid) && result.hostPid > 0, `${label}: the probe names the real Host pid`).toBe(true)
+  expect(Array.isArray(result.toolNames), `${label}: the probe carries the real tool schema array`).toBe(true)
+  return result.toolNames as string[]
+}
+
+/** Validate the real Host Agent/Session counts before comparing two snapshots. */
+function probeCounts(result: WorkEvent, label: string): { readonly agentCount: number; readonly sessionCount: number } {
+  expect(result.ok, `${label}: the control probe succeeded`).toBe(true)
+  expect(Number.isInteger(result.agentCount) && result.agentCount >= 0, `${label}: real Agent count`).toBe(true)
+  expect(Number.isInteger(result.sessionCount) && result.sessionCount >= 0, `${label}: real Session count`).toBe(true)
+  return { agentCount: result.agentCount, sessionCount: result.sessionCount }
+}
+
 async function waitForToolPresence(
   host: SplitProcessHostHandle,
   sessionId: string,
@@ -359,8 +383,7 @@ async function waitForToolPresence(
   label: string,
 ): Promise<WorkEvent> {
   return await waitFor(label, async () => await probe(host, sessionId), result => {
-    if (result.ok !== true || result.agentId !== sessionId) return false
-    const toolNames = Array.isArray(result.toolNames) ? result.toolNames as string[] : []
+    const toolNames = probeToolNames(result, sessionId, label)
     return present
       ? names.every(name => toolNames.includes(name))
       : names.every(name => !toolNames.includes(name))
@@ -413,22 +436,59 @@ async function waitForChildTerminal(identity: KernelProcessIdentity, label: stri
 }
 
 /**
- * The child's own exit record. A production rollback can dispose the real
- * child before the worker observes a live kernel identity, so the child's
- * self-recorded SIGTERM/stdin-close exit is the available authoritative
- * terminal fact for that rejected admission. Normal retirement paths use the
- * captured kernel identity instead.
+ * Prove every child this rejected admission actually spawned reached a real
+ * kernel terminal. The unique attempt tag correlates the child-written proof
+ * records; a still-live child must be owned by the Host (ppid) before its
+ * captured identity may authorize the terminal wait. A `gone` observation is
+ * the positive absence; an unverifiable or foreign identity is a failure, and
+ * a self-written SIGTERM/stdin-close record is never accepted as the physical
+ * terminal by itself.
  */
-async function waitForChildExitProof(
+async function assertAttemptChildrenTerminal(
   proofPath: string,
   tag: string,
-  pid: number,
+  hostPid: number,
   label: string,
 ): Promise<void> {
-  await waitFor(label,
-    () => readProof(proofPath).find(line => (line.kind === 'server-stdin-closed' || line.kind === 'server-sigterm')
-      && line.tag === tag && Number(line.pid) === pid),
-    line => line !== undefined, 60_000)
+  const records = await waitFor(`${label}: child proof records`,
+    () => readProof(proofPath).filter(line => line.tag === tag),
+    lines => lines.length > 0, 120_000)
+  const pids = [...new Set(records
+    .map(line => Number(line.pid))
+    .filter(pid => Number.isInteger(pid) && pid > 0))]
+  expect(pids.length, `${label}: the attempt published at least one real child pid`).toBeGreaterThan(0)
+  for (const pid of pids) {
+    const deadline = Date.now() + 120_000
+    let captured: KernelProcessIdentity | undefined
+    for (;;) {
+      const observed = readKernelProcess(pid)
+      if (observed.kind === 'gone') break
+      if (observed.kind === 'unknown') {
+        if (Date.now() >= deadline) {
+          throw new Error(`${label}: child ${pid} kernel observation stayed unverifiable (${observed.code})`)
+        }
+      } else {
+        if (captured === undefined) {
+          const identity = observed.identity
+          if (identity.platform === 'win32') {
+            throw new Error(`${label}: live child ${pid} has no verifiable parent fact on win32`)
+          }
+          if (identity.ppid !== hostPid) {
+            throw new Error(`${label}: live child ${pid} is not owned by the Host `
+              + `(ppid=${identity.ppid}, host=${hostPid})`)
+          }
+          captured = identity
+        } else if (sameKernelProcess(captured, observed) === 'different') {
+          break
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`${label}: child ${pid} did not reach a kernel terminal within the bound; `
+            + `last=${JSON.stringify(observed)}`)
+        }
+      }
+      await sleep(25)
+    }
+  }
 }
 
 function managerRow(status: Record<string, any>, label: string): Record<string, any> {
@@ -454,6 +514,80 @@ function hostIdentity(status: Record<string, any>): { readonly hostPid: number; 
   return { hostPid, instanceId, scopeId }
 }
 
+function contentText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block: Record<string, any>) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block: Record<string, any>) => String(block.text))
+    .join('')
+}
+
+function userText(event: SessionEvent | undefined): string {
+  return contentText(eventData(event).content)
+}
+
+/**
+ * Join one prompt's durable user message to its exact claiming turn and
+ * terminal, rather than accepting any later `turn/end` in the suffix.
+ */
+async function waitForPromptTurn(
+  scene: SplitProcessScene,
+  sessionId: string,
+  start: number,
+  promptText: string,
+  label: string,
+): Promise<{ readonly turn: number; readonly end: SessionEvent }> {
+  const user = await scene.waitForSessionEvent(sessionId, start,
+    event => event.type === 'user/message' && userText(event) === promptText, `${label}: durable user/message`)
+  const events = scene.sessionEvents(sessionId) ?? []
+  const userIndex = events.findIndex(event => event.type === 'user/message' && eventData(event).id === eventData(user).id)
+  expect(userIndex, `${label}: the durable user message belongs to this cut`).toBeGreaterThanOrEqual(start)
+  const turnStart = events.slice(start, userIndex).findLast(event => event.type === 'turn/start')
+  const turn = Number(eventData(turnStart).turn)
+  expect(Number.isInteger(turn) && turn > 0, `${label}: the claiming turn is a real identity`).toBe(true)
+  const end = await scene.waitForSessionEvent(sessionId, start,
+    event => event.type === 'turn/end' && eventData(event).turn === turn, `${label}: exact turn/end`)
+  return { turn, end }
+}
+
+async function waitForModelRecord(
+  workRoot: string,
+  sessionId: string,
+  marker: string,
+  nonce: string,
+  label: string,
+  afterTool = false,
+): Promise<WorkEvent> {
+  return await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'b1-model-tools'
+    && event.sessionId === sessionId && event.marker === marker && event.nonce === nonce
+    && event.afterTool === afterTool, label, 180_000)
+}
+
+/** The real SDK tool start and its exact terminal attribution by call id. */
+async function waitForTypedToolUpdate(
+  view: SplitAcpViewClient,
+  sessionId: string,
+  callId: string,
+  expectedStatus: 'completed' | 'failed',
+  label: string,
+): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const updates = view.updates(sessionId).map(entry => entry.update)
+    const start = updates.find(update => update.sessionUpdate === 'tool_call' && update.toolCallId === callId)
+    const terminal = updates.find(update => update.sessionUpdate === 'tool_call_update'
+      && update.toolCallId === callId && update.status === expectedStatus)
+    if (start !== undefined && terminal !== undefined) return
+    if (Date.now() - started >= 120_000) {
+      throw new Error(`${label}: no matched typed tool_call/tool_call_update for call ${callId} (${expectedStatus}); `
+        + `updates=${JSON.stringify(updates.filter(update =>
+          update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update'))}`)
+    }
+    await sleep(20)
+  }
+}
+
 async function seedTui(
   scene: SplitProcessScene,
   label: string,
@@ -468,7 +602,10 @@ async function seedTui(
   const sessionId = await scene.waitForNewSessionId(before, `${label}: Session creation`)
   const header = await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
   expect((header as Record<string, any>).cwd, `${label}: the TUI workspace is the Session cwd`).toBe(workspace)
-  await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', `${label}: seed turn terminal`)
+  await client.waitForSurfaceStatus(record => record.sessionOpen === true
+    && record.openSessionId === sessionId && record.surfaceMounted === true
+    && record.transport === 'connected', `${label}: the TUI mounted the exact Session`)
+  await waitForPromptTurn(scene, sessionId, 0, seedPrompt, `${label}: seed turn`)
   return { client, sessionId, workspace }
 }
 
@@ -522,11 +659,16 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
       prompt: [{ type: 'text', text: `B1_ECHO_A ${nonceNew}` }],
     })
     expect(echoNew.stopReason, 'the HTTP scoped echo answers end_turn').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionNew, beforeNewEcho, event => event.type === 'turn/end', 'HTTP echo turn/end')
+    await waitForPromptTurn(scene, sessionNew, beforeNewEcho, `B1_ECHO_A ${nonceNew}`, 'HTTP new echo')
     const newEvents = (scene.sessionEvents(sessionNew) ?? []).slice(beforeNewEcho)
     const newCall = findToolCall(newEvents, ECHO_TOOL)
-    const newResult = findToolResult(newEvents, toolCallIdOf(newCall))
+    expect(newCall, 'the HTTP new Session emitted the real scoped echo tool/call').toBeDefined()
+    const newCallId = toolCallIdOf(newCall)
+    const newResult = findToolResult(newEvents, newCallId)
     expect(toolResultText(newResult), 'the real HTTP MCP echo result carries the exact nonce').toContain(`b0-echo:${nonceNew}`)
+    await waitForTypedToolUpdate(openedMain.view, sessionNew, newCallId, 'completed', 'HTTP new echo typed update')
+    const newModel = await waitForModelRecord(workRoot!, sessionNew, 'B1_ECHO_A', nonceNew, 'HTTP new echo model')
+    expect(newModel.hasEchoTool, 'the HTTP new model input saw its scoped tool').toBe(true)
     const newList = await fixtureNew.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
       && event.path === '/mcp', 'HTTP tools/list on /mcp')
     expect(headerMatches(newList), 'the exact declared HTTP headers reached tools/list').toBe(true)
@@ -572,11 +714,21 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
     await waitForScoped(host, sessionB, false, 'B has no HTTP scoped tools')
     const tuiEchoNonce = `d-http-tui-echo-${randomUUID().slice(0, 8)}`
     const beforeTuiEcho = scene.sessionEvents(sessionA)?.length ?? 0
-    await openedMain.view.request(acp.methods.agent.session.prompt, {
+    const tuiEcho = await openedMain.view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionA,
       prompt: [{ type: 'text', text: `B1_ECHO_A ${tuiEchoNonce}` }],
     })
-    await scene.waitForSessionEvent(sessionA, beforeTuiEcho, event => event.type === 'turn/end', 'TUI HTTP echo turn/end')
+    expect(tuiEcho.stopReason, 'the TUI HTTP echo answers end_turn').toBe('end_turn')
+    await waitForPromptTurn(scene, sessionA, beforeTuiEcho, `B1_ECHO_A ${tuiEchoNonce}`, 'TUI HTTP echo')
+    const tuiEchoEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeTuiEcho)
+    const tuiEchoCall = findToolCall(tuiEchoEvents, ECHO_TOOL)
+    expect(tuiEchoCall, 'the TUI HTTP Session emitted the real scoped echo tool/call').toBeDefined()
+    const tuiEchoCallId = toolCallIdOf(tuiEchoCall)
+    const tuiEchoResult = findToolResult(tuiEchoEvents, tuiEchoCallId)
+    expect(toolResultText(tuiEchoResult), 'the TUI HTTP echo returned the exact nonce').toContain(`b0-echo:${tuiEchoNonce}`)
+    await waitForTypedToolUpdate(openedMain.view, sessionA, tuiEchoCallId, 'completed', 'TUI HTTP echo typed update')
+    const tuiEchoModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', tuiEchoNonce, 'TUI HTTP echo model')
+    expect(tuiEchoModel.hasEchoTool, 'the TUI HTTP model input saw its scoped tool').toBe(true)
     await fixtureTui.waitForEvent(event => event.kind === 'tools/call' && event.name === 'echo'
       && event.nonceDigest === digest16(tuiEchoNonce), 'TUI HTTP echo tools/call exact nonce')
     const httpCallsBeforeB = fixtureTui.requests.filter(request => request.method === 'tools/call').length
@@ -587,10 +739,16 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
       prompt: [{ type: 'text', text: `B1_ECHO_B ${nonceB}` }],
     })
     expect(echoB.stopReason, 'B settles its own turn').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionB, beforeB, event => event.type === 'turn/end', 'B HTTP isolation turn/end')
-    const bCall = findToolCall((scene.sessionEvents(sessionB) ?? []).slice(beforeB), ECHO_TOOL)
-    const bResult = findToolResult((scene.sessionEvents(sessionB) ?? []).slice(beforeB), toolCallIdOf(bCall))
+    await waitForPromptTurn(scene, sessionB, beforeB, `B1_ECHO_B ${nonceB}`, 'B HTTP isolation turn')
+    const bEvents = (scene.sessionEvents(sessionB) ?? []).slice(beforeB)
+    const bCall = findToolCall(bEvents, ECHO_TOOL)
+    expect(bCall, 'B really attempted the same HTTP tool name').toBeDefined()
+    const bCallId = toolCallIdOf(bCall)
+    const bResult = findToolResult(bEvents, bCallId)
     expect(toolResultCode(bResult), 'B same-name call is UNKNOWN_TOOL').toBe('UNKNOWN_TOOL')
+    await waitForTypedToolUpdate(openedMain.view, sessionB, bCallId, 'failed', 'B HTTP unknown-tool typed update')
+    const bModel = await waitForModelRecord(workRoot!, sessionB, 'B1_ECHO_B', nonceB, 'B HTTP isolation model')
+    expect(bModel.hasEchoTool, 'B HTTP model input never carried the scoped tool').toBe(false)
     expect(fixtureTui.requests.filter(request => request.method === 'tools/call').length,
       'B never reached the TUI HTTP endpoint').toBe(httpCallsBeforeB)
 
@@ -605,6 +763,8 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
       event => event.type === 'tool/call' && eventData(event).name === HOLD_TOOL, 'HTTP durable TUI hold tool/call')
     const heldCallId = toolCallIdOf(heldCall)
     await fixtureTui.waitForEvent(event => event.kind === 'hold-received', 'HTTP real hold received')
+    const heldModel = await waitForModelRecord(workRoot!, sessionA, 'B1_HOLD_A', heldNonce, 'HTTP held model')
+    expect(heldModel.hasHoldTool, 'the HTTP held model input saw its scoped hold tool').toBe(true)
     const heldStream = [...fixtureTui.sse].at(-1)
     expect(heldStream, 'the hold happened on a real GET stream').toBeDefined()
     expect(await openedMain.view.request(acp.methods.agent.session.close, { sessionId: sessionA }),
@@ -626,15 +786,17 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
     const heldResult = await scene.waitForSessionEvent(sessionA, beforeHeld,
       event => event.type === 'tool/result' && toolResultCallIdOf(event) === heldCallId, 'HTTP held TUI tool/result')
     expect(toolResultText(heldResult), 'the held HTTP result carries its exact nonce').toContain(`b0-hold:${heldNonce}`)
-    await scene.waitForSessionEvent(sessionA, beforeHeld,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'HTTP held TUI turn terminal')
+    const heldTurn = await waitForPromptTurn(scene, sessionA, beforeHeld, heldPrompt, 'HTTP held TUI turn')
+    expect(eventData(heldTurn.end).reason?.kind, 'the held HTTP turn completed normally').toBe('completed')
     await waitForScoped(host, sessionA, false, 'HTTP scoped tools absent after deferred retirement')
     await fixtureTui.waitForEvent(event => event.kind === 'sse-close' && event.streamId === heldStream!.id,
       'the deferred HTTP stream closed after the TUI terminal')
     const beforeAfterHold = scene.sessionEvents(sessionA)?.length ?? 0
-    await seedA.client.submit(`B1_PLAIN_A ${randomUUID().slice(0, 8)}`)
-    await scene.waitForSessionEvent(sessionA, beforeAfterHold,
-      event => event.type === 'turn/end' && eventData(event).reason?.kind === 'completed', 'TUI continues after HTTP retirement')
+    const afterHoldNonce = `d-http-after-hold-${randomUUID().slice(0, 8)}`
+    await seedA.client.submit(`B1_PLAIN_A ${afterHoldNonce}`)
+    const afterHoldTurn = await waitForPromptTurn(scene, sessionA, beforeAfterHold,
+      `B1_PLAIN_A ${afterHoldNonce}`, 'TUI continues after HTTP retirement')
+    expect(eventData(afterHoldTurn.end).reason?.kind, 'the TUI turn after HTTP retirement completed').toBe('completed')
 
     // ── session/load + HTTP replays the real durable user marker and mounts a
     //    fresh stream; the physical EOF retires it and the claim reborrows.
@@ -642,16 +804,18 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
     const fixtureLoad = await startHttpFixture('http-load', headersLoad)
     fixtures.push(fixtureLoad)
     const loadRequests = fixtureLoad.requests.length
+    const updateCut = openedMain.view.updates(sessionA).length
     await attachWhenAttachable(openedMain.view, acp.methods.agent.session.load, {
       sessionId: sessionA,
       cwd: workspaceA,
       mcpServers: [httpDeclaration('b1scope', fixtureLoad.url, headersLoad)],
     }, 'HTTP Session load')
-    const replay = await openedMain.view.waitForUpdate(sessionA,
-      update => update.update?.sessionUpdate === 'user_message_chunk'
-        && typeof update.update?.content?.text === 'string'
-        && update.update.content.text.includes(heldPrompt), 'HTTP load replay of the durable TUI marker')
-    expect(replay.ordinal, 'the replay update has a real ordered identity').toBeGreaterThan(0)
+    const replay = await waitFor('HTTP load replay of the durable TUI marker',
+      () => openedMain.view.updates(sessionA).slice(updateCut),
+      updates => updates.some(entry => entry.update?.sessionUpdate === 'user_message_chunk'
+        && typeof entry.update?.content?.text === 'string'
+        && entry.update.content.text.includes(heldPrompt)), 120_000)
+    expect(replay.length, 'the load replay produced ordered updates after the cut').toBeGreaterThan(0)
     await fixtureLoad.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
       && event.path === '/mcp', 'HTTP load tools/list')
     const loadStream = await fixtureLoad.waitForEvent(event => event.kind === 'sse-open' && event.path === '/mcp',
@@ -663,7 +827,16 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
       prompt: [{ type: 'text', text: `B1_ECHO_A ${loadNonce}` }],
     })
     expect(loadEcho.stopReason, 'the loaded HTTP View executes a real scoped echo').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeLoadEcho, event => event.type === 'turn/end', 'HTTP load echo turn/end')
+    await waitForPromptTurn(scene, sessionA, beforeLoadEcho, `B1_ECHO_A ${loadNonce}`, 'HTTP load echo')
+    const loadEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeLoadEcho)
+    const loadCall = findToolCall(loadEvents, ECHO_TOOL)
+    expect(loadCall, 'the loaded HTTP View emitted the real scoped echo tool/call').toBeDefined()
+    const loadCallId = toolCallIdOf(loadCall)
+    const loadResult = findToolResult(loadEvents, loadCallId)
+    expect(toolResultText(loadResult), 'the loaded HTTP View echo returned the exact nonce').toContain(`b0-echo:${loadNonce}`)
+    await waitForTypedToolUpdate(openedMain.view, sessionA, loadCallId, 'completed', 'HTTP load echo typed update')
+    const loadModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', loadNonce, 'HTTP load echo model')
+    expect(loadModel.hasEchoTool, 'the loaded HTTP model input saw its scoped tool').toBe(true)
     await fixtureLoad.waitForEvent(event => event.kind === 'tools/call' && event.name === 'echo'
       && event.nonceDigest === digest16(loadNonce), 'HTTP load echo tools/call exact nonce')
     expect(fixtureLoad.requests.length).toBeGreaterThan(loadRequests)
@@ -740,7 +913,18 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
       prompt: [{ type: 'text', text: `B1_ECHO_A ${onNonce}` }],
     })
     expect(onEcho.stopReason, 'the re-enabled listener admits a real HTTP echo').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionA, beforeOnEcho, event => event.type === 'turn/end', 'HTTP On echo turn/end')
+    await waitForPromptTurn(scene, sessionA, beforeOnEcho, `B1_ECHO_A ${onNonce}`, 'HTTP On echo')
+    const onEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeOnEcho)
+    const onCall = findToolCall(onEvents, ECHO_TOOL)
+    expect(onCall, 'the On mount emitted the real scoped echo tool/call').toBeDefined()
+    const onCallId = toolCallIdOf(onCall)
+    const onResult = findToolResult(onEvents, onCallId)
+    expect(toolResultText(onResult), 'the On mount echo returned the exact nonce').toContain(`b0-echo:${onNonce}`)
+    await waitForTypedToolUpdate(openedOn.view, sessionA, onCallId, 'completed', 'HTTP On typed update')
+    const onModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', onNonce, 'HTTP On model')
+    expect(onModel.hasEchoTool, 'the On model input saw its scoped tool').toBe(true)
+    await fixtureOn.waitForEvent(event => event.kind === 'tools/call' && event.name === 'echo'
+      && event.nonceDigest === digest16(onNonce), 'HTTP On echo tools/call exact nonce')
     const onStream = [...fixtureOn.sse].at(-1)
     expect(onStream, 'the On mount opened a real GET stream').toBeDefined()
     expect(await openedOn.view.request(acp.methods.agent.session.close, { sessionId: sessionA }),
@@ -767,6 +951,9 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
   } catch (error) {
     primaryError = error
   } finally {
+    // Release every fixture hold before closing the owned carriers so a held
+    // HTTP tool can settle instead of being abandoned.
+    for (const fixture of fixtures) fixture.releaseHold()
     for (const view of views) {
       try { await view.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
@@ -800,6 +987,7 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
   const carriers: AcpCarrier[] = []
   let primaryError: unknown
   const cleanupErrors: Error[] = []
+  let heldStartup: Tracked<Record<string, any>> | undefined
   try {
     host = await scene.startHost({ scenario: 'acp-scoped-mcp-b1' })
     expect(host.ready.localHost?.scopeId, 'the started Host is this Scene scope').toBe(scene.scope.scopeId)
@@ -839,13 +1027,9 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     )
     const failedSession = String(failed.data?.sessionId ?? '')
     expect(failedSession.length, 'the mixed rollback keeps the authoritative created Session id').toBeGreaterThan(0)
-    // The production rollback disposes the real stdio child before the request
-    // rejects, so the child's own initialize proof plus its self-recorded exit
-    // are the available authoritative facts (no live identity window survives).
-    const rollbackInitialize = await waitForProof(proofPath,
-      line => line.kind === 'initialize' && line.tag === stdioFailTag, 'mixed rollback real stdio initialize')
-    await waitForChildExitProof(proofPath, stdioFailTag, Number(rollbackInitialize.pid),
-      'mixed rollback stdio exit')
+    // Every child this rejected mixed admission actually spawned must reach a
+    // real kernel terminal before the Session reborrow is credited.
+    await assertAttemptChildrenTerminal(proofPath, stdioFailTag, identityBefore.hostPid, 'mixed rollback stdio')
     await fixtureFail.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
       && event.path === '/mcp', 'mixed rollback normal tools/list')
     await fixtureFail.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
@@ -854,10 +1038,15 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
       'mixed rollback normal stream open')
     await fixtureFail.waitForEvent(event => event.kind === 'sse-close' && event.streamId === rollbackStream.streamId,
       'mixed rollback normal stream closed')
+    // The stdio server and the normal HTTP server advertised all three tools;
+    // the fail-list server never completed tools/list, so it advertised none.
     await waitForToolPresence(host, failedSession, [
-      'mcp__d-http-ok__echo',
-      'mcp__d-http-fail-list__echo',
       'mcp__dmixedfailstdio__echo',
+      'mcp__dmixedfailstdio__hold',
+      'mcp__dmixedfailstdio__fail',
+      'mcp__d-http-ok__echo',
+      'mcp__d-http-ok__hold',
+      'mcp__d-http-ok__fail',
     ], false, 'mixed rollback leaves no scoped tools')
     const recovered = await attachWhenAttachable(openedMain.view, acp.methods.agent.session.resume, {
       sessionId: failedSession,
@@ -865,14 +1054,15 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
       mcpServers: [],
     }, 'mixed rollback Session resume')
     expect(recovered.sessionId === undefined || recovered.sessionId === failedSession).toBe(true)
+    const rollbackNonce = `d-mixed-rollback-${randomUUID().slice(0, 8)}`
     const beforeRollbackPrompt = scene.sessionEvents(failedSession)?.length ?? 0
     const rollbackPrompt = await openedMain.view.request(acp.methods.agent.session.prompt, {
       sessionId: failedSession,
-      prompt: [{ type: 'text', text: `B1_PLAIN_A ${randomUUID().slice(0, 8)}` }],
+      prompt: [{ type: 'text', text: `B1_PLAIN_A ${rollbackNonce}` }],
     })
     expect(rollbackPrompt.stopReason, 'the rolled-back Session runs a real plain turn').toBe('end_turn')
-    await scene.waitForSessionEvent(failedSession, beforeRollbackPrompt,
-      event => event.type === 'turn/end', 'mixed rollback plain turn terminal')
+    await waitForPromptTurn(scene, failedSession, beforeRollbackPrompt, `B1_PLAIN_A ${rollbackNonce}`,
+      'mixed rollback plain turn')
     expect(await openedMain.view.request(acp.methods.agent.session.close, { sessionId: failedSession }),
       'the rolled-back Session closes').toEqual({})
 
@@ -894,10 +1084,10 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     const mixedSession = String(mixed.sessionId)
     expect(mixedSession.length, 'the mixed success creates a real Session').toBeGreaterThan(0)
     await waitForToolPresence(host, mixedSession, [
-      'mcp__b1h4stdio__echo',
-      'mcp__b1httpok__echo',
-      FAIL_TOOL,
-    ], true, 'mixed success exposes three scoped tool sets')
+      'mcp__b1h4stdio__echo', 'mcp__b1h4stdio__hold', 'mcp__b1h4stdio__fail',
+      'mcp__b1httpok__echo', 'mcp__b1httpok__hold', 'mcp__b1httpok__fail',
+      'mcp__b1scope__echo', 'mcp__b1scope__hold', FAIL_TOOL,
+    ], true, 'mixed success exposes three complete scoped tool sets')
     await fixtureMix.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
       && event.path === '/mcp', 'mixed success normal tools/list')
     await fixtureMix.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
@@ -912,12 +1102,17 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
       prompt: [{ type: 'text', text: `B1_FAIL_A ${failCallNonce}` }],
     })
     expect(failCallPrompt.stopReason, 'the HTTP 500 tool result still ends its turn normally').toBe('end_turn')
-    await scene.waitForSessionEvent(mixedSession, beforeFailCall,
-      event => event.type === 'turn/end', 'mixed HTTP 500 turn terminal')
+    await waitForPromptTurn(scene, mixedSession, beforeFailCall, `B1_FAIL_A ${failCallNonce}`, 'mixed HTTP 500 turn')
     const failCallEvents = (scene.sessionEvents(mixedSession) ?? []).slice(beforeFailCall)
     const failCallCall = findToolCall(failCallEvents, FAIL_TOOL)
-    const failCallResult = findToolResult(failCallEvents, toolCallIdOf(failCallCall))
+    expect(failCallCall, 'the mixed Session emitted the real fail tool/call').toBeDefined()
+    const failCallId = toolCallIdOf(failCallCall)
+    const failCallResult = findToolResult(failCallEvents, failCallId)
     expect(eventData(failCallResult).message?.isError, 'the HTTP 500 call produced a durable isError result').toBe(true)
+    await waitForTypedToolUpdate(openedMain.view, mixedSession, failCallId, 'failed', 'mixed fail-call typed update')
+    const failCallModel = await waitForModelRecord(workRoot!, mixedSession, 'B1_FAIL_A', failCallNonce,
+      'mixed fail-call model')
+    expect(failCallModel.hasFailTool, 'the mixed model input saw its scoped fail tool').toBe(true)
     await fixtureMix.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/call'
       && event.path === '/fail-call' && headerMatches(event), 'mixed fail-call exact headers')
     expect(fixtureMix.requests.filter(request => request.method === 'tools/call' && request.path === '/mcp'),
@@ -925,9 +1120,9 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     expect(await openedMain.view.request(acp.methods.agent.session.close, { sessionId: mixedSession }),
       'the mixed success closes with a real detach').toEqual({})
     await waitForToolPresence(host, mixedSession, [
-      'mcp__b1h4stdio__echo',
-      'mcp__b1httpok__echo',
-      FAIL_TOOL,
+      'mcp__b1h4stdio__echo', 'mcp__b1h4stdio__hold', 'mcp__b1h4stdio__fail',
+      'mcp__b1httpok__echo', 'mcp__b1httpok__hold', 'mcp__b1httpok__fail',
+      'mcp__b1scope__echo', 'mcp__b1scope__hold', FAIL_TOOL,
     ], false, 'mixed success leaves no scoped tools')
     await waitForChildTerminal(mixedChild, 'mixed success stdio terminal')
     await fixtureMix.waitForEvent(event => event.kind === 'sse-close' && event.streamId === mixedStream.streamId,
@@ -941,12 +1136,12 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     const openedHold = await openView(scene, host, 'mixed-hold')
     views.push(openedHold.view)
     carriers.push(openedHold.carrier)
-    const holdPending = track(attachWhenAttachable(openedHold.view, acp.methods.agent.session.resume, {
+    const holdDispatchAt = Date.now()
+    heldStartup = track(attachWhenAttachable(openedHold.view, acp.methods.agent.session.resume, {
       sessionId: sessionLive,
       cwd: workspaceA,
       mcpServers: [httpDeclaration('b1scope', fixtureHold.holdStartupUrl, headersHold)],
     }, 'held HTTP startup resume'))
-    const holdDispatchAt = Date.now()
     const holdRequest = await fixtureHold.waitForEvent(event => event.kind === 'request'
       && event.path === '/hold-startup' && event.time >= holdDispatchAt && headerMatches(event),
       'held HTTP startup exact request headers')
@@ -954,13 +1149,17 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
       'held HTTP startup response held open')
     expect(fixtureHold.events.some(event => event.kind === 'startup-held-closed' && event.time >= holdDispatchAt),
       'the held startup is still open before the physical EOF').toBe(false)
-    const holdEofAt = Date.now()
+    expect(heldStartup.settled(), 'the pending held-startup request is still unsettled immediately before EOF').toBe(false)
+    const holdCarrierTerminal = track(openedHold.carrier.waitTerminal(30_000))
     await openedHold.carrier.close()
-    const holdOutcome = await holdPending.pending
+    const holdOutcome = await heldStartup.pending
     expect(holdOutcome.ok, 'the physical EOF rejects the pending held-startup request').toBe(false)
+    const heldTerminal = await holdCarrierTerminal.pending
+    expect(heldTerminal.ok, 'the physical EOF carrier reached a real terminal').toBe(true)
     const heldClosed = await fixtureHold.waitForEvent(event => event.kind === 'startup-held-closed'
       && event.rpcId === holdRequest.rpcId && event.time >= holdDispatchAt, 'held HTTP startup closed by EOF')
-    expect(heldClosed.time - holdEofAt, 'the held startup closed before the independent 20s budget').toBeLessThan(20_000)
+    expect(heldClosed.time - holdDispatchAt, 'the held startup closed before the independent 20s budget')
+      .toBeLessThan(20_000)
     await waitForScoped(host, sessionLive, false, 'held HTTP startup left no scoped tool')
     const openedAfterHold = await openView(scene, host, 'mixed-after-hold')
     views.push(openedAfterHold.view)
@@ -970,14 +1169,15 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
       cwd: workspaceA,
       mcpServers: [],
     }, 'reborrow after held HTTP startup EOF')
+    const afterHoldNonce = `d-mixed-after-hold-${randomUUID().slice(0, 8)}`
     const beforeAfterHoldPrompt = scene.sessionEvents(sessionLive)?.length ?? 0
     const afterHoldPrompt = await openedAfterHold.view.request(acp.methods.agent.session.prompt, {
       sessionId: sessionLive,
-      prompt: [{ type: 'text', text: `B1_PLAIN_A ${randomUUID().slice(0, 8)}` }],
+      prompt: [{ type: 'text', text: `B1_PLAIN_A ${afterHoldNonce}` }],
     })
     expect(afterHoldPrompt.stopReason, 'the same Agent works after the held-startup EOF').toBe('end_turn')
-    await scene.waitForSessionEvent(sessionLive, beforeAfterHoldPrompt,
-      event => event.type === 'turn/end', 'plain turn after held HTTP startup EOF')
+    await waitForPromptTurn(scene, sessionLive, beforeAfterHoldPrompt, `B1_PLAIN_A ${afterHoldNonce}`,
+      'plain turn after held HTTP startup EOF')
     expect(await openedAfterHold.view.request(acp.methods.agent.session.close, { sessionId: sessionLive }),
       'the post-hold view closes').toEqual({})
     await openedAfterHold.view.close()
@@ -1013,7 +1213,7 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
     const headersLive = httpHeaderValues()
     const fixtureLive = await startHttpFixture('mixed-declaration', headersLive)
     fixtures.push(fixtureLive)
-    const countsBefore = await control(host, 'probe')
+    const countsBefore = probeCounts(await control(host, 'probe'), 'invalid declaration before')
     const startsBefore = readProof(proofPath).filter(line => line.kind === 'server-start').length
     const requestsBefore = fixtureLive.requests.length
     await expectAcpFailure(
@@ -1037,7 +1237,7 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
       { rpcCode: -32602, dataCode: 'LOCAL_ACP_MCP_INVALID_DECLARATION' },
       'invalid HTTP header declaration',
     )
-    const countsAfter = await control(host, 'probe')
+    const countsAfter = probeCounts(await control(host, 'probe'), 'invalid declaration after')
     expect(countsAfter.sessionCount, 'invalid declarations created no Session').toBe(countsBefore.sessionCount)
     expect(countsAfter.agentCount, 'invalid declarations created no Agent').toBe(countsBefore.agentCount)
     expect(readProof(proofPath).filter(line => line.kind === 'server-start').length,
@@ -1063,12 +1263,16 @@ test('production mixed stdio and HTTP MCP admission rolls back real transports a
   } catch (error) {
     primaryError = error
   } finally {
+    // Release every fixture hold before closing the owned carriers so a held
+    // HTTP tool/startup can settle instead of being abandoned.
+    for (const fixture of fixtures) fixture.releaseHold()
     for (const view of views) {
       try { await view.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
     for (const carrier of carriers) {
       try { await carrier.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
+    if (heldStartup !== undefined) await heldStartup.pending
     for (const fixture of fixtures) {
       try { await fixture.close() } catch (error) { cleanupErrors.push(asError(error)) }
     }
