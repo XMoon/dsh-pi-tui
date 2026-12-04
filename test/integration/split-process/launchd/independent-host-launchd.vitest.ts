@@ -26,6 +26,7 @@ import { expect, test } from 'vitest'
 import { createSplitProcessScene, type PublicDaemonLaunch } from '../../../support/split-process-fixture.ts'
 import { parseStatusFields, requireStatusFields } from '../../../support/split-native-process-qualification.ts'
 import {
+  assertPathAbsent,
   decodePlist,
   kernelBirth,
   kernelState,
@@ -38,7 +39,6 @@ import {
 } from './qualification.ts'
 
 const TEST_TITLE = 'keeps the independent Host across LaunchAgent installation and removal and starts detached again after uninstall'
-const TEST_TIMEOUT_MS = 1_200_000
 
 test(TEST_TITLE, async () => {
   const scene = await createSplitProcessScene({ native: 'launchd' })
@@ -67,7 +67,7 @@ test(TEST_TITLE, async () => {
     const target = launchdServiceTarget(environment, scene.scope.scopeId)
     expect(reservation.unitName).toBe(target.label)
     expect(reservation.unitPath).toBe(target.plistPath)
-    expect(regularFileMode(reservation.unitPath), 'the reserved plist already exists').toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
 
     // ── ONE real public cold Client starts the ordinary detached Host ───────
@@ -94,7 +94,7 @@ test(TEST_TITLE, async () => {
       file: 'absent',
       mainPid: null,
     })
-    expect(regularFileMode(reservation.unitPath)).toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
 
     // ── a normal Client exit leaves the independent Host running ────────────
@@ -124,12 +124,12 @@ test(TEST_TITLE, async () => {
       authenticatedHostReady: false,
     })
     expect(regularFileMode(reservation.unitPath), 'the fresh plist is not a regular 0600 file').toBe(0o600)
-    const decoded = plistSnapshot(reservation.unitPath)
-    expect(decoded.text).toContain(`<string>${reservation.unitName}</string>`)
-    expect(decoded.text).toContain(`<string>${reservation.scopeId}</string>`)
-    expect(decoded.text).toContain('<string>local-host-launchd-v1</string>')
-    expect(decoded.text).toMatch(/<key>RunAtLoad<\/key>\n  <false\/>/u)
-    expect(decoded.text).toMatch(/<key>KeepAlive<\/key>\n  <false\/>/u)
+    const decoded = decodePlist(reservation.unitPath)
+    expect(decoded.Label).toBe(reservation.unitName)
+    expect(decoded['X-DshPiTuiScopeId']).toBe(reservation.scopeId)
+    expect(decoded['X-DshPiTuiOwner']).toBe('local-host-launchd-v1')
+    expect(decoded.RunAtLoad, 'the default plist does not stay unloaded at login').toBe(false)
+    expect(decoded.KeepAlive, 'the default plist does not stay without crash restart').toBe(false)
     for (const anchor of ['DSH_HOME', 'SPLIT_PROCESS_DSH_ANCHOR', 'SPLIT_PROCESS_PROFILE']) {
       expect(plistEnvironment(reservation.unitPath), `the fresh plist lost the ${anchor} anchor`).toHaveProperty(anchor)
     }
@@ -165,7 +165,7 @@ test(TEST_TITLE, async () => {
       'unit-state': 'not-found',
     }, 'the uninstall beside the live independent Host')
     expect(Number(uninstalled.pid)).toBe(firstHost.pid)
-    expect(regularFileMode(reservation.unitPath), 'uninstall left the plist').toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'removed',
@@ -196,7 +196,7 @@ test(TEST_TITLE, async () => {
     expect(secondHost.pid).not.toBe(firstHost.pid)
     expect(secondHost.instanceId).not.toBe(firstHost.instanceId)
     expect(kernelState(secondHost.pid, secondHost.birth)).toBe('alive')
-    expect(regularFileMode(reservation.unitPath)).toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     await recold.submit('/exit')
     expect((await recold.waitForExit(120_000)).code, 'the second detached Client did not exit 0').toBe(0)
@@ -258,7 +258,7 @@ test(TEST_TITLE, async () => {
     }, 'the active managed uninstall')
     expect(activeUninstall.pid).toBeUndefined()
     await waitForKernelTerminal(managedPid, managedBirth, 'the actively uninstalled managed Host')
-    expect(regularFileMode(reservation.unitPath), 'the active uninstall left the plist').toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'removed',
@@ -303,4 +303,4 @@ test(TEST_TITLE, async () => {
       throw cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, 'the launchd independent Scene cleanup failed')
     }
   }
-}, TEST_TIMEOUT_MS)
+})

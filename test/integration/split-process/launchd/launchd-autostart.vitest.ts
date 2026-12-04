@@ -16,7 +16,7 @@
  * it does not restore a default-off matrix or a fault window.
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
@@ -28,10 +28,11 @@ import {
   waitForManagedAuthentication,
 } from '../../../support/split-native-process-qualification.ts'
 import {
+  assertPathAbsent,
   bootstrapLaunchdJob,
+  currentDarwinKernelIdentity,
   decodePlist,
   kernelBirth,
-  kernelState,
   launchdJob,
   launchdPrivateLogs,
   launchdServiceTarget,
@@ -42,7 +43,6 @@ import {
 } from './qualification.ts'
 
 const TEST_TITLE = 'loads an opted-in LaunchAgent and lets launchd recover an abnormally exited Host'
-const TEST_TIMEOUT_MS = 1_200_000
 
 test(TEST_TITLE, async () => {
   const scene = await createSplitProcessScene({ native: 'launchd' })
@@ -93,7 +93,10 @@ test(TEST_TITLE, async () => {
       mainPid: null,
       authenticatedHostReady: false,
     })
-    expect((await scene.publicScopeState()).hosts, 'the install started a Host').toEqual([])
+    const preBootstrap = await scene.publicScopeState()
+    expect(preBootstrap.hosts, 'the install started a Host').toEqual([])
+    expect(preBootstrap.registry, 'the install published a Host registry').toBe('absent')
+    expect(preBootstrap.launch, 'the install published Host launch material').toBe('absent')
 
     // ── ONE real bootstrap: launchd starts the Host itself ─────────────────
     const bootstrapped = bootstrapLaunchdJob(environment, reservation.unitPath)
@@ -115,8 +118,7 @@ test(TEST_TITLE, async () => {
     if (firstJob === 'not-loaded' || firstJob === 'unknown') throw new Error('the load-started job is not loaded')
     expect(firstJob.pid).toBe(firstPid)
 
-    // ── exactly one SIGKILL after re-proving the recorded identity ─────────
-    expect(kernelState(firstPid!, firstBirth)).toBe('alive')
+    // ── exactly one SIGKILL after re-proving the CURRENT owned identity ────
     const currentFirst = requireStatusFields(await scene.runProfileDaemon('status'), {
       host: 'ready',
       manager: 'launchd',
@@ -126,8 +128,18 @@ test(TEST_TITLE, async () => {
     expect(currentFirst.instance).toBe(firstStatus.instance)
     const beforeKillJob = launchdJob(environment, reservation.unitName)
     if (beforeKillJob === 'not-loaded' || beforeKillJob === 'unknown') throw new Error('the kill target job unexpectedly unloaded')
+    expect(beforeKillJob.type).toBe('LaunchAgent')
+    expect(realpathSync(beforeKillJob.path), 'the kill target no longer names the run-owned plist').toBe(realpathSync(reservation.unitPath))
+    expect(beforeKillJob.environment.DSH_HOME).toBe(scene.installation.dshHome)
+    expect(beforeKillJob.environment.SPLIT_PROCESS_PROFILE).toBe('pi-tui')
+    expect(beforeKillJob.environment.SPLIT_PROCESS_DSH_ANCHOR).toBeTruthy()
     expect(beforeKillJob.pid).toBe(firstPid)
     expect(beforeKillJob.state).toBe('running')
+    // Final synchronous identity/uid re-read, with no awaited operation between
+    // this check and the one signal.
+    const finalKernel = currentDarwinKernelIdentity(firstPid!)
+    expect(finalKernel.birth).toBe(firstBirth)
+    expect(finalKernel.uid).toBe(reservation.uid)
     process.kill(firstPid!, 'SIGKILL')
 
     // launchd owns the recovery; no manual CLI start/restart/kickstart runs.
@@ -172,7 +184,7 @@ test(TEST_TITLE, async () => {
       'unit-state': 'not-found',
     }, 'the opted-in uninstall')
     expect(uninstalled.pid).toBeUndefined()
-    expect(regularFileMode(reservation.unitPath), 'the uninstall left the opted-in plist').toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect(existsSync(scene.scopeDir), 'the uninstall removed the private runtime scope').toBe(true)
     for (const [name, path] of Object.entries(logs)) {
@@ -201,7 +213,7 @@ test(TEST_TITLE, async () => {
       throw cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, 'the launchd autostart Scene cleanup failed')
     }
   }
-}, TEST_TIMEOUT_MS)
+})
 
 /** Wait for launchd's automatic recovery to a different authenticated instance. */
 async function waitForRestartedHost(

@@ -33,9 +33,10 @@ import {
   waitForManagedAuthentication,
 } from '../../../support/split-native-process-qualification.ts'
 import {
+  assertOwnedPlistCurrent,
+  assertPathAbsent,
   decodePlist,
   kernelBirth,
-  kernelState,
   launchdJob,
   launchdPrivateLogs,
   launchdServiceTarget,
@@ -49,13 +50,12 @@ import {
 } from './qualification.ts'
 
 const TEST_TITLE = 'runs Host tools with the real LaunchAgent startup PATH and honors inherit without rewriting the plist'
-const TEST_TIMEOUT_MS = 1_500_000
+const TEST_TIMEOUT_MS = 1_200_000
 
 test(TEST_TITLE, async () => {
   const scene = await createSplitProcessScene({ native: 'launchd', workload: 'host-default-environment' })
   let primary: unknown
   const launches: PublicDaemonLaunch[] = []
-  const terminalPids: Array<{ pid: number; birth: string; label: string }> = []
   try {
     const facts = scene.nativeWorkload
     expect(facts, 'the Scene did not record its PATH workload facts').toBeDefined()
@@ -72,6 +72,8 @@ test(TEST_TITLE, async () => {
     // ── the official default install has no test PATH ───────────────────────
     const install = await scene.runProfileDaemon('install')
     expect(install.exitCode, `the managed install failed: ${install.stderr}`).toBe(0)
+    const installedSnapshot = plistSnapshot(reservation.unitPath)
+    expect(installedSnapshot.mode, 'the generated launchd plist is not 0600').toBe(0o600)
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'installed-inactive',
       file: 'owned',
@@ -88,6 +90,7 @@ test(TEST_TITLE, async () => {
 
     // ── the run-owned managed environment becomes the real startup input ───
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
+    assertOwnedPlistCurrent(installedSnapshot)
     for (const [key, value] of Object.entries(facts!.managedEnvironment!)) {
       plutil(reservation.unitPath, ['-insert', `EnvironmentVariables.${key}`, '-string', value])
     }
@@ -124,7 +127,6 @@ test(TEST_TITLE, async () => {
     const managedPid = Number(managed.pid)
     expect(Number.isInteger(managedPid) && managedPid > 0, 'the managed start published no Host PID').toBe(true)
     const managedBirth = kernelBirth(managedPid)
-    terminalPids.push({ pid: managedPid, birth: managedBirth, label: 'the managed PATH Host' })
     await waitForManagedAuthentication(scene, 'the launchd PATH Host', managedPid)
     const loaded = launchdJob(environment, reservation.unitName)
     if (loaded === 'not-loaded' || loaded === 'unknown') throw new Error('the managed PATH job is not loaded')
@@ -189,7 +191,6 @@ test(TEST_TITLE, async () => {
     expect(restarted.instance).not.toBe(managed.instance)
     await waitForKernelTerminal(managedPid, managedBirth, 'the restarted managed PATH Host')
     const restartedBirth = kernelBirth(restartedPid)
-    terminalPids.push({ pid: restartedPid, birth: restartedBirth, label: 'the restarted PATH Host' })
     await waitForManagedAuthentication(scene, 'the restarted launchd PATH Host', restartedPid)
     expect(plistSnapshot(reservation.unitPath).bytes.equals(managedSnapshot.bytes),
       'the same-build restart changed the service definition').toBe(true)
@@ -214,6 +215,7 @@ test(TEST_TITLE, async () => {
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the pre-inherit managed stop')
     await waitForKernelTerminal(restartedPid, restartedBirth, 'the stopped pre-inherit PATH Host')
     await waitForLaunchdJob(environment, reservation.unitName, service => service === 'not-loaded', 'the pre-inherit job removal', 60_000)
+    assertOwnedPlistCurrent(managedSnapshot)
     plutil(reservation.unitPath, ['-insert', 'EnvironmentVariables.DSH_PI_TUI_HOST_PATH_MODE', '-string', 'inherit'])
     chmodSync(reservation.unitPath, 0o600)
     lintPlist(reservation.unitPath)
@@ -237,7 +239,6 @@ test(TEST_TITLE, async () => {
     }, 'the inherit cold start')
     const inheritedPid = Number(inherited.pid)
     const inheritedBirth = kernelBirth(inheritedPid)
-    terminalPids.push({ pid: inheritedPid, birth: inheritedBirth, label: 'the inherit PATH Host' })
     await waitForManagedAuthentication(scene, 'the inherit launchd PATH Host', inheritedPid)
     const inheritedJob = launchdJob(environment, reservation.unitName)
     if (inheritedJob === 'not-loaded' || inheritedJob === 'unknown') throw new Error('the inherit PATH job is not loaded')
@@ -266,11 +267,8 @@ test(TEST_TITLE, async () => {
       'unit-state': 'not-found',
     }, 'the closing PATH uninstall')
     expect(uninstalled.pid).toBeUndefined()
-    expect(regularFileMode(reservation.unitPath), 'the closing uninstall did not remove the plist').toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
-    for (const generation of terminalPids) {
-      expect(kernelState(generation.pid, generation.birth), `${generation.label} is not terminal`).not.toBe('alive')
-    }
     for (const [, path] of Object.entries(launchdPrivateLogs(scene.scopeDir))) {
       expect(regularFileMode(path), 'the closing uninstall removed a retained launchd log').toBe(0o600)
     }

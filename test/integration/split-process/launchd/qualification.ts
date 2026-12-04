@@ -14,7 +14,8 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { chmodSync, lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -122,13 +123,69 @@ export function decodePlist(plistPath: string): Record<string, any> {
   return parsed as Record<string, any>
 }
 
-/** One exact plist byte/mode snapshot. */
-export function plistSnapshot(plistPath: string): { text: string; bytes: Buffer; mode: number } {
-  return {
-    text: readFileSync(plistPath, 'utf8'),
-    bytes: readFileSync(plistPath),
-    mode: statSync(plistPath).mode & 0o7777,
+/** One exact owned-plist byte/mode/identity snapshot. */
+export interface PlistSnapshot {
+  readonly path: string
+  readonly text: string
+  readonly bytes: Buffer
+  readonly mode: number
+  readonly device: string
+  readonly inode: string
+  readonly uid: number
+  readonly sha256: string
+}
+
+/**
+ * Snapshot one real LaunchAgent plist: regular, non-symlink, current-user.
+ * The identity fields are the ones the accepted §3.4 edit boundary re-proves
+ * immediately before every direct test mutation.
+ */
+export function plistSnapshot(plistPath: string): PlistSnapshot {
+  const info = lstatSync(plistPath)
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new Error(`${plistPath}: the run-owned plist is not a regular non-symlink file`)
   }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  if (typeof uid === 'number' && info.uid !== uid) {
+    throw new Error(`${plistPath}: the run-owned plist is not owned by the current uid`)
+  }
+  const bytes = readFileSync(plistPath)
+  return {
+    path: plistPath,
+    text: bytes.toString('utf8'),
+    bytes,
+    mode: info.mode & 0o7777,
+    device: String(info.dev),
+    inode: String(info.ino),
+    uid: info.uid,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }
+}
+
+/**
+ * Re-prove the exact owned file captured by `snapshot` immediately before a
+ * synchronous edit/restore batch. A replaced, rewritten, retagged or chmodded
+ * file is refused instead of being mutated.
+ */
+export function assertOwnedPlistCurrent(snapshot: PlistSnapshot): void {
+  const current = plistSnapshot(snapshot.path)
+  if (current.device !== snapshot.device
+    || current.inode !== snapshot.inode
+    || current.sha256 !== snapshot.sha256
+    || current.mode !== snapshot.mode) {
+    throw new Error(`${snapshot.path}: the run-owned plist changed before the mutation`)
+  }
+}
+
+/** A real absence proof: ENOENT only; any other entry is a failure. */
+export function assertPathAbsent(path: string): void {
+  try {
+    lstatSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  throw new Error(`${path}: expected the path to be absent`)
 }
 
 /** Write run-owned plist content with the product's fixed 0600 mode. */
@@ -181,12 +238,17 @@ export function appendPlistComment(plistPath: string, comment: string): void {
   writePlist(plistPath, `${text.slice(0, at)}<!-- ${comment} -->\n${text.slice(at)}`)
 }
 
-/** The Darwin kernel birth (serialized exactly like the native receipts). */
-export function kernelBirth(pid: number): string {
+/** The current exact Darwin kernel identity and real uid of one live PID. */
+export function currentDarwinKernelIdentity(pid: number): { birth: string; uid: number } {
   const observation = readKernelProcess(pid)
   if (observation.kind !== 'alive') throw new Error(`PID ${String(pid)} is not a live kernel process`)
   if (observation.identity.platform !== 'darwin') throw new Error(`PID ${String(pid)} is not a Darwin kernel identity`)
-  return serializeKernelIdentity(observation.identity)
+  return { birth: serializeKernelIdentity(observation.identity), uid: observation.identity.uid }
+}
+
+/** The Darwin kernel birth (serialized exactly like the native receipts). */
+export function kernelBirth(pid: number): string {
+  return currentDarwinKernelIdentity(pid).birth
 }
 
 /** Whether the exact captured kernel process is still alive. */

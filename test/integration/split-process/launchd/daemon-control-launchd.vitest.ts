@@ -32,6 +32,8 @@ import {
 } from '../../../support/split-native-process-qualification.ts'
 import {
   appendPlistComment,
+  assertOwnedPlistCurrent,
+  assertPathAbsent,
   bootoutLaunchdJob,
   bootstrapLaunchdJob,
   decodePlist,
@@ -50,7 +52,6 @@ import {
 } from './qualification.ts'
 
 const TEST_TITLE = 'rejects a foreign LaunchAgent source and a failed native start, then runs the edited idle definition unchanged'
-const TEST_TIMEOUT_MS = 1_200_000
 
 test(TEST_TITLE, async () => {
   const scene = await createSplitProcessScene({ native: 'launchd' })
@@ -84,17 +85,12 @@ test(TEST_TITLE, async () => {
     writePlist(alternatePath, renderForeignPlist(reservation.unitName, ownEnvironment))
     lintPlist(alternatePath)
     let alternateLoaded = false
+    let foreignFailure: unknown
     try {
       const bootstrapped = bootstrapLaunchdJob(environment, alternatePath)
       expect(bootstrapped.status, `bootstrapping the alternate source failed: ${bootstrapped.stderr}`).toBe(0)
       alternateLoaded = true
-      const loadedAlternate = launchdJob(environment, reservation.unitName)
-      if (loadedAlternate === 'not-loaded' || loadedAlternate === 'unknown') {
-        throw new Error(`the alternate same-label job is not loaded (${loadedAlternate})`)
-      }
-      expect(realpathSync(loadedAlternate.path)).toBe(realpathSync(alternatePath))
-      expect(loadedAlternate.pid, 'the alternate PID-less stimulus started a process').toBeUndefined()
-      expect(loadedAlternate.state).toBe('not running')
+      requireCaseAlternateJob(launchdJob(environment, reservation.unitName), alternatePath, ownEnvironment, 'the initial alternate source')
 
       const refused = await scene.runProfileDaemon('status', { expectExitFailure: true })
       expect(refused.exitCode, 'a foreign loaded source must be refused with exit 3').toBe(3)
@@ -106,23 +102,36 @@ test(TEST_TITLE, async () => {
       expect(plistSnapshot(reservation.unitPath).bytes.equals(ownSnapshot.bytes),
         'the foreign refusal rewrote the run-owned plist').toBe(true)
       expect(regularFileMode(reservation.unitPath)).toBe(0o600)
-      const stillAlternate = launchdJob(environment, reservation.unitName)
-      if (stillAlternate === 'not-loaded' || stillAlternate === 'unknown') {
-        throw new Error('the foreign stimulus disappeared during the read-only refusal')
-      }
-      expect(realpathSync(stillAlternate.path)).toBe(realpathSync(alternatePath))
-      expect(stillAlternate.pid).toBeUndefined()
+      requireCaseAlternateJob(launchdJob(environment, reservation.unitName), alternatePath, ownEnvironment, 'the foreign stimulus after the read-only refusal')
       expect((await scene.verifyManagedService()).observation).toMatchObject({
         state: 'unverifiable',
         file: 'owned',
         mainPid: null,
         authenticatedHostReady: false,
       })
-      expect((await scene.publicScopeState()).hosts, 'the foreign refusal started a Host').toEqual([])
+      const refusedScope = await scene.publicScopeState()
+      expect(refusedScope.hosts, 'the foreign refusal started a Host').toEqual([])
+      expect(refusedScope.registry, 'the foreign refusal published a Host registry').toBe('absent')
+      expect(refusedScope.launch, 'the foreign refusal published Host launch material').toBe('absent')
+
+      // Success path: restore this case's own stimulus before normal owner work.
+      restoreForeignStimulus(environment, reservation.unitName, alternatePath, ownEnvironment)
+      alternateLoaded = false
+    } catch (error) {
+      foreignFailure = error
+      throw error
     } finally {
       if (alternateLoaded) {
-        restoreForeignStimulus(environment, reservation.unitName, alternatePath)
-        alternateLoaded = false
+        try {
+          restoreForeignStimulus(environment, reservation.unitName, alternatePath, ownEnvironment)
+          alternateLoaded = false
+        } catch (restoreError) {
+          if (foreignFailure !== undefined) {
+            throw new AggregateError([foreignFailure, restoreError],
+              'the foreign stimulus case failed and its restoration also failed')
+          }
+          throw restoreError
+        }
       }
     }
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
@@ -134,6 +143,7 @@ test(TEST_TITLE, async () => {
     })
 
     // ── the native launch failure: a valid plist without a program ─────────
+    assertOwnedPlistCurrent(ownSnapshot)
     plutil(reservation.unitPath, ['-remove', 'ProgramArguments'])
     const brokenDecoded = decodePlist(reservation.unitPath)
     expect(brokenDecoded.ProgramArguments, 'the removed ProgramArguments came back').toBeUndefined()
@@ -165,11 +175,19 @@ test(TEST_TITLE, async () => {
       'the failed start "repaired" the broken user input').toBe(true)
     expect(regularFileMode(reservation.unitPath)).toBe(0o600)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
-    expect((await scene.publicScopeState()).hosts, 'the failed managed start left a detached fallback Host').toEqual([])
+    const failedScope = await scene.publicScopeState()
+    expect(failedScope.hosts, 'the failed managed start left a detached fallback Host').toEqual([])
+    expect(failedScope.registry, 'the failed managed start published a Host registry').toBe('absent')
+    expect(failedScope.launch, 'the failed managed start published Host launch material').toBe('absent')
 
-    // Restore the OWN bytes only after the real job is genuinely not loaded.
+    // Restore the OWN bytes only after the real job is genuinely not loaded and
+    // the exact broken input is still the file this case observed.
+    assertOwnedPlistCurrent(brokenSnapshot)
     writePlist(reservation.unitPath, ownSnapshot.text, ownSnapshot.mode)
     lintPlist(reservation.unitPath)
+    const restoredSnapshot = plistSnapshot(reservation.unitPath)
+    expect(restoredSnapshot.bytes.equals(ownSnapshot.bytes),
+      'the restored own plist bytes do not match the installed definition').toBe(true)
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'installed-inactive',
       mainPid: null,
@@ -190,7 +208,8 @@ test(TEST_TITLE, async () => {
     await waitForKernelTerminal(recoveredPid, recoveredBirth, 'the recovered Host after stop')
     await waitForLaunchdJob(environment, reservation.unitName,
       service => service === 'not-loaded', 'the recovered job removal', 60_000)
-    expect(plistSnapshot(reservation.unitPath).bytes.equals(ownSnapshot.bytes),
+    const idleSnapshot = plistSnapshot(reservation.unitPath)
+    expect(idleSnapshot.bytes.equals(ownSnapshot.bytes),
       'the recovered start/stop rewrote the own default plist').toBe(true)
 
     // ── PID-less loaded default, then a legal current on-disk edit ─────────
@@ -216,6 +235,7 @@ test(TEST_TITLE, async () => {
     writeFileSync(customStdout, '', { mode: 0o600 })
     writeFileSync(customStderr, '', { mode: 0o600 })
     const nonce = `launchd-edit-${reservation.scopeId.slice(0, 8)}`
+    assertOwnedPlistCurrent(idleSnapshot)
     plutil(reservation.unitPath, ['-insert', 'EnvironmentVariables.PI_TUI_TEST_LAUNCHD_EDIT', '-string', nonce])
     plutil(reservation.unitPath, ['-replace', 'RunAtLoad', '-bool', 'YES'])
     plutil(reservation.unitPath, ['-insert', 'X-DshPiTuiProfileIdentity', '-string', 'a'.repeat(64)])
@@ -237,6 +257,12 @@ test(TEST_TITLE, async () => {
     // The installed entry/anchors and the user policy stay untouched.
     expect(edited.ProgramArguments, 'the user edit changed the installed launch program').toEqual(ownDecoded.ProgramArguments)
     expect(edited.Label).toBe(reservation.unitName)
+    expect((await scene.verifyManagedService()).observation).toMatchObject({
+      state: 'installed-inactive',
+      file: 'owned',
+      ownerVerified: true,
+      mainPid: null,
+    })
 
     // `daemon install` reuses the existing definition byte-for-byte and does
     // not start the loaded idle job.
@@ -268,8 +294,10 @@ test(TEST_TITLE, async () => {
     const customReady = `dsh-pi-tui host: ready (profile=pi-tui, pid=${String(customPid)})`
     await waitForFileText(customStdout, customReady, 'the custom launchd stdout sink')
     // The default private sink must NOT receive the re-launched job's output.
+    // It exists from the earlier real managed start, so read it directly; an
+    // unreadable/error surface is a failure, never an empty success.
     const defaultSinks = launchdPrivateLogs(scene.scopeDir)
-    expect(readTextOrEmpty(defaultSinks.stdout)).not.toContain(customReady)
+    expect(readFileSync(defaultSinks.stdout, 'utf8')).not.toContain(customReady)
     expect(plistSnapshot(reservation.unitPath).bytes.equals(editedSnapshot.bytes),
       'the start rewrote the user-edited plist').toBe(true)
     expect(plistSnapshot(reservation.unitPath).mode).toBe(editedSnapshot.mode)
@@ -289,8 +317,8 @@ test(TEST_TITLE, async () => {
       'unit-state': 'not-found',
     }, 'the edited-definition uninstall')
     expect(uninstalled.pid).toBeUndefined()
-    expect(regularFileMode(reservation.unitPath), 'the uninstall left the plist').toBeUndefined()
-    expect(readTextOrEmpty(customStdout), 'the custom stdout sink history was removed').toContain(customReady)
+    assertPathAbsent(reservation.unitPath)
+    expect(readFileSync(customStdout, 'utf8'), 'the custom stdout sink history was removed').toContain(customReady)
     expect(regularFileMode(customStdout), 'the custom stdout sink lost its 0600 mode').toBe(0o600)
     expect(regularFileMode(customStderr), 'the custom stderr sink was removed or changed mode').toBe(0o600)
     expect((await scene.verifyManagedService()).observation).toMatchObject({
@@ -316,27 +344,51 @@ test(TEST_TITLE, async () => {
       throw cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, 'the launchd control Scene cleanup failed')
     }
   }
-}, TEST_TIMEOUT_MS)
+})
+
+type LoadedLaunchdJob = Exclude<ReturnType<typeof launchdJob>, 'not-loaded' | 'unknown'>
 
 /**
- * Remove only the case-created alternate job after re-proving that exact
- * source, label, anchors and a PID-less not-running state. Any unknown or
+ * Require the exact case-created alternate source: the queried label, a
+ * LaunchAgent, this private plist path, the same three profile anchors, and a
+ * PID-less not-running job. Anything else is preserved for the operator.
+ */
+function requireCaseAlternateJob(
+  service: ReturnType<typeof launchdJob>,
+  alternatePath: string,
+  anchors: Record<string, string>,
+  label: string,
+): LoadedLaunchdJob {
+  if (service === 'not-loaded' || service === 'unknown') {
+    throw new Error(`${label}: the alternate same-label job is not loaded (${service})`)
+  }
+  expect(service.type, `${label}: the alternate job is not a LaunchAgent`).toBe('LaunchAgent')
+  expect(realpathSync(service.path), `${label}: the alternate job source changed`).toBe(realpathSync(alternatePath))
+  expect(service.pid, `${label}: the alternate PID-less stimulus started a process`).toBeUndefined()
+  expect(service.state, `${label}: the alternate stimulus is running/changing`).toBe('not running')
+  for (const key of ['DSH_HOME', 'SPLIT_PROCESS_DSH_ANCHOR', 'SPLIT_PROCESS_PROFILE'] as const) {
+    expect(service.environment[key], `${label}: the alternate job lost the ${key} anchor`).toBe(anchors[key])
+  }
+  return service
+}
+
+/**
+ * Remove only the case-created alternate job after re-proving the exact
+ * source, label, anchors and PID-less not-running state. Any unknown or
  * changed state is preserved for the operator; it is never guessed.
  */
 function restoreForeignStimulus(
   environment: { uid: number; accountHome: string },
   label: string,
   alternatePath: string,
+  anchors: Record<string, string>,
 ): void {
   const service = launchdJob(environment, label)
-  if (service === 'not-loaded') return
-  if (service === 'unknown') throw new Error('the alternate stimulus state is unknown; preserving it for the operator')
-  if (realpathSync(service.path) !== realpathSync(alternatePath)) {
-    throw new Error('the alternate stimulus source changed; preserving the loaded job for the operator')
+  if (service === 'not-loaded') {
+    // print exit 113 is already the confirmed absence; nothing to boot out.
+    return
   }
-  if (service.pid !== undefined || service.state !== 'not running') {
-    throw new Error('the alternate stimulus is running/changing; preserving it for the operator')
-  }
+  requireCaseAlternateJob(service, alternatePath, anchors, 'the alternate stimulus restore')
   const booted = bootoutLaunchdJob(environment, label)
   if (booted.status !== 0 && booted.status !== 3) {
     throw new Error(`the alternate stimulus bootout failed (${String(booted.status)})`)

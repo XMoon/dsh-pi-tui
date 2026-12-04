@@ -19,7 +19,7 @@
  * the complete Session business.
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
@@ -31,6 +31,8 @@ import {
   waitForManagedAuthentication,
 } from '../../../support/split-native-process-qualification.ts'
 import {
+  assertPathAbsent,
+  decodePlist,
   kernelBirth,
   launchdJob,
   launchdLogSection,
@@ -43,7 +45,6 @@ import {
 } from './qualification.ts'
 
 const TEST_TITLE = 'starts an installed LaunchAgent through the public daemon entry and preserves Host lifetime'
-const TEST_TIMEOUT_MS = 1_500_000
 const EXISTING_DEFINITION_NOTE = 'existing definition preserved; --autostart applies only to a new installation'
 
 test(TEST_TITLE, async () => {
@@ -75,8 +76,9 @@ test(TEST_TITLE, async () => {
     })
     const defaultSnapshot = plistSnapshot(reservation.unitPath)
     expect(defaultSnapshot.mode, 'the default plist is not 0600').toBe(0o600)
-    expect(defaultSnapshot.text).toMatch(/<key>RunAtLoad<\/key>\n  <false\/>/u)
-    expect(defaultSnapshot.text).toMatch(/<key>KeepAlive<\/key>\n  <false\/>/u)
+    const defaultDecoded = decodePlist(reservation.unitPath)
+    expect(defaultDecoded.RunAtLoad, 'the default plist does not stay unloaded at login').toBe(false)
+    expect(defaultDecoded.KeepAlive, 'the default plist does not stay without crash restart').toBe(false)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
 
     // ── the legal existing-definition autostart reuse changes nothing ───────
@@ -136,15 +138,9 @@ test(TEST_TITLE, async () => {
     expect(loaded.environment.DSH_HOME).toBe(scene.installation.dshHome)
     expect(loaded.environment.SPLIT_PROCESS_PROFILE).toBe('pi-tui')
     expect(loaded.environment.SPLIT_PROCESS_DSH_ANCHOR).toBeTruthy()
-    expect(loaded.path === reservation.unitPath || loaded.path.endsWith(`/${reservation.unitName}.plist`)).toBe(true)
+    expect(realpathSync(loaded.path), 'the loaded job source is not this run plist').toBe(realpathSync(reservation.unitPath))
 
-    // ── a second warm Client shares the same single Host ────────────────────
-    const warm = await scene.startPublicDaemon({ label: 'managed-warm', backend: 'daemon' })
-    launches.push(warm)
-    expect(warm.ready, 'the warm public Client never reached a usable surface').toBe(true)
-    expect(warm.host!.pid, 'the warm Client started or attached to another Host').toBe(coldHost.pid)
-    expect(warm.host!.instanceId).toBe(coldHost.instanceId)
-
+    // ── the first Client exits; the same Host survives ──────────────────────
     await cold.submit('/exit')
     expect((await cold.waitForExit(120_000)).code, 'the first managed Client did not exit 0').toBe(0)
     await cold.close()
@@ -156,6 +152,14 @@ test(TEST_TITLE, async () => {
       compatibility: 'compatible',
     }, 'the status after the first Client exit')
     expect(Number(afterFirst.pid)).toBe(coldHost.pid)
+    expect(afterFirst.instance).toBe(coldStatus.instance)
+
+    // ── the second warm Client attaches to the same surviving Host ──────────
+    const warm = await scene.startPublicDaemon({ label: 'managed-warm', backend: 'daemon' })
+    launches.push(warm)
+    expect(warm.ready, 'the warm public Client never reached a usable surface').toBe(true)
+    expect(warm.host!.pid, 'the warm Client started or attached to another Host').toBe(coldHost.pid)
+    expect(warm.host!.instanceId).toBe(coldHost.instanceId)
     await warm.submit('/exit')
     expect((await warm.waitForExit(120_000)).code, 'the second managed Client did not exit 0').toBe(0)
     await warm.close()
@@ -241,14 +245,20 @@ test(TEST_TITLE, async () => {
     }, 'the active managed uninstall')
     expect(uninstalled.pid).toBeUndefined()
     await waitForKernelTerminal(recoveredPid, recoveredBirth, 'the actively uninstalled managed Host')
-    expect(regularFileMode(reservation.unitPath), 'the active uninstall left the plist').toBeUndefined()
+    assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     for (const [name, path] of Object.entries(logs)) {
       expect(regularFileMode(path), `uninstall removed the retained launchd ${name} log`).toBe(0o600)
     }
+    const retainedReady = `dsh-pi-tui host: ready (profile=pi-tui, pid=${String(recoveredPid)})`
+    await waitForFileText(logs.stdout, retainedReady, 'the recovered launchd stdout ready history')
+    await waitForFileText(logs.stdout, 'dsh-pi-tui host: stopped', 'the retained launchd stdout stopped history')
     const history = await scene.runProfileDaemon('logs')
     expect(history.exitCode, 'daemon logs is no longer readable after uninstall').toBe(0)
-    expect(launchdLogSection(history.stdout, 'launchd stdout'), 'the retained launchd stdout history is gone').toBeDefined()
+    const retainedSection = launchdLogSection(history.stdout, 'launchd stdout')
+    expect(retainedSection, 'the retained launchd stdout history is gone').toBeDefined()
+    expect(retainedSection, 'the retained stdout section lost the recovered Host ready history').toContain(retainedReady)
+    expect(retainedSection, 'the retained stdout section lost the real Host stopped history').toContain('dsh-pi-tui host: stopped')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'removed',
       file: 'absent',
@@ -280,7 +290,7 @@ test(TEST_TITLE, async () => {
       throw cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, 'the launchd managed lifecycle Scene cleanup failed')
     }
   }
-}, TEST_TIMEOUT_MS)
+})
 
 /** Bounded file-text observation; the ready line is the real Host's own output. */
 async function waitForFileText(path: string, needle: string, label: string, timeoutMs = 60_000): Promise<string> {
