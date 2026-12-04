@@ -8234,6 +8234,12 @@ test('Rename on a cold target shows the Open-required notice and never opens a f
   h.dispose()
 })
 
+// The decisive roster-missing/Search-result fallback proof is the real packed
+// split-process case in test/integration/split-process/business/session-workspace.vitest.ts.
+// The real read owner normally carries the selected Search target in `rows`;
+// this headless case keeps that accepted roster row and covers the same
+// Search-result Actions/editor/Save path without claiming to reproduce the
+// packed fallback by itself.
 test('F3 Rename from a typed Search result keeps the result row title/format and saves it', async () => {
   const calls: Array<{ readonly title: string; readonly target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget }> = []
   const h = harness({
