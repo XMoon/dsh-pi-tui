@@ -148,6 +148,7 @@ export type ProcessHostScenario =
   | 'acp-interaction' | 'acp-question'
   | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
   | 'acp-scoped-mcp-b1'
+  | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read' | 'backend-stale-event'
 
@@ -257,6 +258,12 @@ export interface StartProcessHostOptions {
   acpMutationBarrier?: true
   /** Opt-in only: allow one ACP stale-endpoint SIGKILL without the LLM long-turn workload. */
   acpCrash?: true
+  /**
+   * Opt-in only: the one existing root Session whose official live registries
+   * the `acp-projection` second generation watches. The Supervisor validates
+   * the id and confirms it is a real Session of this private profile.
+   */
+  watchSessionId?: string
   /**
    * The ordinary Host whose real exit UI may stop it. This is one fixed
    * admission bit, never a Scene mode: it only allows the UI-stop observer and
@@ -2257,6 +2264,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
       ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
       ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
+      ...(options.watchSessionId === undefined ? {} : { watchSessionId: options.watchSessionId }),
       ...(options.daemonUiControl === undefined ? {} : { daemonUiControl: options.daemonUiControl }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
