@@ -413,4 +413,66 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   assert.equal(afterReconnectEvents.filter(event => event.type === 'session/title').length,
     currentTitles.filter(event => event.type === 'session/title').length,
   'the reconnect-stale intent appends no title event')
+
+  // Controlled production-graph post-dispatch failures. The real Client
+  // binding/retain lifecycle is used; only the exact Host result or release
+  // seam is substituted, so the selected action owner/adapter/read-owner path
+  // is the production one.
+  const liveBinding = client.sessions.binding(currentSessionId)
+  assert.ok(liveBinding, 'the current binding remains after reconnect recovery')
+  const originalRename = liveBinding.session.rename
+  liveBinding.session.rename = (async () => ({ ok: false, error: { code: 'gateway/cancelled' } })) as unknown as typeof liveBinding.session.rename
+  try {
+    const unknownAdmission = presentation.requests[0]!.onRenameAdmission!(
+      { sessionId: String(currentSessionId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+    )
+    assert.equal(unknownAdmission.kind, 'editable', JSON.stringify(unknownAdmission))
+    if (unknownAdmission.kind !== 'editable') assert.fail('post-dispatch admission')
+    assert.deepEqual(await presentation.requests[0]!.onRenameSession!(unknownAdmission.intent, 'unknown write'),
+      { kind: 'indeterminate', notice: 'Rename outcome unknown — do not retry automatically' })
+  } finally {
+    liveBinding.session.rename = originalRename
+  }
+  await host.ctx.sessions.flush(currentSession)
+  const afterUnknown = await persistence.open(currentSessionId as never, 'read')
+  let afterUnknownEvents: readonly { type: string; data?: unknown }[] = []
+  try { afterUnknownEvents = (await afterUnknown.read()).events } finally { await afterUnknown.close() }
+  assert.equal(afterUnknownEvents.filter(event => event.type === 'session/title').length,
+    currentTitles.filter(event => event.type === 'session/title').length,
+  'the post-dispatch unknown does not append a durable title')
+
+  const originalRetain = client.sessions.retain.bind(client.sessions)
+  let injectCleanupFailure = false
+  client.sessions.retain = ((target, retainOptions) => {
+    const reference = originalRetain(target, retainOptions)
+    if (!injectCleanupFailure) return reference
+    const originalRelease = reference.release.bind(reference)
+    ;(reference as { release: () => void }).release = () => {
+      originalRelease()
+      throw new Error('controlled reference release failure')
+    }
+    return reference
+  }) as typeof client.sessions.retain
+  try {
+    injectCleanupFailure = true
+    const cleanupAdmission = presentation.requests[0]!.onRenameAdmission!(
+      { sessionId: String(currentSessionId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+    )
+    assert.equal(cleanupAdmission.kind, 'editable', JSON.stringify(cleanupAdmission))
+    if (cleanupAdmission.kind !== 'editable') assert.fail('cleanup admission')
+    const cleanupOutcome = await presentation.requests[0]!.onRenameSession!(cleanupAdmission.intent, 'cleanup committed')
+    assert.equal(cleanupOutcome.kind, 'committed-with-cleanup-issue')
+    assert.equal((cleanupOutcome as { readonly title?: string }).title, 'cleanup committed')
+  } finally {
+    client.sessions.retain = originalRetain
+  }
+  await host.ctx.sessions.flush(currentSession)
+  const afterCleanup = await persistence.open(currentSessionId as never, 'read')
+  let afterCleanupEvents: readonly { type: string; data?: unknown }[] = []
+  try { afterCleanupEvents = (await afterCleanup.read()).events } finally { await afterCleanup.close() }
+  assert.equal(afterCleanupEvents.filter(event => event.type === 'session/title').length,
+    currentTitles.filter(event => event.type === 'session/title').length + 1,
+  'the cleanup-issue result keeps its real committed title exactly once')
+  assert.equal(client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount,
+    currentReferencesBefore, 'the cleanup failure still released the operation reference once')
 })
