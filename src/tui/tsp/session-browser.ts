@@ -213,6 +213,12 @@ interface SessionBrowserPanel {
    *  page is not retired by the revision check; the arriving snapshot re-derives
    *  the menu from the real accepted order. */
   folderMenuRefreshPending: boolean
+  /** SB-5: the official Move write is ACKed but its follow has not landed. The
+   *  menu is not busy (Back/Close is legal); a second Move waits until the real
+   *  observation presents the order. `abandonFolderFollow` ends that wait when
+   *  the page retires, without touching the settled write. */
+  folderFollowPending: boolean
+  abandonFolderFollow: (() => void) | undefined
   readonly expandedWorkspaces: Map<string, boolean>
   readonly historyLimits: Map<string, number>}
 
@@ -571,6 +577,13 @@ function footerActions(panel: SessionBrowserPanel): FooterAction[] {
   // The Rename editor paints no footer: its Save/Cancel are the field's own
   // attached buttons (see `renameLayer`).
   if (panel.page === 'actions' || panel.page === 'view') {
+    // A Folder write in flight owns the page until its official settlement:
+    // Back is withheld (it could not work) and only the working label paints.
+    // A follow-only wait (the Move ACK already landed) is NOT busy: Back stays.
+    const folderPage = panel.page === 'actions' ? panel.actionsPage : undefined
+    if (folderPage !== undefined && folderPage.target.folderWorkspaceId !== undefined && folderPage.busy) {
+      return [{ base: 'back', id: actionId(panel, 'back'), label: actionPendingLabel(folderPage) }]
+    }
     return [
       { base: 'back', id: actionId(panel, 'back'), label: footerLabel(panel, 'back') },
       { base: 'select', id: actionId(panel, 'select'), label: footerLabel(panel, 'select'), primary: true },
@@ -881,11 +894,14 @@ function capturedMenuTargetGone(panel: SessionBrowserPanel): boolean {
   return false
 }
 
-/** Whether a Folder menu still belongs to the SAME accepted root view. An
- *  unrelated Activity/Inspector/title repaint never advances that revision. */
+/** Whether a Folder menu still addresses a registered Folder of the CURRENT
+ *  accepted ready view. The root revision is deliberately NOT compared: an
+ *  unrelated Session archive/pin or another Folder's upsert bumps it without
+ *  invalidating this target. A late event from a retired page visit is refused
+ *  by the presenter's page/revision action token instead. */
 function folderMenuViewCurrent(panel: SessionBrowserPanel, page: ActionsPage): boolean {
   const workspace = panel.snapshot.workspace
-  if (workspace === undefined || !workspace.baselineProven || workspace.revision !== page.target.viewRevision) return false
+  if (workspace === undefined || !workspace.baselineProven) return false
   return page.target.folderWorkspaceId !== undefined && folderTargetVisible(panel, page.target.folderWorkspaceId)
 }
 
@@ -995,12 +1011,12 @@ function normalize(panel: SessionBrowserPanel): void {
   if (panel.page === 'rename' && !panel.renameSubmitting) {
     const target = panel.actionsPage?.target
     const revision = panel.snapshot.workspace?.revision ?? 0
-    // A Folder editor survives on its Folder target; a Session editor needs its
-    // accepted row and the same revision it opened under.
+    // A Folder editor survives on its Folder target (the root revision is not
+    // its business authority: an unrelated archive/pin must not drop the edit);
+    // a Session editor needs its accepted row and the same revision it opened
+    // under.
     const survives = target?.folderWorkspaceId !== undefined
       ? folderTargetVisible(panel, target.folderWorkspaceId)
-        && (panel.snapshot.workspace === undefined || !panel.snapshot.workspace.baselineProven
-          || revision === target.viewRevision)
       : target?.sessionId !== undefined
         && visibleRows(panel).some(row => row.id === target.sessionId)
         && (panel.snapshot.workspace === undefined || !panel.snapshot.workspace.baselineProven
@@ -1812,6 +1828,8 @@ export class TspSessionBrowser {
       confirmPage: undefined,
       folderConfirmPage: undefined,
       folderMenuRefreshPending: false,
+      folderFollowPending: false,
+      abandonFolderFollow: undefined,
       query: '',
       cursor: 0,
       queryEdited: false,
@@ -1865,6 +1883,9 @@ export class TspSessionBrowser {
     panel.snapshot = EMPTY_SNAPSHOT
     panel.query = ''
     panel.selected = undefined
+    // A follow-only Move wait belongs to this panel: releasing it ends the
+    // wait (the dispatched official write stays as ACKed).
+    this.abandonFolderFollow(panel)
     panel.actionsPage = undefined
     panel.viewPage = undefined
     panel.confirmPage = undefined
@@ -1971,9 +1992,12 @@ export class TspSessionBrowser {
   }
 
   private closeMenuPage(panel: SessionBrowserPanel): void {
-    // A running operation owns the page until its real settlement; Back/Esc
-    // must not clear the page and reopen the same write entry.
+    // A running official mutation owns the page until its real settlement;
+    // Back/Esc must not clear the page and reopen the same write entry. A
+    // follow-only wait (the Move ACK already proved the write) is not a
+    // mutation: leaving simply ends the wait.
     if (panel.actionsPage?.busy === true) return
+    this.abandonFolderFollow(panel)
     panel.page = 'browse'
     panel.actionsPage = undefined
     panel.viewPage = undefined
@@ -1982,6 +2006,14 @@ export class TspSessionBrowser {
     panel.zone = 'list'
     panel.footerFocus = 'close'
     this.change(panel)
+  }
+
+  /** End a pending follow-only wait when its Folder page retires. The
+   *  dispatched official write stays exactly as ACKed. */
+  private abandonFolderFollow(panel: SessionBrowserPanel): void {
+    panel.abandonFolderFollow?.()
+    panel.abandonFolderFollow = undefined
+    panel.folderFollowPending = false
   }
 
   /** Open the same-layer raw title editor for the exact Actions target. */
@@ -2142,7 +2174,7 @@ export class TspSessionBrowser {
     }
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = run(folderTargetOf(target), rawTitle)
+      pending = run(folderTargetOf(target), rawTitle, liveSeat)
     } catch (error) {
       panel.renameSubmitting = false
       this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
@@ -2220,6 +2252,7 @@ export class TspSessionBrowser {
   /** Finish an Actions-page operation: return to Browse and report the ONE
    *  operation result. The page state is committed BEFORE any notice sink. */
   private finishMenuPage(panel: SessionBrowserPanel, notice: string | undefined, kind: 'info' | 'error' = 'info'): void {
+    this.abandonFolderFollow(panel)
     panel.page = 'browse'
     panel.actionsPage = undefined
     panel.folderMenuRefreshPending = false
@@ -2557,9 +2590,11 @@ export class TspSessionBrowser {
     confirm.busy = true
     confirm.index = 1
     this.change(panel)
+    const liveSeat = (): boolean => this.current() === panel && panel.page === 'confirm'
+      && panel.folderConfirmPage === confirm && folderConfirmTargetPainted(panel, confirm) && this.canInteract()
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = run({ workspaceId: confirm.workspaceId, viewRevision: confirm.viewRevision })
+      pending = run({ workspaceId: confirm.workspaceId, viewRevision: confirm.viewRevision }, liveSeat)
     } catch (error) {
       this.failFolderConfirm(panel, confirm, error)
       return
@@ -2589,15 +2624,16 @@ export class TspSessionBrowser {
   }
 
   /** ONE registry-order move. `select`/`activate` only highlight; the shared
-   *  owner derives the anchor from the SAME captured revision. Success keeps
-   *  this menu and re-derives the legal directions from the real accepted
-   *  order; a follow that lands after the ACK keeps the page busy until the
-   *  real observation presents it (or loses the target/proof). */
+   *  owner derives the anchor from the SAME captured order and refuses the
+   *  move if an external reorder already changed the neighbour relation. A
+   *  settled ACK keeps this menu; while its follow has not landed the page is
+   *  NOT busy (Back/Close is legal) and a second Move waits. */
   private runFolderMove(panel: SessionBrowserPanel, page: ActionsPage, direction: WorkspaceMoveDirection): void {
     const target = page.target
     const run = panel.request.onMoveWorkspace
-    if (page.busy || target.folderWorkspaceId === undefined || run === undefined) return
+    if (page.busy || panel.folderFollowPending || target.folderWorkspaceId === undefined || run === undefined) return
     if (!folderMoveOffered(panel, target, direction)) return
+    const expectedAnchor = panel.request.workspaceMoveAnchor?.(folderTargetOf(target), direction)
     page.busy = true
     page.pending = direction === 'up' ? 'move-up' : 'move-down'
     this.change(panel)
@@ -2614,7 +2650,7 @@ export class TspSessionBrowser {
     }
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = run(folderTargetOf(target), direction, liveSeat)
+      pending = run({ ...folderTargetOf(target), expectedAnchor: { beforeWorkspaceId: expectedAnchor?.beforeWorkspaceId } }, direction, liveSeat)
     } catch (error) {
       this.failFolderMenuPage(panel, page, error)
       return
@@ -2628,6 +2664,7 @@ export class TspSessionBrowser {
   private settleFolderMove(panel: SessionBrowserPanel, page: ActionsPage, outcome: WorkspaceActionOutcome): void {
     if (this.current() !== panel) return
     if (panel.actionsPage !== page) {
+      if (outcome.kind === 'moved') outcome.abandon?.()
       this.notify(folderOutcomeNotice(outcome, 'Move'), folderOutcomeIsError(outcome) ? 'error' : 'info')
       return
     }
@@ -2636,10 +2673,19 @@ export class TspSessionBrowser {
         this.refreshFolderMenu(panel, true)
         return
       }
+      // Follow-only wait: the ACK proved the official write; the page is not
+      // busy, Back/Close ends the wait, and a second Move waits.
+      page.busy = false
+      page.pending = undefined
+      panel.folderFollowPending = true
+      panel.abandonFolderFollow = outcome.abandon
       outcome.followed.then(() => {
         if (this.current() !== panel || panel.actionsPage !== page) return
+        panel.folderFollowPending = false
+        panel.abandonFolderFollow = undefined
         this.refreshFolderMenu(panel, true)
       })
+      this.change(panel)
       return
     }
     page.busy = false
@@ -2653,7 +2699,7 @@ export class TspSessionBrowser {
   }
 
   /** After a settled Move the SAME menu stays open against the real accepted
-   *  view: the captured revision and the raw-order subtitle are re-derived.
+   *  view: the captured target and the raw-order subtitle are re-derived.
    *  `fromSettlement` marks the page as waiting for the snapshot that carries
    *  the follow, because the official order may publish after the ACK. */
   private refreshFolderMenu(panel: SessionBrowserPanel, fromSettlement: boolean): void {
@@ -2670,6 +2716,8 @@ export class TspSessionBrowser {
     }
     page.busy = false
     page.pending = undefined
+    panel.folderFollowPending = false
+    panel.abandonFolderFollow = undefined
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) {
@@ -2678,8 +2726,8 @@ export class TspSessionBrowser {
       return
     }
     panel.actionsPage = { target, items, index: Math.min(page.index, items.length - 1), busy: false, pending: undefined }
-    // The captured revision may still be the pre-follow one when the ACK won
-    // the race; the next real snapshot then re-derives the menu once more.
+    // The follow may still publish after this refresh when the ACK won the
+    // race; the next real snapshot then re-derives the menu once more.
     panel.folderMenuRefreshPending = fromSettlement
     if (fromSettlement) this.notify('Workspace moved', 'info')
     this.change(panel)

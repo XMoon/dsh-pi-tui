@@ -29586,11 +29586,12 @@ export class TuiApp {
         },
       }),
       ...(options.onRenameWorkspace === undefined ? {} : {
-        onRenameWorkspace: (target, rawTitle) => {
+        onRenameWorkspace: (target, rawTitle, liveSeat) => {
           if (this.disposed || this.workspaceLease !== record) {
             return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
           }
-          return options.onRenameWorkspace!(target, rawTitle)
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onRenameWorkspace!(target, rawTitle, live)
         },
       }),
       ...(options.onMoveWorkspace === undefined ? {} : {
@@ -29603,11 +29604,12 @@ export class TuiApp {
         },
       }),
       ...(options.onRemoveWorkspace === undefined ? {} : {
-        onRemoveWorkspace: (target) => {
+        onRemoveWorkspace: (target, liveSeat) => {
           if (this.disposed || this.workspaceLease !== record) {
             return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
           }
-          return options.onRemoveWorkspace!(target)
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onRemoveWorkspace!(target, live)
         },
       }),
       ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),

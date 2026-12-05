@@ -923,18 +923,43 @@ test('a Folder move whose target disappears or whose proof is lost while waiting
   assert.equal(settled, false)
 })
 
-test('a stale painted revision, an unknown root or a missing Folder dispatch no Folder write', async () => {
+test('an unrelated root revision change never stales a Folder gesture; a missing Folder or a changed Move neighbour relation does', async () => {
   const f = folderHarness()
   await f.h.publish([])
   const painted = f.h.revision()
-  await f.h.publish([]) // a newer accepted view invalidates the painted frame
-  assert.deepEqual(await f.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: painted }, 'x'), { kind: 'stale' })
-  assert.deepEqual(await f.h.owner.removeWorkspace({ workspaceId: 'ws-b', viewRevision: painted }), { kind: 'stale' })
-  assert.deepEqual(await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: painted }, 'down'), { kind: 'stale' })
-  assert.equal(f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: painted }, 'up'), undefined)
-  assert.deepEqual(await f.h.owner.moveWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'up'), { kind: 'stale' },
-    'an unknown/removed Folder id is not a move target')
-  assert.deepEqual([f.renames, f.removes, f.moves], [[], [], []], 'nothing was dispatched')
+  // Another Session's archive bumps the root revision without touching any
+  // Folder: the user's Rename/Remove/Move stay legitimate (the root revision
+  // is only the renderer's late-event token, never the business authority).
+  await f.h.publish(['session-archived-somewhere'])
+  assert.notEqual(f.h.revision(), painted)
+  assert.ok(f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: painted }, 'up') !== undefined,
+    'the raw-order anchor probe reads the current accepted order, not the painted revision')
+  const renamed = await f.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: painted }, 'x')
+  assert.equal(renamed.kind, 'renamed', 'the edit is not dropped by an unrelated archive')
+  const moved = await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: painted }, 'down')
+  assert.equal(moved.kind, 'moved')
+  assert.deepEqual(f.moves, [{ workspaceId: 'ws-b', beforeWorkspaceId: undefined }])
+
+  // A Move committed against a neighbour relation an external reorder already
+  // changed is refused instead of being silently re-anchored: B's "up" anchor
+  // was A, an external reorder put C in front of B.
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-a', 'ws-c', 'ws-b'] })
+  const staleAnchor = await f.h.owner.moveWorkspace(
+    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-a' } }, 'up')
+  assert.deepEqual(staleAnchor, { kind: 'stale' }, 'the real neighbour (ws-c) is no longer the committed anchor (ws-a)')
+  assert.equal(f.moves.length, 1, 'nothing was dispatched for the changed relation')
+  // With the CURRENT neighbour committed, the same move is legitimate.
+  const legit = await f.h.owner.moveWorkspace(
+    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-c' } }, 'up')
+  assert.equal(legit.kind, 'moved')
+  assert.deepEqual(f.moves.at(-1), { workspaceId: 'ws-b', beforeWorkspaceId: 'ws-c' })
+
+  // A really missing Folder or an unknown root proves nothing.
+  assert.deepEqual(await f.h.owner.renameWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'x'), { kind: 'stale' })
+  assert.deepEqual(await f.h.owner.removeWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }), { kind: 'stale' })
+  assert.deepEqual(await f.h.owner.moveWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'up'), { kind: 'stale' })
+  assert.equal(f.renames.length, 1, 'only the legitimate rename dispatched')
+  assert.equal(f.moves.length, 2, 'only the two legitimately anchored moves dispatched')
 
   const unknown = folderHarness()
   assert.deepEqual(await unknown.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'x'), { kind: 'stale' },

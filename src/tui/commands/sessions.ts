@@ -387,8 +387,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           // SB-5: the registered-Folder verbs cross only when the shared owner
           // really has them; the lease below re-proves its own currentness.
           ...(!runner.sessionArchiveAction!.workspaceActionsAvailable ? {} : {
-            onRenameWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget, rawTitle: string) =>
-              runner.sessionArchiveAction!.renameWorkspace(target, rawTitle),
+            onRenameWorkspace: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              rawTitle: string,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.renameWorkspace(target, rawTitle, liveAdmission),
             onMoveWorkspace: (
               target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
               direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
@@ -400,8 +403,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
           }),
           ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
-            onRemoveWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget) =>
-              runner.sessionArchiveAction!.removeWorkspace(target),
+            onRemoveWorkspace: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.removeWorkspace(target, liveAdmission),
           }),
         }),
         onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
@@ -530,8 +535,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         // shared owner proves the root/anchor/business admission; the read
         // owner adds its active-open proof.
         ...(!runner.sessionArchiveAction!.workspaceActionsAvailable ? {} : {
-          onRenameWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget, rawTitle: string) =>
-            runner.sessionArchiveAction!.renameWorkspace(target, rawTitle),
+          onRenameWorkspace: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            rawTitle: string,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.renameWorkspace(target, rawTitle, liveAdmission),
           onMoveWorkspace: (
             target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
             direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
@@ -543,8 +551,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
         }),
         ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
-          onRemoveWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget) =>
-            runner.sessionArchiveAction!.removeWorkspace(target),
+          onRemoveWorkspace: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.removeWorkspace(target, liveAdmission),
         }),
       }),
       onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),

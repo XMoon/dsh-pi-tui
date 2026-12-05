@@ -600,16 +600,53 @@ test('a complete baseline after a loss revokes the proved selection it no longer
   facts.handles[0]!.push(baseline([WORKSPACE]))
   await changed
   intent.setResolvedWorkspace('ws-a', '/ws')
+  // The REAL reconnect sequence delivers TWO loss notifications: the
+  // synchronous generation replacement (no frame) and then the recovering
+  // stream's own `invalidated` frame. The proof taken at the first must
+  // survive the second.
   const lost = nextChange()
   facts.generation = { id: 'gen-2' }
   for (const listener of facts.generationListeners) listener()
   await lost
+  assert.equal(observation.snapshot().state, 'unknown')
+  const invalidated = nextChange()
+  facts.handles.at(-1)!.push({ type: 'invalidated', reason: 'reconnecting' })
+  await invalidated
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' },
+    'neither loss notification is a deletion')
   const reconnected = nextChange()
   facts.handles.at(-1)!.push(baseline([OTHER]))
   await reconnected
   assert.equal(intent.capture(), undefined, 'the proved B is really gone from the new complete baseline')
   assert.equal(intent.snapshot().status, 'unselected')
   assert.equal(intent.snapshot().error, undefined, 'a revoked create authority is not reported as a Host rejection')
+})
+
+test('a Verify ACK whose membership has not landed is no proof: a later baseline lacking it guesses nothing', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  // C is confirmed through a Verify ACK while the root still shows the OLD
+  // membership (C's upsert has not landed). The ready view never proved C.
+  intent.setResolvedWorkspace('ws-c', '/c')
+  const lost = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await lost
+  const invalidated = nextChange()
+  facts.handles.at(-1)!.push({ type: 'invalidated', reason: 'reconnecting' })
+  await invalidated
+  const reconnected = nextChange()
+  facts.handles.at(-1)!.push(baseline([OTHER]))
+  await reconnected
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-c' },
+    'a selection the root never listed is not revoked by a baseline that merely lacks it')
+  assert.equal(intent.snapshot().status, 'confirmed')
 })
 
 test('disposing the consumer detaches it: later removals no longer reach the intent', async () => {

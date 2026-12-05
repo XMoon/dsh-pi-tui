@@ -44,10 +44,21 @@ export interface SessionArchiveTarget {
 }
 
 /** The exact painted registered Folder a Workspace gesture addressed. The
- *  id is a Host-issued Workspace id, never a Session id. */
+ *  id is a Host-issued Workspace id, never a Session id.
+ *
+ *  `viewRevision` is the RENDERER's action token (it rejects a late event from
+ *  a retired page); it is deliberately NOT the business authority: an
+ *  unrelated Session pin/archive bumps the root revision and must not drop a
+ *  legitimate Workspace edit. Business admission is "the Folder is still in
+ *  the accepted ready view"; only Move additionally proves its original
+ *  neighbour relation (`expectedAnchor`) still holds. */
 export interface WorkspaceFolderTarget {
   readonly workspaceId: string
   readonly viewRevision: number
+  /** Move only: the anchor the user saw when the gesture was committed. A
+   *  changed neighbour relation (an external reorder) refuses the move rather
+   *  than silently moving against a different anchor. */
+  readonly expectedAnchor?: { readonly beforeWorkspaceId: string | undefined }
 }
 
 /** The two registry-neighbour moves of one painted Folder. */
@@ -169,7 +180,11 @@ export type WorkspaceActionOutcome =
     readonly workspaceIds: readonly string[]
     /** True when the accepted view already presents the ACK order. */
     readonly settled: boolean
-    readonly followed: Promise<'order-observed' | 'invalidated' | 'target-gone'>
+    /** The follow-only wait. The official write is already ACKed; the page may
+     *  be left while it pends. `abandon` ends the wait from the renderer's page
+     *  lifecycle without touching the settled write. */
+    readonly followed: Promise<'order-observed' | 'invalidated' | 'target-gone' | 'abandoned'>
+    readonly abandon?: () => void
     readonly notice: string
   }
   | { readonly kind: 'stale' }
@@ -442,13 +457,13 @@ export class SessionArchiveActionOwner {
    *  (before the successor itself would be its original position), and at the
    *  end of the order the anchor is omitted (official append). An edge has no
    *  legal anchor and dispatches nothing. Current/Next visual promotion never
-   *  enters this computation. */
+   *  enters this computation. Derived from the CURRENT accepted order. */
   workspaceMoveAnchor(
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
   ): { readonly beforeWorkspaceId: string | undefined; readonly hostPosition: number; readonly hostCount: number } | undefined {
     const view = this.deps.observation.snapshot()
-    if (view.state !== 'ready' || view.revision !== target.viewRevision) return undefined
+    if (view.state !== 'ready') return undefined
     const order = view.items.map(item => item.workspaceId)
     const index = order.indexOf(target.workspaceId)
     if (index < 0) return undefined
@@ -467,10 +482,12 @@ export class SessionArchiveActionOwner {
 
   /**
    * Rename one registered Folder. The official Controller owns trim, the blank
-   * check and the same-name refusal; this owner only re-proves the painted
-   * root/target and reports THIS operation's outcome.
+   * check and the same-name refusal; this owner only re-proves that the Folder
+   * is still in the accepted view and reports THIS operation's outcome. An
+   * unrelated Session pin/archive that merely bumped the root revision never
+   * stale a legitimate edit.
    */
-  async renameWorkspace(target: WorkspaceFolderTarget, rawTitle: string): Promise<WorkspaceActionOutcome> {
+  async renameWorkspace(target: WorkspaceFolderTarget, rawTitle: string, liveAdmission?: () => boolean): Promise<WorkspaceActionOutcome> {
     const mutation = this.deps.mutation
     if (mutation === undefined || this.deps.beginClientWrite === undefined) {
       return { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE }
@@ -482,7 +499,7 @@ export class SessionArchiveActionOwner {
         case 'renamed': return { kind: 'renamed', workspaceId: result.workspaceId, title: result.title, notice: WORKSPACE_RENAMED_NOTICE }
         default: return this.settleFolderFailure(result, 'Not renamed')
       }
-    })
+    }, liveAdmission)
   }
 
   /**
@@ -490,7 +507,7 @@ export class SessionArchiveActionOwner {
    * delete ACK is the exact-id proof that also revokes the next-create
    * selection, even when the page that dispatched it is already gone.
    */
-  async removeWorkspace(target: WorkspaceFolderTarget): Promise<WorkspaceActionOutcome> {
+  async removeWorkspace(target: WorkspaceFolderTarget, liveAdmission?: () => boolean): Promise<WorkspaceActionOutcome> {
     const mutation = this.deps.mutation
     const nextIntent = this.deps.workspaceNextIntent
     if (mutation === undefined || nextIntent === undefined || this.deps.beginClientWrite === undefined) {
@@ -503,7 +520,7 @@ export class SessionArchiveActionOwner {
         case 'removed': return { kind: 'removed', workspaceId: result.workspaceId, notice: WORKSPACE_REMOVED_NOTICE }
         default: return this.settleFolderFailure(result, 'Not removed')
       }
-    })
+    }, liveAdmission)
     // Only a PROVED delete ACK revokes here. The root observation's real
     // `remove` frame is the other (page-independent) producer; a lost ACK,
     // an unknown view or a transient absence never claims a deletion.
@@ -514,9 +531,17 @@ export class SessionArchiveActionOwner {
   /**
    * Move one registered Folder one raw-order step. The anchor is captured
    * from the SAME accepted order the user saw and is never recomputed from a
-   * later row index. The official follow may land before or after the ACK, so
-   * the gesture keeps ONE operation-local witness of the accepted orders and
-   * resolves `followed` only against the real observation.
+   * later row index: if an external reorder changed the target's neighbour
+   * relation before dispatch, the move is refused (`stale`) instead of being
+   * silently re-anchored. The official follow may land before or after the
+   * ACK, so the gesture keeps ONE operation-local witness of the accepted
+   * orders and resolves `followed` only against the real observation.
+   *
+   * `followed` is the follow-only wait: the ACK already proved the official
+   * write, so the page MAY be left (Back/Close) while it is pending. The
+   * returned `abandon` ends that wait from the renderer's page lifecycle; it
+   * never cancels or replays the dispatched write and never extends the
+   * client-write gate (which the official settlement already released).
    */
   async moveWorkspace(
     target: WorkspaceFolderTarget,
@@ -531,6 +556,13 @@ export class SessionArchiveActionOwner {
     if (this.folderStale(target)) return { kind: 'stale' }
     const anchor = this.workspaceMoveAnchor(target, direction)
     if (anchor === undefined) return { kind: 'stale' }
+    // The anchor the gesture was committed with must still be the real
+    // neighbour relation: an external reorder that moved a different Folder
+    // between them refuses this move rather than re-anchoring it.
+    if (target.expectedAnchor !== undefined
+      && target.expectedAnchor.beforeWorkspaceId !== anchor.beforeWorkspaceId) {
+      return { kind: 'stale' }
+    }
     const observation = this.deps.observation
     // The operation-local witness: every real order the root accepted while
     // this gesture was pending (order content only; never archive/upsert).
@@ -542,8 +574,8 @@ export class SessionArchiveActionOwner {
       if (acceptedOrders.at(-1) !== key) acceptedOrders.push(key)
     }
     record(observation.snapshot().items.map(item => item.workspaceId))
-    let resolveFollowed!: (value: 'order-observed' | 'invalidated' | 'target-gone') => void
-    const followed = new Promise<'order-observed' | 'invalidated' | 'target-gone'>(resolve => { resolveFollowed = resolve })
+    let resolveFollowed!: (value: 'order-observed' | 'invalidated' | 'target-gone' | 'abandoned') => void
+    const followed = new Promise<'order-observed' | 'invalidated' | 'target-gone' | 'abandoned'>(resolve => { resolveFollowed = resolve })
     const unsubscribe = observation.subscribe(frame => {
       if (frame !== undefined && (frame.type === 'baseline' || frame.type === 'replace')) record(frame.items.map(item => item.workspaceId))
       else if (frame !== undefined && frame.type === 'order') record(frame.workspaceIds)
@@ -564,7 +596,7 @@ export class SessionArchiveActionOwner {
     })
     let pendingAck: string | undefined
     let finished = false
-    const finish = (value: 'order-observed' | 'invalidated' | 'target-gone'): void => {
+    const finish = (value: 'order-observed' | 'invalidated' | 'target-gone' | 'abandoned'): void => {
       if (finished) return
       finished = true
       unsubscribe()
@@ -582,27 +614,39 @@ export class SessionArchiveActionOwner {
           // never downgrade it to indeterminate, never replay it.
           if (view.state === 'ready' && acceptedOrders.includes(pendingAck)) {
             finish('order-observed')
-            return { kind: 'moved', workspaceIds: result.workspaceIds, settled: true, followed, notice: WORKSPACE_MOVED_NOTICE }
+            return { kind: 'moved', workspaceIds: result.workspaceIds, settled: true, followed, abandon: undefined, notice: WORKSPACE_MOVED_NOTICE }
           }
           if (view.state !== 'ready') finish('invalidated')
           else if (!view.items.some(item => item.workspaceId === target.workspaceId)) finish('target-gone')
-          return { kind: 'moved', workspaceIds: result.workspaceIds, settled: false, followed, notice: WORKSPACE_MOVED_NOTICE }
+          return {
+            kind: 'moved',
+            workspaceIds: result.workspaceIds,
+            settled: false,
+            followed,
+            // The renderer calls this when its page retires while the follow
+            // is still pending; the dispatched write stays settled as it is.
+            abandon: () => finish('abandoned'),
+            notice: WORKSPACE_MOVED_NOTICE,
+          }
         }
         default: return this.settleFolderFailure(result, 'Not moved')
       }
-    })
+    }, liveAdmission)
     if (outcome.kind !== 'moved') finish('invalidated')
     return outcome
   }
 
   /** The ONE dispatch of a registered-Workspace write. The client-write
    *  count is held from the real business admission until the official
-   *  settlement only (never while a renderer waits for the follow). */
+   *  settlement only (never while a renderer waits for the follow). The
+   *  renderer's live seat proof is re-checked right before the real call. */
   private async dispatchFolder(
     target: WorkspaceFolderTarget,
     run: () => Promise<WorkspaceMutationResult>,
     settle: (result: WorkspaceMutationResult) => WorkspaceActionOutcome,
+    liveAdmission?: () => boolean,
   ): Promise<WorkspaceActionOutcome> {
+    if (liveAdmission !== undefined && !liveAdmission()) return { kind: 'stale' }
     const endWrite = this.deps.beginClientWrite!()
     const key = folderKey(target.workspaceId)
     this.inFlight.add(key)
@@ -631,12 +675,15 @@ export class SessionArchiveActionOwner {
     return this.inFlight.has(folderKey(target.workspaceId))
   }
 
-  /** The painted Folder must still be the exact registered row of the SAME
-   *  accepted view. Unrelated Activity/Inspector/title repaints never advance
-   *  the root observation revision, so they never stale this gesture. */
+  /** The painted Folder must still be a registered row of the CURRENT
+   *  accepted ready view. The root revision is deliberately NOT compared: an
+   *  unrelated Session archive/pin or another Folder's upsert bumps it without
+   *  invalidating this target, and must never drop a legitimate edit. The
+   *  renderer separately rejects a late event from one of its own retired
+   *  pages through the action token. */
   private folderStale(target: WorkspaceFolderTarget): boolean {
     const view = this.deps.observation.snapshot()
-    return view.state !== 'ready' || view.revision !== target.viewRevision
+    return view.state !== 'ready' || !view.items.some(item => item.workspaceId === target.workspaceId)
   }
 
   /**

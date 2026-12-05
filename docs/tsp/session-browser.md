@@ -323,11 +323,14 @@ production default; TSP keeps the experimental opt-in described in
   the same non-modal same-layer field prefilled with the raw official title
   (its own `Cancel`/`Save` buttons; Enter/Esc equivalent) and returns to Browse
   on success, keeping the edit on a real refusal. A settled Move keeps this
-  menu and re-derives both directions from the real accepted order. Remove
-  opens the same-layer modal danger card with the exact title/path and both
-  risk lines in the body (never only the preview), `Cancel` carrying the
+  menu and re-derives both directions from the real accepted order; while its
+  follow has not landed the menu is NOT busy (the ACK already proved the
+  write): `Back` stays legal and ends the wait, and a second Move waits. A
+  Folder write in flight withholds `Back` and paints only its working label.
+  Remove opens the same-layer modal danger card with the exact title/path and
+  both risk lines in the body (never only the preview), `Cancel` carrying the
   initial Enter; the real `Remove` button is the ONE commit. The target,
-  anchor, root revision and next-create revocation semantics are owned by
+  anchor and next-create revocation semantics are owned by
   [surface-session.md](../architecture/surface-session.md).
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,

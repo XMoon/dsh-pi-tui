@@ -8807,13 +8807,16 @@ test('Move U/D dispatch once with the painted target, and a settled Move keeps t
   await h.paint()
   h.vt.sendInput('u')
   await h.paint()
-  assert.deepEqual(moves, [{ workspaceId: 'ws-b', revision: 3, direction: 'up' }], 'bare u commits ONE move for the painted Folder')
+  assert.deepEqual(moves.map(move => ({ workspaceId: move.workspaceId, direction: move.direction })), [{ workspaceId: 'ws-b', direction: 'up' }], 'bare u commits ONE move for the painted Folder')
   assert.ok(h.view().includes('Workspace Actions'), 'a settled Move keeps the same menu')
   assert.ok(h.view().includes('Host order: 1 / 3'), `the menu re-derives the position from the real order:\n${h.view()}`)
   assert.ok(!h.view().includes('Move up [U]') && h.view().includes('Move down [D]'), 'the now-first Folder offers only Move down')
   h.vt.sendInput('d')
   await h.paint()
-  assert.deepEqual(moves.at(-1), { workspaceId: 'ws-b', revision: 4, direction: 'down' }, 'the next Move captures the NEW accepted revision')
+  assert.deepEqual(moves.map(move => ({ workspaceId: move.workspaceId, direction: move.direction })), [
+    { workspaceId: 'ws-b', direction: 'up' },
+    { workspaceId: 'ws-b', direction: 'down' },
+  ], 'the next Move re-derives its direction from the real accepted order; the painted revision is only the renderer token')
   h.dispose()
 })
 
@@ -8995,5 +8998,124 @@ test('a composition without the Folder verbs paints no Folder Actions entry and 
   h.vt.sendInput('\x1bOR')
   await h.paint()
   assert.ok(!h.view().includes('Workspace Actions'), 'no fake entry without a real mutation owner')
+  h.dispose()
+})
+
+test('an unrelated Session pin/archive change keeps an open Folder Rename edit and its Actions page', async () => {
+  const renames: string[] = []
+  const h = harness({
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push(`${target.workspaceId}:${rawTitle}`)
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot(3) }))
+  await h.paint()
+  await selectFolder(h, 'Gamma')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Rename workspace · Gamma'), 'the editor is open')
+  // Another Session's archive bumps the root revision; the user's unsaved
+  // Workspace title must survive and still save.
+  const bumped: NonNullable<SessionBrowserReadSnapshot['workspace']> = {
+    ...folderSnapshot(9),
+    archivedSessionIds: new Set([OTHER]),
+  }
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: bumped }))
+  await h.paint()
+  assert.ok(h.view().includes('Title: Gamma'), 'the edit is not dropped by an unrelated archive revision')
+  h.vt.sendInput(' Two')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(renames, ['ws-c:Gamma Two'], 'the edit saved through the bumped revision')
+  h.dispose()
+})
+
+test('a Move whose ACK lands before its follow lets the user leave, never re-dispatches, and a late follow never revives the page', async () => {
+  const moves: string[] = []
+  let releaseFollow!: () => void
+  const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
+  let abandoned = false
+  const h = harness({
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-a', title: 'x', notice: 'Workspace renamed' }),
+    onMoveWorkspace: async (target) => {
+      moves.push(target.workspaceId)
+      return {
+        kind: 'moved', workspaceIds: ['ws-b', 'ws-a', 'ws-c'], settled: false, followed,
+        abandon: () => { abandoned = true },
+        notice: 'Workspace moved',
+      }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot(3) }))
+  await h.paint()
+  await selectFolder(h, 'Alpha')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('d')
+  await h.paint()
+  assert.deepEqual(moves, ['ws-a'], 'the ACKed move dispatched exactly once')
+  assert.ok(h.view().includes('Workspace Actions') && h.view().includes('Workspace moved'),
+    'the follow-only wait keeps the menu and states the real ACK')
+  assert.ok(!h.view().includes('Moving'), 'the page is not busy while only the follow is pending')
+  // A second Move during the follow-only wait is refused (no re-dispatch)…
+  h.vt.sendInput('d')
+  await h.paint()
+  assert.deepEqual(moves, ['ws-a'])
+  // …and Back is legal: leaving ends the wait without touching the ACKed write.
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(/^> .*Alpha/m.test(h.view()), 'Esc returns to the same Folder selection')
+  assert.equal(abandoned, true, 'leaving the page ended the follow-only wait')
+  releaseFollow()
+  await h.paint()
+  assert.ok(!h.view().includes('Workspace Actions'), 'a late follow never reopens the retired page')
+  assert.deepEqual(moves, ['ws-a'], 'nothing was re-dispatched')
+  h.dispose()
+})
+
+test('the sessionless chooser exposes Folder management on a painted official Folder while Enter keeps its Use primary', async () => {
+  const uses: string[] = []
+  const renames: string[] = []
+  const h = harness({
+    currentSessionId: null,
+    initialBrowseScope: 'all',
+    initialDirectoryChooser: true,
+    onUseDirectory: (workspaceId) => { uses.push(workspaceId) },
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push(`${target.workspaceId}:${rawTitle}`)
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot(3) }))
+  await h.paint()
+  await selectFolder(h, 'Gamma')
+  assert.ok(h.view().includes('Choose [Enter]') && h.view().includes('Actions [F3]'),
+    'the chooser keeps its Enter=Choose primary and also advertises the Folder Actions entry')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Workspace Actions · Gamma'), 'F3 opens the registered Folder Actions page in the chooser')
+  assert.ok(!h.view().includes('Move up [U]'), 'the first Host-order Folder offers no Move up')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Title: Gamma'), 'Rename opens the same editor')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(h.view().includes('Workspace Actions'), 'Cancel returns to the Folder Actions page')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(h.view().includes('Choose [Enter]'), 'Esc returns to the chooser with its primary intact')
+  assert.deepEqual(uses, [], 'the management path never triggered the chooser Use primary')
+  // The chooser primary itself is unchanged.
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(uses, ['ws-c'], 'Enter on the chooser Folder still uses that Workspace')
+  assert.deepEqual(renames, [])
   h.dispose()
 })

@@ -4166,6 +4166,55 @@ function folderWorkspaceFacts(): ReturnType<typeof pinWorkspaceFacts> {
   return { ...source, facts }
 }
 
+test('a Folder Move whose ACK lands before its follow lets the user Back out, never re-dispatches, and a late follow never revives the page', async (t) => {
+  const moves: string[] = []
+  let releaseFollow!: () => void
+  const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
+  let abandoned = false
+  let order: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => ({ kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }),
+    onMoveWorkspace: async (target) => {
+      moves.push(target.workspaceId)
+      return {
+        kind: 'moved', workspaceIds: ['ws-folder-b', 'ws-folder-a', 'ws-folder-c'], settled: false, followed,
+        abandon: () => { abandoned = true },
+        notice: 'Workspace moved',
+      }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  // Follow-only: the menu stays, is NOT busy, and advertises a working Back.
+  await waitUntil('the follow-only wait keeps the menu with the ACK notice', () =>
+    String(props(pane).title) === 'Folder Actions' && footerLabels(pane).some((label) => label.startsWith('Back')))
+  assert.ok(!footerLabels(pane).some((label) => label.includes('Moving')), 'no busy label while only the follow is pending')
+  // A second Move during the wait is refused (no re-dispatch).
+  const itemsNow = items(pane).map((item) => String(item.id))
+  assert.ok(itemsNow.includes('action:move-up'))
+  sendSelect(pane, 'action:move-up', picker(pane)!.id)
+  await waitUntil('Move up is highlighted', () => props(pane).selected === 'action:move-up')
+  sendPickerAction(pane, 'select', BROWSER)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, ['ws-folder-b'], 'the follow-only wait refused a second dispatch')
+  // Back is legal and ends the wait without touching the ACKed write.
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.equal(abandoned, true, 'leaving the page ended the follow-only wait')
+  releaseFollow()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(String(props(pane).title), 'Sessions', 'a late follow never reopens the retired page')
+  assert.deepEqual(moves, ['ws-folder-b'], 'nothing was re-dispatched')
+  assert.equal(m.fatals.length, 0)
+})
+
 test('an action token from a retired Folder page visit is inert', async (t) => {
   const renames: string[] = []
   const source = pinWorkspaceFacts()

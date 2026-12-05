@@ -499,22 +499,30 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   shared read owner performs at most one trailing authoritative roster refresh
   after a published or unknown outcome.
   **Registered Folder Actions manage the Workspace registration, never its
-  files or Sessions.** `F3` on a painted official Folder opens the same-lease
-  `Workspace Actions` page (a synthetic or unknown Folder exposes no
-  registration write): `Rename workspace [R]`, `Move up [U]` / `Move down [D]`
+  files or Sessions.** `F3` on a painted official Folder — in Browse and in the
+  sessionless chooser, whose own Enter/Choose/expand primary stays untouched —
+  opens the same-lease `Workspace Actions` page (a synthetic or unknown Folder
+  exposes no registration write): `Rename workspace [R]`, `Move up [U]` /
+  `Move down [D]`
   (each painted only while the raw Host order offers a legal anchor) and
   `Remove workspace [X]`. The page names the raw Host position and, when the
   Current/Next promotion paints the Folder elsewhere, says so; the promotion
-  never changes the registry order. The target is the Host Workspace id of the
-  same accepted root view the row painted: a newer accepted view, a lost proof
-  or a vanished Folder retires the page and dispatches nothing, and unrelated
-  Activity/Inspector repaints do not. Rename edits the raw official title in the
-  same-lease editor (the Host trims and refuses a duplicate; a refusal keeps the
-  edit) and returns to Browse on success. Move is ONE official `insertBefore`
-  per gesture with the anchor captured from that same order; success keeps the
-  menu and re-derives both directions from the real accepted order, and a follow
-  that lands after the ACK keeps the page busy only until the observation
-  presents the order or loses the target. Remove opens the explicit danger page
+  never changes the registry order. The target is the Host Workspace id of a
+  Folder that is still in the accepted ready view: a lost proof or a vanished
+  Folder retires the page and dispatches nothing, while an unrelated Session
+  archive/pin or another Folder's upsert (which only bumps the root revision)
+  never drops a legitimate edit; a late event from a retired page is refused by
+  the page/seat identity, not by the root revision. Rename edits the raw
+  official title in the same-lease editor (the Host trims and refuses a
+  duplicate; a refusal keeps the edit) and returns to Browse on success. Move
+  is ONE official `insertBefore` per gesture with the anchor captured from
+  that same order (an external reorder that changed the neighbour relation
+  refuses the move rather than re-anchoring it); success keeps the menu and
+  re-derives both directions from the real accepted order, and a follow that
+  lands after the ACK is NOT busy: the ACK already proved the write, so
+  Back/Close stays legal (ending the wait without touching it) and only a
+  second Move waits until the observation presents the order or loses the
+  target. Remove opens the explicit danger page
   (`Removes the registration, not files or sessions.` / `Does not stop running
   tasks.`) with Cancel as the default; the Remove row exists only while the
   whole decision fits the frame. A proved delete ACK revokes the exact

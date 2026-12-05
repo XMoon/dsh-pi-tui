@@ -284,13 +284,17 @@ export interface SessionBrowserReadOwnerOptions {
   /** SB-5: the registered-Workspace verbs of the painted Folder. The read
    *  owner adds only its active-open proof (and the Move anchor probe); the
    *  shared action owner owns root/target/anchor/business admission. */
-  readonly onRenameWorkspace?: (target: WorkspaceFolderTarget, rawTitle: string) => Promise<WorkspaceActionOutcome>
+  readonly onRenameWorkspace?: (
+    target: WorkspaceFolderTarget,
+    rawTitle: string,
+    liveAdmission?: () => boolean,
+  ) => Promise<WorkspaceActionOutcome>
   readonly onMoveWorkspace?: (
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
     liveAdmission?: () => boolean,
   ) => Promise<WorkspaceActionOutcome>
-  readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget) => Promise<WorkspaceActionOutcome>
+  readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
   readonly workspaceMoveAnchor?: (
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
@@ -1741,23 +1745,24 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
           ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
           ...(options.onRenameWorkspace === undefined ? {} : {
-            onRenameWorkspace: async (target, rawTitle) => {
-              if (!isActive(panel)) return { kind: 'stale' }
-              return await options.onRenameWorkspace!(target, rawTitle)
+            onRenameWorkspace: async (target, rawTitle, liveSeat) => {
+              const live = (): boolean => isActive(panel) && (liveSeat === undefined || liveSeat())
+              if (!live()) return { kind: 'stale' }
+              return await options.onRenameWorkspace!(target, rawTitle, live)
             },
           }),
           ...(options.onMoveWorkspace === undefined ? {} : {
             onMoveWorkspace: async (target, direction, liveSeat) => {
-              if (!isActive(panel)) return { kind: 'stale' }
               const liveAdmission = (): boolean => isActive(panel) && (liveSeat === undefined || liveSeat())
               if (!liveAdmission()) return { kind: 'stale' }
               return await options.onMoveWorkspace!(target, direction, liveAdmission)
             },
           }),
           ...(options.onRemoveWorkspace === undefined ? {} : {
-            onRemoveWorkspace: async (target) => {
-              if (!isActive(panel)) return { kind: 'stale' }
-              return await options.onRemoveWorkspace!(target)
+            onRemoveWorkspace: async (target, liveSeat) => {
+              const live = (): boolean => isActive(panel) && (liveSeat === undefined || liveSeat())
+              if (!live()) return { kind: 'stale' }
+              return await options.onRemoveWorkspace!(target, live)
             },
           }),
           ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),

@@ -211,10 +211,12 @@ export interface SessionWorkspacePanelHost {
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
   /** SB-5: the registered-Folder verbs of ONE painted official Workspace. The
    *  target is a Host Workspace id; the shared owner owns the business
-   *  admission and the root observation revision. */
+   *  admission (the Folder is still in the accepted ready view) and re-checks
+   *  the renderer's `liveAdmission` seat proof right before the real call. */
   readonly onRenameWorkspace?: (
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
     rawTitle: string,
+    liveAdmission?: () => boolean,
   ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
   readonly onMoveWorkspace?: (
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
@@ -223,6 +225,7 @@ export interface SessionWorkspacePanelHost {
   ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
   readonly onRemoveWorkspace?: (
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    liveAdmission?: () => boolean,
   ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
   /** The shared owner's raw-order anchor probe. An undefined result paints no
    *  executable Move for that direction. */
@@ -416,6 +419,12 @@ interface FolderActionsPage {
   busy: boolean
   /** The ONE verb whose real request is in flight (busy presentation only). */
   pending: FolderActionItem | undefined
+  /** SB-5: the official Move write is ACKed but its follow has not landed.
+   *  The page is not busy (Back/Close is legal); a second Move waits until the
+   *  real observation presents the order. `abandonFollow` ends that wait when
+   *  the page retires, without touching the settled write. */
+  followPending: boolean
+  abandonFollow: (() => void) | undefined
 }
 
 /** One Folder actions-page item. `u`/`d` are the menu-local move shortcuts. */
@@ -1209,6 +1218,10 @@ export class SessionWorkspacePanel implements Component {
     reader?.controller.abort()
     this.pressed = undefined
     this.closeDirectoryChooser(false)
+    // A follow-only Move wait belongs to this page: retiring the page ends
+    // the wait (the dispatched official write stays as ACKed).
+    this.folderActionsPage?.abandonFollow?.()
+    this.folderActionsPage = undefined
   }
 
   // ── Pure view ────────────────────────────────────────────────────────────
@@ -2442,7 +2455,9 @@ export class SessionWorkspacePanel implements Component {
     readonly viewRevision: number
     readonly promoted: boolean
   } | undefined {
-    if (this.focus !== 'list' || this.searchMode || this.chooserMode() || this.directoryEntryActive) return undefined
+    // Browse AND the sessionless chooser expose a painted official Folder's
+    // management; the chooser keeps its own Enter/Use/expand primary untouched.
+    if (this.focus !== 'list' || this.searchMode || this.directoryEntryActive) return undefined
     if (this.snapshot.resumePending || this.newSessionPending !== undefined) return undefined
     const row = this.selectedBrowseRow()
     if (row === undefined || row.kind !== 'folder') return undefined
@@ -2474,6 +2489,8 @@ export class SessionWorkspacePanel implements Component {
       index: 0,
       busy: false,
       pending: undefined,
+      followPending: false,
+      abandonFollow: undefined,
     }
     // Either direction's probe names the raw position; an edge simply offers
     // no Move for the direction that has no legal anchor.
@@ -2495,13 +2512,16 @@ export class SessionWorkspacePanel implements Component {
     return { workspaceId: page.workspaceId, viewRevision: page.viewRevision }
   }
 
-  /** Whether the captured Folder page still addresses the SAME registered row
-   *  of the SAME accepted view. An unrelated Activity/Inspector/title repaint
-   *  never advances the root revision, so it never retires this page. */
-  private folderPageCurrent(page: { readonly workspaceId: string; readonly viewRevision: number }): boolean {
+  /** Whether the captured Folder page still addresses a registered row of the
+   *  CURRENT accepted ready view. The root revision is deliberately NOT the
+   *  business authority here: an unrelated Session archive/pin or another
+   *  Folder's upsert bumps it without invalidating this target. A late event
+   *  from one of this panel's own retired pages is refused by the page/seat
+   *  identity instead (`folderActionsPage !== page`). */
+  private folderPageCurrent(page: { readonly workspaceId: string }): boolean {
     if (this.disposed) return false
     const workspace = this.snapshot.workspace
-    if (workspace === undefined || !workspace.baselineProven || workspace.revision !== page.viewRevision) return false
+    if (workspace === undefined || !workspace.baselineProven) return false
     return this.workspaces.proven && this.workspaces.byId.has(page.workspaceId)
   }
 
@@ -2540,7 +2560,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   /** Whether a non-busy Folder page was retired by the accepted root view. */
-  private folderPageStale(page: { readonly workspaceId: string; readonly viewRevision: number }): boolean {
+  private folderPageStale(page: { readonly workspaceId: string }): boolean {
     return !this.folderPageCurrent(page)
   }
 
@@ -2649,8 +2669,11 @@ export class SessionWorkspacePanel implements Component {
   private runFolderMove(direction: WorkspaceMoveDirection): void {
     const page = this.folderActionsPage
     const run = this.host.onMoveWorkspace
-    if (page === undefined || run === undefined || page.busy) return
+    if (page === undefined || run === undefined || page.busy || page.followPending) return
     if (!this.folderMoveOffered(page, direction)) return
+    // The anchor the user is committing against; the shared owner refuses the
+    // move if an external reorder already changed this neighbour relation.
+    const expectedAnchor = this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), direction)
     page.busy = true
     page.pending = direction === 'up' ? 'move-up' : 'move-down'
     this.host.requestRender()
@@ -2664,7 +2687,7 @@ export class SessionWorkspacePanel implements Component {
     }
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = run(this.folderTargetOf(page), direction, this.folderLiveAdmission(page))
+      pending = run({ ...this.folderTargetOf(page), expectedAnchor: { beforeWorkspaceId: expectedAnchor?.beforeWorkspaceId } }, direction, this.folderLiveAdmission(page))
     } catch (error) {
       this.failFolderPage(safeErrorMessage(error))
       return
@@ -2673,11 +2696,14 @@ export class SessionWorkspacePanel implements Component {
   }
 
   /** The ONE settled Move. A stale page reports the real result without
-   *  touching its successor; a page whose follow has not landed yet stays
-   *  busy until the real observation presents the order (or loses it). */
+   *  touching its successor; a page whose follow has not landed yet is no
+   *  longer busy (the official write is ACKed) and only waits for the real
+   *  observation to present the order — Back/Close stays legal meanwhile and
+   *  a second Move is refused until the wait ends. */
   private settleFolderMove(page: FolderActionsPage, outcome: WorkspaceActionOutcome): void {
     if (this.disposed) return
     if (this.folderActionsPage !== page) {
+      if (outcome.kind === 'moved') outcome.abandon?.()
       this.statusMessage = this.folderOutcomeStatus(outcome, 'Move')
       this.host.requestRender()
       return
@@ -2689,8 +2715,12 @@ export class SessionWorkspacePanel implements Component {
           this.refreshFolderActionsAfterMove()
           return
         }
-        // The official follow may land after the ACK: Back/Close stays legal;
-        // only the real observation (or its loss) ends this page's wait.
+        // Follow-only wait: the ACK proved the write; leaving the page ends
+        // the wait without touching that settled write.
+        page.busy = false
+        page.pending = undefined
+        page.followPending = true
+        page.abandonFollow = outcome.abandon
         outcome.followed.then(() => {
           if (this.disposed || this.folderActionsPage !== page) return
           this.refreshFolderActionsAfterMove()
@@ -2730,13 +2760,14 @@ export class SessionWorkspacePanel implements Component {
     if (page === undefined) return
     page.busy = false
     page.pending = undefined
+    page.followPending = false
+    page.abandonFollow = undefined
     const selected = this.selectedBrowseRow()
     const fact = this.workspaces.byId.get(page.workspaceId)
     if (selected === undefined || selected.kind !== 'folder' || selected.workspaceId !== page.workspaceId || fact === undefined) {
       this.closeFolderActions()
       return
     }
-    page.viewRevision = this.snapshot.workspace?.revision ?? 0
     page.title = fact.title
     page.path = fact.path
     page.promoted = selected.current || selected.next
@@ -2753,7 +2784,10 @@ export class SessionWorkspacePanel implements Component {
     return outcome.notice
   }
 
+  /** Leaving the Folder pages ends a follow-only wait (the official write
+   *  stays as ACKed); a busy mutation is never closed through this path. */
   private closeFolderActions(): void {
+    this.folderActionsPage?.abandonFollow?.()
     this.folderActionsPage = undefined
     this.folderRenamePage = undefined
     this.folderConfirmPage = undefined
@@ -2838,7 +2872,7 @@ export class SessionWorkspacePanel implements Component {
     }
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = rename(this.folderTargetOf(page), rawTitle)
+      pending = rename(this.folderTargetOf(page), rawTitle, liveSeat)
     } catch (error) {
       this.folderRenameSubmitting = false
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
@@ -2926,9 +2960,12 @@ export class SessionWorkspacePanel implements Component {
     }
     page.busy = true
     this.host.requestRender()
+    const liveSeat = (): boolean => !this.disposed && this.folderConfirmPage === page
+      && this.focus === 'confirm' && this.folderPageCurrent(page)
+      && this.actionTargetAdmittedFolder(page.workspaceId)
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = run(this.folderTargetOf(page))
+      pending = run(this.folderTargetOf(page), liveSeat)
     } catch (error) {
       this.failFolderConfirm(safeErrorMessage(error))
       return

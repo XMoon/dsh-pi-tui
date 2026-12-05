@@ -375,15 +375,21 @@ export interface SessionBrowserPanelRequest {
    *  client clipboard policy; `true` only when that policy delivered. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** SB-5: the registered-Workspace verbs of the painted Folder. Absent = no
-   *  Folder Actions entry is painted. The target is a Host Workspace id. */
-  readonly onRenameWorkspace?: (target: WorkspaceFolderTarget, rawTitle: string) => Promise<WorkspaceActionOutcome>
+   *  Folder Actions entry is painted. The target is a Host Workspace id; the
+   *  optional `liveAdmission` is the renderer's own seat proof, re-checked by
+   *  the shared owner right before the real call. */
+  readonly onRenameWorkspace?: (
+    target: WorkspaceFolderTarget,
+    rawTitle: string,
+    liveAdmission?: () => boolean,
+  ) => Promise<WorkspaceActionOutcome>
   readonly onMoveWorkspace?: (
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
     liveAdmission?: () => boolean,
   ) => Promise<WorkspaceActionOutcome>
   /** Absent = no Remove entry is painted (the revocation seam is required). */
-  readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget) => Promise<WorkspaceActionOutcome>
+  readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
   /** Whether the shared owner can move a Folder one step in the given
    *  direction from the SAME accepted view; false paints no executable Move. */
   readonly workspaceMoveAnchor?: (
