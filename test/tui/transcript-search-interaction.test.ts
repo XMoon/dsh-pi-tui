@@ -1091,7 +1091,7 @@ test('Focus collapsed Thought: View opens the owner Thought and locates the card
   app.start()
   startedApps.add(app)
   app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   const activities = new Map([[1, { turn: 1, completed: false, think: { text: 'planning the upgrade carefully', running: true } }]])
   app.setTranscript(messages, activities as never)

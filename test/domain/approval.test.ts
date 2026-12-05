@@ -149,7 +149,7 @@ test('n rejects and escape cancels', async () => {
 
 test('Focus approval keeps ownership while the remapped fold key precedes every decision', async () => {
   const { vt, app } = startApp()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': 'ctrl+x' }))
   for (const [key, expected] of [['y', 'allowed-once'], ['n', 'rejected'], ['\x1b', 'cancelled']] as const) {
     const decision = app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
@@ -164,7 +164,7 @@ test('Focus approval keeps ownership while the remapped fold key precedes every 
 
 test('Approval decision keys beat a conflicting inspection remap', async () => {
   const { vt, app } = startApp()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
     'app.exit.request': false,
     'app.transcript.toggleExpand': 'ctrl+c',

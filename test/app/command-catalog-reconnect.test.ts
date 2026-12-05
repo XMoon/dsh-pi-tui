@@ -382,9 +382,8 @@ function fakeRunnerDeps(options: {
     reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
+    displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
-    focusEnabled: () => false,
-    setFocusMode: () => {},
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -503,7 +502,6 @@ function fakeRunnerDeps(options: {
         : { awaitWorkspacePreflight: options.awaitWorkspacePreflight }),
     },
     status: {
-      forceContextMeasurement: () => undefined,
       forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
       sessionCwd: () => '/ws',
       refresh: () => {},

@@ -69,7 +69,7 @@ test('fullscreen Focus: an expanded root wins over an expanded user on Ctrl+O (r
     ],
     new Map([[1, activity(1)]]),
   )
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   let rows = await viewRows(vt)
   const markerY = rows.findIndex(row => row.includes('rows compacted'))
@@ -99,7 +99,7 @@ test('fullscreen Focus: an expanded root wins over an expanded user on Ctrl+O (r
   // addendum), so the assertion targets the card shape, not any trace.
   assert.ok(!view.includes('Read a [ok]'), `the Thought root collapses too (Collapse All):\n${view}`)
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -112,7 +112,7 @@ test('fullscreen Focus: a body click collapses only the user, the Thought root k
     ],
     new Map([[1, activity(1)]]),
   )
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   // Expand the Thought root (the Ctrl+O bulk), then the long user via its
   // marker — the two disclosures coexist.
@@ -135,6 +135,6 @@ test('fullscreen Focus: a body click collapses only the user, the Thought root k
   assert.ok(!rows.join('\n').includes('u-5'), 'the user middle is hidden again')
   assert.ok(rows.some(row => row.includes('Read')), 'the Thought root stays expanded (its state is unchanged)')
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })

@@ -241,7 +241,6 @@ function setupProof(options: ProofOptions): SinkHarness {
     captureLiveSessionScope: () => ownershipCore.captureLiveSessionScope(),
     isSessionScopeCurrent: (scope: never) => ownershipCore.isSessionScopeCurrent(scope),
     sessionReader,
-    forceContextMeasurement: () => forceResult().value,
     forceContextMeasurementResult: forceResult,
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: (listener: () => void) => {
@@ -250,7 +249,6 @@ function setupProof(options: ProofOptions): SinkHarness {
     },
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => false,
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged', preset }),
     refreshStatus: () => {},
     copyToClipboard: async () => true,

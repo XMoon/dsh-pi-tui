@@ -817,20 +817,13 @@ export interface TuiCommandRunner {  ctx: Context
     signal?: AbortSignal,
   ): Promise<{ ownership: 'current' | 'superseded'; outcome: import('./runtime/session-policy-port.ts').SessionPolicySetOutcome | undefined }>
   refreshStatus(): void
-  /** PR D2: the explicit About/status context force — measures NOW through
-   * the runner's context coordinator (mark dirty + semantic SessionReader),
-   * repaints the footer cheaply, and returns the fresh (or last-good)
-   * value for the panel. Panel and footer share ONE cached measurement —
-   * a caller SHOULD prefer this over a direct sessionReader read (which
-   * would bypass the cache and could duplicate an in-flight measurement).
-   * Optional: stubs without the coordinator fall back to a direct
-   * sessionReader read. */
-  forceContextMeasurement?(): number | undefined
   /**
-   * C3: the explicit force with its OBSERVATION — the SAME coordinator
-   * measurement as {@link forceContextMeasurement}, plus the attempt's own
-   * classification (`fresh` / `last-known` / `unavailable`). REQUIRED: the
-   * About projection must never relabel a cached value as a fresh read.
+   * C3: the explicit About/status context force with its OBSERVATION —
+   * measures NOW through the runner's context coordinator (mark dirty +
+   * semantic SessionReader), repaints the footer cheaply, and returns the
+   * attempt's classification (`fresh` / `last-known` / `unavailable`).
+   * REQUIRED: the About projection must never relabel a cached value as a
+   * fresh read.
    */
   forceContextMeasurementResult(): import('./domain/status/context-measurement.ts').ContextMeasureResult
   /**
@@ -874,18 +867,14 @@ export interface TuiCommandRunner {  ctx: Context
   /** Shared with prompt assembly; settings changes take effect on the next step. */
   readonly gitAttributionState: GitAttributionState
   /** The canonical display preset (the authoritative runtime state). */
-  displayPreset?(): DisplayPreset
+  displayPreset(): DisplayPreset
   /** Apply a canonical display preset through the shared setter. */
-  setDisplayPreset?(preset: DisplayPreset): DisplayPresetApplyResult
+  setDisplayPreset(preset: DisplayPreset): DisplayPresetApplyResult
   /** M6 PR-C C3: fired after a display-preset mutation whose local state
    * update bypassed the shared `settings.setDisplayPreset` seam (the Settings
    * workspace commit path applies through the app directly). The Split-Client
    * presence owner re-projects the new view to the Host. */
   onDisplayPresetMutated?(): void
-  /** @deprecated Compatibility facade for existing command-only callers. */
-  focusEnabled(): boolean
-  /** @deprecated Compatibility facade; production commands use setDisplayPreset. */
-  setFocusMode(enabled: boolean): void
   /** Apply the completion-notification MODE ('unfocused' | 'always' |
    * 'off') to the runtime controller (the /settings panel write; the
    * panel persists the raw string through the config port). */

@@ -224,7 +224,6 @@ async function mountChain(): Promise<Chain> {
       transitionTo: async (steps: { create: () => Promise<unknown> }) => ({ ok: true, next: await steps.create() }) as never,
     },
     status: {
-      forceContextMeasurement: () => undefined,
       forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
       sessionCwd: () => '/tmp',
       refresh: () => {},

@@ -25,7 +25,6 @@ import { resolveDisplayPreset, type DisplayState } from '../../src/domain/displa
 import {
   FocusActivityComponent,
   focusCollapsedBody,
-  focusDisclosureIcon,
   focusDisclosureSemantic,
   focusDurationText,
   focusPreparingSummary,
@@ -1383,26 +1382,11 @@ test('a completed Focus turn renders Turn complete instead of Thought', () => {
   assert.ok(!header.includes('Thought'), `the live label must not read Thought: ${header}`)
 })
 
-test('the whale icon encodes ONLY the disclosure state (plan §2/§39)', () => {
-  assert.equal(focusDisclosureIcon(false), '🐋')
-  assert.equal(focusDisclosureIcon(true), '🐳')
-  // Every collapsed state — running, settled, failed, interrupted — reads
-  // the SAME collapsed whale; the outcome lives in the label.
-  const running = activityOf(0, [eventAt('turn/start', { turn: 0 }, 1000, 0)])
-  const done = activityOf(0, completedTurn(0, 0, 1000))
+test('the header line uses the disclosure glyph without legacy status symbols (plan §2/§39)', () => {
   const failed = activityOf(0, [
     eventAt('turn/start', { turn: 0 }, 1000, 0),
     eventAt('turn/end', { turn: 0, reason: { kind: 'error', error: { code: 'E', message: 'boom' } } }, 2000, 1),
   ])
-  const interrupted = activityOf(0, [
-    eventAt('turn/start', { turn: 0 }, 1000, 0),
-    eventAt('turn/end', { turn: 0, reason: { kind: 'interrupted' } }, 2000, 1),
-  ])
-  for (const activity of [running!, done!, failed!, interrupted!]) {
-    assert.equal(focusDisclosureIcon(false), '🐋', 'collapsed is ALWAYS 🐋')
-    assert.equal(focusDisclosureIcon(true), '🐳', 'expanded is ALWAYS 🐳')
-  }
-  // The old mixed symbols are gone from the header line.
   const header = formatFocusHeaderLine(failed!, false, 'idle', '1s', 120, actionStatsOf(0))
   assert.ok(header.includes('🐋 Failed after 1s'), header)
   assert.ok(!header.includes('◐') && !header.includes('▸') && !header.includes('▾') && !header.includes('⚠'), header)

@@ -252,7 +252,6 @@ async function setupEnvironment(): Promise<Harness> {
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => false,
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged' as const, preset }),
     copyToClipboard: async () => true,
     refreshStatus: () => {},

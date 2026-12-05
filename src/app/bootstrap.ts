@@ -3694,7 +3694,6 @@ export function applyRunnerWithRuntime(
         transitionToActualId: (steps) => sessionRuntime.transitionTo(steps),
       },
       status: {
-        forceContextMeasurement: () => status.forceContextMeasurement(),
         forceContextMeasurementResult: () => status.forceContextMeasurementResult(),
         sessionCwd: () => status.sessionCwd(),
         refresh: () => status.refresh(),

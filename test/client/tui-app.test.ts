@@ -5294,7 +5294,7 @@ test('opening an approval freezes the live Focus timer through the app projectio
     { type: 'turn/start', seq: 0, time: startedAt, data: { turn: 0 } } as SessionEvent,
     { type: 'user/message', surfaceOp: 'append', seq: SessionSeq(1), time: startedAt + 1, data: { id: MessageId('f1'), role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } } } as SessionEvent,
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   app.setTranscript(folder.messages(), folder.turnActivities())
   await vt.waitForRender()
@@ -5331,7 +5331,7 @@ test('an approval that opens before the delayed transcript repaint keeps the pre
     { type: 'turn/start', seq: 0, time: startedAt, data: { turn: 0 } } as SessionEvent,
     { type: 'user/message', surfaceOp: 'append', seq: SessionSeq(1), time: startedAt + 1, data: { id: MessageId('race1'), role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } } } as SessionEvent,
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   const decision = app.showApprovalPrompt({ toolName: 'bash' })
   decision.catch(() => {})
@@ -5362,7 +5362,7 @@ test('an approval that opens AND resolves before the delayed transcript repaint 
     { type: 'turn/start', seq: 0, time: startedAt, data: { turn: 0 } } as SessionEvent,
     { type: 'user/message', surfaceOp: 'append', seq: SessionSeq(1), time: startedAt + 1, data: { id: MessageId('race2'), role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } } } as SessionEvent,
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   const decision = app.showApprovalPrompt({ toolName: 'bash' })
   await vt.waitForRender()
@@ -5394,7 +5394,7 @@ test('two live activities published together both keep the pre-wait span', async
     { type: 'turn/start', seq: 0, time: startedAt, data: { turn: 0 } } as SessionEvent,
     { type: 'turn/start', seq: 1, time: startedAt + 1, data: { turn: 1 } } as SessionEvent,
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   const decision = app.showApprovalPrompt({ toolName: 'bash' })
   await vt.waitForRender()
@@ -5427,7 +5427,7 @@ test('an approval resolved before turn/end and before the delayed publish still 
     { type: 'turn/start', seq: 0, time: startedAt, data: { turn: 0 } } as SessionEvent,
     { type: 'user/message', surfaceOp: 'append', seq: SessionSeq(1), time: startedAt + 1, data: { id: MessageId('race3'), role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } } } as SessionEvent,
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   const decision = app.showApprovalPrompt({ toolName: 'bash' })
   await vt.waitForRender()
@@ -5455,7 +5455,7 @@ test('a session switch resets the Focus timer phase and pause windows', async ()
   app.start()
 
   startedApps.add(app)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   const decision = app.showApprovalPrompt({ toolName: 'bash' })
   await vt.waitForRender()
@@ -5530,7 +5530,7 @@ test('the live timer keeps freezing while the transcript window shows history', 
     { type: 'turn/start', seq: 3, time: startedAt, data: { turn: 1 } } as SessionEvent,
     { type: 'user/message', surfaceOp: 'append', seq: SessionSeq(4), time: startedAt + 1, data: { id: MessageId('live1'), role: 'user', content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } } } as SessionEvent,
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   const activities = folder.turnActivities()
   app.setTranscript(folder.messages(), activities)

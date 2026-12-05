@@ -10645,11 +10645,6 @@ export class TuiApp {
     return { kind: 'applied', preset }
   }
 
-  /** @deprecated Use setDisplayPreset; retained for existing headless callers. */
-  setFocusMode(enabled: boolean): DisplayPresetApplyResult {
-    return this.setDisplayPreset(enabled ? 'focus' : 'full')
-  }
-
   /** Switch the structural icon palette at runtime (the /settings write
    * path). Applies IMMEDIATELY — no restart, no session reload: the
    * working frames follow the new style, the message/focus component

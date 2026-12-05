@@ -698,7 +698,7 @@ async function mountSettingsWorkspace(
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => app.displayPreset() === 'focus',
+    setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     refreshStatus: () => {},
     // THE point of this fixture: the real Remote settings port.
     tuiSettings: config.tuiSettings,

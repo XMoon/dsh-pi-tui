@@ -264,13 +264,13 @@ test('fullscreen: the compact marker advertises click plus the effective key wit
 test('fullscreen Focus: the marker is click-only (Ctrl+O owns the Thought bulk)', async () => {
   const { vt, app } = startApp()
   app.setTranscript([user(lines(11))])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   const view = (await viewRows(vt)).join('\n')
   assert.ok(view.includes('click to expand'), `click-only hint missing:\n${view}`)
   assert.ok(!view.includes('ctrl+o expand/collapse'), 'the dead Ctrl+O hint must not appear inside a fullscreen Focus')
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -410,14 +410,14 @@ test('regular Ctrl+O expansion does not leak into fullscreen Focus', async () =>
   let rows = await viewRows(vt)
   assert.ok(rows.some(row => row.includes('line5')), 'regular Ctrl+O expands the bubble')
 
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   rows = await viewRows(vt)
   assert.equal(compactMarkerCount(rows), 1, 'fullscreen Focus must re-collapse the persisted master expansion')
   assert.ok(!rows.some(row => row.includes('line5')), 'the middle is hidden again in fullscreen Focus')
   assert.ok(rows.some(row => row.includes('click to expand')), 'the click-only marker is the affordance there')
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -442,7 +442,7 @@ test('fullscreen marker click then Ctrl+O restores compact', async () => {
 test('fullscreen Focus: Ctrl+O collapses a marker-clicked user bubble', async () => {
   const { vt, app } = startApp(100, 40)
   app.setTranscript([user(lines(11))])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   let rows = await viewRows(vt)
   const markerY = rows.findIndex(row => row.includes('rows compacted'))
@@ -456,7 +456,7 @@ test('fullscreen Focus: Ctrl+O collapses a marker-clicked user bubble', async ()
   assert.equal(compactMarkerCount(rows), 1, 'Ctrl+O collapses the user bubble in fullscreen Focus')
   assert.ok(!rows.some(row => row.includes('line5')))
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -464,7 +464,7 @@ test('fullscreen Focus: Ctrl+O collapses a search-revealed user bubble without o
   const { vt, app } = startApp(100, 40)
   const message = user(lines(11))
   app.setTranscript([message])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   assert.equal(compactMarkerCount(await viewRows(vt)), 1)
 
@@ -477,7 +477,7 @@ test('fullscreen Focus: Ctrl+O collapses a search-revealed user bubble without o
   assert.equal(compactMarkerCount(rows), 1, 'the user-only collapse must restore compact')
   assert.ok(!rows.some(row => row.includes('line5')))
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -535,14 +535,14 @@ test('disabled regular search reveal does not leak an expansion into fullscreen 
   rows = await viewRows(vt)
   assert.equal(compactMarkerCount(rows), 0, 'the reveal must not write an override for a non-folded bubble')
 
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   rows = await viewRows(vt)
   assert.equal(compactMarkerCount(rows), 1, 'fullscreen Focus must fold and offer the click marker')
   assert.ok(!rows.some(row => row.includes('line5')), 'no stale expansion may hide the marker')
   assert.ok(rows.some(row => row.includes('click to expand')))
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -558,14 +558,14 @@ test('disabling the expand key then entering fullscreen Focus drops a stale sear
   // Disable the key, then enter fullscreen Focus: the override is now stale
   // and must not hide the Focus marker.
   app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': false }))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   rows = await viewRows(vt)
   assert.equal(compactMarkerCount(rows), 1, 'the stale override must be dropped on the transition')
   assert.ok(!rows.some(row => row.includes('line5')))
   assert.ok(rows.some(row => row.includes('click to expand')))
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 
@@ -985,7 +985,7 @@ test('fullscreen: the FINAL long user block stays complete and collapses by body
 test('fullscreen Focus: the expanded user collapses by a BODY click with no tail chrome', async () => {
   const { vt, app } = startApp(100, 40)
   app.setTranscript([user(lines(11)), { kind: 'assistant', turn: 0, text: 'done' }])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   let rows = await viewRows(vt)
   const markerY = rows.findIndex(row => row.includes('rows compacted'))
@@ -1000,7 +1000,7 @@ test('fullscreen Focus: the expanded user collapses by a BODY click with no tail
   rows = await viewRows(vt)
   assert.equal(compactMarkerCount(rows), 1, 'the click-only body collapse works')
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 

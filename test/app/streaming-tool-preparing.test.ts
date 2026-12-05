@@ -399,7 +399,7 @@ test('preparing rows are inert in the fullscreen hit map', async () => {
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   startedApps.add(app)
   app.start()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   const activity: TurnActivity = {
     turn: 1,
     completed: false,
@@ -472,7 +472,7 @@ test('renders preparing rows with the selected icon style and no spinner state',
   assert.ok(view.includes('Preparing Edit src/foo.ts... · 1.2 KiB'), `minimal preview missing:\n${view}`)
   assert.ok(!view.includes('~  Preparing Edit src/foo.ts...'), `minimal preview kept a symbol prefix:\n${view}`)
 
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   const focusActivity: TurnActivity = {
     turn: 1,
     completed: false,

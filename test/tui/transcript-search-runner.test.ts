@@ -341,7 +341,7 @@ test('runner Focus search: command detail needs no root reveal, hidden Process d
   ]
   const fixture = await mountSearchRunner(t, 1, [], 'unused', events)
   const { app } = fixture
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   await fixture.settleRender()
   assert.equal(app.focusExpandedTurnsForTest().size, 0, 'precondition: the logical Turn starts collapsed')
 
@@ -473,7 +473,7 @@ test('runner Focus search: an off-window standalone compaction hit re-windows to
 
   const fixture = await mountSearchRunner(t, TURN_COUNT, [], 'unused', events)
   const { app, projections } = fixture
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   await fixture.settleRender()
   assert.equal(app.focusExpandedTurnsForTest().size, 0, 'precondition: every real Turn starts collapsed')
 
@@ -575,7 +575,7 @@ test('runner Focus search: a fail-open Work member never promotes a phantom Work
   ]
   const fixture = await mountSearchRunner(t, 2, [], 'unused', events)
   const { app } = fixture
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   await fixture.settleRender()
   const search = async (query: string): Promise<TranscriptMessage | undefined> => {
     app.closeTranscriptSearch()
@@ -646,7 +646,7 @@ test('runner Focus search: a suppressed pending final stays source-only and prom
   ]
   const fixture = await mountSearchRunner(t, 2, [], 'unused', events)
   const { app } = fixture
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   await fixture.settleRender()
   app.closeTranscriptSearch()
   app.startTranscriptSearch('full')

@@ -260,7 +260,7 @@ function setup(options: {
     progressUpdatesState: { mode: 'milestones' },
     responseStyleState: { style: 'default' },
     gitAttributionState: { mode: 'off' },
-    focusEnabled: () => false, setFocusMode: () => {},
+    displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused',
     currentNotificationMethod: () => 'auto', setNotificationMethod: () => {},
     setTerminalProgressMode: () => {}, updateWelcomeCard: () => {},

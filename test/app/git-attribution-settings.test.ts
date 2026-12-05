@@ -198,8 +198,6 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     gitAttributionState,
     displayPreset: () => 'full',
     setDisplayPreset: () => ({ kind: 'applied' as const, preset: 'full' }),
-    focusEnabled: () => false,
-    setFocusMode: () => {},
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},

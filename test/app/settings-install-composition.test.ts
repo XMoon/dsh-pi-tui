@@ -256,7 +256,7 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
     tuiSettings: undefined, currentNotificationMethod: () => 'terminal', currentNotificationMode: () => 'all',
     setNotificationMethod: async () => {}, setNotificationMode: async () => {}, currentPreset: () => undefined,
     currentSessionRouting: () => undefined, currentSessionStats: () => undefined, sessionCwd: () => undefined, sessionReader: undefined,
-    displayPreset: () => undefined, setDisplayPreset: async () => {}, focusEnabled: () => false, setFocusMode: async () => {},
+    displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setTerminalProgressMode: async () => {}, setSessionApprovalPolicy: async () => {}, refreshStatus: () => {},
     forceContextMeasurementResult: () => undefined, gitAttributionState: () => undefined, progressUpdatesState: () => undefined, applyFooterSettings: () => {},
   }

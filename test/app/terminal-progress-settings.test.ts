@@ -190,8 +190,6 @@ function setupSettings(options: { terminalProgress?: string; failWrite?: boolean
     gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full',
     setDisplayPreset: () => ({ kind: 'applied' as const, preset: 'full' }),
-    focusEnabled: () => false,
-    setFocusMode: () => {},
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setNotificationMethod: () => {},
     setTerminalProgressMode: (mode) => {

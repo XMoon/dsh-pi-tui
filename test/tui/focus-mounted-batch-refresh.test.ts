@@ -131,7 +131,7 @@ test('fullscreen row-map refresh never rebuilds or disposes the mounted transcri
     eventAt('step/start', { turn: 1, step: 1 }, 3),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     app.setWorking(true)
     folder.applyLiveInput(liveStart())
@@ -227,7 +227,7 @@ test('fullscreen row-map remeasure keeps the active View wrapper on the mounted 
     }, 2),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     app.setWorking(true)
     folder.applyLiveInput(liveStart())

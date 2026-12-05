@@ -210,8 +210,6 @@ function setupSettings(options: { notificationMode?: string; notificationMethod?
     gitAttributionState: { mode: 'off' },
     displayPreset: () => displayState.preset,
     setDisplayPreset: preset => { displayState.preset = preset; return { kind: 'applied', preset } },
-    focusEnabled: () => displayState.preset === 'focus',
-    setFocusMode: () => {},
     setNotificationMode: (mode) => { appliedModes.push(mode); liveMode = parseNotificationMode(mode) },
     currentNotificationMode: () => liveMode,
     currentNotificationMethod: () => liveMethod,
