@@ -8567,3 +8567,65 @@ test('a reentrant snapshot during the busy repaint revokes the PiTUI Fork dispat
   assert.deepEqual(forks, [OTHER], 'the fresh page dispatches exactly once')
   panel.dispose()
 })
+
+test('a PiTUI Fork rejection after its page is retired does not write the successor status', async () => {
+  let rejectFork!: (error: Error) => void
+  let starts = 0
+  const readSnapshot = (revision: number, includeOther: boolean): SessionBrowserReadSnapshot => snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      ...(includeOther ? [row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' })] : []),
+    ],
+    workspace: {
+      revision,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  const host: SessionWorkspacePanelHost = {
+    rows: () => 30,
+    columns: () => 100,
+    requestRender: () => {},
+    notice: () => undefined,
+    onQueryChange: () => {},
+    onResume: () => {},
+    readMarkdown: async () => ({ kind: 'unavailable' }),
+    onClose: () => {},
+    onForkSession: () => {
+      starts += 1
+      return new Promise((_, reject) => { rejectFork = reject })
+    },
+    onCopySessionId: async () => true,
+  }
+  const panel = new SessionWorkspacePanel(host, { initialMode: 'browse', initialBrowseScope: 'all', currentSessionId: CURRENT })
+  panel.setSnapshot(readSnapshot(4, true))
+  const paint = (): string => stripTerminalSequences(panel.render(100).join('\n'))
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(paint()); step += 1) {
+    panel.handleInput('\x1b[B')
+  }
+  assert.match(paint(), /^> .*Other session/m, 'Other is the painted selected row')
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Fork session [F]'), 'the page offers Fork')
+  panel.handleInput('f')
+  assert.equal(starts, 1, 'the selected Fork reached its sink once')
+  assert.ok(paint().includes('Forking…'), `the busy page states the pending work:\n${paint()}`)
+
+  // The target disappears while the Host sink is still pending: the page
+  // retires first, then the old promise rejects into the successor context.
+  panel.setSnapshot(readSnapshot(5, false))
+  assert.ok(!paint().includes('Session Actions'), 'the retired page returned to its legal successor')
+  rejectFork(new Error('cold selected preflight failed'))
+  await Promise.resolve()
+  const after = paint()
+  assert.ok(!after.includes('cold selected preflight failed'),
+    'the old Fork rejection never writes the successor status')
+  assert.ok(!after.includes('Fork unavailable'),
+    'the old rejection is not misreported as a new stale attempt')
+  assert.match(after, /Current session/, 'the successor still paints the same current Session')
+  assert.ok(after.includes('Sessions · 1'), 'the successor is the legal Browse context')
+  panel.dispose()
+})

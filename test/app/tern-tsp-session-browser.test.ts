@@ -3898,3 +3898,66 @@ test('the native Actions page commits Fork through Select/f/Enter and preserves 
   assert.equal(forks.length, 2, 'Back dispatches no child publication')
   assert.equal(props(pane).selected, 'session:session-other')
 })
+
+test('a TSP Fork rejection after its page is retired does not notify the successor', async (t) => {
+  let rejectFork!: (error: Error) => void
+  let starts = 0
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), {
+    onAddDirectory: () => {},
+    onCopySessionId: async () => true,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    sessionBrowserView: new SessionBrowserViewOwner(),
+    onForkSession: () => {
+      starts += 1
+      return new Promise((_, reject) => { rejectFork = reject })
+    },
+  })
+  const { pane } = m
+  await waitUntil('the ordinary row is listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the ordinary row is selected', () => props(pane).selected === 'session:session-other')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Fork session [F]')
+  await waitUntil('the Fork sink is pending', () => starts === 1)
+  assert.ok(!sheetText(pane, 'dock').includes('Forked'), 'the pending Fork has no result notice yet')
+
+  // The target disappears while the Host sink is still pending: the presenter
+  // retires the old page first, then that old promise rejects.
+  m.publishSnapshot({
+    listState: 'ready',
+    rows: [row('session-current', { live: true })],
+    query: '',
+    resumePending: false,
+    searchState: 'idle',
+    searchResults: [],
+    hasMore: false,
+    listRevision: 2,
+    workspace: {
+      revision: 2,
+      state: 'ready',
+      facts: [{
+        workspaceId: ARCHIVE_WORKSPACE,
+        path: '/srv/archive',
+        title: 'Archive',
+        sessionIds: ['session-current'],
+      }],
+      archivedSessionIds: new Set(['session-archived']),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  await waitUntil('the old Actions page retires', () => props(pane).title === 'Sessions')
+  const frames = pane.frameCount()
+  rejectFork(new Error('cold selected TSP preflight failed'))
+  // One event-loop turn flushes the wrapper's rejection and the presenter's
+  // terminal handler. The NEW handler performs no successor repaint.
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const dock = sheetText(pane, 'dock')
+  assert.ok(!dock.includes('cold selected TSP preflight failed'),
+    'the old Fork rejection never enters the successor Dock notice')
+  assert.ok(!dock.includes('Fork unavailable'),
+    'the old rejection is not misreported as a new stale attempt')
+  assert.equal(pane.frameCount(), frames, 'the old Fork rejection does not repaint the successor')
+  assert.equal(m.fatals.length, 0)
+})

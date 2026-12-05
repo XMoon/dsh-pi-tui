@@ -1984,12 +1984,12 @@ export class SessionWorkspacePanel implements Component {
       try {
         pending = run(target, liveSeat)
       } catch (error) {
-        this.failActionPage(page, error)
+        this.failForkPage(page, error)
         return
       }
       pending.then(
         outcome => this.settleForkOutcome(page, outcome),
-        error => this.failActionPage(page, error),
+        error => this.failForkPage(page, error),
       )
       return
     }
@@ -2294,6 +2294,19 @@ export class SessionWorkspacePanel implements Component {
 
   private forkOutcomeStatus(outcome: SessionForkActionOutcome): string {
     return outcome.kind === 'stale' ? 'Fork unavailable — view changed' : outcome.notice
+  }
+
+  /** A Fork rejection belongs to the ORIGINAL page only. A page retired while
+   *  the Host work was in flight keeps its real error in the shared owner's
+   *  diagnostics but never writes it into the successor page. */
+  private failForkPage(page: SessionActionsPage, error: unknown): void {
+    if (this.disposed || this.actionsPage !== page) return
+    page.busy = false
+    page.pending = undefined
+    this.actionsPage = undefined
+    this.focus = page.returnFocus
+    this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+    this.host.requestRender()
   }
 
   /** The busy row of the in-flight Actions verb, so a pin never claims it is

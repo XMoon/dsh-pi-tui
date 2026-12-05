@@ -22,6 +22,7 @@ import type {
   SessionArchiveMutationResult,
   SessionPinMutationResult,
 } from '../../runtime/session-archive-mutation-port.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { SelectedForkResult } from '../session/runtime.ts'
 import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
 import type {
@@ -326,6 +327,15 @@ export class SessionArchiveActionOwner {
     this.inFlight.add(target.sessionId)
     try {
       return this.settleFork(await run(target, canDispatch))
+    } catch (error) {
+      // A pre-dispatch failure may arrive after its renderer page was retired;
+      // keep the real diagnostic at the shared owner even when no page can show
+      // it, then let the renderer's own settlement rejection path decide.
+      this.deps.diag.warn('selected fork failed before settlement', {
+        sessionId: target.sessionId,
+        error: safeErrorMessage(error),
+      })
+      throw error
     } finally {
       this.inFlight.delete(target.sessionId)
     }

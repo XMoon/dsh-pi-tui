@@ -2086,12 +2086,12 @@ export class TspSessionBrowser {
     try {
       pending = run(target, liveSeat)
     } catch (error) {
-      this.failMenuPage(panel, page, error)
+      this.failForkMenuPage(panel, page, error)
       return
     }
     pending.then(
       (outcome) => this.settleForkOutcome(panel, page, outcome),
-      (error: unknown) => this.failMenuPage(panel, page, error),
+      (error: unknown) => this.failForkMenuPage(panel, page, error),
     )
   }
 
@@ -2099,6 +2099,16 @@ export class TspSessionBrowser {
     if (this.current() !== panel || !this.canInteract()) return false
     if (panel.page !== 'actions' || panel.actionsPage !== page || page.target.sessionId === undefined) return false
     return visibleRows(panel).some(row => row.id === page.target.sessionId)
+  }
+
+  private failForkMenuPage(panel: SessionBrowserPanel, page: ActionsPage, error: unknown): void {
+    if (this.current() !== panel) return
+    // The shared owner already diagnosed the real pre-dispatch failure. A
+    // retired page must not push that error into the current successor.
+    if (panel.actionsPage !== page) return
+    page.busy = false
+    page.pending = undefined
+    this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
   }
 
   private settleForkOutcome(panel: SessionBrowserPanel, page: ActionsPage, outcome: SessionForkActionOutcome): void {
