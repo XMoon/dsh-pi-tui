@@ -199,3 +199,126 @@ test('disposing the owner invalidates every capture', () => {
 
   assert.equal(capture.isCurrent(), false)
 })
+
+// ── SB-5: a really removed registered Workspace revokes the create authority ──
+
+test('removing the confirmed Workspace revokes its create capture and never falls back to the launch proposal', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  owner.setResolvedWorkspace('workspace-b', '/host/b')
+  const before = owner.capture()
+  assert.ok(before !== undefined)
+
+  owner.revokeRemovedWorkspace('workspace-b')
+
+  assert.equal(owner.capture(), undefined, 'the removed registration is no longer a legal Host target')
+  assert.equal(before.isCurrent(), false, 'the capture taken before the removal is fenced')
+  const snapshot = owner.snapshot()
+  assert.equal(snapshot.status, 'unselected')
+  assert.equal(snapshot.intent, undefined)
+  assert.equal(snapshot.workspaceId, undefined)
+  assert.equal(snapshot.provenance, undefined)
+  assert.equal(snapshot.displayPath, undefined, 'no launch-cwd proposal is revived by a removal')
+  assert.equal(snapshot.error, undefined, 'a removal is not a rejection')
+})
+
+test('removing another Workspace leaves the confirmed selection and its capture current', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  owner.setResolvedWorkspace('workspace-b', '/host/b')
+  const capture = owner.capture()
+  assert.ok(capture !== undefined)
+
+  owner.revokeRemovedWorkspace('workspace-other')
+
+  assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-b' })
+  assert.equal(capture.isCurrent(), true, 'an unrelated removal never stale the selection')
+  assert.equal(owner.snapshot().status, 'confirmed')
+})
+
+test('removing the confirmed Workspace while another path verifies keeps that verification alive and current', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  owner.setResolvedWorkspace('workspace-b', '/host/b')
+  const verification = owner.beginPathVerification('/host/c')
+
+  owner.revokeRemovedWorkspace('workspace-b')
+
+  assert.equal(verification.isCurrent(), true, 'revoking the create authority does not cancel an independent verification')
+  assert.equal(owner.snapshot().status, 'verifying')
+  assert.equal(owner.snapshot().displayPath, '/host/c')
+  assert.equal(owner.capture(), undefined, 'the owner has no usable create intent meanwhile')
+
+  const committed = owner.commitVerifiedPath(verification, 'workspace-c', '/host/canonical-c')
+  assert.ok(committed !== undefined, 'C success on its still-current token commits the exact new id')
+  assert.deepEqual(committed.intent, { kind: 'workspace-id', workspaceId: 'workspace-c' })
+  assert.equal(owner.snapshot().provenance, 'manual')
+  assert.equal(committed.revision > 0, true)
+})
+
+test('a failed verification after the confirmed Workspace was removed leaves the owner unselected and never restores it', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  owner.setResolvedWorkspace('workspace-b', '/host/b')
+  const verification = owner.beginPathVerification('/host/c')
+  owner.revokeRemovedWorkspace('workspace-b')
+
+  owner.rejectPathVerification(verification, 'Directory unavailable on Host')
+
+  const snapshot = owner.snapshot()
+  assert.equal(snapshot.status, 'rejected', 'the real failure stays visible')
+  assert.equal(snapshot.intent, undefined, 'no target means nothing to create in')
+  assert.equal(owner.capture(), undefined)
+  assert.equal(snapshot.workspaceId, undefined, 'the removed B is never restored')
+  assert.equal(snapshot.error, 'Directory unavailable on Host')
+  assert.equal(verification.isCurrent(), false, 'the rejection terminates the verification')
+})
+
+test('a newer selection supersedes the older verification and its late commit is inert', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  owner.setResolvedWorkspace('workspace-b', '/host/b')
+  const verification = owner.beginPathVerification('/host/c')
+  owner.revokeRemovedWorkspace('workspace-b')
+  owner.setResolvedWorkspace('workspace-d', '/host/d')
+
+  assert.equal(verification.isCurrent(), false, 'D makes the C token stale')
+  assert.equal(owner.commitVerifiedPath(verification, 'workspace-c', '/host/c'), undefined)
+  assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-d' }, 'the late C result does not touch D')
+})
+
+test('a Workspace really removed before its late resolve reply cannot be revived as the next-create authority', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  const verification = owner.beginPathVerification()
+  // The removal lands while the launch path's Host-issued id is still unknown.
+  owner.revokeRemovedWorkspace('workspace-c')
+
+  assert.equal(verification.isCurrent(), true, 'the verification itself is not cancelled')
+  const committed = owner.commitVerifiedPath(verification, 'workspace-c', '/host/canonical-c')
+  assert.equal(committed, undefined, 'the deleted registration never becomes the create authority')
+  const snapshot = owner.snapshot()
+  assert.equal(snapshot.workspaceId, undefined, 'no confirmed id was adopted')
+  assert.notEqual(snapshot.status, 'confirmed')
+  // The unregistered launch-path PROPOSAL is a different authority: the
+  // removal of an id it never knew does not clear it (no cwd guess).
+  assert.deepEqual(owner.capture()?.intent, { kind: 'host-path', path: '/launch' })
+})
+
+test('a removal recorded for one verification does not leak into a later verification of the same path', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  const first = owner.beginPathVerification('/host/c')
+  owner.revokeRemovedWorkspace('workspace-c')
+  owner.rejectPathVerification(first, 'first attempt refused')
+
+  // A NEW explicit verification of the same directory is a new operation.
+  const again = owner.beginPathVerification('/host/c')
+  const committed = owner.commitVerifiedPath(again, 'workspace-c', '/host/canonical-c')
+  assert.ok(committed !== undefined, 'a fresh Host-issued registration of the same directory is a legal target')
+  assert.deepEqual(committed.intent, { kind: 'workspace-id', workspaceId: 'workspace-c' })
+})
+
+test('a plain Host-path proposal is never cleared by a removal guessed from its path', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch')
+  const before = owner.capture()
+  assert.ok(before !== undefined)
+
+  owner.revokeRemovedWorkspace('/launch')
+
+  assert.deepEqual(owner.capture()?.intent, { kind: 'host-path', path: '/launch' }, 'an unregistered proposal has no Workspace id to revoke')
+  assert.equal(before.isCurrent(), true)
+})

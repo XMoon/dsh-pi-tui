@@ -26,6 +26,7 @@ import type {
   SessionArchiveMutationResult,
   SessionArchiveOptions,
   SessionPinMutationResult,
+  WorkspaceMutationResult,
 } from '../session-archive-mutation-port.ts'
 import type { RemoteConnectionGenerationSource } from './session-reader-remote.ts'
 import type { RemoteReadResult } from './session-reader-remote.ts'
@@ -46,6 +47,17 @@ export interface RemoteWorkspaceArchiveNamespaceLike {
   unpinSession(request: {
     readonly sessionId: string
   }): Promise<RemoteReadResult<{ readonly pinnedSessionIds: readonly string[] }>>
+  rename(request: {
+    readonly workspaceId: string
+    readonly title: string
+  }): Promise<RemoteReadResult<{ readonly workspace: { readonly workspaceId: string; readonly title: string } }>>
+  delete(request: {
+    readonly workspaceId: string
+  }): Promise<RemoteReadResult<{ readonly deleted: true }>>
+  insertBefore(request: {
+    readonly workspaceId: string
+    readonly beforeWorkspaceId?: string
+  }): Promise<RemoteReadResult<{ readonly workspaceIds: readonly string[] }>>
 }
 
 /** Proved refusals that never dispatched a business write. */
@@ -60,6 +72,16 @@ const REMOTE_ARCHIVE_REFUSAL_CODES = new Set([
  *  pre-write denial/unavailable codes the archive mutation proves. */
 const REMOTE_PIN_REFUSAL_CODES = new Set([
   'session/not-found',
+  'gateway/bad-request',
+  'remote-access/denied',
+  'gateway/invocation-unavailable',
+])
+
+/** Proved registered-Workspace refusals: the official Controller's typed
+ *  request rejections plus the same pre-write denial/unavailable codes. */
+const REMOTE_WORKSPACE_REFUSAL_CODES = new Set([
+  'workspace/not-found',
+  'workspace/name-conflict',
   'gateway/bad-request',
   'remote-access/denied',
   'gateway/invocation-unavailable',
@@ -93,6 +115,16 @@ export function remotePinFailureOf(error: unknown): SessionPinMutationResult {
   const code = remoteFailureCode(error)
   const message = remoteFailureMessage(error)
   if (code !== undefined && REMOTE_PIN_REFUSAL_CODES.has(code)) {
+    return { kind: 'refused', code, message }
+  }
+  return { kind: 'indeterminate', message }
+}
+
+/** Classify one failed rename/remove/move reply. */
+export function remoteWorkspaceFailureOf(error: unknown): WorkspaceMutationResult {
+  const code = remoteFailureCode(error)
+  const message = remoteFailureMessage(error)
+  if (code !== undefined && REMOTE_WORKSPACE_REFUSAL_CODES.has(code)) {
     return { kind: 'refused', code, message }
   }
   return { kind: 'indeterminate', message }
@@ -154,10 +186,49 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
       message => ({ kind: 'indeterminate', message }))
   }
 
+  async renameWorkspace(workspaceId: string, title: string): Promise<WorkspaceMutationResult> {
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.rename({ workspaceId, title }),
+      captured,
+      value => ({ kind: 'renamed', workspaceId: value.workspace.workspaceId, title: value.workspace.title }),
+      remoteWorkspaceFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
+  async removeWorkspace(workspaceId: string): Promise<WorkspaceMutationResult> {
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.delete({ workspaceId }),
+      captured,
+      () => ({ kind: 'removed', workspaceId }),
+      remoteWorkspaceFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
+  async moveWorkspace(workspaceId: string, beforeWorkspaceId?: string): Promise<WorkspaceMutationResult> {
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.insertBefore({
+      workspaceId,
+      ...(beforeWorkspaceId === undefined ? {} : { beforeWorkspaceId }),
+    }),
+      captured,
+      value => ({ kind: 'moved', workspaceIds: value.workspaceIds }),
+      remoteWorkspaceFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
   private async settle<T, Result>(
     dispatch: () => Promise<RemoteReadResult<T>>,
     captured: RemoteConnectionGeneration,
-    success: () => Result,
+    success: (value: T) => Result,
     failure: (error: unknown) => Result,
     indeterminate: (message: string) => Result,
   ): Promise<Result> {
@@ -177,6 +248,6 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
       return indeterminate('the Host connection changed while the Workspace write settled')
     }
     if (!result.ok) return failure(result.error)
-    return success()
+    return success(result.value)
   }
 }

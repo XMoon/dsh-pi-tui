@@ -384,6 +384,25 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             runner.sessionArchiveAction!.pin({ sessionId, viewRevision }),
           onUnpinSession: (sessionId: string, viewRevision: number) =>
             runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
+          // SB-5: the registered-Folder verbs cross only when the shared owner
+          // really has them; the lease below re-proves its own currentness.
+          ...(!runner.sessionArchiveAction!.workspaceActionsAvailable ? {} : {
+            onRenameWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget, rawTitle: string) =>
+              runner.sessionArchiveAction!.renameWorkspace(target, rawTitle),
+            onMoveWorkspace: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.moveWorkspace(target, direction, liveAdmission),
+            workspaceMoveAnchor: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+            ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
+          }),
+          ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
+            onRemoveWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget) =>
+              runner.sessionArchiveAction!.removeWorkspace(target),
+          }),
         }),
         onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
         ...(runner.sessionBrowserView === undefined ? {} : {
@@ -507,6 +526,26 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           onForkSession: (target, liveAdmission) =>
             runner.sessionArchiveAction!.fork(target, liveAdmission),
         }),
+        // SB-5: the registered-Folder verbs of the native presenter. The
+        // shared owner proves the root/anchor/business admission; the read
+        // owner adds its active-open proof.
+        ...(!runner.sessionArchiveAction!.workspaceActionsAvailable ? {} : {
+          onRenameWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget, rawTitle: string) =>
+            runner.sessionArchiveAction!.renameWorkspace(target, rawTitle),
+          onMoveWorkspace: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.moveWorkspace(target, direction, liveAdmission),
+          workspaceMoveAnchor: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+          ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
+        }),
+        ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
+          onRemoveWorkspace: (target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget) =>
+            runner.sessionArchiveAction!.removeWorkspace(target),
+        }),
       }),
       onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
       sessionBrowserStatus: runner.sessionBrowserStatus,
@@ -620,8 +659,17 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
            isCancellation: () => runner.signal.aborted || !token.isCurrent(),
            onResult: (resolved) => {
              if (!token.isCurrent()) return
-             workspaceNextIntent.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
+             // The Host registered (or already knew) the directory, but that
+             // result becomes the next-create selection ONLY while this
+             // verification is still current and its Workspace was not really
+             // removed in the meantime. A revoked/deleted/replaced result is
+             // reported as not selected and never activates or refreshes.
+             const confirmed = workspaceNextIntent.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
              runner.updateWelcomeCard()
+             if (confirmed === undefined) {
+               finish({ kind: 'failed', message: 'Directory verified, but the Workspace selection was revoked.' })
+               return
+             }
              if (addOptions?.activateOnSuccess === true
                && runner.backendKind === 'remote'
                && runner.currentSessionId === undefined

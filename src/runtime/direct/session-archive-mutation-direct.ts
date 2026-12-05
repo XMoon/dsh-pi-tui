@@ -24,6 +24,7 @@ import type {
   SessionArchiveMutationResult,
   SessionArchiveOptions,
   SessionPinMutationResult,
+  WorkspaceMutationResult,
 } from '../session-archive-mutation-port.ts'
 
 /** The minimal Host context surface this adapter needs (structural). */
@@ -31,7 +32,7 @@ export interface DirectArchiveMutationContextLike {
   get(name: string): unknown
 }
 
-/** The official registry subset the mutation needs. */
+/** The official registry subset the archive/pin mutation needs. */
 export interface DirectWorkspaceArchiveRegistryLike {
   archiveSession(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   unarchiveSession(sessionId: string): Promise<void>
@@ -39,13 +40,31 @@ export interface DirectWorkspaceArchiveRegistryLike {
   unpinSession(sessionId: string): Promise<void>
 }
 
+/** The official `WorkspaceController` subset the registered-Workspace
+ *  rename/remove/move need. It is the SAME in-process service a Remote caller
+ *  reaches through the generated `workspace` namespace. */
+export interface DirectWorkspaceControllerLike {
+  rename(request: { readonly workspaceId: string; readonly title: string }): Promise<{ readonly workspace: { readonly workspaceId: string; readonly title: string } }>
+  delete(request: { readonly workspaceId: string }): Promise<{ readonly deleted: true }>
+  insertBefore(request: { readonly workspaceId: string; readonly beforeWorkspaceId?: string }): Promise<{ readonly workspaceIds: readonly string[] }>
+}
+
 const WORKSPACE_REGISTRY = 'workspaceRegistry'
+const WORKSPACE_CONTROLLER = 'workspaceController'
 
 /** Read the ONE official Host Workspace registry (the Direct archive authority). */
 export function directArchiveRegistry(
   ctx: DirectArchiveMutationContextLike,
 ): DirectWorkspaceArchiveRegistryLike | undefined {
   return ctx.get(WORKSPACE_REGISTRY) as DirectWorkspaceArchiveRegistryLike | undefined
+}
+
+/** Read the ONE official in-process Workspace Controller (the Direct
+ *  registered-Workspace mutation authority). */
+export function directWorkspaceController(
+  ctx: DirectArchiveMutationContextLike,
+): DirectWorkspaceControllerLike | undefined {
+  return ctx.get(WORKSPACE_CONTROLLER) as DirectWorkspaceControllerLike | undefined
 }
 
 /** Classify one registry rejection into the port's taxonomy. */
@@ -146,4 +165,58 @@ export class DirectSessionArchiveMutation implements SessionArchiveMutationPort 
       return pinFailureOf(error)
     }
   }
+
+  async renameWorkspace(workspaceId: string, title: string): Promise<WorkspaceMutationResult> {
+    const controller = directWorkspaceController(this.ctx)
+    if (controller === undefined) return controllerUnavailable()
+    try {
+      const { workspace } = await controller.rename({ workspaceId, title })
+      return { kind: 'renamed', workspaceId: workspace.workspaceId, title: workspace.title }
+    } catch (error) {
+      return workspaceFailureOf(error)
+    }
+  }
+
+  async removeWorkspace(workspaceId: string): Promise<WorkspaceMutationResult> {
+    const controller = directWorkspaceController(this.ctx)
+    if (controller === undefined) return controllerUnavailable()
+    try {
+      await controller.delete({ workspaceId })
+      return { kind: 'removed', workspaceId }
+    } catch (error) {
+      return workspaceFailureOf(error)
+    }
+  }
+
+  async moveWorkspace(workspaceId: string, beforeWorkspaceId?: string): Promise<WorkspaceMutationResult> {
+    const controller = directWorkspaceController(this.ctx)
+    if (controller === undefined) return controllerUnavailable()
+    try {
+      const { workspaceIds } = await controller.insertBefore({
+        workspaceId,
+        ...(beforeWorkspaceId === undefined ? {} : { beforeWorkspaceId }),
+      })
+      return { kind: 'moved', workspaceIds }
+    } catch (error) {
+      return workspaceFailureOf(error)
+    }
+  }
+}
+
+function controllerUnavailable(): WorkspaceMutationResult {
+  return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host Workspace controller is unavailable' }
+}
+
+/** Classify one Controller rejection. The official typed request refusals
+ *  (`gateway/bad-request`, `workspace/name-conflict`, `workspace/not-found`)
+ *  prove no write happened; every other failure happened after the call was
+ *  enqueued, so its durable result is unprovable. */
+function workspaceFailureOf(error: unknown): WorkspaceMutationResult {
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { readonly code?: unknown }).code
+    if (code === 'gateway/bad-request' || code === 'workspace/name-conflict' || code === 'workspace/not-found') {
+      return { kind: 'refused', code, message: safeErrorMessage(error) }
+    }
+  }
+  return { kind: 'indeterminate', message: safeErrorMessage(error) }
 }

@@ -21,10 +21,12 @@ import type {
   SessionArchiveMutationPort,
   SessionArchiveMutationResult,
   SessionPinMutationResult,
+  WorkspaceMutationResult,
 } from '../../runtime/session-archive-mutation-port.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { SelectedForkResult } from '../session/runtime.ts'
-import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
+import type { WorkspaceNextIntentOwner } from '../session/workspace-next-intent.ts'
 import type {
   SelectedSessionTitleAdmission,
   SelectedSessionTitleAuthority,
@@ -40,6 +42,16 @@ export interface SessionArchiveTarget {
   readonly sessionId: string
   readonly viewRevision: number
 }
+
+/** The exact painted registered Folder a Workspace gesture addressed. The
+ *  id is a Host-issued Workspace id, never a Session id. */
+export interface WorkspaceFolderTarget {
+  readonly workspaceId: string
+  readonly viewRevision: number
+}
+
+/** The two registry-neighbour moves of one painted Folder. */
+export type WorkspaceMoveDirection = 'up' | 'down'
 
 /** The exact painted row a selected Session Fork gesture addressed. */
 export interface SessionForkTarget extends SessionArchiveTarget {
@@ -79,6 +91,12 @@ export interface SessionRenameStoredIntent {
 /** A presenter/read-owner's live proof of the ORIGINAL edit gesture. It is
  *  local to this composition, never crosses into a Host or wire contract. */
 export type SessionRenameLiveAdmission = () => boolean
+
+/** The per-target in-flight key of one registered Folder. The prefix keeps a
+ *  Workspace id and a typed Session id from ever sharing one latch. */
+function folderKey(workspaceId: string): string {
+  return `workspace:${workspaceId}`
+}
 
 /** The pre-editor admission of one selected Rename gesture. */
 export type SessionRenameAdmissionOutcome =
@@ -137,6 +155,29 @@ export type SessionArchiveActionOutcome =
    *  second entry dispatches nothing and joins no operation. */
   | { readonly kind: 'busy'; readonly notice: string }
 
+/** The terminal answer of one registered-Workspace rename/move/remove
+ *  gesture. `moved.followed` settles once the Client-root observation has
+ *  presented the acknowledged order (or a later real order), lost its proof,
+ *  or dropped the target — the ONE window where the official follow may land
+ *  after the ACK. It is already resolved when the ACK itself found the view
+ *  current. */
+export type WorkspaceActionOutcome =
+  | { readonly kind: 'renamed'; readonly workspaceId: string; readonly title: string; readonly notice: string }
+  | { readonly kind: 'removed'; readonly workspaceId: string; readonly notice: string }
+  | {
+    readonly kind: 'moved'
+    readonly workspaceIds: readonly string[]
+    /** True when the accepted view already presents the ACK order. */
+    readonly settled: boolean
+    readonly followed: Promise<'order-observed' | 'invalidated' | 'target-gone'>
+    readonly notice: string
+  }
+  | { readonly kind: 'stale' }
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  | { readonly kind: 'refused'; readonly notice: string }
+  | { readonly kind: 'indeterminate'; readonly notice: string }
+  | { readonly kind: 'busy'; readonly notice: string }
+
 /** The notices the ONE notice sink receives. These are operation results, not
  *  registry facts. */
 export const SESSION_ARCHIVED_NOTICE = 'Session archived'
@@ -172,6 +213,12 @@ export const SESSION_FORK_BUSY_NOTICE = 'Session action already in progress'
 export const SESSION_FORK_UNAVAILABLE_NOTICE = 'Fork unavailable'
 export const SESSION_FORK_MIGRATION_NOTICE = 'Fork unavailable — open this session to complete migration'
 export const SESSION_FORK_UNKNOWN_NOTICE = 'Fork outcome unknown — refresh before any new operation'
+export const WORKSPACE_RENAMED_NOTICE = 'Workspace renamed'
+export const WORKSPACE_REMOVED_NOTICE = 'Workspace registration removed — files and sessions kept'
+export const WORKSPACE_MOVED_NOTICE = 'Workspace moved'
+export const WORKSPACE_ACTION_UNAVAILABLE_NOTICE = 'Workspace action unavailable'
+export const WORKSPACE_ACTION_BUSY_NOTICE = 'Workspace action already in progress'
+export const WORKSPACE_ACTION_UNKNOWN_NOTICE = 'Workspace change outcome unknown — do not retry automatically'
 
 /** The narrow dependencies of the action owner (no Browser/TUI coupling). */
 export interface SessionArchiveActionDeps {
@@ -204,6 +251,13 @@ export interface SessionArchiveActionDeps {
     target: SessionForkTarget,
     canDispatch: () => boolean,
   ) => Promise<SelectedForkResult>
+  /** SB-5: the ONE next-create intent owner, revoked by a proved Workspace
+   *  removal. Absent = no Remove entry is painted. */
+  readonly workspaceNextIntent?: Pick<WorkspaceNextIntentOwner, 'revokeRemovedWorkspace'>
+  /** SB-5: the existing reload gate's client-write counter. A dispatched
+   *  Folder write holds ONE count until its official settlement (never while
+   *  waiting for the follow); absent = no Folder write entry is painted. */
+  readonly beginClientWrite?: () => () => void
   readonly diag: Diag
 }
 
@@ -370,6 +424,219 @@ export class SessionArchiveActionOwner {
       case 'unavailable':
         return { kind: 'unavailable', notice: outcome.message }
     }
+  }
+
+  /** Whether this composition can offer the registered-Workspace verbs. */
+  get workspaceActionsAvailable(): boolean {
+    return this.deps.mutation !== undefined && this.deps.beginClientWrite !== undefined
+  }
+
+  /** Remove requires the next-create revocation seam as well: a deleted
+   *  next-create target must not survive as a legal Host request. */
+  get workspaceRemoveAvailable(): boolean {
+    return this.workspaceActionsAvailable && this.deps.workspaceNextIntent !== undefined
+  }
+
+  /** The ONE raw-order anchor of a Folder move. `up` lands the Folder before
+   *  its predecessor; `down` lands it before the Folder AFTER its successor
+   *  (before the successor itself would be its original position), and at the
+   *  end of the order the anchor is omitted (official append). An edge has no
+   *  legal anchor and dispatches nothing. Current/Next visual promotion never
+   *  enters this computation. */
+  workspaceMoveAnchor(
+    target: WorkspaceFolderTarget,
+    direction: WorkspaceMoveDirection,
+  ): { readonly beforeWorkspaceId: string | undefined; readonly hostPosition: number; readonly hostCount: number } | undefined {
+    const view = this.deps.observation.snapshot()
+    if (view.state !== 'ready' || view.revision !== target.viewRevision) return undefined
+    const order = view.items.map(item => item.workspaceId)
+    const index = order.indexOf(target.workspaceId)
+    if (index < 0) return undefined
+    if (direction === 'up') {
+      if (index === 0) return undefined
+      return { beforeWorkspaceId: order[index - 1], hostPosition: index + 1, hostCount: order.length }
+    }
+    if (index === order.length - 1) return undefined
+    const afterSuccessor = order[index + 2]
+    return {
+      beforeWorkspaceId: afterSuccessor,
+      hostPosition: index + 1,
+      hostCount: order.length,
+    }
+  }
+
+  /**
+   * Rename one registered Folder. The official Controller owns trim, the blank
+   * check and the same-name refusal; this owner only re-proves the painted
+   * root/target and reports THIS operation's outcome.
+   */
+  async renameWorkspace(target: WorkspaceFolderTarget, rawTitle: string): Promise<WorkspaceActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined || this.deps.beginClientWrite === undefined) {
+      return { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE }
+    }
+    if (this.folderBusy(target)) return { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE }
+    if (this.folderStale(target)) return { kind: 'stale' }
+    return this.dispatchFolder(target, () => mutation.renameWorkspace(target.workspaceId, rawTitle), result => {
+      switch (result.kind) {
+        case 'renamed': return { kind: 'renamed', workspaceId: result.workspaceId, title: result.title, notice: WORKSPACE_RENAMED_NOTICE }
+        default: return this.settleFolderFailure(result, 'Not renamed')
+      }
+    })
+  }
+
+  /**
+   * Remove one registered Folder. Only the registration goes; the official
+   * delete ACK is the exact-id proof that also revokes the next-create
+   * selection, even when the page that dispatched it is already gone.
+   */
+  async removeWorkspace(target: WorkspaceFolderTarget): Promise<WorkspaceActionOutcome> {
+    const mutation = this.deps.mutation
+    const nextIntent = this.deps.workspaceNextIntent
+    if (mutation === undefined || nextIntent === undefined || this.deps.beginClientWrite === undefined) {
+      return { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE }
+    }
+    if (this.folderBusy(target)) return { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE }
+    if (this.folderStale(target)) return { kind: 'stale' }
+    const outcome = await this.dispatchFolder(target, () => mutation.removeWorkspace(target.workspaceId), result => {
+      switch (result.kind) {
+        case 'removed': return { kind: 'removed', workspaceId: result.workspaceId, notice: WORKSPACE_REMOVED_NOTICE }
+        default: return this.settleFolderFailure(result, 'Not removed')
+      }
+    })
+    // Only a PROVED delete ACK revokes here. The root observation's real
+    // `remove` frame is the other (page-independent) producer; a lost ACK,
+    // an unknown view or a transient absence never claims a deletion.
+    if (outcome.kind === 'removed') nextIntent.revokeRemovedWorkspace(target.workspaceId)
+    return outcome
+  }
+
+  /**
+   * Move one registered Folder one raw-order step. The anchor is captured
+   * from the SAME accepted order the user saw and is never recomputed from a
+   * later row index. The official follow may land before or after the ACK, so
+   * the gesture keeps ONE operation-local witness of the accepted orders and
+   * resolves `followed` only against the real observation.
+   */
+  async moveWorkspace(
+    target: WorkspaceFolderTarget,
+    direction: WorkspaceMoveDirection,
+    liveAdmission?: () => boolean,
+  ): Promise<WorkspaceActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined || this.deps.beginClientWrite === undefined) {
+      return { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE }
+    }
+    if (this.folderBusy(target)) return { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE }
+    if (this.folderStale(target)) return { kind: 'stale' }
+    const anchor = this.workspaceMoveAnchor(target, direction)
+    if (anchor === undefined) return { kind: 'stale' }
+    const observation = this.deps.observation
+    // The operation-local witness: every real order the root accepted while
+    // this gesture was pending (order content only; never archive/upsert).
+    // It lives until the ACK order has been accepted (or the proof/target is
+    // gone), so it also covers the window where the follow lands AFTER the ACK.
+    const acceptedOrders: string[] = []
+    const record = (ids: readonly string[]): void => {
+      const key = ids.join('\u0000')
+      if (acceptedOrders.at(-1) !== key) acceptedOrders.push(key)
+    }
+    record(observation.snapshot().items.map(item => item.workspaceId))
+    let resolveFollowed!: (value: 'order-observed' | 'invalidated' | 'target-gone') => void
+    const followed = new Promise<'order-observed' | 'invalidated' | 'target-gone'>(resolve => { resolveFollowed = resolve })
+    const unsubscribe = observation.subscribe(frame => {
+      if (frame !== undefined && (frame.type === 'baseline' || frame.type === 'replace')) record(frame.items.map(item => item.workspaceId))
+      else if (frame !== undefined && frame.type === 'order') record(frame.workspaceIds)
+      const pending = pendingAck
+      if (pending === undefined) return
+      const current = observation.snapshot()
+      if (current.state !== 'ready') {
+        finish('invalidated')
+        return
+      }
+      if (!current.items.some(item => item.workspaceId === target.workspaceId)) {
+        finish('target-gone')
+        return
+      }
+      // The view presented the ACK order, or accepted it and then a NEWER
+      // real order: either way this page may derive its next legal move.
+      if (acceptedOrders.includes(pending)) finish('order-observed')
+    })
+    let pendingAck: string | undefined
+    let finished = false
+    const finish = (value: 'order-observed' | 'invalidated' | 'target-gone'): void => {
+      if (finished) return
+      finished = true
+      unsubscribe()
+      resolveFollowed(value)
+    }
+    const outcome = await this.dispatchFolder(target, () => mutation.moveWorkspace(
+      target.workspaceId,
+      anchor.beforeWorkspaceId,
+    ), result => {
+      switch (result.kind) {
+        case 'moved': {
+          pendingAck = result.workspaceIds.join('\u0000')
+          const view = observation.snapshot()
+          // The ACK is a real success even when the follow has not landed:
+          // never downgrade it to indeterminate, never replay it.
+          if (view.state === 'ready' && acceptedOrders.includes(pendingAck)) {
+            finish('order-observed')
+            return { kind: 'moved', workspaceIds: result.workspaceIds, settled: true, followed, notice: WORKSPACE_MOVED_NOTICE }
+          }
+          if (view.state !== 'ready') finish('invalidated')
+          else if (!view.items.some(item => item.workspaceId === target.workspaceId)) finish('target-gone')
+          return { kind: 'moved', workspaceIds: result.workspaceIds, settled: false, followed, notice: WORKSPACE_MOVED_NOTICE }
+        }
+        default: return this.settleFolderFailure(result, 'Not moved')
+      }
+    })
+    if (outcome.kind !== 'moved') finish('invalidated')
+    return outcome
+  }
+
+  /** The ONE dispatch of a registered-Workspace write. The client-write
+   *  count is held from the real business admission until the official
+   *  settlement only (never while a renderer waits for the follow). */
+  private async dispatchFolder(
+    target: WorkspaceFolderTarget,
+    run: () => Promise<WorkspaceMutationResult>,
+    settle: (result: WorkspaceMutationResult) => WorkspaceActionOutcome,
+  ): Promise<WorkspaceActionOutcome> {
+    const endWrite = this.deps.beginClientWrite!()
+    const key = folderKey(target.workspaceId)
+    this.inFlight.add(key)
+    try {
+      return settle(await run())
+    } finally {
+      this.inFlight.delete(key)
+      endWrite()
+    }
+  }
+
+  private settleFolderFailure(result: WorkspaceMutationResult, prefix: string): WorkspaceActionOutcome {
+    switch (result.kind) {
+      case 'refused':
+        this.deps.diag.warn('workspace mutation refused', { code: result.code, error: result.message })
+        return { kind: 'refused', notice: `${prefix} · ${result.message}` }
+      case 'indeterminate':
+        this.deps.diag.warn('workspace mutation outcome unknown', { error: result.message })
+        return { kind: 'indeterminate', notice: WORKSPACE_ACTION_UNKNOWN_NOTICE }
+      default:
+        throw new Error(`an acknowledged ${result.kind} result is not a failure`)
+    }
+  }
+
+  private folderBusy(target: WorkspaceFolderTarget): boolean {
+    return this.inFlight.has(folderKey(target.workspaceId))
+  }
+
+  /** The painted Folder must still be the exact registered row of the SAME
+   *  accepted view. Unrelated Activity/Inspector/title repaints never advance
+   *  the root observation revision, so they never stale this gesture. */
+  private folderStale(target: WorkspaceFolderTarget): boolean {
+    const view = this.deps.observation.snapshot()
+    return view.state !== 'ready' || view.revision !== target.viewRevision
   }
 
   /**
