@@ -379,9 +379,11 @@ brand-new isolated Profile that installs the candidate ONCE with
   succeeds: successful reclamation is resource proof, never transport proof.
 
 The ACP SDK client is a test-only consumer here: this lane does not create a
-Turn and does not prove the Session/Turn/approval business matrix. The packed
-`acp.stdio-bridge-a1` Split selected case owns that matrix and runs against the
-same candidate; the Fresh lane owns the single-package distribution entry, its
+Turn and does not prove the Session/Turn/approval business matrix. The
+split-process business ACP files (`acp-content-input.vitest.ts`,
+`acp-content-output.vitest.ts`, `acp-command-invocation.vitest.ts` and their
+siblings) own that matrix against the installed candidate through the real SDK;
+the Fresh lane owns the single-package distribution entry, its
 default-off/missing-Host fail-closed boundaries and its coexistence with the
 running Host.
 
@@ -403,11 +405,11 @@ packages built from this repository or the candidate under test, not a
 supported historical user release; the suite does not promise user upgrade or
 rollback compatibility with early unpublished development snapshots.
 
-The complete Split Process lane and the opt-in Upgrade Vitest scenes install
+The split-process Vitest projects and the opt-in Upgrade scenes install
 packaged payloads and drive real Host/Client processes over a PTY, so they
-share the same exact-runtime input rule. A selected Process case runs only the
-resources its own contract needs — the `bootstrap.host-runtime-disabled`
-negative starts one real Host and deliberately no TUI Client. The DSH runtime
+share the same exact-runtime input rule. A case runs only the
+resources its own contract needs — a refusal case may start one real Host and
+deliberately no TUI Client. The DSH runtime
 of a run is the exact `@deepseek-ai/dsh-agent` development pin of this
 checkout, and every artifact must declare that SAME pin in its own
 `package/package.json` — not a range, not a floor, and not the version a file
@@ -417,31 +419,21 @@ produce the behaviour these lanes assert. Such a pairing stops before any work
 root, install or process exists and is reported as `INPUT_UNQUALIFIED` with the
 role, the artifact identity, both exact versions and the reason: it is an
 invalid test pairing, not a product regression, and the fix is to rebuild the
-artifact against the current pin. The full and selected Process entries use the
-same preflight; a selected case installs nothing until that preflight has
-qualified the exact pin. The Upgrade Vitest projects run the same pair guard
-before their Scene root exists.
+artifact against the current pin. A case installs nothing until that preflight
+has qualified the exact pin. The Upgrade Vitest projects run the same pair
+guard on both artifacts before their Scene root exists.
 
-A default Split Process run is diagnosable without extra environment variables.
-The lane prints the qualified candidate, scoped progress and the real caught
-error (including its stack when available). On failure it retains a private
-`failure.json` (0600 in a 0700 directory outside the disposable work root),
-with the failing scope and bounded diagnostics. A report-write failure
-is reported separately and never turns failure into success or prevents cleanup.
-A passing run writes no failure report.
-
-The [diagnostics implementation](../../scripts/lib/split-smoke-diagnostics.mjs)
-owns the report format, trusted assertion sites, error codes and scoped
-credential redaction (Web and Account cases). Diagnostics do not collect raw
-terminal bytes, record contents or Session text on their own.
-`SPLIT_PROCESS_TRACE=<path>` enables optional JSONL business facts; it is not
-needed to see the failure. `SPLIT_PROCESS_SMOKE_KEEP=1` retains the private
-work root, not the error message. Keep that root local: never upload the
-profile, Session logs or private telemetry. Follow
+A failing case is diagnosed by its own output: the native Vitest reporter
+prints the caught assertion, its stack and the Scene's cleanup result, and a
+retained Scene prints its evidence root. Keep that root local — never upload
+the profile, Session logs or private telemetry — and follow
 [retained failure artifact cleanup](#retained-failure-artifacts-investigate-then-clean-up).
+The [shared classification module](../../scripts/lib/split-smoke-diagnostics.mjs)
+owns the exact-pin guard and the closed error/notice vocabularies the waiters
+raise; it collects nothing on its own.
 
 Record a lane result exactly as the lane reports it: the candidate package
-SHA256, the exact DSH pin, the command, and the PASS/FAIL with the checkpoint a
+SHA256, the exact DSH pin, the command, and the PASS/FAIL with the case a
 failure reached. Synthetic manifest-only tarballs are input-preflight
 fixtures; they never qualify a pairing.
 
@@ -477,7 +469,8 @@ non-zero; unrun cases stay `NOT_VERIFIED`. The private JSON report (candidate
 and runtime identities, anonymized Session/tool/Question/attachment digests,
 image dimensions and cleanup facts, never screenshot bytes or credentials) is
 written `0600` under `MACOS_CUA_EVIDENCE_DIR` or a fresh private directory.
-The lane is never part of `mise run test`, `pack:release`, the Split smoke or a
+The lane is never part of `mise run test`, `pack:release`, the packed Split
+qualification or a
 Linux CI lane. Its L0 input/opt-in guard is
 `test/tooling/macos-cua-parity.test.mjs`.
 
@@ -491,11 +484,11 @@ mise exec -- pnpm exec vitest run --config vitest.split.config.ts --project <pro
 ```
 
 A name pattern filters the other cases out; a filtered-out or skipped case is
-not a pass, and an unrun project is `NOT_VERIFIED`.
-
-`NOT_VERIFIED`. Every project needs the private `SPLIT_VITEST_TMP_BASE` and
-immutable `SPLIT_VITEST_CANDIDATE_TGZ` inputs described under the business
-Project below; the Browser project also needs the external Playwright inputs.
+not a pass, and an unrun project is `NOT_VERIFIED`. Every project needs the
+private `SPLIT_VITEST_TMP_BASE` base; the Process projects take one immutable
+`SPLIT_VITEST_CANDIDATE_TGZ`, the Upgrade projects take their own two-artifact
+pair described below, and the Browser project also needs the external
+Playwright inputs.
 
 `mise exec -- pnpm test:split:upgrade` selects only the `split-upgrade` project.
 The explicit `split-upgrade-compatibility` project is for same-SemVer pairs,

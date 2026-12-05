@@ -495,13 +495,14 @@ Proof: `test/app/remote-process-client-interaction-delivery.test.ts`
 (root admission, epoch, hold, re-offer), `test/app/no-answer-navigation.test.ts`
 (Alt+W seat withdrawal and workspace-close release),
 `test/app/interaction-navigation-yield.test.ts` (surface collect/atomic
-withdraw/settle), and the real two-PTY split-process Session navigation case
-`navigates between running Sessions without stopping or moving their queued
-work` in `test/integration/split-process/business/session-navigation.vitest.ts`
-(a held running Turn survives `/new` and `/resume`, completes normally once
-released and its queued occurrence is claimed exactly once). The
-navigation-hold re-offer cases live in
-`test/integration/split-process/business/interaction-admission.vitest.ts`.
+withdraw/settle), and the real two-PTY split-process cases
+`reoffers the same Question after navigating away without answering` and
+`reoffers the same Approval after navigating away without deciding it` in
+`test/integration/split-process/business/interaction-admission.vitest.ts`
+(the same official request is re-offered to the returning Client, settles
+exactly once, and the peer Client's view stays consistent). The running-Turn
+navigation case in `session-navigation.vitest.ts` proves held Turn/queued-work
+survival, not this interaction re-offer, and is not cited for it.
 
 
 ## 7. Regression checklist for future changes

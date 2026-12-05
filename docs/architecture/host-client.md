@@ -2814,15 +2814,20 @@ Rules:
   `split-process-business` / `split-process-optional` / `split-process-browser`
   Vitest projects against an installed npm tarball inside private OS
   processes) is a distribution-boundary proof outside L1–L6: it is the tier
-  that observes a real Host process plus real Client OS processes. What it
-  proves is a list of durable capability classes, not one boundary row: OS
-  process admission and kernel-seat
-  uniqueness; the official authenticated loopback carrier and Host identity;
-  official Session open, durable history and live catch-up through a real
-  surface; accepted Turn/Tool/Job/Child continuity across Client death; pending
-  Question/Approval recovery; Client-only surface revision; the private Host
-  Remotes over the authenticated wire; and the fail-closed upgrade/signal paths.
-  It remains a lane-level proof: it never replaces Direct/Remote parity, it does
-  not prove a capability the lane does not exercise, and a green split lane is
-  not a TUI Session acceptance on its own. The run procedures live in the
+  that observes a real Host process plus real Client OS processes. Two kinds
+  of evidence live here and must not be read as one. The release-tag job runs
+  exactly two cases — the installed public CLI multi-Client/durable-Session
+  journey and the installed Web composition with a real Chromium — and
+  qualifies only those two journeys on the actual candidate. The wider durable
+  capability classes (OS process admission and kernel-seat uniqueness; the
+  official authenticated loopback carrier and Host identity; Session open,
+  durable history and live catch-up through a real surface; Turn/Tool/Job/
+  Child continuity across Client death; pending Question/Approval recovery;
+  Client-only surface revision; the private Host Remotes over the
+  authenticated wire; the fail-closed upgrade/signal paths) are each owned by
+  their own opt-in installed E2E file in those projects, verified by that
+  feature's owner when it changes, not by a release tag. None of it replaces
+  Direct/Remote parity, none proves a capability its file does not exercise,
+  and a green Split run is not a TUI Session acceptance on its own. The run
+  procedures live in the
   [testing guide](../guides/testing.md#split-process-vitest-e2e).

@@ -82,13 +82,11 @@ const RELOAD_NOTICE_BY_TEXT = new Map([
 /** The product notice row shape: the `✗`/`ℹ` mark, then `Client reload `. */
 const RELOAD_NOTICE_LINE = /^\s*(?:✗|ℹ) Client reload (?:skipped|blocked|failed|is available|is unavailable)/u
 /**
- * The CLOSED set of stable codes the lanes may ever report as a `reason`.
+ * The CLOSED set of stable codes the shared waiters raise.
  *
  * `error.code` is not trustworthy text: a parser, a filesystem call or a foreign
- * library can set it to anything. Only a code declared here is ever projected;
- * an unknown one leaves the report at the category, so a stray `code` field can
- * neither reach the default report nor change its classification. The tooling
- * guard test proves every code literal the lanes use appears in this set.
+ * library can set it to anything. `SplitSmokeWaitError` keeps a code only when
+ * it is declared here, so a stray `code` field never reaches a diagnosis.
  */
 export const LANE_ERROR_CODES = Object.freeze([
   'INPUT_DSH_PIN_MISSING_OR_INVALID',
