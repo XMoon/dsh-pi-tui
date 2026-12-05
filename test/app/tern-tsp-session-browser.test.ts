@@ -105,15 +105,6 @@ const sendRenameEdit = (pane: TspPane, from: number, to: number, text: string): 
   assert.ok(node, 'the native Rename editor must be painted to edit')
   pane.event({ ev: 'edit', sf: sf(pane), id: node.id, from, to, text, cursor: from + text.length, len: text.length })
 }
-/** Click one of the field's attached buttons (the revision-tokened act). */
-const sendRenameButton = (pane: TspPane, act: 'rename-save' | 'rename-cancel'): void => {
-  const node = renameInput(pane)
-  assert.ok(node, 'the native Rename editor must be painted to act')
-  const revision = Number(/#(\d+)$/u.exec(String((node.p.buttons as Array<{ act: string }>)[0]?.act))?.[1])
-  assert.ok(Number.isInteger(revision), `the attached buttons carry a revision token: ${JSON.stringify(node.p.buttons)}`)
-  pane.event({ ev: 'action', sf: sf(pane), id: node.id, act: `${act}#${revision}` })
-}
-
 /** Every footer action the pane really received, in painted order. */
 const footerActions = (pane: TspPane): Array<Record<string, unknown>> => (props(pane).actions ?? []) as Array<Record<string, unknown>>
 const footerLabels = (pane: TspPane): string[] => footerActions(pane).map((action) => String(action.label))
@@ -3728,20 +3719,19 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
   // The client's real native edit: append at the caret.
   sendRenameEdit(pane, 'Other title'.length, 'Other title'.length, ' updated')
   await waitUntil('the native edit updates the same raw buffer', () => renameValue(pane) === 'Other title updated')
-  // The editor has NO footer: an application-delivered Tab/Shift+Tab must not
-  // move the edit seat into a nonexistent footer (where Enter would become a
-  // no-op and key edits would vanish). The input stays the seat: a subsequent
-  // real key edit lands and Enter still commits the SAME Save route.
+  // The editor has NO footer: an application-delivered Tab must not move the
+  // edit seat into a nonexistent footer (where key edits would vanish). The
+  // observation is BETWEEN the two gestures: a Tab followed by a real key edit
+  // must land in the same raw buffer — on the retired footer route the first
+  // Tab entered the dead footer and this edit would never arrive. Only then
+  // does Shift+Tab and Enter prove the surviving edit/commit path.
   pane.key('\t')
-  pane.key('\x1b[Z')
-  await waitUntil('Tab/Shift+Tab leave the editor open on the same buffer', () =>
-    renameInput(pane) !== undefined && renameValue(pane) === 'Other title updated')
   pane.input.type('!')
-  await waitUntil('a key edit after Tab still lands in the same raw buffer', () => renameValue(pane) === 'Other title updated!')
+  await waitUntil('a key edit right after Tab lands in the same raw buffer', () =>
+    renameInput(pane) !== undefined && renameValue(pane) === 'Other title updated!')
+  pane.key('\x1b[Z')
   pane.key('\r')
-  await waitUntil('Enter after Tab still commits through the same Save route', () =>
-    renameInput(pane) === undefined && picker(pane) !== undefined)
-  await waitUntil('the editor returns to the Browser after the commit', () =>
+  await waitUntil('Enter after Shift+Tab commits through the same Save route', () =>
     renameInput(pane) === undefined && picker(pane) !== undefined)
   assert.deepEqual(calls, [{
     target: { sessionId: 'session-rename', viewRevision: 1, formatStatus: 'current', origin: 'list' },
