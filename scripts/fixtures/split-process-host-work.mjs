@@ -2764,10 +2764,10 @@ class C1Model extends LlmAdapter {
       }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
-        const timeout = authoredText.includes('acp-question-timed') || process.env.C1_TIMED_QUESTION === '1'
-          ? 1
-          : authoredText.includes('acp-question-blocking') || authoredText.includes('acp-question-decline')
-            ? -1
+        const timeout = authoredText.includes('acp-question-blocking') || authoredText.includes('acp-question-decline')
+          ? -1
+          : authoredText.includes('acp-question-timed') || process.env.C1_TIMED_QUESTION === '1'
+            ? 1
             : undefined
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
