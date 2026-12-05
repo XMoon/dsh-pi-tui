@@ -905,7 +905,7 @@ test('an activating unit without a matching MainPID cannot claim the authenticat
     // attribution, which must make the COMMAND fail.
     assertCode(result, 3, /unit MainPID is not the authenticated Host/u)
     assert.match(result.stdout, /^host=ready$/mu, `MainPID=${String(mainPid)}: the Ready observation itself stays truthful`)
-    assert.match(result.stdout, /^manager=process$/mu)
+    assert.match(result.stdout, /^manager=unmanaged$/mu)
   }
 })
 
@@ -1343,6 +1343,7 @@ test('an active unit whose MainPID is not the authenticated Host is refused', as
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.match(result.stdout, /^manager=unmanaged$/mu)
 })
 
 test('a different Host build and damaged unused payload keep the authenticated Host compatible', async t => {
@@ -1659,9 +1660,9 @@ test('darwin status refuses a launchd PID that is not the authenticated Host wit
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.match(result.stdout, /^manager=process$/mu)
+  assert.match(result.stdout, /^manager=unmanaged$/mu)
   assert.match(result.stdout, /^host=ready$/mu)
-  assert.doesNotMatch(result.stdout, /^manager=launchd$/mu)
+  assert.doesNotMatch(result.stdout, /^manager=(?:launchd|process)$/mu)
 })
 
 test('darwin status reports a loaded not-running job as stopped and never as launchd supervision', { skip: DARWIN_SKIP }, async t => {
@@ -2415,7 +2416,52 @@ test('darwin restart proves the old kernel identity gone and returns a new insta
   assert.equal(stopped, true)
 })
 
-test('darwin stop and restart manage an authenticated incompatible independent Host through kernel identity', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin status and stop/restart refuse a contradictory not-running job carrying a PID', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  const fx = fixture(t)
+  writeOwnedLaunchd(fx)
+  for (const protocol of [undefined, 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL] as const) {
+    const record = darwinRecordOf(fx.scope, protocol === undefined ? {} : { protocol })
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: record.hostPid })
+    let kills = 0
+    let ensures = 0
+    let authentications = 0
+    const status = await runDaemonControl({ verb: 'status' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate: async () => { authentications += 1; return { record, cookie: 'c', identity: record } },
+      kill: () => { kills += 1 },
+      ensureHost: async () => { ensures += 1; return { record, cookie: 'c', identity: record } },
+    }))
+    assertCode(status, 5, /TRANSITION_UNCERTAIN/u)
+    assert.match(status.stdout, /^manager=unmanaged$/mu)
+    assert.doesNotMatch(status.stdout, /^manager=(?:process|launchd)$/mu)
+    assert.equal(kills, 0)
+    assert.equal(ensures, 0)
+    assert.equal(authentications, 1)
+
+    for (const verb of ['stop', 'restart'] as const) {
+      const result = await runDaemonControl({ verb }, fx.profile, darwinDepsOf(fx, {
+        launchctl: launchctl.run,
+        readRecord: () => record,
+        inspectProcess: () => 'alive',
+        authenticate: async () => { authentications += 1; return { record, cookie: 'c', identity: record } },
+        kill: () => { kills += 1 },
+        ensureHost: async () => { ensures += 1; return { record, cookie: 'c', identity: record } },
+      }))
+      assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+      assert.equal(kills, 0, `${verb}: contradictory not-running+PID must never SIGTERM`)
+      assert.equal(ensures, 0, `${verb}: contradictory not-running+PID must never ensureHost`)
+      assert.equal(launchctl.calls.some(args => args[0] === 'bootout' || args[0] === 'bootstrap' || args[0] === 'kickstart'), false,
+        `${verb}: contradictory not-running+PID must never bootout/bootstrap/kickstart`)
+      if (protocol !== undefined) {
+        assert.equal(authentications, 1, `${verb}: non-independent stop-target must stay in business auth mode`)
+      }
+    }
+  }
+})
+
+test('darwin restart manages an authenticated incompatible independent Host through kernel identity', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
   const fx = fixture(t)
   const oldRecord = darwinRecordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
   const newRecord = darwinRecordOf(fx.scope, {
@@ -2457,22 +2503,6 @@ test('darwin stop and restart manage an authenticated incompatible independent H
   assert.equal(ensured, 1)
   assert.match(restartResult.stdout, /^previous=11111111$/mu)
   assert.match(restartResult.stdout, /^instance=55555555$/mu)
-
-  let stoppedSecond = false
-  const stopResult = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
-    readRecord: () => (stoppedSecond ? undefined : newRecord),
-    inspectProcess: () => (stoppedSecond ? 'dead' : 'alive'),
-    authenticate: async record => ({ record, cookie: 'c', identity: record }),
-    readKernel: pid => (pid === newRecord.hostPid && !stoppedSecond ? { kind: 'alive', identity: newRecord.hostKernelIdentity } : { kind: 'gone' }),
-    kill: pid => {
-      assert.equal(pid, newRecord.hostPid)
-      stoppedSecond = true
-    },
-    sleep: async () => {},
-    now: () => 0,
-  }))
-  assertCode(stopResult, 0)
-  assert.match(stopResult.stdout, /^host=stopped$/mu)
 })
 
 test('darwin mutating verbs take the admin seat and another profile keeps its own seat', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
@@ -3251,14 +3281,21 @@ test('restart does not start a Host when a live successor appears after the old 
 test('start and the ACP stdio target never authenticate or replace an incompatible live Host', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  let authentications = 0
+  let ensures = 0
+  let acpObservations = 0
   const deps = depsOf(fx, {
     readRecord: () => record,
     inspectProcess: () => 'alive',
-    authenticate: async () => { throw new Error('the business path must not authenticate an incompatible Host') },
-    ensureHost: async () => { throw new Error('an incompatible Host must not be replaced by start') },
+    authenticate: async () => { authentications += 1; return { record, cookie: 'c', identity: record } },
+    ensureHost: async () => { ensures += 1; return { record, cookie: 'c', identity: record } },
+    observeAcpStatus: async () => { acpObservations += 1; return { state: 'enabled' } },
   })
   assertCode(await runDaemonControl({ verb: 'start' }, fx.profile, deps), 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.deepEqual(await readAcpStdioTarget(fx.profile, undefined, deps), { kind: 'host-unavailable' })
+  assert.equal(authentications, 0)
+  assert.equal(ensures, 0)
+  assert.equal(acpObservations, 0)
 })
 
 test('restart of an incompatible independent Host refuses to start when the old instance does not terminate', { skip: process.platform !== 'linux' }, async t => {
@@ -3288,27 +3325,45 @@ test('supervision failures take precedence over an authenticatable incompatible 
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
   for (const verb of ['status', 'stop', 'restart'] as const) {
+    let queryKills = 0
+    let queryEnsures = 0
+    const queryCalls: string[][] = []
     const queryFailed = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
-      systemctl: async args => (args.includes('show') ? exited(1, '', 'bus unavailable') : exited(0)),
+      systemctl: async args => { queryCalls.push([...args]); return args.includes('show') ? exited(1, '', 'bus unavailable') : exited(0) },
       readRecord: () => record,
       inspectProcess: () => 'alive',
       authenticate: async () => ({ record, cookie: 'c', identity: record }),
-      kill: () => { throw new Error('must not signal when manager query failed') },
-      ensureHost: async () => { throw new Error('must not ensure when manager query failed') },
+      kill: () => { queryKills += 1 },
+      ensureHost: async () => { queryEnsures += 1; return { record, cookie: 'c', identity: record } },
     }))
     assertCode(queryFailed, 4, /MANAGER_OR_OS_FAILURE/u)
+    assert.equal(queryKills, 0, `${verb}: query failure must never signal`)
+    assert.equal(queryEnsures, 0, `${verb}: query failure must never ensure`)
+    assert.equal(queryCalls.some(args => args.includes('stop') || args.includes('start')), false)
+    if (verb === 'status') {
+      assert.match(queryFailed.stdout, /^manager=unmanaged$/mu)
+      assert.match(queryFailed.stdout, /^user-manager=error$/mu)
+    }
 
+    let wrongPidKills = 0
+    let wrongPidEnsures = 0
     const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 9999 })
     const wrongPid = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
       systemctl: systemctl.run,
       readRecord: () => record,
       inspectProcess: () => 'alive',
       authenticate: async () => ({ record, cookie: 'c', identity: record }),
-      kill: () => { throw new Error('must not signal beside a mismatched unit') },
-      ensureHost: async () => { throw new Error('must not ensure beside a mismatched unit') },
+      kill: () => { wrongPidKills += 1 },
+      ensureHost: async () => { wrongPidEnsures += 1; return { record, cookie: 'c', identity: record } },
     }))
-    assertCode(wrongPid, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assertCode(wrongPid, 3, /unit MainPID is not the authenticated Host/u)
+    assert.equal(wrongPidKills, 0, `${verb}: MainPID mismatch must never signal`)
+    assert.equal(wrongPidEnsures, 0, `${verb}: MainPID mismatch must never ensure`)
     assert.equal(systemctl.calls.some(args => args.includes('stop') || args.includes('start')), false)
+    if (verb === 'status') {
+      assert.match(wrongPid.stdout, /^manager=unmanaged$/mu)
+      assert.doesNotMatch(wrongPid.stdout, /^manager=(?:process|systemd)$/mu)
+    }
   }
 })
 

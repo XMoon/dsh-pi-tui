@@ -110,7 +110,12 @@ status block for the independent process: an authenticated Host reports
 `manager=process`; no Host reports `manager=unmanaged`. `user-manager=not-checked`,
 `unit=none`, no `systemctl`/`launchctl`; an authenticated Host reports its real
 `acp=enabled|disabled|unavailable` state, and an enabled listener prints its
-local Named Pipe address. Warm `start` keeps the five-line Host-only output
+local Named Pipe address. The same independent `daemon status`, `stop` and
+`restart` administrative identity checks also apply on Windows when an old
+incompatible or cross-DSH Host is running in the same Profile (verified via its
+Windows process identity and per-instance stop Event rather than POSIX signals),
+while `start`, ACP/Web and Client attach refuse before authentication. Warm
+`start` keeps the five-line Host-only output
 above. Plain `install` exits 3 before any scope or manager work because Windows
 has no service manager in this contract; `install --autostart` registers the one
 login-only task, and `uninstall` removes it without reading, stopping or
@@ -363,19 +368,20 @@ failure is reported truthfully. `restart` is an explicit user interruption: it
 can interrupt a running Session, Job or Interaction and does not promise that
 in-flight work survives the Host change.
 
-**Across the `local/2` → `local/3` protocol boundary**, the same-protocol
-hot-upgrade path above does not apply. A newer Client refuses an older
-reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before authentication and never
-stops, replaces or starts a second Host on its own. Finish important work first.
-If the new CLI is already installed while the old Host is still running,
-`daemon status` reports it as `incompatible` and the new CLI's explicit
-`daemon stop` or `daemon restart` can manage an independent Host whose identity
-it can authenticate (the stop may interrupt running work, as above). A Host
-whose identity cannot be proven, or one owned by a native service, is still
-refused: use the old matching CLI or the native manager instead. Never guess the
-PID or force-kill it. The
-protocol bump does not change the Session JSONL/Workspace data format or the
-package SemVer.
+**Across the `local/2` → `local/3` protocol boundary (or a DSH runtime upgrade)**,
+the same-protocol hot-upgrade path above does not apply. A newer Client refuses
+an older or cross-DSH reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before
+authentication and never stops, replaces or starts a second Host on its own.
+Finish important work first. If the new CLI is already installed while the old
+Host is still running, `daemon status` reports it as `incompatible`, and the new
+CLI's explicit `daemon stop` or `daemon restart` can manage both an
+independent Host whose administrative identity it authenticates and a live Host
+verified under this Profile's `systemd`/`launchd` service (the stop may
+interrupt running work, as above). A Host whose identity cannot be proven, or one
+with a supervision conflict or unconfirmed manager state, is refused: use the
+matching CLI or the native manager directly, and never guess the PID or
+force-kill it. The protocol bump does not change the Session JSONL/Workspace data
+format or the package SemVer.
 
 An old physical entry is never repaired automatically. Check the actual launch
 entry before upgrading or restarting. If it still runs an old Host, the product
