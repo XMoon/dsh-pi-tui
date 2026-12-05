@@ -275,6 +275,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'acp-interaction', 'acp-question',
   'acp-content-input', 'acp-content-output', 'acp-stream',
   'acp-scoped-mcp-b1',
+  'acp-projection', 'acp-command', 'acp-session-config', 'acp-system-prompt',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
@@ -6072,6 +6073,24 @@ async function handleStartHost(message) {
     if (crashSignal !== undefined && scenario !== 'long-turn' && !acpCrash) {
       throw new Error('START_HOST: a declared crash signal requires the long-turn workload')
     }
+    const watchSessionId = message.watchSessionId
+    if (watchSessionId !== undefined) {
+      if (typeof watchSessionId !== 'string' || watchSessionId === ''
+        || watchSessionId === '.' || watchSessionId === '..'
+        || watchSessionId.includes('/') || watchSessionId.includes('\\')
+        || watchSessionId.includes('\0')) {
+        throw new Error('START_HOST: watchSessionId must be one plain Session id')
+      }
+      if (scenario !== 'acp-projection' || hosts.length !== 1) {
+        throw new Error('START_HOST: watchSessionId is only allowed on the second acp-projection generation')
+      }
+      if (!sceneSessionExists(watchSessionId)) {
+        throw new Error('START_HOST: watchSessionId names no real Session of this Scene profile')
+      }
+    }
+    if (scenario === 'acp-projection' && hosts.length === 1 && watchSessionId === undefined) {
+      throw new Error('START_HOST: the second acp-projection generation requires watchSessionId')
+    }
     if (message.extraEnv !== undefined) {
       throw new Error('START_HOST: a process scene does not accept arbitrary extra environment')
     }
@@ -6290,7 +6309,7 @@ async function handleStartHost(message) {
                 ? 'web-settings-probe'
                 : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
                   ? 'mcp-manager'
-                  : scenario === 'acp-scoped-mcp-b1'
+                  : scenario === 'acp-scoped-mcp-b1' || scenario === 'acp-command'
                     ? 'scoped-mcp-b1'
                     : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
@@ -6551,6 +6570,41 @@ async function handleStartHost(message) {
         if (typeof scopedMcpServerPath !== 'string' || scopedMcpServerPath === '') {
           throw new Error('START_HOST: acp-scoped-mcp-b1 requires the real scoped MCP server fixture')
         }
+      }
+      if (scenario === 'acp-projection') {
+        // The real declared route capacity and the scripted provider occupancy
+        // that make the official step-pressure compaction run from this real
+        // request pressure. The cold generation additionally watches ONE
+        // existing root Session through the official live registries.
+        env.C1_PROJECTION_CONTEXT_WINDOW = '200000'
+        env.C1_PROJECTION_PRESSURE_TOKENS = '150000'
+        if (watchSessionId !== undefined) env.C1_WATCH_SESSION = watchSessionId
+      }
+      if (scenario === 'acp-command') {
+        // The command/compaction scene owns the real scoped MCP fixture, one
+        // per-generation lifecycle control directory and its two hold roots.
+        lifecycleControlPath = join(workloadRoot, 'lifecycle-control')
+        mkdirSync(lifecycleControlPath, { recursive: true, mode: 0o700 })
+        env.C1_LIFECYCLE_CONTROL = lifecycleControlPath
+        env.C1_COMPACT_HOLD = join(workloadRoot, 'acp-command-compaction-hold')
+        env.C1_TURN_HOLD = join(workloadRoot, 'acp-command-turn-hold')
+        scopedMcpServerPath = processC1Work.scopedMcpServerPath
+        if (typeof scopedMcpServerPath !== 'string' || scopedMcpServerPath === '') {
+          throw new Error('START_HOST: acp-command requires the real scoped MCP server fixture')
+        }
+      }
+      if (scenario === 'acp-session-config') {
+        lifecycleControlPath = join(workloadRoot, 'lifecycle-control')
+        mkdirSync(lifecycleControlPath, { recursive: true, mode: 0o700 })
+        env.C1_LIFECYCLE_CONTROL = lifecycleControlPath
+        // The one extra offline route and its real context/reasoning metadata
+        // are the official Session model/effort write targets.
+        env.C1_EXTRA_MODEL = 'c1-model-b'
+        env.C1_MODEL_S1_ROUTE = 'c1-model-b'
+      }
+      if (scenario === 'acp-system-prompt') {
+        env.C1_SYSTEM_PROMPT_CONTROL = join(workloadRoot, 'acp-system-prompt-control.json')
+        env.C1_SYSTEM_PROMPT_HOLD = join(workloadRoot, 'acp-system-prompt-hold.release')
       }
       if (message.holdTool === true) {
         toolReleasePath = join(workloadRoot, 'tool.release')
@@ -8161,6 +8215,28 @@ async function handleOpenAcpCarrierStdio(message) {
   const bound = typeof message.hostId === 'string'
     ? resolveAcpCarrierHost(message.hostId, label)
     : undefined
+  // The stdio bridge is a real consumer of the existing ACP root; capture the
+  // creator identity before any initialize response can fail, so a failed
+  // SDK initialization still has deterministic FINALIZE ownership. This is
+  // test-only ownership evidence, not a product endpoint fact.
+  if (bound !== undefined) {
+    const scope = acpScopeReservation
+    if (scope !== undefined && scope.scopeId === bound.scopeId) {
+      const rootFacts = acpPathFacts(scope.root)
+      if (rootFacts.present) {
+        if (!rootFacts.isDirectory || rootFacts.isSymbolicLink
+          || rootFacts.uid !== process.getuid?.() || rootFacts.mode !== 0o700) {
+          throw new Error(`${label}: the ACP root is not the owned 0700 directory`)
+        }
+        if (scope.ownedRootFacts !== undefined
+          && (scope.ownedRootFacts.dev !== rootFacts.dev || scope.ownedRootFacts.ino !== rootFacts.ino)) {
+          throw new Error(`${label}: the ACP root identity changed after capture`)
+        }
+        scope.ownedRoot = true
+        scope.ownedRootFacts = { dev: rootFacts.dev, ino: rootFacts.ino }
+      }
+    }
+  }
   const program = scene.installation.dshInvocation[0]
   const argv = [...scene.installation.dshInvocation.slice(1), '--profile', 'pi-tui', 'acp', 'stdio']
   const env = { ...scene.installation.env }
