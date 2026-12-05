@@ -16,6 +16,8 @@ import {
 import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
   type SessionArchiveActionOutcome,
+  type SessionForkActionOutcome,
+  type SessionForkTarget,
   type SessionRenameActionOutcome,
   type SessionRenameIntent,
   type SessionRenameTarget,
@@ -75,7 +77,7 @@ type FooterBase =
 
 /** The same-layer Actions menu items. Only navigation/read-only items may be
  *  opened by a row activation; every operation needs the explicit `Select`. */
-type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
+type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'fork' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
 const NAVIGATION_MENU_ITEMS: ReadonlySet<ActionMenuItem> = new Set<ActionMenuItem>(['details', 'view', 'add-directory'])
 
 /** The exact painted row an Actions page was opened for. `viewRevision` is the
@@ -635,6 +637,12 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
           || (target.formatStatus === undefined && target.sessionId === panel.request.subject.currentSessionId))) {
         items.push('rename')
       }
+      // SB-4C: publication-only Fork. Root archive is already current in this
+      // branch; an unreported format is not a refusal (the lifecycle owns the
+      // authoritative known-migration preflight).
+      if (panel.request.onForkSession !== undefined && target.formatStatus !== 'migration-required') {
+        items.push('fork')
+      }
     }
   } else if (target.folderWorkspaceId !== undefined) {
     // The applicable Folder secondary: the legal action that is NOT the ONE
@@ -662,6 +670,7 @@ function actionMenuItemLabel(item: ActionMenuItem): string {
     case 'pin': return 'Pin session [P]'
     case 'unpin': return 'Unpin session [P]'
     case 'rename': return 'Rename session [R]'
+    case 'fork': return 'Fork session [F]'
     case 'use-directory': return 'Use directory'
     case 'new-session': return 'New session'
     case 'view': return `View Options [${SESSION_WORKSPACE_CHORDS.view.label}]`
@@ -680,6 +689,10 @@ function renameOutcomeNotice(outcome: SessionRenameActionOutcome): string {
 
 function renameOutcomeIsError(outcome: SessionRenameActionOutcome): boolean {
   return outcome.kind !== 'renamed' && outcome.kind !== 'committed-with-cleanup-issue'
+}
+
+function forkOutcomeNotice(outcome: SessionForkActionOutcome): string {
+  return outcome.kind === 'stale' ? 'Fork unavailable — view changed' : outcome.notice
 }
 
 function archiveActivitySummary(activity: readonly SessionArchiveActivity[]): string {
@@ -795,6 +808,7 @@ function actionPendingLabel(page: ActionsPage): string {
     case 'unarchive': return 'Unarchiving…'
     case 'pin': return 'Pinning…'
     case 'unpin': return 'Unpinning…'
+    case 'fork': return 'Forking…'
     default: return page.target.archive === 'archived' ? 'Unarchiving…' : 'Archiving…'
   }
 }
@@ -1322,7 +1336,9 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
               ? 'Return this Session to its ordinary Workspace order. The Session itself is unchanged.'
               : item === 'rename'
                 ? 'Edit the exact Session title. The Host normalizes the accepted title.'
-                : item === 'view'
+                : item === 'fork'
+                  ? 'Create a new Session from this Session’s latest completed turn. This view stays open.'
+                  : item === 'view'
             ? 'Archived sessions Hide / Show / Only. Applies locally and returns to Browse.'
             : item === 'add-directory'
               ? 'Open the Host absolute-path directory chooser.'
@@ -2035,6 +2051,71 @@ export class TspSessionBrowser {
     return pinFactOf(panel, row) === page.target.pin && (row.archive ?? 'current') === page.target.archive
   }
 
+  /** SB-4C: Fork the SAME captured target through the ONE shared root owner.
+   *  `select`/`activate` only highlight; only `Select`/Enter/`f` commit. */
+  private runForkItem(panel: SessionBrowserPanel, page: ActionsPage): void {
+    if (page.busy || page.target.sessionId === undefined) return
+    const run = panel.request.onForkSession
+    if (run === undefined) return
+    page.busy = true
+    page.pending = 'fork'
+    this.change(panel)
+    // `change`/`render` may synchronously retire the page or suspend the seat.
+    // Re-admit only the ORIGINAL page/seat/painted target; the accepted-row
+    // query and live root archive are composed by the shared owner.
+    if (!this.forkAdmissionCurrent(panel, page)) {
+      if (this.current() === panel) {
+        if (panel.actionsPage === page) {
+          page.busy = false
+          page.pending = undefined
+          this.finishMenuPage(panel, 'Fork unavailable — view changed', 'error')
+        } else {
+          this.notify('Fork unavailable — view changed', 'error')
+        }
+      }
+      return
+    }
+    const target: SessionForkTarget = {
+      sessionId: page.target.sessionId,
+      viewRevision: page.target.viewRevision,
+      ...(page.target.formatStatus === undefined ? {} : { formatStatus: page.target.formatStatus }),
+      ...(page.target.origin === undefined ? {} : { origin: page.target.origin }),
+    }
+    const liveSeat = (): boolean => this.forkAdmissionCurrent(panel, page)
+    let pending: Promise<SessionForkActionOutcome>
+    try {
+      pending = run(target, liveSeat)
+    } catch (error) {
+      this.failMenuPage(panel, page, error)
+      return
+    }
+    pending.then(
+      (outcome) => this.settleForkOutcome(panel, page, outcome),
+      (error: unknown) => this.failMenuPage(panel, page, error),
+    )
+  }
+
+  private forkAdmissionCurrent(panel: SessionBrowserPanel, page: ActionsPage): boolean {
+    if (this.current() !== panel || !this.canInteract()) return false
+    if (panel.page !== 'actions' || panel.actionsPage !== page || page.target.sessionId === undefined) return false
+    return visibleRows(panel).some(row => row.id === page.target.sessionId)
+  }
+
+  private settleForkOutcome(panel: SessionBrowserPanel, page: ActionsPage, outcome: SessionForkActionOutcome): void {
+    if (this.current() !== panel) return
+    // A page retired while the Host work was in flight keeps its business
+    // result out of the successor page; the canonical id remains in the
+    // refreshed roster.
+    if (panel.actionsPage !== page) return
+    page.busy = false
+    page.pending = undefined
+    this.finishMenuPage(
+      panel,
+      forkOutcomeNotice(outcome),
+      outcome.kind === 'forked' || outcome.kind === 'published-with-error' ? 'info' : 'error',
+    )
+  }
+
   private runCopyItem(panel: SessionBrowserPanel, page: ActionsPage): void {
     if (page.busy || page.target.sessionId === undefined) return
     const copy = panel.request.onCopySessionId
@@ -2213,6 +2294,9 @@ export class TspSessionBrowser {
         )
         return
       }
+      case 'fork':
+        this.runForkItem(panel, page)
+        return
       case 'view':
         this.openView(panel)
         return
@@ -2615,6 +2699,17 @@ export class TspSessionBrowser {
       const actions = panel.actionsPage
       if (actions !== undefined) {
         const index = actions.items.findIndex(item => item === 'rename')
+        if (index >= 0) return { kind: 'menu-commit', index }
+      }
+      return undefined
+    }
+    // SB-4C: the ONE local unmodified `f` shortcut inside the Actions page.
+    // It commits the SAME shared admission as `Select`/Enter and exists only
+    // while the exact page paints the Fork item.
+    if (panel.page === 'actions' && key.name === 'f' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
+      const actions = panel.actionsPage
+      if (actions !== undefined) {
+        const index = actions.items.findIndex(item => item === 'fork')
         if (index >= 0) return { kind: 'menu-commit', index }
       }
       return undefined

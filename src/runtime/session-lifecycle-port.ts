@@ -119,18 +119,37 @@ export class WorkspaceSelectionError extends Error {
   }
 }
 
+/** The CLIENT-LOCAL intent of one explicitly SELECTED Session Fork (SB-4C).
+ * `canDispatch` is a one-shot admission: it is read synchronously immediately
+ * before the real Host create/fork invocation and false means zero dispatch.
+ * It never crosses the wire and never rolls back an already dispatched fork. */
+export interface ForkSessionSelectedIntent {
+  readonly canDispatch: () => boolean
+}
+
 /** Official Host-owned fork intent. The Host chooses the child identity,
  * boundary (alpha.2: an explicit `atSeq` is the exact inclusive event cut; an
  * omitted one selects the latest completed prefix), inherited prefix, repair,
  * lineage, workspace and model / preset restoration. There is deliberately no
- * signal, seed, child id or caller-owned metadata. */
-export interface ForkSessionRequest {
-  readonly sourceSessionId: string
-  /** Canonical non-negative safe event sequence from the TUI event model.
-   * Must name an existing canonical event; the Host rejects anything else as
-   * `session/fork-unavailable` (never floors or ceils it). */
-  readonly atSeq?: number
-}
+ * signal, seed, child id or caller-owned metadata.
+ *
+ * The ORDINARY request shape is unchanged. The selected arm triggers the
+ * publication-only child-title/preflight responsibility of the Session
+ * Workspace action; it is mutually exclusive with an explicit `atSeq`. */
+export type ForkSessionRequest =
+  | {
+      readonly sourceSessionId: string
+      /** Canonical non-negative safe event sequence from the TUI event model.
+       * Must name an existing canonical event; the Host rejects anything else as
+       * `session/fork-unavailable` (never floors or ceils it). */
+      readonly atSeq?: number
+      readonly selected?: never
+    }
+  | {
+      readonly sourceSessionId: string
+      readonly atSeq?: never
+      readonly selected: ForkSessionSelectedIntent
+    }
 
 /** Host fork settlement, independent from local navigation ownership. */
 export type ForkOutcome =

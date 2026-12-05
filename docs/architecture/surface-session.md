@@ -449,8 +449,8 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   offer neither, archive removes a pin and unarchive never restores it. The
   plain `p` shortcut commits the same painted verb only while the Actions page
   owns input; Browse/Search editor text keeps `p` as text.
-  **Selected Rename is the last Session mutation verb and edits the exact
-  painted Session title.** The current Session reuses the existing `withWriter(scope)`
+  **Selected Rename edits the exact painted Session title.** The current
+  Session reuses the existing `withWriter(scope)`
   title admission. A non-current Direct target is supported only by borrowing
   the exact Agent already owned by this application (the current or a parked
   owner); cold Direct targets are refused with `Open this session before
@@ -480,6 +480,24 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   requests the ONE read owner's authoritative refresh, which reconciles the
   row/title and Search metadata through the existing generation; it never
   creates a second roster, title store or search index.
+  **Selected Fork is publication-only.** It forks the exact painted main
+  Session from the official latest completed-turn prefix and reports the
+  canonical child id, without switching the main view, stopping or pinning the
+  current Session, adopting the child or clearing the draft. The Host owns the
+  cut, lineage, workspace membership and composition, and the child is never
+  auto-opened. Archived, unknown-archive and known migration-required targets
+  dispatch nothing; an unreported cold format is decided by the real
+  persistence preflight, never guessed from the row. A source durable title
+  comes from the Host-listed title corpus (never a display label or a cache
+  batch) and is incremented with the official ASCII/full-width `(N)` rule
+  until it avoids listed titles; no source title means no extra rename. A
+  child that was published but failed its follow-up workspace attach or title
+  adjustment keeps its exact id and is reported as that partial outcome —
+  never as a zero-write refusal, a retry or a deleted/rolled-back child. A
+  Direct child owner stays in the existing parked-owner pool until an explicit
+  Open claims it; a Remote child is catalogued without retaining it. The
+  shared read owner performs at most one trailing authoritative roster refresh
+  after a published or unknown outcome.
   `F4` opens the same-lease Archived-sessions view (Hide/Show/Only) and a
   selection applies immediately with no Host write. Archive first performs a
   normal write; only the Host's typed active refusal offers the explicit

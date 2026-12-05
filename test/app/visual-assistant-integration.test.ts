@@ -231,7 +231,15 @@ async function bootRealContext(
       // The REAL production Direct fork: the adapter owns the official seed,
       // the inherited cut, the child metadata and the Host default route. No
       // hand-built seed/parentSession/isSeeded is injected by this fixture.
-      const lifecycle = new DirectSessionLifecycle(ctx as never, async () => ({ setup: () => {} }))
+      const lifecycle = new DirectSessionLifecycle(ctx as never, async () => ({ setup: () => {} }), undefined, undefined, {
+        liveSessionOf: () => undefined,
+        formatStat: async () => ({ kind: 'absent' }),
+        forkTakenTitles: async () => undefined,
+        titleService: {
+          rename: (_session, title) => ({ title, eventSeq: 0 }),
+          refresh: async () => undefined,
+        },
+      })
       const result = await lifecycle.fork({ sourceSessionId: source.sessionId })
       assert.equal(result.outcome.kind, 'forked', 'the production Direct fork must settle forked')
       if (result.outcome.kind !== 'forked') throw new Error('unreachable')

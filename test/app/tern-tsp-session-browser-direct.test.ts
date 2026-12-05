@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import test from 'node:test'
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
 import { connect, type PickerGroup } from '@stencil-hq/tern'
 import { join } from 'node:path'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
@@ -19,7 +21,7 @@ import type { DurableModelSelectionReader } from '../../src/runtime/direct/model
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
-import { createDirectTspFixture, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+import { createDirectTspFixture, DIRECT_TSP_MODEL, DIRECT_TSP_PROVIDER, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
 import { unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
 import { layerNodes, pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 
@@ -897,4 +899,201 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     // bounded teardown window owned by the real Direct fixture
     await fixture.settle()
   }
+})
+
+test('REAL_DIRECT_HEADLESS: production Actions Fork publishes one exact child that explicitly opens', async (t) => {
+  const isUserTitle = (event: { type: string; data?: unknown }): boolean =>
+    event.type === 'session/title' && (event.data as { source?: { kind?: string } }).source?.kind === 'user'
+  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
+  const life = testLifecycle(t)
+  const fixture = await createDirectTspFixture(life, {
+    sessionBrowser: true,
+    officialServices: { sessionTitle: true },
+  })
+  const ctx = fixture.ctx as unknown as { get(name: string): unknown }
+  const agents = ctx.get('agents') as {
+    list(): readonly { readonly session: { readonly id: string }; readonly status: string }[]
+    get(id: string): { readonly session: { readonly id: string } } | undefined
+    create(this: unknown, options: unknown): Promise<unknown>
+    resume(this: unknown, options: unknown): Promise<unknown>
+  }
+  const sessions = ctx.get('sessions') as unknown as {
+    flush(session: unknown): Promise<void>
+  }
+  const persistence = ctx.get('sessionPersistence') as unknown as {
+    open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown }[] }>; close(): Promise<void> }>
+  }
+  const titles = ctx.get('sessionTitle') as unknown as {
+    rename(session: unknown, title: string): { readonly title: string; readonly eventSeq: number }
+  }
+  const registry = ctx.get('workspaceRegistry') as unknown as {
+    list(): readonly {
+      readonly id: string
+      readonly path: string
+      readonly sessionIds: readonly string[]
+      attachSession(id: unknown): Promise<void>
+    }[]
+  }
+  const readEvents = async (id: string): Promise<readonly SessionEvent[]> => {
+    const handle = await persistence.open(id as never, 'read')
+    try { return (await handle.read()).events as readonly SessionEvent[] } finally { await handle.close() }
+  }
+  const items = (): Array<{ readonly id?: string; readonly label?: string }> =>
+    props(fixture.pane).items as Array<{ readonly id?: string; readonly label?: string }>
+  const sessionIds = (): string[] => items()
+    .map(item => item.id)
+    .filter((id): id is string => id !== undefined && id.startsWith('session:'))
+    .map(id => id.slice('session:'.length))
+  let originalCreate: typeof agents.create | undefined
+  let originalResume: typeof agents.resume | undefined
+  type ForkChildHandle = {
+    readonly agent: { readonly session: { readonly id: string } }
+    dispose(): Promise<void>
+  }
+  let childHandle: ForkChildHandle | undefined
+  const requireChild = (): ForkChildHandle => {
+    assert.ok(childHandle, 'the child came from the REAL agents.create, not a synthesized id')
+    return childHandle
+  }
+  let childDisposals = 0
+  let resumesOfChild = 0
+  try {
+    await waitFor('the Direct runner owns its TSP pane', () => fixture.pane.output.text().includes('dock.composer'))
+    await submitCommand(fixture.pane, 'create the selected fork source A')
+    await waitFor('A starts its scripted turn', () => fixture.modelCalls() === 1)
+    await waitFor('A is idle', () => agents.list()[0]?.status === 'idle')
+    const currentId = agents.list()[0]!.session.id
+    titles.rename(agents.get(currentId)!.session, 'Topic (2)')
+    await sessions.flush(agents.get(currentId)!.session)
+    const workspace = registry.list().find(entry => entry.sessionIds.includes(currentId))
+    assert.ok(workspace, 'A has one official Workspace membership')
+    // The draft is the SAME Client composer state and must survive the fork.
+    const draft = 'draft kept across the selected fork'
+    fixture.pane.input.type(draft)
+    await waitFor('the composer holds the nonempty draft', () => composerText(fixture.pane) === draft)
+
+    // A real completed turn plus a real durable title, in the SAME Host ctx.
+    const sourceId = SessionId('session-selected-fork-source')
+    const source = await agents.create({
+      sessionId: sourceId,
+      meta: { cwd: workspace.path },
+      agentOptions: { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL },
+      setup: () => {},
+    }) as unknown as {
+      readonly agent: {
+        readonly session: { readonly id: string }
+        followup(message: unknown): void
+        whenIdle(): Promise<void>
+      }
+      dispose(): Promise<void>
+    }
+    let sourceReleased = false
+    try {
+      source.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: 'source B completed turn' }],
+        source: { kind: 'user' },
+      }))
+      await source.agent.whenIdle()
+      titles.rename(source.agent.session, 'Topic (1)')
+      await sessions.flush(source.agent.session)
+      await workspace.attachSession(sourceId)
+      await source.dispose()
+      sourceReleased = true
+    } finally {
+      if (!sourceReleased) await source.dispose()
+    }
+    const b = String(sourceId)
+    assert.equal(agents.get(b), undefined, 'B is cold after its flush and dispose')
+    const aBefore = await readEvents(currentId)
+    const bBefore = await readEvents(b)
+    assert.equal(foldSessionTitle(bBefore)?.title, 'Topic (1)')
+
+    // Capture only the child this action creates; B was created above.
+    originalCreate = agents.create
+    originalResume = agents.resume
+    agents.create = function (this: unknown, options: unknown) {
+      return originalCreate!.call(this, options).then((handle: unknown) => {
+        childHandle = handle as ForkChildHandle
+        return handle
+      })
+    } as typeof agents.create
+    agents.resume = function (this: unknown, options: unknown) {
+      const id = String((options as { readonly resumeSessionId?: unknown })?.resumeSessionId)
+      if (childHandle !== undefined && id === childHandle.agent.session.id) resumesOfChild += 1
+      return originalResume!.call(this, options)
+    } as typeof agents.resume
+
+    // The retained draft is composer state; use the registered command route
+    // directly instead of typing a slash line over it.
+    const commands = ctx.get('commands') as unknown as {
+      execute(agent: unknown, line: string, attachments: readonly unknown[], signal: AbortSignal): Promise<unknown>
+    }
+    await commands.execute(agents.get(currentId), '/sessions', [], new AbortController().signal)
+    await waitFor('the production Browser lists both A and cold B', () =>
+      pickerNode(fixture.pane, BROWSER) !== undefined
+      && sessionIds().includes(currentId) && sessionIds().includes(b))
+    const idsBefore = new Set(sessionIds())
+    assert.equal(idsBefore.size, 2, 'exactly the two ordinary sources are listed before Fork')
+    sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('B is the painted selected row', () => props(fixture.pane).selected === `session:${b}`)
+    fixture.pane.key('\x1bOR')
+    await waitFor('the production Actions page opens for B', () => String(props(fixture.pane).title) === 'Session Actions')
+    const forkItem = items().find(item => item.label === 'Fork session [F]')
+    assert.ok(forkItem, `the installed Fork action is painted: ${JSON.stringify(items().map(item => item.label))}`)
+    sendSelect(fixture.pane, String(forkItem!.id), pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the Fork action is highlighted', () => props(fixture.pane).selected === String(forkItem!.id))
+    assert.equal(childHandle, undefined, 'highlighting dispatches no child publication')
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the published child C appears in the roster', () => {
+      const extra = sessionIds().filter(id => !idsBefore.has(id))
+      return extra.length === 1 && String(props(fixture.pane).title) !== 'Session Actions'
+    })
+    const childIds = sessionIds().filter(id => !idsBefore.has(id))
+    assert.equal(childIds.length, 1, 'selected Fork published exactly one new Session')
+    const c = childIds[0]!
+    const child = requireChild()
+    assert.equal(child.agent.session.id, c, 'the reported catalogued id is the actual created identity')
+    await sessions.flush(child.agent.session)
+    const cEvents = await readEvents(c)
+    assert.equal(foldSessionTitle(cEvents)?.title, 'Topic (3)',
+      'the durable source title is incremented past the listed Topic (2)/(1)')
+    assert.ok(cEvents.some(event => event.type === 'session/end-seed'
+      && (event.data as { readonly inherited?: unknown } | undefined)?.inherited === true),
+    'the child carries the official inherited end-seed marker')
+    assert.deepEqual(cEvents.slice(0, bBefore.length), bBefore,
+      'the child prefix is exactly the source completed prefix')
+    assert.deepEqual(await readEvents(b), bBefore, 'B log is unchanged by Fork')
+    // The /sessions command appends its own command/run/done to A; those are the
+    // command's lifecycle, not Fork work. Every other A event must be unchanged.
+    const withoutCommandLifecycle = (events: readonly { readonly type: string }[]) =>
+      events.filter(event => event.type !== 'command/run' && event.type !== 'command/done')
+    assert.deepEqual(withoutCommandLifecycle(await readEvents(currentId)), withoutCommandLifecycle(aBefore),
+      'A Session history is unchanged by Fork')
+    assert.equal(composerText(fixture.pane), draft, 'A composer draft is byte-exact after Fork')
+    assert.ok(registry.list().find(entry => entry.sessionIds.includes(c)) !== undefined,
+      'the child is a member of the source official Workspace')
+
+    // Explicitly Open C through the SAME Browser: the parked owner is claimed,
+    // not resumed, and the real Agent object identity is preserved.
+    sendSelect(fixture.pane, `session:${c}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('C is the painted selected row', () => props(fixture.pane).selected === `session:${c}`)
+    sendActivate(fixture.pane, `session:${c}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('explicit Open commits C and retires the Browser', () =>
+      pickerNode(fixture.pane, BROWSER) === undefined)
+    assert.equal(resumesOfChild, 0, 'the parked child owner is claimed, never resumed')
+    assert.equal(agents.get(c), child.agent, 'the real Agent object identity is preserved')
+    assert.equal(childDisposals, 0, 'the child owner is still live before teardown')
+
+    const realDispose = child.dispose.bind(child)
+    child.dispose = async () => {
+      childDisposals += 1
+      await realDispose()
+    }
+  } finally {
+    if (originalCreate !== undefined) agents.create = originalCreate
+    if (originalResume !== undefined) agents.resume = originalResume
+    // bounded teardown window owned by the real Direct fixture
+    await fixture.settle()
+  }
+  assert.equal(childDisposals, 1, 'the teardown retires the committed child owner exactly once')
 })

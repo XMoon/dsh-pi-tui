@@ -70,6 +70,9 @@ function harness() {
   let forkResult = 'session-child'
   let forkError: unknown
   let forkHook: (() => void) | undefined
+  /** Whether the simulated official failure follows the child publication
+   *  (the real client invokes onCreated before its increaseTitle rename). */
+  let forkCreatedBeforeError = false
   let retainError: unknown
   let retainHook: (() => void) | undefined
   /** When set, the official retained reference's release throws (the exact
@@ -129,8 +132,11 @@ function harness() {
     },
     fork: async options => {
       calls.forks.push(options)
+      const onCreated = options.onCreated as ((childId: string) => void) | undefined
+      if (forkCreatedBeforeError) onCreated?.(forkResult)
       forkHook?.()
       if (forkError !== undefined) throw forkError
+      if (!forkCreatedBeforeError) onCreated?.(forkResult)
       catalogued.add(forkResult)
       return forkResult
     },
@@ -354,6 +360,7 @@ function harness() {
     setForkResult: (id: string) => { forkResult = id },
     setForkError: (error: unknown) => { forkError = error },
     setForkHook: (hook: () => void) => { forkHook = hook },
+    setForkCreatedBeforeError: (value: boolean) => { forkCreatedBeforeError = value },
     setRetainError: (error: unknown) => { retainError = error },
     setReferenceReleaseError: (error: unknown) => { referenceReleaseError = error },
     setRetainHook: (hook: () => void) => { retainHook = hook },
@@ -1523,4 +1530,107 @@ test('a generation replacement during the unknown-root wait supersedes without r
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'cancelled')
   assert.deepEqual(h.calls.retains, [], 'a stale generation never authorizes the retained target')
+})
+
+test('selected fork uses ONE official call with increaseTitle and the created id callback', async () => {
+  const h = harness()
+  h.setForkResult('session-selected-child')
+  const result = await h.lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.deepEqual(result, {
+    ownership: 'current',
+    outcome: { kind: 'forked', handle: { session: { id: 'session-selected-child' } } },
+  })
+  assert.equal(h.calls.forks.length, 1, 'exactly one official fork dispatch')
+  const payload = h.calls.forks[0] as Record<string, unknown>
+  assert.deepEqual(Object.keys(payload).sort(),
+    ['allowMigration', 'increaseTitle', 'onCreated', 'sessionId'])
+  assert.equal(payload.sessionId, 'session-source')
+  assert.equal(payload.allowMigration, false)
+  assert.equal(payload.increaseTitle, true)
+  assert.equal(typeof payload.onCreated, 'function')
+  assert.equal('atSeq' in payload, false, 'a selected fork is always the latest completed prefix')
+  assert.deepEqual(h.calls.retains, [], 'the child is published, never retained as current')
+  assert.equal(h.calls.refreshes, 0, 'no extra refresh is issued by the fork adapter')
+})
+
+test('selected fork reports a post-publication title failure with the exact child id and no retry', async () => {
+  const h = harness()
+  h.setForkResult('session-title-partial')
+  h.setForkCreatedBeforeError(true)
+  h.setForkError(new Error('fork child rename failed: session/title-invalid: empty'))
+  const result = await h.lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'published-with-error')
+  if (result.outcome.kind === 'published-with-error') {
+    assert.equal(result.outcome.sessionId, 'session-title-partial')
+    assert.equal(result.outcome.error.code, 'session/fork-child-title-failed')
+    assert.equal(result.outcome.handle, undefined)
+  }
+  assert.equal(result.ownership, 'current')
+  assert.equal(h.calls.forks.length, 1, 'the published child is never forked twice')
+  assert.deepEqual(h.calls.retains, [])
+})
+
+test('selected fork keeps a typed attach partial when the callback has not fired', async () => {
+  const h = harness()
+  h.setForkError({
+    rpcError: {
+      code: 'session/workspace-attach-failed',
+      message: 'attach failed',
+      details: { sessionId: 'session-attach-child' },
+    },
+  })
+  const result = await h.lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'published-with-error')
+  if (result.outcome.kind === 'published-with-error') {
+    assert.equal(result.outcome.sessionId, 'session-attach-child')
+    assert.equal(result.outcome.error.code, 'session/workspace-attach-failed')
+  }
+  assert.equal(h.calls.forks.length, 1)
+})
+
+test('a generation replacement after publication keeps the superseded ownership and the published id', async () => {
+  const h = harness()
+  h.setForkResult('session-title-superseded')
+  h.setForkCreatedBeforeError(true)
+  h.setForkHook(() => h.setGeneration(2))
+  h.setForkError(new Error('fork child rename failed: connection replaced'))
+  const result = await h.lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.ownership, 'superseded')
+  assert.equal(result.outcome.kind, 'published-with-error')
+  if (result.outcome.kind === 'published-with-error') {
+    assert.equal(result.outcome.sessionId, 'session-title-superseded')
+  }
+})
+
+test('a selected fork whose transport result has no publication proof stays indeterminate', async () => {
+  const h = harness()
+  h.setForkError(new Error('transport lost'))
+  const result = await h.lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'indeterminate')
+  assert.equal(h.calls.forks.length, 1, 'an unknown outcome is never retried')
+})
+
+test('a selected fork with a false dispatch admission dispatches nothing', async () => {
+  const h = harness()
+  const result = await h.lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => false },
+  })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.deepEqual(h.calls.forks, [])
 })

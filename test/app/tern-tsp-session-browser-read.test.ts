@@ -99,6 +99,7 @@ function ownerFor(
     readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
     readonly onRenameSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameSession']
     readonly onRenameAdmission?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameAdmission']
+    readonly onForkSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onForkSession']
   } = {},
 ) {
   const diag = DIAG()
@@ -112,6 +113,7 @@ function ownerFor(
     ...(options.sessionWorkspaceFacts === undefined ? {} : { sessionWorkspaceFacts: options.sessionWorkspaceFacts }),
     ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
     ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
+    ...(options.onForkSession === undefined ? {} : { onForkSession: options.onForkSession }),
   })
   return { owner, diag }
 }
@@ -1694,4 +1696,103 @@ test('Rename uses a proved empty exact title and a removed target makes the orig
   await waitUntil('the target leaves the roster', () => (probe.latest()?.rows.length ?? 0) === 0)
   assert.deepEqual(await probe.requests[0]!.onRenameSession!(fresh.intent, 'new'), { kind: 'stale' })
   assert.equal(renameCalls, 0, 'a removed target never reaches the title write')
+})
+
+test('the shared read owner admits the exact Fork gesture and refreshes once after a published outcome', async (t) => {
+  const probe = new PresentationProbe()
+  let listCalls = 0
+  const targets: Array<import('../../src/app/command/session-archive-action.ts').SessionForkTarget> = []
+  const { owner, diag } = ownerFor(probe, reader({
+    list: async () => {
+      listCalls += 1
+      return [row('session-current'), row('session-other', { title: 'Other session' })]
+    },
+  }), {
+    onForkSession: async (target) => {
+      targets.push(target)
+      return { kind: 'forked', sessionId: 'session-child', notice: 'Forked · session-child' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the roster is accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  const request = probe.requests[0]!
+  const target = {
+    sessionId: 'session-other',
+    viewRevision: 0,
+    formatStatus: 'current' as const,
+    origin: 'list' as const,
+  }
+  const outcome = await request.onForkSession!(target, () => true)
+  assert.deepEqual(outcome, { kind: 'forked', sessionId: 'session-child', notice: 'Forked · session-child' })
+  assert.deepEqual(targets, [target], 'the exact painted target reaches the ONE shared action owner')
+  await waitUntil('ONE authoritative roster refresh follows the published child', () => listCalls === 2)
+})
+
+test('a Fork gesture whose live seat or query changed can no longer dispatch', async (t) => {
+  const probe = new PresentationProbe()
+  let releaseLive!: () => void
+  const liveGate = new Promise<void>(resolve => { releaseLive = resolve })
+  let liveResult: boolean | undefined
+  const { owner, diag } = ownerFor(probe, reader({
+    list: async () => [row('session-current'), row('session-other', { title: 'Other session' })],
+  }), {
+    onForkSession: async (_target, liveAdmission) => {
+      await liveGate
+      liveResult = liveAdmission?.()
+      return liveResult === true
+        ? { kind: 'forked', sessionId: 'session-child', notice: 'Forked · session-child' }
+        : { kind: 'stale' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the roster is accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  const request = probe.requests[0]!
+  const pending = request.onForkSession!({
+    sessionId: 'session-other',
+    viewRevision: 0,
+    formatStatus: 'current',
+    origin: 'list',
+  }, () => true)
+  request.onQueryChange('changed')
+  releaseLive()
+  assert.deepEqual(await pending, { kind: 'stale' })
+  assert.equal(liveResult, false, 'the captured query is re-proved at the real dispatch cut')
+})
+
+test('a retired Fork page receives no trailing roster refresh from a late published callback', async (t) => {
+  const probe = new PresentationProbe()
+  let listCalls = 0
+  let releaseFork!: () => void
+  const forkGate = new Promise<void>(resolve => { releaseFork = resolve })
+  const { owner, diag } = ownerFor(probe, reader({
+    list: async () => {
+      listCalls += 1
+      return [row('session-current'), row('session-other', { title: 'Other session' })]
+    },
+  }), {
+    onForkSession: async () => {
+      await forkGate
+      return { kind: 'forked', sessionId: 'session-child', notice: 'Forked · session-child' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  const handle = owner.open()
+  await waitUntil('the roster is accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  const request = probe.requests[0]!
+  const pending = request.onForkSession!({
+    sessionId: 'session-other',
+    viewRevision: 0,
+    formatStatus: 'current',
+    origin: 'list',
+  }, () => true)
+  handle.close()
+  releaseFork()
+  assert.equal((await pending).kind, 'forked', 'the published business result is preserved')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(listCalls, 1, 'a retired panel starts no trailing refresh and revives no surface')
 })

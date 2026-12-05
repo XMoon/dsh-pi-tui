@@ -12,6 +12,7 @@ import type {
 import { TspSessionBrowser } from '../../src/tui/tsp/session-browser.ts'
 import type { SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import type { SessionForkTarget } from '../../src/app/command/session-archive-action.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { SessionBrowserViewOwner } from '../../src/app/command/session-browser-view-owner.ts'
 import { findSessionMatch, formatSessionAge, shortSessionId } from '../../src/tui/pickers/sessions.ts'
@@ -249,7 +250,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     'onAddDirectory' | 'onUseDirectory' | 'onWorkspaceNewSession'
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
     | 'onPinSession' | 'onUnpinSession' | 'onRenameSession' | 'onRenameAdmission'
-    | 'archiveCurrentSupported'
+    | 'onForkSession' | 'archiveCurrentSupported'
   > = {},
   currentSessionId: string | null = 'session-current',
   nextCreateWorkspaceId?: string,
@@ -3846,4 +3847,54 @@ test('the native Rename entry on a cold target stays an Open-required notice wit
   await chooseMenuItem(pane, 'Rename session [R]')
   await waitUntil('the editor is not painted', () => String(props(pane).title) !== 'Rename session')
   assert.equal(dispatched, 0, 'the cold entry dispatches no title write')
+})
+
+test('the native Actions page commits Fork through Select/f/Enter and preserves the Browse context', async (t) => {
+  const forks: Array<{ readonly target: SessionForkTarget; readonly live: boolean }> = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), {
+    onAddDirectory: () => {},
+    onCopySessionId: async () => true,
+    onArchiveSession: async () => ({ kind: 'stale' }),
+    sessionBrowserView: new SessionBrowserViewOwner(),
+    onForkSession: async (target, liveAdmission) => {
+      forks.push({ target, live: liveAdmission?.() === true })
+      return { kind: 'forked', sessionId: 'session-fork-child', notice: 'Forked · session-fork-child' }
+    },
+  })
+  const { pane } = m
+  await waitUntil('the ordinary row is listed', () => items(pane).some((item) => item.id === 'session:session-other'))
+  sendSelect(pane, 'session:session-other', picker(pane)!.id)
+  await waitUntil('the ordinary row is selected', () => props(pane).selected === 'session:session-other')
+  await openActions(pane)
+  const forkItem = items(pane).find((item) => item.label === 'Fork session [F]')
+  assert.ok(forkItem, JSON.stringify(items(pane).map((item) => item.label)))
+
+  // `select` only highlights; it is never the business commit.
+  const highlightedAt = pane.frameCount()
+  sendSelect(pane, String(forkItem!.id), picker(pane)!.id)
+  await waitUntil('the Fork item is highlighted', () =>
+    pane.frameCount() > highlightedAt && props(pane).selected === String(forkItem!.id))
+  assert.equal(forks.length, 0, 'select dispatches nothing')
+
+  // The page-local `f` shortcut commits the SAME painted target once.
+  pane.key('f')
+  await waitUntil('f commits exactly one Fork', () => forks.length === 1)
+  assert.deepEqual(forks[0]!.target, { sessionId: 'session-other', viewRevision: 1, origin: 'list' })
+  assert.equal(forks[0]!.live, true)
+  await waitUntil('the Fork outcome returns to Browse', () => props(pane).title === 'Sessions')
+  await waitUntil('the canonical child id is visible', () => sheetText(pane, 'dock').includes('Forked · session-fork-child'))
+  assert.equal(props(pane).selected, 'session:session-other', 'the original typed selection is preserved')
+
+  // The explicit Select path is the same semantic commit (Enter/Select parity).
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Fork session [F]')
+  await waitUntil('explicit Select commits the same Fork action', () => forks.length === 2)
+  assert.deepEqual(forks[1]!.target, { sessionId: 'session-other', viewRevision: 1, origin: 'list' })
+
+  // Back dispatches nothing and restores the same Browse selection.
+  await openActions(pane)
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => props(pane).title === 'Sessions')
+  assert.equal(forks.length, 2, 'Back dispatches no child publication')
+  assert.equal(props(pane).selected, 'session:session-other')
 })

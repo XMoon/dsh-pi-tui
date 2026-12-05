@@ -135,11 +135,20 @@ export interface RemoteLifecycleSessions {
    * Client owns the best-effort reload and its diagnostics. */
   refresh(): Promise<void>
   /** The official rc.2 `fork()`. `allowMigration:false` refuses source
-   * migration; omission preserves the Host default (which may migrate). */
+   * migration; omission preserves the Host default (which may migrate). The
+   * selected-Session action additionally asks the OFFICIAL client to increment
+   * the child title and reports the created id through `onCreated` BEFORE that
+   * rename, so a post-publication failure never loses the child identity.
+   *
+   * `onCreated` accepts the official structurally-branded child id
+   * contravariantly without importing a second `dsh-session` type copy into
+   * this Client adapter; the callback only stringifies it. */
   fork(opts: {
     readonly sessionId: string
     readonly atSeq?: number
     readonly allowMigration?: boolean
+    readonly increaseTitle?: boolean
+    readonly onCreated?: (childId: never) => void
   }): Promise<string>
   retain(
     target: RemoteSessionTarget,
@@ -1178,6 +1187,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       && (!Number.isSafeInteger(request.atSeq) || request.atSeq < 0)) {
       return { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'gateway/bad-request', message: 'atSeq must be a non-negative safe integer' } } }
     }
+    const selected = request.selected
     const captured = this.generation.getSnapshot()
     if (captured === undefined) {
       // CLIENT-LOCAL pre-dispatch refusal: nothing was dispatched, so there is
@@ -1188,19 +1198,56 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     }
     const ownership = (): OperationOwnership =>
       Object.is(captured, this.generation.getSnapshot()) ? 'current' : 'superseded'
+    if (selected !== undefined && !selected.canDispatch()) {
+      return {
+        ownership: ownership(),
+        outcome: { kind: 'unavailable', message: 'the Session view changed before fork dispatch' },
+      }
+    }
+    // The official callback is the ONE publication proof before its own
+    // increaseTitle rename can fail. It is a business receipt only: no UI, no
+    // generation discard, no retain/adopt and no extra title RPC.
+    let publishedId: string | undefined
     let childId: string
     try {
       // The official ClientSessions fork owns Host dispatch, child identity,
-      // cut, lineage, workspace and Client-state reconciliation. This is one
-      // call only; no retry is legal for any failure below. `allowMigration:
-      // false` is always explicit: deriving a child must never silently migrate
-      // the source record — only the user's explicit open/resume may.
-      childId = String(await this.sessions.fork({
-        sessionId: request.sourceSessionId,
-        ...request.atSeq === undefined ? {} : { atSeq: request.atSeq },
-        allowMigration: false,
-      }))
+      // cut, lineage, workspace, the optional child title increment and
+      // Client-state reconciliation. This is one call only; no retry is legal
+      // for any failure below. `allowMigration: false` is always explicit:
+      // deriving a child must never silently migrate the source record — only
+      // the user's explicit open/resume may.
+      childId = String(await this.sessions.fork(selected === undefined
+        ? {
+            sessionId: request.sourceSessionId,
+            ...request.atSeq === undefined ? {} : { atSeq: request.atSeq },
+            allowMigration: false,
+          }
+        : {
+            sessionId: request.sourceSessionId,
+            allowMigration: false,
+            increaseTitle: true,
+            onCreated: (id) => { publishedId = String(id) },
+          }))
     } catch (error) {
+      if (publishedId !== undefined) {
+        // The child was really published; the failure is its follow-up title /
+        // post-publication step. The exact id stays authoritative and is never
+        // reported as a zero-write refusal or retried.
+        const attachFailure = publishedSessionId(error) === publishedId
+        return {
+          ownership: ownership(),
+          outcome: {
+            kind: 'published-with-error',
+            sessionId: publishedId,
+            error: {
+              code: attachFailure
+                ? errorCode(error) ?? 'session/workspace-attach-failed'
+                : 'session/fork-child-title-failed',
+              message: remoteFailureMessage(error),
+            },
+          },
+        }
+      }
       return { ownership: ownership(), outcome: classifyForkFailure(error) }
     }
     if (childId === '') {

@@ -1227,3 +1227,124 @@ test('an archived sibling stays archived and read-only after a real Host restart
     await disposeScene(scene, primary, 'Workspace durable archive restart')
   }
 })
+
+test('forks the current titled Session through the real Actions page and explicitly opens the child', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const clientA = await scene.startClient({ label: 'workspace-fork-a', ...clientDirectories(scene, 'workspace-fork-a') })
+    const sessionY = await openEmptySession(scene, clientA, 'fork A own Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'fork A seed')
+    // A's own current-writer title update is the durable source title. The
+    // selected Fork then uses the official increaseTitle against the
+    // Host-listed titles this Client really sees.
+    await clientA.submit('/title Topic (2)')
+    await scene.waitForSessionEvent(sessionY, 0,
+      event => event.type === 'session/title'
+        && (event.data as { title?: string } | undefined)?.title === 'Topic (2)',
+      'A durable source title Topic (2)', 60_000)
+    const draft = 'draft kept across the selected fork'
+    await clientA.type(draft)
+    await waitForComposerDraft(clientA, draft, 'A holds the nonempty draft before Fork')
+    const clientB = await scene.startClient({ label: 'workspace-fork-b', ...clientDirectories(scene, 'workspace-fork-b') })
+    const sessionX = await openEmptySession(scene, clientB, 'fork B own Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'fork B seed')
+
+    const durableXBefore = durableEvents(scene, sessionX)
+    const inventoryBefore = new Set(await scene.sessionIds())
+    const hostBefore = await hostIdentity(scene, host)
+
+    await openWorkspace(clientA, 'A opens the Workspace to fork its current Session')
+    await waitFrame(clientA, 'Topic (2)', 'A paints the durable source title before Fork', 60_000)
+    const durableYBefore = durableEvents(scene, sessionY)
+    await focusSearchResult(clientA, sessionY, 'A selects its current Session')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A Fork Actions page', 30_000)
+    await waitFrame(clientA, 'Fork session [F]', 'the Fork verb is painted', 30_000)
+    // Walk the painted highlight to Fork; each move waits for the real repaint.
+    for (let step = 0; step < 8; step += 1) {
+      const frame = await clientA.text()
+      const selected = frame.split('\n').find(line => line.startsWith('> '))
+      if (selected?.includes('Fork session')) break
+      const before = selected
+      await clientA.press('Down')
+      await waitFramePredicate(clientA, next => {
+        const nextSelected = next.split('\n').find(line => line.startsWith('> '))
+        return nextSelected !== undefined && nextSelected !== before
+      }, 'the Actions highlight moves', 15_000)
+    }
+    const beforeEnter = await clientA.text()
+    expect(beforeEnter.split('\n').some(line => line.startsWith('> ') && line.includes('Fork session')),
+      'Fork is the painted selection before commit').toBe(true)
+    await clientA.press('Enter')
+    const forkFrame = await waitFramePredicate(clientA,
+      frame => /Forked · session-[0-9a-f-]{36}/u.test(frame),
+      'the real Fork publishes its canonical child id', 120_000)
+    const childId = forkFrame.match(/Forked · (session-[0-9a-f-]{36})/u)?.[1]
+    expect(childId, 'the notice carries one canonical child Session id').toBeTruthy()
+    await scene.waitForHostSessionHeader(childId!, 'the published child Session header')
+
+    const inventoryAfter = new Set(await scene.sessionIds())
+    const added = [...inventoryAfter].filter(id => !inventoryBefore.has(id))
+    expect(added, 'Fork published exactly one new Session').toEqual([childId])
+    const childEvents = durableEvents(scene, childId!)
+    const childTitles = childEvents.filter(event => event.type === 'session/title')
+    // The real official client increases the title only from its OWN list
+    // snapshot title. In this composition that snapshot carries no source title
+    // for the live Session (the pre-existing selected-title projection gap seen
+    // by the separate Rename case on origin/main too), so the official
+    // increaseTitle is a truthful no-op and the child inherits the exact seed
+    // title. The increment itself is proven by the Direct real journey and the
+    // selected adapter contract test; this packed case owns process/wire entry.
+    expect((childTitles.at(-1)?.data as { title?: string } | undefined)?.title,
+      'the published child inherits the exact durable source title').toBe('Topic (2)')
+    const seedIndex = childEvents.findIndex(event => event.type === 'session/end-seed'
+      && (event.data as { inherited?: unknown } | undefined)?.inherited === true)
+    expect(seedIndex, 'the child carries the official inherited end-seed lineage marker').toBeGreaterThan(0)
+    // Index 0 is each log's OWN `session` header event; the inherited prefix
+    // starts after it and ends at the official inherited end-seed marker.
+    expect(durableYBefore.slice(1, seedIndex),
+      'the child prefix is an exact source prefix ending at the official fork cut').toEqual(childEvents.slice(1, seedIndex))
+
+    expect(durableEvents(scene, sessionX), 'the fork mutated B history').toEqual(durableXBefore)
+    expect(durableEvents(scene, sessionY), 'the fork mutated A history').toEqual(durableYBefore)
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'the fork switched A').toBe(sessionY)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'the fork switched B').toBe(sessionX)
+    await expectHostIdentityKept(scene, host, hostBefore, 'selected Fork')
+
+    // Explicitly Open the published child through the SAME Browser. The fork
+    // was committed from Search results, so Esc first returns to Browse.
+    await leaveSearchToBrowse(clientA, 'A leaves the fork search context')
+    // Search the child directly. The existing helper's old-query guard looks
+    // for the id anywhere in the frame, and the retained Fork notice contains
+    // the same canonical id, so type the new query and prove the focused result
+    // from its own Search line instead.
+    await clientA.press('/')
+    await waitFrame(clientA, 'Search all workspaces', 'A re-enters search for the child', 30_000)
+    await clientA.press('Ctrl+U')
+    await clientA.type(childId!)
+    await clientA.press('Enter')
+    await waitFramePredicate(clientA, frame => {
+      const selected = frame.split('\n').find(line => line.startsWith('> '))
+      return selected !== undefined && frame.includes(`Search: ${childId}`)
+        && (frame.includes('Open [Enter]') || frame.includes('Return [Enter]'))
+    }, 'the published child result is focused', 60_000)
+    await clientA.press('Enter')
+    await clientA.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === childId,
+      'A explicitly opened the published child',
+    )
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'B adopted A forked child').toBe(sessionX)
+
+    await exitClientNormally(clientA, 'workspace fork A')
+    await exitClientNormally(clientB, 'workspace fork B')
+    await expectHostIdentityKept(scene, host, hostBefore, 'selected Fork after exits')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'selected Fork')
+  }
+})

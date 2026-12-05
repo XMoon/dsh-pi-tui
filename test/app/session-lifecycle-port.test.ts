@@ -17,7 +17,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DirectSessionLifecycle, type HostContextLike, type WorkspaceRegistryLike } from '../../src/runtime/direct/session-lifecycle-direct.ts'
+import { DirectSessionLifecycle, type DirectSelectedForkDeps, type HostContextLike, type WorkspaceRegistryLike } from '../../src/runtime/direct/session-lifecycle-direct.ts'
 import {
   LifecycleError,
   ownerHandleOf,
@@ -28,6 +28,28 @@ import {
   type CreateSessionRequest,
   type OpenSessionRequest,
 } from '../../src/runtime/session-lifecycle-port.ts'
+
+/** The selected-only wiring is a required part of the real Direct composition;
+ *  these adapter-contract cases never exercise it, so one shared stub keeps the
+ *  mechanical construction honest without a production compatibility branch. */
+const SELECTED_FORK_DEPS: DirectSelectedForkDeps = {
+  liveSessionOf: () => undefined,
+  formatStat: async () => ({ kind: 'absent' }),
+  forkTakenTitles: async () => undefined,
+  titleService: {
+    rename: (session, title) => ({ title, eventSeq: 0 }),
+    refresh: async () => undefined,
+  },
+}
+
+function lifecycleWithSelectedDeps(
+  ctx: ConstructorParameters<typeof DirectSessionLifecycle>[0],
+  compose: ConstructorParameters<typeof DirectSessionLifecycle>[1],
+  ownerPool?: ConstructorParameters<typeof DirectSessionLifecycle>[2],
+  archiveEligibility?: ConstructorParameters<typeof DirectSessionLifecycle>[3],
+): DirectSessionLifecycle {
+  return new DirectSessionLifecycle(ctx, compose, ownerPool, archiveEligibility, SELECTED_FORK_DEPS)
+}
 
 /** One fake Host Workspace row (the official `Workspace` structural subset). */
 interface FakeWorkspace {
@@ -148,7 +170,7 @@ function agents(created: Array<{ sessionId: unknown; meta: unknown; agentOptions
 
 test('create resolves the preset composition internally and delegates with the Direct shapes', async () => {
   const calls: Array<{ sessionId: unknown; meta: unknown; agentOptions: unknown; setup: unknown }> = []
-  const lifecycle = new DirectSessionLifecycle(host(agents(calls), {
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(calls), {
     defaultSelection: { provider: 'p', model: 'm', reasoningEffort: 'high' },
   }), compose('preset-a'))
   const handle = requireCreated(await lifecycle.create(createRequest))
@@ -171,7 +193,7 @@ test('create resolves the preset composition internally and delegates with the D
 
 test('the semantic agentPreset is the SINGLE preset authority for the durable header', async () => {
   const calls: Array<{ meta: unknown }> = []
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async (options: { meta: unknown }) => {
       calls.push({ meta: options.meta })
       return { agent: { session: { id: 'session-new' } }, dispose: async () => {} }
@@ -184,7 +206,7 @@ test('the semantic agentPreset is the SINGLE preset authority for the durable he
 
 test('create omits agentOptions when no Host default selection exists', async () => {
   const calls: unknown[] = []
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async (options: { agentOptions: unknown }) => {
       calls.push(options.agentOptions)
       return { agent: { session: { id: 'session-new' } }, dispose: async () => {} }
@@ -197,7 +219,7 @@ test('create omits agentOptions when no Host default selection exists', async ()
 
 test('create attaches the published Session to the resolved Host Workspace', async () => {
   const registry = createRegistry()
-  const lifecycle = new DirectSessionLifecycle(host(agents(), { registry: registry.registry }), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), { registry: registry.registry }), compose('preset-a'))
   const result = await lifecycle.create(createRequest)
   assert.equal(result.outcome.kind, 'created')
   assert.deepEqual(registry.attached, ['session-new'], 'membership is written only after the Host published the Session')
@@ -207,7 +229,7 @@ test('create attaches the published Session to the resolved Host Workspace', asy
 test('create refuses an unknown WorkspaceId BEFORE dispatching any Agent create', async () => {
   const created: unknown[] = []
   const registry = createRegistry()
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async (options: unknown) => { created.push(options); return { agent: { session: { id: 'x' } } } },
     resume: async () => ({ agent: { session: { id: 'x' } }, dispose: async () => {} }),
   }, { registry: registry.registry }), compose('preset-a'))
@@ -222,7 +244,7 @@ test('create refuses an unknown WorkspaceId BEFORE dispatching any Agent create'
 
 test('resolveWorkspace(host-path) adopts the Host canonical directory and reuses the same Workspace', async () => {
   const registry = createRegistry({ canonical: (path) => path.replace(/\/+$/, '') })
-  const lifecycle = new DirectSessionLifecycle(host(agents(), { registry: registry.registry }), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), { registry: registry.registry }), compose('preset-a'))
   const first = await lifecycle.resolveWorkspace({ kind: 'host-path', path: '/project/a/' })
   assert.deepEqual(first, { workspaceId: 'ws-2', path: '/project/a' }, 'the adapter returns the HOST canonical path, not the proposal')
   const again = await lifecycle.resolveWorkspace({ kind: 'host-path', path: '/project/a' })
@@ -231,7 +253,7 @@ test('resolveWorkspace(host-path) adopts the Host canonical directory and reuses
 
 test('resolveWorkspace refuses a Host path the registry rejects and publishes no Session', async () => {
   const registry = createRegistry({ createFailure: new Error("ENOENT: no such file or directory, realpath '/missing'") })
-  const lifecycle = new DirectSessionLifecycle(host(agents(), { registry: registry.registry }), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), { registry: registry.registry }), compose('preset-a'))
   const error = await lifecycle.resolveWorkspace({ kind: 'host-path', path: '/missing' }).then(() => undefined, (thrown: unknown) => thrown)
   assert.ok(error instanceof WorkspaceSelectionError)
   assert.equal(error.kind, 'refused')
@@ -249,7 +271,7 @@ test('a non-validation registry failure keeps the official workspace/invalid-pat
   // `workspace/invalid-path`. The Direct adapter must report the SAME business
   // code so pre-selection semantics stay equivalent across backends.
   const registry = createRegistry({ createFailure: new Error('storage table unavailable for /private/secret/project') })
-  const lifecycle = new DirectSessionLifecycle(host(agents(), { registry: registry.registry }), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), { registry: registry.registry }), compose('preset-a'))
   const error = await lifecycle.resolveWorkspace({ kind: 'host-path', path: '/private/secret/project' })
     .then(() => undefined, (thrown: unknown) => thrown)
   assert.ok(error instanceof WorkspaceSelectionError)
@@ -273,7 +295,7 @@ test('a signal aborted after the durable Workspace create is superseded and neve
     get: (id) => registryLike.get(id),
     list: () => registryLike.list(),
   }
-  const lifecycle = new DirectSessionLifecycle(host(agents(), { registry: abortingRegistry }), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), { registry: abortingRegistry }), compose('preset-a'))
   const error = await lifecycle.resolveWorkspace({ kind: 'host-path', path: '/ws' }, controller.signal)
     .then(() => undefined, (thrown: unknown) => thrown)
   assert.ok(error instanceof WorkspaceSelectionError)
@@ -283,7 +305,7 @@ test('a signal aborted after the durable Workspace create is superseded and neve
 
 test('resolveWorkspace(workspace-id) requires an existing official Host identity', async () => {
   const registry = createRegistry()
-  const lifecycle = new DirectSessionLifecycle(host(agents(), { registry: registry.registry }), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), { registry: registry.registry }), compose('preset-a'))
   assert.deepEqual(await lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }), { workspaceId: 'ws-a', path: '/ws' })
   const error = await lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-gone' }).then(() => undefined, (thrown: unknown) => thrown)
   assert.ok(error instanceof WorkspaceSelectionError)
@@ -295,7 +317,7 @@ test('resolveWorkspace(source-session) uses official membership FIRST, never an 
   const registry = createRegistry({ workspaces: [] })
   const session = { id: 'ws-source', path: '/source', title: 'source', sessionIds: ['session-a'], attachSession: async () => {} }
   registry.workspaces.push(session)
-  const lifecycle = new DirectSessionLifecycle(host(agents(), {
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), {
     registry: registry.registry,
     // A header directory that differs from the membership: membership wins.
     observedHeaders: { 'session-a': { cwd: '/elsewhere' } },
@@ -307,7 +329,7 @@ test('resolveWorkspace(source-session) uses official membership FIRST, never an 
 test('resolveWorkspace(source-session) falls back to the persisted immutable header directory', async () => {
   const registry = createRegistry({ workspaces: [] })
   const disposed: string[] = []
-  const lifecycle = new DirectSessionLifecycle(host(agents(), {
+  const lifecycle = lifecycleWithSelectedDeps(host(agents(), {
     registry: registry.registry,
     observedHeaders: { 'session-a': { cwd: '/old-project' } },
     disposed,
@@ -321,7 +343,7 @@ test('resolveWorkspace(source-session) falls back to the persisted immutable hea
 
 test('resolveWorkspace(source-session) without a readable header cwd is unavailable and dispatches nothing', async () => {
   const registry = createRegistry({ workspaces: [] })
-  const missing = new DirectSessionLifecycle(host(agents(), {
+  const missing = lifecycleWithSelectedDeps(host(agents(), {
     registry: registry.registry,
     observedHeaders: { 'session-a': {} },
   }), compose('preset-a'))
@@ -329,7 +351,7 @@ test('resolveWorkspace(source-session) without a readable header cwd is unavaila
   assert.ok(unavailable instanceof WorkspaceSelectionError)
   assert.equal(unavailable.kind, 'unavailable')
 
-  const unreadable = new DirectSessionLifecycle(host(agents(), {
+  const unreadable = lifecycleWithSelectedDeps(host(agents(), {
     registry: registry.registry,
     observationFailure: new Error('SESSION_QUERY_SESSION_NOT_FOUND'),
   }), compose('preset-a'))
@@ -340,7 +362,7 @@ test('resolveWorkspace(source-session) without a readable header cwd is unavaila
 })
 
 test('resolveWorkspace is unavailable when the Host Workspace registry is absent', async () => {
-  const lifecycle = new DirectSessionLifecycle({ get: () => undefined }, compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps({ get: () => undefined }, compose('preset-a'))
   const error = await lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }).then(() => undefined, (thrown: unknown) => thrown)
   assert.ok(error instanceof WorkspaceSelectionError)
   assert.equal(error.kind, 'unavailable')
@@ -348,7 +370,7 @@ test('resolveWorkspace is unavailable when the Host Workspace registry is absent
 
 test('open resolves the persisted preset internally and delegates with the Direct shapes', async () => {
   const calls: Array<{ resumeSessionId: unknown; agentOptions: unknown; setup: unknown }> = []
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async () => ({ agent: { session: { id: 'x' } } }),
     resume: async (options: { resumeSessionId: unknown; agentOptions: unknown; setup: unknown }) => {
       calls.push({ resumeSessionId: options.resumeSessionId, agentOptions: options.agentOptions, setup: options.setup })
@@ -367,7 +389,7 @@ test('open resolves the persisted preset internally and delegates with the Direc
 
 test('open composes the recorded preset resolved from the official observation seam', async () => {
   const composed: Array<string | undefined> = []
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: (name) => {
       if (name === 'agents') {
         return {
@@ -396,7 +418,7 @@ test('open composes the recorded preset resolved from the official observation s
 test('create and open forward the caller-owned signal unchanged and do not invent one', async () => {
   const createSignals: (AbortSignal | undefined)[] = []
   const resumeSignals: (AbortSignal | undefined)[] = []
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async (options: { signal?: AbortSignal }) => {
       createSignals.push(options.signal)
       return { agent: { session: { id: 'session-new' } }, dispose: async () => {} }
@@ -421,7 +443,7 @@ test('create and open forward the caller-owned signal unchanged and do not inven
 })
 
 test('create and open report unavailable when the agents service is absent', async () => {
-  const lifecycle = new DirectSessionLifecycle(host(undefined), compose('preset-a'))
+  const lifecycle = lifecycleWithSelectedDeps(host(undefined), compose('preset-a'))
   const created = await lifecycle.create(createRequest)
   assert.equal(created.ownership, 'current')
   assert.equal(created.outcome.kind, 'rejected')
@@ -436,7 +458,7 @@ test('regression: the ownership escape preserves the real AgentHandle so the run
   // previously pinned the old lease (review finding). This pins the
   // create → SessionHandle → dispose chain.
   let disposed = 0
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async () => ({
       agent: { session: { id: 'session-a' } },
       dispose: async () => { disposed += 1 },
@@ -473,7 +495,7 @@ test('attach failure after publication keeps the real identity and hands the own
     list: registry.registry.list,
   }
   let disposed = 0
-  const lifecycle = new DirectSessionLifecycle(
+  const lifecycle = lifecycleWithSelectedDeps(
     host(agents([], async () => { disposed += 1 }), { registry: failing }),
     compose('preset-a'),
     { claim: () => undefined, park: (handle) => { parked.push(handle) } },
@@ -508,7 +530,7 @@ test('attach failure without an owner pool disposes the just-created Direct hand
     }),
     list: registry.registry.list,
   }
-  const lifecycle = new DirectSessionLifecycle(
+  const lifecycle = lifecycleWithSelectedDeps(
     host(agents([], async () => { disposed += 1 }), { registry: failing }),
     compose('preset-a'),
   )
@@ -524,7 +546,7 @@ test('regression (round 3): transition commit stores the OWNER HANDLE, and a SEC
   // ownerHandle, dispose() would be missing and B would PIN — never
   // cooling. This pins ownerHandleOf + the double-transition dispose.
   const disposed: string[] = []
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async (request: { sessionId: string }) => {
       const id = request.sessionId
       return {
@@ -594,7 +616,7 @@ test('requireOpened reports unavailable/cancelled/superseded-opened as a Lifecyc
 })
 
 test('Direct create classifies an in-process throw as a proven rejection and a pre-abort as cancelled', async () => {
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async () => { throw new Error('in-process create exploded') },
     resume: async () => ({ agent: { session: { id: 'x' } }, dispose: async () => {} }),
   }), compose('preset-a'))
@@ -610,7 +632,7 @@ test('Direct create classifies an in-process throw as a proven rejection and a p
 })
 
 test('Direct open classifies an in-process throw as unavailable and a pre-abort as cancelled', async () => {
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async () => ({ agent: { session: { id: 'x' } } }),
     resume: async () => { throw new Error('in-process resume exploded') },
   }), compose('preset-a'))
@@ -638,7 +660,7 @@ test('requireCreated keeps an indeterminate requestedSessionId as CORRELATION ON
 
 test('Direct create persists the COMPOSED preset as the single ordinary-create authority', async () => {
   const metas: unknown[] = []
-  const lifecycle = new DirectSessionLifecycle(host({
+  const lifecycle = lifecycleWithSelectedDeps(host({
     create: async (options: { meta: unknown }) => {
       metas.push(options.meta)
       return { agent: { session: { id: 'session-new' } }, dispose: async () => {} }
@@ -661,7 +683,7 @@ test('Direct create captures the Host default at ADMISSION (a later /model write
   const composeGate = new Promise<void>((resolve) => { releaseCompose = resolve })
   const captured: unknown[] = []
   const registry = createRegistry()
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: (name) => name === 'agents'
       ? {
           create: async (options: { agentOptions: unknown }) => {
@@ -703,7 +725,7 @@ test('open refuses an archived or unprovable target before claiming a parked own
   for (const [state, pattern] of [['archived', /archived/u], ['unknown', /archive state is unknown/u]] as const) {
     claims.length = 0
     resumes.length = 0
-    const lifecycle = new DirectSessionLifecycle(host(agents), compose(), ownerPool, () => state)
+    const lifecycle = lifecycleWithSelectedDeps(host(agents), compose(), ownerPool, () => state)
     const result = await lifecycle.open(openRequest)
     assert.equal(result.outcome.kind, 'unavailable', `${state} is refused`)
     assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', pattern)
@@ -727,7 +749,7 @@ test('open with a current archive state keeps claiming the parked owner first', 
       return { agent: { session: { id: 'session-old' } }, dispose: async () => {} }
     },
   }
-  const lifecycle = new DirectSessionLifecycle(host(agents), compose(), ownerPool, () => 'current')
+  const lifecycle = lifecycleWithSelectedDeps(host(agents), compose(), ownerPool, () => 'current')
   const result = await lifecycle.open(openRequest)
   assert.equal(result.outcome.kind, 'opened')
   assert.deepEqual(claims, ['session-old'], 'the parked owner is claimed first')
@@ -740,7 +762,7 @@ test('a Direct opened handle answers the archive final cut from the same live fa
     create: async () => { throw new Error('open never creates') },
     resume: async () => ({ agent: { session: { id: 'session-old' } }, dispose: async () => {} }),
   }
-  const lifecycle = new DirectSessionLifecycle(host(agents), compose(), undefined, () => state)
+  const lifecycle = lifecycleWithSelectedDeps(host(agents), compose(), undefined, () => state)
   const result = await lifecycle.open(openRequest)
   assert.equal(result.outcome.kind, 'opened')
   const handle = result.outcome.kind === 'opened' ? result.outcome.handle : undefined
