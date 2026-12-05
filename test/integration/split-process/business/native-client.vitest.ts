@@ -9923,7 +9923,6 @@ test('preserves pending interactions across native root startup and replacement'
       }
       if (method === 'session/list' && holdNextList && !listArrived) {
         holdNextList = false
-        listArrived = true
         const response = await originalFetch(input, init)
         listResponse = {
           status: response.status,
@@ -9931,6 +9930,7 @@ test('preserves pending interactions across native root startup and replacement'
           contentType: response.headers.get('content-type'),
           bodyBytes: (await response.clone().text()).length,
         }
+        listArrived = true
         if (!listReleased) await Promise.race([listGate, abortPromise(init?.signal)])
         return response
       }
