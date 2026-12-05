@@ -9976,11 +9976,13 @@ test('preserves pending interactions across native root startup and replacement'
       const currentFetch = globalThis.fetch
       const wireBeforeInterruption = wireResults.length
       let interruptionListArrived = false
+      let interruptionListOk = false
       let releaseInterruptionList: (() => void) | undefined
       const interruptionGate = new Promise<void>(resolve => { releaseInterruptionList = () => resolve() })
       globalThis.fetch = async (input, init) => {
         if (methodOf(init) === 'session/list') {
           const response = await currentFetch(input, init)
+          interruptionListOk = response.ok
           interruptionListArrived = true
           await interruptionGate
           return response
@@ -9988,20 +9990,41 @@ test('preserves pending interactions across native root startup and replacement'
         return await currentFetch(input, init)
       }
       const interruptionAbort = new AbortController()
+      const interruptionCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+      let interruptionAttachSettled = false
       let pendingAttach: Promise<{ readonly kind: 'ok'; readonly value: NativeClient }
         | { readonly kind: 'error'; readonly error: unknown }> | undefined
       let fresh: NativeClient | undefined
       let freshHandle: NativeSession | undefined
       try {
         const beforeSockets = new Set(mux!.opens().map(open => open.socket))
-        pendingAttach = attach(scene, host, { signal: interruptionAbort.signal }).then(
+        pendingAttach = attach(scene, host, {
+          signal: interruptionAbort.signal,
+          onQuestion: async request => {
+            interruptionCallbacks.push(request)
+            throw new Error('the interrupted old root must not invoke a callback')
+          },
+        }).then(
           value => ({ kind: 'ok' as const, value }),
           error => ({ kind: 'error' as const, error }),
         )
+        pendingAttach.finally(() => { interruptionAttachSettled = true }).catch(() => undefined)
         await waitFor('interruption real session/list response held', () => interruptionListArrived, value => value === true, 20_000)
         const oldControl = defined(await waitFor('interruption old control stream', () => mux!.opens().find(open =>
           open.endpoint === '$events' && !beforeSockets.has(open.socket)), value => value !== undefined),
         'interruption old control stream')
+        const oldReady = defined(await waitFor('interruption old $events ready', () => mux!.rows().find(row =>
+          row.socket === oldControl.socket && row.value?.type === 'ready'), value => value !== undefined),
+        'interruption old $events ready')
+        const oldWaterfall = defined(await waitFor('interruption old $events pending waterfall', () => mux!.rows().find(row =>
+          row.socket === oldControl.socket && row.value?.type === 'waterfall'
+          && row.value.event === 'user-questions/request' && row.value.request?.wait?.callId === interruptionCallId),
+        value => value !== undefined), 'interruption old $events pending waterfall')
+        expect(interruptionListOk, 'the held session/list response is a real success').toBe(true)
+        expect(interruptionAttachSettled, 'the old attach must still be incomplete at the pending waterfall').toBe(false)
+        expect(interruptionCallbacks, 'the interrupted old root has no eligible handle/callback').toHaveLength(0)
+        expect(oldWaterfall.value.agentId, 'the old pending waterfall belongs to the exact Session').toBe(interruptionSessionId)
+        expect(oldReady.value.clientId, 'the old pending waterfall has a real ready client').toBeTypeOf('string')
         mux!.terminate(oldControl.socket)
         interruptionAbort.abort(new Error('startup interruption'))
         releaseInterruptionList?.()
@@ -10014,11 +10037,30 @@ test('preserves pending interactions across native root startup and replacement'
         expect(wireResults.slice(wireBeforeInterruption).some(result =>
           result.outcome === 'result' || result.outcome === 'rejected'),
         'the interrupted old attach must not emit a fake result').toBe(false)
+        expect(wireResults.slice(wireBeforeInterruption).some(result =>
+          result.eventId === oldWaterfall.value.eventId), 'the interrupted old event emitted no wire result').toBe(false)
+        expect(interruptionCallbacks, 'the interrupted old invocation never entered a live callback').toHaveLength(0)
 
         // Fresh attach deliberately has no callback: the official next() owner
         // must delegate to the existing independent TUI peer.
+        const beforeFreshSockets = new Set(mux!.opens().map(open => open.socket))
         fresh = await attach(scene, host)
+        const freshControl = defined(await waitFor('interruption fresh control stream', () => mux!.opens().find(open =>
+          open.endpoint === '$events' && !beforeFreshSockets.has(open.socket)), value => value !== undefined),
+        'interruption fresh control stream')
+        const freshReady = defined(await waitFor('interruption fresh $events ready', () => mux!.rows().find(row =>
+          row.socket === freshControl.socket && row.value?.type === 'ready'), value => value !== undefined),
+        'interruption fresh $events ready')
+        const freshWaterfall = defined(await waitFor('interruption fresh $events pending waterfall', () => mux!.rows().find(row =>
+          row.socket === freshControl.socket && row.value?.type === 'waterfall'
+          && row.value.event === 'user-questions/request' && row.value.request?.wait?.callId === interruptionCallId),
+        value => value !== undefined), 'interruption fresh $events pending waterfall')
+        expect(freshWaterfall.value.agentId, 'the fresh pending waterfall belongs to the exact Session').toBe(interruptionSessionId)
+        expect(freshReady.value.clientId, 'the fresh pending waterfall has a real ready client').toBeTypeOf('string')
         freshHandle = ok(await fresh.openSession(interruptionSessionId), 'interruption fresh exact Session handle')
+        expect(wireResults.slice(wireBeforeInterruption).some(result =>
+          result.eventId === freshWaterfall.value.eventId && result.outcome === 'result'),
+        'the unclaimed fresh next must not emit a Native result').toBe(false)
         await tui.type('1')
         await waitForTuiText(tui, 'Review your answer before submit', 'interruption answer review')
         await tui.press('Enter')

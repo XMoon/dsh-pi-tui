@@ -2653,11 +2653,11 @@ class C1Model extends LlmAdapter {
         })
         return
       }
-      if (phaseText.includes('interaction-child-question-fork') && afterTool === true) {
+      if (phaseText.includes('interaction-child-question-fork')) {
         yield* this.textAnswer(`interaction-child-question-fork-complete ${token}`)
         return
       }
-      if (phaseText.includes('interaction-child-question')) {
+      if (phaseText.includes('interaction-child-question') && !phaseText.includes('interaction-child-question-fork')) {
         if (afterTool !== true) {
           this.toolIssued.add(sessionId)
           yield* this.toolCall('ask_user_question', `interaction-child-question-${sessionId}`, {
