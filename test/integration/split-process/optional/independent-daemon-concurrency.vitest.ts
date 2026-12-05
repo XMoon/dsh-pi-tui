@@ -111,13 +111,6 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     expect(bHost.authenticatedAt).toBeTypeOf('string')
 
     await a.releaseIndependentAdminSeat()
-    const aStarted = await a.runIndependentDaemon('start')
-    expect(aStarted.exit).toEqual({ code: 0, signal: null })
-    const aHost = requireHost(aStarted, 'A start after seat release')
-    expect(aHost.published).toBe(true)
-    expect(aHost.authenticatedAt).toBeTypeOf('string')
-    expect(aHost.instanceId).not.toBe(bHost.instanceId)
-    expect(aStarted.scope.liveHosts).toEqual([{ pid: aHost.pid, birth: aHost.birth }])
     expect(bStarted.scope.liveHosts).toEqual([{ pid: bHost.pid, birth: bHost.birth }])
 
     // The two real starts race from a cold A Scene. The Supervisor request
@@ -125,8 +118,8 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     // legacy outcome remains strict (Darwin: one winner + one BUSY loser;
     // Linux: one winner, the loser may only be a real BUSY or an exact warm
     // reuse of the same Host).
-    await stopAndCheck(a, 'A stopped before the race')
     const race = await a.raceIndependentDaemonStarts()
+    expect(race.host.instanceId, 'the racing winner reused B\'s Host instance').not.toBe(bHost.instanceId)
     expect(race.producers).toHaveLength(2)
     const winners = race.producers.filter(producer => producer.exit.code === 0)
     const busy = race.producers.filter(producer => producer.exit.code === 5

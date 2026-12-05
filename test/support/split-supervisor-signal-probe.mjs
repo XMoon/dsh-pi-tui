@@ -123,8 +123,8 @@ const PROCESS_AT_TARGETS = new Map([
     project: 'split-process-browser',
   }],
   ['herdr-host-carrier-gap-held', {
-    file: 'test/integration/split-process/business/herdr-surface-status.vitest.ts',
-    title: 'reports the held Host Turn through carrier loss and isolates sibling Herdr panes',
+    file: 'test/integration/split-process/business/herdr-session-publication.vitest.ts',
+    title: 'publishes only the committed current Session and re-registers it after generation loss',
   }],
   ['acp-carrier-live', {
     file: 'test/integration/split-process/optional/acp-stdio-bridge.vitest.ts',

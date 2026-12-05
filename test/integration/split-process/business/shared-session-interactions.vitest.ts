@@ -471,139 +471,6 @@ test('shares queued occurrences across Clients and claims the steered occurrence
   }
 })
 
-test('keeps two independent same-text submissions as distinct Host occurrences', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  try {
-    const host = await scene.startHost({ scenario: 'long-turn' })
-    const clientA = await scene.startClient({ label: 'same-a', ...clientDirectories(scene, 'same-a') })
-    const before = new Set(await scene.sessionIds())
-    await clientA.submit('shared-same-text')
-    const sessionId = await scene.waitForNewSessionId(before, 'same-text Session creation')
-    await waitForWork(host,
-      event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
-      'first same-text Turn held')
-    const first = await waitForUserMessage(scene, sessionId, 0,
-      event => userText(event) === 'shared-same-text', 'first same-text user/message')
-    const firstEvents = scene.sessionEvents(sessionId) ?? []
-    const firstClaim = claimedTurn(firstEvents, first, 'first same-text claim')
-    releaseHold(host)
-    await waitForTurnEnd(scene, sessionId, 0, firstClaim.turn, 'first same-text Turn end')
-    await waitForAnswer(scene, sessionId, durableEventIndex(firstEvents, first, 'first same-text claim'),
-      'long-turn answer 1', 'first same-text answer')
-
-    const clientB = await scene.startClient({ label: 'same-b', ...clientDirectories(scene, 'same-b'), sessionId })
-    await waitFrame(clientB, 'shared-same-text', 'B read the first same-text occurrence')
-    const boundary = scene.sessionEvents(sessionId)?.length ?? 0
-    await clientB.submit('shared-same-text')
-    const second = await waitForUserMessage(scene, sessionId, boundary,
-      event => userText(event) === 'shared-same-text', 'second same-text user/message')
-    expect(first.data?.id, 'first same-text identity').toBeTypeOf('string')
-    expect(second.data?.id, 'second same-text identity').toBeTypeOf('string')
-    expect(second.data?.id, 'same-text submissions reused one identity').not.toBe(first.data?.id)
-    const secondEvents = scene.sessionEvents(sessionId) ?? []
-    const secondClaim = claimedTurn(secondEvents, second, 'second same-text claim')
-    expect(secondClaim.startIndex, 'second same-text submission has no new turn/start').toBeGreaterThan(
-      durableEventIndex(firstEvents, first, 'first same-text claim'))
-    await waitForTurnEnd(scene, sessionId, boundary, secondClaim.turn, 'second same-text Turn end')
-    const answer = await waitForAnswer(scene, sessionId, boundary, 'long-turn answer 2', 'second same-text answer')
-    await waitFrame(clientA, assistantText(answer), 'A painted the second same-text answer')
-    await waitFrame(clientB, assistantText(answer), 'B painted its same-text answer')
-    const events = scene.sessionEvents(sessionId) ?? []
-    expect(events.filter(event => event.type === 'user/message' && userText(event) === 'shared-same-text'),
-      'same-text durable occurrence count').toHaveLength(2)
-
-    await exitClient(clientA, 'same-text A')
-    await exitClient(clientB, 'same-text B')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'same-text submissions')
-  }
-})
-
-test('keeps sibling Session writes separate and survives one Client exit', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  try {
-    const host = await scene.startHost({ scenario: 'long-turn' })
-    const clientA = await scene.startClient({ label: 'sibling-a', ...clientDirectories(scene, 'sibling-a') })
-    const { sessionId: sessionX, seed } = await startHeldSession(scene, host, clientA, 'sibling-x-seed', 'sibling X seed')
-    const seedEvents = scene.sessionEvents(sessionX) ?? []
-    releaseHold(host)
-    await waitForTurnEnd(scene, sessionX, 0, claimedTurn(seedEvents, seed, 'sibling X seed claim').turn,
-      'sibling X seed Turn end')
-    const xHeader = await scene.waitForHostSessionHeader(sessionX, 'sibling X header')
-    const clientB = await scene.startClient({ label: 'sibling-b', ...clientDirectories(scene, 'sibling-b'), sessionId: sessionX })
-    expect(clientB.ready.openSessionId, 'B did not retain X').toBe(sessionX)
-
-    const navigationBoundary = recordCount(clientA)
-    await clientA.submit('/new')
-    const aLeft = await waitForSurfaceStatusAfter(clientA, navigationBoundary,
-      record => record.sessionOpen === true && typeof record.openSessionId === 'string'
-        && record.openSessionId !== sessionX && record.transport === 'connected' && record.surfaceMounted === true,
-      'A navigated to Y')
-    const sessionY = String(aLeft.openSessionId)
-    const yBoundary = 0
-    await clientA.submit('sibling-y-only')
-    const yMessage = await waitForUserMessage(scene, sessionY, yBoundary,
-      event => userText(event) === 'sibling-y-only', 'A wrote only Y')
-    await waitForTurnEnd(scene, sessionY, yBoundary,
-      claimedTurn(scene.sessionEvents(sessionY) ?? [], yMessage, 'Y write claim').turn, 'Y Turn end')
-    await waitFrame(clientA, 'long-turn answer 1', 'A painted Y answer')
-    await waitFrameGone(clientA, 'sibling-x-seed', 'A current frame lost X history')
-
-    const xBoundary = scene.sessionEvents(sessionX)?.length ?? 0
-    await clientB.submit('sibling-x-only')
-    const xMessage = await waitForUserMessage(scene, sessionX, xBoundary,
-      event => userText(event) === 'sibling-x-only', 'B wrote only X')
-    await waitForTurnEnd(scene, sessionX, xBoundary,
-      claimedTurn(scene.sessionEvents(sessionX) ?? [], xMessage, 'X write claim').turn, 'X Turn end')
-    await waitFrame(clientB, 'long-turn answer 2', 'B painted X answer')
-    await waitFrameGone(clientB, 'sibling-y-only', 'B current frame never imported Y')
-    const yEvents = scene.sessionEvents(sessionY) ?? []
-    const xEvents = scene.sessionEvents(sessionX) ?? []
-    expect(yEvents.some(event => event.type === 'user/message' && userText(event) === 'sibling-x-only'),
-      'Y contains B X write').toBe(false)
-    expect(xEvents.some(event => event.type === 'user/message' && userText(event) === 'sibling-y-only'),
-      'X contains A Y write').toBe(false)
-    expect((await scene.waitForHostSessionHeader(sessionX, 'X header after sibling writes')).data,
-      'X immutable header changed').toEqual(xHeader.data)
-
-    const bExitBoundary = recordCount(clientB)
-    await exitClient(clientB, 'sibling B')
-    const bClosed = readOfficialClientRecords(clientB.recordFile, clientB.label)
-      .slice(bExitBoundary)
-      .find(record => record.m4b2s === 'client-closed')
-    expect(bClosed, 'B published no fresh close record').toBeDefined()
-    expect(bClosed?.activeWrappers, 'B wrappers after exit').toBe(0)
-    expect(bClosed?.liveSockets, 'B sockets after exit').toBe(0)
-    expect(bClosed?.transport, 'B transport after exit').not.toBe('connected')
-    await expectHostIdentity(scene, host, 'sibling Host after B exit')
-    expect(clientA.closed, 'A exited with B').toBe(false)
-    expect(scene.sessionEvents(sessionX), 'B exit changed X durable facts').toEqual(xEvents)
-
-    const yAfterBoundary = scene.sessionEvents(sessionY)?.length ?? 0
-    await clientA.submit('sibling-y-after-b-exit')
-    const yAfter = await waitForUserMessage(scene, sessionY, yAfterBoundary,
-      event => userText(event) === 'sibling-y-after-b-exit', 'A wrote Y after B exit')
-    await waitForTurnEnd(scene, sessionY, yAfterBoundary,
-      claimedTurn(scene.sessionEvents(sessionY) ?? [], yAfter, 'post-exit Y claim').turn, 'post-exit Y Turn end')
-    await waitFrame(clientA, 'long-turn answer 2', 'A painted post-exit Y answer')
-    await expectHostIdentity(scene, host, 'sibling Host after A continuation')
-
-    await exitClient(clientA, 'sibling A')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'sibling navigation')
-  }
-})
-
 test('recalls accepted Session input without importing legacy history or modifying its files', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
@@ -616,7 +483,13 @@ test('recalls accepted Session input without importing legacy history or modifyi
       claimedTurn(scene.sessionEvents(sessionX) ?? [], seed, 'history X seed claim').turn,
       'history X seed Turn end')
     await waitFrame(clientA, 'long-turn answer 1', 'history X seed answer')
-    const xBefore = scene.sessionEvents(sessionX) ?? []
+    await scene.waitForSessionEvent(sessionX, 0, event => event.type === 'session/title',
+      'history X first-prompt title settled')
+    const xSeedEvents = scene.sessionEvents(sessionX) ?? []
+    const seedClaim = claimedTurn(xSeedEvents, seed, 'history X seed claim')
+    expect(seed.data?.id, 'history X seed identity').toBeTypeOf('string')
+    expect(seed.data?.id, 'history X seed identity is empty').not.toBe('')
+    const xHeader = await scene.waitForHostSessionHeader(sessionX, 'history X header')
 
     const bDirs = clientDirectories(scene, 'history-b')
     const historyDirectory = join(scene.installation.dshHome, 'user-history')
@@ -666,39 +539,118 @@ test('recalls accepted Session input without importing legacy history or modifyi
     await clientB.press('Down')
     await waitForComposerDraft(clientB, '', 'B returned from Host-seed recall to the empty Session draft')
     expect((await clientB.text()).includes(sentinel), 'file-only sentinel appeared after leaving recall').toBe(false)
-    await exitClient(clientB, 'history B')
-    expect(snapshotHistory(historyDirectory), 'B changed legacy history files').toEqual(historyBefore)
 
+    // Same-text independent write: B submits the same text as a fresh human
+    // gesture only after the seed Turn settled; it must be its own occurrence.
+    const sameTextBoundary = scene.sessionEvents(sessionX)?.length ?? 0
+    await clientB.submit('history-x-seed')
+    const second = await waitForUserMessage(scene, sessionX, sameTextBoundary,
+      event => userText(event) === 'history-x-seed', 'second same-text user/message')
+    expect(second.data?.id, 'second same-text identity').toBeTypeOf('string')
+    expect(second.data?.id, 'same-text submissions reused one identity').not.toBe(seed.data?.id)
+    const afterSameTextEvents = scene.sessionEvents(sessionX) ?? []
+    const secondClaim = claimedTurn(afterSameTextEvents, second, 'second same-text claim')
+    expect(secondClaim.turn, 'the second same-text write did not open a later Turn').toBeGreaterThan(seedClaim.turn)
+    expect(secondClaim.startIndex, 'the second same-text turn/start did not follow the seed Turn end')
+      .toBeGreaterThan(durableEventIndex(xSeedEvents, seed, 'history X seed claim'))
+    expect(afterSameTextEvents.slice(0, secondClaim.startIndex).some(event =>
+      event.type === 'turn/end' && event.data?.turn === seedClaim.turn),
+    'the second same-text turn/start preceded the seed Turn end').toBe(true)
+    await waitForTurnEnd(scene, sessionX, sameTextBoundary, secondClaim.turn, 'second same-text Turn end')
+    const secondAnswer = await waitForAnswer(scene, sessionX, sameTextBoundary,
+      'long-turn answer 2', 'second same-text answer')
+    await waitFrame(clientA, assistantText(secondAnswer), 'A painted the second same-text answer')
+    await waitFrame(clientB, assistantText(secondAnswer), 'B painted its same-text answer')
+    const sameTextEvents = scene.sessionEvents(sessionX) ?? []
+    expect(sameTextEvents.filter(event => event.type === 'user/message' && userText(event) === 'history-x-seed'),
+      'same-text durable occurrence count').toHaveLength(2)
+    for (const [occurrence, label] of [[seed, 'history X seed occurrence'], [second, 'second same-text occurrence']] as const) {
+      const matches = sameTextEvents.filter(event =>
+        event.type === 'user/message' && event.data?.id === occurrence.data?.id)
+      expect(matches, `${label}: exact occurrence count`).toHaveLength(1)
+      expect(userText(matches[0]), `${label}: exact text`).toBe('history-x-seed')
+      expect(matches[0]?.data?.source?.kind, `${label}: claimed occurrence is not human-authored`).toBe('user')
+    }
+    expect((await scene.waitForHostSessionHeader(sessionX, 'X header after the same-text write')).data,
+      'X immutable header changed after the same-text write').toEqual(xHeader.data)
+
+    // A opens a different Session Y while B stays on X; each write stays in its
+    // own durable log and the untouched sibling log does not move.
     const navigationBoundary = recordCount(clientA)
     await clientA.submit('/new')
     const aLeft = await waitForSurfaceStatusAfter(clientA, navigationBoundary,
       record => record.sessionOpen === true && typeof record.openSessionId === 'string'
         && record.openSessionId !== sessionX && record.transport === 'connected' && record.surfaceMounted === true,
-      'A navigated to Y for accepted recall')
+      'A navigated to Y')
     const sessionY = String(aLeft.openSessionId)
     await clientA.submit('history-y-own-accepted')
     const own = await waitForUserMessage(scene, sessionY, 0,
       event => userText(event) === 'history-y-own-accepted', 'A own accepted Y input')
-    await waitForTurnEnd(scene, sessionY, 0,
-      claimedTurn(scene.sessionEvents(sessionY) ?? [], own, 'A own Y claim').turn, 'A own Y Turn end')
+    const ownClaim = claimedTurn(scene.sessionEvents(sessionY) ?? [], own, 'A own Y claim')
+    await waitForTurnEnd(scene, sessionY, 0, ownClaim.turn, 'A own Y Turn end')
     await waitFrame(clientA, 'long-turn answer 1', 'A own Y answer')
+    await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'session/title',
+      'Y first-prompt title settled')
+    await waitFrameGone(clientA, 'history-x-seed', 'A current frame lost X history')
+    const yAfterOwn = scene.sessionEvents(sessionY) ?? []
 
-    const recallBoundary = scene.sessionEvents(sessionY)?.length ?? 0
+    const xBoundary = scene.sessionEvents(sessionX)?.length ?? 0
+    await clientB.submit('sibling-x-only')
+    const xMessage = await waitForUserMessage(scene, sessionX, xBoundary,
+      event => userText(event) === 'sibling-x-only', 'B wrote only X')
+    await waitForTurnEnd(scene, sessionX, xBoundary,
+      claimedTurn(scene.sessionEvents(sessionX) ?? [], xMessage, 'X write claim').turn, 'X Turn end')
+    await waitFrame(clientB, 'long-turn answer 3', 'B painted X answer')
+    await waitFrameGone(clientB, 'history-y-own-accepted', 'B current frame never imported Y')
+    const xAfterSibling = scene.sessionEvents(sessionX) ?? []
+    const yAfterSibling = scene.sessionEvents(sessionY) ?? []
+    expect(yAfterSibling.some(event => event.type === 'user/message' && userText(event) === 'sibling-x-only'),
+      'Y contains B X write').toBe(false)
+    expect(xAfterSibling.some(event => event.type === 'user/message' && userText(event) === 'history-y-own-accepted'),
+      'X contains A Y write').toBe(false)
+    expect(yAfterSibling, 'the X write changed the Y durable log').toEqual(yAfterOwn)
+    expect((await scene.waitForHostSessionHeader(sessionX, 'X header after the sibling write')).data,
+      'X immutable header changed after the sibling write').toEqual(xHeader.data)
+
+    // B's real normal exit is a fresh official close with no effect on A, the
+    // Host identity, X history or the legacy history files.
+    const bExitBoundary = recordCount(clientB)
+    const xBeforeBExit = scene.sessionEvents(sessionX) ?? []
+    await exitClient(clientB, 'sibling B')
+    const bClosed = readOfficialClientRecords(clientB.recordFile, clientB.label)
+      .slice(bExitBoundary)
+      .find(record => record.m4b2s === 'client-closed')
+    expect(bClosed, 'B published no fresh close record').toBeDefined()
+    expect(bClosed?.activeWrappers, 'B wrappers after exit').toBe(0)
+    expect(bClosed?.liveSockets, 'B sockets after exit').toBe(0)
+    expect(bClosed?.transport, 'B transport after exit').not.toBe('connected')
+    await expectHostIdentity(scene, host, 'sibling Host after B exit')
+    expect(clientA.closed, 'A exited with B').toBe(false)
+    expect(scene.sessionEvents(sessionX), 'B exit changed X durable facts').toEqual(xBeforeBExit)
+    expect(snapshotHistory(historyDirectory), 'B exit changed legacy history files').toEqual(historyBefore)
+
+    // A's own accepted Y input is recalled and genuinely resubmitted after B's
+    // exit: browse writes nothing, the real Enter creates a second occurrence.
+    const yAfterBoundary = scene.sessionEvents(sessionY)?.length ?? 0
     await clientA.press('Up')
     await waitForComposerDraft(clientA, 'history-y-own-accepted', 'A recalled its own accepted input')
-    expect(scene.sessionEvents(sessionY)?.length, 'recall browse wrote a durable event').toBe(recallBoundary)
+    expect(scene.sessionEvents(sessionY)?.length, 'recall browse wrote a durable event').toBe(yAfterBoundary)
     expect(snapshotHistory(historyDirectory), 'recall browse changed legacy history files').toEqual(historyBefore)
     await clientA.submit()
-    const recalled = await waitForUserMessage(scene, sessionY, recallBoundary,
+    const recalled = await waitForUserMessage(scene, sessionY, yAfterBoundary,
       event => userText(event) === 'history-y-own-accepted', 'recalled input submitted once')
     expect(recalled.data?.id, 'recalled submission reused the original identity').not.toBe(own.data?.id)
-    await waitForTurnEnd(scene, sessionY, recallBoundary,
+    await waitForTurnEnd(scene, sessionY, yAfterBoundary,
       claimedTurn(scene.sessionEvents(sessionY) ?? [], recalled, 'recalled Y claim').turn,
       'recalled input Turn end')
     await waitFrame(clientA, 'long-turn answer 2', 'A painted recalled settlement')
-    expect(scene.sessionEvents(sessionX), 'recall or Y writes changed X').toEqual(xBefore)
+    const finalYEvents = scene.sessionEvents(sessionY) ?? []
+    expect(finalYEvents.filter(event => event.type === 'user/message' && userText(event) === 'history-y-own-accepted'),
+      'Y same-text submissions are two independent occurrences').toHaveLength(2)
+    expect(scene.sessionEvents(sessionX), 'recall or Y writes changed X since its last legal write')
+      .toEqual(xAfterSibling)
     expect((await scene.waitForHostSessionHeader(sessionX, 'X header after recall')).data,
-      'recall changed X header').toEqual(xBefore[0]?.data)
+      'recall changed X header').toEqual(xHeader.data)
 
     await exitClient(clientA, 'history A')
     expect(snapshotHistory(historyDirectory), 'normal Client exit changed legacy history files').toEqual(historyBefore)
