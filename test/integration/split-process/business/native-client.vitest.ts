@@ -204,6 +204,10 @@ async function rewriteRemoteResponse(response: Response, rewrite: (payload: any)
   return new Response(JSON.stringify(payload), { status: response.status, headers })
 }
 
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
 function abortPromise(signal: AbortSignal | null | undefined): Promise<never> {
   if (signal === undefined || signal === null) return new Promise<never>(() => {})
   if (signal.aborted) return Promise.reject(signal.reason)
@@ -5436,7 +5440,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
     // 6. Official timed Question -> continued projection -> one native reply.
     {
-      const host = await scene.startHost({ scenario: 'question', timedQuestion: true })
+      const host = await scene.startHost({ scenario: 'question', timedQuestion: true, sharedQuestionKey: true })
       let first: NativeClient | undefined
       let second: NativeClient | undefined
       try {
@@ -5473,20 +5477,37 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         let continuedRequest: typeof request | undefined
         let continuedOffers = 0
+        let aRequest: typeof request | undefined
+        let aSessionId = ''
         const answerGate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        const aGate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
         second = await attach(scene, host, { onQuestion: async incoming => {
+          if (aSessionId !== '' && incoming.sessionId === aSessionId) {
+            aRequest = incoming
+            return await withAbort(aGate.promise, incoming.signal)
+          }
           continuedOffers += 1
           continuedRequest = incoming
           return await withAbort(answerGate.promise, incoming.signal)
         } })
+        // A separate real Session holds a blocking live Question with the SAME
+        // official callId while B's continued offer is delivered on this root.
+        const a = await createSession(scene, second, 'continued-live-a')
+        aSessionId = a.sessionId
+        accepted(await a.session.prompt({ content: [{ type: 'text', text: 'shared key acp-question-blocking' }] }), 'continued live A blocking prompt')
+        const aLive = defined(await waitFor('continued live A callback', () => aRequest, value => value !== undefined), 'continued live A callback')
+        expect(aLive.callId).toBe(callId)
+        expect(aLive.timed).toBe(false)
         const reopened = ok(await second.openSession(created.sessionId), 'reopen continued Session')
         const recovered = defined(await waitFor('continued Native reoffer', () => continuedRequest, value => value !== undefined), 'continued Native reoffer')
         expect(recovered.callId).toBe(callId)
+        expect(aLive.signal?.aborted, 'the same-key live A record stays live across B continued').toBe(false)
         const reopenedSibling = ok(await second.openSession(created.sessionId), 'second continued handle while first callback is pending')
-        await sleep(100)
         expect(continuedOffers).toBe(1)
         await reopenedSibling.close()
         expect(continuedOffers).toBe(1)
+        await a.session.close()
+        await waitFor('continued live A callback aborted', () => aLive.signal?.aborted, aborted => aborted === true)
         writeFileSync(host.timedDuplicateBarrierPath!, 'duplicate\n', { mode: 0o600, flag: 'wx' })
         const duplicate = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'answer-probe' && event.phase === 'duplicate',
@@ -5495,7 +5516,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await waitFor('held continued callback revoked by queued reply', () => recovered.signal?.aborted, aborted => aborted === true)
         expect(continuedOffers, 'a queued reply must not be offered again').toBe(1)
         await waitFor('continued delivery settlement', () => ok(defined(second, 'continued Client').status(), 'continued status').pendingInteractions,
-          pending => pending === 0)
+          pending => pending === 1)
         writeFileSync(host.timedAfterBarrierPath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const reply = await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply'
@@ -8587,10 +8608,18 @@ test('facade withdrawal stales only the opt-in handle, keeps the root current an
     const { attach } = await loadInstalledNative(scene)
     const host = await startPr4B1Host(scene)
     let approvals = 0
+    const questionRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+    const questionGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
     const client = await attachInstalled(scene, host, attach, {
       onApproval: async () => {
         approvals += 1
         return 'allowed-once'
+      },
+      onQuestion: async request => {
+        questionRequests.push(request)
+        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        questionGates.push(gate)
+        return await withAbort(gate.promise, request.signal)
       },
     })
     clients.push(client)
@@ -8605,6 +8634,16 @@ test('facade withdrawal stales only the opt-in handle, keeps the root current an
     const nonce = `pr4c5a-${randomUUID().slice(0, 8)}`
     await promptAndSettle(scene, a.sessionId, optIn, `B1_ECHO_A ${nonce}`, 'A: opt-in echo')
     expect((await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', nonce, 'A: opt-in facts')).hasEchoTool).toBe(true)
+    const questionNonce = `pr4c5q-${randomUUID().slice(0, 8)}`
+    accepted(await optIn.prompt({ content: [{ type: 'text', text: `B1_QUESTION_A ${questionNonce}` }] }), 'A: opt-in pending Question')
+    const firstQuestion = defined(await waitFor('contribution-loss first Question callback', () => questionRequests[0],
+      value => value !== undefined), 'contribution-loss first Question callback')
+    const questionCallId = firstQuestion.callId
+    const questionToolCall = await scene.waitForSessionEvent(a.sessionId, 0,
+      event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+      'contribution-loss question tool/call')
+    const questionToolCallId = String(questionToolCall.data?.callId)
+    expect(ok(await client.status(), 'contribution-loss Question pending').pendingInteractions).toBe(1)
     const withdrawnChild = await childKernelIdentityFromProof(proof)
     const observed: string[] = []
     let reentrantClose: Promise<void> | undefined
@@ -8650,6 +8689,23 @@ test('facade withdrawal stales only the opt-in handle, keeps the root current an
     expect(withdraw.ownerFiberUidAfter, 'the root runtime owner fiber is unchanged').toBe(withdraw.ownerFiberUid)
     expect(withdraw.hostPidAfter, 'the Host process is unchanged').toBe(withdraw.hostPid)
     expect(withdraw.facadeFiberUidAfter, 'the facade fiber really terminated').toBeNull()
+    await waitFor('contribution-loss withdrawn signal', () => firstQuestion.signal?.aborted, aborted => aborted === true)
+    const secondQuestion = defined(await waitFor('contribution-loss same-invocation successor', () => questionRequests[1],
+      value => value !== undefined), 'contribution-loss same-invocation successor')
+    expect(secondQuestion.callId).toBe(questionCallId)
+    expect(secondQuestion.sessionId).toBe(a.sessionId)
+    expect(ok(await client.status(), 'contribution-loss successor pending').pendingInteractions).toBe(1)
+    const questionGate = defined(questionGates[questionRequests.indexOf(secondQuestion)], 'contribution-loss successor gate')
+    questionGate.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+    const questionSettled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'question-settled' && event.sessionId === a.sessionId,
+      'contribution-loss Host settlement')
+    expect(questionSettled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+    const questionResult = await scene.waitForSessionEvent(a.sessionId, 0,
+      event => event.type === 'tool/result' && event.data?.message?.toolCallId === questionToolCallId,
+      'contribution-loss Question tool/result')
+    expect(questionResult.data?.message?.isError).not.toBe(true)
+    await waitFor('contribution-loss pending zero', () => ok(client.status(), 'contribution-loss final status').pendingInteractions, pending => pending === 0)
 
     const pendingResult = await pendingOpening
     expect(pendingResult.kind, 'a pending S+M acquisition never publishes after withdrawal').not.toBe('ok')
@@ -8949,5 +9005,1332 @@ test('carrier loss stales the old root and its opt-in handle while one Host reti
     }
     restoreEnv()
     await scene.dispose()
+  }
+})
+
+async function loadNativeEntryForTest(scene: SplitProcessScene): Promise<string> {
+  // Resolve the INSTALLED PUBLIC subpath through its package exports, not an
+  // internal dist path. The three new cases then exercise the bare consumer.
+  const profileRequire = createRequire(join(scene.installation.profileDir, 'package.json'))
+  const nativeEntry = profileRequire.resolve('@xmoon76/dsh-pi-tui/native-client')
+  expect(existsSync(nativeEntry), `installed bare Native entry is absent: ${nativeEntry}`).toBe(true)
+  ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
+    attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
+  })
+  return nativeEntry
+}
+
+async function lifecycleAction(
+  host: SplitProcessHostHandle,
+  action: Record<string, unknown>,
+  expectedKind: string,
+  label: string,
+): Promise<Record<string, any>> {
+  const control = host.lifecycleControlPath
+  expect(typeof control, `${label}: lifecycle control path`).toBe('string')
+  const requestId = randomUUID()
+  writeFileSync(join(control!, `${expectedKind}-${requestId}.json`), JSON.stringify({ ...action, requestId }), {
+    mode: 0o600,
+    flag: 'wx',
+  })
+  try {
+    return await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === expectedKind && event.requestId === requestId,
+      `${label}: Host lifecycle action`)
+  } catch (error) {
+    const recent = fixtureHelpers.readC1WorkEvents(host.workloadRoot!).slice(-30)
+    throw new Error(`${label}: lifecycle action ${expectedKind} did not settle; recent=${JSON.stringify(recent)}`, { cause: error })
+  }
+}
+
+test('delivers optional interaction identities to the exact session', { timeout: 900_000 }, async () => {
+  const scene = await createSplitProcessScene()
+  const restoreEnv = preserveNativeEnvironment()
+  try {
+    process.env.HOME = scene.installation.base.env.HOME
+    process.env.DSH_HOME = scene.installation.dshHome
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+    await loadNativeEntryForTest(scene)
+
+    // Real legacy (keyless) blocking Question: the optional official callId is
+    // absent, yet the ordinary invocation is claimed and answerable.
+    {
+      const host = await scene.startHost({ scenario: 'question' })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        let session: NativeSession | undefined
+        client = await attach(scene, host, { onQuestion: async request => {
+          requests.push(request)
+          request.signal?.addEventListener('abort', () => { void session?.close() }, { once: true })
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const created = await createSession(scene, client, 'interaction-keyless-question')
+        session = created.session
+        const sessionId = created.sessionId
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'keyless Question prompt')
+        const request = defined(await waitFor('keyless Question callback', () => requests[0], value => value !== undefined), 'keyless Question callback')
+        expect(request.callId, 'a keyless Question callback omits the optional callId').toBeUndefined()
+        const hostRequest = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-request' && event.sessionId === sessionId,
+          'keyless Host question-request')
+        expect(hostRequest.callId, 'the real legacy Host request omits callId').toBeUndefined()
+        expect(ok(await client.status(), 'keyless Question pending status').pendingInteractions).toBe(1)
+        gate.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === sessionId,
+          'keyless Host settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        const call = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+          'keyless question tool/call')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === call.data?.callId,
+          'keyless question tool/result')
+        expect(result.data?.message?.isError, 'the keyless Native answer must satisfy the official tool').not.toBe(true)
+        await waitForTurnEnd(scene, sessionId, Number(nearestTurnStart(durableEvents(scene, sessionId), call).data?.turn), 'keyless question turn/end')
+        await waitFor('keyless pending after settlement', () => ok(client!.status(), 'keyless settled status').pendingInteractions,
+          pending => pending === 0)
+        await session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // Real keyless Approval: the exact invocation reaches the Native consumer
+    // without a synthesized callId and the official audit/marker settle it.
+    {
+      const host = await scene.startHost({ scenario: 'approval-allow', keylessApproval: true })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onApproval']>>[0]> = []
+        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>()
+        client = await attach(scene, host, { onApproval: async request => {
+          requests.push(request)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'interaction-keyless-approval')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction-keyless-approval' }] }), 'keyless Approval prompt')
+        const request = defined(await waitFor('keyless Approval callback', () => requests[0], value => value !== undefined), 'keyless Approval callback')
+        expect(request.callId, 'a keyless Approval callback omits the optional callId').toBeUndefined()
+        expect(ok(await client.status(), 'keyless Approval pending status').pendingInteractions).toBe(1)
+        gate.resolve('allowed-once')
+        const asked = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'approval/asked',
+          'keyless approval/asked')
+        const decided = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
+          'keyless approval/decided')
+        expect(decided.data?.outcome).toBe('allowed-once')
+        const probeCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'interaction_approval_probe',
+          'keyless approval tool/call')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === probeCall.data?.callId,
+          'keyless approval tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(true)
+        await waitFor('keyless Approval pending after settlement', () => ok(client!.status(), 'keyless Approval settled status').pendingInteractions,
+          pending => pending === 0)
+        await session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // Two independent real Sessions may legally use the same official
+    // Question callId. Each invocation is owned by its own Session/binding;
+    // neither is suppressed by a global callId set.
+    {
+      const host = await scene.startHost({ scenario: 'question', sharedQuestionKey: true })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        client = await attach(scene, host, { onQuestion: async request => {
+          requests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          gates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const a = await createSession(scene, client, 'interaction-shared-key-a')
+        const b = await createSession(scene, client, 'interaction-shared-key-b')
+        accepted(await a.session.prompt({ content: [{ type: 'text', text: 'interaction shared key acp-question-blocking' }] }), 'shared-key A prompt')
+        accepted(await b.session.prompt({ content: [{ type: 'text', text: 'interaction shared key acp-question-blocking' }] }), 'shared-key B prompt')
+        const two = defined(await waitFor('two shared-key callbacks', () => requests.length >= 2 ? requests.slice(0, 2) : undefined,
+          value => value !== undefined), 'two shared-key callbacks')
+        const sharedCallId = String(two[0]!.callId)
+        expect(sharedCallId.length).toBeGreaterThan(0)
+        expect(two[1]!.callId).toBe(sharedCallId)
+        expect(two[0]!.sessionId).not.toBe(two[1]!.sessionId)
+        expect(ok(await client.status(), 'shared-key pending status').pendingInteractions).toBe(2)
+        const aRequest = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-request' && event.sessionId === a.sessionId,
+          'shared-key A Host request')
+        const bRequest = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-request' && event.sessionId === b.sessionId,
+          'shared-key B Host request')
+        expect(String(aRequest.callId)).toBe(sharedCallId)
+        expect(String(bRequest.callId)).toBe(sharedCallId)
+        const [gateA, gateB] = gates
+        gateA!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+        gateB!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === a.sessionId, 'shared-key A settlement')
+        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === b.sessionId, 'shared-key B settlement')
+        await waitFor('shared-key pending zero', () => ok(client!.status(), 'shared-key final status').pendingInteractions, pending => pending === 0)
+        await a.session.close()
+        await b.session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // Genuine current callback failures still fail closed: a current throw
+    // must produce one Host failure and must not be retried or swallowed.
+    {
+      const host = await scene.startHost({ scenario: 'question' })
+      let client: NativeClient | undefined
+      try {
+        let calls = 0
+        client = await attach(scene, host, { onQuestion: async () => {
+          calls += 1
+          throw new Error('interaction-question-genuine-failure')
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'interaction-question-failure')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'failure Question prompt')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.isError === true,
+          'genuine Question failure tool/result', 60_000)
+        expect(JSON.stringify(result.data)).toContain('interaction-question-genuine-failure')
+        expect(calls, 'a current callback failure is invoked once').toBe(1)
+        await waitFor('failure Question pending zero', () => ok(client!.status(), 'failure Question status').pendingInteractions,
+          pending => pending === 0)
+        await session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // An invalid current Approval outcome is a genuine callback failure, not a
+    // local withdrawal: fail closed once, with no marker and no retry.
+    {
+      const host = await scene.startHost({ scenario: 'approval-allow', keylessApproval: true })
+      let client: NativeClient | undefined
+      try {
+        let calls = 0
+        client = await attach(scene, host, { onApproval: async () => {
+          calls += 1
+          return 'bogus' as never
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'interaction-approval-invalid')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction-keyless-approval' }] }), 'invalid Approval prompt')
+        const outcome = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'interaction-approval-outcome' && event.sessionId === sessionId,
+          'invalid Approval Host outcome', 60_000)
+        expect(outcome.outcome, 'an invalid Approval answer cannot be allowed').not.toBe('allowed-once')
+        const toolCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'interaction_approval_probe',
+          'invalid Approval tool/call')
+        await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
+          'invalid Approval tool/result')
+        expect(calls, 'an invalid current Approval answer is invoked once').toBe(1)
+        expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(false)
+        await waitFor('invalid Approval pending zero', () => ok(client!.status(), 'invalid Approval status').pendingInteractions,
+          pending => pending === 0)
+        await session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // A real delegated child Question is refused by the official Host path;
+    // it never becomes a Native root callback and its tool result is an error.
+    {
+      const host = await scene.startHost({ scenario: 'child', interactionChildFork: true })
+      let client: NativeClient | undefined
+      try {
+        const questionRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        client = await attach(scene, host, { onQuestion: async request => {
+          questionRequests.push(request)
+          return { answers: [{ id: 'c1-question', selected: ['Proceed'] }] }
+        } })
+        const parent = await createSession(scene, client, 'interaction-child-question')
+        const seed = accepted(await parent.session.prompt({
+          content: [{ type: 'text', text: 'interaction-child-seed child-question' }],
+        }), 'child question parent seed')
+        await waitForPromptTerminal(scene, parent.sessionId, seed.requestId, 'child question parent seed')
+        const views: Array<{ kind: string; value?: NativeSubagentSnapshot }> = []
+        const off = parent.session.observeSubagents(result => { views.push(result as any) })
+        try {
+          accepted(await parent.session.prompt({
+            content: [{ type: 'text', text: 'interaction-child-question-fork child-question' }],
+          }), 'child question parent fork')
+          const childView = await waitFor('delegated child for Question refusal', () => views.at(-1),
+            value => value?.kind === 'ok'
+              && (value.value?.descendants ?? []).some(entry => entry.kind === 'child' && entry.parentId === parent.sessionId),
+            120_000)
+          const child = defined(childView?.value?.descendants.find(entry =>
+            entry.kind === 'child' && entry.parentId === parent.sessionId), 'delegated Question child')
+          assert(child.kind === 'child')
+          const call = await scene.waitForSessionEvent(child.id, 0,
+            event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+            'delegated child question tool/call', 60_000)
+          const result = await scene.waitForSessionEvent(child.id, 0,
+            event => event.type === 'tool/result' && event.data?.message?.toolCallId === call.data?.callId,
+            'delegated child question tool/result', 60_000)
+          expect(result.data?.message?.isError, 'the delegated child Question is refused').toBe(true)
+          expect(JSON.stringify(result.data?.message?.content)).toContain(
+            'human interaction is unavailable while the calling agent is owned by another live agent',
+          )
+          expect(questionRequests.map(request => ({
+            sessionId: request.sessionId,
+            callId: request.callId,
+            timed: request.timed,
+          })), 'a refused delegated Question never reaches the Native root callback').toEqual([])
+          await scene.waitForSessionEvent(child.id, 0, event => event.type === 'turn/end', 'delegated Question child turn/end')
+        } finally {
+          off()
+        }
+        await parent.session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // Exact delegated child: the default delegated policy rejects the keyed
+    // approval with no waterfall/callback; an explicit ask policy then offers
+    // it only to the exact child handle, never to the open parent handles.
+    {
+      const host = await scene.startHost({ scenario: 'child', holdChild: true, interactionChildFork: true })
+      let client: NativeClient | undefined
+      let childHandle: NativeSession | undefined
+      try {
+        const approvalRequests: Array<Parameters<NonNullable<NativeAttachOptions['onApproval']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>>> = []
+        client = await attach(scene, host, { onApproval: async request => {
+          approvalRequests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>()
+          gates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const neverParent = await createSession(scene, client, 'interaction-child-never')
+        const neverSeed = accepted(await neverParent.session.prompt({
+          content: [{ type: 'text', text: 'interaction-child-seed never' }],
+        }), 'never parent seed')
+        await waitForPromptTerminal(scene, neverParent.sessionId, neverSeed.requestId, 'never parent seed')
+        accepted(await neverParent.session.prompt({
+          content: [{ type: 'text', text: 'interaction-child-fork never' }],
+        }), 'never parent fork')
+        const neverHeld = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'interaction-child-held',
+          'never child held', 120_000)
+        const neverChildId = String(neverHeld.sessionId)
+        const neverInfo = ok(await client.readSessionInfo(neverChildId), 'never child header')
+        expect(neverInfo.isSeeded).toBe(true)
+        expect(neverInfo.parentSessionId).toBe(neverParent.sessionId)
+        expect(neverInfo.delegationDepth).toBe(1)
+        writeFileSync(host.childReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const neverOutcome = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'interaction-approval-outcome' && event.sessionId === neverChildId,
+          'never child approval outcome', 120_000)
+        expect(neverOutcome.outcome, 'the default delegated child policy rejects').toBe('rejected')
+        expect(approvalRequests.filter(request => request.sessionId === neverChildId)).toHaveLength(0)
+        expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(false)
+        await scene.waitForSessionEvent(neverChildId, 0,
+          event => event.type === 'turn/end',
+          'never child turn/end')
+        await neverParent.session.close()
+
+        const askParent = await createSession(scene, client, 'interaction-child-ask')
+        const askSeed = accepted(await askParent.session.prompt({
+          content: [{ type: 'text', text: 'interaction-child-seed ask' }],
+        }), 'ask parent seed')
+        await waitForPromptTerminal(scene, askParent.sessionId, askSeed.requestId, 'ask parent seed')
+        unlinkSync(host.childReleasePath!)
+        accepted(await askParent.session.prompt({
+          content: [{ type: 'text', text: 'interaction-child-fork ask' }],
+        }), 'ask parent fork')
+        const askHeld = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'interaction-child-held' && event.sessionId !== neverChildId,
+          'ask child held', 120_000)
+        const askChildId = String(askHeld.sessionId)
+        const askInfo = ok(await client.readSessionInfo(askChildId), 'ask child header')
+        expect(askInfo.isSeeded).toBe(true)
+        expect(askInfo.parentSessionId).toBe(askParent.sessionId)
+        const policy = await lifecycleAction(host, { action: 'interaction-child-ask', sessionId: askChildId },
+          'interaction-child-ask', 'set exact child ask policy')
+        expect(policy.policy).toBe('ask')
+        writeFileSync(host.childReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const asked = await scene.waitForSessionEvent(askChildId, 0,
+          event => event.type === 'approval/asked',
+          'exact child approval/asked', 60_000)
+        const exactCallId = String(asked.data?.callId)
+        expect(exactCallId.length).toBeGreaterThan(0)
+        expect(approvalRequests.filter(request => request.sessionId === askChildId),
+          'the parent handles must not receive the child approval').toHaveLength(0)
+        expect(ok(await client.status(), 'exact child pending status').pendingInteractions).toBe(1)
+        childHandle = ok(await client.openSession(askChildId), 'open exact child handle')
+        const offered = defined(await waitFor('exact child approval callback', () => approvalRequests.find(request =>
+          request.sessionId === askChildId), value => value !== undefined, 60_000), 'exact child approval callback')
+        expect(offered.callId).toBe(exactCallId)
+        expect(approvalRequests.every(request => request.sessionId === askChildId),
+          'only the exact child session may be offered').toBe(true)
+        const childGate = defined(gates[approvalRequests.indexOf(offered)], 'exact child approval gate')
+        childGate.resolve('allowed-once')
+        const childOutcome = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'interaction-approval-outcome' && event.sessionId === askChildId,
+          'exact child approval outcome', 60_000)
+        expect(childOutcome.outcome).toBe('allowed-once')
+        const decided = await scene.waitForSessionEvent(askChildId, 0,
+          event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
+          'exact child approval/decided')
+        expect(decided.data?.outcome).toBe('allowed-once')
+        const result = await scene.waitForSessionEvent(askChildId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === exactCallId,
+          'exact child approval tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(true)
+        await scene.waitForSessionEvent(askChildId, 0,
+          event => event.type === 'turn/end',
+          'exact child turn/end')
+        await childHandle.close()
+        childHandle = undefined
+        await askParent.session.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await childHandle?.close()
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+  } finally {
+    restoreEnv()
+    await scene.dispose()
+  }
+})
+
+test('preserves official interactions across session handle withdrawal', { timeout: 900_000 }, async () => {
+  const scene = await createSplitProcessScene()
+  const restoreEnv = preserveNativeEnvironment()
+  const originalFetch = globalThis.fetch
+  const wireResults: Array<Record<string, any>> = []
+  try {
+    process.env.HOME = scene.installation.base.env.HOME
+    process.env.DSH_HOME = scene.installation.dshHome
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+    const nativeEntry = await loadNativeEntryForTest(scene)
+
+    // One live keyless Question attributed to the first exact handle. Closing
+    // that handle withdraws only its local attempt; the same invocation is
+    // re-offered to the same-binding sibling, and the late old answer is inert.
+    {
+      const host = await scene.startHost({ scenario: 'question' })
+      const wireStart = wireResults.length
+      let client: NativeClient | undefined
+      let qMux: NativeMuxControl | undefined
+      globalThis.fetch = async (input, init) => {
+        if (methodOf(init) === '$events/result' && typeof init?.body === 'string') {
+          try {
+            const body = JSON.parse(init.body) as Record<string, any>
+            const args = body?.payload?.args ?? body?.payload ?? {}
+            wireResults.push({ eventId: args.eventId, clientId: args.clientId, outcome: args.outcome?.kind })
+          } catch { /* the real carrier still receives the original bytes */ }
+        }
+        return await originalFetch(input, init)
+      }
+      try {
+        qMux = await installNativeMuxControl(nativeEntry, defined(host.ready.localHost.origin, 'keyless withdrawal Host origin'), {
+          observeEndpoints: ['$events'],
+        })
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        client = await attach(scene, host, { onQuestion: async request => {
+          requests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          gates.push(gate)
+          return gates.length === 1 ? await gate.promise : await withAbort(gate.promise, request.signal)
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'withdrawal-question')
+        const sibling = ok(await client.openSession(sessionId), 'open Question sibling')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'withdrawal Question prompt')
+        const first = defined(await waitFor('first withdrawal Question callback', () => requests[0], value => value !== undefined), 'first withdrawal Question callback')
+        expect(first.callId).toBeUndefined()
+        const hostRequest = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-request' && event.sessionId === sessionId,
+          'withdrawal Host question-request')
+        expect(hostRequest.callId).toBeUndefined()
+        expect(ok(await client.status(), 'Question pending before withdrawal').pendingInteractions).toBe(1)
+        await session.close()
+        await waitFor('withdrawn Question signal aborted', () => first.signal?.aborted, aborted => aborted === true)
+        const second = defined(await waitFor('successor Question callback', () => requests[1], value => value !== undefined), 'successor Question callback')
+        expect(second.callId).toBeUndefined()
+        expect(ok(await client.status(), 'Question pending while successor waits').pendingInteractions).toBe(1)
+        const toolCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+          'withdrawal Question tool/call')
+        gates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Cancel'] }] })
+        gates[1]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === sessionId,
+          'successor Question settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
+          'withdrawal Question tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        const keylessWire = wireResults.slice(wireStart)
+        expect(keylessWire.filter(result => result.outcome === 'result')).toHaveLength(1)
+        const ready = defined(await waitFor('keyless withdrawal $events ready', () => qMux!.rows().find(row =>
+          row.value?.type === 'ready'), value => value !== undefined), 'keyless withdrawal $events ready')
+        const waterfall = defined(await waitFor('keyless withdrawal $events waterfall', () => qMux!.rows().find(row =>
+          row.value?.type === 'waterfall' && row.value.event === 'user-questions/request'), value => value !== undefined),
+        'keyless withdrawal $events waterfall')
+        expect(keylessWire[0]?.clientId, 'keyless result belongs to the ready client').toBe(ready.value.clientId)
+        expect(keylessWire[0]?.eventId, 'keyless result belongs to the official waterfall').toBe(waterfall.value.eventId)
+        expect(waterfall.value.agentId, 'the waterfall belongs to the exact Session').toBe(sessionId)
+        expect(wireResults.filter(result => result.outcome === 'rejected'), 'the late withdrawn answer must not reject the invocation').toHaveLength(0)
+        await waitFor('Question pending after successor answer', () => ok(client!.status(), 'Question final status').pendingInteractions,
+          pending => pending === 0)
+        await sibling.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        qMux?.dispose()
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // No-successor branch: the only handle closes, the still-pending official
+    // invocation is retained with no callback; a newly opened exact handle
+    // receives that same invocation and settles it.
+    {
+      const host = await scene.startHost({ scenario: 'question' })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        client = await attach(scene, host, { onQuestion: async request => {
+          requests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          gates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'withdrawal-no-successor')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'no-successor prompt')
+        const first = defined(await waitFor('no-successor first callback', () => requests[0], value => value !== undefined), 'no-successor first callback')
+        await session.close()
+        await waitFor('no-successor signal aborted', () => first.signal?.aborted, aborted => aborted === true)
+        expect(requests, 'no eligible handle means no replacement callback').toHaveLength(1)
+        expect(ok(await client.status(), 'no-successor pending status').pendingInteractions).toBe(1)
+        const reopened = ok(await client.openSession(sessionId), 'reopen exact Session handle')
+        const second = defined(await waitFor('no-successor reopened callback', () => requests[1], value => value !== undefined), 'no-successor reopened callback')
+        expect(second.callId).toBeUndefined()
+        gates[1]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === sessionId,
+          'no-successor reopened settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        await waitFor('no-successor pending zero', () => ok(client!.status(), 'no-successor final status').pendingInteractions,
+          pending => pending === 0)
+        await reopened.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // Keyed Question withdrawal: the real callId stays exact across the local
+    // attempt revoke and the sibling re-offer.
+    {
+      const host = await scene.startHost({ scenario: 'question', officialKeyedQuestion: true })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        client = await attach(scene, host, { onQuestion: async request => {
+          requests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          gates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'withdrawal-keyed-question')
+        const sibling = ok(await client.openSession(sessionId), 'open keyed Question sibling')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyed question acp-question-blocking' }] }), 'keyed withdrawal prompt')
+        const first = defined(await waitFor('keyed first callback', () => requests[0], value => value !== undefined), 'keyed first callback')
+        expect(first.callId).toBeTypeOf('string')
+        const callId = String(first.callId)
+        await session.close()
+        await waitFor('keyed withdrawn signal', () => first.signal?.aborted, aborted => aborted === true)
+        const second = defined(await waitFor('keyed successor callback', () => requests[1], value => value !== undefined), 'keyed successor callback')
+        expect(second.callId).toBe(callId)
+        expect(ok(await client.status(), 'keyed pending successor').pendingInteractions).toBe(1)
+        gates[1]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === sessionId,
+          'keyed successor settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        const toolCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+          'keyed withdrawal tool/call')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
+          'keyed withdrawal tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        await waitFor('keyed pending zero', () => ok(client!.status(), 'keyed final status').pendingInteractions, pending => pending === 0)
+        await sibling.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // Keyed Approval withdrawal: the ordinary official approval invocation is
+    // re-offered with the same callId to the sibling; the late old reject is inert.
+    {
+      const host = await scene.startHost({ scenario: 'approval-allow' })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onApproval']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>>> = []
+        client = await attach(scene, host, { onApproval: async request => {
+          requests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>()
+          gates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'withdrawal-keyed-approval')
+        const sibling = ok(await client.openSession(sessionId), 'open keyed Approval sibling')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'native approval allow' }] }), 'keyed approval withdrawal prompt')
+        const first = defined(await waitFor('keyed Approval first callback', () => requests[0], value => value !== undefined), 'keyed Approval first callback')
+        expect(first.callId).toBeTypeOf('string')
+        const callId = String(first.callId)
+        await session.close()
+        await waitFor('keyed Approval withdrawn signal', () => first.signal?.aborted, aborted => aborted === true)
+        const second = defined(await waitFor('keyed Approval successor callback', () => requests[1], value => value !== undefined), 'keyed Approval successor callback')
+        expect(second.callId).toBe(callId)
+        expect(ok(await client.status(), 'keyed Approval pending successor').pendingInteractions).toBe(1)
+        gates[1]!.resolve('allowed-once')
+        const asked = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'approval/asked' && event.data?.callId === callId,
+          'keyed Approval asked')
+        const decided = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
+          'keyed Approval decided')
+        expect(decided.data?.outcome).toBe('allowed-once')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === callId,
+          'keyed Approval tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        expect(existsSync(join(host.workloadRoot!, 'approval-allow.marker'))).toBe(true)
+        await waitFor('keyed Approval pending zero', () => ok(client!.status(), 'keyed Approval final status').pendingInteractions, pending => pending === 0)
+        await sibling.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+
+    // The same local-withdrawal contract for one real keyless Approval. The
+    // sibling receives the still-pending official invocation and only its
+    // allowed-once answer reaches the Host audit/marker.
+    {
+      const host = await scene.startHost({ scenario: 'approval-allow', keylessApproval: true })
+      let client: NativeClient | undefined
+      try {
+        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onApproval']>>[0]> = []
+        const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>>> = []
+        client = await attach(scene, host, { onApproval: async request => {
+          requests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>()
+          gates.push(gate)
+          return gates.length === 1 ? await gate.promise : await withAbort(gate.promise, request.signal)
+        } })
+        const { sessionId, session } = await createSession(scene, client, 'withdrawal-approval')
+        const sibling = ok(await client.openSession(sessionId), 'open Approval sibling')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction-keyless-approval' }] }), 'withdrawal Approval prompt')
+        const first = defined(await waitFor('first withdrawal Approval callback', () => requests[0], value => value !== undefined), 'first withdrawal Approval callback')
+        expect(first.callId).toBeUndefined()
+        expect(ok(await client.status(), 'Approval pending before withdrawal').pendingInteractions).toBe(1)
+        await session.close()
+        await waitFor('withdrawn Approval signal aborted', () => first.signal?.aborted, aborted => aborted === true)
+        const second = defined(await waitFor('successor Approval callback', () => requests[1], value => value !== undefined), 'successor Approval callback')
+        expect(second.callId).toBeUndefined()
+        expect(ok(await client.status(), 'Approval pending while successor waits').pendingInteractions).toBe(1)
+        gates[0]!.reject(new Error('withdrawn approval late rejection'))
+        gates[1]!.resolve('allowed-once')
+        const asked = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'approval/asked',
+          'withdrawal Approval asked')
+        const decided = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
+          'withdrawal Approval decided')
+        expect(decided.data?.outcome).toBe('allowed-once')
+        const probeCall = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'interaction_approval_probe',
+          'withdrawal Approval tool/call')
+        const result = await scene.waitForSessionEvent(sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === probeCall.data?.callId,
+          'withdrawal Approval tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(true)
+        await waitFor('Approval pending after successor answer', () => ok(client!.status(), 'Approval final status').pendingInteractions,
+          pending => pending === 0)
+        await sibling.close()
+        await client.close()
+        client = undefined
+        await scene.stopHost(host)
+      } finally {
+        await client?.close()
+        await scene.stopHost(host).catch(() => undefined)
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    restoreEnv()
+    await scene.dispose()
+  }
+})
+
+async function waitForTuiText(client: { text(): Promise<string> }, text: string, label: string, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if ((await client.text()).includes(text)) return
+    if (Date.now() >= deadline) throw new Error(`${label}: TUI did not render ${JSON.stringify(text)}`)
+    await sleep(25)
+  }
+}
+
+async function waitForTuiTextGone(client: { text(): Promise<string> }, text: string, label: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (!(await client.text()).includes(text)) return
+    if (Date.now() >= deadline) throw new Error(`${label}: TUI did not clear ${JSON.stringify(text)}`)
+    await sleep(25)
+  }
+}
+
+async function openTuiSession(scene: SplitProcessScene, tui: SplitProcessClient, label: string): Promise<string> {
+  const before = new Set(await scene.sessionIds())
+  await tui.submit('/new')
+  const status = await tui.waitForSurfaceStatus(
+    record => record.sessionOpen === true && record.transport === 'connected'
+      && record.surfaceMounted === true && typeof record.openSessionId === 'string'
+      && !before.has(record.openSessionId),
+    `${label}: empty Session committed`,
+  )
+  const sessionId = String(status.openSessionId)
+  await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
+  return sessionId
+}
+
+async function submitTuiPrompt(
+  scene: SplitProcessScene,
+  tui: SplitProcessClient,
+  sessionId: string,
+  prompt: string,
+  label: string,
+): Promise<number> {
+  const cut = durableEvents(scene, sessionId).length
+  await tui.type(prompt)
+  await waitForTuiText(tui, prompt.slice(0, 8), `${label}: composer prefix`)
+  await tui.press('Enter')
+  await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'user/message' && Array.isArray(event.data?.content)
+      && event.data.content.some((part: Record<string, any>) => part?.text === prompt),
+    `${label}: authored user message`)
+  return cut
+}
+
+async function exitTuiForTest(tui: SplitProcessClient, label: string): Promise<void> {
+  if (!tui.closed) {
+    await tui.signal('SIGTERM')
+    await tui.waitForExit(30_000)
+  }
+  await tui.close()
+  void label
+}
+
+test('preserves pending interactions across native root startup and replacement', { timeout: 900_000 }, async () => {
+  const scene = await createSplitProcessScene()
+  const restoreEnv = preserveNativeEnvironment()
+  const originalFetch = globalThis.fetch
+  let mux: NativeMuxControl | undefined
+  let tui: SplitProcessClient | undefined
+  let firstClient: NativeClient | undefined
+  let firstHandle: NativeSession | undefined
+  let releaseList: (() => void) | undefined
+  let firstAttach: Promise<NativeClient> | undefined
+  try {
+    process.env.HOME = scene.installation.base.env.HOME
+    process.env.DSH_HOME = scene.installation.dshHome
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
+    const nativeEntry = await loadNativeEntryForTest(scene)
+    const host = await scene.startHost({ scenario: 'question', officialKeyedQuestion: true })
+    const origin = defined(host.ready.localHost.origin, 'startup Host origin')
+    const tuiLabel = 'g2-pending-startup'
+    tui = await scene.startClient({ label: tuiLabel, ...clientDirectories(scene, tuiLabel) })
+    const firstSessionId = await openTuiSession(scene, tui, 'g2 startup peer')
+    await submitTuiPrompt(scene, tui, firstSessionId,
+      'interaction startup acp-question-blocking', 'g2 startup peer prompt')
+    const firstQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === firstSessionId,
+      'g2 startup Host question-request')
+    const firstCallId = String(firstQuestion.callId)
+    await waitForTuiText(tui, '[1] Proceed', 'g2 startup Question painted')
+
+    // Real session/list response barrier: the real successful list body is
+    // obtained from the Host and held before the Native attach may complete.
+    let holdNextList = true
+    let listArrived = false
+    let listReleased = false
+    let listResponse: Record<string, any> | undefined
+    const wireResults: Array<Record<string, any>> = []
+    const listGate = new Promise<void>(resolve => {
+      releaseList = () => { listReleased = true; resolve() }
+    })
+    globalThis.fetch = async (input, init) => {
+      const method = methodOf(init)
+      if (method === '$events/result' && typeof init?.body === 'string') {
+        try {
+          const body = JSON.parse(init.body) as Record<string, any>
+          const args = body?.payload?.args ?? body?.payload ?? {}
+          wireResults.push({ eventId: args.eventId, clientId: args.clientId, outcome: args.outcome?.kind })
+        } catch { /* the real carrier still receives the bytes */ }
+      }
+      if (method === 'session/list' && holdNextList && !listArrived) {
+        holdNextList = false
+        const response = await originalFetch(input, init)
+        listResponse = {
+          status: response.status,
+          ok: response.ok,
+          contentType: response.headers.get('content-type'),
+          bodyBytes: (await response.clone().text()).length,
+        }
+        listArrived = true
+        if (!listReleased) await Promise.race([listGate, abortPromise(init?.signal)])
+        return response
+      }
+      return await originalFetch(input, init)
+    }
+    mux = await installNativeMuxControl(nativeEntry, origin, { observeEndpoints: ['$events'] })
+    const questionCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+    const callbackGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+    let firstAttachSettled = false
+    firstAttach = attach(scene, host, { onQuestion: async request => {
+      questionCallbacks.push(request)
+      const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+      callbackGates.push(gate)
+      return await withAbort(gate.promise, request.signal)
+    } })
+    firstAttach.then(() => { firstAttachSettled = true }, () => { firstAttachSettled = true })
+    await waitFor('startup real session/list response held', () => listArrived, value => value === true)
+    const pendingFrame = defined(await waitFor('startup pending $events waterfall', () => mux!.rows().find(row =>
+      JSON.stringify(row.value).includes(firstCallId)), value => value !== undefined), 'startup pending frame')
+    expect(listResponse?.ok, 'the held session/list response is a real success').toBe(true)
+    expect(firstAttachSettled, 'the real session/list response barrier must hold attach completion').toBe(false)
+    releaseList?.()
+    firstClient = await settleWithin(firstAttach, 'startup attach settlement', 60_000)
+    firstHandle = ok(await firstClient.openSession(firstSessionId), 'startup exact Session handle')
+    const firstCallback = defined(await waitFor('startup Native callback', () => questionCallbacks.find(callback =>
+      callback.callId === firstCallId), value => value !== undefined), 'startup Native callback')
+    expect(firstCallback.callId).toBe(firstCallId)
+    const firstGate = defined(callbackGates.find((_gate, index) => questionCallbacks[index]?.callId === firstCallId), 'startup callback gate')
+    firstGate.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+    await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'question-settled' && event.sessionId === firstSessionId,
+      'startup Host settlement')
+    const startupWire = wireResults.find(result => result.outcome === 'result')
+    expect(startupWire?.eventId, 'the startup Native result belongs to the held waterfall event').toBe(pendingFrame.value.eventId)
+    const readyFrame = defined(await waitFor('startup $events ready frame', () => mux!.rows().find(row =>
+      row.value?.type === 'ready'), value => value !== undefined), 'startup $events ready frame')
+    expect(startupWire?.clientId, 'the startup Native result belongs to the ready client').toBe(readyFrame.value.clientId)
+    await waitFor('startup pending zero', () => ok(firstClient!.status(), 'startup status').pendingInteractions, pending => pending === 0)
+    await waitForTuiTextGone(tui, '[1] Proceed', 'startup peer question modal closed')
+    await firstHandle.close()
+    firstHandle = undefined
+    await firstClient.close()
+    firstClient = undefined
+
+    // Pending startup interruption: a real pending waterfall exists while the
+    // held session/list response blocks attach. Terminate the exact old control
+    // carrier; attach fails; an unclaimed fresh attach delegates the original
+    // request to the existing independent TUI peer.
+    {
+      const interruptionSessionId = await openTuiSession(scene, tui, 'g2 startup-interruption')
+      await submitTuiPrompt(scene, tui, interruptionSessionId,
+        'interaction startup-interruption acp-question-blocking', 'g2 startup-interruption prompt')
+      const interruptionQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-request' && event.sessionId === interruptionSessionId,
+        'g2 startup-interruption Host question-request')
+      const interruptionCallId = String(interruptionQuestion.callId)
+      await waitForTuiText(tui, '[1] Proceed', 'g2 startup-interruption Question painted')
+      const currentFetch = globalThis.fetch
+      const wireBeforeInterruption = wireResults.length
+      let interruptionListArrived = false
+      let interruptionListOk = false
+      let releaseInterruptionList: (() => void) | undefined
+      const interruptionGate = new Promise<void>(resolve => { releaseInterruptionList = () => resolve() })
+      globalThis.fetch = async (input, init) => {
+        if (methodOf(init) === 'session/list') {
+          const response = await currentFetch(input, init)
+          interruptionListOk = response.ok
+          interruptionListArrived = true
+          await interruptionGate
+          return response
+        }
+        return await currentFetch(input, init)
+      }
+      const interruptionAbort = new AbortController()
+      const interruptionCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+      let interruptionAttachSettled = false
+      let pendingAttach: Promise<{ readonly kind: 'ok'; readonly value: NativeClient }
+        | { readonly kind: 'error'; readonly error: unknown }> | undefined
+      let fresh: NativeClient | undefined
+      let freshHandle: NativeSession | undefined
+      try {
+        const beforeSockets = new Set(mux!.opens().map(open => open.socket))
+        pendingAttach = attach(scene, host, {
+          signal: interruptionAbort.signal,
+          onQuestion: async request => {
+            interruptionCallbacks.push(request)
+            throw new Error('the interrupted old root must not invoke a callback')
+          },
+        }).then(
+          value => ({ kind: 'ok' as const, value }),
+          error => ({ kind: 'error' as const, error }),
+        )
+        pendingAttach.finally(() => { interruptionAttachSettled = true }).catch(() => undefined)
+        await waitFor('interruption real session/list response held', () => interruptionListArrived, value => value === true, 20_000)
+        const oldControl = defined(await waitFor('interruption old control stream', () => mux!.opens().find(open =>
+          open.endpoint === '$events' && !beforeSockets.has(open.socket)), value => value !== undefined),
+        'interruption old control stream')
+        const oldReady = defined(await waitFor('interruption old $events ready', () => mux!.rows().find(row =>
+          row.socket === oldControl.socket && row.value?.type === 'ready'), value => value !== undefined),
+        'interruption old $events ready')
+        const oldWaterfall = defined(await waitFor('interruption old $events pending waterfall', () => mux!.rows().find(row =>
+          row.socket === oldControl.socket && row.value?.type === 'waterfall'
+          && row.value.event === 'user-questions/request' && row.value.request?.wait?.callId === interruptionCallId),
+        value => value !== undefined), 'interruption old $events pending waterfall')
+        expect(interruptionListOk, 'the held session/list response is a real success').toBe(true)
+        expect(interruptionAttachSettled, 'the old attach must still be incomplete at the pending waterfall').toBe(false)
+        expect(interruptionCallbacks, 'the interrupted old root has no eligible handle/callback').toHaveLength(0)
+        expect(oldWaterfall.value.agentId, 'the old pending waterfall belongs to the exact Session').toBe(interruptionSessionId)
+        expect(oldReady.value.clientId, 'the old pending waterfall has a real ready client').toBeTypeOf('string')
+        mux!.terminate(oldControl.socket)
+        interruptionAbort.abort(new Error('startup interruption'))
+        releaseInterruptionList?.()
+        const outcome = await settleWithin(defined(pendingAttach, 'interruption pending attach'),
+          'interruption attach failure', 30_000)
+        expect(outcome.kind, 'the interrupted startup attach must fail').toBe('error')
+        expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+          event.kind === 'question-settled' && event.sessionId === interruptionSessionId),
+        'the interrupted old attach must not settle the Host').toBe(false)
+        expect(wireResults.slice(wireBeforeInterruption).some(result =>
+          result.outcome === 'result' || result.outcome === 'rejected'),
+        'the interrupted old attach must not emit a fake result').toBe(false)
+        expect(wireResults.slice(wireBeforeInterruption).some(result =>
+          result.eventId === oldWaterfall.value.eventId), 'the interrupted old event emitted no wire result').toBe(false)
+        expect(interruptionCallbacks, 'the interrupted old invocation never entered a live callback').toHaveLength(0)
+
+        // Fresh attach deliberately has no callback: the official next() owner
+        // must delegate to the existing independent TUI peer.
+        const beforeFreshSockets = new Set(mux!.opens().map(open => open.socket))
+        fresh = await attach(scene, host)
+        const freshControl = defined(await waitFor('interruption fresh control stream', () => mux!.opens().find(open =>
+          open.endpoint === '$events' && !beforeFreshSockets.has(open.socket)), value => value !== undefined),
+        'interruption fresh control stream')
+        const freshReady = defined(await waitFor('interruption fresh $events ready', () => mux!.rows().find(row =>
+          row.socket === freshControl.socket && row.value?.type === 'ready'), value => value !== undefined),
+        'interruption fresh $events ready')
+        const freshWaterfall = defined(await waitFor('interruption fresh $events pending waterfall', () => mux!.rows().find(row =>
+          row.socket === freshControl.socket && row.value?.type === 'waterfall'
+          && row.value.event === 'user-questions/request' && row.value.request?.wait?.callId === interruptionCallId),
+        value => value !== undefined), 'interruption fresh $events pending waterfall')
+        expect(freshWaterfall.value.agentId, 'the fresh pending waterfall belongs to the exact Session').toBe(interruptionSessionId)
+        expect(freshReady.value.clientId, 'the fresh pending waterfall has a real ready client').toBeTypeOf('string')
+        freshHandle = ok(await fresh.openSession(interruptionSessionId), 'interruption fresh exact Session handle')
+        await waitFor('interruption fresh exact next wire', () => wireResults.find(result =>
+          result.clientId === freshReady.value.clientId
+          && result.eventId === freshWaterfall.value.eventId
+          && result.outcome === 'next'), value => value !== undefined)
+        await tui.type('1')
+        await waitForTuiText(tui, 'Review your answer before submit', 'interruption answer review')
+        await tui.press('Enter')
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === interruptionSessionId,
+          'interruption TUI Host settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        expect(ok(await fresh.status(), 'interruption fresh status').pendingInteractions).toBe(0)
+        await waitForTuiTextGone(tui, '[1] Proceed', 'interruption question modal closed')
+      } finally {
+        releaseInterruptionList?.()
+        globalThis.fetch = currentFetch
+        try {
+          interruptionAbort.abort(new Error('startup interruption cleanup'))
+          if (pendingAttach !== undefined) {
+            const settled = await settleWithin(pendingAttach, 'interruption pending attach cleanup', 30_000)
+            if (settled.kind === 'ok') await settled.value.close()
+          }
+        } finally {
+          await freshHandle?.close()
+          await fresh?.close()
+        }
+      }
+    }
+
+    // A new pending Question is created while the previous Native root is
+    // gone. A fresh root must answer the same original invocation; no handle
+    // from the old root may survive.
+    const secondSessionId = await openTuiSession(scene, tui, 'g2 replacement peer')
+    await submitTuiPrompt(scene, tui, secondSessionId,
+      'interaction replacement acp-question-blocking', 'g2 replacement peer prompt')
+    const secondQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === secondSessionId,
+      'g2 replacement Host question-request')
+    const secondCallId = String(secondQuestion.callId)
+    await waitForTuiText(tui, '[1] Proceed', 'g2 replacement Question painted')
+    // The old root receives this SAME pending Host invocation but no handle is
+    // opened. Closing that root must not settle/reject the Host; the fresh root
+    // must later receive the same callId on the exact Session handle.
+    const oldRootCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+    const oldRoot = await attach(scene, host, { onQuestion: async request => {
+      oldRootCallbacks.push(request)
+      throw new Error('the old root has no eligible handle and must not invoke this callback')
+    } })
+    try {
+      await waitFor('old root pending Question', () => ok(oldRoot.status(), 'old root pending status').pendingInteractions,
+        pending => pending === 1, 30_000)
+      expect(oldRootCallbacks, 'no handle means no callback on the old root').toHaveLength(0)
+      expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+        event.kind === 'question-settled' && event.sessionId === secondSessionId), 'the old root close must not settle the Host').toBe(false)
+      await oldRoot.close()
+    } finally {
+      await oldRoot.close().catch(() => undefined)
+    }
+    expect(wireResults.filter(result => result.outcome === 'rejected'), 'the old root must not reject the same pending invocation').toHaveLength(0)
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+      event.kind === 'question-settled' && event.sessionId === secondSessionId), 'the old root close must leave the Host pending').toBe(false)
+
+    const secondCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+    const secondGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+    const secondClient = await attach(scene, host, { onQuestion: async request => {
+      secondCallbacks.push(request)
+      const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+      secondGates.push(gate)
+      return await withAbort(gate.promise, request.signal)
+    } })
+    let secondHandle: NativeSession | undefined
+    try {
+      secondHandle = ok(await secondClient.openSession(secondSessionId), 'replacement exact Session handle')
+      const secondCallback = defined(await waitFor('replacement Native callback', () => secondCallbacks.find(callback =>
+        callback.callId === secondCallId), value => value !== undefined), 'replacement Native callback')
+      expect(secondCallback.callId).toBe(secondCallId)
+      const secondGate = defined(secondGates.find((_gate, index) => secondCallbacks[index]?.callId === secondCallId), 'replacement callback gate')
+      secondGate.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+      const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-settled' && event.sessionId === secondSessionId,
+        'replacement Host settlement')
+      expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+      const hostAfter = await scene.hostStatus(host)
+      expect(hostAfter.localHost.instanceId).toBe(host.ready.localHost.instanceId)
+      expect(hostAfter.localHost.hostPid).toBe(host.ready.localHost.hostPid)
+      await waitFor('replacement pending zero', () => ok(secondClient.status(), 'replacement status').pendingInteractions, pending => pending === 0)
+      await waitForTuiTextGone(tui, '[1] Proceed', 'replacement peer question modal closed')
+      writeFileSync(join(evidenceDir, 'g2-startup-replacement.json'), JSON.stringify({
+        candidate: scene.candidate,
+        first: { sessionId: firstSessionId, callId: firstCallId, listResponse, pendingFrame },
+        second: { sessionId: secondSessionId, callId: secondCallId, settled },
+        hostAfter: { instanceId: hostAfter.localHost.instanceId, hostPid: hostAfter.localHost.hostPid },
+      }, null, 2), { mode: 0o600 })
+    } finally {
+      await secondHandle?.close()
+      await secondClient.close()
+    }
+    // Real peer winner: the TUI answers the same pending invocation while the
+    // Native callback is held. The Native callback signal aborts, no Native
+    // result is written, and only the peer's Host settlement wins.
+    {
+      const thirdSessionId = await openTuiSession(scene, tui, 'g2 peer-winner')
+      await submitTuiPrompt(scene, tui, thirdSessionId,
+        'interaction peer-winner acp-question-blocking', 'g2 peer-winner prompt')
+      const thirdQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-request' && event.sessionId === thirdSessionId,
+        'g2 peer-winner Host question-request')
+      const thirdCallId = String(thirdQuestion.callId)
+      await waitForTuiText(tui, '[1] Proceed', 'g2 peer-winner Question painted')
+      const thirdCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+      const thirdGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+      const thirdClient = await attach(scene, host, { onQuestion: async request => {
+        thirdCallbacks.push(request)
+        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        thirdGates.push(gate)
+        return await withAbort(gate.promise, request.signal)
+      } })
+      let thirdHandle: NativeSession | undefined
+      try {
+        thirdHandle = ok(await thirdClient.openSession(thirdSessionId), 'peer-winner exact Session handle')
+        const thirdCallback = defined(await waitFor('peer-winner Native callback', () => thirdCallbacks.find(callback =>
+          callback.callId === thirdCallId), value => value !== undefined), 'peer-winner Native callback')
+        expect(thirdCallbacks).toHaveLength(1)
+        await thirdHandle.close()
+        thirdHandle = undefined
+        await waitFor('peer-winner no-successor pending one', () => ok(thirdClient.status(), 'peer-winner no-successor status').pendingInteractions,
+          pending => pending === 1)
+        await tui.type('1')
+        await waitForTuiText(tui, 'Review your answer before submit', 'peer-winner answer review')
+        await tui.press('Enter')
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === thirdSessionId,
+          'peer-winner Host settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        await waitFor('peer-winner callback aborted', () => thirdCallback.signal?.aborted, aborted => aborted === true, 30_000)
+        expect(thirdGates, 'the Native callback was never answered locally').toHaveLength(1)
+        expect(wireResults.filter(result => result.outcome === 'rejected'), 'the peer winner produced no Native rejected result').toHaveLength(0)
+        await waitFor('peer-winner pending zero', () => ok(thirdClient.status(), 'peer-winner status').pendingInteractions, pending => pending === 0)
+        await waitForTuiTextGone(tui, 'Review your answer before submit', 'peer-winner review modal closed')
+        await waitForTuiTextGone(tui, '[1] Proceed', 'peer-winner question modal closed')
+      } finally {
+        await thirdHandle?.close()
+        await thirdClient.close()
+      }
+    }
+
+    // Active noncooperative callback: the callback ignores its local signal,
+    // calls status() and starts the same-root close from inside the callback.
+    // The real root close must still abort the local attempt, leave the Host
+    // pending, and allow an independent fresh root to answer the SAME callId.
+    {
+      const activeSessionId = await openTuiSession(scene, tui, 'g2 active-close')
+      await submitTuiPrompt(scene, tui, activeSessionId,
+        'interaction active-close acp-question-blocking', 'g2 active-close prompt')
+      const activeQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-request' && event.sessionId === activeSessionId,
+        'g2 active-close Host question-request')
+      const activeCallId = String(activeQuestion.callId)
+      await waitForTuiText(tui, '[1] Proceed', 'g2 active-close Question painted')
+      let activeClient: NativeClient | undefined
+      const activeRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+      const activePending: number[] = []
+      const activeGate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+      let activeClose: Promise<unknown> | undefined
+      activeClient = await attach(scene, host, { onQuestion: async request => {
+        activeRequests.push(request)
+        activePending.push(ok(await activeClient!.status(), 'active-close status').pendingInteractions)
+        activeClose ??= activeClient!.close()
+        // Deliberately noncooperative: ignore request.signal; a late answer is
+        // supplied after the fresh root has settled the same invocation.
+        return await activeGate.promise
+      } })
+      let activeHandle: NativeSession | undefined
+      try {
+        activeHandle = ok(await activeClient.openSession(activeSessionId), 'active-close exact Session handle')
+        const activeCallback = defined(await waitFor('active-close native callback', () => activeRequests[0],
+          value => value !== undefined), 'active-close native callback')
+        expect(activeCallback.callId).toBe(activeCallId)
+        expect(activePending[0]).toBe(1)
+        await waitFor('active-close callback signal aborted', () => activeCallback.signal?.aborted, aborted => aborted === true, 30_000)
+        await activeClose
+        expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+          event.kind === 'question-settled' && event.sessionId === activeSessionId), 'the active root close must leave the Host pending').toBe(false)
+        expect(wireResults.filter(result => result.outcome === 'rejected'), 'the active root close produced no Native rejected result').toHaveLength(0)
+
+        const freshRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const freshGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        const fresh = await attach(scene, host, { onQuestion: async request => {
+          freshRequests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          freshGates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        let freshHandle: NativeSession | undefined
+        try {
+          freshHandle = ok(await fresh.openSession(activeSessionId), 'active-close fresh exact Session handle')
+          const freshCallback = defined(await waitFor('active-close fresh-root callback', () => freshRequests[0],
+            value => value !== undefined), 'active-close fresh-root callback')
+          expect(freshCallback.callId).toBe(activeCallId)
+          expect(freshGates[0]).toBeDefined()
+          freshGates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+          const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'question-settled' && event.sessionId === activeSessionId,
+            'active-close fresh-root Host settlement')
+          expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+          await waitFor('active-close pending zero', () => ok(fresh.status(), 'active-close fresh status').pendingInteractions,
+            pending => pending === 0)
+          activeGate.reject(new Error('active-close late rejection'))
+          await activeGate.promise.catch(() => undefined)
+          expect(wireResults.filter(result => result.outcome === 'rejected'), 'the active late rejection produced no Native rejected result').toHaveLength(0)
+          await waitForTuiTextGone(tui, '[1] Proceed', 'active-close question modal closed')
+        } finally {
+          await freshHandle?.close()
+          await fresh.close()
+        }
+      } finally {
+        await activeHandle?.close().catch(() => undefined)
+        await activeClient?.close().catch(() => undefined)
+      }
+    }
+
+    // Real live carrier termination: a held Native callback loses its exact
+    // transport. The old root expires; the Host remains pending; an independent
+    // fresh root answers the SAME callId on the same Session.
+    {
+      const carrierSessionId = await openTuiSession(scene, tui, 'g2 carrier-loss')
+      await submitTuiPrompt(scene, tui, carrierSessionId,
+        'interaction carrier-loss acp-question-blocking', 'g2 carrier-loss prompt')
+      const carrierQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-request' && event.sessionId === carrierSessionId,
+        'g2 carrier-loss Host question-request')
+      const carrierCallId = String(carrierQuestion.callId)
+      await waitForTuiText(tui, '[1] Proceed', 'g2 carrier-loss Question painted')
+      let carrierClient: NativeClient | undefined
+      const carrierRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+      const carrierGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+      carrierClient = await attach(scene, host, { onQuestion: async request => {
+        carrierRequests.push(request)
+        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        carrierGates.push(gate)
+        return await gate.promise
+      } })
+      let carrierHandle: NativeSession | undefined
+      try {
+        const beforeCarrier = ok(await carrierClient.status(), 'carrier status before termination')
+        carrierHandle = ok(await carrierClient.openSession(carrierSessionId), 'carrier-loss exact Session handle')
+        const carrierCallback = defined(await waitFor('carrier-loss Native callback', () => carrierRequests[0],
+          value => value !== undefined), 'carrier-loss Native callback')
+        const follow = defined(await waitFor('carrier-loss $events follow', () => mux!.opens().filter(open =>
+          open.endpoint === '$events').at(-1), value => value !== undefined), 'carrier-loss $events follow')
+        mux!.terminate(follow.socket)
+        await waitFor('carrier-loss callback aborted', () => carrierCallback.signal?.aborted, aborted => aborted === true, 30_000)
+        expect(carrierHandle.snapshot().kind, 'the terminated carrier expires the old handle').not.toBe('ok')
+        const replacement = defined(await waitFor('carrier-loss connected replacement generation', async () => {
+          const status = await carrierClient!.status()
+          return status.kind === 'ok' && status.value.transport === 'connected'
+            && status.value.generationId !== beforeCarrier.generationId ? status.value : undefined
+        }, value => value !== undefined, 30_000), 'carrier-loss connected replacement generation')
+        expect(replacement.pendingInteractions, 'the replacement generation keeps the pending invocation').toBe(1)
+        expect(carrierRequests, 'the old root must not re-offer the pending callback on the replacement generation').toHaveLength(1)
+        expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+          event.kind === 'question-settled' && event.sessionId === carrierSessionId), 'the carrier loss must leave the Host pending').toBe(false)
+        expect(wireResults.filter(result => result.outcome === 'rejected'), 'the carrier loss produced no Native rejected result').toHaveLength(0)
+        await carrierClient.close()
+        carrierClient = undefined
+
+        const freshRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const freshGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        const fresh = await attach(scene, host, { onQuestion: async request => {
+          freshRequests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          freshGates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        let freshHandle: NativeSession | undefined
+        try {
+          freshHandle = ok(await fresh.openSession(carrierSessionId), 'carrier-loss fresh exact Session handle')
+          const freshCallback = defined(await waitFor('carrier-loss fresh callback', () => freshRequests[0],
+            value => value !== undefined), 'carrier-loss fresh callback')
+          expect(freshCallback.callId).toBe(carrierCallId)
+          freshGates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+          await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'question-settled' && event.sessionId === carrierSessionId,
+            'carrier-loss fresh Host settlement')
+          await waitFor('carrier-loss pending zero', () => ok(fresh.status(), 'carrier-loss fresh status').pendingInteractions,
+            pending => pending === 0)
+          await waitForTuiTextGone(tui, '[1] Proceed', 'carrier-loss question modal closed')
+        } finally {
+          await freshHandle?.close()
+          await fresh.close()
+        }
+      } finally {
+        await carrierHandle?.close().catch(() => undefined)
+        await carrierClient?.close().catch(() => undefined)
+      }
+    }
+
+    await exitTuiForTest(tui, 'g2 pending peer')
+    tui = undefined
+    await scene.stopHost(host)
+  } finally {
+    const cleanupErrors: Error[] = []
+    releaseList?.()
+    try {
+      if (firstClient === undefined && firstAttach !== undefined) {
+        const recovered = await settleWithin(firstAttach, 'cleanup startup attach settlement', 60_000)
+        await recovered.close()
+      }
+    } catch (error) {
+      cleanupErrors.push(asError(error))
+    } finally {
+      globalThis.fetch = originalFetch
+      try {
+        await firstHandle?.close()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+      try {
+        await firstClient?.close()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+      try {
+        mux?.dispose()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+      if (tui !== undefined) {
+        try {
+          await exitTuiForTest(tui, 'g2 pending cleanup peer')
+        } catch (error) {
+          cleanupErrors.push(asError(error))
+        }
+      }
+      restoreEnv()
+      try {
+        await scene.dispose()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+    }
+    if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, 'split-process startup cleanup failed')
   }
 })
