@@ -232,7 +232,7 @@ test('settles independent Host preferences and grouped shell caps without stale 
 
     await openCategory(clientA, 'Host', 'host-settings preferences')
 
-    // ── B. Session log upload: false vs Reset readback ──────────────────────
+    // ── B. Session log upload: a real false value and its USER sink ────────
     await selectDownUntil(clientA, frame => selectedRow(frame, 'Session log upload'), 'Session log row')
     const logDetail = await waitForDetail(clientA, /session log data with requests/u, 'Session log risk')
     expect(detailColumnText(logDetail)).toContain('conversation content')
