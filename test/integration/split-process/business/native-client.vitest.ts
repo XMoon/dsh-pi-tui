@@ -9743,6 +9743,15 @@ async function waitForTuiText(client: { text(): Promise<string> }, text: string,
   }
 }
 
+async function waitForTuiTextGone(client: { text(): Promise<string> }, text: string, label: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (!(await client.text()).includes(text)) return
+    if (Date.now() >= deadline) throw new Error(`${label}: TUI did not clear ${JSON.stringify(text)}`)
+    await sleep(25)
+  }
+}
+
 async function openTuiSession(scene: SplitProcessScene, tui: SplitProcessClient, label: string): Promise<string> {
   const before = new Set(await scene.sessionIds())
   await tui.submit('/new')
@@ -9984,6 +9993,7 @@ test('preserves pending interactions across native root startup and replacement'
         expect(thirdGates, 'the Native callback was never answered locally').toHaveLength(1)
         expect(wireResults.filter(result => result.outcome === 'rejected'), 'the peer winner produced no Native rejected result').toHaveLength(0)
         await waitFor('peer-winner pending zero', () => ok(thirdClient.status(), 'peer-winner status').pendingInteractions, pending => pending === 0)
+        await waitForTuiTextGone(tui, 'Review your answer before submit', 'peer-winner review modal closed')
       } finally {
         await thirdHandle?.close()
         await thirdClient.close()
