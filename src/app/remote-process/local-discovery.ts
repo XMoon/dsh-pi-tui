@@ -43,7 +43,7 @@ import {
   type Win32KernelProcessIdentity,
 } from '../../runtime/native-process/identity.ts'
 import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
-import { spawnHostCandidate, startManagedHostCandidate } from './local-host-manager.ts'
+import { spawnHostCandidate, startManagedHostCandidate, type RequiredNativeTarget } from './local-host-manager.ts'
 
 /** Registry file name inside the private scope directory. */
 const REGISTRY_FILE = 'instance.json'
@@ -155,6 +155,8 @@ export interface EnsureLocalHostOptions {
    * never probed. It never changes the wire, business or readiness semantics.
    */
   readonly hostStartPolicy?: 'public' | 'public-managed'
+  /** Internal restart binding: execute this selected native target or fail without detached fallback. */
+  readonly requiredNativeTarget?: RequiredNativeTarget
 }
 
 /** Exact Linux registry keys; unknown fields are rejected, not ignored. */
@@ -1029,7 +1031,9 @@ export async function ensureLocalHost(options: EnsureLocalHostOptions): Promise<
   // no owned LaunchAgent is installed and otherwise starts through it. A direct
   // startPublicHostCandidate call here would reject Darwin before any Host
   // could be spawned.
-  const spawnFailure = options.hostStartPolicy === 'public' || options.hostStartPolicy === 'public-managed'
+  const spawnFailure = options.hostStartPolicy === 'public'
+    || options.hostStartPolicy === 'public-managed'
+    || options.requiredNativeTarget !== undefined
     ? await startManagedHostCandidate(options)
     : spawnHostCandidate(options)
   const deadline = Date.now() + REGISTRY_WAIT_TIMEOUT_MS
