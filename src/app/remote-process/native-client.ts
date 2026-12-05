@@ -4764,6 +4764,7 @@ function createNativeInteractionReceivers(
 
   type AttemptOutcome =
     | { readonly kind: 'result'; readonly value: unknown }
+    | { readonly kind: 'error'; readonly error: unknown }
     | { readonly kind: 'retry' }
     | { readonly kind: 'permanent' }
 
@@ -4828,7 +4829,7 @@ function createNativeInteractionReceivers(
       const classified = attemptClass(invocation, handle)
       if (classified === 'permanent') return { kind: 'permanent' }
       if (classified === 'retry') return { kind: 'retry' }
-      throw error
+      return { kind: 'error', error }
     } finally {
       // A successful/genuine-error attempt is not a revoke. Do not synthesize
       // an abort here: the public callback signal's abort listeners are live
@@ -4860,13 +4861,15 @@ function createNativeInteractionReceivers(
         continue
       }
       const outcome = await runAttempt(invocation, handle, invoke, convert)
-      if (outcome.kind === 'result') {
+      if (outcome.kind === 'result' || outcome.kind === 'error') {
         // The invocation owner's final synchronous publication fence. The
         // attempt cleanup has completed; only a still-current exact handle may
-        // publish the success.
+        // publish either outcome. Success and genuine current error share this
+        // classification; only official abort/permanent invalidation defers.
         const publication = attemptClass(invocation, handle)
         if (publication === 'permanent') return await awaitOfficialAbort(invocation.official)
         if (publication === 'retry') continue
+        if (outcome.kind === 'error') throw outcome.error
         return outcome.value as T
       }
       if (outcome.kind === 'permanent') return await awaitOfficialAbort(invocation.official)
