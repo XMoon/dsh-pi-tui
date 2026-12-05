@@ -9813,8 +9813,11 @@ async function exitTuiForTest(tui: SplitProcessClient, label: string): Promise<v
   } catch (error) {
     if (!(error instanceof Error) || !error.message.includes('unproven composer')) throw error
     // A question/review seat can still be dismissing after the Host terminal
-    // fact. Use the Supervisor-owned CLOSE_PROCESS_CLIENT as the real fallback
-    // instead of leaving the Scene with an unclosed process Client.
+    // fact. Terminate this test-only TUI peer by its declared SIGTERM, then let
+    // the Supervisor-verified close record the terminal instead of leaving the
+    // Scene with an unclosed process Client.
+    await tui.signal('SIGTERM')
+    await tui.waitForExit(30_000)
     await tui.close()
     return
   }
