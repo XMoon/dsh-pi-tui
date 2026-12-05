@@ -73,7 +73,6 @@ import {
   uninstallOwnedProfileUnit,
   verifyDetachedHostEntry,
   type OwnedProfileUnit,
-  type OwnedProfileUnitInspection,
   type OwnedProfileUnitState,
   type RequiredNativeTarget,
   type SystemctlRunner,
@@ -92,7 +91,6 @@ import {
   type LaunchdServiceObservation,
   type LaunchctlRunner,
   type LaunchdStopCapture,
-  type LaunchdUnitInspection,
   type OwnedLaunchdUnit,
 } from './local-host-launchd.ts'
 import {
@@ -564,20 +562,111 @@ async function readHostFacts(
   }
 }
 
-/** Empty native facts for platforms or paths without an installed native definition. */
-function emptyNativeFacts(platform: NodeJS.Platform): NativeFacts {
-  return {
-    platform,
-    unit: undefined,
-    unitQuery: undefined,
-    unitInspectionFailure: undefined,
-    unitQueryFailure: undefined,
-    launchdFacts: undefined,
-    launchdUnit: undefined,
-    launchdService: undefined,
-    launchdInspectionFailure: undefined,
-    launchdQueryFailure: undefined,
+/** Classified raw systemd user-unit state from `queryOwnedProfileUnit`. */
+type ClassifiedSystemdState =
+  | { readonly kind: 'ended' }
+  | { readonly kind: 'running'; readonly pid: number | undefined; readonly mainPid: number; readonly transitional: boolean }
+  | { readonly kind: 'invalid'; readonly reason: string }
+
+function classifySystemdUnit(state: OwnedProfileUnitState): ClassifiedSystemdState {
+  if (state.loadState === 'not-found') return { kind: 'ended' }
+  const { activeState, mainPid } = state
+  if ((activeState === 'inactive' || activeState === 'failed') && mainPid === 0) {
+    return { kind: 'ended' }
   }
+  if (activeState === 'active' || activeState === 'activating' || activeState === 'deactivating' || activeState === 'reloading') {
+    return {
+      kind: 'running',
+      pid: mainPid > 0 ? mainPid : undefined,
+      mainPid,
+      transitional: activeState === 'deactivating' || activeState === 'reloading',
+    }
+  }
+  return {
+    kind: 'invalid',
+    reason: (activeState === 'inactive' || activeState === 'failed')
+      ? `the profile unit reports ${activeState} with MainPID ${String(mainPid)}`
+      : `the profile unit is in an unconfirmed state (${activeState === '' ? 'unknown' : activeState})`,
+  }
+}
+
+/** Classified raw loaded LaunchAgent state from `inspectLaunchdService`. */
+type ClassifiedLaunchdState =
+  | { readonly kind: 'running'; readonly pid: number }
+  | { readonly kind: 'spawn-scheduled' }
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'invalid'; readonly detail: string }
+
+function classifyLaunchdLoaded(
+  service: Extract<LaunchdServiceObservation, { readonly kind: 'loaded' }>['service'],
+): ClassifiedLaunchdState {
+  if (service.state === 'running') {
+    return service.pid !== undefined
+      ? { kind: 'running', pid: service.pid }
+      : { kind: 'invalid', detail: 'reports running without a PID' }
+  }
+  if (service.state === 'spawn scheduled') {
+    return service.pid === undefined
+      ? { kind: 'spawn-scheduled' }
+      : { kind: 'invalid', detail: 'reports spawn scheduled with a PID' }
+  }
+  if (service.state === 'not running') {
+    return service.pid === undefined
+      ? { kind: 'idle' }
+      : { kind: 'invalid', detail: 'reports not running with a PID' }
+  }
+  return {
+    kind: 'invalid',
+    detail: `is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state})`,
+  }
+}
+
+/**
+ * Validate raw native service facts for cold start without status synthesis,
+ * returning the verified required native target when an owned definition exists.
+ */
+function admitColdStartNativeTarget(nativeFacts: NativeFacts): RequiredNativeTarget | undefined {
+  const managerFailure = nativeFacts.unitInspectionFailure
+    ?? nativeFacts.unitQueryFailure
+    ?? nativeFacts.launchdInspectionFailure
+    ?? nativeFacts.launchdQueryFailure
+  if (managerFailure !== undefined) throw managerFailure
+
+  if (nativeFacts.unit !== undefined) {
+    const unitQuery = nativeFacts.unitQuery
+    if (unitQuery === undefined) {
+      throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the user manager cannot verify the profile unit')
+    }
+    const classified = classifySystemdUnit(unitQuery)
+    if (classified.kind === 'invalid') {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', classified.reason)
+    }
+    if (classified.kind === 'running' && classified.transitional) {
+      throw new DaemonControlError(
+        'TRANSITION_UNCERTAIN',
+        `the profile unit is in an unconfirmed state (${unitQuery.activeState === '' ? 'unknown' : unitQuery.activeState})`,
+      )
+    }
+    return { kind: 'systemd', unit: nativeFacts.unit }
+  }
+
+  if (nativeFacts.launchdUnit !== undefined) {
+    if (nativeFacts.launchdService?.kind === 'unknown') {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job state is not recognizable')
+    }
+    if (nativeFacts.launchdFacts === undefined) {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job facts are unavailable')
+    }
+    if (nativeFacts.launchdService?.kind === 'loaded') {
+      const classified = classifyLaunchdLoaded(nativeFacts.launchdService.service)
+      if (classified.kind === 'invalid') {
+        throw new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job ${classified.detail}`)
+      }
+    }
+    return { kind: 'launchd', unit: nativeFacts.launchdUnit, facts: nativeFacts.launchdFacts }
+  }
+
+  return undefined
 }
 
 /**
@@ -601,12 +690,12 @@ async function readNativeFacts(
   let launchdQueryFailure: DaemonControlError | undefined
 
   if (platform === 'linux') {
-    const systemctl = deps.systemctl ?? runSystemctl
-    const runtimeDir = runtimeDirOf(deps)
     try {
       const inspected = inspectOwnedProfileUnit(scope, profile.name, deps.unitDir)
       if (inspected.kind === 'owned') {
         unit = inspected
+        const systemctl = deps.systemctl ?? runSystemctl
+        const runtimeDir = runtimeDirOf(deps)
         try {
           unitQuery = await queryOwnedProfileUnit(inspected, runtimeDir, systemctl)
         } catch (error) {
@@ -732,51 +821,39 @@ function projectDaemonStatus(
       } else if (launchdUnit === undefined || launchdService?.kind === 'not-loaded') {
         manager = authenticated !== undefined ? 'process' : 'unmanaged'
       } else if (launchdService?.kind === 'loaded') {
-        const service = launchdService.service
-        if (service.state === 'running') {
-          if (service.pid === undefined) {
-            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports running without a PID')
-          } else if (service.pid === record.hostPid) {
+        const classified = classifyLaunchdLoaded(launchdService.service)
+        if (classified.kind === 'running') {
+          if (classified.pid === record.hostPid) {
             manager = authenticated !== undefined ? 'launchd' : 'unmanaged'
           } else {
             managerAttributionFailure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the launchd job PID is not the authenticated Host; use launchctl for this custom service')
           }
-        } else if (service.state === 'spawn scheduled') {
-          managerAttributionFailure = new DaemonControlError(
-            'TRANSITION_UNCERTAIN',
-            service.pid !== undefined
-              ? 'the launchd job reports spawn scheduled with a PID beside a live Host'
-              : 'the launchd job is still starting beside a live Host',
-          )
-        } else if (service.state === 'not running') {
-          if (service.pid !== undefined) {
-            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID beside a live Host')
-          } else {
-            manager = authenticated !== undefined ? 'process' : 'unmanaged'
-          }
+        } else if (classified.kind === 'spawn-scheduled') {
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job is still starting beside a live Host')
+        } else if (classified.kind === 'idle') {
+          manager = authenticated !== undefined ? 'process' : 'unmanaged'
         } else {
-          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state})`)
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job ${classified.detail} beside a live Host`)
         }
       }
     } else if (platform === 'linux') {
-      const loaded = unit !== undefined && unitState !== 'not-found'
-      const running = unitActiveState === 'active' || unitActiveState === 'activating'
-      const ended = (unitActiveState === 'inactive' || unitActiveState === 'failed') && unitMainPid === 0
       if (unitInspectionFailure !== undefined || unitQueryFailure !== undefined) {
         manager = 'unmanaged'
-      } else if (loaded && running) {
-        if (unitMainPid === record.hostPid) {
-          manager = authenticated !== undefined ? 'systemd' : 'unmanaged'
+      } else if (unit !== undefined && unitQuery !== undefined) {
+        const classified = classifySystemdUnit(unitQuery)
+        if (classified.kind === 'ended') {
+          manager = authenticated !== undefined ? 'process' : 'unmanaged'
+        } else if (classified.kind === 'running' && !classified.transitional) {
+          if (classified.mainPid === record.hostPid) {
+            manager = authenticated !== undefined ? 'systemd' : 'unmanaged'
+          } else {
+            managerAttributionFailure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the unit MainPID is not the authenticated Host; use systemctl --user for this custom service')
+          }
+        } else if (classified.kind === 'invalid') {
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', classified.reason)
         } else {
-          managerAttributionFailure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the unit MainPID is not the authenticated Host; use systemctl --user for this custom service')
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`)
         }
-      } else if (loaded && !ended) {
-        managerAttributionFailure = new DaemonControlError(
-          'TRANSITION_UNCERTAIN',
-          (unitActiveState === 'inactive' || unitActiveState === 'failed')
-            ? `the profile unit reports ${unitActiveState} with MainPID ${String(unitMainPid)}`
-            : `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`,
-        )
       } else {
         manager = authenticated !== undefined ? 'process' : 'unmanaged'
       }
@@ -786,46 +863,28 @@ function projectDaemonStatus(
   } else {
     if (platform === 'darwin') {
       if (launchdUnit !== undefined && launchdService?.kind === 'loaded') {
-        const service = launchdService.service
-        if (service.state === 'running') {
-          if (service.pid !== undefined) {
-            host = 'starting'
-          } else {
-            host = 'unknown'
-            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports running without a PID')
-          }
-        } else if (service.state === 'spawn scheduled') {
-          if (service.pid === undefined) {
-            host = 'starting'
-          } else {
-            host = 'unknown'
-            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports spawn scheduled with a PID')
-          }
-        } else if (service.state === 'not running') {
-          if (service.pid !== undefined) {
-            host = 'unknown'
-            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID without a live Host')
-          } else {
-            host = 'stopped'
-          }
+        const classified = classifyLaunchdLoaded(launchdService.service)
+        if (classified.kind === 'running' || classified.kind === 'spawn-scheduled') {
+          host = 'starting'
+        } else if (classified.kind === 'idle') {
+          host = 'stopped'
         } else {
           host = 'unknown'
-          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state})`)
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job ${classified.detail}`)
         }
       }
     } else if (platform === 'linux') {
-      const loaded = unit !== undefined && unitState !== 'not-found'
-      const ended = (unitActiveState === 'inactive' || unitActiveState === 'failed') && unitMainPid === 0
-      if (loaded && (unitActiveState === 'active' || unitActiveState === 'activating')) {
-        host = 'starting'
-      } else if (loaded && !ended) {
-        host = 'unknown'
-        managerAttributionFailure = new DaemonControlError(
-          'TRANSITION_UNCERTAIN',
-          (unitActiveState === 'inactive' || unitActiveState === 'failed')
-            ? `the profile unit reports ${unitActiveState} with MainPID ${String(unitMainPid)}`
-            : `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`,
-        )
+      if (unit !== undefined && unitQuery !== undefined) {
+        const classified = classifySystemdUnit(unitQuery)
+        if (classified.kind === 'running' && !classified.transitional) {
+          host = 'starting'
+        } else if (classified.kind === 'invalid') {
+          host = 'unknown'
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', classified.reason)
+        } else if (classified.kind === 'running') {
+          host = 'unknown'
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`)
+        }
       }
     }
   }
@@ -1238,13 +1297,11 @@ type SelectedStopTarget =
   | {
       readonly kind: 'independent'
       readonly record: LocalInstanceRecord
-      readonly authenticated: VerifiedLocalHost
       readonly requiredNativeTarget?: RequiredNativeTarget
     }
   | {
       readonly kind: 'win32'
       readonly record: LocalInstanceRecord
-      readonly authenticated: VerifiedLocalHost
       readonly requiredNativeTarget?: undefined
     }
   | {
@@ -1287,8 +1344,8 @@ async function selectStopTarget(
   if (platform === 'win32') {
     if (discoveryFailure !== undefined) throw discoveryFailure
     if (liveHost) {
-      const authenticated = await authenticateIndependentHost(record, scope, deps)
-      return { kind: 'win32', record, authenticated }
+      await authenticateIndependentHost(record, scope, deps)
+      return { kind: 'win32', record }
     }
     return { kind: 'none' }
   }
@@ -1300,8 +1357,8 @@ async function selectStopTarget(
     if (unit === undefined) {
       if (purpose === 'uninstall') return { kind: 'none' }
       if (liveHost) {
-        const authenticated = await authenticateIndependentHost(record, scope, deps)
-        return { kind: 'independent', record, authenticated }
+        await authenticateIndependentHost(record, scope, deps)
+        return { kind: 'independent', record }
       }
       if (discoveryFailure !== undefined) throw discoveryFailure
       return { kind: 'none' }
@@ -1311,19 +1368,11 @@ async function selectStopTarget(
     }
     const requiredNativeTarget: RequiredNativeTarget = { kind: 'systemd', unit }
     const loaded = unitQuery.loadState !== 'not-found'
-    const unitActiveState = loaded ? unitQuery.activeState : ''
-    const unitMainPid = unitQuery.mainPid
-    const active = loaded && (
-      unitActiveState === 'active'
-      || unitActiveState === 'activating'
-      || unitActiveState === 'deactivating'
-      || unitActiveState === 'reloading'
-    )
-    const ended = !loaded || ((unitActiveState === 'inactive' || unitActiveState === 'failed') && unitMainPid === 0)
+    const classified = classifySystemdUnit(unitQuery)
 
-    if (active) {
+    if (classified.kind === 'running') {
       if (knownUnverifiedRecord) throw discoveryFailure
-      if (liveHost && unitMainPid !== record.hostPid) {
+      if (liveHost && classified.mainPid !== record.hostPid) {
         throw new DaemonControlError(
           'IDENTITY_OR_OWNERSHIP_REFUSED',
           purpose === 'uninstall'
@@ -1334,19 +1383,14 @@ async function selectStopTarget(
       return {
         kind: 'systemd',
         unit,
-        initialPid: unitMainPid > 0 ? unitMainPid : undefined,
+        initialPid: classified.pid,
         liveRecord: liveHost ? record : undefined,
         allowRunningWithoutRecord: !liveHost,
         requiredNativeTarget,
       }
     }
-    if (!ended) {
-      throw new DaemonControlError(
-        'TRANSITION_UNCERTAIN',
-        (unitActiveState === 'inactive' || unitActiveState === 'failed')
-          ? `the profile unit reports ${unitActiveState} with MainPID ${String(unitMainPid)}`
-          : `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`,
-      )
+    if (classified.kind === 'invalid') {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', classified.reason)
     }
     if (purpose === 'uninstall') {
       return {
@@ -1359,8 +1403,8 @@ async function selectStopTarget(
       }
     }
     if (liveHost) {
-      const authenticated = await authenticateIndependentHost(record, scope, deps)
-      return { kind: 'independent', record, authenticated, requiredNativeTarget }
+      await authenticateIndependentHost(record, scope, deps)
+      return { kind: 'independent', record, requiredNativeTarget }
     }
     if (knownUnverifiedRecord) throw discoveryFailure
     if (loaded) {
@@ -1383,8 +1427,8 @@ async function selectStopTarget(
   if (launchdUnit === undefined) {
     if (purpose === 'uninstall') return { kind: 'none' }
     if (liveHost) {
-      const authenticated = await authenticateIndependentHost(record, scope, deps)
-      return { kind: 'independent', record, authenticated }
+      await authenticateIndependentHost(record, scope, deps)
+      return { kind: 'independent', record }
     }
     if (discoveryFailure !== undefined) throw discoveryFailure
     return { kind: 'none' }
@@ -1399,25 +1443,17 @@ async function selectStopTarget(
   const requiredNativeTarget: RequiredNativeTarget = { kind: 'launchd', unit: launchdUnit, facts: launchdFacts }
   const loaded = launchdService?.kind === 'loaded' ? launchdService.service : undefined
   if (loaded !== undefined) {
-    if (loaded.state === 'running' && loaded.pid === undefined) {
-      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports running without a PID; refusing to change supervision')
+    const classified = classifyLaunchdLoaded(loaded)
+    if (classified.kind === 'invalid') {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job ${classified.detail}; refusing to change supervision`)
     }
-    if (loaded.state === 'spawn scheduled' && loaded.pid !== undefined) {
-      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports spawn scheduled with a PID; refusing to change supervision')
-    }
-    if (loaded.state === 'not running' && loaded.pid !== undefined) {
-      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID; refusing to change supervision')
-    }
-    if (loaded.state !== 'running' && loaded.state !== 'spawn scheduled' && loaded.state !== 'not running') {
-      throw new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${loaded.state === '' ? 'unknown' : loaded.state}); refusing to change supervision`)
-    }
-    if (loaded.state === 'running' || loaded.state === 'spawn scheduled') {
+    if (classified.kind === 'running' || classified.kind === 'spawn-scheduled') {
       if (knownUnverifiedRecord) throw discoveryFailure
       if (liveHost) {
-        if (loaded.state === 'spawn scheduled') {
+        if (classified.kind === 'spawn-scheduled') {
           throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job is still starting beside the live Host; refusing to change supervision')
         }
-        if (loaded.pid !== record.hostPid) {
+        if (classified.pid !== record.hostPid) {
           throw new DaemonControlError(
             'IDENTITY_OR_OWNERSHIP_REFUSED',
             purpose === 'uninstall'
@@ -1429,7 +1465,7 @@ async function selectStopTarget(
           kind: 'launchd',
           unit: launchdUnit,
           facts: launchdFacts,
-          initialPid: loaded.pid,
+          initialPid: classified.pid,
           liveRecord: record,
           allowRunningWithoutRecord: false,
           requiredNativeTarget,
@@ -1439,7 +1475,7 @@ async function selectStopTarget(
         kind: 'launchd',
         unit: launchdUnit,
         facts: launchdFacts,
-        initialPid: loaded.pid,
+        initialPid: classified.kind === 'running' ? classified.pid : undefined,
         liveRecord: undefined,
         allowRunningWithoutRecord: true,
         requiredNativeTarget,
@@ -1458,8 +1494,8 @@ async function selectStopTarget(
     }
   }
   if (liveHost) {
-    const authenticated = await authenticateIndependentHost(record, scope, deps)
-    return { kind: 'independent', record, authenticated, requiredNativeTarget }
+    await authenticateIndependentHost(record, scope, deps)
+    return { kind: 'independent', record, requiredNativeTarget }
   }
   if (knownUnverifiedRecord) throw discoveryFailure
   if (loaded !== undefined) {
@@ -1481,23 +1517,14 @@ function captureSystemdWith(
   capture: (final: NativeFinalObservation) => () => Promise<void>,
 ): (final: OwnedProfileUnitState) => () => Promise<void> {
   return state => {
-    if (state.loadState === 'not-found') {
+    const classified = classifySystemdUnit(state)
+    if (classified.kind === 'ended') {
       return capture({ pid: undefined, ended: true })
     }
-    const active = state.activeState === 'active'
-      || state.activeState === 'activating'
-      || state.activeState === 'deactivating'
-      || state.activeState === 'reloading'
-    if (active) {
-      return capture({ pid: state.mainPid > 0 ? state.mainPid : undefined, ended: false })
+    if (classified.kind === 'running') {
+      return capture({ pid: classified.pid, ended: false })
     }
-    if ((state.activeState === 'inactive' || state.activeState === 'failed') && state.mainPid === 0) {
-      return capture({ pid: undefined, ended: true })
-    }
-    const reason = (state.activeState === 'inactive' || state.activeState === 'failed')
-      ? `the profile unit reports ${state.activeState} with MainPID ${String(state.mainPid)}`
-      : `the profile unit is in an unconfirmed state (${state.activeState === '' ? 'unknown' : state.activeState})`
-    throw new DaemonControlError('TRANSITION_UNCERTAIN', reason)
+    throw new DaemonControlError('TRANSITION_UNCERTAIN', classified.reason)
   }
 }
 
@@ -1511,29 +1538,17 @@ function captureLaunchdWith(
     if (obs.kind === 'unknown') {
       throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the launchd job state is not recognizable')
     }
-    const service = obs.service
-    if (service.state === 'running') {
-      if (service.pid === undefined) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports running without a PID; refusing to change supervision')
-      }
-      return capture({ pid: service.pid, ended: false })
+    const classified = classifyLaunchdLoaded(obs.service)
+    if (classified.kind === 'running') {
+      return capture({ pid: classified.pid, ended: false })
     }
-    if (service.state === 'spawn scheduled') {
-      if (service.pid !== undefined) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports spawn scheduled with a PID; refusing to change supervision')
-      }
+    if (classified.kind === 'spawn-scheduled') {
       return capture({ pid: undefined, ended: false })
     }
-    if (service.state === 'not running') {
-      if (service.pid !== undefined) {
-        throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID; refusing to change supervision')
-      }
+    if (classified.kind === 'idle') {
       return capture({ pid: undefined, ended: true })
     }
-    throw new DaemonControlError(
-      'TRANSITION_UNCERTAIN',
-      `the launchd job is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state}); refusing to change supervision`,
-    )
+    throw new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job ${classified.detail}; refusing to change supervision`)
   }
 }
 
@@ -1544,7 +1559,7 @@ async function executeStopTarget(
 ): Promise<void> {
   if (target.kind === 'none') return
   if (target.kind === 'win32') {
-    await stopWin32Host(scope, target.record, target.authenticated, deps)
+    await stopWin32Host(scope, target.record, deps)
     return
   }
   if (target.kind === 'independent') {
@@ -1587,15 +1602,10 @@ async function executeStopTarget(
 async function stopWin32Host(
   scope: ProfileScopeIdentity,
   record: LocalInstanceRecord,
-  authenticated: VerifiedLocalHost,
   deps: DaemonControlDeps,
 ): Promise<void> {
   if (record.schema !== 3) {
     throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host registry is not a Windows kernel identity')
-  }
-  if (authenticated.identity.instanceId !== record.instanceId
-    || authenticated.identity.hostPid !== record.hostPid) {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the authenticated Host is not the recorded instance')
   }
   const opened = openWin32Process(record.hostPid)
   if (opened.kind === 'gone') {
@@ -1781,9 +1791,7 @@ async function verifyPostEnsureOutcome(
   deps: DaemonControlDeps,
 ): Promise<ProjectedStatus> {
   try {
-    const postNative = options.requiredNativeTarget !== undefined
-      ? await readNativeFacts(options.profile, deps, options.scope)
-      : emptyNativeFacts(platformOf(deps))
+    const postNative = await readNativeFacts(options.profile, deps, options.scope)
     const current = (deps.readRecord ?? readLocalRecord)(options.scope)
     if (current === undefined || !sameLocalInstanceRecord(current, options.verified.record)) {
       throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host registry no longer matches the ensured Host instance')
@@ -1885,26 +1893,7 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
     }
     if (processFacts.discoveryFailure !== undefined) throw processFacts.discoveryFailure
     const preNative = await readNativeFacts(profile, deps, inspected)
-    const preProjected = projectDaemonStatus(
-      profile.name,
-      {
-        scope: inspected,
-        record: processFacts.record,
-        processAlive: false,
-        authenticated: undefined,
-        discoveryFailure: undefined,
-        host: 'stopped',
-        failure: undefined,
-      },
-      preNative,
-    )
-    if (preProjected.failure !== undefined) throw preProjected.failure
-    const requiredNativeTarget: RequiredNativeTarget | undefined =
-      preNative.unit !== undefined
-        ? { kind: 'systemd', unit: preNative.unit }
-        : preNative.launchdUnit !== undefined && preNative.launchdFacts !== undefined
-          ? { kind: 'launchd', unit: preNative.launchdUnit, facts: preNative.launchdFacts }
-          : undefined
+    const requiredNativeTarget = admitColdStartNativeTarget(preNative)
     const dshVersion = profile.dshVersion
     assertNotAborted(deps.signal)
     const ensureOptions: EnsureLocalHostOptions = requiredNativeTarget !== undefined
@@ -1949,20 +1938,14 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
 async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const [processFacts, nativeFacts] = await Promise.all([
-      Promise.resolve(readHostProcessFacts(inspected, deps)),
-      readNativeFacts(profile, deps, inspected),
-    ])
+    const nativeFacts = await readNativeFacts(profile, deps, inspected)
+    const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'stop', nativeFacts, processFacts, deps)
     assertNotAborted(deps.signal)
     await executeStopTarget(target, inspected, deps)
     try {
-      const [postProcess, postNative] = await Promise.all([
-        Promise.resolve(readHostProcessFacts(inspected, deps)),
-        target.kind === 'systemd' || target.kind === 'launchd' || target.requiredNativeTarget !== undefined
-          ? readNativeFacts(profile, deps, inspected)
-          : Promise.resolve(emptyNativeFacts(platformOf(deps))),
-      ])
+      const postNative = await readNativeFacts(profile, deps, inspected)
+      const postProcess = readHostProcessFacts(inspected, deps)
       if (postProcess.discoveryFailure !== undefined) throw postProcess.discoveryFailure
       if (postProcess.processAlive && postProcess.record !== undefined) {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the Host process is still alive after stop')
@@ -1993,10 +1976,8 @@ async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): 
 async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const [processFacts, nativeFacts] = await Promise.all([
-      Promise.resolve(readHostProcessFacts(inspected, deps)),
-      readNativeFacts(profile, deps, inspected),
-    ])
+    const nativeFacts = await readNativeFacts(profile, deps, inspected)
+    const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'restart', nativeFacts, processFacts, deps)
     const oldInstance = processFacts.record?.instanceId
     const dshVersion = profile.dshVersion
@@ -2260,35 +2241,18 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
   if (platformOf(deps) === 'darwin') return await runDarwinUninstall(profile, deps)
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    let inspectedUnit: OwnedProfileUnitInspection
-    try {
-      inspectedUnit = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
-    } catch (error) {
-      throw toDaemonControlError(error)
-    }
-    if (inspectedUnit.kind === 'none') {
+    const nativeFacts = await readNativeFacts(profile, deps, inspected)
+    if (nativeFacts.unitInspectionFailure !== undefined) throw nativeFacts.unitInspectionFailure
+    if (nativeFacts.unit === undefined) {
       return uninstallSuccessResult(profile.name, 'linux', false)
-    }
-    const systemctl = deps.systemctl ?? runSystemctl
-    const runtimeDir = runtimeDirOf(deps)
-    let unitQuery: OwnedProfileUnitState | undefined
-    let unitQueryFailure: DaemonControlError | undefined
-    try {
-      unitQuery = await queryOwnedProfileUnit(inspectedUnit, runtimeDir, systemctl)
-    } catch (error) {
-      unitQueryFailure = toDaemonControlError(error)
-    }
-    const nativeFacts: NativeFacts = {
-      ...emptyNativeFacts('linux'),
-      unit: inspectedUnit,
-      unitQuery,
-      unitQueryFailure,
     }
     const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'uninstall', nativeFacts, processFacts, deps)
     if (target.kind !== 'systemd') {
       throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'unexpected target while uninstalling profile unit')
     }
+    const systemctl = deps.systemctl ?? runSystemctl
+    const runtimeDir = runtimeDirOf(deps)
     assertNotAborted(deps.signal)
     const capture = createNativeStopCapture({
       platform: 'linux',
@@ -2386,44 +2350,18 @@ async function runDarwinInstall(
 async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const launchdDeps = launchdDepsOf(deps)
-    let launchdFacts: LaunchdProfileFacts
-    let inspectedUnit: LaunchdUnitInspection
-    try {
-      launchdFacts = launchdFactsOf(inspected, profile)
-      inspectedUnit = inspectOwnedLaunchdUnit(launchdFacts, launchdDeps)
-    } catch (error) {
-      throw toDaemonControlError(error)
-    }
-    if (inspectedUnit.kind === 'none') {
+    const nativeFacts = await readNativeFacts(profile, deps, inspected)
+    if (nativeFacts.launchdInspectionFailure !== undefined) throw nativeFacts.launchdInspectionFailure
+    if (nativeFacts.launchdUnit === undefined || nativeFacts.launchdFacts === undefined) {
       return uninstallSuccessResult(profile.name, 'darwin', false)
-    }
-    let launchdService: LaunchdServiceObservation | undefined
-    let launchdQueryFailure: DaemonControlError | undefined
-    try {
-      launchdService = await inspectLaunchdService(inspectedUnit.unit, launchdDeps)
-      if (launchdService.kind === 'loaded') {
-        if (!launchdServiceMatches(launchdFacts, inspectedUnit.unit, launchdService.service)) {
-          launchdQueryFailure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the loaded launchd job does not match the installed profile plist')
-        }
-      } else if (launchdService.kind !== 'not-loaded') {
-        launchdQueryFailure = new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the loaded launchd job state is not recognizable')
-      }
-    } catch (error) {
-      launchdQueryFailure = toDaemonControlError(error)
-    }
-    const nativeFacts: NativeFacts = {
-      ...emptyNativeFacts('darwin'),
-      launchdFacts,
-      launchdUnit: inspectedUnit.unit,
-      launchdService,
-      launchdQueryFailure,
     }
     const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'uninstall', nativeFacts, processFacts, deps)
     if (target.kind !== 'launchd') {
       throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'unexpected target while uninstalling launchd job')
     }
+    const launchdDeps = launchdDepsOf(deps)
+    const launchdFacts = nativeFacts.launchdFacts
     assertNotAborted(deps.signal)
     const capture = createNativeStopCapture({
       platform: 'darwin',

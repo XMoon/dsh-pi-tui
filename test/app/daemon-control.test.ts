@@ -489,10 +489,12 @@ test('status with no Host and no unit reports stopped and never queries the mana
   const fx = fixture(t)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName))
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'stopped status' })
+  let acpObservations = 0
   assert.equal(existsSync(fx.scope.dir), false, 'the fixture must start without a run directory')
-  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+  const result = await runDaemonControl({ verb: 'status' }, meta.profile, depsOf(fx, {
     systemctl: systemctl.run,
-    observeAcpStatus: async () => { throw new Error('no authenticated Host may be asked for its ACP state') },
+    observeAcpStatus: async () => { acpObservations += 1; return { state: 'enabled' } },
   }))
   assertCode(result, 0)
   assert.match(result.stdout, /^profile=pi-tui$/mu)
@@ -507,6 +509,9 @@ test('status with no Host and no unit reports stopped and never queries the mana
   assert.doesNotMatch(result.stdout, /^acp-socket=/mu, 'an unproven ACP state prints no endpoint')
   assert.equal(existsSync(fx.scope.dir), false, 'status must never create the scope run directory')
   assert.deepEqual(systemctl.calls, [], 'no installed unit means NO systemctl call at all')
+  assert.equal(acpObservations, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
 })
 
 test('status reports an enabled live ACP listener and the Linux logical socket', async t => {
@@ -1319,23 +1324,25 @@ test('a live Host that fails the authenticated handshake is unresponsive with un
   assert.doesNotMatch(result.stdout, /^host=stopped$/mu)
 })
 
-test('stop acts on a verified unit without Host authentication or a PID signal', { skip: process.platform !== 'linux' }, async t => {
+test('stop acts on a verified unit without Host authentication, metadata reads, or a PID signal', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: record.hostPid })
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'verified unit stop' })
   let stopped = false
   let signals = 0
+  let authCalls = 0
   const systemctlRun = async (args: readonly string[]): Promise<SystemctlResult> => {
     const result = await systemctl.run(args)
     if (args.includes('stop')) stopped = true
     return result
   }
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+  const result = await runDaemonControl({ verb: 'stop' }, meta.profile, depsOf(fx, {
     systemctl: systemctlRun,
     readRecord: () => (stopped ? undefined : record),
     inspectProcess: () => (stopped ? 'dead' : 'alive'),
-    authenticate: async () => { throw new Error('stop on a verified active unit must not call authenticate') },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     kill: () => { signals += 1 },
     sleep: async () => {},
     now: () => 0,
@@ -1344,19 +1351,29 @@ test('stop acts on a verified unit without Host authentication or a PID signal',
   assert.match(result.stdout, /^host=stopped$/mu)
   assert.equal(systemctl.calls.some(args => args.includes('stop')), true, 'the verified unit must be stopped through the manager')
   assert.equal(signals, 0, 'native supervision never authorizes a PID signal')
+  assert.equal(authCalls, 0, 'native stop must not call authenticate')
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(existsSync(unit.path), true, 'stop must not remove the unit file')
 })
 
-test('stop refuses a mismatched unit MainPID even when Host authentication failed', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses a mismatched unit MainPID even when the conflicting live record publishes during initial manager query', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
+  let conflictingRecord: LocalInstanceRecord | undefined
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 9999 })
   let signals = 0
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
-    systemctl: systemctl.run,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
+    systemctl: async args => {
+      const outcome = await systemctl.run(args)
+      // Simulate an ordinary Client publishing a live Host while the initial
+      // manager query is in flight: initial record inspection must observe it.
+      if (args.includes('show')) conflictingRecord = record
+      return outcome
+    },
+    readRecord: () => conflictingRecord,
+    inspectProcess: () => (conflictingRecord !== undefined ? 'alive' : 'dead'),
     authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'tampered launch material') },
     kill: () => { signals += 1 },
     sleep: async () => {},
@@ -1971,11 +1988,13 @@ test('darwin stop boots out only the verified job and proves the old kernel iden
     pid: record.hostPid,
     onBootout: () => { alive = false },
   })
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin launchd stop' })
+  let authCalls = 0
+  const result = await runDaemonControl({ verb: 'stop' }, meta.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
     readRecord: () => (alive ? record : undefined),
     inspectProcess: () => (alive ? 'alive' : 'dead'),
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     readKernel: () => {
       kernelReads += 1
       return alive ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }
@@ -1987,6 +2006,9 @@ test('darwin stop boots out only the verified job and proves the old kernel iden
   assertCode(result, 0)
   assert.match(result.stdout, /^host=stopped$/mu)
   assert.deepEqual(signals, [], 'a verified launchd job is stopped through bootout, never a raw PID signal')
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
   assert.ok(kernelReads >= 1, 'the recorded kernel identity must be observed after bootout')
 })
@@ -2008,16 +2030,21 @@ test('darwin stop boots out a loaded job with no live Host and never signals', {
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
 })
 
-test('darwin stop refuses a launchd PID that is not the live Host with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin stop refuses a launchd PID when a conflicting live record publishes during initial launchctl print with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const record = darwinRecordOf(fx.scope)
+  let conflictingRecord: LocalInstanceRecord | undefined
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 5151 })
   const signals: NodeJS.Signals[] = []
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
+    launchctl: async args => {
+      const outcome = await launchctl.run(args)
+      if (args[0] === 'print') conflictingRecord = record
+      return outcome
+    },
+    readRecord: () => conflictingRecord,
+    inspectProcess: () => (conflictingRecord !== undefined ? 'alive' : 'dead'),
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
     kill: (_pid, signal) => { signals.push(signal) },
   }))
@@ -2239,11 +2266,12 @@ test('darwin uninstall captures an idle-to-running job with no record, proves te
       if (args[0] === 'bootout') bootedOut = true
       return await launchctl.run(args)
     }
+    let authCalls = 0
     const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
       launchctl: run,
       readRecord: () => undefined,
       inspectProcess: () => 'dead',
-      authenticate: async () => { throw new Error('must not require Host /connect auth') },
+      authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
       readKernel: pid => {
         if (pid === 5151 && bootedOut && pidAlive) {
           pidAlive = false
@@ -2256,6 +2284,7 @@ test('darwin uninstall captures an idle-to-running job with no record, proves te
       now: () => 0,
     }))
     assertCode(result, 0)
+    assert.equal(authCalls, 0)
     assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
     assert.equal(plistPresentAtTerminalCheck, true, 'plist must remain on disk while waiting for captured PID terminal')
     assert.equal(existsSync(launchdPlistPathOf(fx)), false)
@@ -2408,23 +2437,28 @@ test('darwin restart replaces an old-format owned job without rewriting its plis
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootstrap').length, 1)
 })
 
-test('darwin install reuses an old-format owned plist byte-for-byte without observing an unauthenticable Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install reuses an old-format owned plist byte-for-byte without observing an unauthenticable Host or metadata', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
   const before = withRetiredPlistMetadata(renderLaunchdPlist(facts))
   writeFileSync(launchdPlistPathOf(fx), before, { mode: 0o600 })
   const launchctl = fakeLaunchd(fx, { loaded: false })
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin install reuse' })
   let hostReads = 0
-  const result = await runDaemonControl({ verb: 'install' }, fx.profile, darwinDepsOf(fx, {
+  let authCalls = 0
+  const result = await runDaemonControl({ verb: 'install' }, meta.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
     readRecord: () => { hostReads += 1; return darwinRecordOf(fx.scope) },
     inspectProcess: () => 'alive',
-    authenticate: async () => { throw new Error('Host authentication is irrelevant to install') },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
   }))
   assertCode(result, 0)
   assert.equal(result.stdout, `profile=pi-tui\nunit=${buildLaunchdLabel(fx.scope.scopeId)}\n`)
   assert.equal(hostReads, 0, 'install never reads or authenticates a live Host')
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), before, 'an existing old-format owned plist is never rewritten')
   assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart' || args[0] === 'bootout'), false,
     'install never starts or stops the job')
@@ -2742,17 +2776,28 @@ test('darwin uninstall removes only the verified job and plist, keeps the logs a
   let alive = true
   const signals: NodeJS.Signals[] = []
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid, onBootout: () => { alive = false } })
-  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin launchd uninstall' })
+  let authCalls = 0
+  const result = await runDaemonControl({ verb: 'uninstall' }, meta.profile, darwinDepsOf(fx, {
     launchctl: launchctl.run,
     readRecord: () => (alive ? record : undefined),
     inspectProcess: () => (alive ? 'alive' : 'dead'),
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     readKernel: () => (alive ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }),
     kill: (_pid, signal) => { signals.push(signal) },
     sleep: async () => {},
     now: () => 0,
   }))
   assertCode(result, 0)
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
+  assert.match(result.stdout, /^host=unknown$/mu)
+  assert.match(result.stdout, /^manager=unmanaged$/mu)
+  assert.match(result.stdout, /^unit=none$/mu)
+  assert.match(result.stdout, /^unit-state=not-found$/mu)
+  assert.match(result.stdout, /^compatibility=unknown$/mu)
+  assert.doesNotMatch(result.stdout, /^(?:pid|instance|acp)=/mu)
   assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'uninstall removes the owned plist')
   assert.equal(readFileSync(logs.stdout, 'utf8'), 'managed stdout retained\n')
   assert.equal(readFileSync(logs.stderr, 'utf8'), 'managed stderr retained\n')
@@ -2762,22 +2807,28 @@ test('darwin uninstall removes only the verified job and plist, keeps the logs a
 
 test('darwin uninstall with no plist is an idempotent no-op without Host, manager, or metadata IO', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
-  const brokenProfile: DaemonControlProfile = {
-    name: fx.profile.name,
-    dir: fx.profile.dir,
-    home: fx.profile.home,
-    installAnchor: fx.profile.installAnchor,
-    get packageRoot(): string { throw new Error('uninstall with no plist must not read packageRoot') },
-    get dshVersion(): string { throw new Error('uninstall with no plist must not read dshVersion') },
-  }
-  const run: LaunchctlRunner = async () => { throw new Error('uninstall with no plist must not query launchctl') }
-  const result = await runDaemonControl({ verb: 'uninstall' }, brokenProfile, darwinDepsOf(fx, {
-    launchctl: run,
-    readRecord: () => { throw new Error('uninstall with no plist must not read Host record') },
-    inspectProcess: () => { throw new Error('uninstall with no plist must not inspect Host process') },
-    authenticate: async () => { throw new Error('uninstall with no plist must not call authenticate') },
+  const liveRecord = darwinRecordOf(fx.scope)
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin no-plist uninstall' })
+  let recordReads = 0
+  let inspectCalls = 0
+  let authCalls = 0
+  let signals = 0
+  const launchctlCalls: string[][] = []
+  const result = await runDaemonControl({ verb: 'uninstall' }, meta.profile, darwinDepsOf(fx, {
+    launchctl: async args => { launchctlCalls.push([...args]); return { kind: 'exited', code: 0, stdout: '', stderr: '' } },
+    readRecord: () => { recordReads += 1; return liveRecord },
+    inspectProcess: () => { inspectCalls += 1; return 'alive' },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
+    kill: () => { signals += 1 },
   }))
   assertCode(result, 0)
+  assert.equal(signals, 0)
+  assert.deepEqual(launchctlCalls, [])
+  assert.equal(recordReads, 0)
+  assert.equal(inspectCalls, 0)
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.match(result.stdout, /^manager=unmanaged$/mu)
   assert.match(result.stdout, /^host=unknown$/mu)
   assert.match(result.stdout, /^unit=none$/mu)
@@ -2787,12 +2838,13 @@ test('darwin uninstall with no plist is an idempotent no-op without Host, manage
   assert.equal(result.stderr, '')
 })
 
-test('darwin stop signals the kernel-verified Host exactly once and waits for its identity to go', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin stop signals the kernel-verified Host exactly once without reading metadata and waits for its identity to go', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin independent stop' })
   let alive = true
   const signals: Array<[number, NodeJS.Signals]> = []
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+  const result = await runDaemonControl({ verb: 'stop' }, meta.profile, darwinDepsOf(fx, {
     readRecord: () => (alive ? record : undefined),
     inspectProcess: () => (alive ? 'alive' : 'dead'),
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
@@ -2802,6 +2854,8 @@ test('darwin stop signals the kernel-verified Host exactly once and waits for it
     now: () => 0,
   }))
   assertCode(result, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.deepEqual(signals, [[record.hostPid, 'SIGTERM']], 'exactly one SIGTERM to the verified Host')
   assert.match(result.stdout, /^host=stopped$/mu)
 })
@@ -3074,13 +3128,16 @@ test('restart refuses a broken current build before signalling or replacing the 
   assert.equal(ensured, 0, 'a failed strict preflight must not start a replacement')
 })
 
-test('stop with no live Host and no owned unit is an idempotent no-op', { skip: process.platform !== 'linux' }, async t => {
+test('stop with no live Host and no owned unit is an idempotent no-op without metadata IO', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName), { loadState: 'not-found' })
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'stopped stop' })
+  const result = await runDaemonControl({ verb: 'stop' }, meta.profile, depsOf(fx, { systemctl: systemctl.run }))
   assertCode(result, 0)
   assert.match(result.stdout, /^host=stopped$/mu)
   assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'nothing may be stopped')
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
 })
 
 test('stop uses the unit of an activating supervisor that owns the Host', { skip: process.platform !== 'linux' }, async t => {
@@ -3109,7 +3166,7 @@ test('stop uses the unit of an activating supervisor that owns the Host', { skip
   assert.equal(signals, 0, 'a unit-supervised Host is never PID-signalled')
 })
 
-test('stop signals an authenticated independent Host when its installed build entry is gone', { skip: process.platform !== 'linux' }, async t => {
+test('stop signals an authenticated independent Host when its installed build entry and metadata are unavailable', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const sourceStat = readFileSync('/proc/self/stat', 'utf8')
   const parsed = parseProcessStat(sourceStat)
@@ -3122,9 +3179,10 @@ test('stop signals an authenticated independent Host when its installed build en
   writeFileSync(statPath, sourceStat, { mode: 0o600 })
   unlinkSync(join(fx.profile.packageRoot, 'dist', 'local-host.mjs'))
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'independent broken-build stop' })
   let now = 0
   const signals: Array<[number, NodeJS.Signals]> = []
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+  const result = await runDaemonControl({ verb: 'stop' }, meta.profile, depsOf(fx, {
     readRecord: () => record,
     inspectProcess: recordValue => inspectHostProcess(recordValue, procRoot),
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
@@ -3485,9 +3543,10 @@ test('start reports a manager error for an installed unit without falling back t
   assert.equal(ensured, 0)
 })
 
-test('start with no installed unit never depends on the user manager', { skip: process.platform !== 'linux' }, async t => {
+test('start with no installed unit never depends on the user manager and avoids duplicate post-ensure auth', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   let ensured = 0
+  let authCalls = 0
   const calls: string[][] = []
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
     systemctl: async args => { calls.push([...args]); return exited(1, '', 'no manager') },
@@ -3498,10 +3557,11 @@ test('start with no installed unit never depends on the user manager', { skip: p
     },
     readRecord: () => ensured > 0 ? recordOf(fx.scope) : undefined,
     inspectProcess: () => 'alive',
-    authenticate: async record => ({ record, cookie: 'c', identity: record }),
+    authenticate: async record => { authCalls += 1; return { record, cookie: 'c', identity: record } },
   }))
   assertCode(result, 0)
   assert.equal(ensured, 1)
+  assert.equal(authCalls, 0, 'cold start must rely on ensure returned identity without extra /connect auth')
   assert.deepEqual(calls, [], 'no unit means NO manager access, even on a broken manager')
   assert.match(result.stdout, /^manager=process$/mu)
 })
@@ -3611,7 +3671,7 @@ test('managed restart executes an old-format owned unit byte-for-byte without pr
   assert.match(result.stderr, /may interrupt a running Session/u)
 })
 
-test('restart recovers a verified unit without authenticating the old Host', { skip: process.platform !== 'linux' }, async t => {
+test('restart recovers a verified unit without authenticating the old Host or extra post-ensure auth', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const oldRecord = recordOf(fx.scope)
@@ -3619,6 +3679,7 @@ test('restart recovers a verified unit without authenticating the old Host', { s
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: oldRecord.hostPid, startPid: newRecord.hostPid })
   let stopped = false
   let ensured = 0
+  let authCalls = 0
   const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
     systemctl: async args => {
       const outcome = await systemctl.run(args)
@@ -3627,8 +3688,9 @@ test('restart recovers a verified unit without authenticating the old Host', { s
     },
     readRecord: () => (stopped ? (ensured > 0 ? newRecord : undefined) : oldRecord),
     inspectProcess: recordValue => (recordValue?.instanceId === newRecord.instanceId ? 'alive' : stopped ? 'dead' : 'alive'),
-    authenticate: async () => {
-      throw new Error('restart on an owned active unit must not authenticate the old Host')
+    authenticate: async recordValue => {
+      authCalls += 1
+      return { record: recordValue, cookie: 'c', identity: recordValue }
     },
     ensureHost: async () => {
       ensured += 1
@@ -3640,6 +3702,7 @@ test('restart recovers a verified unit without authenticating the old Host', { s
   }))
   assertCode(result, 0)
   assert.equal(ensured, 1)
+  assert.equal(authCalls, 0, 'native restart must neither authenticate old Host nor repeat post-ensure auth')
   assert.equal(systemctl.calls.some(args => args.includes('stop')), true, 'the verified old unit must be stopped')
   assert.match(result.stdout, /^instance=33333333$/mu)
 })
@@ -3664,12 +3727,13 @@ test('restart refuses an unmatched live Host even when authentication failed', {
   assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'an unmatched unit is not stopped as the old Host')
 })
 
-test('restart starts a fresh authenticated instance after the old Host stopped', { skip: process.platform !== 'linux' }, async t => {
+test('restart starts a fresh authenticated instance after the old Host stopped with zero extra post-ensure HTTP auth', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const oldRecord = recordOf(fx.scope)
   const newRecord = recordOf(fx.scope, { instanceId: '22222222-2222-4222-8222-222222222222', hostPid: 5252 })
   let alive = true
   let ensured = 0
+  let postEnsureAuthCalls = 0
   const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
     // Before ensureHost runs the old registry is still the only candidate; after
     // the start it must resolve to the NEW instance.
@@ -3677,7 +3741,10 @@ test('restart starts a fresh authenticated instance after the old Host stopped',
     inspectProcess: recordValue => recordValue?.instanceId === oldRecord.instanceId
       ? (alive ? 'alive' : 'dead')
       : recordValue?.instanceId === newRecord.instanceId ? 'alive' : 'dead',
-    authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+    authenticate: async recordValue => {
+      if (ensured > 0) postEnsureAuthCalls += 1
+      return { record: recordValue, cookie: 'c', identity: recordValue }
+    },
     readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => oldRecord.hostStarttime,
     kill: () => { alive = false },
@@ -3687,6 +3754,7 @@ test('restart starts a fresh authenticated instance after the old Host stopped',
   }))
   assertCode(result, 0)
   assert.equal(ensured, 1)
+  assert.equal(postEnsureAuthCalls, 0, 'post-ensure verification must not repeat /connect HTTP auth')
   assert.match(result.stdout, /^instance=22222222$/mu)
 })
 
@@ -3955,15 +4023,22 @@ test('logs keeps fixed content on journal failure and treats an absent journal a
   assert.doesNotMatch(empty.stderr, /warning:/u)
 })
 
-test('logs reads scope host.log with a broken current build and no Host or manager discovery', async t => {
+test('logs reads scope host.log with a broken current build/metadata and zero Host or manager discovery', async t => {
   const fx = fixture(t)
+  const liveRecord = recordOf(fx.scope)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
-  const result = await runDaemonControl({ verb: 'logs', lines: 5 }, fx.profile, depsOf(fx, {
-    readRecord: () => { throw new Error('logs must not read a Host record') },
-    inspectProcess: () => { throw new Error('logs must not inspect a Host process') },
-    authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    ensureHost: async () => { throw new Error('logs must not start a Host') },
-    systemctl: async () => { throw new Error('logs must not query systemctl') },
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'logs' })
+  let recordReads = 0
+  let inspectCalls = 0
+  let authCalls = 0
+  let ensures = 0
+  const systemctlCalls: string[][] = []
+  const result = await runDaemonControl({ verb: 'logs', lines: 5 }, meta.profile, depsOf(fx, {
+    readRecord: () => { recordReads += 1; return liveRecord },
+    inspectProcess: () => { inspectCalls += 1; return 'alive' },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
+    ensureHost: async () => { ensures += 1; return { record: liveRecord, cookie: 'c', identity: liveRecord } },
+    systemctl: async args => { systemctlCalls.push([...args]); return exited(0) },
     journal: async () => undefined,
     hostLogTail: async (path) => {
       assert.equal(path, join(fx.scope.dir, 'host.log'))
@@ -3973,6 +4048,13 @@ test('logs reads scope host.log with a broken current build and no Host or manag
   assertCode(result, 0)
   assert.match(result.stdout, /independent line/u)
   assert.equal(existsSync(fx.scope.dir), false, 'logs must not create the scope')
+  assert.equal(recordReads, 0)
+  assert.equal(inspectCalls, 0)
+  assert.equal(authCalls, 0)
+  assert.equal(ensures, 0)
+  assert.deepEqual(systemctlCalls, [])
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
 })
 
 test('logs reports no available source without creating scope or probing a manager', async t => {
@@ -4311,7 +4393,7 @@ test('fresh install succeeds when only an unrelated payload is broken', { skip: 
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), true)
 })
 
-test('install reuses a verified old-format unit without observing the running Host', { skip: process.platform !== 'linux' }, async t => {
+test('install reuses a verified old-format unit without observing the running Host or reading metadata', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
@@ -4325,15 +4407,21 @@ test('install reuses a verified old-format unit without observing the running Ho
   const path = join(fx.unitDir, fx.unitName)
   writeFileSync(path, content, { mode: 0o600 })
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'linux install reuse' })
   const systemctl = unitSystemctl(path, { activeState: 'inactive', mainPid: 0 })
   let hostReads = 0
-  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
+  let authCalls = 0
+  const result = await runDaemonControl({ verb: 'install' }, meta.profile, depsOf(fx, {
     systemctl: systemctl.run,
     readRecord: () => { hostReads += 1; return recordOf(fx.scope) },
     inspectProcess: () => 'alive',
-    authenticate: async () => { throw new Error('Host authentication is irrelevant to install') },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
   }))
   assertCode(result, 0)
+  assert.equal(hostReads, 0)
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
   assert.equal(hostReads, 0, 'install never reads or authenticates the running Host')
   assert.equal(readFileSync(path, 'utf8'), content, 'retired metadata is ignored and the unit stays byte-preserved')
@@ -4387,26 +4475,28 @@ test('install refuses an unusable user manager instead of writing a unit', { ski
 
 test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and reports honest unknown Host facts', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
+  const liveRecord = recordOf(fx.scope)
   let signals = 0
+  let recordReads = 0
+  let inspectCalls = 0
+  let authCalls = 0
   const systemctlCalls: string[][] = []
-  const brokenProfile: DaemonControlProfile = {
-    name: fx.profile.name,
-    dir: fx.profile.dir,
-    home: fx.profile.home,
-    installAnchor: fx.profile.installAnchor,
-    get packageRoot(): string { throw new Error('no-unit uninstall must not read packageRoot') },
-    get dshVersion(): string { throw new Error('no-unit uninstall must not read dshVersion') },
-  }
-  const result = await runDaemonControl({ verb: 'uninstall' }, brokenProfile, depsOf(fx, {
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'no-unit uninstall' })
+  const result = await runDaemonControl({ verb: 'uninstall' }, meta.profile, depsOf(fx, {
     systemctl: async args => { systemctlCalls.push([...args]); return exited(0) },
-    readRecord: () => { throw new Error('no-unit uninstall must not read Host record') },
-    inspectProcess: () => { throw new Error('no-unit uninstall must not inspect Host process') },
-    authenticate: async () => { throw new Error('no-unit uninstall must not call authenticate') },
+    readRecord: () => { recordReads += 1; return liveRecord },
+    inspectProcess: () => { inspectCalls += 1; return 'alive' },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     kill: () => { signals += 1 },
   }))
   assertCode(result, 0)
   assert.equal(signals, 0, 'uninstall never kills an independent Host')
   assert.deepEqual(systemctlCalls, [], 'no unit means no manager call')
+  assert.equal(recordReads, 0)
+  assert.equal(inspectCalls, 0)
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(result.stderr, '', 'an idempotent uninstall must not claim an interrupted Session')
   assert.match(result.stdout, /^manager=unmanaged$/mu)
   assert.match(result.stdout, /^host=unknown$/mu)
@@ -4463,14 +4553,16 @@ test('uninstall stops and removes only the verified profile unit, then reloads',
   assert.equal(existsSync(join(fx.scope.dir, 'instance.json')), false)
 })
 
-test('uninstall removes a verified unit without Host authentication or a PID signal', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall removes a verified unit without Host authentication, metadata reads, or a PID signal', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: record.hostPid })
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'verified unit uninstall' })
   let stopped = false
   let signals = 0
-  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, {
+  let authCalls = 0
+  const result = await runDaemonControl({ verb: 'uninstall' }, meta.profile, depsOf(fx, {
     systemctl: async args => {
       const outcome = await systemctl.run(args)
       if (args.includes('stop')) stopped = true
@@ -4478,7 +4570,7 @@ test('uninstall removes a verified unit without Host authentication or a PID sig
     },
     readRecord: () => (stopped ? undefined : record),
     inspectProcess: () => (stopped ? 'dead' : 'alive'),
-    authenticate: async () => { throw new Error('uninstall on a verified active unit must not call authenticate') },
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     kill: () => { signals += 1 },
     sleep: async () => {},
     now: () => 0,
@@ -4488,6 +4580,9 @@ test('uninstall removes a verified unit without Host authentication or a PID sig
   assert.equal(systemctl.calls.some(args => args.includes('stop')), true)
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), true)
   assert.equal(signals, 0, 'uninstall never falls back to an unverified PID signal')
+  assert.equal(authCalls, 0, 'native uninstall must not call authenticate')
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(existsSync(join(fx.scope.dir, 'instance.json')), false, 'uninstall must not create registry state')
   assert.match(result.stdout, /^host=unknown$/mu)
   assert.match(result.stdout, /^manager=unmanaged$/mu)
@@ -5004,13 +5099,14 @@ test('uninstall reports a failed daemon-reload instead of claiming completion', 
 
 // ── native enablement ────────────────────────────────────────────────────────
 
-test('enable submits one native request and reports the actual enabled state without touching the Host', { skip: process.platform !== 'linux' }, async t => {
+test('enable submits one native request and reports the actual enabled state without touching the Host or metadata', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'disabled' })
   const record = recordOf(fx.scope)
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'enable' })
   let signals = 0
-  const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
+  const result = await runDaemonControl({ verb: 'enable' }, meta.profile, depsOf(fx, {
     systemctl: systemctl.run,
     lingerState: async () => 'yes',
     readRecord: () => record,
@@ -5027,16 +5123,19 @@ test('enable submits one native request and reports the actual enabled state wit
   assert.equal(systemctl.calls.filter(args => args.includes('enable')).length, 1, 'exactly one native enable')
   assert.equal(systemctl.calls.some(args => args.includes('start') || args.includes('stop')), false)
   assert.equal(signals, 0, 'enable never signals a Host')
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(existsSync(unit.path), true, 'enable never rewrites or removes the definition')
 })
 
-test('disable leaves a live Host running and reports the native disabled state', { skip: process.platform !== 'linux' }, async t => {
+test('disable leaves a live Host running and reports the native disabled state without reading metadata', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242, unitFileState: 'enabled' })
   const record = recordOf(fx.scope)
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'disable' })
   let signals = 0
-  const result = await runDaemonControl({ verb: 'disable' }, fx.profile, depsOf(fx, {
+  const result = await runDaemonControl({ verb: 'disable' }, meta.profile, depsOf(fx, {
     systemctl: systemctl.run,
     readRecord: () => record,
     inspectProcess: () => 'alive',
@@ -5047,6 +5146,8 @@ test('disable leaves a live Host running and reports the native disabled state',
   assert.match(result.stdout, /^unit-file-state=disabled$/mu)
   assert.equal(systemctl.calls.some(args => args.includes('stop') || args.includes('start')), false, 'disable is not a Host transition')
   assert.equal(signals, 0, 'disable never signals the live Host')
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 0)
   assert.equal(existsSync(unit.path), true)
 })
 
@@ -5274,240 +5375,41 @@ test('uninstall refuses to delete the definition when native disable fails', { s
 
 // ── DAC-3: verb-scoped metadata tolerance & preflight ────────────────────────
 
-function brokenMetadataProfile(
+function trackedBrokenMetadataProfile(
   fx: Fixture,
   options: { readonly allowDshVersion?: boolean; readonly label?: string } = {},
-): DaemonControlProfile {
+): {
+  readonly profile: DaemonControlProfile
+  readonly packageReads: () => number
+  readonly dshReads: () => number
+} {
   const label = options.label ?? 'operation'
+  let pkgCount = 0
+  let dshCount = 0
   return {
-    name: fx.profile.name,
-    dir: fx.profile.dir,
-    home: fx.profile.home,
-    installAnchor: fx.profile.installAnchor,
-    get packageRoot(): string {
-      throw new Error(`${label} must not read profile.packageRoot`)
-    },
-    get dshVersion(): string {
-      if (options.allowDshVersion === true) return fx.profile.dshVersion
-      throw new Error(`${label} must not read profile.dshVersion`)
-    },
-  }
-}
-
-test('non-start verbs tolerate broken packageRoot and dshVersion getters across stopped, independent, and installed native definitions', async t => {
-  await t.test('logs succeeds with broken packageRoot and dshVersion getters', async t => {
-    const fx = fixture(t)
-    mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
-    writeFileSync(join(fx.scope.dir, 'host.log'), 'hello dac3 logs\n', { mode: 0o600 })
-    const result = await runDaemonControl(
-      { verb: 'logs' },
-      brokenMetadataProfile(fx, { label: 'logs' }),
-      depsOf(fx, { journal: async () => undefined }),
-    )
-    assertCode(result, 0)
-    assert.match(result.stdout, /hello dac3 logs/u)
-  })
-
-  await t.test('status succeeds when stopped without reading packageRoot or dshVersion', async t => {
-    const fx = fixture(t)
-    const baseDeps = process.platform === 'darwin' ? darwinDepsOf(fx) : depsOf(fx)
-    const result = await runDaemonControl(
-      { verb: 'status' },
-      brokenMetadataProfile(fx, { label: 'stopped status' }),
-      baseDeps,
-    )
-    assertCode(result, 0)
-    assert.match(result.stdout, /^host=stopped$/mu)
-    assert.match(result.stdout, /^compatibility=none$/mu)
-  })
-
-  await t.test('stop when stopped succeeds without reading packageRoot or dshVersion', async t => {
-    const fx = fixture(t)
-    for (const deps of [depsOf(fx, { platform: 'win32' }), ...(process.platform === 'win32' ? [] : [process.platform === 'darwin' ? darwinDepsOf(fx) : depsOf(fx)])]) {
-      const result = await runDaemonControl(
-        { verb: 'stop' },
-        brokenMetadataProfile(fx, { label: 'stopped stop' }),
-        deps,
-      )
-      assertCode(result, 0)
-      assert.match(result.stdout, /^host=stopped$/mu)
-    }
-  })
-
-  await t.test('win32 install and uninstall do not touch packageRoot or dshVersion before native inspection fails closed', async t => {
-    const fx = fixture(t)
-    let packageReads = 0
-    let dshReads = 0
-    const tracked: DaemonControlProfile = {
+    profile: {
       name: fx.profile.name,
       dir: fx.profile.dir,
       home: fx.profile.home,
       installAnchor: fx.profile.installAnchor,
-      get packageRoot(): string { packageReads += 1; throw new Error('win32 must not read packageRoot') },
-      get dshVersion(): string { dshReads += 1; throw new Error('win32 inspect/uninstall must not read dshVersion before creation') },
-    }
-    await runDaemonControl({ verb: 'uninstall' }, tracked, depsOf(fx, { platform: 'win32' }))
-    await runDaemonControl({ verb: 'install', autostart: true }, tracked, depsOf(fx, { platform: 'win32' }))
-    assert.equal(packageReads, 0)
-    assert.equal(dshReads, 0)
-  })
-
-  await t.test('stop signals an authenticated independent live Host without reading packageRoot or dshVersion', { skip: process.platform === 'win32' }, async t => {
-    const fx = fixture(t)
-    let alive = true
-    const signals: number[] = []
-    if (process.platform === 'darwin') {
-      const record = darwinRecordOf(fx.scope)
-      const result = await runDaemonControl({ verb: 'stop' }, brokenMetadataProfile(fx, { label: 'independent stop' }), darwinDepsOf(fx, {
-        readRecord: () => (alive ? record : undefined),
-        inspectProcess: () => (alive ? 'alive' : 'dead'),
-        authenticate: async () => ({ record, cookie: 'c', identity: record }),
-        readKernel: () => (alive ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }),
-        kill: pid => { signals.push(pid); alive = false },
-        sleep: async () => {},
-        now: () => 0,
-      }))
-      assertCode(result, 0)
-      assert.deepEqual(signals, [record.hostPid])
-      assert.match(result.stdout, /^host=stopped$/mu)
-      return
-    }
-    const record = recordOf(fx.scope)
-    const result = await runDaemonControl({ verb: 'stop' }, brokenMetadataProfile(fx, { label: 'independent stop' }), depsOf(fx, {
-      readRecord: () => (alive ? record : undefined),
-      inspectProcess: () => (alive ? 'alive' : 'dead'),
-      authenticate: async () => ({ record, cookie: 'c', identity: record }),
-      readCmdline: () => `node\0${join(fx.profile.dir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')}\0`,
-      readStarttime: () => (alive ? record.hostStarttime : undefined),
-      kill: pid => { signals.push(pid); alive = false },
-      sleep: async () => {},
-      now: () => 0,
-    }))
-    assertCode(result, 0)
-    assert.deepEqual(signals, [record.hostPid])
-    assert.match(result.stdout, /^host=stopped$/mu)
-  })
-
-  if (process.platform === 'linux') {
-    await t.test('linux owned-unit stop, uninstall, existing install, enable and disable ignore broken packageRoot and dshVersion', async t => {
-      const fx = fixture(t)
-      const unit = writeOwnedUnit(fx)
-      const record = recordOf(fx.scope)
-      const broken = brokenMetadataProfile(fx, { label: 'linux unit admin' })
-      let active = true
-      const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: record.hostPid })
-      const run = async (args: readonly string[]): Promise<SystemctlResult> => {
-        if (args.includes('stop')) active = false
-        if (args.includes('show')) {
-          return exited(0, [
-            'LoadState=loaded',
-            `ActiveState=${active ? 'active' : 'inactive'}`,
-            `FragmentPath=${unit.path}`,
-            'DropInPaths=',
-            `MainPID=${active ? String(record.hostPid) : '0'}`,
-            'UnitFileState=disabled',
-            '',
-          ].join('\n'))
-        }
-        return await systemctl.run(args)
-      }
-
-      const installRes = await runDaemonControl({ verb: 'install' }, broken, depsOf(fx, { systemctl: run }))
-      assertCode(installRes, 0)
-      assert.equal(installRes.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
-
-      const enableRes = await runDaemonControl({ verb: 'enable' }, broken, depsOf(fx, {
-        systemctl: unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'disabled' }).run,
-        lingerState: async () => 'yes',
-      }))
-      assertCode(enableRes, 0)
-
-      const disableRes = await runDaemonControl({ verb: 'disable' }, broken, depsOf(fx, {
-        systemctl: unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'enabled' }).run,
-      }))
-      assertCode(disableRes, 0)
-
-      const stopRes = await runDaemonControl({ verb: 'stop' }, broken, depsOf(fx, {
-        systemctl: run,
-        readRecord: () => (active ? record : undefined),
-        inspectProcess: () => (active ? 'alive' : 'dead'),
-        readKernel: pid => (active ? linuxKernel(pid) : { kind: 'gone' }),
-        sleep: async () => {},
-        now: () => 0,
-      }))
-      assertCode(stopRes, 0)
-      assert.match(stopRes.stdout, /^host=stopped$/mu)
-
-      active = true
-      const uninstallRes = await runDaemonControl({ verb: 'uninstall' }, broken, depsOf(fx, {
-        systemctl: run,
-        readRecord: () => (active ? record : undefined),
-        inspectProcess: () => (active ? 'alive' : 'dead'),
-        readKernel: pid => (active ? linuxKernel(pid) : { kind: 'gone' }),
-        sleep: async () => {},
-        now: () => 0,
-      }))
-      assertCode(uninstallRes, 0)
-      assert.equal(existsSync(unit.path), false)
-      assert.match(uninstallRes.stdout, /^host=unknown$/mu)
-      assert.match(uninstallRes.stdout, /^manager=unmanaged$/mu)
-      assert.match(uninstallRes.stdout, /^unit=none$/mu)
-      assert.match(uninstallRes.stdout, /^unit-state=not-found$/mu)
-      assert.match(uninstallRes.stdout, /^unit-file-state=not-found$/mu)
-      assert.match(uninstallRes.stdout, /^compatibility=unknown$/mu)
-      assert.doesNotMatch(uninstallRes.stdout, /^(?:pid|instance|acp)=/mu)
-    })
+      get packageRoot(): string {
+        pkgCount += 1
+        throw new Error(`${label} must not read profile.packageRoot`)
+      },
+      get dshVersion(): string {
+        dshCount += 1
+        if (options.allowDshVersion === true) return fx.profile.dshVersion
+        throw new Error(`${label} must not read profile.dshVersion`)
+      },
+    },
+    packageReads: () => pkgCount,
+    dshReads: () => dshCount,
   }
-
-  if (process.platform === 'darwin') {
-    await t.test('darwin owned-plist install reuse, stop and uninstall ignore broken packageRoot and dshVersion', async t => {
-      const fx = fixture(t)
-      writeOwnedLaunchd(fx)
-      const record = darwinRecordOf(fx.scope)
-      const broken = brokenMetadataProfile(fx, { label: 'darwin plist admin' })
-      let alive = true
-      const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid, onBootout: () => { alive = false } })
-
-      const installRes = await runDaemonControl({ verb: 'install' }, broken, darwinDepsOf(fx, { launchctl: launchctl.run }))
-      assertCode(installRes, 0)
-
-      const stopRes = await runDaemonControl({ verb: 'stop' }, broken, darwinDepsOf(fx, {
-        launchctl: launchctl.run,
-        readRecord: () => (alive ? record : undefined),
-        inspectProcess: () => (alive ? 'alive' : 'dead'),
-        readKernel: pid => (alive && pid === record.hostPid ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }),
-        sleep: async () => {},
-        now: () => 0,
-      }))
-      assertCode(stopRes, 0)
-      assert.match(stopRes.stdout, /^host=stopped$/mu)
-
-      const plist = writeOwnedLaunchd(fx)
-      alive = true
-      const uninstallLc = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid, onBootout: () => { alive = false } })
-      const uninstallRes = await runDaemonControl({ verb: 'uninstall' }, broken, darwinDepsOf(fx, {
-        launchctl: uninstallLc.run,
-        readRecord: () => (alive ? record : undefined),
-        inspectProcess: () => (alive ? 'alive' : 'dead'),
-        readKernel: pid => (alive && pid === record.hostPid ? { kind: 'alive', identity: record.hostKernelIdentity } : { kind: 'gone' }),
-        sleep: async () => {},
-        now: () => 0,
-      }))
-      assertCode(uninstallRes, 0)
-      assert.equal(existsSync(plist.path), false)
-      assert.match(uninstallRes.stdout, /^host=unknown$/mu)
-      assert.match(uninstallRes.stdout, /^manager=unmanaged$/mu)
-      assert.match(uninstallRes.stdout, /^unit=none$/mu)
-      assert.match(uninstallRes.stdout, /^unit-state=not-found$/mu)
-      assert.match(uninstallRes.stdout, /^compatibility=unknown$/mu)
-      assert.doesNotMatch(uninstallRes.stdout, /^(?:pid|instance|acp)=/mu)
-    })
-  }
-})
+}
 
 test('owned native unit/plist cold start and restart succeed even when caller packageRoot is broken and dist/local-host.mjs is absent', { skip: process.platform === 'win32' }, async t => {
   const fx = fixture(t)
-  const brokenPkg = brokenMetadataProfile(fx, { allowDshVersion: true, label: 'native start/restart' })
+  const meta = trackedBrokenMetadataProfile(fx, { allowDshVersion: true, label: 'native start/restart' })
 
   if (process.platform === 'darwin') {
     writeOwnedLaunchd(fx)
@@ -5515,14 +5417,15 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
     const second = darwinRecordOf(fx.scope, { instanceId: '55555555-5555-4555-8555-555555555555', hostPid: 6565 })
     let current: LocalInstanceRecord | undefined
     let oldAlive = false
+    let authCalls = 0
     const launchctl = fakeLaunchd(fx, { loaded: false, onBootout: () => { oldAlive = false } })
     unlinkSync(join(fx.profile.packageRoot, 'dist', 'local-host.mjs'))
 
-    const startRes = await runDaemonControl({ verb: 'start' }, brokenPkg, darwinDepsOf(fx, {
+    const startRes = await runDaemonControl({ verb: 'start' }, meta.profile, darwinDepsOf(fx, {
       launchctl: launchctl.run,
       readRecord: () => current,
       inspectProcess: r => (current !== undefined && r.instanceId === current.instanceId ? 'alive' : 'dead'),
-      authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
+      authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
       ensureHost: async options => {
         assert.equal(options.requiredNativeTarget?.kind, 'launchd')
         await launchctl.run(['bootstrap', `gui/${String(UID)}`, launchdPlistPathOf(fx)])
@@ -5537,11 +5440,11 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
     assert.match(startRes.stdout, /^manager=launchd$/mu)
     assert.match(startRes.stdout, /^host=ready$/mu)
 
-    const restartRes = await runDaemonControl({ verb: 'restart' }, brokenPkg, darwinDepsOf(fx, {
+    const restartRes = await runDaemonControl({ verb: 'restart' }, meta.profile, darwinDepsOf(fx, {
       launchctl: launchctl.run,
       readRecord: () => current,
       inspectProcess: r => (r.instanceId === first.instanceId ? (oldAlive ? 'alive' : 'dead') : (current?.instanceId === r.instanceId ? 'alive' : 'dead')),
-      authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
+      authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
       readKernel: pid => {
         if (pid === first.hostPid) return oldAlive ? { kind: 'alive', identity: first.hostKernelIdentity } : { kind: 'gone' }
         return { kind: 'alive', identity: second.hostKernelIdentity }
@@ -5558,6 +5461,8 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
       now: () => 0,
     }))
     assertCode(restartRes, 0)
+    assert.equal(authCalls, 0)
+    assert.equal(meta.packageReads(), 0)
     assert.match(restartRes.stdout, /^manager=launchd$/mu)
     assert.match(restartRes.stdout, /^instance=55555555$/mu)
     return
@@ -5571,6 +5476,7 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
   let current: LocalInstanceRecord | undefined
   let oldAlive = false
   let activePid = first.hostPid
+  let authCalls = 0
   const run = async (args: readonly string[]): Promise<SystemctlResult> => {
     if (args.includes('stop')) {
       oldAlive = false
@@ -5590,11 +5496,11 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
     return await systemctl.run(args)
   }
 
-  const startRes = await runDaemonControl({ verb: 'start' }, brokenPkg, depsOf(fx, {
+  const startRes = await runDaemonControl({ verb: 'start' }, meta.profile, depsOf(fx, {
     systemctl: run,
     readRecord: () => current,
     inspectProcess: r => (current !== undefined && r.instanceId === current.instanceId ? 'alive' : 'dead'),
-    authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     ensureHost: async options => {
       assert.equal(options.requiredNativeTarget?.kind, 'systemd')
       activePid = first.hostPid
@@ -5606,11 +5512,11 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
   assertCode(startRes, 0)
   assert.match(startRes.stdout, /^manager=systemd$/mu)
 
-  const restartRes = await runDaemonControl({ verb: 'restart' }, brokenPkg, depsOf(fx, {
+  const restartRes = await runDaemonControl({ verb: 'restart' }, meta.profile, depsOf(fx, {
     systemctl: run,
     readRecord: () => current,
     inspectProcess: r => (r.instanceId === first.instanceId ? (oldAlive ? 'alive' : 'dead') : (current?.instanceId === r.instanceId ? 'alive' : 'dead')),
-    authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
+    authenticate: async r => { authCalls += 1; return { record: r, cookie: 'c', identity: r } },
     readKernel: pid => {
       if (pid === first.hostPid) return oldAlive ? linuxKernel(first.hostPid) : { kind: 'gone' }
       return linuxKernel(second.hostPid)
@@ -5625,6 +5531,8 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
     now: () => 0,
   }))
   assertCode(restartRes, 0)
+  assert.equal(authCalls, 0)
+  assert.equal(meta.packageReads(), 0)
   assert.match(restartRes.stdout, /^manager=systemd$/mu)
   assert.match(restartRes.stdout, /^instance=55555555$/mu)
 })
@@ -5633,6 +5541,9 @@ test('detached restart fails before stopping the live Host or creating scope whe
   const fx = fixture(t)
   unlinkSync(join(fx.profile.packageRoot, 'dist', 'local-host.mjs'))
   assert.equal(existsSync(join(fx.profile.packageRoot, 'dist', 'index.mjs')), true)
+  // Prove remaining dist payload is still hashable without local-host.mjs:
+  // only entry preflight catches this defect before stopping the live Host.
+  assert.notEqual(materializeBuild(fx.scope, fx.profile.packageRoot).buildId, '')
   const record = process.platform === 'darwin' ? darwinRecordOf(fx.scope) : recordOf(fx.scope)
   let signals = 0
   let ensured = 0
@@ -5652,16 +5563,93 @@ test('detached restart fails before stopping the live Host or creating scope whe
   assert.equal(existsSync(fx.scope.dir), false, 'failed detached preflight must not create scope dir')
 })
 
+test('post-ensure and post-stop re-observe native definitions created after initial preflight', { skip: process.platform === 'win32' }, async t => {
+  await t.test('cold start reports native manager when an owned definition is installed and activated during ensure', async t => {
+    const fx = fixture(t)
+    if (process.platform === 'darwin') {
+      const record = darwinRecordOf(fx.scope)
+      let current: LocalInstanceRecord | undefined
+      const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid })
+      const startRes = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx, {
+        launchctl: launchctl.run,
+        readRecord: () => current,
+        inspectProcess: () => (current === undefined ? 'dead' : 'alive'),
+        ensureHost: async () => {
+          writeOwnedLaunchd(fx)
+          current = record
+          return { record, cookie: 'c', identity: record }
+        },
+      }))
+      assertCode(startRes, 0)
+      assert.match(startRes.stdout, /^manager=launchd$/mu)
+      assert.match(startRes.stdout, new RegExp(`^unit=${buildLaunchdLabel(fx.scope.scopeId)}$`, 'mu'))
+      return
+    }
+    const record = recordOf(fx.scope)
+    let current: LocalInstanceRecord | undefined
+    const unitPath = join(fx.unitDir, fx.unitName)
+    const systemctl = unitSystemctl(unitPath, { activeState: 'active', mainPid: record.hostPid })
+    const startRes = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readRecord: () => current,
+      inspectProcess: () => (current === undefined ? 'dead' : 'alive'),
+      ensureHost: async () => {
+        writeOwnedUnit(fx)
+        current = record
+        return { record, cookie: 'c', identity: record }
+      },
+    }))
+    assertCode(startRes, 0)
+    assert.match(startRes.stdout, /^manager=systemd$/mu)
+    assert.match(startRes.stdout, new RegExp(`^unit=${fx.unitName}$`, 'mu'))
+  })
+
+  await t.test('stop refuses to report stopped when an active native definition appears during stop confirmation', async t => {
+    const fx = fixture(t)
+    let unitWritten = false
+    if (process.platform === 'darwin') {
+      const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 5252 })
+      const stopRes = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+        launchctl: launchctl.run,
+        readRecord: () => {
+          if (!unitWritten) {
+            unitWritten = true
+            writeOwnedLaunchd(fx)
+          }
+          return undefined
+        },
+      }))
+      assertCode(stopRes, 5, /TRANSITION_UNCERTAIN/u)
+      assert.doesNotMatch(stopRes.stdout, /^host=stopped$/mu)
+      return
+    }
+    const unitPath = join(fx.unitDir, fx.unitName)
+    const systemctl = unitSystemctl(unitPath, { activeState: 'active', mainPid: 5252 })
+    const stopRes = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readRecord: () => {
+        if (!unitWritten) {
+          unitWritten = true
+          writeOwnedUnit(fx)
+        }
+        return undefined
+      },
+    }))
+    assertCode(stopRes, 5, /TRANSITION_UNCERTAIN/u)
+    assert.doesNotMatch(stopRes.stdout, /^host=stopped$/mu)
+  })
+})
+
 test('status reports host=unknown and compatibility=unknown while preserving provable manager and identity when live Host encounters unreadable dshVersion', async t => {
   const fx = fixture(t)
   const record = process.platform === 'darwin' ? darwinRecordOf(fx.scope) : recordOf(fx.scope)
-  const brokenVersion = brokenMetadataProfile(fx, { label: 'live status' })
+  const meta = trackedBrokenMetadataProfile(fx, { label: 'live status' })
   let acpCalls = 0
   const baseDeps = process.platform === 'darwin'
     ? darwinDepsOf(fx, { observeAcpStatus: async () => { acpCalls += 1; return { state: 'enabled' } } })
     : depsOf(fx, { observeAcpStatus: async () => { acpCalls += 1; return { state: 'enabled' } } })
 
-  const result = await runDaemonControl({ verb: 'status' }, brokenVersion, {
+  const result = await runDaemonControl({ verb: 'status' }, meta.profile, {
     ...baseDeps,
     readRecord: () => record,
     inspectProcess: () => 'alive',
@@ -5675,6 +5663,8 @@ test('status reports host=unknown and compatibility=unknown while preserving pro
   assert.match(result.stdout, new RegExp(`^instance=${record.instanceId.slice(0, 8)}$`, 'mu'))
   assert.match(result.stdout, /^acp=unavailable$/mu)
   assert.equal(acpCalls, 0, 'host=unknown must not observe ACP')
+  assert.equal(meta.packageReads(), 0)
+  assert.equal(meta.dshReads(), 1)
 })
 
 // ── output contract ─────────────────────────────────────────────────────────

@@ -82,13 +82,15 @@ edits take effect. `compatibility` describes the
 authenticated Host's required local wire/runtime compatibility, not equality with
 the installed package bytes: `ready` reports `compatible`, `incompatible` reports
 `incompatible`, `stopped`/`starting` report `compatibility=none`, and
-`unresponsive`/`unknown` report `unknown`. Non-start verbs (`logs`, `stop`,
+`unresponsive`/`unknown` report `unknown`. Non-start daemon verbs (`logs`, `stop`,
 `uninstall`, existing-definition `install` reuse, `enable`/`disable`, and
-stopped `status`) and the headless Web/ACP controls do not require current
+stopped `status`) do not require current
 package resolution or unused runtime version metadata when inspecting or
 managing an already-running or stopped target (live `status` reports
 `host=unknown`/`compatibility=unknown` nonzero if `dshVersion` is unavailable,
-while keeping provable `manager`/`pid`/`instance` identity). A fresh
+while keeping provable `manager`/`pid`/`instance` identity); headless Web/ACP
+controls retain their original business assembly and compatibility admission
+while also not materializing the current build. A fresh
 definition validates only the actual Node/entry/official anchor and stable-entry
 mapping; unrelated `dist` files and retired build metadata are not admission
 requirements. An independent detached `start`/`restart` retains the strict
