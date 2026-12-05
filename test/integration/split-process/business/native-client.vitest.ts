@@ -9806,6 +9806,7 @@ async function submitTuiPrompt(
 
 async function exitTuiForTest(tui: SplitProcessClient, label: string): Promise<void> {
   await tui.press('Ctrl+U')
+  await tui.press('Escape')
   await sleep(25)
   try {
     await tui.exitGracefully()
