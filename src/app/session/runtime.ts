@@ -2687,6 +2687,13 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
         if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
 
+        // The verification token is minted BEFORE the real Host resolution so
+        // a real Workspace removal that lands DURING the await is observed by
+        // the owner; the late commit below keeps its original position and
+        // confirms nothing early.
+        const verifyToken = workspaceIntent.intent.kind === 'host-path'
+          ? intentOwner().beginPathVerification()
+          : undefined
         let workspace: ResolvedWorkspaceSelection
         try {
           workspace = await deps.lifecycle.resolveWorkspace(workspaceIntent.intent, controller.signal, workspaceNewCapture)
@@ -2703,6 +2710,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           }
           const message = safeErrorMessage(error)
           intentOwner().rejectCreateResolution(workspaceIntent, message)
+          if (verifyToken !== undefined) intentOwner().rejectPathVerification(verifyToken, message)
           deps.surface.reportFirstSessionCreateFailure(message)
           return {
             kind: 'refused',
@@ -2713,56 +2721,65 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           }
         }
 
-        const afterResolveReason = supersededReasonOf()
-        if (afterResolveReason !== undefined) return { kind: 'superseded', reason: afterResolveReason }
-        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-        if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
-
-        const launched = await deps.surface.launchComposition()
-        const afterLaunchReason = supersededReasonOf()
-        if (afterLaunchReason !== undefined) return { kind: 'superseded', reason: afterLaunchReason }
-        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-        if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
-        if (launched.failure !== undefined) deps.surface.setResumeFailure(launched.failure)
-
-        await deps.surface.awaitPendingDefaultWrite(controller.signal)
-        const afterDefaultReason = supersededReasonOf()
-        if (afterDefaultReason !== undefined) return { kind: 'superseded', reason: afterDefaultReason }
-        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-        if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
-
-        if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
-          const reason = supersededReasonOf()
-          if (reason !== undefined) return { kind: 'superseded', reason }
+        let launched: Awaited<ReturnType<SessionRuntimeSurface['launchComposition']>>
+        try {
+          const afterResolveReason = supersededReasonOf()
+          if (afterResolveReason !== undefined) return { kind: 'superseded', reason: afterResolveReason }
           if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-          intentOwner().resetToLaunchCwd()
-          const message = 'The verified local workspace changed before the first session — choose a Host workspace'
-          const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
-          deps.surface.reportFirstSessionCreateFailure(message)
-          return {
-            kind: 'refused',
-            message,
-            error,
-            recoverableWorkspace: true,
-            joinedByInput: activationRecord.joinedByInput,
+          if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+
+          launched = await deps.surface.launchComposition()
+          const afterLaunchReason = supersededReasonOf()
+          if (afterLaunchReason !== undefined) return { kind: 'superseded', reason: afterLaunchReason }
+          if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+          if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+          if (launched.failure !== undefined) deps.surface.setResumeFailure(launched.failure)
+
+          await deps.surface.awaitPendingDefaultWrite(controller.signal)
+          const afterDefaultReason = supersededReasonOf()
+          if (afterDefaultReason !== undefined) return { kind: 'superseded', reason: afterDefaultReason }
+          if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+          if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+
+          if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
+            const reason = supersededReasonOf()
+            if (reason !== undefined) return { kind: 'superseded', reason }
+            if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+            intentOwner().resetToLaunchCwd()
+            const message = 'The verified local workspace changed before the first session — choose a Host workspace'
+            const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
+            deps.surface.reportFirstSessionCreateFailure(message)
+            return {
+              kind: 'refused',
+              message,
+              error,
+              recoverableWorkspace: true,
+              joinedByInput: activationRecord.joinedByInput,
+            }
           }
-        }
-        const beforeCreateReason = supersededReasonOf()
-        if (beforeCreateReason !== undefined) return { kind: 'superseded', reason: beforeCreateReason }
-        if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-        if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
-        // R2-F4: normal AUTO launch skips the separate preflight and resolves
-        // directly here. Once both Host resolution and local AUTO evidence
-        // succeed while still current, commit that verified Workspace into the
-        // next-intent owner so a subsequent roster/create refusal preserves the
-        // confirmed Workspace for one standing-catalog recovery without another
-        // resolve RPC.
-        if (workspaceIntent.intent.kind === 'host-path') {
-          const verifyToken = intentOwner().beginPathVerification()
-          const confirmed = intentOwner().commitVerifiedPath(verifyToken, workspace.workspaceId, workspace.path)
-          if (confirmed === undefined) return { kind: 'superseded', reason: 'workspace-changed' }
-          workspaceIntent = confirmed
-          activationRecord.targetRevision = confirmed.revision
+          const beforeCreateReason = supersededReasonOf()
+          if (beforeCreateReason !== undefined) return { kind: 'superseded', reason: beforeCreateReason }
+          if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+          if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+          // R2-F4: normal AUTO launch skips the separate preflight and resolves
+          // directly here. Once both Host resolution and local AUTO evidence
+          // succeed while still current, commit that verified Workspace into the
+          // next-intent owner so a subsequent roster/create refusal preserves the
+          // confirmed Workspace for one standing-catalog recovery without another
+          // resolve RPC.
+          if (verifyToken !== undefined) {
+            const confirmed = intentOwner().commitVerifiedPath(verifyToken, workspace.workspaceId, workspace.path)
+            if (confirmed === undefined) return { kind: 'superseded', reason: 'workspace-changed' }
+            workspaceIntent = confirmed
+            activationRecord.targetRevision = confirmed.revision
+          }
+        } finally {
+          // A superseded/abandoned attempt that never reached its commit must
+          // not leave a live verification behind; a committed (or replaced)
+          // token is already stale and nothing happens.
+          if (verifyToken !== undefined && verifyToken.isCurrent()) {
+            intentOwner().rejectPathVerification(verifyToken, 'Workspace selection changed before the first session')
+          }
         }
 
         let outcome: TransitionOutcome<SessionHandle>

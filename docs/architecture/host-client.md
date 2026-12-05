@@ -1879,6 +1879,23 @@ workspace/question/approval store and keeps no cross-session cache.
   later admission. A dispatched reply is classified against the generation
   captured before dispatch: an old-carrier success or refusal is
   `indeterminate`, never a current-page authorization or a definite refusal.
+- **Registered Workspace mutation.** Rename, remove and reorder of a registered
+  Workspace go through the official `workspace-controller` (Direct calls the
+  mounted in-process service; Remote calls the generated `workspace` namespace)
+  over the same mutation port. The Controller owns trim, the blank check, the
+  same-name refusal, the exact id/anchor checks and the durable write; the
+  Client reports only that operation's outcome and never retries. `delete`
+  removes the registration only: the directory, its Session logs and the
+  registry-global archive/pin sets stay, and the official stream reports it as
+  a `remove` frame only to a Client that received that Workspace. The
+  Client-root observation delivers each accepted frame to its subscribers;
+  **a missing id in a same-generation `replace`/`order`, an unknown view or a
+  lost carrier is never a deletion.** A proved delete ACK and a real `remove`
+  frame each revoke the exact next-create selection through the one
+  `WorkspaceNextIntentOwner` (independently of any open Browser); after a
+  carrier loss only a selection the root had PROVEN present may be revoked by a
+  later complete baseline that no longer lists the same id/revision — it
+  claims the create authority is gone, never that the directory was deleted.
 - **Direct parity.** Direct reads the exact live Agent status and the official
   `workspaceRegistry` it already owns; it fabricates no cross-Session pending
   fact (`attention: 'unknown'`) because it owns no Gateway forwarded-event truth

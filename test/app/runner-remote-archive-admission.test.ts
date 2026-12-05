@@ -325,12 +325,15 @@ test('an archived fact accepted after the open cut is reconciled once the postur
   // preset write; it flips ONLY while the post-publication posture owner is
   // subscribing (the owner is already mounted, the subscription is not yet
   // installed). No archive frame is published, so only the immediate
-  // reconciliation after install can react.
+  // reconciliation after install can react. Earlier root subscribers (the
+  // SB-5 next-create removal consumer, bound before the first preflight) see
+  // the fact still current.
   let state: 'current' | 'archived' | 'unknown' = 'current'
   let flippedAtSubscribe = false
   const observation = {
     ...(archiveObservation(() => state) as Record<string, unknown>),
     subscribe: () => {
+      if (selects.length === 0) return () => {}
       flippedAtSubscribe = true
       state = 'archived'
       return () => {}

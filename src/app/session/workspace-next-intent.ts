@@ -43,6 +43,16 @@ export interface WorkspaceNextIntentSnapshot {
   readonly error?: string
 }
 
+/** The narrow typed operation capture of ONE in-flight Host path
+ *  verification. `isCurrent()` follows the verification's OWN generation and
+ *  the owner's lifetime; it deliberately does not depend on the create
+ *  revision, because a removed confirmed Workspace revokes the CREATE
+ *  authority without cancelling an independent verification of another path. */
+export interface WorkspacePathVerificationToken {
+  readonly intent: WorkspaceSelectionIntent
+  isCurrent(): boolean
+}
+
 export interface WorkspaceNextIntentOwner {
   /** The current Host-resolvable proposal, or `undefined` when unselected.
    *  EVERY caller must refuse the Host request on `undefined`. */
@@ -59,14 +69,28 @@ export interface WorkspaceNextIntentOwner {
   subscribe(listener: (snapshot: WorkspaceNextIntentSnapshot) => void): () => void
   setResolvedWorkspace(workspaceId: string, displayPath?: string): void
   proposeHostPath(path: string, provenance?: WorkspaceNextIntentProvenance): WorkspaceNextIntentCapture
-  beginPathVerification(path?: string): WorkspaceNextIntentCapture
+  beginPathVerification(path?: string): WorkspacePathVerificationToken
+  /** Commit the Host-issued id of a CURRENT verification. Returns the new
+   *  confirmed capture, or `undefined` when the token was superseded or the
+   *  resolved id was really removed in the meantime (that result never
+   *  becomes a create authority). */
   commitVerifiedPath(
-    capture: WorkspaceNextIntentCapture,
+    token: WorkspacePathVerificationToken,
     workspaceId: string,
     canonicalPath: string,
   ): WorkspaceNextIntentCapture | undefined
+  /** Terminate the CURRENT verification with its real failure. A superseded
+   *  token is inert; a verification of another path leaves the confirmed
+   *  target and only exposes the reason. */
+  rejectPathVerification(token: WorkspacePathVerificationToken, message: string): void
   rejectCreateResolution(capture: WorkspaceNextIntentCapture, message: string): void
-  rejectPathVerification(capture: WorkspaceNextIntentCapture, message: string): void
+  /** An authoritative committed removal of the registered Workspace `id`.
+   *  When `id` is the confirmed create target, its authority is revoked and
+   *  the owner becomes truly `unselected` (never the launch-cwd proposal). An
+   *  in-flight verification of ANOTHER path keeps running; a verification whose
+   *  id is still unknown records the removal so its late result cannot revive
+   *  the deleted registration. Any other id changes nothing. */
+  revokeRemovedWorkspace(id: string): void
   resetToLaunchCwd(): void
   consumeAfterCommittedCreate(capture: WorkspaceNextIntentCapture): void
   dispose(): void
@@ -89,6 +113,11 @@ export function createWorkspaceNextIntentOwner(
   let pathGeneration = 0
   let verificationPath: string | undefined
   let verificationProvenance: WorkspaceNextIntentProvenance | undefined
+  /** Committed removals observed while a verification's Host-issued id is
+   *  still unknown. It lives only inside that ONE operation: its terminal
+   *  path releases it, so a late result can never revive a deleted
+   *  registration and no cross-operation tombstone exists. */
+  let removedDuringVerification: Set<string> | undefined
   let status: WorkspaceNextIntentStatus = intent === undefined ? 'unselected' : 'proposed'
   let provenance: WorkspaceNextIntentProvenance | undefined = intent === undefined ? undefined : initialProvenance
   let displayPath: string | undefined = launchCwd
@@ -132,6 +161,7 @@ export function createWorkspaceNextIntentOwner(
     pathGeneration += 1
     verificationPath = undefined
     verificationProvenance = undefined
+    removedDuringVerification = undefined
     intent = { kind: 'workspace-id', workspaceId: id }
     revision += 1
     status = 'confirmed'
@@ -148,6 +178,7 @@ export function createWorkspaceNextIntentOwner(
     pathGeneration += 1
     verificationPath = undefined
     verificationProvenance = undefined
+    removedDuringVerification = undefined
     intent = undefined
     revision += 1
     status = 'unselected'
@@ -168,6 +199,7 @@ export function createWorkspaceNextIntentOwner(
     pathGeneration += 1
     verificationPath = undefined
     verificationProvenance = undefined
+    removedDuringVerification = undefined
     intent = { kind: 'host-path', path: launchCwd }
     revision += 1
     status = 'proposed'
@@ -176,6 +208,16 @@ export function createWorkspaceNextIntentOwner(
     workspaceId = undefined
     error = undefined
     notify()
+  }
+
+  /** Terminate the CURRENT verification and release its operation-local
+   *  facts. The previous failure reason stays visible; the owner no longer
+   *  has a live verification of that path. */
+  const endVerification = (): void => {
+    pathGeneration += 1
+    verificationPath = undefined
+    verificationProvenance = undefined
+    removedDuringVerification = undefined
   }
 
   return {
@@ -194,6 +236,7 @@ export function createWorkspaceNextIntentOwner(
       pathGeneration += 1
       verificationPath = undefined
       verificationProvenance = undefined
+      removedDuringVerification = undefined
       intent = { kind: 'host-path', path }
       revision += 1
       status = 'proposed'
@@ -210,7 +253,6 @@ export function createWorkspaceNextIntentOwner(
       if (disposed) throw new Error('workspace next-intent owner is disposed')
       pathGeneration += 1
       const generation = pathGeneration
-      const capturedRevision = revision
       // Verifying the CURRENT proposal keeps its provenance (the auto preflight
       // must not turn a one-shot adoption into a user choice); verifying a NEW
       // path is an explicit user decision.
@@ -218,18 +260,31 @@ export function createWorkspaceNextIntentOwner(
       if (candidate === undefined) throw new Error('there is no Host path to verify')
       verificationProvenance = path === undefined ? (provenance ?? 'manual') : 'manual'
       verificationPath = candidate
+      // A NEW verification is a new operation: a removal recorded for the
+      // previous one belongs to that operation only.
+      removedDuringVerification = new Set()
       displayPath = candidate
       status = 'verifying'
       error = undefined
       notify()
       return {
         intent: { kind: 'host-path', path: candidate },
-        revision: capturedRevision,
-        isCurrent: () => !disposed && revision === capturedRevision && pathGeneration === generation,
+        isCurrent: () => !disposed && pathGeneration === generation,
       }
     },
     commitVerifiedPath(token, id, canonicalPath) {
-      if (!token.isCurrent() || disposed || token.revision !== revision) return undefined
+      if (!token.isCurrent() || disposed) return undefined
+      // The registration was really removed while this verification was in
+      // flight: the real Host operation stands, but its result never becomes
+      // a next-create authority. The failure is visible like any refused
+      // verification; a surviving unregistered proposal is not touched.
+      if (removedDuringVerification?.has(id) === true) {
+        endVerification()
+        status = 'rejected'
+        error = `Workspace "${id}" was removed while it was being verified`
+        notify()
+        return undefined
+      }
       setWorkspace(id, canonicalPath, verificationProvenance ?? 'manual')
       return capture()
     },
@@ -240,10 +295,30 @@ export function createWorkspaceNextIntentOwner(
       notify()
     },
     rejectPathVerification(token, message) {
-      if (!token.isCurrent() || disposed || token.revision !== revision) return
+      if (!token.isCurrent() || disposed) return
       status = 'rejected'
       displayPath = verificationPath
       error = message
+      notify()
+      endVerification()
+    },
+    revokeRemovedWorkspace(id) {
+      if (disposed) return
+      // A verification whose id is still unknown records the real removal so
+      // its late Host reply cannot revive the deleted registration.
+      removedDuringVerification?.add(id)
+      if (intent?.kind !== 'workspace-id' || intent.workspaceId !== id) return
+      // Only the CREATE authority is revoked. An independent verification of
+      // another path (C) is a different authority: its generation, path and
+      // provenance stay untouched so its still-current token can settle.
+      intent = undefined
+      revision += 1
+      status = verificationPath === undefined ? 'unselected' : 'verifying'
+      provenance = undefined
+      displayPath = verificationPath
+      workspaceId = undefined
+      error = undefined
+      if (verificationPath === undefined) removedDuringVerification = undefined
       notify()
     },
     resetToLaunchCwd() {
@@ -275,6 +350,7 @@ export function createWorkspaceNextIntentOwner(
       pathGeneration += 1
       verificationPath = undefined
       verificationProvenance = undefined
+      removedDuringVerification = undefined
       notify()
       listeners.clear()
     },

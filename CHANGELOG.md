@@ -11,6 +11,7 @@
 
 - **Session Browser 选中重命名**：在 Session Browser 的 Actions 中选择 Rename，可直接编辑已绘制 Session 的标题并保存。当前 Session 复用既有写入路径；Direct 冷 Session 会提示先显式 Open，不会隐式打开；归档、迁移、格式未知或已失效的目标不会被写入。保存失败不会自动重试，结果未知时明确提示。
 - **Session Browser 选中 Fork**：在 Session Browser 的 Actions 中选择 Fork，可从选中 Session 的最近完成前缀创建一个新的独立 Session，并在原列表反馈其完整 Session ID。当前 Session、草稿、工作队列和 Workspace 选择意图保持不变，新 Session 不会自动打开，仍需显式 Open。Direct 与 Daemon 模式均适用；已归档、迁移中或已失效的目标不会创建。
+- **Session Browser Workspace 管理**：在 Session Browser 中选中已注册的 Workspace 文件夹并按 F3，可重命名、上移/下移或移除该 Workspace 注册。重命名只改标题；移动按 Host 真实顺序逐格进行（Current/Next 置顶显示不被视为 Host 顺序）；移除只删除注册，不删除目录、文件或 Session，也不会停止正在运行的任务。若移除的是下次新建 Session 的目标 Workspace，该选择会自动清除为未选择。
 
 ### 安全
 

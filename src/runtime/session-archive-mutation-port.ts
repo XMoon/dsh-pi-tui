@@ -78,6 +78,23 @@ export type SessionPinMutationResult =
   | { readonly kind: 'refused'; readonly code: string; readonly message: string }
   | { readonly kind: 'indeterminate'; readonly message: string }
 
+/** The terminal answer of one registered-Workspace rename/remove/move
+ *  (SB-5). `moved` carries the official complete order the ACK returned. */
+export type WorkspaceMutationResult =
+  | { readonly kind: 'renamed'; readonly workspaceId: string; readonly title: string }
+  | { readonly kind: 'removed'; readonly workspaceId: string }
+  | { readonly kind: 'moved'; readonly workspaceIds: readonly string[] }
+  | { readonly kind: 'refused'; readonly code: string; readonly message: string }
+  | { readonly kind: 'indeterminate'; readonly message: string }
+
+/** One registered-Workspace target of a rename/move/remove gesture. */
+export interface WorkspaceMutationTarget {
+  readonly workspaceId: string
+  /** The Client-root observation revision the painted Folder was admitted
+   *  under; a newer accepted view makes the gesture stale (zero dispatch). */
+  readonly viewRevision: number
+}
+
 /** Caller choices for one archive write. */
 export interface SessionArchiveOptions {
   /**
@@ -108,4 +125,13 @@ export interface SessionArchiveMutationPort {
    *  official no-write `unpinned` ACK; unpinning never requires the Session to
    *  still exist. */
   unpin(sessionId: string): Promise<SessionPinMutationResult>
+  /** Rename one registered Workspace through the official Controller (which
+   *  owns trim, the blank check and the same-name refusal). */
+  renameWorkspace(workspaceId: string, title: string): Promise<WorkspaceMutationResult>
+  /** Remove one registered Workspace. Only the registration goes: the
+   *  directory, its Session logs and the archive/pin sets are untouched. */
+  removeWorkspace(workspaceId: string): Promise<WorkspaceMutationResult>
+  /** Move one registered Workspace before `beforeWorkspaceId` in the official
+   *  registry order; an omitted anchor appends. */
+  moveWorkspace(workspaceId: string, beforeWorkspaceId?: string): Promise<WorkspaceMutationResult>
 }
