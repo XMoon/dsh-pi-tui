@@ -3279,7 +3279,7 @@ test('restart of an incompatible independent Host refuses to start when the old 
     now: () => now,
   }))
   assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
-  assert.match(result.stderr, /Host restart may already be committed/u)
+  assert.match(result.stderr, /Host stop may already be committed/u)
   assert.equal(ensured, 0)
 })
 
