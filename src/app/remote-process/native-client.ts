@@ -4584,10 +4584,35 @@ function createNativeInteractionReceivers(
   let pending = 0
   const owned: Array<() => void> = []
   const changed = (): void => { if (!disposed) state.notifyStatus() }
-  const liveQuestionCalls = new Set<string>()
+
+  interface LiveQuestionRecord {
+    readonly sessionId: string
+    readonly binding: object
+    readonly callId: string
+    generation: Generation
+  }
+
+  interface LiveInvocation {
+    readonly sessionId: string
+    readonly session: unknown
+    readonly binding: object
+    readonly official: AbortSignal
+    readonly questionRecord: LiveQuestionRecord | undefined
+    captured: Generation
+  }
+
+  const liveQuestionRecords = new Set<LiveQuestionRecord>()
   const currentBindingHandle = (sessionId: string, binding: object): OwnedNativeSession | undefined =>
     [...(state.handlesBySession.get(sessionId) ?? [])]
       .find(handle => !handle.isClosed && handle.bindingIdentity() === binding && handle.isCurrentBinding())
+
+  const hasLiveQuestion = (sessionId: string, binding: object, callId: string, generation: Generation): boolean =>
+    [...liveQuestionRecords].some(record =>
+      record.sessionId === sessionId
+      && record.binding === binding
+      && record.callId === callId
+      && record.generation !== undefined
+      && Object.is(record.generation, generation))
 
   const continuedFencesValid = (reservation: NativeContinuedDeliveryReservation): boolean => {
     if (disposed || state.closed || reservation.controller.signal.aborted
@@ -4640,7 +4665,8 @@ function createNativeInteractionReceivers(
         state.diag.error('native-client: continued Question projection was unusable', { error: safeErrorMessage(error) })
       },
       onOffer: (reservation, callId, questions) => {
-        if (liveQuestionCalls.has(callId) || !continuedFencesValid(reservation)) return false
+        if (hasLiveQuestion(reservation.sessionId, reservation.binding, callId, reservation.generation)
+          || !continuedFencesValid(reservation)) return false
         // Own the one operation before notify. deliverContinued re-proves the
         // fences before the external callback, so reentrant close cannot start it.
         const operation = Promise.resolve()
@@ -4662,92 +4688,232 @@ function createNativeInteractionReceivers(
     owned.push(() => continued?.dispose())
   }
 
-  const waitForHandle = async (
-    sessionId: string,
-    session: unknown,
-    signal: AbortSignal | undefined,
-    captured: Generation,
-  ): Promise<OwnedNativeSession> => {
-    const find = (): OwnedNativeSession | undefined => [...(state.handlesBySession.get(sessionId) ?? [])]
-      .find(handle => handle.isCurrentBinding() && handle.matchesSession(session))
-    const current = find()
-    if (current !== undefined && Object.is(captured, currentGeneration(state))) return current
-    return await new Promise<OwnedNativeSession>((resolve, reject) => {
-      let settled = false
-      let offGeneration: (() => void) | undefined
-      const cleanup = (): void => {
-        state.handleListeners.delete(check)
-        offGeneration?.()
-        signal?.removeEventListener('abort', abort)
-      }
-      const settle = (handle: OwnedNativeSession | undefined): void => {
-        if (settled) return
-        if (state.closed || disposed) {
-          settled = true
-          cleanup()
-          reject(nativeError('NATIVE_INTERACTION_CLOSED', 'the Native Client closed before the interaction could be attributed'))
-        } else if (handle !== undefined && Object.is(captured, currentGeneration(state))) {
-          settled = true
-          cleanup()
-          resolve(handle)
-        } else if (!Object.is(captured, currentGeneration(state))) {
-          settled = true
-          cleanup()
-          reject(nativeError('NATIVE_INTERACTION_GENERATION_STALE', 'the interaction generation was replaced'))
-        }
-      }
-      const abort = (): void => {
-        if (settled) return
-        settled = true
-        cleanup()
-        reject(signal?.reason ?? new Error('native-client: interaction aborted'))
-      }
-      const check = (): void => settle(find())
-      state.handleListeners.add(check)
-      offGeneration = state.generation.subscribe(check)
-      if (signal?.aborted) abort()
-      else signal?.addEventListener('abort', abort, { once: true })
-      check()
+  const officialAbort = (signal: AbortSignal): unknown =>
+    signal.reason ?? new Error('native-client: the official interaction delivery ended')
+
+  const awaitOfficialAbort = (signal: AbortSignal): Promise<never> => {
+    if (signal.aborted) return Promise.reject(officialAbort(signal))
+    return new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(officialAbort(signal)), { once: true })
     })
+  }
+
+  const findHandle = (invocation: LiveInvocation): OwnedNativeSession | undefined =>
+    [...(state.handlesBySession.get(invocation.sessionId) ?? [])]
+      .find(handle => !handle.isClosed && handle.matchesSession(invocation.session) && handle.isCurrentBinding())
+
+  /**
+   * The first authenticated generation is the one admission owner. Before it
+   * is published, wait for one real generation notification and capture it
+   * exactly once; never treat undefined as a wildcard. Once first admission is
+   * known, any replacement or root loss is a permanent local invalidation for
+   * this invocation, so only its official signal may end it.
+   */
+  const admissionOf = (invocation: LiveInvocation): 'admitted' | 'pending' | 'permanent' => {
+    if (disposed || state.closed || state.lifetime.signal.aborted) return 'permanent'
+    if (state.sessions.binding(invocation.sessionId as SessionId) !== invocation.binding) return 'permanent'
+    const initial = state.initialGeneration
+    const current = currentGeneration(state)
+    if (invocation.captured === undefined) {
+      if (initial !== undefined) {
+        if (current === undefined) return 'pending'
+        if (!Object.is(initial, current)) return 'permanent'
+        invocation.captured = initial
+      } else if (current !== undefined) {
+        invocation.captured = current
+      }
+    }
+    if (initial === undefined) return 'pending'
+    if (invocation.captured === undefined) return 'pending'
+    if (!Object.is(invocation.captured, initial)) return 'permanent'
+    if (!Object.is(invocation.captured, current)) return 'permanent'
+    if (invocation.questionRecord !== undefined) invocation.questionRecord.generation = invocation.captured
+    return 'admitted'
+  }
+
+  const waitForWake = async (invocation: LiveInvocation): Promise<void> => {
+    let resolveWake!: () => void
+    let settled = false
+    let offGeneration: (() => void) | undefined
+    const cleanup = (): void => {
+      state.handleListeners.delete(wake)
+      offGeneration?.()
+      state.lifetime.signal.removeEventListener('abort', wake)
+      invocation.official.removeEventListener('abort', wake)
+    }
+    const wake = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolveWake()
+    }
+    const waiting = new Promise<void>(resolve => { resolveWake = resolve })
+    state.handleListeners.add(wake)
+    offGeneration = state.generation.subscribe(wake)
+    if (settled) {
+      offGeneration()
+      offGeneration = undefined
+    }
+    state.lifetime.signal.addEventListener('abort', wake, { once: true })
+    invocation.official.addEventListener('abort', wake, { once: true })
+    // The caller checked before registration; registration itself cannot run
+    // user code, but a synchronous generation subscription may have fired.
+    if (invocation.official.aborted || state.closed || disposed || state.lifetime.signal.aborted) wake()
+    await waiting
+  }
+
+  type AttemptOutcome =
+    | { readonly kind: 'result'; readonly value: unknown }
+    | { readonly kind: 'error'; readonly error: unknown }
+    | { readonly kind: 'retry' }
+    | { readonly kind: 'permanent' }
+
+  const attemptClass = (invocation: LiveInvocation, handle: OwnedNativeSession): 'current' | 'retry' | 'permanent' => {
+    if (invocation.official.aborted) throw officialAbort(invocation.official)
+    const admission = admissionOf(invocation)
+    if (admission === 'permanent') return 'permanent'
+    if (admission === 'pending') return 'permanent'
+    if (handle.isClosed || !handle.isCurrentBinding() || handle.lifetimeSignal().aborted) return 'retry'
+    return 'current'
+  }
+
+  const runAttempt = async (
+    invocation: LiveInvocation,
+    handle: OwnedNativeSession,
+    invoke: (signal: AbortSignal) => Promise<unknown>,
+    convert: (value: unknown) => unknown,
+  ): Promise<AttemptOutcome> => {
+    const attempt = new AbortController()
+    const callbackSignal = AbortSignal.any([
+      invocation.official,
+      handle.lifetimeSignal(),
+      state.lifetime.signal,
+      attempt.signal,
+    ])
+    let offGeneration: (() => void) | undefined
+    const check = (): void => {
+      if (attempt.signal.aborted) return
+      if (invocation.official.aborted || disposed || state.closed || state.lifetime.signal.aborted
+        || handle.isClosed || !handle.isCurrentBinding() || handle.lifetimeSignal().aborted
+        || admissionOf(invocation) === 'permanent') {
+        attempt.abort(new Error('native-client: interaction attempt is no longer eligible'))
+      }
+    }
+    state.handleListeners.add(check)
+    offGeneration = state.generation.subscribe(check)
+    state.lifetime.signal.addEventListener('abort', check, { once: true })
+    invocation.official.addEventListener('abort', check, { once: true })
+    handle.lifetimeSignal().addEventListener('abort', check, { once: true })
+    try {
+      check()
+      if (invocation.official.aborted) throw officialAbort(invocation.official)
+      const className = attemptClass(invocation, handle)
+      if (className === 'permanent') return { kind: 'permanent' }
+      if (className === 'retry') return { kind: 'retry' }
+      // Invoke synchronously after the final fence: no microtask gap may let
+      // a queued close enter the consumer with an already-aborted attempt.
+      const callback = (() => {
+        try { return Promise.resolve(invoke(callbackSignal)) } catch (error) { return Promise.reject(error) }
+      })()
+      const value = await abortable(callback, callbackSignal)
+      const post = attemptClass(invocation, handle)
+      if (post === 'permanent') return { kind: 'permanent' }
+      if (post === 'retry') return { kind: 'retry' }
+      const converted = convert(value)
+      const final = attemptClass(invocation, handle)
+      if (final === 'permanent') return { kind: 'permanent' }
+      if (final === 'retry') return { kind: 'retry' }
+      return { kind: 'result', value: converted }
+    } catch (error) {
+      if (invocation.official.aborted) throw officialAbort(invocation.official)
+      const classified = attemptClass(invocation, handle)
+      if (classified === 'permanent') return { kind: 'permanent' }
+      if (classified === 'retry') return { kind: 'retry' }
+      return { kind: 'error', error }
+    } finally {
+      // A successful/genuine-error attempt is not a revoke. Do not synthesize
+      // an abort here: the public callback signal's abort listeners are live
+      // consumer code, and the official invocation is still current.
+      state.handleListeners.delete(check)
+      offGeneration?.()
+      state.lifetime.signal.removeEventListener('abort', check)
+      invocation.official.removeEventListener('abort', check)
+      handle.lifetimeSignal().removeEventListener('abort', check)
+    }
+  }
+
+  const serveLive = async <T>(
+    invocation: LiveInvocation,
+    invoke: (signal: AbortSignal) => Promise<unknown>,
+    convert: (value: unknown) => T,
+  ): Promise<T> => {
+    for (;;) {
+      if (invocation.official.aborted) throw officialAbort(invocation.official)
+      const admission = admissionOf(invocation)
+      if (admission === 'permanent') return await awaitOfficialAbort(invocation.official)
+      if (admission === 'pending') {
+        await waitForWake(invocation)
+        continue
+      }
+      const handle = findHandle(invocation)
+      if (handle === undefined) {
+        await waitForWake(invocation)
+        continue
+      }
+      const outcome = await runAttempt(invocation, handle, invoke, convert)
+      if (outcome.kind === 'result' || outcome.kind === 'error') {
+        // The invocation owner's final synchronous publication fence. The
+        // attempt cleanup has completed; only a still-current exact handle may
+        // publish either outcome. Success and genuine current error share this
+        // classification; only official abort/permanent invalidation defers.
+        const publication = attemptClass(invocation, handle)
+        if (publication === 'permanent') return await awaitOfficialAbort(invocation.official)
+        if (publication === 'retry') continue
+        if (outcome.kind === 'error') throw outcome.error
+        return outcome.value as T
+      }
+      if (outcome.kind === 'permanent') return await awaitOfficialAbort(invocation.official)
+    }
   }
 
   owned.push(state.remote.$on('user-questions/request', async function (this: Context, request, next) {
     const sessionId = state.sessions.scopeOf(this)
+    if (sessionId === undefined || options.onQuestion === undefined) return await next()
+    const session = state.sessions.sessionOf(this)
+    const binding = state.sessions.binding(sessionId as SessionId)
+    if (session === undefined || binding === undefined || binding.session !== session) return await next()
+    const official = request.signal
+    if (official === undefined) throw new Error('native-client: official Question delivery signal is missing')
     const planIntent = Array.isArray(request.questions)
       ? request.questions.find(question => question.intent?.kind === 'plan-review')?.intent
       : undefined
     const planCallId = planIntent?.kind === 'plan-review' ? planIntent.callId : undefined
     const callId = request.wait?.callId ?? planCallId
-    if (sessionId === undefined || typeof callId !== 'string' || options.onQuestion === undefined) {
-      return await next()
+    const keyed = typeof callId === 'string'
+    const record: LiveQuestionRecord | undefined = keyed
+      ? { sessionId, binding, callId, generation: undefined }
+      : undefined
+    if (record !== undefined) liveQuestionRecords.add(record)
+    const invocation: LiveInvocation = {
+      sessionId,
+      session,
+      binding,
+      official,
+      questionRecord: record,
+      captured: currentGeneration(state),
     }
-    const captured = currentGeneration(state)
-    const session = state.sessions.sessionOf(this)
-    if (session === undefined) return await next()
-    liveQuestionCalls.add(callId)
     pending += 1
     changed()
     try {
-      const handle = await waitForHandle(sessionId, session, request.signal, captured)
-      const lifetime = request.signal === undefined ? handle.lifetimeSignal() : AbortSignal.any([request.signal, handle.lifetimeSignal()])
-      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))) {
-        throw nativeError('NATIVE_INTERACTION_STALE', 'the interaction answer is no longer current')
-      }
-      const answer = await abortable(options.onQuestion({
+      return await serveLive(invocation, signal => options.onQuestion!({
         sessionId,
-        callId,
+        ...(keyed ? { callId } : {}),
         timed: request.wait?.timed === true,
         questions: questionItemsOf(request.questions),
-        signal: lifetime,
-      }), lifetime)
-      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))) {
-        throw nativeError('NATIVE_INTERACTION_STALE', 'the interaction answer is no longer current')
-      }
-      return { answers: officialQuestionAnswers(answer) }
+        signal,
+      }), value => ({ answers: officialQuestionAnswers(value as NativeQuestionAnswer) }))
     } finally {
-      liveQuestionCalls.delete(callId)
+      if (record !== undefined) liveQuestionRecords.delete(record)
       pending -= 1
       changed()
       continued?.reconcile()
@@ -4756,38 +4922,38 @@ function createNativeInteractionReceivers(
 
   owned.push(state.remote.$on('approval/request', async function (this: Context, request, next) {
     const sessionId = state.sessions.scopeOf(this)
-    const callId = request.callId
-    if (sessionId === undefined || typeof callId !== 'string' || options.onApproval === undefined) {
-      return await next()
-    }
-    const captured = currentGeneration(state)
+    if (sessionId === undefined || options.onApproval === undefined) return await next()
     const session = state.sessions.sessionOf(this)
-    if (session === undefined) return await next()
+    const binding = state.sessions.binding(sessionId as SessionId)
+    if (session === undefined || binding === undefined || binding.session !== session) return await next()
+    const official = request.signal
+    if (official === undefined) throw new Error('native-client: official Approval delivery signal is missing')
+    const callId = request.callId
+    const keyed = typeof callId === 'string'
+    const invocation: LiveInvocation = {
+      sessionId,
+      session,
+      binding,
+      official,
+      questionRecord: undefined,
+      captured: currentGeneration(state),
+    }
     pending += 1
     changed()
     try {
-      const handle = await waitForHandle(sessionId, session, request.signal, captured)
-      const lifetime = request.signal === undefined ? handle.lifetimeSignal() : AbortSignal.any([request.signal, handle.lifetimeSignal()])
-      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))) {
-        throw nativeError('NATIVE_INTERACTION_STALE', 'the approval answer is no longer current')
-      }
-      const outcome = await abortable(options.onApproval({
+      return await serveLive(invocation, signal => options.onApproval!({
         sessionId,
-        callId,
+        ...(keyed ? { callId } : {}),
         toolName: request.toolName,
         ...request.reason === undefined ? {} : { reason: request.reason },
         ...request.displayReason === undefined ? {} : { displayReason: request.displayReason },
-        signal: lifetime,
-      }), lifetime)
-      if (disposed || state.closed || !handle.isCurrentBinding() || lifetime.aborted
-        || !Object.is(captured, currentGeneration(state))) {
-        throw nativeError('NATIVE_INTERACTION_STALE', 'the approval answer is no longer current')
-      }
-      if (outcome !== 'allowed-once' && outcome !== 'rejected' && outcome !== 'cancelled' && outcome !== 'unavailable') {
-        throw new TypeError('approval answer: invalid outcome')
-      }
-      return outcome
+        signal,
+      }), value => {
+        if (value !== 'allowed-once' && value !== 'rejected' && value !== 'cancelled' && value !== 'unavailable') {
+          throw new TypeError('approval answer: invalid outcome')
+        }
+        return value
+      })
     } finally {
       pending -= 1
       changed()
@@ -4800,6 +4966,7 @@ function createNativeInteractionReceivers(
       if (disposed) return
       disposed = true
       for (const off of owned.splice(0)) off()
+      state.notifyHandles()
       changed()
     },
   }
@@ -5037,6 +5204,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     if (!isInitialGenerationCurrent(activeState)) {
       throw nativeError('NATIVE_GENERATION_STALE', 'the first authenticated Connection generation was replaced before the Native Client was published')
     }
+    activeState.notifyHandles()
     const client: NativeClient = {
       status,
       subscribeStatus: listener => {

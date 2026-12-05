@@ -536,8 +536,13 @@ observation stream without stopping the Job.
 Question requests use the official `question/detail/header/options/multiSelect/
 intent` fields and answers use `selected` plus optional `custom`. Approval
 callbacks return one of `allowed-once`, `rejected`, `cancelled` or `unavailable`.
-Pending requests retain the native `callId`; close/abort/generation rollover
-revokes late delivery.
+Live requests carry the official callId when present; blocking requests without
+a callId remain answerable through their original invocation. Closing a Session
+handle withdraws that handle's local callback attempt, not the Host decision;
+an eligible handle for the same Session binding and generation may receive the
+still-pending invocation. The callback signal revokes that local delivery; root
+close, generation loss or official settlement prevents a late answer. Continued
+answers still require their official keyed continued state.
 
 ## Official semantics and limits
 

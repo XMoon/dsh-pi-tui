@@ -6094,6 +6094,33 @@ async function handleStartHost(message) {
     if (message.extraEnv !== undefined) {
       throw new Error('START_HOST: a process scene does not accept arbitrary extra environment')
     }
+    if (message.keylessApproval !== undefined && message.keylessApproval !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST keylessApproval may only be true when set')
+    }
+    if (message.keylessApproval === true && scenario !== 'approval-allow') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST keylessApproval requires the approval-allow workload')
+    }
+    if (message.officialKeyedQuestion !== undefined && message.officialKeyedQuestion !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST officialKeyedQuestion may only be true when set')
+    }
+    if (message.officialKeyedQuestion === true && scenario !== 'question') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST officialKeyedQuestion requires the question workload')
+    }
+    if (message.officialKeyedQuestion === true && message.timedQuestion === true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST officialKeyedQuestion and timedQuestion are separate variants')
+    }
+    if (message.sharedQuestionKey !== undefined && message.sharedQuestionKey !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST sharedQuestionKey may only be true when set')
+    }
+    if (message.sharedQuestionKey === true && scenario !== 'question') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST sharedQuestionKey requires the question workload')
+    }
+    if (message.interactionChildFork !== undefined && message.interactionChildFork !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST interactionChildFork may only be true when set')
+    }
+    if (message.interactionChildFork === true && scenario !== 'child') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST interactionChildFork requires the child workload')
+    }
     if (message.extensionFixtures !== undefined && message.extensionFixtures !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST extensionFixtures may only be true when set')
     }
@@ -6613,6 +6640,22 @@ async function handleStartHost(message) {
       if (message.holdChild === true) {
         childReleasePath = join(workloadRoot, 'child.release')
         env.C1_HOLD_CHILD = childReleasePath
+      }
+      if (message.keylessApproval === true) {
+        env.C1_INTERACTION_KEYLESS_APPROVAL = '1'
+      }
+      if (message.officialKeyedQuestion === true) {
+        env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.timedPatchPath
+      }
+      if (message.sharedQuestionKey === true) {
+        env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.timedPatchPath
+        env.C1_SHARED_QUESTION_CALL_ID = 'interaction-shared-question-key'
+      }
+      if (message.interactionChildFork === true) {
+        lifecycleControlPath = join(workloadRoot, 'lifecycle-control')
+        mkdirSync(lifecycleControlPath, { recursive: true, mode: 0o700 })
+        env.C1_LIFECYCLE_CONTROL = lifecycleControlPath
+        env.C1_INTERACTION_CHILD = '1'
       }
       if (message.questionEligibility === true) {
         eligibilityBarrierPath = join(workloadRoot, 'non-answering-peer.barrier')
