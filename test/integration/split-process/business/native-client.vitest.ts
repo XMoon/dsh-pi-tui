@@ -9963,7 +9963,11 @@ test('preserves pending interactions across native root startup and replacement'
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'question-settled' && event.sessionId === firstSessionId,
       'startup Host settlement')
-    expect(wireResults.some(result => result.outcome === 'result'), 'the startup Native result observer has a positive result').toBe(true)
+    const startupWire = wireResults.find(result => result.outcome === 'result')
+    expect(startupWire?.eventId, 'the startup Native result belongs to the held waterfall event').toBe(pendingFrame.value.eventId)
+    const readyFrame = defined(await waitFor('startup $events ready frame', () => mux!.rows().find(row =>
+      row.value?.type === 'ready'), value => value !== undefined), 'startup $events ready frame')
+    expect(startupWire?.clientId, 'the startup Native result belongs to the ready client').toBe(readyFrame.value.clientId)
     await waitFor('startup pending zero', () => ok(firstClient!.status(), 'startup status').pendingInteractions, pending => pending === 0)
     await waitForTuiTextGone(tui, '[1] Proceed', 'startup peer question modal closed')
     await exitTuiForTest(tui, 'g2 startup peer')
@@ -10170,6 +10174,78 @@ test('preserves pending interactions across native root startup and replacement'
       } finally {
         await activeHandle?.close().catch(() => undefined)
         await activeClient?.close().catch(() => undefined)
+      }
+    }
+
+    // Real live carrier termination: a held Native callback loses its exact
+    // transport. The old root expires; the Host remains pending; an independent
+    // fresh root answers the SAME callId on the same Session.
+    {
+      const carrierLabel = 'g2-pending-carrier-loss'
+      tui = await scene.startClient({ label: carrierLabel, ...clientDirectories(scene, carrierLabel) })
+      const carrierSessionId = await openTuiSession(scene, tui, 'g2 carrier-loss')
+      await submitTuiPrompt(scene, tui, carrierSessionId,
+        'interaction carrier-loss acp-question-blocking', 'g2 carrier-loss prompt')
+      const carrierQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-request' && event.sessionId === carrierSessionId,
+        'g2 carrier-loss Host question-request')
+      const carrierCallId = String(carrierQuestion.callId)
+      await waitForTuiText(tui, '[1] Proceed', 'g2 carrier-loss Question painted')
+      let carrierClient: NativeClient | undefined
+      const carrierRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+      const carrierGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+      carrierClient = await attach(scene, host, { onQuestion: async request => {
+        carrierRequests.push(request)
+        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        carrierGates.push(gate)
+        return await gate.promise
+      } })
+      let carrierHandle: NativeSession | undefined
+      try {
+        carrierHandle = ok(await carrierClient.openSession(carrierSessionId), 'carrier-loss exact Session handle')
+        const carrierCallback = defined(await waitFor('carrier-loss Native callback', () => carrierRequests[0],
+          value => value !== undefined), 'carrier-loss Native callback')
+        const follow = defined(await waitFor('carrier-loss $events follow', () => mux!.opens().filter(open =>
+          open.endpoint === '$events').at(-1), value => value !== undefined), 'carrier-loss $events follow')
+        mux!.terminate(follow.socket)
+        await waitFor('carrier-loss callback aborted', () => carrierCallback.signal?.aborted, aborted => aborted === true, 30_000)
+        expect(carrierHandle.snapshot().kind, 'the terminated carrier expires the old handle').not.toBe('ok')
+        expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+          event.kind === 'question-settled' && event.sessionId === carrierSessionId), 'the carrier loss must leave the Host pending').toBe(false)
+        expect(wireResults.filter(result => result.outcome === 'rejected'), 'the carrier loss produced no Native rejected result').toHaveLength(0)
+        await carrierClient.close()
+        carrierClient = undefined
+
+        const freshRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
+        const freshGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
+        const fresh = await attach(scene, host, { onQuestion: async request => {
+          freshRequests.push(request)
+          const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+          freshGates.push(gate)
+          return await withAbort(gate.promise, request.signal)
+        } })
+        let freshHandle: NativeSession | undefined
+        try {
+          freshHandle = ok(await fresh.openSession(carrierSessionId), 'carrier-loss fresh exact Session handle')
+          const freshCallback = defined(await waitFor('carrier-loss fresh callback', () => freshRequests[0],
+            value => value !== undefined), 'carrier-loss fresh callback')
+          expect(freshCallback.callId).toBe(carrierCallId)
+          freshGates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
+          await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+            event => event.kind === 'question-settled' && event.sessionId === carrierSessionId,
+            'carrier-loss fresh Host settlement')
+          await waitFor('carrier-loss pending zero', () => ok(fresh.status(), 'carrier-loss fresh status').pendingInteractions,
+            pending => pending === 0)
+          await waitForTuiTextGone(tui, '[1] Proceed', 'carrier-loss question modal closed')
+          await exitTuiForTest(tui, 'g2 carrier-loss peer')
+          tui = undefined
+        } finally {
+          await freshHandle?.close()
+          await fresh.close()
+        }
+      } finally {
+        await carrierHandle?.close().catch(() => undefined)
+        await carrierClient?.close().catch(() => undefined)
       }
     }
 
