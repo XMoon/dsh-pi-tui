@@ -107,6 +107,11 @@ function harness(options: {
   readonly initialDraft?: string
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
+  /** SB-5: the registered-Folder verbs behind the same-lease Folder Actions. */
+  readonly onRenameWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onRenameWorkspace']
+  readonly onMoveWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onMoveWorkspace']
+  readonly onRemoveWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onRemoveWorkspace']
+  readonly workspaceMoveAnchor?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['workspaceMoveAnchor']
   readonly isCurrent?: () => boolean
 } = {}): Harness {
   const columns = options.columns ?? 100
@@ -151,6 +156,10 @@ function harness(options: {
     ...(options.onForkSession === undefined ? {} : { onForkSession: options.onForkSession }),
     ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
     ...(options.onSetArchiveFilter === undefined ? {} : { onSetArchiveFilter: options.onSetArchiveFilter }),
+    ...(options.onRenameWorkspace === undefined ? {} : { onRenameWorkspace: options.onRenameWorkspace }),
+    ...(options.onMoveWorkspace === undefined ? {} : { onMoveWorkspace: options.onMoveWorkspace }),
+    ...(options.onRemoveWorkspace === undefined ? {} : { onRemoveWorkspace: options.onRemoveWorkspace }),
+    ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
     onClose: () => { state.closes += 1 },
     initialMode: options.initialMode ?? 'browse',
     initialBrowseScope: options.initialBrowseScope ?? 'all',
@@ -8675,5 +8684,316 @@ test('a selected Fork does not clear the retained main composer draft', async ()
   await h.paint()
   assert.ok(!h.view().includes('Session Actions'), 'the Browser closed to the main surface')
   assert.ok(h.view().includes(draft), 'the main composer draft survived the selected Fork')
+  h.dispose()
+})
+
+// ── SB-5: registered-Workspace Actions / rename / Remove / repeat move ──────
+
+/** Three official Folders in raw Host order; the shared owner's real anchor
+ *  rule is reproduced here only as the harness's `workspaceMoveAnchor` probe. */
+const FOLDER_FACTS: readonly import('../../src/runtime/session-workspace-facts-port.ts').SessionWorkspaceFact[] = [
+  { workspaceId: 'ws-a', path: '/host/a', title: 'Alpha', sessionIds: [] },
+  { workspaceId: 'ws-b', path: '/host/b', title: 'Beta', sessionIds: [CURRENT, OTHER] },
+  { workspaceId: 'ws-c', path: '/host/c', title: 'Gamma', sessionIds: [] },
+]
+
+function folderAnchorProbe(order: readonly string[]) {
+  return (target: { readonly workspaceId: string }, direction: 'up' | 'down') => {
+    const index = order.indexOf(target.workspaceId)
+    if (index < 0) return undefined
+    if (direction === 'up') {
+      if (index === 0) return undefined
+      return { beforeWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
+    }
+    if (index === order.length - 1) return undefined
+    const after = order[index + 2]
+    return { beforeWorkspaceId: after, hostPosition: index + 1, hostCount: order.length }
+  }
+}
+
+function folderSnapshot(revision = 3): NonNullable<SessionBrowserReadSnapshot['workspace']> {
+  return {
+    revision, state: 'ready', facts: [...FOLDER_FACTS],
+    archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+    answerEligibility: undefined,
+  }
+}
+
+/** Select the Folder with this title through the real Tab folder cycle
+ *  (starting from the initial automatic selection). */
+async function selectFolder(h: Harness, title: string): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    const frame = panelFrame(h)
+    const line = frame.find(text => text.startsWith('> ') && (text.includes(`▾ ${title}`) || text.includes(`▸ ${title}`)))
+    if (line !== undefined) return
+    h.vt.sendInput('\t')
+    await h.paint()
+  }
+  assert.fail(`the ${title} Folder could be selected by Tab:\n${h.view()}`)
+}
+
+test('F3 on a painted official Folder opens Workspace Actions with the typed Folder target and raw Host order', async () => {
+  const h = harness({
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-b', title: 'x', notice: 'Workspace renamed' }),
+    onMoveWorkspace: async () => ({ kind: 'moved', workspaceIds: ['ws-a', 'ws-c', 'ws-b'], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }),
+    onRemoveWorkspace: async () => ({ kind: 'removed', workspaceId: 'ws-b', notice: 'removed' }),
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  assert.ok(h.view().includes('Actions [F3]'), 'a painted official Folder advertises its Actions entry')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const page = h.view()
+  assert.ok(page.includes('Workspace Actions · Beta'), `the Folder Actions page names the Folder, never a Session:\n${page}`)
+  assert.ok(page.includes('Host order: 2 / 3'), 'the raw Host order is stated')
+  assert.ok(page.includes('Current/Next shown first'),
+    'Beta holds the Current Session and is painted first, so the menu names the promotion difference')
+  assert.ok(page.includes('Rename workspace [R]') && page.includes('Move up [U]') && page.includes('Move down [D]') && page.includes('Remove workspace [X]'),
+    'the installed verbs are painted with their menu-local keys')
+  assert.ok(!page.includes('Session Actions') && !page.includes('Copy Session ID'), 'a Folder page never paints Session verbs')
+  // Up/Down only move the highlight.
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> Move up/m.test(h.view()), 'Down moves the highlight without dispatching')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(/^> .*Beta/m.test(h.view()), 'Esc returns to the same Folder selection')
+  h.dispose()
+})
+
+test('an edge Folder paints no executable Move for the direction that has no legal anchor', async () => {
+  const h = harness({
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-a', title: 'x', notice: 'Workspace renamed' }),
+    onMoveWorkspace: async () => { assert.fail('no Move is dispatched from an edge') },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Alpha')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const page = h.view()
+  assert.ok(page.includes('Host order: 1 / 3'), `the first Folder states its position:\n${page}`)
+  assert.ok(!page.includes('Current/Next shown first'), 'a Folder without the Current/Next promotion paints no note')
+  assert.ok(page.includes('Move down [D]') && !page.includes('Move up [U]'), 'the first Folder offers only Move down')
+  h.dispose()
+})
+
+test('Move U/D dispatch once with the painted target, and a settled Move keeps the same menu with a re-derived order', async () => {
+  const moves: Array<{ readonly workspaceId: string; readonly revision: number; readonly direction: string }> = []
+  let order = FOLDER_FACTS.map(folder => folder.workspaceId)
+  let revision = 3
+  const h = harness({
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-b', title: 'x', notice: 'Workspace renamed' }),
+    onMoveWorkspace: async (target, direction) => {
+      moves.push({ workspaceId: target.workspaceId, revision: target.viewRevision, direction })
+      const without = order.filter(id => id !== target.workspaceId)
+      const at = direction === 'up' ? without.indexOf(order[order.indexOf(target.workspaceId) - 1]!) : without.length
+      order = [...without.slice(0, at), target.workspaceId, ...without.slice(at)]
+      revision += 1
+      h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot(revision) }))
+      // The harness snapshot keeps the ORIGINAL fact order; the real accepted
+      // order is what the anchor probe reads.
+      return { kind: 'moved', workspaceIds: order, settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('u')
+  await h.paint()
+  assert.deepEqual(moves, [{ workspaceId: 'ws-b', revision: 3, direction: 'up' }], 'bare u commits ONE move for the painted Folder')
+  assert.ok(h.view().includes('Workspace Actions'), 'a settled Move keeps the same menu')
+  assert.ok(h.view().includes('Host order: 1 / 3'), `the menu re-derives the position from the real order:\n${h.view()}`)
+  assert.ok(!h.view().includes('Move up [U]') && h.view().includes('Move down [D]'), 'the now-first Folder offers only Move down')
+  h.vt.sendInput('d')
+  await h.paint()
+  assert.deepEqual(moves.at(-1), { workspaceId: 'ws-b', revision: 4, direction: 'down' }, 'the next Move captures the NEW accepted revision')
+  h.dispose()
+})
+
+test('Rename prefills the raw official title, saves the raw value, and a real conflict keeps the edit', async () => {
+  const renames: Array<{ readonly workspaceId: string; readonly title: string }> = []
+  let conflict = false
+  const h = harness({
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push({ workspaceId: target.workspaceId, title: rawTitle })
+      if (conflict) return { kind: 'refused', notice: 'Not renamed · name in use' }
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle.trim(), notice: 'Workspace renamed' }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  const editor = h.view()
+  assert.ok(editor.includes('Rename workspace · Beta'), `the Folder editor names the exact target:\n${editor}`)
+  assert.ok(editor.includes('Title: Beta'), 'the RAW official title is prefilled')
+  conflict = true
+  h.vt.sendInput(' Two')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(renames, [{ workspaceId: 'ws-b', title: 'Beta Two' }], 'the raw edited value is saved once')
+  assert.ok(h.view().includes('Not renamed · name in use') && h.view().includes('Beta Two'), 'a real conflict keeps the edit and shows the refusal')
+  // Cancel writes nothing more.
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(h.view().includes('Workspace Actions'), 'Cancel returns to the Folder Actions page')
+  assert.equal(renames.length, 1)
+  h.dispose()
+})
+
+test('Remove defaults to Cancel, shows both risks, dispatches only on the explicit Remove, and returns to Browse', async () => {
+  const removes: Array<{ readonly workspaceId: string; readonly revision: number }> = []
+  const h = harness({
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-b', title: 'x', notice: 'Workspace renamed' }),
+    onRemoveWorkspace: async (target) => {
+      removes.push({ workspaceId: target.workspaceId, revision: target.viewRevision })
+      return { kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('x')
+  await h.paint()
+  const confirm = h.view()
+  assert.ok(confirm.includes('Remove workspace? · Beta') && confirm.includes('/host/b'), `the exact target is readable:\n${confirm}`)
+  assert.ok(confirm.includes('Removes the registration, not files or sessions.') && confirm.includes('Does not stop running tasks.'),
+    'both risk lines are painted before any control')
+  assert.ok(/^> Cancel/m.test(confirm), 'Cancel is the initial choice')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(removes, [], 'the default Cancel dispatches nothing')
+  assert.ok(h.view().includes('Workspace Actions'), 'Cancel returns to the Folder Actions page')
+  // A deliberate new gesture re-enters the danger page; Down selects Remove
+  // and Enter commits it exactly once.
+  h.vt.sendInput('x')
+  await h.paint()
+  assert.ok(h.view().includes('Remove workspace?'))
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> Remove/m.test(h.view()), 'Down selects the explicit Remove row')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(removes, [{ workspaceId: 'ws-b', revision: 3 }], 'only the explicit Remove dispatches once for the painted target')
+  assert.ok(h.view().includes('Workspace registration removed'), 'the outcome is stated truthfully')
+  assert.ok(!h.view().includes('Workspace Actions'), 'Remove returns to Browse')
+  h.dispose()
+})
+
+test('a short frame paints no Remove commit row while the whole decision does not fit', async () => {
+  const removes: string[] = []
+  const h = harness({
+    rows: 8, columns: 60,
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-g', title: 'x', notice: 'Workspace renamed' }),
+    onRemoveWorkspace: async (target) => {
+      removes.push(target.workspaceId)
+      return { kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Gamma')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Remove workspace [X]'), `the menu paints its items in an 8-row frame:\n${h.view()}`)
+  h.vt.sendInput('x')
+  await h.paint()
+  const confirm = h.view()
+  assert.ok(confirm.includes('Remove workspace?'), `the danger page opens:\n${confirm}`)
+  // identity + both risks + Cancel + Remove cannot fit the short body: Cancel
+  // stays, the Remove commit row is withheld, and Down/Enter commits nothing.
+  assert.ok(confirm.includes('Cancel'), 'Cancel stays available')
+  assert.ok(!/^\s*>?\s*Remove\s*$/m.test(confirm), `no Remove commit row without the whole decision:\n${confirm}`)
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(removes, [], 'nothing was committed')
+  assert.ok(h.view().includes('Workspace Actions'), 'the inert selection left the page through its only legal choice')
+  h.dispose()
+})
+
+test('an even shorter frame that cannot paint a menu item makes its shortcut inert', async () => {
+  const h = harness({
+    rows: 5, columns: 60,
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-g', title: 'x', notice: 'Workspace renamed' }),
+    onRemoveWorkspace: async () => { assert.fail('an unpainted item must never dispatch') },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Gamma')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(!h.view().includes('Remove workspace [X]'), `the 5-row frame paints no action row:\n${h.view()}`)
+  h.vt.sendInput('x')
+  await h.paint()
+  assert.ok(!h.view().includes('Remove workspace?'), 'the shortcut for an unpainted item is inert')
+  h.dispose()
+})
+
+test('pointer selects a Folder menu row and the bar commits it; a resize between press and release drops the gesture', async () => {
+  const renames: string[] = []
+  const h = harness({
+    columns: 100, rows: 30,
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push(`${target.workspaceId}:${rawTitle}`)
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  // The bar's Actions entry is a real pointer target for the painted Folder.
+  const bar = panelFrame(h).at(-1) ?? ''
+  assert.ok(bar.includes('Actions [F3]'), `the bar advertises the Folder Actions entry:\n${bar}`)
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const renameRow = lineIndexOf(panelFrame(h), 'Rename workspace [R]')
+  // Press on the row, resize before the release: the gesture is dropped.
+  h.vt.sendInput(`\x1b[<0;4;${renameRow + 1}M`)
+  await h.paint()
+  h.vt.resize(90, 30)
+  await h.paint()
+  h.vt.sendInput(`\x1b[<0;4;${renameRow + 1}m`)
+  await h.paint()
+  assert.ok(!h.view().includes('Title: Beta'), 'a stale press never opens the editor')
+  // A clean click selects the row and Select commits it through the same sink.
+  await clickCell(h, 3, lineIndexOf(panelFrame(h), 'Rename workspace [R]'))
+  assert.ok(/^> Rename workspace/m.test(h.view()), 'the row click only highlights')
+  assert.deepEqual(renames, [], 'a row click is not a commit')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(h.view().includes('Title: Beta'), 'Select opens the same editor')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  h.dispose()
+})
+
+test('a composition without the Folder verbs paints no Folder Actions entry and F3 stays inert on a Folder', async () => {
+  const h = harness({ onCopySessionId: async () => true })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(!h.view().includes('Workspace Actions'), 'no fake entry without a real mutation owner')
   h.dispose()
 })

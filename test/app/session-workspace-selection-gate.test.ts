@@ -409,3 +409,36 @@ test('a late revoked AUTO proof during the first-create consumption gate superse
     'no second Host path resolution after the superseded proof')
   assert.deepEqual(host.creates, [], 'no Session create after the superseded proof')
 })
+
+// ── SB-5: a really removed Workspace during the first-create path verification ──
+
+test('a Workspace removed while the Remote first activation resolves its path supersedes without a create', async () => {
+  let entered!: () => void
+  const enteredResolve = new Promise<void>(resolve => { entered = resolve })
+  let release!: (value: ResolvedWorkspaceSelection) => void
+  const held = new Promise<ResolvedWorkspaceSelection>(resolve => { release = resolve })
+  const host = lifecycle({
+    resolve: async () => {
+      entered()
+      return await held
+    },
+  })
+  ;(host.lifecycle as unknown as { captureWorkspaceNewConversation: unknown }).captureWorkspaceNewConversation =
+    () => ({ isCurrent: () => true })
+  const { runtime, owner } = bind({ launchCwd: '/client/cwd', provenance: 'auto', autoWorkspaceRevalidate: async () => true, host })
+  // The activation path mints its verification token BEFORE the Host resolve
+  // await, so a removal landing inside that window is observed by the owner.
+  const attempt = runtime.activateFirstSession('use')
+  await enteredResolve
+  owner.revokeRemovedWorkspace('workspace-removed')
+  release({ workspaceId: 'workspace-removed', path: '/host/cwd' })
+  const settled = await attempt.promise
+  assert.equal(settled.kind, 'superseded', 'the removed Workspace supersedes the activation')
+  assert.deepEqual(host.creates, [], 'no Session is created for a removed registration')
+  // The unregistered launch-path proposal is a different authority: the removal
+  // of an id it never knew does not clear it, and the late verified id is
+  // never adopted as the create target.
+  assert.deepEqual(owner.capture()?.intent, { kind: 'host-path', path: '/client/cwd' })
+  assert.equal(owner.snapshot().workspaceId, undefined)
+  assert.notEqual(owner.snapshot().status, 'verifying', 'the abandoned verification does not stay live')
+})

@@ -79,7 +79,7 @@ export class WorkspaceArchiveObservation {
   private readonly signal: AbortSignal
   private readonly diag: Diag
   private readonly sessionId: (() => string | undefined) | undefined
-  private readonly listeners = new Set<() => void>()
+  private readonly listeners = new Set<(frame?: WorkspaceFactsFrame) => void>()
   /** Consumers that must not admit an open before the first proof settled. */
   private readyWaiters: Array<{ resolve(): void; onAbort(): void }> = []
   private view: WorkspaceArchiveView = EMPTY_VIEW
@@ -173,8 +173,11 @@ export class WorkspaceArchiveObservation {
     return { ...EMPTY_VIEW, revision: this.view.revision, generation: this.view.generation }
   }
 
-  /** Coalesced change notification; the owner publishes on its own frame. */
-  subscribe(listener: () => void): () => void {
+  /** Coalesced change notification; the owner publishes on its own frame.
+   *  The optional `frame` is the exact frame this notification accepted (only
+   *  after its provenance was proved current); a `markUnknown` invalidation
+   *  delivers no frame, so no consumer may read a missing id as a deletion. */
+  subscribe(listener: (frame?: WorkspaceFactsFrame) => void): () => void {
     if (this.disposed) return () => {}
     this.listeners.add(listener)
     let active = true
@@ -371,12 +374,12 @@ export class WorkspaceArchiveObservation {
         // The current generation's membership is no longer proven: the
         // accepted items and sets are withdrawn, never repainted as empty
         // authoritative state. The SAME handle recovers from a fresh baseline.
-        this.markUnknown()
+        this.markUnknown(frame)
         return
       }
     }
     if (this.view.state === 'ready') this.resolveReadyWaiters()
-    this.emit()
+    this.emit(frame)
   }
 
   private resolveReadyWaiters(): void {
@@ -390,7 +393,7 @@ export class WorkspaceArchiveObservation {
     return this.order.map(workspaceId => this.itemsById.get(workspaceId)!)
   }
 
-  private markUnknown(): void {
+  private markUnknown(frame?: WorkspaceFactsFrame): void {
     if (this.disposed) return
     this.itemsById = new Map()
     this.order = []
@@ -402,10 +405,10 @@ export class WorkspaceArchiveObservation {
     // An unknown view is actionable truth (fail closed), never a reason to
     // leave a startup admission parked.
     this.resolveReadyWaiters()
-    this.emit()
+    this.emit(frame)
   }
 
-  private emit(): void {
-    for (const listener of [...this.listeners]) listener()
+  private emit(frame?: WorkspaceFactsFrame): void {
+    for (const listener of [...this.listeners]) listener(frame)
   }
 }

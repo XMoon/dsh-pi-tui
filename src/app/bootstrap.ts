@@ -157,6 +157,7 @@ import { createSessionOwnershipCore } from '../app/session/ownership-core.ts'
 import { bindSessionRuntime } from '../app/session/runtime.ts'
 import type { LaunchWorkspaceVerdict } from './remote-process/local-workspace-equivalence.ts'
 import { createWorkspaceNextIntentOwner } from '../app/session/workspace-next-intent.ts'
+import { bindWorkspaceRemovalToNextIntent } from '../app/session/workspace-removal-next-intent.ts'
 import { createRemoteHistoryOpenScope } from './remote/history-scope.ts'
 import { createSessionScopeAuthority, SessionScopeSupersededError, type LiveSessionScope } from '../app/session/scope.ts'
 import { SessionArchivedAdmissionError } from '../app/session/archive-admission.ts'
@@ -1248,6 +1249,15 @@ export function applyRunnerWithRuntime(
         workspaceArchive.dispose()
       }, { once: true })
     }
+    // SB-5: the ONE root→next-intent consumer. A really removed confirmed
+    // next-create Workspace loses its create authority even with no Browser
+    // open; a carrier loss or a transient order omission never claims a
+    // deletion. It outlives every surface and is disposed with the runner.
+    lifecycleController.signal.addEventListener(
+      'abort',
+      bindWorkspaceRemovalToNextIntent(workspaceArchive, workspaceNextIntent),
+      { once: true },
+    )
     const remoteSources = override === undefined ? undefined : override.presentation
     /**
      * Feature History PR2-A: the Split Client root's process-lifetime input
@@ -3445,6 +3455,11 @@ export function applyRunnerWithRuntime(
       // its own surface/lifecycle/navigation currentness at the real dispatch cut.
       onForkSession: (target, canDispatch) =>
         sessionRuntime.forkSelectedSession(target.sessionId, canDispatch),
+      // SB-5: a proved delete ACK revokes the exact next-create selection, and
+      // one dispatched Folder write holds the SAME reload gate the queue and
+      // command writes already use, until its official settlement only.
+      workspaceNextIntent,
+      beginClientWrite: () => submission.beginClientWrite(),
       diag,
     })
     const command: CommandSurface<ModelSelection, Agent> = createCommandSurface<ModelSelection, SessionId, Agent>({
