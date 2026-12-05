@@ -204,6 +204,10 @@ async function rewriteRemoteResponse(response: Response, rewrite: (payload: any)
   return new Response(JSON.stringify(payload), { status: response.status, headers })
 }
 
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
 function abortPromise(signal: AbortSignal | null | undefined): Promise<never> {
   if (signal === undefined || signal === null) return new Promise<never>(() => {})
   if (signal.aborted) return Promise.reject(signal.reason)
@@ -9056,11 +9060,15 @@ test('delivers optional interaction identities to the exact session', { timeout:
       try {
         const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
         const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
+        let session: NativeSession | undefined
         client = await attach(scene, host, { onQuestion: async request => {
           requests.push(request)
+          request.signal?.addEventListener('abort', () => { void session?.close() }, { once: true })
           return await withAbort(gate.promise, request.signal)
         } })
-        const { sessionId, session } = await createSession(scene, client, 'interaction-keyless-question')
+        const created = await createSession(scene, client, 'interaction-keyless-question')
+        session = created.session
+        const sessionId = created.sessionId
         accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'keyless Question prompt')
         const request = defined(await waitFor('keyless Question callback', () => requests[0], value => value !== undefined), 'keyless Question callback')
         expect(request.callId, 'a keyless Question callback omits the optional callId').toBeUndefined()
@@ -9224,53 +9232,6 @@ test('delivers optional interaction identities to the exact session', { timeout:
       } finally {
         await client?.close()
         await scene.stopHost(host).catch(() => undefined)
-      }
-    }
-
-    // P1 regression: a legal consumer abort listener closes the selected
-    // handle. Successful-attempt cleanup must not synthesize an abort after the
-    // final currentness check and let the old answer escape.
-    {
-      const host = await scene.startHost({ scenario: 'question' })
-      let client: NativeClient | undefined
-      let session: NativeSession | undefined
-      try {
-        let hostSettled = false
-        let abortedBeforeHost = 0
-        client = await attach(scene, host, { onQuestion: async request => {
-          request.signal?.addEventListener('abort', () => {
-            // The attempt-cleanup abort is the only synthetic source; an
-            // official/local revoke keeps its own reason.
-            const reason = request.signal?.reason
-            if (reason instanceof Error && reason.message.includes('interaction attempt ended')) {
-              if (!hostSettled) abortedBeforeHost += 1
-              void session?.close()
-            }
-          }, { once: true })
-          return { answers: [{ id: 'c1-question', selected: ['Proceed'] }] }
-        } })
-        const created = await createSession(scene, client, 'successful-attempt-reentry')
-        session = created.session
-        accepted(await created.session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'successful-attempt prompt')
-        const toolCall = await scene.waitForSessionEvent(created.sessionId, 0,
-          event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
-          'successful-attempt tool/call')
-        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
-          event => event.kind === 'question-settled' && event.sessionId === created.sessionId,
-          'successful-attempt Host settlement')
-        hostSettled = true
-        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
-        expect(abortedBeforeHost, 'successful attempt cleanup must not synthesize an abort before Host settlement').toBe(0)
-        const result = await scene.waitForSessionEvent(created.sessionId, 0,
-          event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
-          'successful-attempt tool/result')
-        expect(result.data?.message?.isError).not.toBe(true)
-        await waitFor('successful-attempt pending zero', () => ok(client!.status(), 'successful-attempt status').pendingInteractions,
-          pending => pending === 0)
-      } finally {
-        await session?.close().catch(() => undefined)
-        await client?.close()
-        await scene.stopHost(host)
       }
     }
 
@@ -9532,6 +9493,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
     // re-offered to the same-binding sibling, and the late old answer is inert.
     {
       const host = await scene.startHost({ scenario: 'question' })
+      const wireStart = wireResults.length
       let client: NativeClient | undefined
       globalThis.fetch = async (input, init) => {
         if (methodOf(init) === '$events/result' && typeof init?.body === 'string') {
@@ -9580,6 +9542,10 @@ test('preserves official interactions across session handle withdrawal', { timeo
           event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
           'withdrawal Question tool/result')
         expect(result.data?.message?.isError).not.toBe(true)
+        const keylessWire = wireResults.slice(wireStart)
+        expect(keylessWire.filter(result => result.outcome === 'result')).toHaveLength(1)
+        expect(String(keylessWire[0]?.eventId ?? '')).not.toBe('')
+        expect(String(keylessWire[0]?.clientId ?? '')).not.toBe('')
         expect(wireResults.filter(result => result.outcome === 'rejected'), 'the late withdrawn answer must not reject the invocation').toHaveLength(0)
         await waitFor('Question pending after successor answer', () => ok(client!.status(), 'Question final status').pendingInteractions,
           pending => pending === 0)
@@ -10202,6 +10168,7 @@ test('preserves pending interactions across native root startup and replacement'
       } })
       let carrierHandle: NativeSession | undefined
       try {
+        const beforeCarrier = ok(await carrierClient.status(), 'carrier status before termination')
         carrierHandle = ok(await carrierClient.openSession(carrierSessionId), 'carrier-loss exact Session handle')
         const carrierCallback = defined(await waitFor('carrier-loss Native callback', () => carrierRequests[0],
           value => value !== undefined), 'carrier-loss Native callback')
@@ -10210,6 +10177,13 @@ test('preserves pending interactions across native root startup and replacement'
         mux!.terminate(follow.socket)
         await waitFor('carrier-loss callback aborted', () => carrierCallback.signal?.aborted, aborted => aborted === true, 30_000)
         expect(carrierHandle.snapshot().kind, 'the terminated carrier expires the old handle').not.toBe('ok')
+        const replacement = defined(await waitFor('carrier-loss connected replacement generation', async () => {
+          const status = await carrierClient!.status()
+          return status.kind === 'ok' && status.value.transport === 'connected'
+            && status.value.generationId !== beforeCarrier.generationId ? status.value : undefined
+        }, value => value !== undefined, 30_000), 'carrier-loss connected replacement generation')
+        expect(replacement.pendingInteractions, 'the replacement generation keeps the pending invocation').toBe(1)
+        expect(carrierRequests, 'the old root must not re-offer the pending callback on the replacement generation').toHaveLength(1)
         expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
           event.kind === 'question-settled' && event.sessionId === carrierSessionId), 'the carrier loss must leave the Host pending').toBe(false)
         expect(wireResults.filter(result => result.outcome === 'rejected'), 'the carrier loss produced no Native rejected result').toHaveLength(0)
@@ -10251,24 +10225,51 @@ test('preserves pending interactions across native root startup and replacement'
 
     await scene.stopHost(host)
   } finally {
+    const cleanupErrors: Error[] = []
     releaseList?.()
-    if (firstClient === undefined && firstAttach !== undefined) {
-      const recovered = await settleWithin(firstAttach, 'cleanup startup attach settlement', 60_000)
-      await recovered.close()
+    try {
+      if (firstClient === undefined && firstAttach !== undefined) {
+        const recovered = await settleWithin(firstAttach, 'cleanup startup attach settlement', 60_000)
+        await recovered.close()
+      }
+    } catch (error) {
+      cleanupErrors.push(asError(error))
+    } finally {
+      globalThis.fetch = originalFetch
+      try {
+        await firstHandle?.close()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+      try {
+        await firstClient?.close()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+      try {
+        mux?.dispose()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
+      if (tui !== undefined) {
+        try {
+          await exitTuiForTest(tui, 'g2 pending cleanup peer')
+        } catch (error) {
+          cleanupErrors.push(asError(error))
+        }
+      }
+      if (previousEnv.HOME === undefined) delete process.env.HOME
+      else process.env.HOME = previousEnv.HOME
+      if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousEnv.DSH_HOME
+      if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+      else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+      try {
+        await scene.dispose()
+      } catch (error) {
+        cleanupErrors.push(asError(error))
+      }
     }
-    globalThis.fetch = originalFetch
-    await firstHandle?.close().catch(() => undefined)
-    await firstClient?.close().catch(() => undefined)
-    try { mux?.dispose() } catch { /* patched prototype already restored */ }
-    if (tui !== undefined) {
-      try { await exitTuiForTest(tui, 'g2 pending cleanup peer') } catch { /* client already gone */ }
-    }
-    if (previousEnv.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = previousEnv.HOME
-    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousEnv.DSH_HOME
-    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
-    await scene.dispose()
+    if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, 'split-process startup cleanup failed')
   }
 })
