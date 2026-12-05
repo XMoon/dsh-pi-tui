@@ -868,7 +868,10 @@ test('Host owns Backend, Web UI, ACP access and Session log in order; Tools has 
 test('the /acp deep link mounts the ONE ACP access page in the SAME lease and writes nothing on open', async () => {
   const h = setup({ status: { state: 'disabled' } })
   const resultPromise = h.invoke('acp') as Promise<{ kind: string }>
-  await settle(h, 'the /acp deep link page', frame => frame.includes('Settings · Host · ACP access'))
+  // The page paints before its asynchronous Host status read settles; wait for
+  // the read (the same condition `openAcpAccess` uses) before asserting the action.
+  await settle(h, 'the /acp deep link page', frame => frame.includes('Settings · Host · ACP access')
+    && frame.includes('Current Host') && !frame.includes('Checking…'))
   const result = await resultPromise
   assert.deepEqual(result, { kind: 'success' })
   assert.match(h.view(), /> Enable ACP/mu, 'the disabled Host offers its ONE runtime action')
