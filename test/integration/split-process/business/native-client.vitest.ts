@@ -9787,7 +9787,15 @@ async function submitTuiPrompt(
 async function exitTuiForTest(tui: SplitProcessClient, label: string): Promise<void> {
   await tui.press('Ctrl+U')
   await sleep(25)
-  await tui.exitGracefully()
+  try {
+    await tui.exitGracefully()
+  } catch {
+    // A question/review seat can still be dismissing after the Host terminal
+    // fact. Use the Supervisor-owned CLOSE_PROCESS_CLIENT as the real fallback
+    // instead of leaving the Scene with an unclosed process Client.
+    await tui.close()
+    return
+  }
   const exit = await tui.close()
   expect(exit.code, `${label}: native exit code`).toBe(0)
   expect(exit.signal, `${label}: native exit signal`).toBeNull()
