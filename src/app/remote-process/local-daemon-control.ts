@@ -291,7 +291,8 @@ interface HostFacts {
   readonly authenticated: VerifiedLocalHost | undefined
   /** True only when the authenticated `/connect` handshake failed for a live Host. */
   readonly hostAuthenticationFailed: boolean
-  /** True only when a live Host failed protocol/DSH compatibility before auth. */
+  /** True only when a live Host failed protocol/DSH compatibility. `authenticated`
+   *  may still be set (identity purpose); it never implies business compatibility. */
   readonly hostCompatibilityFailed: boolean
   readonly host: DaemonHostState
   readonly failure: DaemonControlError | undefined
@@ -308,6 +309,8 @@ interface Snapshot extends HostFacts {
   readonly unitInspectionFailure: DaemonControlError | undefined
   /** The manager could not report the installed unit's state. */
   readonly unitQueryFailure: DaemonControlError | undefined
+  /** Any authoritative manager inspection, query, or supervision-attribution failure. */
+  readonly managerFailure: DaemonControlError | undefined
   readonly unitState: DaemonUnitState
   /** The manager's raw ActiveState; `unitState` is the coarse presentation. */
   readonly unitActiveState: string
@@ -318,6 +321,9 @@ interface Snapshot extends HostFacts {
   readonly launchdFacts: LaunchdProfileFacts | undefined
   readonly launchdInspectionFailure: DaemonControlError | undefined
   readonly launchdQueryFailure: DaemonControlError | undefined
+  /** No supervisor owns a live Host of this Profile: an explicit stop targets the
+   *  independent process itself. Derived from this snapshot's manager facts. */
+  readonly independentStopRoute: boolean
   readonly status: DaemonControlStatus
 }
 
@@ -452,10 +458,17 @@ function launchdUnitState(state: string): DaemonUnitState {
 /**
  * Read the authenticated Host facts once. No manager query, service definition,
  * current-package walk or Host mutation belongs to this observation.
+ *
+ * `business` (the default) never authenticates a Host that fails protocol/DSH
+ * compatibility. `identity` additionally proves the identity of an incompatible
+ * live Host through the same authentication chain, so an explicit management
+ * command can target it; compatibility stays `incompatible` and `host` is never
+ * `ready` for it.
  */
 async function readHostFacts(
   scope: LocalScopeIdentity,
   deps: DaemonControlDeps,
+  purpose: 'business' | 'identity' = 'business',
 ): Promise<HostFacts> {
   const readRecord = deps.readRecord ?? readLocalRecord
   const inspectProcess = deps.inspectProcess ?? inspectHostProcess
@@ -498,19 +511,19 @@ async function readHostFacts(
         exitCode = failure.exitCode
       }
     }
-    if (compatibilityFailure === undefined) {
+    if (compatibilityFailure === undefined || purpose === 'identity') {
       try {
         const authenticate = deps.authenticate ?? authenticateLocalHost
         authenticated = await authenticate(record, scope)
-        host = 'ready'
+        if (compatibilityFailure === undefined) host = 'ready'
       } catch (error) {
         const mapped = toDaemonControlError(error)
-        host = 'unresponsive'
+        if (compatibilityFailure === undefined) host = 'unresponsive'
         hostAuthenticationFailed = true
-        if (failure === undefined) {
-          failure = mapped
-          exitCode = mapped.exitCode
-        }
+        // The authentication failure is the actual reason no management
+        // identity exists; it replaces the compatibility diagnosis.
+        failure = mapped
+        exitCode = mapped.exitCode
       }
     }
   }
@@ -532,7 +545,7 @@ async function readSnapshot(
   profile: DaemonControlProfile,
   deps: DaemonControlDeps,
   scope: LocalScopeIdentity,
-  preadHostFacts?: HostFacts,
+  options: { readonly hostFacts?: HostFacts; readonly purpose?: 'status' | 'stop-target' } = {},
 ): Promise<Snapshot> {
   const platform = platformOf(deps)
   let unit: OwnedProfileUnit | undefined
@@ -628,71 +641,53 @@ async function readSnapshot(
       unitState = 'unknown'
     }
   }
-  const managerFailure = unitInspectionFailure ?? unitQueryFailure ?? launchdInspectionFailure ?? launchdQueryFailure
-  const hostFacts = preadHostFacts ?? await readHostFacts(scope, deps)
-  let failure = managerFailure ?? hostFacts.failure
-  let exitCode = managerFailure?.exitCode ?? hostFacts.exitCode
+  const managerQueryOrInspectionFailure = unitInspectionFailure ?? unitQueryFailure ?? launchdInspectionFailure ?? launchdQueryFailure
+  const independentStopRoute = managerQueryOrInspectionFailure === undefined && (platform === 'win32'
+    || (platform === 'linux' && (unit === undefined || unitState === 'not-found'
+      || unitActiveState === 'inactive' || unitActiveState === 'failed'))
+    || (platform === 'darwin' && (launchdUnit === undefined || launchdService?.kind === 'not-loaded'
+      || (launchdService?.kind === 'loaded' && launchdService.service.state === 'not running'
+        && launchdService.service.pid === undefined))))
+  const hostFacts = options.hostFacts ?? await readHostFacts(
+    scope,
+    deps,
+    options.purpose === 'status' || (options.purpose === 'stop-target' && independentStopRoute) ? 'identity' : 'business',
+  )
+  const { record, processAlive, authenticated } = hostFacts
+  const liveHost = processAlive && record !== undefined
   let host = hostFacts.host
-  const { record, processAlive, authenticated, hostAuthenticationFailed, hostCompatibilityFailed } = hostFacts
   let manager: DaemonManagerKind = 'unmanaged'
+  let managerAttributionFailure: DaemonControlError | undefined
 
-  if (authenticated !== undefined && record !== undefined) {
+  if (liveHost) {
     if (platform === 'darwin') {
-      // `manager=launchd` is claimed ONLY when the loaded job was bootstrapped
-      // from THIS profile plist, its fixed launch facts match the installed
-      // profile, and its real PID is the authenticated Host PID. A job in flux
-      // never relabels the authenticated Host as verified supervision.
-      if (launchdUnit === undefined) {
-        manager = 'process'
-      } else if (launchdInspectionFailure !== undefined || launchdQueryFailure !== undefined || launchdService === undefined) {
+      if (launchdInspectionFailure !== undefined || launchdQueryFailure !== undefined) {
         manager = 'unmanaged'
-      } else if (launchdService.kind === 'loaded') {
+      } else if (launchdUnit === undefined || launchdService?.kind === 'not-loaded') {
+        manager = authenticated !== undefined ? 'process' : 'unmanaged'
+      } else if (launchdService?.kind === 'loaded') {
         const service = launchdService.service
         if (service.state === 'running') {
           if (service.pid === undefined) {
-            manager = 'unmanaged'
-            if (failure === undefined) {
-              failure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports running without a PID')
-              exitCode = failure.exitCode
-            }
+            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports running without a PID')
           } else if (service.pid === record.hostPid) {
-            manager = 'launchd'
+            manager = authenticated !== undefined ? 'launchd' : 'unmanaged'
           } else {
-            manager = 'process'
-            if (failure === undefined) {
-              failure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the launchd job PID is not the authenticated Host; use launchctl for this custom service')
-              exitCode = failure.exitCode
-            }
+            managerAttributionFailure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the launchd job PID is not the authenticated Host; use launchctl for this custom service')
           }
         } else if (service.state === 'spawn scheduled') {
-          // A job that is still starting could become a second Host beside the
-          // authenticated one; neither independent-process nor launchd
-          // supervision is proven.
-          manager = 'unmanaged'
-          if (failure === undefined) {
-            failure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job is still starting beside a live Host')
-            exitCode = failure.exitCode
-          }
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job is still starting beside a live Host')
         } else if (service.state === 'not running') {
-          manager = 'process'
-        } else {
-          manager = 'unmanaged'
-          if (failure === undefined) {
-            failure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state})`)
-            exitCode = failure.exitCode
+          if (service.pid !== undefined) {
+            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID beside a live Host')
+          } else {
+            manager = authenticated !== undefined ? 'process' : 'unmanaged'
           }
+        } else {
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state})`)
         }
-      } else {
-        manager = 'process'
       }
-    } else {
-      // `manager=systemd` is claimed ONLY when the loaded unit's MainPID is the
-      // authenticated Host PID. An independent authenticated Host is `process`
-      // even when a usable user bus exists; a unit that does not supervise it
-      // never re-labels that Host. With NO authoritative unit observation
-      // (inspection refusal or manager query failure) neither attribution is
-      // proven: keep the authenticated `host=ready` truth but leave `manager`
-      // unmanaged until the unit state can be read.
+    } else if (platform === 'linux') {
       const loaded = unit !== undefined && unitState !== 'not-found'
       const running = unitActiveState === 'active' || unitActiveState === 'activating'
       const ended = unitActiveState === 'inactive' || unitActiveState === 'failed'
@@ -700,57 +695,56 @@ async function readSnapshot(
         manager = 'unmanaged'
       } else if (loaded && running) {
         if (unitMainPid === record.hostPid) {
-          manager = 'systemd'
+          manager = authenticated !== undefined ? 'systemd' : 'unmanaged'
         } else {
-          manager = 'process'
-          if (failure === undefined) {
-            failure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the unit MainPID is not the authenticated Host; use systemctl --user for this custom service')
-            exitCode = failure.exitCode
-          }
+          managerAttributionFailure = new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the unit MainPID is not the authenticated Host; use systemctl --user for this custom service')
         }
       } else if (loaded && !ended) {
         // A loaded unit in a transitional/unknown state cannot prove that the
-        // authenticated Host is an independent process (nor that it is
-        // systemd-supervised). Keep the truthful host=ready and the nonzero
-        // uncertainty, but never assert verified independent-process supervision.
-        manager = 'unmanaged'
-        if (failure === undefined) {
-          failure = new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`)
-          exitCode = failure.exitCode
-        }
+        // live Host is an independent process (nor that it is
+        // systemd-supervised). Keep the Host state truthful and the nonzero
+        // uncertainty, and never project verified independent-process supervision.
+        managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`)
       } else {
-        manager = 'process'
-      }
-    }
-  } else if (record === undefined || !processAlive) {
-    if (platform === 'darwin') {
-      if (launchdUnit !== undefined && launchdService?.kind === 'loaded') {
-        const state = launchdService.service.state
-        if (state === 'running' || state === 'spawn scheduled') {
-          host = 'starting'
-        } else if (state === 'not running') {
-          host = 'stopped'
-        } else {
-          host = 'unknown'
-          if (failure === undefined) {
-            failure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${state === '' ? 'unknown' : state})`)
-            exitCode = failure.exitCode
-          }
-        }
+        manager = authenticated !== undefined ? 'process' : 'unmanaged'
       }
     } else {
+      manager = authenticated !== undefined ? 'process' : 'unmanaged'
+    }
+  } else {
+    if (platform === 'darwin') {
+      if (launchdUnit !== undefined && launchdService?.kind === 'loaded') {
+        const service = launchdService.service
+        if (service.state === 'running' || service.state === 'spawn scheduled') {
+          host = 'starting'
+        } else if (service.state === 'not running') {
+          if (service.pid !== undefined) {
+            host = 'unknown'
+            managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID without a live Host')
+          } else {
+            host = 'stopped'
+          }
+        } else {
+          host = 'unknown'
+          managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${service.state === '' ? 'unknown' : service.state})`)
+        }
+      }
+    } else if (platform === 'linux') {
       const loaded = unit !== undefined && unitState !== 'not-found'
       if (loaded && (unitActiveState === 'active' || unitActiveState === 'activating')) {
         host = 'starting'
       } else if (loaded && unitActiveState !== 'inactive' && unitActiveState !== 'failed') {
         host = 'unknown'
-        if (failure === undefined) {
-          failure = new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`)
-          exitCode = failure.exitCode
-        }
+        managerAttributionFailure = new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState})`)
       }
     }
   }
+
+  // Raw manager inspection, query, and attribution failures always take
+  // precedence over Host compatibility or authentication diagnostics.
+  const managerFailure = managerQueryOrInspectionFailure ?? managerAttributionFailure
+  const failure = managerFailure ?? hostFacts.failure
+  const exitCode = failure?.exitCode ?? hostFacts.exitCode
   if (failure !== undefined && host === 'stopped') host = 'unknown'
   return {
     unit,
@@ -759,6 +753,8 @@ async function readSnapshot(
     launchdFacts,
     launchdInspectionFailure,
     launchdQueryFailure,
+    managerFailure,
+    independentStopRoute,
     userManager,
     unitInspectionFailure,
     unitQueryFailure,
@@ -870,19 +866,33 @@ async function withAdminSeat<T>(scope: LocalScopeIdentity, deps: DaemonControlDe
  *  normal admission. The product never auto-recovers — this only permits an
  *  explicit user command. */
 function verifiedUnitManagementAdmitted(snapshot: Snapshot): boolean {
-  return (snapshot.hostAuthenticationFailed || snapshot.hostCompatibilityFailed)
+  return snapshot.managerFailure === undefined
+    && (snapshot.hostAuthenticationFailed || snapshot.hostCompatibilityFailed)
     && snapshot.unit !== undefined
     && snapshot.userManager === 'available'
 }
 
-/** The same admission for a verified launchd job whose real PID is the live
- *  Host record (or whose job state proves no process is running). */
+/** The same admission for a verified launchd job whose running PID matches the live
+ *  Host record. An inconsistent `not running` + `pid` or missing PID never qualifies. */
 function verifiedLaunchdManagementAdmitted(snapshot: Snapshot): boolean {
   const { launchdUnit, launchdFacts, launchdService, record, processAlive } = snapshot
+  if (snapshot.managerFailure !== undefined) return false
+  if (!(snapshot.hostAuthenticationFailed || snapshot.hostCompatibilityFailed)) return false
   if (launchdUnit === undefined || launchdFacts === undefined || launchdService?.kind !== 'loaded') return false
   if (!launchdServiceMatches(launchdFacts, launchdUnit, launchdService.service)) return false
-  if (!processAlive || record === undefined) return true
-  return launchdService.service.pid !== undefined && launchdService.service.pid === record.hostPid
+  if (!processAlive || record === undefined) return false
+  return launchdService.service.state === 'running' && launchdService.service.pid === record.hostPid
+}
+
+/** A live Host that no supervisor owns: an explicit stop targets that process. */
+function independentTargetOf(snapshot: Snapshot): boolean {
+  return snapshot.independentStopRoute && snapshot.processAlive && snapshot.record !== undefined
+}
+
+/** An independent target is admitted only with a proven identity; a protocol or
+ *  DSH mismatch alone is not a refusal. */
+function assertIndependentTargetAuthenticated(snapshot: Snapshot): void {
+  if (snapshot.authenticated === undefined) throw snapshot.failure ?? refuseHostState(snapshot.status)
 }
 
 /** A stable local error for an unknown Host state. */
@@ -994,6 +1004,16 @@ async function stopIndependentHost(
   } catch (error) {
     throw toDaemonControlError(error)
   }
+  // The fresh authentication awaited; the scope must still name this exact instance.
+  let current: LocalInstanceRecord | undefined
+  try {
+    current = (deps.readRecord ?? readLocalRecord)(snapshot.scope)
+  } catch (error) {
+    throw toDaemonControlError(error)
+  }
+  if (current === undefined || !sameLocalInstanceRecord(current, record)) {
+    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host registry changed before the stop dispatch')
+  }
   if (platformOf(deps) === 'darwin') {
     try {
       assertRecordedHostKernelIdentityCurrent(record, deps.readKernel ?? readKernelProcess, 'darwin')
@@ -1059,6 +1079,7 @@ async function stopFromSnapshot(
   if (snapshot.userManager === 'error') {
     throw snapshot.unitQueryFailure ?? new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the user manager cannot verify the profile unit')
   }
+  if (snapshot.managerFailure !== undefined) throw snapshot.managerFailure
   if (liveHost) {
     if (running) {
       if (unit === undefined || unitMainPid !== record.hostPid) {
@@ -1076,10 +1097,12 @@ async function stopFromSnapshot(
     if (loaded && !ended) {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', `the profile unit is in an unconfirmed state (${unitActiveState === '' ? 'unknown' : unitActiveState}); refusing to signal the Host`)
     }
-    if (!running) {
-      await stopIndependentHost(snapshot, deps)
-      return
+    if (!independentTargetOf(snapshot)) {
+      throw snapshot.managerFailure ?? snapshot.failure ?? refuseHostState(snapshot.status)
     }
+    assertIndependentTargetAuthenticated(snapshot)
+    await stopIndependentHost(snapshot, deps)
+    return
   }
   if (loaded) {
     if (!ended && !running) {
@@ -1108,6 +1131,10 @@ async function stopWin32FromSnapshot(snapshot: Snapshot, deps: DaemonControlDeps
     // No live Host is already stopped (idempotent no-op).
     return
   }
+  if (!independentTargetOf(snapshot)) {
+    throw snapshot.managerFailure ?? snapshot.failure ?? refuseHostState(snapshot.status)
+  }
+  assertIndependentTargetAuthenticated(snapshot)
   if (record.schema !== 3) {
     throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host registry is not a Windows kernel identity')
   }
@@ -1173,6 +1200,7 @@ async function stopDarwinFromSnapshot(snapshot: Snapshot, deps: DaemonControlDep
   const { launchdUnit, launchdFacts, launchdService, record, processAlive } = snapshot
   if (snapshot.launchdInspectionFailure !== undefined) throw snapshot.launchdInspectionFailure
   if (snapshot.launchdQueryFailure !== undefined) throw snapshot.launchdQueryFailure
+  if (snapshot.managerFailure !== undefined) throw snapshot.managerFailure
   const loaded = launchdService?.kind === 'loaded' ? launchdService.service : undefined
   if (launchdService?.kind === 'unknown') {
     throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job state is not recognizable; refusing to change supervision')
@@ -1207,12 +1235,20 @@ async function stopDarwinFromSnapshot(snapshot: Snapshot, deps: DaemonControlDep
     if (loaded.state === 'spawn scheduled') {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job is still starting beside the live Host; refusing to signal the Host')
     }
+    if (loaded.state === 'not running' && loaded.pid !== undefined) {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd job reports not running with a PID beside a live Host; refusing to signal the Host')
+    }
     if (loaded.state !== 'not running') {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', `the launchd job is in an unconfirmed state (${loaded.state === '' ? 'unknown' : loaded.state}); refusing to signal the Host`)
     }
   }
   if (liveHost) {
-    // The Host is independent: the launchd job (if any) does not supervise it.
+    // Only stop an independent Host when raw manager observation proved the
+    // independent stop route and identity authentication succeeded.
+    if (!independentTargetOf(snapshot)) {
+      throw snapshot.managerFailure ?? snapshot.failure ?? refuseHostState(snapshot.status)
+    }
+    assertIndependentTargetAuthenticated(snapshot)
     await stopIndependentHost(snapshot, deps)
     return
   }
@@ -1327,7 +1363,7 @@ export async function readAcpStdioTarget(
 /** The `status` handler. */
 async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const scope = inspectScope(profile, deps)
-  const snapshot = await readSnapshot(profile, deps, scope)
+  const snapshot = await readSnapshot(profile, deps, scope, { purpose: 'status' })
   const acp = await observeAcpFacts(snapshot, snapshot.scope, deps)
   return statusResult(snapshot, acp)
 }
@@ -1348,7 +1384,7 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
     }
     if (hostFacts.failure !== undefined) throw hostFacts.failure
     if (hostFacts.host !== 'stopped' && hostFacts.host !== 'starting') throw refuseHostState(hostFacts)
-    const pre = await readSnapshot(profile, deps, inspected, hostFacts)
+    const pre = await readSnapshot(profile, deps, inspected, { hostFacts })
     if (pre.failure !== undefined) throw pre.failure
     assertNotAborted(deps.signal)
     const managed = pre.unit !== undefined || pre.launchdUnit !== undefined
@@ -1387,8 +1423,10 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
 async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const pre = await readSnapshot(profile, deps, inspected)
-    if (pre.failure !== undefined && !verifiedUnitManagementAdmitted(pre) && !verifiedLaunchdManagementAdmitted(pre)) throw pre.failure
+    const pre = await readSnapshot(profile, deps, inspected, { purpose: 'stop-target' })
+    if (pre.managerFailure !== undefined) throw pre.managerFailure
+    if (independentTargetOf(pre)) assertIndependentTargetAuthenticated(pre)
+    else if (pre.failure !== undefined && !verifiedUnitManagementAdmitted(pre) && !verifiedLaunchdManagementAdmitted(pre)) throw pre.failure
     assertNotAborted(deps.signal)
     await stopFromSnapshot(pre, deps)
     try {
@@ -1406,15 +1444,16 @@ async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): 
 async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    const pre = await readSnapshot(profile, deps, inspected)
+    const pre = await readSnapshot(profile, deps, inspected, { purpose: 'stop-target' })
+    if (pre.managerFailure !== undefined) throw pre.managerFailure
+    const independentTarget = independentTargetOf(pre)
+    if (independentTarget) assertIndependentTargetAuthenticated(pre)
     const launchdLoaded = pre.launchdService?.kind === 'loaded' ? pre.launchdService.service : undefined
     const launchdVerified = pre.launchdUnit !== undefined && pre.launchdFacts !== undefined && launchdLoaded !== undefined
       && launchdServiceMatches(pre.launchdFacts, pre.launchdUnit, launchdLoaded)
     const unitFailureRecovery = verifiedUnitManagementAdmitted(pre)
       && (pre.record === undefined || !pre.processAlive || pre.unitMainPid === pre.record.hostPid)
-    const launchdFailureRecovery = launchdVerified
-      && (pre.hostAuthenticationFailed || pre.hostCompatibilityFailed)
-      && (pre.record === undefined || !pre.processAlive || launchdLoaded?.pid === pre.record.hostPid)
+    const launchdFailureRecovery = verifiedLaunchdManagementAdmitted(pre)
     // An explicit restart is a service operation, not a Ready verdict. A
     // verified current-Profile unit/job that is active/starting may be stuck
     // before readiness; the same verified stop target that `stop` accepts must
@@ -1425,11 +1464,13 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
       && (pre.record === undefined || !pre.processAlive || pre.unitMainPid === pre.record.hostPid)
     const verifiedLaunchdRestart = launchdVerified
       && launchdLoaded !== undefined
-      && (launchdLoaded.state === 'running' || launchdLoaded.state === 'spawn scheduled' || launchdLoaded.state === 'not running')
-      && (pre.record === undefined || !pre.processAlive || launchdLoaded.pid === pre.record.hostPid)
+      && (pre.record === undefined || !pre.processAlive
+        ? (launchdLoaded.state === 'running' || launchdLoaded.state === 'spawn scheduled'
+          || (launchdLoaded.state === 'not running' && launchdLoaded.pid === undefined))
+        : (launchdLoaded.state === 'running' && launchdLoaded.pid === pre.record.hostPid))
     const serviceFailureRecovery = unitFailureRecovery || launchdFailureRecovery
-    if (pre.failure !== undefined && !serviceFailureRecovery) throw pre.failure
-    if (pre.status.host !== 'ready' && pre.status.host !== 'stopped'
+    if (!independentTarget && pre.failure !== undefined && !serviceFailureRecovery) throw pre.failure
+    if (!independentTarget && pre.status.host !== 'ready' && pre.status.host !== 'stopped'
       && !serviceFailureRecovery && !verifiedUnitRestart && !verifiedLaunchdRestart) throw refuseHostState(pre.status)
     const oldInstance = pre.record?.instanceId
     const managed = pre.unit !== undefined || pre.launchdUnit !== undefined
@@ -1440,6 +1481,14 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
     await stopFromSnapshot(pre, deps)
     try {
       assertNotAborted(deps.signal)
+      if (independentTarget) {
+        // The old instance is terminal; a live or unknown successor in the scope
+        // is not this command's to control or replace.
+        const successor = (deps.readRecord ?? readLocalRecord)(inspected)
+        if (successor !== undefined && (deps.inspectProcess ?? inspectHostProcess)(successor) !== 'dead') {
+          throw new DaemonControlError('TRANSITION_UNCERTAIN', 'another Host is live in this scope after the old instance stopped')
+        }
+      }
       const scope = ensureInstalledProfileScopeDirectory(startScope)
       const ensureHost = deps.ensureHost ?? ensureLocalHost
       await ensureHost({
@@ -1802,6 +1851,7 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
       return statusResult(pre, {}, { commandSuccess: true })
     }
     if (pre.launchdQueryFailure !== undefined) throw pre.launchdQueryFailure
+    if (pre.managerFailure !== undefined) throw pre.managerFailure
     if (pre.launchdFacts === undefined) {
       throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the launchd plist facts are unavailable; refusing to uninstall')
     }

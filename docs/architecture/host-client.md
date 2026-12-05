@@ -427,9 +427,12 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   files are never deleted by another instance. A Client from a different
   installed build of the same protocol and DSH runtime is admitted through the
   same authenticated carrier and leaves the live Host, its work and its
-  registry/launch files untouched. A Client whose protocol or DSH runtime
-  differs is refused before authentication, also leaving the live Host
-  untouched.
+  registry/launch files untouched. Business Clients and business control paths
+  whose protocol or DSH runtime differs are refused before authentication, also
+  leaving the live Host untouched. Only `daemon status` and an explicit daemon
+  `stop`/`restart` authenticate such a Host through the administrative identity
+  carrier, to diagnose it truthfully and let the operator stop or restart it
+  safely (see [host-daemon.md](./host-daemon.md#daemon-management-commands)).
 - **Explicit Host-stop-on-exit (M6 UX PR2).** The ordinary Client detach above
   is the default and never stops a Host. ONE narrow, separately authorized
   exception exists: when a running Daemon Client has itself made a verified
@@ -606,8 +609,9 @@ Daemon TUI main-view occupancy contract; `local/2` (the previous Split-mode
 baseline) and `local/1` pairs are refused at connect with
 `HOST_PROTOCOL_INCOMPATIBLE`, and a refusal never stops, replaces or mutates the
 live Host or its running Turns. There is no automatic reuse of an old-protocol
-Host: adopting a new release across a `local/2` → `local/3` boundary requires the
-explicit safe stop/install/start procedure in the daemon guide.
+Host: adopting a new release across a `local/2` → `local/3` protocol boundary or
+a DSH runtime boundary requires stopping before upgrading or running the explicit
+safe stop/restart/install recovery procedure in the [daemon guide](../guides/daemon.md#adopt-an-installed-update-linux--macos).
 
 The Client's DSH runtime identity is the DSH installation that owns the CLI in
 Direct, or the official Profile launcher's install anchor in a Split surface
@@ -641,9 +645,11 @@ compares only the protocol and exact DSH runtime, while the Host must publish
 its own exact protocol, bundle, DSH runtime and build fingerprint.
 Authentication then compares every identity field, including the Host buildId
 and bundle, against the registry, and generation currentness compares the same
-Host's full identity. A protocol or DSH mismatch never stops, replaces or
-mutates the live Host; the Client reports the refusal and in-memory work stays
-with the Host.
+Host's full identity. A protocol or DSH mismatch never lets a business Client
+stop, replace or mutate the live Host; the Client reports the refusal and
+in-memory work stays with the Host (explicit administrative `daemon
+stop`/`restart` identity recovery is governed separately by
+[host-daemon.md](./host-daemon.md#daemon-management-commands)).
 
 ### Host composition and the built-in PiTui runtime
 
