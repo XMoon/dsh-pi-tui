@@ -618,27 +618,36 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     officialServices: { sessionTitle: true },
     workRoot,
   })
-  try {
-    await waitForInputDelivery(fixture.pane)
-    const ctx = fixture.ctx as unknown as { get(name: string): unknown }
-    const agents = ctx.get('agents') as {
-      get(id: string): { readonly session: { readonly id: string } } | undefined
-      resume(options: unknown): Promise<unknown>
-    }
-    const persistence = ctx.get('sessionPersistence') as {
+  const ctx = fixture.ctx as unknown as { get(name: string): unknown }
+  const agents = ctx.get('agents') as {
+    get(id: string): { readonly session: { readonly id: string } } | undefined
+    resume(this: unknown, options: unknown): Promise<unknown>
+    create(this: unknown, options: unknown): Promise<unknown>
+  }
+  const persistence = ctx.get('sessionPersistence') as {
       open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown }[] }>; close(): Promise<void> }>
     }
     const readEvents = async (id: string): Promise<readonly { type: string; data?: unknown }[]> => {
       const handle = await persistence.open(id as never, 'read')
       try { return (await handle.read()).events } finally { await handle.close() }
     }
-    const resumeCalls: string[] = []
-    const originalResume = agents.resume.bind(agents)
-    agents.resume = (async function (this: typeof agents, options: unknown) {
-      resumeCalls.push(String((options as { readonly resumeSessionId?: unknown }).resumeSessionId))
-      return await originalResume(options)
-    }) as typeof agents.resume
-    t.after(() => { agents.resume = originalResume as typeof agents.resume })
+  // A narrow test-local call-through over the REAL agents service (the same
+  // technique as the Pin case in this file): the unbound originals are saved
+  // and restored exactly, so every acquisition the refusal could cause is
+  // observed at the real service seam.
+  const originalResume = agents.resume
+  const originalCreate = agents.create
+  const acquisitions: Array<{ readonly verb: 'resume' | 'create'; readonly sessionId: string }> = []
+  agents.resume = function (this: unknown, options: unknown) {
+    acquisitions.push({ verb: 'resume', sessionId: String((options as { readonly resumeSessionId?: unknown })?.resumeSessionId) })
+    return originalResume.call(this, options)
+  }
+  agents.create = function (this: unknown, options: unknown) {
+    acquisitions.push({ verb: 'create', sessionId: String((options as { readonly sessionId?: unknown })?.sessionId) })
+    return originalCreate.call(this, options)
+  }
+  try {
+    await waitForInputDelivery(fixture.pane)
     const bEventsBefore = await readEvents(b)
     assert.equal(agents.get(b), undefined, 'the ordinary B is cold with no Agent')
     assert.ok(bEventsBefore.some(event => event.type === 'user/message'), 'B is a real nonblank persisted Session')
@@ -654,13 +663,26 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     await waitFor('the ordinary cold Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
     assert.ok((props(fixture.pane).items as Array<{ label?: string }>).some(item => item.label === 'Rename session [R]'),
       'the ordinary cold row offers Rename')
+    const openRequiredNotice = 'Open this session before renaming (Direct mode)'
+    const dockText = (): string => wireNodes(fixture.pane)
+      .filter(node => node.id.includes('dock'))
+      .map(node => typeof node.p.text === 'string' ? node.p.text : JSON.stringify(node.p))
+      .join(' ')
+    assert.equal(dockText().includes(openRequiredNotice), false,
+      'the Open-required notice is not on screen before the Rename action')
     sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the ordinary cold Rename is highlighted', () => props(fixture.pane).selected === 'action:rename')
     sendPickerAction(fixture.pane, 'select', BROWSER)
-    await waitFor('the ordinary cold refusal does not open a writable editor', () =>
-      String(props(fixture.pane).title) !== 'Rename session')
+    // The terminal observation is the REAL notice the presenter publishes after
+    // it returns to Browse; a missing picker or an ignored action cannot
+    // satisfy it.
+    await waitFor('the real Open-required notice is published after the action', () =>
+      dockText().includes(openRequiredNotice))
+    await waitFor('the refusal returns to Browse with the exact cold B still selected', () =>
+      String(props(fixture.pane).title) !== 'Session Actions' && props(fixture.pane).selected === `session:${b}`)
+    assert.notEqual(String(props(fixture.pane).title), 'Rename session', 'the refusal opens no writable editor')
     assert.equal(agents.get(b), undefined, 'cold Rename acquires no Agent')
-    assert.deepEqual(resumeCalls, [], 'cold Rename performs no explicit Open')
+    assert.equal(acquisitions.length, 0, 'the settled cold refusal performed zero resume and zero create')
     assert.deepEqual(await readEvents(b), bEventsBefore, 'cold Rename appends no title/turn/queue event')
 
     if (pickerNode(fixture.pane, BROWSER) === undefined) await submitCommand(fixture.pane, '/sessions')
@@ -668,8 +690,16 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('B remains selected for explicit Open', () => props(fixture.pane).selected === `session:${b}`)
     sendActivate(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
-    await waitFor('ordinary explicit Open acquires B through the production resume path', () =>
-      agents.get(b) !== undefined && resumeCalls.some(call => call === b))
+    // The positive control: ordinary Open performs exactly one resume of B and
+    // zero create, and B becomes the committed current subject.
+    const resumesOfB = (): number => acquisitions.filter(call => call.verb === 'resume' && call.sessionId === b).length
+    await waitFor('ordinary explicit Open resumes B exactly once and commits it current', () =>
+      resumesOfB() === 1 && pickerNode(fixture.pane, BROWSER) === undefined)
+    await waitFor('the committed current surface shows B', () =>
+      fixture.pane.output.text().includes(b.slice(0, 8)))
+    assert.equal(acquisitions.length, 1, 'the whole segment performed exactly one acquisition')
+    assert.equal(resumesOfB(), 1, 'ordinary explicit Open resumed B exactly once')
+    assert.equal(acquisitions.filter(call => call.verb === 'create').length, 0, 'ordinary explicit Open created nothing')
     assert.equal(agents.get(b)?.session.id, b)
 
     // The current positive uses the same ordinary B and the real current writer.
@@ -736,12 +766,16 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     assert.equal((sameTitleEvents.at(-1)?.data as { title?: string } | undefined)?.title, 'ordinary Current Title',
       'explicit same-title Save writes the same normalized title, not a no-op/CAS')
   } finally {
+    agents.resume = originalResume
+    agents.create = originalCreate
     // bounded teardown window owned by the real Direct production fixture
     await fixture.settle()
   }
 })
 
 test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct composition assembly', async (t) => {
+  const isUserTitle = (event: { type: string; data?: unknown }): boolean =>
+    event.type === 'session/title' && (event.data as { source?: { kind?: string } }).source?.kind === 'user'
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const life = testLifecycle(t)
   const fixture = await createDirectTspFixture(life, {
@@ -766,14 +800,30 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     }
     await waitFor('the current Agent is idle', () => agents.list()[0]?.status === 'idle')
     const currentId = agents.list()[0]!.session.id
+    const readCurrentEvents = async (): Promise<readonly { type: string; data?: unknown }[]> => {
+      const handle = await persistence.open(currentId as never, 'read')
+      try { return (await handle.read()).events } finally { await handle.close() }
+    }
     const titleService = ctx.get('sessionTitle') as unknown as {
       rename(session: unknown, title: string): { readonly title: string; readonly eventSeq: number }
     }
     titleService.rename(agents.get(currentId)!.session, 'Production seed')
     await sessions.flush(agents.get(currentId)!.session)
 
-    await submitCommand(fixture.pane, '/sessions')
-    await waitFor('the production Browser opens', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    // The main composer draft is a SEPARATE owner from the Rename edit buffer:
+    // the registered /sessions route opens the Browser with a nonempty draft
+    // retained (the already-proven route in this file), and Rename Cancel and
+    // Save must both leave it byte-exact and usable afterwards.
+    const draft = 'draft kept across the selected rename'
+    fixture.pane.input.type(draft)
+    await waitFor('the composer holds the nonempty draft', () => composerText(fixture.pane) === draft)
+    const commands = ctx.get('commands') as unknown as {
+      execute(agent: unknown, line: string, attachments: readonly unknown[], signal: AbortSignal): Promise<unknown>
+    }
+    await commands.execute(agents.get(currentId), '/sessions', [], new AbortController().signal)
+    await waitFor('the production Browser opens with the draft retained', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    await waitFor('the Browser lists the current Session', () =>
+      (props(fixture.pane).items as Array<{ id?: string }>).some(item => item.id === `session:${currentId}`))
     const entry = (props(fixture.pane).items as Array<{ id?: string }>).find(item => item.id === `session:${currentId}`)
     assert.ok(entry, JSON.stringify((props(fixture.pane).items as Array<{ id?: string }>).map(item => item.id)))
     sendSelect(fixture.pane, String(entry!.id), pickerNode(fixture.pane, BROWSER)!.id)
@@ -794,17 +844,35 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     sendPickerAction(fixture.pane, 'select', BROWSER)
     await waitFor('the production Rename editor opens', () => String(props(fixture.pane).title) === 'Rename session')
     assert.equal(props(fixture.pane).query, 'Production seed')
+    // Cancel the edit: nothing is written and the main draft is untouched.
+    fixture.pane.key('\x1b')
+    await waitFor('Cancel returns to the Actions page without an editor', () =>
+      String(props(fixture.pane).title) !== 'Rename session' && props(fixture.pane).selected === 'action:rename')
+    assert.equal(composerText(fixture.pane), draft, 'Rename Cancel leaves the main composer draft byte-exact')
+    const titlesBeforeCancel = ((await readCurrentEvents())).filter(isUserTitle).length
+    // Re-enter and perform the real Save; the typed edit buffer is NOT the draft.
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the production Rename editor reopens', () => String(props(fixture.pane).title) === 'Rename session')
     await fixture.pane.input.type(' updated')
     await waitFor('the production editor receives the raw edit', () => props(fixture.pane).query === 'Production seed updated')
     fixture.pane.input.type('\r')
     await waitFor('the production editor closes after save', () => String(props(fixture.pane).title) !== 'Rename session')
     await sessions.flush(agents.get(currentId)!.session)
-    const handle = await persistence.open(currentId as never, 'read')
-    let events: readonly { type: string; data?: unknown }[] = []
-    try { events = (await handle.read()).events } finally { await handle.close() }
-    const titles = events.filter(event => event.type === 'session/title'
-      && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+    const titles = (await readCurrentEvents()).filter(isUserTitle)
     assert.equal((titles.at(-1)?.data as { title?: string } | undefined)?.title, 'Production seed updated')
+    assert.equal(titles.length, titlesBeforeCancel + 1, 'Cancel wrote nothing; Save appended exactly one user title')
+    // Back out of Actions and close the Browser: the draft survives the whole
+    // journey and is still a usable composer line.
+    fixture.pane.key('\x1b')
+    await waitFor('Back returns to Browse', () => String(props(fixture.pane).title) !== 'Session Actions')
+    assert.equal(composerText(fixture.pane), draft, 'Rename Save leaves the main composer draft byte-exact')
+    fixture.pane.key('\x1b')
+    await waitFor('the Browser closes', () => pickerNode(fixture.pane, BROWSER) === undefined)
+    assert.equal(composerText(fixture.pane), draft, 'the retained draft is still the composer line after Close')
+    await waitForInputDelivery(fixture.pane)
+    const callsBeforeUse = fixture.modelCalls()
+    fixture.pane.input.type('\r')
+    await waitFor('the retained draft dispatches one real turn', () => fixture.modelCalls() === callsBeforeUse + 1)
 
   } finally {
     diag.dispose()

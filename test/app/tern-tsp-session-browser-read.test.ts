@@ -1029,7 +1029,13 @@ function inspectorFactsOf(probe: InspectorProbe): SessionWorkspaceFactsPort {
   }
 }
 
-function exactTitleFacts(readTitle: () => string | null): SessionWorkspaceFactsPort {
+function exactTitleFacts(
+  readTitle: () => string | null,
+  /** Test-local capture of the REAL source invalidation callback, so a
+   *  controlled title source can report its own change exactly like the
+   *  production exact source does on a Host title event. */
+  captureInvalidate?: (invalidate: (reason: import('../../src/runtime/session-workspace-facts-port.ts').InspectorInvalidation) => void) => void,
+): SessionWorkspaceFactsPort {
   return {
     readActivity: async () => [],
     observeActivity: () => inertActivityObservation(),
@@ -1040,7 +1046,9 @@ function exactTitleFacts(readTitle: () => string | null): SessionWorkspaceFactsP
         await new Promise<void>(() => {})
       },
     }),
-    openInspector: (sessionId) => ({
+    openInspector: (sessionId, onInvalidate) => {
+      captureInvalidate?.(onInvalidate)
+      return {
       read: async () => {
         const title = readTitle()
         return {
@@ -1054,7 +1062,8 @@ function exactTitleFacts(readTitle: () => string | null): SessionWorkspaceFactsP
         }
       },
       dispose: () => {},
-    }),
+      }
+    },
   }
 }
 
@@ -1425,40 +1434,79 @@ test('INS-O8 a typed direct resume that closes the panel starts no Inspector rea
   assert.equal(probe.states.length, 0, 'a typed direct resume that retires the panel never starts a read')
 })
 
-test('a settled selected rename requests ONE coalesced trailing authoritative refresh', async (t) => {
+test('a settled selected rename requests ONE coalesced trailing authoritative refresh that re-reconciles Search metadata', async (t) => {
   let listCalls = 0
   const second = deferred<SessionSummary[]>()
   const third = deferred<SessionSummary[]>()
+  let searchCalls = 0
   const read = reader({
     list: async () => {
       listCalls += 1
       if (listCalls === 2) return second.promise
       if (listCalls === 3) return third.promise
-      return [row('session-current', { title: 'old title' }), row('session-other', { title: 'sibling' })]
+      return [
+        row('session-other', { title: 'sibling' }),
+        row('session-sibling', { title: 'sibling docs' }),
+        row('session-current', { title: 'old title' }),
+      ]
     },
     projectionBatch: async rows => new Map(rows.map(entry => [entry.id, {
       ...(entry.title === undefined ? {} : { title: entry.title }),
     }])),
+    // ONE authoritative Host content page for the query: the selected target
+    // has an independent content hit, in a known order with a known hasMore.
+    search: async () => {
+      searchCalls += 1
+      return {
+        items: [{ sessionId: 'session-other', snippet: 'sibling excerpt' }],
+        hasMore: true,
+      }
+    },
   })
   const probe = new PresentationProbe()
+  // The authoritative exact Inspector title follows the real title source.
+  let exactTitle: string | null = 'sibling'
   let renameCalls = 0
+  let invalidateExact: ((reason: import('../../src/runtime/session-workspace-facts-port.ts').InspectorInvalidation) => void) | undefined
   const { owner, diag } = ownerFor(probe, read, {
-    sessionWorkspaceFacts: exactTitleFacts(() => 'sibling'),
+    sessionWorkspaceFacts: exactTitleFacts(() => exactTitle, invalidate => { invalidateExact = invalidate }),
     onRenameAdmission: () => ({
       kind: 'editable',
       intent: { kind: 'selected-session-rename-intent' },
     }),
-    onRenameSession: async () => {
+    onRenameSession: async (_intent, rawTitle) => {
       renameCalls += 1
-      return { kind: 'renamed', title: 'new title', notice: 'Session renamed' }
+      exactTitle = rawTitle
+      // The exact source reports its own same-id change, as the production
+      // source does when the Host commits the title event.
+      invalidateExact?.('changed')
+      return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
     },
   })
   t.after(() => { owner.dispose(); diag.dispose() })
-  owner.open()
-  await waitUntil('the first roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  owner.open({ initialQuery: 'sibling' })
+  await waitUntil('the first roster and its merged Search page are accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-sibling') === true
+    && probe.latest()?.searchState === 'ready'
+    && probe.latest()?.searchResults.length === 2)
   assert.equal(listCalls, 1)
+  const sourcesOf = () => (probe.latest()?.searchResults ?? []).map(result => [result.row.id, result.source] as const)
+  // The settled (ready, not refreshing) exact Inspector title of the selected id.
+  const settledInspectorTitle = (sessionId: string): string | null | undefined => {
+    const inspector = probe.latest()?.inspector
+    if (inspector?.state !== 'ready' || inspector.sessionId !== sessionId || inspector.refreshing) return undefined
+    return inspector.data.titleKnown === true ? inspector.data.title ?? null : undefined
+  }
+  // Before the write: the selected row is Both (metadata + independent content),
+  // the sibling is a metadata-only hit; content rank and hasMore are the Host's.
+  assert.deepEqual(sourcesOf(), [['session-other', 'Both'], ['session-sibling', 'Metadata']])
+  assert.equal(probe.latest()?.hasMore, true)
+  const contentOrder = (probe.latest()?.searchResults ?? []).filter(result => result.snippet !== undefined)
+    .map(result => [result.row.id, result.snippet])
+  const searchesAtStart = searchCalls
 
   await selectExact(probe, 'session-other')
+  assert.equal(settledInspectorTitle('session-other'), 'sibling', 'the selected Inspector cut shows the pre-write authoritative title')
   // A refresh is already in flight when the title settlement arrives.
   owner.refresh()
   await waitUntil('the in-flight refresh starts', () => listCalls === 2)
@@ -1470,18 +1518,52 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
   const outcome = await probe.requests[0]!.onRenameSession!(admission.intent, 'new title')
   assert.deepEqual(outcome, { kind: 'renamed', title: 'new title', notice: 'Session renamed' })
   assert.equal(renameCalls, 1)
+  assert.equal(probe.latest()?.query, 'sibling', 'the write never touches the Search query')
+  // The in-flight OLD list settles with the OLD title: it must not be read as
+  // the post-write authority, and the one trailing refresh still runs.
   second.resolve([
-    row('session-current', { title: 'old title' }),
     row('session-other', { title: 'sibling' }),
+    row('session-sibling', { title: 'sibling docs' }),
+    row('session-current', { title: 'old title' }),
   ])
   await waitUntil('the coalesced trailing refresh starts', () => listCalls === 3)
+  // The authoritative post-write list: the renamed row no longer matches the
+  // query by title, while a different row now does.
   third.resolve([
-    row('session-current', { title: 'old title' }),
     row('session-other', { title: 'new title' }),
+    row('session-sibling', { title: 'sibling docs' }),
+    row('session-current', { title: 'old title' }),
+    row('session-newly-named', { title: 'sibling again' }),
   ])
   await waitUntil('the authoritative new title reaches the open snapshot', () =>
     probe.latest()?.rows.find(entry => entry.id === 'session-other')?.title === 'new title')
   assert.equal(listCalls, 3, 'exactly one trailing refresh; no parallel second read')
+  // Search metadata is re-reconciled through the SAME accepted Host content
+  // page: the obsolete metadata-only hit for the renamed row is gone (it keeps
+  // only its real content hit, downgraded Both -> Content), the surviving
+  // metadata hit stays, and a newly matching title appears.
+  assert.deepEqual(sourcesOf(), [
+    ['session-sibling', 'Metadata'],
+    ['session-newly-named', 'Metadata'],
+    ['session-other', 'Content'],
+  ])
+  assert.deepEqual(
+    (probe.latest()?.searchResults ?? []).filter(result => result.snippet !== undefined)
+      .map(result => [result.row.id, result.snippet]),
+    contentOrder,
+    'the real Host content rank and excerpt are preserved exactly')
+  assert.equal(probe.latest()?.hasMore, true, 'hasMore stays the Host fact')
+  assert.equal(probe.latest()?.query, 'sibling')
+  // The new accepted roster revision runs the existing roster-change path,
+  // which re-reads the SAME Host content page once; there is no extra search
+  // beyond that single existing path (no second observer, poll or retry).
+  assert.equal(searchCalls, searchesAtStart + 1, 'exactly the existing roster-revision content re-read; no additional search')
+  // The selected Inspector re-reads the same id and shows the NEW authoritative
+  // title; the old cut never overrides it.
+  await waitUntil('the selected Inspector shows the new authoritative title', () =>
+    settledInspectorTitle('session-other') === 'new title')
+  assert.equal(probe.latest()?.rows.find(entry => entry.id === 'session-current')?.title, 'old title',
+    'the unrelated Session keeps its own title')
 })
 
 test('a refused rename does not schedule a roster refresh', async (t) => {
