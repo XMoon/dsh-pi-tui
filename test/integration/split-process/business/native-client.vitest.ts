@@ -9808,7 +9808,7 @@ test('preserves pending interactions across native root startup and replacement'
     const nativeEntry = await loadNativeEntryForTest(scene)
     const host = await scene.startHost({ scenario: 'question', officialKeyedQuestion: true })
     const origin = defined(host.ready.localHost.origin, 'startup Host origin')
-    const tuiLabel = 'g2-pending-replacement'
+    const tuiLabel = 'g2-pending-startup'
     tui = await scene.startClient({ label: tuiLabel, ...clientDirectories(scene, tuiLabel) })
     const firstSessionId = await openTuiSession(scene, tui, 'g2 startup peer')
     const firstWorkIndex = fixtureHelpers.readC1WorkEvents(host.workloadRoot!).length
@@ -9884,6 +9884,9 @@ test('preserves pending interactions across native root startup and replacement'
       'startup Host settlement')
     expect(wireResults.some(result => result.outcome === 'result'), 'the startup Native result observer has a positive result').toBe(true)
     await waitFor('startup pending zero', () => ok(firstClient!.status(), 'startup status').pendingInteractions, pending => pending === 0)
+    await waitForTuiTextGone(tui, '[1] Proceed', 'startup peer question modal closed')
+    await exitTuiForTest(tui, 'g2 startup peer')
+    tui = undefined
     await firstHandle.close()
     firstHandle = undefined
     await firstClient.close()
@@ -9892,6 +9895,8 @@ test('preserves pending interactions across native root startup and replacement'
     // A new pending Question is created while the previous Native root is
     // gone. A fresh root must answer the same original invocation; no handle
     // from the old root may survive.
+    const replacementLabel = 'g2-pending-replacement'
+    tui = await scene.startClient({ label: replacementLabel, ...clientDirectories(scene, replacementLabel) })
     const secondSessionId = await openTuiSession(scene, tui, 'g2 replacement peer')
     await submitTuiPrompt(scene, tui, secondSessionId,
       'interaction replacement acp-question-blocking', 'g2 replacement peer prompt')
@@ -9946,6 +9951,9 @@ test('preserves pending interactions across native root startup and replacement'
       expect(hostAfter.localHost.instanceId).toBe(host.ready.localHost.instanceId)
       expect(hostAfter.localHost.hostPid).toBe(host.ready.localHost.hostPid)
       await waitFor('replacement pending zero', () => ok(secondClient.status(), 'replacement status').pendingInteractions, pending => pending === 0)
+      await waitForTuiTextGone(tui, '[1] Proceed', 'replacement peer question modal closed')
+      await exitTuiForTest(tui, 'g2 replacement peer')
+      tui = undefined
       writeFileSync(join(evidenceDir, 'g2-startup-replacement.json'), JSON.stringify({
         candidate: scene.candidate,
         first: { sessionId: firstSessionId, callId: firstCallId, listResponse, pendingFrame },
@@ -9960,6 +9968,8 @@ test('preserves pending interactions across native root startup and replacement'
     // Native callback is held. The Native callback signal aborts, no Native
     // result is written, and only the peer's Host settlement wins.
     {
+      const peerLabel = 'g2-pending-peer-winner'
+      tui = await scene.startClient({ label: peerLabel, ...clientDirectories(scene, peerLabel) })
       const thirdSessionId = await openTuiSession(scene, tui, 'g2 peer-winner')
       await submitTuiPrompt(scene, tui, thirdSessionId,
         'interaction peer-winner acp-question-blocking', 'g2 peer-winner prompt')
@@ -9995,14 +10005,14 @@ test('preserves pending interactions across native root startup and replacement'
         await waitFor('peer-winner pending zero', () => ok(thirdClient.status(), 'peer-winner status').pendingInteractions, pending => pending === 0)
         await waitForTuiTextGone(tui, 'Review your answer before submit', 'peer-winner review modal closed')
         await waitForTuiTextGone(tui, '[1] Proceed', 'peer-winner question modal closed')
+        await exitTuiForTest(tui, 'g2 peer-winner peer')
+        tui = undefined
       } finally {
         await thirdHandle?.close()
         await thirdClient.close()
       }
     }
 
-    await exitTuiForTest(tui, 'g2 pending peer')
-    tui = undefined
     await scene.stopHost(host)
   } finally {
     globalThis.fetch = originalFetch
