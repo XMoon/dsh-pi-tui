@@ -1798,8 +1798,9 @@ export class TspSessionBrowser {
     panel.renameSubmitting = false
     panel.page = 'rename'
     panel.pageVisit += 1
+    // No footer exists on this page, so no footer focus is initialized; the
+    // zone stays `list` so Enter/Esc/edit keys always reach the editor.
     panel.zone = 'list'
-    panel.footerFocus = 'select'
     this.change(panel)
   }
 
@@ -2262,11 +2263,6 @@ export class TspSessionBrowser {
   }
 
   private footerIntent(panel: SessionBrowserPanel, base: FooterBase): void {
-    if (panel.page === 'rename') {
-      if (base === 'back') this.closeRename(panel, true)
-      else if (base === 'select') this.saveRename(panel)
-      return
-    }
     if (panel.page === 'actions' || panel.page === 'view') {
       if (base === 'back') {
         this.closeMenuPage(panel)
@@ -2653,16 +2649,15 @@ export class TspSessionBrowser {
     return undefined
   }
 
+  /** The Rename editor has NO footer: its Save/Cancel are the native field's
+   *  attached buttons, so the input itself is the one edit seat. Tab/Shift+Tab
+   *  are left to the client's own native focus behaviour (never a route into a
+   *  nonexistent application footer); Enter saves and Esc cancels from every
+   *  key, and every other key edits the same raw buffer. */
   private renameKeyIntent(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
     if (panel.renameSubmitting) return undefined
     if (key.name === 'escape') return { kind: 'rename-cancel' }
-    if (key.name === 'tab') return { kind: 'zone', zone: panel.zone === 'footer' ? 'list' : 'footer' }
-    if (panel.zone === 'footer') {
-      if (key.name === 'left' || key.name === 'up') return { kind: 'footer-focus', delta: -1 }
-      if (key.name === 'right' || key.name === 'down') return { kind: 'footer-focus', delta: 1 }
-      if (key.name === 'enter' || key.name === 'return') return { kind: 'footer-activate' }
-      return undefined
-    }
+    if (key.name === 'tab') return undefined
     if (key.name === 'enter' || key.name === 'return') return { kind: 'rename-save' }
     return editRename(panel, key)
   }

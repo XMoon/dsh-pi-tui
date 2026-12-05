@@ -1838,6 +1838,8 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   // feature it requires, and NO `kv`. Details must still open with the ORIGINAL text
   // facts in the same order, Back must still return to the same query/selection, and
   // the missing display kind must not turn a read-only page into a write.
+  let renameDispatches = 0
+  let renameAdmissions = 0
   const m = await mounted(t, reader({
     list: async () => [row('session-current', { live: true, preset: 'reviewer', parentSession: undefined })],
     projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, { title: 'Current title', preset: 'reviewer' }])),
@@ -1845,6 +1847,12 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   }), false, 'ready', {}, {
     kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'picker', 'row', 'overlay', 'text'],
     features: ['flow', 'styles', 'scroll'],
+  }, undefined, {
+    // The application DOES offer Rename and Pin here, so the Rename omission
+    // below is the handshake's doing, not a missing business capability.
+    onRenameSession: async () => { renameDispatches += 1; return { kind: 'renamed', title: 'x', notice: 'Session renamed' } },
+    onRenameAdmission: () => { renameAdmissions += 1; return { kind: 'editable', intent: { kind: 'selected-session-rename-intent' } } },
+    onPinSession: async () => ({ kind: 'pinned', notice: 'Session pinned' }),
   })
   const { pane } = m
   assert.ok(m.renderer.sessionBrowserPresentation, 'the missing `kv` kind refuses no business entry')
@@ -1876,6 +1884,23 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   pane.key('\u001b')
   await waitUntil('Esc returns from the degraded Details', () => details(pane) === undefined && picker(pane) !== undefined)
   assert.equal(m.resumeIntents.length, 0, 'a degraded Reader is still read-only')
+
+  // The native Rename editor is a `field` wrapping an `input`; this pane
+  // negotiated neither. The application's Rename capability must be withheld
+  // on the composition boundary: the Actions page offers no Rename verb, no
+  // `field`/`input` node reaches the pane, and nothing is admitted/dispatched.
+  await openActions(pane)
+  assert.equal(items(pane).some(item => item.label === 'Rename session [R]'), false,
+    `a pane without input+field offers no Rename verb: ${JSON.stringify(items(pane).map(item => item.label))}`)
+  assert.ok(items(pane).length > 0 && items(pane).some(item => item.label !== 'Rename session [R]'),
+    `the Actions page still lists its other items: ${JSON.stringify(items(pane).map(item => item.label))}`)
+  assert.equal(items(pane).some(item => String(item.id).startsWith('action:rename')), false, 'no Rename action row exists either')
+  assert.equal(layerNodes(pane, BROWSER).some(node => node.k === 'field' || node.k === 'input'), false,
+    'no unsupported editor node reaches a pane that cannot draw it')
+  assert.equal(renameAdmissions, 0, 'no Rename admission is consulted')
+  assert.equal(renameDispatches, 0, 'no Rename write is dispatched')
+  pane.key('\u001b')
+  await waitUntil('Back returns to Browse', () => picker(pane) !== undefined && details(pane) === undefined)
 })
 
 test('native Session: a KV re-render and a resize never remount the Reader body', async (t) => {
@@ -3703,12 +3728,24 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
   // The client's real native edit: append at the caret.
   sendRenameEdit(pane, 'Other title'.length, 'Other title'.length, ' updated')
   await waitUntil('the native edit updates the same raw buffer', () => renameValue(pane) === 'Other title updated')
-  sendRenameButton(pane, 'rename-save')
+  // The editor has NO footer: an application-delivered Tab/Shift+Tab must not
+  // move the edit seat into a nonexistent footer (where Enter would become a
+  // no-op and key edits would vanish). The input stays the seat: a subsequent
+  // real key edit lands and Enter still commits the SAME Save route.
+  pane.key('\t')
+  pane.key('\x1b[Z')
+  await waitUntil('Tab/Shift+Tab leave the editor open on the same buffer', () =>
+    renameInput(pane) !== undefined && renameValue(pane) === 'Other title updated')
+  pane.input.type('!')
+  await waitUntil('a key edit after Tab still lands in the same raw buffer', () => renameValue(pane) === 'Other title updated!')
+  pane.key('\r')
+  await waitUntil('Enter after Tab still commits through the same Save route', () =>
+    renameInput(pane) === undefined && picker(pane) !== undefined)
   await waitUntil('the editor returns to the Browser after the commit', () =>
     renameInput(pane) === undefined && picker(pane) !== undefined)
   assert.deepEqual(calls, [{
     target: { sessionId: 'session-rename', viewRevision: 1, formatStatus: 'current', origin: 'list' },
-    title: 'Other title updated',
+    title: 'Other title updated!',
   }], 'Save dispatches one exact-target title write')
   assert.equal(String(items(pane).find(item => item.id === 'session:session-rename')?.label), 'Other title',
     'the row title is not optimistically rewritten; the authoritative refresh owns it')

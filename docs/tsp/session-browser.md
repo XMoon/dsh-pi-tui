@@ -300,7 +300,10 @@ production default; TSP keeps the experimental opt-in described in
   is never optimistically rewritten; the shared read owner's post-settlement
   authoritative refresh owns the visible title and Search metadata. An empty
   title disables Save; a pending Save disables both buttons and shows the
-  busy state.
+  busy state. The editor needs the negotiated `input` and `field` kinds: a pane
+  without both is offered no Rename verb at all (the other Browser commands
+  stay on the base gate), never a form it cannot present. The editor has no
+  footer; Tab/Shift+Tab are left to the client's native focus behaviour.
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a
