@@ -128,6 +128,25 @@ function sessionRow(frame: string, sessionId: string): string | undefined {
     && boundary(line))
 }
 
+/** A painted left-column row with the exact visible title (not the Overview). */
+function titledSessionRow(frame: string, title: string): string | undefined {
+  return frame.split('\n').find(line =>
+    (line.startsWith('    ') || line.startsWith('>   '))
+    && line.slice(0, 60).includes(title))
+}
+
+/** The nearest official Workspace folder header above one painted left row. */
+function workspaceFolderOfLine(frame: string, row: string | undefined): string | undefined {
+  if (row === undefined) return undefined
+  const lines = frame.split('\n')
+  const index = lines.indexOf(row)
+  if (index < 0) return undefined
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    if (/^[▾▸] /u.test(lines[cursor]!.trimStart())) return lines[cursor]!.trim()
+  }
+  return undefined
+}
+
 function composerDraft(frame: string): string | undefined {
   const lines = frame.split('\n')
   const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯'))
@@ -1331,6 +1350,19 @@ test('forks a completed non-current Session with an official titled collision an
     // Explicitly Open the published child through the SAME Browser. The fork
     // was committed from Search results, so Backspace/Shift+Tab returns to Browse.
     await leaveSearchToBrowse(clientA, 'A leaves the fork search context')
+    // Membership authority is the official Workspace tree, not the shared cwd.
+    // Both B and the published child are painted under the SAME official folder
+    // before any explicit Open; a flat/fallback list does not satisfy this.
+    const membershipFrame = await waitFramePredicate(clientA, frame => {
+      if (!frame.includes('Close [Esc]')) return false
+      const sourceFolder = workspaceFolderOfLine(frame, titledSessionRow(frame, 'Topic (1)'))
+      const childFolder = workspaceFolderOfLine(frame, titledSessionRow(frame, 'Topic (3)'))
+      return sourceFolder !== undefined && sourceFolder === childFolder
+        && !sourceFolder.includes('Unassigned')
+    }, 'B and the child are grouped in the same official Workspace folder', 60_000)
+    expect(workspaceFolderOfLine(membershipFrame, titledSessionRow(membershipFrame, 'Topic (3)')),
+      'the child shares the source official Workspace membership')
+      .toBe(workspaceFolderOfLine(membershipFrame, titledSessionRow(membershipFrame, 'Topic (1)')))
     await clientA.press('/')
     await waitFrame(clientA, 'Search all workspaces', 'A re-enters search for the child', 30_000)
     await clientA.press('Ctrl+U')
