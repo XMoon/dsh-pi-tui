@@ -1376,9 +1376,9 @@ jobs:
 
       # The ONE execution step. Native Vitest CLI only: the fixed Release
       # cases are two exact top-level titles; a manual selector runs its whole
-      # file without a name filter. The JSON reporter and the raw stdout/stderr
-      # stay in the job-private report directory and are never uploaded; a
-      # refused run prints the caught failure so the job log can name its cause.
+      # file without a name filter. Vitest's own output streams to the job log
+      # like every other job; the JSON report stays in the job-private
+      # directory and only the fixed-key failure record is ever uploaded.
       - name: Run packed Split qualification
         id: split_qualification
         shell: bash
@@ -1428,13 +1428,12 @@ jobs:
             echo "running $project $file${title:+ (exact title)}"
             local list_rc=0
             if pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
-                 --filesOnly --json="$list" "$file" >"$case_root/list.stdout" 2>"$case_root/list.stderr"; then
+                 --filesOnly --json="$list" "$file"; then
               list_rc=0
             else
               list_rc=$?
             fi
             if [ "$list_rc" -ne 0 ]; then
-              cat "$case_root/list.stdout" "$case_root/list.stderr"
               fail discovery "$project-native-discovery-failed" "project=$project" "file=$file" "exitCode=$list_rc"
             fi
             if ! node - "$list" "$project" "$expected" <<'NODE'
@@ -1446,14 +1445,13 @@ jobs:
           if (fs.realpathSync(rows[0].file) !== expected) process.exit(1)
           NODE
             then
-              cat "$case_root/list.stdout" "$case_root/list.stderr"
               fail discovery "$project-native-discovery-mismatch" "project=$project" "file=$file"
             fi
             local args=(run --config vitest.split.config.ts --project "$project" "$file"
               --reporter=json --outputFile="$result" --passWithNoTests=false --allowOnly=false)
             if [ -n "$title" ]; then args+=(--testNamePattern "^${title}\$"); fi
             rc=0
-            if pnpm exec vitest "${args[@]}" >"$case_root/run.stdout" 2>"$case_root/run.stderr"; then
+            if pnpm exec vitest "${args[@]}"; then
               rc=0
             else
               rc=$?
@@ -1489,7 +1487,6 @@ jobs:
           console.log(Object.entries(out).map(([k, v]) => `${k}=${v}`).join('\n'))
           NODE
             )"; then
-              cat "$case_root/run.stdout" "$case_root/run.stderr"
               fail result "$project-native-result-refused" "project=$project" "file=$file" ${title:+"title=$title"} "exitCode=$rc"
             fi
             echo "passed $project $file"
