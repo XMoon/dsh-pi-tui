@@ -234,7 +234,7 @@ test('repeated identical live projection is no-op after the content commit', () 
 test('Focus collapsed and expanded streaming stays on the content path', () => {
   const { app } = startApp()
   const folder = startLiveFolder()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   showFolder(app, folder)
   app.resetTranscriptPresentationDiagnosticsForTest()
 
@@ -256,7 +256,7 @@ test('Focus collapsed and expanded streaming stays on the content path', () => {
 test('live turn finalization is structural when Focus projection shape changes', () => {
   const { app } = startApp()
   const folder = startLiveFolder()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   showFolder(app, folder)
   app.resetTranscriptPresentationDiagnosticsForTest()
 
@@ -437,7 +437,7 @@ test('fullscreen content refresh updates geometry without remounting unchanged b
 
 test('one logical Focus root survives no-op, bridged and Action refreshes', async () => {
   const { app, terminal } = startApp()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   const activity = {
     turn: 1, completed: false, assistantMessages: 0, toolCalls: 1, tools: new Map([['read', 1]]), revision: 1,
   } as TurnActivity

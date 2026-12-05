@@ -46,7 +46,7 @@ import { titleRefusalNoticeOwner, titleSuccessNoticeVisible, type TspBuiltinPick
 import type { TspCommandCompletionInstallation, TspInlineAttachmentStager } from '../surface/runtime.ts'
 import type { DeliveredFilesSnapshot } from '../../domain/deliverables/catalog.ts'
 import { copyToClipboard } from '../../client/clipboard/copy.ts'
-import { isFocusDisplayPreset, type DisplayState } from '../../domain/display/preset.ts'
+import type { DisplayState } from '../../domain/display/preset.ts'
 import { draftHasImages } from '../../client/media/draft-attachments.ts'
 import { prepareUserMessage } from '../submission/direct-message-preparation.ts'
 import type { ModelSelectionValue } from '../../domain/session/model-selection.ts'
@@ -391,7 +391,6 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   }
   /** The status owner seams the runner delegates to. */
   readonly status: {
-    forceContextMeasurement(): number | undefined
     forceContextMeasurementResult(): import('../../domain/status/context-measurement.ts').ContextMeasureResult
     sessionCwd(): string
     refresh(): void
@@ -1678,16 +1677,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ...(deps.backend.subscribeForwardedAnswerEligibility === undefined
         ? {}
         : { subscribeForwardedAnswerEligibility: deps.backend.subscribeForwardedAnswerEligibility }),
-      // PR D2: the explicit About/status force — measure NOW through the
-      // coordinator (mark dirty + semantic reader), repaint the footer
-      // cheaply, and return the fresh (or last-good) value for the panel.
-      // Panel and footer share ONE cached measurement: no duplicate reads
-      // against the coordinator's cache, no stale footer after an explicit
-      // status (round-8 finding).
-      forceContextMeasurement: () => deps.status.forceContextMeasurement(),
-      // C3: the SAME force with its observation (one coordinator measurement,
-      // no duplicated force) and the narrow status-invalidation trigger (the
-      // composition's StatusStore subscription, forwarded unchanged).
+      // C3: the explicit About/status force with its observation (mark dirty +
+      // semantic reader through the coordinator, repaint cheaply, no duplicated force).
       forceContextMeasurementResult: () => deps.status.forceContextMeasurementResult(),
       backendKind: deps.backend.kind,
       // M6 UX PR2: the process-local daemon administration capability, when
@@ -1777,14 +1768,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       progressUpdatesState: deps.promptState.progressUpdates,
       responseStyleState: deps.promptState.responseStyle,
       gitAttributionState: deps.promptState.gitAttribution,
-      /** Canonical display surface: /display and /focus compatibility both
+      /** Canonical display surface: /display and /focus both
        * read and mutate the shared DisplayState through one setter. */
       displayPreset: () => deps.displayState.preset,
       setDisplayPreset: (preset) => deps.settings.setDisplayPreset(preset),
       onDisplayPresetMutated: () => deps.settings.onDisplayPresetMutated?.(),
-      /** @deprecated Focus compatibility facade. */
-      focusEnabled: () => isFocusDisplayPreset(deps.displayState.preset),
-      setFocusMode: (enabled) => { deps.settings.setDisplayPreset(enabled ? 'focus' : 'full') },
       get pendingPreset() { return deps.presets.pending() },
       set pendingPreset(id: string | undefined) { deps.presets.setPending(id) },
       /** The effective preset id for COLD (sessionless) reads: the run-local

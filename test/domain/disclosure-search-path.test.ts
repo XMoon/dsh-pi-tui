@@ -600,7 +600,7 @@ test('fullscreen Focus does not inherit the regular master expansion', async () 
   app.setTranscriptDetailExpanded(true)
   assert.ok((await viewport(vt)).includes('file-5.ts'), 'precondition: the regular master expands the tail')
 
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   app.expandFocusTurn(1)
   const fullscreen = await viewport(vt)

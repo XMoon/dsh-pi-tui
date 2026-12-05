@@ -228,7 +228,7 @@ test('pending: fullscreen Focus defaults compact and advertises click only', asy
   const { vt, app } = startApp(100, 40)
   app.setTranscript([])
   steering(app, [longRow('p1', 'p-', 'r1')])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   let rows = await viewRows(vt)
   assert.equal(compactMarkerCount(rows), 1, 'pending defaults compact in fullscreen Focus')
@@ -241,7 +241,7 @@ test('pending: fullscreen Focus defaults compact and advertises click only', asy
   assert.ok(rows.some(row => row.includes('p-12')), 'the marker expands the pending row')
   assert.equal(collapseFooterRows(rows).length, 0, `no tail chrome inside fullscreen Focus:\n${rows.join('\n')}`)
   app.setFullscreen(false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   app.stop()
 })
 

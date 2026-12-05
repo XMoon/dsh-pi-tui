@@ -575,7 +575,7 @@ const EXTRACTED_DECLARATIONS: ReadonlyArray<readonly [string, readonly string[]]
     [
       'goalText', 'updateWelcomeCard', 'sessionCwd', 'refreshTerminalTitle', 'modelLabel',
       'deriveCompositionStatus', 'deriveWorkspaceStatus', 'deriveHostStatus', 'contextMeasurement',
-      'markContextDirty', 'refreshStatusCheap', 'refreshContextMeasurement', 'forceContextMeasurement',
+      'markContextDirty', 'refreshStatusCheap', 'refreshContextMeasurement',
       'cancelDeferredContextMeasure', 'scheduleInitialContextMeasure',
     ],
   ],

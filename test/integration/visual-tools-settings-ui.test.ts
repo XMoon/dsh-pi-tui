@@ -302,7 +302,6 @@ function mountSettingsUi(port: DirectConfigPort, live?: LiveSessionSeams): UiHar
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => false,
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged' as const, preset }),
     refreshStatus: () => {},
     copyToClipboard: async () => true,

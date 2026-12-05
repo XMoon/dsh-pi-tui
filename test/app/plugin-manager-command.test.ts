@@ -208,6 +208,8 @@ function proxyRunner(
       // reports unavailable instead of claiming "not configured".
       credentials: { available: () => false },
     },
+    displayPreset: () => app.displayPreset(),
+    setDisplayPreset: (preset: Parameters<TuiApp['setDisplayPreset']>[0]) => app.setDisplayPreset(preset),
     catalog: { models: { available: () => false } },
   }
   return new Proxy(base, {
@@ -392,6 +394,8 @@ test('the real /plugins chain mounts the PRODUCTION page and reads the inventory
       web: { available: () => false },
       credentials: { available: () => false },
     }),
+    displayPreset: () => app.displayPreset(),
+    setDisplayPreset: (preset: Parameters<TuiApp['setDisplayPreset']>[0]) => app.setDisplayPreset(preset),
     catalog: { models: { available: () => false } },
   }
   const runner = new Proxy(base, {

@@ -1005,7 +1005,6 @@ function setup(options: HarnessOptions = {}): Harness {
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => app.displayPreset() === 'focus',
     // The production `/display` owner would dispatch its OWN detached write;
     // recording the call proves the B2-B writer never routes through it (a
     // double write would be invisible in the replacement count alone).
@@ -8887,7 +8886,6 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => false,
     setDisplayPreset: () => ({ kind: 'unchanged', preset: 'default' }),
     refreshStatus: () => {},
     copyToClipboard: async () => true,

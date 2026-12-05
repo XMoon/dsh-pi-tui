@@ -132,7 +132,7 @@ test('the custom layout renders the screenshot-like acceptance fixture', async (
       separator: { text: ' │ ', tone: 'textDim' },
     }],
   })
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   // The focus projection's store notify re-renders the footer (the
   // unified render path) — no status refresh is needed.
   await vt.waitForRender()

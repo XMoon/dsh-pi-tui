@@ -70,15 +70,6 @@ export function focusDisclosureSemantic(expanded: boolean): IconSemantic {
   return expanded ? 'disclosure-expanded' : 'disclosure-collapsed'
 }
 
-/**
- * The disclosure icon in the LEGACY emoji style: 🐋 collapsed, 🐳 expanded.
- * @deprecated internal compatibility — resolve through
- * `focusDisclosureSemantic` + `iconFor(..., iconStyle)`.
- */
-export function focusDisclosureIcon(expanded: boolean): '🐋' | '🐳' {
-  return expanded ? '🐳' : '🐋'
-}
-
 /** The header's base label WITHOUT the stats tail (plan §14.1): an open
  * turn names its REAL phase (`Working` / `Waiting for approval` /
  * `Waiting for input`), so a turn parked on the user never reads as

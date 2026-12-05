@@ -96,7 +96,7 @@ test('expanded live Markdown preserves wheel intent across historical growth and
     eventAt('step/start', { turn: 1, step: 1 }, 3),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     app.setWorking(true)
     show(app, folder)
@@ -206,7 +206,7 @@ async function runPreparingLifecycle(expanded: boolean): Promise<{
   ])
   folder.applyLiveInput(liveStart())
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     app.setWorking(true)
     show(app, folder)
@@ -276,7 +276,7 @@ test('formal Preparing handoff does not add a second blank row', async () => {
       chunk: { type: 'block-start', index: 0, blockType: 'tool-call' },
     })
     try {
-      app.setFocusMode(true)
+      app.setDisplayPreset('focus')
       app.setFullscreen(true)
       app.setWorking(true)
       show(app, folder)
@@ -351,7 +351,7 @@ test('automatic Workflow completion releases a running Focus presentation floor'
     }, 32),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     show(app, folder)
     await vt.waitForRender()
@@ -385,7 +385,7 @@ test('stop/start does not carry fullscreen live padding into regular Focus', asy
     }, 41),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     show(app, folder)
     await vt.waitForRender()
@@ -419,7 +419,7 @@ test('icon-style changes release the previous live-height epoch', async () => {
     }, 51),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     show(app, folder)
     await vt.waitForRender()
@@ -458,7 +458,7 @@ test('renderer revision changes release the previous live-height epoch', async (
     }, 61),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     show(app, folder)
     await vt.waitForRender()
@@ -493,7 +493,7 @@ test('local-card removal releases the preceding running turn floor', async () =>
     }, 71),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     show(app, folder)
     await vt.waitForRender()
@@ -536,7 +536,7 @@ async function runningFullscreenFocus(columns: number, rows: number): Promise<{
       source: { kind: 'user' },
     }, 91),
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   app.setWorking(true)
   show(app, folder)
@@ -693,7 +693,7 @@ test('a wheel-up on a non-scrolling transcript does not arm the clamp correction
     }, 96),
   ])
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     app.setWorking(true)
     folder.applyLiveInput(liveStart())
@@ -734,7 +734,7 @@ test('fullscreen re-entry after stop/start ignores an unconsumed historical inte
     app.setQueueItems([])
     app.stop()
     app.start()
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     show(app, folder)
     await vt.waitForRender()

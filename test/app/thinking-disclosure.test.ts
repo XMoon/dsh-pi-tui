@@ -307,7 +307,7 @@ test('Focus collapsed — the Think: preview stays; Alt+T changes only the bulk 
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, runningTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -331,7 +331,7 @@ test('regular Focus expanded root — Thinking compact (never absent), Tool full
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, runningTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   await vt.waitForRender()
   app.expandFocusTurn(1)
@@ -348,7 +348,7 @@ test('Alt+T expands Thinking full; Ctrl+O never changes it — Tool unchanged th
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, runningTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setTranscriptDetailExpanded(true) // Ctrl+O master ON (tools full)
   show(app, folder)
   await vt.waitForRender()
@@ -375,7 +375,7 @@ test('Focus ON fullscreen expanded root — Thinking compact, Tool compact', asy
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, runningTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -397,7 +397,7 @@ test('per-card clicks layer over the bulk preference; Alt+T resets them', async 
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, twoThinkingTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -453,14 +453,14 @@ test('the Thinking preference survives Focus ON/OFF switches', async () => {
   app.toggleThinkingExpanded()
   await vt.waitForRender()
   assert.equal(app.isThinkingExpanded(), true)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   await vt.waitForRender()
   assert.equal(app.isThinkingExpanded(), true, 'Focus ON must not reset the bulk preference')
   // F2: Focus ON + compact → Focus OFF → still compact.
   app.toggleThinkingExpanded()
   await vt.waitForRender()
   assert.equal(app.isThinkingExpanded(), false)
-  app.setFocusMode(false)
+  app.setDisplayPreset('full')
   await vt.waitForRender()
   assert.equal(app.isThinkingExpanded(), false, 'Focus OFF must not reset the bulk preference')
   app.stop()
@@ -517,7 +517,7 @@ test('Focus collapsed search hit opens the owner Thought with the matched Thinki
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, twoThinkingTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -665,8 +665,7 @@ function setupSettings() {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
-    focusEnabled: () => false,
-    setFocusMode: () => {},
+    displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
