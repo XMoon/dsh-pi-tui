@@ -2415,6 +2415,66 @@ test('darwin restart proves the old kernel identity gone and returns a new insta
   assert.equal(stopped, true)
 })
 
+test('darwin stop and restart manage an authenticated incompatible independent Host through kernel identity', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+  const fx = fixture(t)
+  const oldRecord = darwinRecordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
+  const newRecord = darwinRecordOf(fx.scope, {
+    instanceId: '55555555-5555-4555-8555-555555555555',
+    hostPid: 6565,
+  })
+  let current: LocalInstanceRecord | undefined = oldRecord
+  let stopped = false
+  let ensured = 0
+  const signals: number[] = []
+  const restartResult = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
+    readRecord: () => current,
+    inspectProcess: record => {
+      if (record.instanceId === oldRecord.instanceId) return stopped ? 'dead' : 'alive'
+      return ensured > 0 ? 'alive' : 'dead'
+    },
+    authenticate: async record => ({ record, cookie: 'c', identity: record }),
+    readKernel: pid => {
+      if (pid === oldRecord.hostPid) return stopped ? { kind: 'gone' } : { kind: 'alive', identity: oldRecord.hostKernelIdentity }
+      if (pid === newRecord.hostPid) return { kind: 'alive', identity: newRecord.hostKernelIdentity }
+      return { kind: 'gone' }
+    },
+    kill: pid => {
+      signals.push(pid)
+      assert.equal(pid, oldRecord.hostPid)
+      stopped = true
+    },
+    ensureHost: async () => {
+      assert.equal(stopped, true)
+      ensured += 1
+      current = newRecord
+      return { record: newRecord, cookie: 'c', identity: newRecord }
+    },
+    sleep: async () => {},
+    now: () => 0,
+  }))
+  assertCode(restartResult, 0)
+  assert.deepEqual(signals, [oldRecord.hostPid])
+  assert.equal(ensured, 1)
+  assert.match(restartResult.stdout, /^previous=11111111$/mu)
+  assert.match(restartResult.stdout, /^instance=55555555$/mu)
+
+  let stoppedSecond = false
+  const stopResult = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+    readRecord: () => (stoppedSecond ? undefined : newRecord),
+    inspectProcess: () => (stoppedSecond ? 'dead' : 'alive'),
+    authenticate: async record => ({ record, cookie: 'c', identity: record }),
+    readKernel: pid => (pid === newRecord.hostPid && !stoppedSecond ? { kind: 'alive', identity: newRecord.hostKernelIdentity } : { kind: 'gone' }),
+    kill: pid => {
+      assert.equal(pid, newRecord.hostPid)
+      stoppedSecond = true
+    },
+    sleep: async () => {},
+    now: () => 0,
+  }))
+  assertCode(stopResult, 0)
+  assert.match(stopResult.stdout, /^host=stopped$/mu)
+})
+
 test('darwin mutating verbs take the admin seat and another profile keeps its own seat', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
   const fx = fixture(t)
   const dir = darwinHostProfileSeatDir(fx.scope.scopeId, fx.accountHome)
@@ -3199,6 +3259,57 @@ test('start and the ACP stdio target never authenticate or replace an incompatib
   })
   assertCode(await runDaemonControl({ verb: 'start' }, fx.profile, deps), 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.deepEqual(await readAcpStdioTarget(fx.profile, undefined, deps), { kind: 'host-unavailable' })
+})
+
+test('restart of an incompatible independent Host refuses to start when the old instance does not terminate', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const oldRecord = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  let ensured = 0
+  let now = 0
+  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+    readRecord: () => oldRecord,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record: oldRecord, cookie: 'c', identity: oldRecord }),
+    readCmdline: () => HOST_ENTRY(fx),
+    readStarttime: () => oldRecord.hostStarttime,
+    kill: () => {},
+    ensureHost: async () => { ensured += 1; throw new Error('must not ensure while old Host is live') },
+    stopTimeoutMs: 100,
+    sleep: async () => { now += 50 },
+    now: () => now,
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.match(result.stderr, /Host restart may already be committed/u)
+  assert.equal(ensured, 0)
+})
+
+test('supervision failures take precedence over an authenticatable incompatible Host without signalling or ensuring', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  for (const verb of ['status', 'stop', 'restart'] as const) {
+    const queryFailed = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
+      systemctl: async args => (args.includes('show') ? exited(1, '', 'bus unavailable') : exited(0)),
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate: async () => ({ record, cookie: 'c', identity: record }),
+      kill: () => { throw new Error('must not signal when manager query failed') },
+      ensureHost: async () => { throw new Error('must not ensure when manager query failed') },
+    }))
+    assertCode(queryFailed, 4, /MANAGER_OR_OS_FAILURE/u)
+
+    const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 9999 })
+    const wrongPid = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate: async () => ({ record, cookie: 'c', identity: record }),
+      kill: () => { throw new Error('must not signal beside a mismatched unit') },
+      ensureHost: async () => { throw new Error('must not ensure beside a mismatched unit') },
+    }))
+    assertCode(wrongPid, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.equal(systemctl.calls.some(args => args.includes('stop') || args.includes('start')), false)
+  }
 })
 
 // ── logs ────────────────────────────────────────────────────────────────────
