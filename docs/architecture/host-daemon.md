@@ -56,7 +56,7 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   require the user to run `systemctl --user daemon-reload`. The unit is then
   started through exactly one `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
-  the three official profile environment anchors and a printed source file that
+  this Profile's binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`), and a printed source file that
   is the canonical target of the exact plist path; it is started through
   `bootstrap` (only when not loaded) plus, only while the loaded job stays
   provably PID-less idle, one `kickstart`; an already submitted native start is
@@ -366,7 +366,7 @@ result is the verification it owns (no extra polling).
   `user-manager=available|error`, and `unit-state` as the actual launchd job
   state (`running`, `not-running`, `spawn-scheduled`, `not-found` or `unknown`);
   `manager=launchd` only when the printed source is that plist's canonical
-  target, the three profile anchors match and the real job PID equals the
+  target, the Profile binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`) matches and the real job PID equals the
   authenticated Host PID. A loaded job in flux or a foreign/stale source is
   never attributed and stays fail-closed. On Windows there is no service
   definition or manager query at all: `status` always reports
@@ -380,7 +380,8 @@ result is the verification it owns (no extra polling).
   listener prints its local Named Pipe address. `manager`
   names the VERIFIED supervision attribution: `systemd` only when the loaded
   unit's `MainPID` equals the authenticated Host PID, `launchd` only when the
-  printed job source/anchors match and its real PID equals the authenticated Host
+  printed job source and Profile binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`)
+  match and its real PID equals the authenticated Host
   PID, `process` for a verified independent Host (even when a user bus
   exists), otherwise `unmanaged`; it never means "a manager executable exists".
   `unit` is the installed service-definition fact and is independent of
@@ -473,8 +474,9 @@ result is the verification it owns (no extra polling).
   `shutdownOwner.shutdown()`; the management command adds no second shutdown
   owner, RPC or SIGKILL.
   No process group and no `pkill`. A live Host beside an active unit with a
-  different `MainPID`, a unit in flux, a foreign or wrong-scope unit, or an
-  unreadable manager is refused instead of being signalled. A timeout is exit 5
+  different `MainPID`, a unit in an unrecognized or contradictory state, a foreign
+  or wrong-scope unit, or an unreadable manager is refused instead of being
+  signalled. A timeout is exit 5
   and never escalates to SIGKILL or claims `stopped`.
 - **Authentication or compatibility failure is reported, not auto-recovered.**
   A live Host that fails the Cookie/identity/starttime handshake is

@@ -373,18 +373,20 @@ the same-protocol hot-upgrade path above does not apply. A newer Client refuses
 an older or cross-DSH reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before
 authentication and never stops, replaces or starts a second Host on its own.
 Finish important work first. If the new CLI is already installed while the old
-Host is still running, `daemon status` reports it as `incompatible`, and the new
-CLI's explicit `daemon stop`, `daemon restart` or `daemon uninstall` can manage
-both an independent Host whose administrative identity it authenticates and a
-verified current-Profile `systemd` unit or `launchd` LaunchAgent — including
-pre-Ready startup, `spawn scheduled`, `deactivating`/`reloading`, or a plist
-with an older `SPLIT_PROCESS_DSH_ANCHOR` (the stop may interrupt running work,
-as above). When `daemon restart` selects an installed service definition, it
-starts only through that definition and fails rather than falling back to a
-detached Host if the definition vanishes or fails. A Host whose identity cannot be proven, or one
-with a supervision conflict or unconfirmed manager state, is refused: use the
-matching CLI or the native manager directly, and never guess the PID or
-force-kill it. The protocol bump does not change the Session JSONL/Workspace data
+Host is still running, `daemon status` reports it as `incompatible`. The new
+CLI's explicit `daemon stop` and `daemon restart` can stop either an independent
+Host whose administrative identity it authenticates or a verified current-Profile
+`systemd` unit or `launchd` LaunchAgent — including pre-Ready startup,
+`spawn scheduled`, `deactivating`/`reloading`, or a plist with an older
+`SPLIT_PROCESS_DSH_ANCHOR` (the stop may interrupt running work, as above).
+`daemon uninstall` removes only that verified native service definition (after
+stopping any owned native service, even before Host readiness) and never stops an
+independent Host. When `daemon restart` selects an installed service definition,
+it executes the user definition as written and fails rather than falling back to
+a detached Host if that definition vanishes or fails after the old Host stops. An
+independent Host whose identity cannot be proven, or any supervision conflict or
+unconfirmed manager state, is refused: use the matching CLI or the native manager
+directly, and never guess the PID or force-kill it. The protocol bump does not change the Session JSONL/Workspace data
 format or the package SemVer.
 
 An old physical entry is never repaired automatically. Check the actual launch

@@ -735,10 +735,6 @@ export interface OwnedProfileUnitState {
 export interface StopOwnedProfileUnitResult {
   /** True when a running unit was asked to stop and its main process exited. */
   readonly stopped: boolean
-  /** True when the unit was already inactive; the caller reports an idempotent no-op. */
-  readonly alreadyInactive: boolean
-  /** The MainPID observed before the stop request (`0` when none). */
-  readonly mainPid: number
 }
 
 /** The stable stop-settlement window (systemd TimeoutStopSec is 15s). */
@@ -895,19 +891,19 @@ export async function stopOwnedProfileUnit(
   runtimeDir: string | undefined,
   systemctl: SystemctlRunner,
   timeoutMs: number = UNIT_STOP_TIMEOUT_MS,
-  capture?: (final: OwnedProfileUnitState) => () => Promise<void>,
+  capture: (final: OwnedProfileUnitState) => () => Promise<void>,
 ): Promise<StopOwnedProfileUnitResult> {
   const before = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
   const ended = before.loadState === 'not-found'
     || ((before.activeState === 'inactive' || before.activeState === 'failed') && before.mainPid === 0)
+  const waitTerminal = capture(before)
   if (!ended && before.activeState !== 'active' && before.activeState !== 'activating'
     && before.activeState !== 'deactivating' && before.activeState !== 'reloading') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', `managed Host: the unit is in an unrecognized state (${before.activeState})`)
   }
-  const waitTerminal = capture?.(before)
   if (ended) {
-    await waitTerminal?.()
-    return { stopped: false, alreadyInactive: true, mainPid: before.mainPid }
+    await waitTerminal()
+    return { stopped: false }
   }
   assertUnitFileIdentity(unit)
   const stop = await systemctl(['--user', '--no-pager', '--no-ask-password', 'stop', unit.unitName], runtimeDir)
@@ -926,8 +922,8 @@ export async function stopOwnedProfileUnit(
     const settled = after.loadState === 'not-found'
       || ((after.activeState === 'inactive' || after.activeState === 'failed') && after.mainPid === 0)
     if (settled) {
-      await waitTerminal?.()
-      return { stopped: true, alreadyInactive: false, mainPid: before.mainPid }
+      await waitTerminal()
+      return { stopped: true }
     }
     if (Date.now() >= deadline) {
       throw new LocalScopeError('HOST_STOP_TIMEOUT', 'managed Host stop may already be committed; final verification failed. Run daemon status before retrying. The unit did not stop within the bounded window')

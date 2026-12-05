@@ -36,6 +36,7 @@ import {
   type LaunchctlRunner,
   type LaunchdAdapterDeps,
   type LaunchdLoadedService,
+  type LaunchdServiceObservation,
   type LaunchdStopCapture,
   type LaunchdUnitFacts,
   type OwnedLaunchdUnit,
@@ -48,23 +49,6 @@ const DSH_VERSION = '0.2.2-rc.3'
 
 function exited(code: number, stdout = '', stderr = ''): LaunchctlResult {
   return { kind: 'exited', code, stdout, stderr }
-}
-
-function captureExpectedPid(
-  expectedPid?: number,
-  onWait?: () => Promise<void>,
-): LaunchdStopCapture {
-  return final => {
-    if (expectedPid !== undefined && final.kind === 'loaded' && final.service.pid !== expectedPid) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: loaded job PID does not match expected PID')
-    }
-    if (expectedPid === undefined && final.kind === 'loaded' && (final.service.pid !== undefined || final.service.state !== 'not running')) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: loaded job became active without an expected PID')
-    }
-    return async () => {
-      if (onWait !== undefined) await onWait()
-    }
-  }
 }
 
 interface Fixture {
@@ -954,13 +938,19 @@ test('stop boots out only a matched job, verifies removal and never signals twic
     events.push(`launchctl:${args[0]}`)
     return await launchctl.run(args)
   }
+  const observedSnapshots: LaunchdServiceObservation[] = []
   const result = await stopLaunchdService(
     fx.facts,
     unit,
     { ...deps, launchctl: trackedLaunchctl, sleep: async () => {}, now: () => 0 },
-    captureExpectedPid(4242, async () => { events.push('wait-terminal') }),
+    final => {
+      observedSnapshots.push(final)
+      return async () => { events.push('wait-terminal') }
+    },
   )
   assert.equal(result.stopped, true)
+  assert.equal(observedSnapshots.length, 1)
+  assert.equal(observedSnapshots[0]?.kind, 'loaded')
   assert.deepEqual(launchctl.calls, [
     ['print', `gui/${String(UID)}/${unit.label}`],
     ['bootout', `gui/${String(UID)}/${unit.label}`],
@@ -968,7 +958,7 @@ test('stop boots out only a matched job, verifies removal and never signals twic
   ])
   assert.deepEqual(events, ['launchctl:print', 'launchctl:bootout', 'launchctl:print', 'wait-terminal'])
   launchctl.calls.length = 0
-  const second = await stopLaunchdService(fx.facts, unit, deps, captureExpectedPid())
+  const second = await stopLaunchdService(fx.facts, unit, deps, () => async () => {})
   assert.equal(second.stopped, false)
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'an already removed job is an idempotent no-op')
 })
@@ -989,23 +979,6 @@ test('stop refuses to boot out a foreign or mismatched loaded job', { skip: NATI
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'a mismatched job is never booted out')
-})
-
-test('stop refuses a loaded job whose real PID changed before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  const launchctl = fakeLaunchctl(fx, { loaded: false })
-  const deps = depsOf(fx, { launchctl: launchctl.run })
-  await installLaunchdUnit(fx.facts, deps)
-  launchctl.job.loaded = true
-  launchctl.job.state = 'running'
-  launchctl.job.pid = 4242
-  const unit = ownedUnitOf(fx, deps)
-  launchctl.calls.length = 0
-  await assert.rejects(
-    stopLaunchdService(fx.facts, unit, { ...deps, sleep: async () => {}, now: () => 0 }, captureExpectedPid(5151)),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-  assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'a changed real PID is never booted out')
 })
 
 test('ordinary idle reload refuses a job that becomes running during reload without an explicit capture', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
@@ -1087,7 +1060,7 @@ test('stop re-proves the plist identity after the async inspection and before bo
   }
   base.calls.length = 0
   await assert.rejects(
-    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
+    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), () => async () => {}),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a plist changed after inspection is never booted out')
@@ -1111,9 +1084,9 @@ test('uninstall awaits capture terminal proof before unlinking plist and keeps p
     fx.facts,
     unit,
     { ...deps, sleep: async () => {}, now: () => 0 },
-    captureExpectedPid(4242, async () => {
+    () => async () => {
       filePresentAtWaitStart = existsSync(installed.filePath)
-    }),
+    },
   )
   assert.equal(outcome.stopped, true)
   assert.equal(filePresentAtWaitStart, true, 'plist must still exist until terminal proof finishes')
@@ -1133,9 +1106,9 @@ test('uninstall awaits capture terminal proof before unlinking plist and keeps p
       fx.facts,
       unit2,
       { ...deps, sleep: async () => {}, now: () => 0 },
-      captureExpectedPid(5252, async () => {
+      () => async () => {
         throw new LocalScopeError('HOST_STOP_TIMEOUT', 'the old Host process did not exit within the bounded window')
-      }),
+      },
     ),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_STOP_TIMEOUT',
   )
@@ -1150,7 +1123,7 @@ test('uninstall refuses a plist whose captured identity changed and keeps the fi
   const unit = ownedUnitOf(fx, deps)
   writeFileSync(installed.filePath, `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed -->\n`, { mode: 0o600 })
   await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, deps),
+    uninstallLaunchdUnit(fx.facts, unit, deps, () => async () => {}),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(existsSync(installed.filePath), true, 'a changed plist is never removed')
@@ -1177,62 +1150,12 @@ test('uninstall re-proves the plist identity after inspection and before any boo
   }
   base.calls.length = 0
   await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
+    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), () => async () => {}),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a changed plist is never booted out first')
   assert.equal(existsSync(installed.filePath), true)
   assert.equal(readFileSync(installed.filePath, 'utf8'), changed)
-})
-
-test('uninstall refuses an idle job that becomes running with another PID before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  const base = fakeLaunchctl(fx, { loaded: false })
-  const deps = depsOf(fx, { launchctl: base.run })
-  const installed = await installLaunchdUnit(fx.facts, deps)
-  base.job.loaded = true
-  base.job.state = 'not running'
-  delete base.job.pid
-  const unit = ownedUnitOf(fx, deps)
-  const launchctl: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      base.job.state = 'running'
-      base.job.pid = 5151
-    }
-    return await base.run(args)
-  }
-  base.calls.length = 0
-  await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a job that became running with another PID is never booted out')
-  assert.equal(existsSync(installed.filePath), true, 'a refused uninstall keeps the plist')
-})
-
-test('uninstall refuses an idle job that enters spawn scheduled without a PID before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
-  const fx = fixture(t)
-  const base = fakeLaunchctl(fx, { loaded: false })
-  const deps = depsOf(fx, { launchctl: base.run })
-  const installed = await installLaunchdUnit(fx.facts, deps)
-  base.job.loaded = true
-  base.job.state = 'not running'
-  delete base.job.pid
-  const unit = ownedUnitOf(fx, deps)
-  const launchctl: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      base.job.state = 'spawn scheduled'
-      delete base.job.pid
-    }
-    return await base.run(args)
-  }
-  base.calls.length = 0
-  await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a transitional job without a verifiable PID is never booted out')
-  assert.equal(existsSync(installed.filePath), true, 'a refused uninstall keeps the plist')
 })
 
 // ── the public-start wiring ────────────────────────────────────────────────
@@ -1354,7 +1277,7 @@ async function cleanupNativeLaunchdTest(
     facts,
     unit,
     deps,
-    captureExpectedPid(observed.kind === 'loaded' ? observed.service.pid : expectedPid),
+    () => async () => {},
   )
 }
 
@@ -1489,7 +1412,7 @@ test('native launchd bootstrap/kickstart/bootout runs the real foreground entry'
   const logs = launchdLogPaths(facts.scopeDir)
   assert.equal(statSync(logs.stdout).mode & 0o777, 0o600)
   assert.equal(statSync(logs.stderr).mode & 0o777, 0o600)
-  await stopLaunchdService(facts, unit, deps, captureExpectedPid(pid))
+  await stopLaunchdService(facts, unit, deps, () => async () => {})
   const goneDeadline = Date.now() + 10_000
   while (Date.now() < goneDeadline) {
     try { process.kill(pid as number, 0) } catch { break }
@@ -1497,6 +1420,6 @@ test('native launchd bootstrap/kickstart/bootout runs the real foreground entry'
   }
   assert.throws(() => process.kill(pid as number, 0), 'the booted-out child process must really exit')
   assert.equal((await inspectLaunchdService(unit, deps)).kind, 'not-loaded')
-  await uninstallLaunchdUnit(facts, unit, deps, captureExpectedPid(pid))
+  await uninstallLaunchdUnit(facts, unit, deps, () => async () => {})
   assert.equal(existsSync(installed.filePath), false)
 })

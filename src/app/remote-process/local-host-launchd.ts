@@ -1145,10 +1145,11 @@ export async function stopLaunchdService(
   if (observed.kind === 'unknown') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job state is not recognizable; refusing to stop')
   }
+  if (observed.kind === 'loaded' && !launchdServiceMatches(facts, unit, observed.service)) {
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; refusing to stop an unknown process')
+  }
+  const waitTerminal = capture?.(observed)
   if (observed.kind === 'loaded') {
-    if (!launchdServiceMatches(facts, unit, observed.service)) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; refusing to stop an unknown process')
-    }
     if (observed.service.pid !== undefined) {
       if (observed.service.state !== 'running') {
         throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job has a process in an unconfirmed state; refusing to stop')
@@ -1170,7 +1171,6 @@ export async function stopLaunchdService(
       )
     }
   }
-  const waitTerminal = capture?.(observed)
   if (observed.kind === 'not-loaded') {
     await waitTerminal?.()
     return { stopped: false }
@@ -1205,7 +1205,7 @@ export async function uninstallLaunchdUnit(
   facts: LaunchdProfileFacts,
   unit: OwnedLaunchdUnit,
   deps: LaunchdAdapterDeps = {},
-  capture?: LaunchdStopCapture,
+  capture: LaunchdStopCapture,
 ): Promise<{ readonly stopped: boolean }> {
   const stopResult = await stopLaunchdService(facts, unit, deps, capture)
   assertLaunchdFileIdentity(unit)

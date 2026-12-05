@@ -1199,7 +1199,7 @@ test('a named unit changed after inspection is refused before stop or unlink', a
   writeFileSync(replacement, fx.content, { mode: 0o644 })
   renameSync(replacement, fx.unitPath)
   const manager = managerState(fx.unitPath, 'active', 4242)
-  await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, manager.run), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
+  await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, manager.run, undefined, () => async () => {}), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   assert.equal(manager.calls.some(args => args.includes('stop')), false)
   assert.throws(() => uninstallOwnedProfileUnit(unit), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   assert.equal(existsSync(fx.unitPath), true)
@@ -1228,12 +1228,12 @@ test('stopOwnedProfileUnit is a no-op for an inactive unit and never issues stop
   assert.equal(unit.kind, 'owned')
   if (unit.kind !== 'owned') return
   const fake = managerState(fx.unitPath, 'inactive', 0)
-  const result = await stopOwnedProfileUnit(unit, undefined, fake.run)
-  assert.equal(result.alreadyInactive, true)
+  const result = await stopOwnedProfileUnit(unit, undefined, fake.run, undefined, () => async () => {})
+  assert.equal(result.stopped, false)
   assert.equal(fake.calls.some(args => args.includes('stop')), false)
 })
 
-test('stopOwnedProfileUnit stops an active unit and returns its original MainPID', async t => {
+test('stopOwnedProfileUnit stops an active unit and returns stopped=true', async t => {
   const fx = controlledUnitFixture(t)
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (unit.kind !== 'owned') return assert.fail('expected an owned unit')
@@ -1249,9 +1249,8 @@ test('stopOwnedProfileUnit stops an active unit and returns its original MainPID
     }
     return exited(0, [`LoadState=loaded`, `ActiveState=${active}`, `FragmentPath=${fx.unitPath}`, 'DropInPaths=', `MainPID=${String(mainPid)}`, 'UnitFileState=disabled', ''].join('\n'))
   }
-  const result = await stopOwnedProfileUnit(unit, undefined, run)
+  const result = await stopOwnedProfileUnit(unit, undefined, run, undefined, () => async () => {})
   assert.equal(result.stopped, true)
-  assert.equal(result.mainPid, 4242)
   assert.equal(calls.some(args => args.includes('stop')), true)
 })
 
@@ -1269,9 +1268,8 @@ test('an activating unit with no MainPID still goes through systemctl stop', asy
     }
     return exited(0, [`LoadState=loaded`, `ActiveState=${state.active}`, `FragmentPath=${fx.unitPath}`, 'DropInPaths=', `MainPID=${String(state.mainPid)}`, `UnitFileState=disabled`, ''].join('\n'))
   }
-  const result = await stopOwnedProfileUnit(unit, undefined, run)
+  const result = await stopOwnedProfileUnit(unit, undefined, run, undefined, () => async () => {})
   assert.equal(result.stopped, true, 'an activating unit must be stopped through the manager, not treated as already inactive')
-  assert.equal(result.alreadyInactive, false)
   assert.equal(calls.some(args => args.includes('stop')), true, 'systemctl stop must be issued for an activating unit')
 })
 
@@ -1285,7 +1283,7 @@ test('an unrecognized unit state is refused instead of claimed as stopped', asyn
     return exited(0, ['LoadState=loaded', 'ActiveState=maintenance', `FragmentPath=${fx.unitPath}`, 'DropInPaths=', 'MainPID=0', 'UnitFileState=disabled', ''].join('\n'))
   }
   await assert.rejects(
-    () => stopOwnedProfileUnit(unit, undefined, run),
+    () => stopOwnedProfileUnit(unit, undefined, run, undefined, () => async () => {}),
     error => isCode(error, 'HOST_MANAGER_START_FAILED'),
   )
   assert.equal(calls.some(args => args.includes('stop')), false, 'an unrecognized state must not be silently stopped or claimed')
@@ -1296,7 +1294,7 @@ test('a stop that never leaves the active state is HOST_STOP_TIMEOUT, never succ
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (unit.kind !== 'owned') return assert.fail('expected an owned unit')
   const fake = managerState(fx.unitPath, 'active', 4242)
-  await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, fake.run, 50), error => isCode(error, 'HOST_STOP_TIMEOUT'))
+  await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, fake.run, 50, () => async () => {}), error => isCode(error, 'HOST_STOP_TIMEOUT'))
 })
 
 test('a public start with requiredNativeTarget refuses a removed or replaced unit without detached fallback', LINUX_MANAGER_ONLY, async t => {
@@ -1321,20 +1319,22 @@ test('stopOwnedProfileUnit rejects inactive or failed units with non-zero MainPI
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (unit.kind !== 'owned') return assert.fail('expected owned unit')
 
-  // Initial contradictory inactive + MainPID !== 0 fails before stop and never runs capture/stop.
-  let capturedInitial = false
+  // Initial contradictory inactive + MainPID !== 0 fails before stop and never awaits terminal wait.
+  let observedInitialState = ''
+  let waitedInitial = false
   const initialBad = managerState(fx.unitPath, 'inactive', 4242)
   await assert.rejects(
-    () => stopOwnedProfileUnit(unit, undefined, initialBad.run, 50, () => {
-      capturedInitial = true
-      return async () => {}
+    () => stopOwnedProfileUnit(unit, undefined, initialBad.run, 50, final => {
+      observedInitialState = `${final.activeState}:${String(final.mainPid)}`
+      return async () => { waitedInitial = true }
     }),
     error => isCode(error, 'HOST_MANAGER_START_FAILED'),
   )
-  assert.equal(capturedInitial, false)
+  assert.equal(observedInitialState, 'inactive:4242')
+  assert.equal(waitedInitial, false)
   assert.equal(initialBad.calls.some(args => args.includes('stop')), false)
 
-  // Settling as inactive while a non-zero MainPID remains must never count as settled.
+  // Settling as inactive while a different non-zero MainPID remains must never count as settled.
   const events: string[] = []
   let stoppedOnce = false
   const nonZeroSettleRun = async (args: readonly string[]): Promise<SystemctlResult> => {
@@ -1348,7 +1348,7 @@ test('stopOwnedProfileUnit rejects inactive or failed units with non-zero MainPI
       `ActiveState=${stoppedOnce ? 'inactive' : 'active'}`,
       `FragmentPath=${fx.unitPath}`,
       'DropInPaths=',
-      'MainPID=4242',
+      `MainPID=${stoppedOnce ? '5151' : '4242'}`,
       'UnitFileState=disabled',
       '',
     ].join('\n'))
