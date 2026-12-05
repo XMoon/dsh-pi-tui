@@ -10058,9 +10058,11 @@ test('preserves pending interactions across native root startup and replacement'
         expect(freshWaterfall.value.agentId, 'the fresh pending waterfall belongs to the exact Session').toBe(interruptionSessionId)
         expect(freshReady.value.clientId, 'the fresh pending waterfall has a real ready client').toBeTypeOf('string')
         freshHandle = ok(await fresh.openSession(interruptionSessionId), 'interruption fresh exact Session handle')
-        expect(wireResults.slice(wireBeforeInterruption).some(result =>
-          result.eventId === freshWaterfall.value.eventId && result.outcome === 'result'),
-        'the unclaimed fresh next must not emit a Native result').toBe(false)
+        const freshNext = defined(await waitFor('interruption fresh exact next wire', () => wireResults.find(result =>
+          result.clientId === freshReady.value.clientId
+          && result.eventId === freshWaterfall.value.eventId
+          && result.outcome === 'next'), value => value !== undefined), 'interruption fresh exact next wire')
+        expect(freshNext.outcome, 'the unclaimed fresh delivery must return official next').toBe('next')
         await tui.type('1')
         await waitForTuiText(tui, 'Review your answer before submit', 'interruption answer review')
         await tui.press('Enter')
