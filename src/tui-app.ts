@@ -2239,6 +2239,8 @@ export interface SessionWorkspaceOpenOptions {
   /** SB-4B: the ONE selected Rename owner behind the same-lease editor. */
   readonly onRenameSession?: SessionWorkspacePanelHost['onRenameSession']
   readonly onRenameAdmission?: SessionWorkspacePanelHost['onRenameAdmission']
+  /** SB-4C: the ONE publication-only selected Fork owner. */
+  readonly onForkSession?: SessionWorkspacePanelHost['onForkSession']
   /** SB-3: copy the complete canonical Session id through the shared policy. */
   readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
   /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
@@ -29565,6 +29567,16 @@ export class TuiApp {
         onRenameAdmission: (target) => {
           if (this.disposed || this.workspaceLease !== record) return { kind: 'unavailable', notice: 'Rename unavailable' } as const
           return options.onRenameAdmission!(target)
+        },
+      }),
+      ...(options.onForkSession === undefined ? {} : {
+        onForkSession: (target, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Fork unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat())
+            && !this.disposed && this.workspaceLease === record
+          return options.onForkSession!(target, live)
         },
       }),
       ...(options.onCopySessionId === undefined ? {} : {

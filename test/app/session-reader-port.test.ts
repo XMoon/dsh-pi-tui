@@ -960,3 +960,69 @@ test('no durable child fact reads UNKNOWN (never parent/default); A→B→A foll
     'returning to A must not carry B’s model')
   assert.equal(reader.sessionStatus('child-missing'), undefined, 'an unmounted Session is still unavailable')
 })
+
+test('selected fork taken titles share the live/cold summary ladder without activating history', async () => {
+  let observations = 0
+  const cacheReads: string[] = []
+  const noCwd = { ...header('cold-no-cwd', 50) } as Record<string, unknown>
+  delete noCwd.cwd
+  const records = [
+    { header: header('live-a', 300), live: true as const },
+    { header: header('live-no-title', 250), live: true as const },
+    { header: header('cold-b', 200), live: false as const },
+    { header: header('cold-other-key', 150), live: false as const },
+    { header: header('cold-predecessor', 100), live: false as const },
+    { header: header('cold-null', 75), live: false as const },
+    { header: noCwd, live: false as const },
+  ]
+  const reader = new DirectSessionReader(host({
+    sessionQuery: {
+      listSessions: async () => records,
+      observeSession: async () => {
+        observations += 1
+        throw new Error('taken titles must never observe a Session')
+      },
+    },
+    sessionProjections: {
+      summaryKeys: () => ['title'],
+      snapshot: (session: { readonly id: string }) => session.id === 'live-a'
+        ? { values: { title: 'Live A' } }
+        : { values: {} },
+    },
+    sessionProjectionCache: {
+      cachedSnapshot: (meta: { readonly id: unknown }, _keys?: readonly string[]) => {
+        const id = String(meta.id)
+        cacheReads.push(id)
+        if (id === 'live-no-title') return { values: { title: 'Stale Live Hint' } }
+        if (id === 'cold-b') return { values: { title: 'Cold B' } }
+        if (id === 'cold-other-key') return { values: { agentPreset: 'preset-a' } }
+        if (id === 'cold-null') return { values: { title: null } }
+        return undefined
+      },
+      cachedPredecessorTitle: (meta: { readonly id: unknown }) => String(meta.id) === 'cold-predecessor'
+        ? { values: { title: 'Old Predecessor Title' } }
+        : undefined,
+    },
+  }), {
+    sessionOf: id => String(id) === 'live-a'
+      ? { id: 'live-a', header: header('live-a', 300) }
+      : String(id) === 'live-no-title'
+        ? { id: 'live-no-title', header: header('live-no-title', 250) }
+        : undefined,
+    agentOf: () => undefined,
+  }, NO_DURABLE_MODEL_SELECTION)
+
+  const taken = await reader.forkTakenTitles()
+  assert.deepEqual([...(taken ?? [])].sort(), ['Cold B', 'Live A', 'Old Predecessor Title'])
+  assert.equal(observations, 0, 'the taken-title read never opens or observes a cold Session')
+  assert.equal(cacheReads.includes('live-a'), false, 'a live row never consults the cold cache')
+  assert.equal(cacheReads.includes('live-no-title'), false, 'a live row without a cached title never falls through to a cold hint')
+  assert.equal(cacheReads.includes('cold-no-cwd'), false, 'a cold row without cwd is outside the visible corpus')
+})
+
+test('selected fork taken titles report the missing summary capability instead of an empty set', async () => {
+  const reader = new DirectSessionReader(host({
+    sessionQuery: query([{ header: header('cold-a', 10), live: false }]),
+  }), { sessionOf: () => undefined, agentOf: () => undefined }, NO_DURABLE_MODEL_SELECTION)
+  assert.equal(await reader.forkTakenTitles(), undefined)
+})

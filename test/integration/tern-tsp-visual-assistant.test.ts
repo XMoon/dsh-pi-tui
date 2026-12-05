@@ -323,7 +323,15 @@ interface RealSession {
 
 /** Create one REAL production Direct fork child of a Session in the SAME Host context. */
 async function forkTspSession(source: RealSession): Promise<RealSession> {
-  const lifecycle = new DirectSessionLifecycle(source.ctx as never, async () => ({ setup: () => {} }))
+  const lifecycle = new DirectSessionLifecycle(source.ctx as never, async () => ({ setup: () => {} }), undefined, undefined, {
+        liveSessionOf: () => undefined,
+        formatStat: async () => ({ kind: 'absent' }),
+        forkTakenTitles: async () => undefined,
+        titleService: {
+          rename: (_session, title) => ({ title, eventSeq: 0 }),
+          refresh: async () => undefined,
+        },
+      })
   const result = await lifecycle.fork({ sourceSessionId: source.sessionId })
   assert.equal(result.outcome.kind, 'forked', 'the production Direct fork must settle forked')
   if (result.outcome.kind !== 'forked') throw new Error('unreachable')

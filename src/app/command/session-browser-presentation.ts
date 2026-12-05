@@ -5,6 +5,9 @@ import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../.
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 import type {
   SessionArchiveActionOutcome,
+  SessionForkActionOutcome,
+  SessionForkLiveAdmission,
+  SessionForkTarget,
   SessionRenameActionOutcome,
   SessionRenameIntent,
   SessionRenameTarget,
@@ -357,6 +360,14 @@ export interface SessionBrowserPanelRequest {
   readonly onRenameAdmission?: (
     target: SessionRenameTarget,
   ) => SessionBrowserRenameAdmission
+  /** SB-4C: the ONE publication-only selected Fork owner of this composition.
+   *  Absent = the presenter paints no Fork entry and dispatches nothing. The
+   *  presenter supplies its live page/seat proof; the read owner composes the
+   *  exact accepted-row/query fact and the action owner adds root archive. */
+  readonly onForkSession?: (
+    target: SessionForkTarget,
+    liveAdmission?: SessionForkLiveAdmission,
+  ) => Promise<SessionForkActionOutcome>
   /** SB-3: copy the complete canonical Session id through the ONE shared
    *  client clipboard policy; `true` only when that policy delivered. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>

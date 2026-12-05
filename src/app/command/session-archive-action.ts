@@ -22,6 +22,8 @@ import type {
   SessionArchiveMutationResult,
   SessionPinMutationResult,
 } from '../../runtime/session-archive-mutation-port.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import type { SelectedForkResult } from '../session/runtime.ts'
 import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
 import type {
   SelectedSessionTitleAdmission,
@@ -38,6 +40,16 @@ export interface SessionArchiveTarget {
   readonly sessionId: string
   readonly viewRevision: number
 }
+
+/** The exact painted row a selected Session Fork gesture addressed. */
+export interface SessionForkTarget extends SessionArchiveTarget {
+  readonly formatStatus?: SelectedSessionTitleFormat
+  /** The painted surface provenance used for the accepted-row lookup. */
+  readonly origin?: 'list' | 'search-results'
+}
+
+/** The renderer/read-owner's live proof of the ORIGINAL Fork gesture. */
+export type SessionForkLiveAdmission = () => boolean
 
 /** The exact painted row a Rename gesture addressed. */
 export interface SessionRenameTarget extends SessionArchiveTarget {
@@ -85,6 +97,18 @@ export type SessionRenameActionOutcome =
   | { readonly kind: 'refused'; readonly notice: string }
   | { readonly kind: 'indeterminate'; readonly notice: string }
   | { readonly kind: 'committed-with-cleanup-issue'; readonly title: string; readonly notice: string }
+  | { readonly kind: 'busy'; readonly notice: string }
+
+/** The terminal answer of one selected Session Fork gesture. The canonical
+ *  child id is carried on every PUBLISHED outcome, independent of whether the
+ *  original Actions page is still alive. */
+export type SessionForkActionOutcome =
+  | { readonly kind: 'forked'; readonly sessionId: string; readonly notice: string }
+  | { readonly kind: 'published-with-error'; readonly sessionId: string; readonly notice: string }
+  | { readonly kind: 'refused'; readonly notice: string }
+  | { readonly kind: 'indeterminate'; readonly notice: string }
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  | { readonly kind: 'stale' }
   | { readonly kind: 'busy'; readonly notice: string }
 
 /** The terminal answer of one archive/unarchive gesture. */
@@ -144,6 +168,10 @@ export const SESSION_RENAME_UNKNOWN_NOTICE = 'Rename outcome unknown — do not 
 export const SESSION_RENAME_MIGRATION_NOTICE = 'Rename unavailable — open this session to complete migration'
 export const SESSION_RENAMED_CLEANUP_NOTICE = 'Session renamed · cleanup issue'
 export const SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE = 'Title unavailable — wait for Session details'
+export const SESSION_FORK_BUSY_NOTICE = 'Session action already in progress'
+export const SESSION_FORK_UNAVAILABLE_NOTICE = 'Fork unavailable'
+export const SESSION_FORK_MIGRATION_NOTICE = 'Fork unavailable — open this session to complete migration'
+export const SESSION_FORK_UNKNOWN_NOTICE = 'Fork outcome unknown — refresh before any new operation'
 
 /** The narrow dependencies of the action owner (no Browser/TUI coupling). */
 export interface SessionArchiveActionDeps {
@@ -169,6 +197,13 @@ export interface SessionArchiveActionDeps {
     title: string,
     liveAdmission?: SessionRenameLiveAdmission,
   ) => Promise<SelectedSessionTitleOutcome>
+  /** SB-4C: the ONE publication-only runtime operation. `canDispatch` is the
+   *  combined original-gesture + live root-archive predicate read at the real
+   *  Host dispatch cut. Absent = no Fork entry is painted. */
+  readonly onForkSession?: (
+    target: SessionForkTarget,
+    canDispatch: () => boolean,
+  ) => Promise<SelectedForkResult>
   readonly diag: Diag
 }
 
@@ -253,6 +288,88 @@ export class SessionArchiveActionOwner {
   /** Unpin one painted Session the accepted view proved pinned. */
   async unpin(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
     return this.pinVerb(target, 'unpin')
+  }
+
+  /** Whether this composition has the ONE publication-only Fork operation. */
+  get forkAvailable(): boolean {
+    return this.deps.onForkSession !== undefined
+  }
+
+  /**
+   * Fork the exact painted target (publication only). The owner captures the
+   * ONE combined local admission — the caller's original gesture/seat/row
+   * proof plus the live root archive fact — and hands it to the runtime, which
+   * adds its own lifecycle/navigation currentness and reads the combined
+   * predicate at the real Host dispatch cut. No current writer, source pin,
+   * adoption or draft mutation is involved; the published child is parked by
+   * the runtime exactly once.
+   */
+  async fork(
+    target: SessionForkTarget,
+    liveAdmission?: SessionForkLiveAdmission,
+  ): Promise<SessionForkActionOutcome> {
+    const run = this.deps.onForkSession
+    if (run === undefined) return { kind: 'unavailable', notice: SESSION_FORK_UNAVAILABLE_NOTICE }
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_FORK_BUSY_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    const archive = this.deps.observation.archiveState(target.sessionId)
+    if (archive === 'unknown') return { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE }
+    if (archive === 'archived') return { kind: 'stale' }
+    if (target.formatStatus === 'migration-required') {
+      return { kind: 'unavailable', notice: SESSION_FORK_MIGRATION_NOTICE }
+    }
+    // The ONE combined admission: the read owner/renderer's original
+    // gesture/seat/row proof plus the live root archive fact. It is forwarded
+    // unchanged to the runtime; no layer re-derives the same facts.
+    const canDispatch = (): boolean =>
+      (liveAdmission?.() ?? false)
+      && this.deps.observation.archiveState(target.sessionId) === 'current'
+    this.inFlight.add(target.sessionId)
+    try {
+      return this.settleFork(await run(target, canDispatch))
+    } catch (error) {
+      // A pre-dispatch failure may arrive after its renderer page was retired;
+      // keep the real diagnostic at the shared owner even when no page can show
+      // it, then let the renderer's own settlement rejection path decide.
+      this.deps.diag.warn('selected fork failed before settlement', {
+        sessionId: target.sessionId,
+        error: safeErrorMessage(error),
+      })
+      throw error
+    } finally {
+      this.inFlight.delete(target.sessionId)
+    }
+  }
+
+  private settleFork(result: SelectedForkResult): SessionForkActionOutcome {
+    const { outcome } = result
+    switch (outcome.kind) {
+      case 'forked':
+        return { kind: 'forked', sessionId: outcome.sessionId, notice: `Forked · ${outcome.sessionId}` }
+      case 'published-with-error': {
+        // The child is real: the id is always reported. The code separates the
+        // existing workspace-attach partial from the selected-only title phase.
+        this.deps.diag.warn('selected fork published with error', {
+          sessionId: outcome.sessionId,
+          code: outcome.error.code,
+          error: outcome.error.message,
+        })
+        const titlePhase = outcome.error.code !== 'session/workspace-attach-failed'
+        return {
+          kind: 'published-with-error',
+          sessionId: outcome.sessionId,
+          notice: `Forked · ${outcome.sessionId} — ${titlePhase ? 'title adjustment failed/unknown' : 'workspace attach failed'}`,
+        }
+      }
+      case 'rejected':
+        this.deps.diag.warn('selected fork refused', { code: outcome.error.code, error: outcome.error.message })
+        return { kind: 'refused', notice: `Not forked · ${outcome.error.message}` }
+      case 'indeterminate':
+        this.deps.diag.warn('selected fork outcome unknown', { error: outcome.error.message })
+        return { kind: 'indeterminate', notice: SESSION_FORK_UNKNOWN_NOTICE }
+      case 'unavailable':
+        return { kind: 'unavailable', notice: outcome.message }
+    }
   }
 
   /**

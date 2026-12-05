@@ -128,6 +128,25 @@ function sessionRow(frame: string, sessionId: string): string | undefined {
     && boundary(line))
 }
 
+/** A painted left-column row with the exact visible title (not the Overview). */
+function titledSessionRow(frame: string, title: string): string | undefined {
+  return frame.split('\n').find(line =>
+    (line.startsWith('    ') || line.startsWith('>   '))
+    && line.slice(0, 60).includes(title))
+}
+
+/** The nearest official Workspace folder header above one painted left row. */
+function workspaceFolderOfLine(frame: string, row: string | undefined): string | undefined {
+  if (row === undefined) return undefined
+  const lines = frame.split('\n')
+  const index = lines.indexOf(row)
+  if (index < 0) return undefined
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    if (/^[▾▸] /u.test(lines[cursor]!.trimStart())) return lines[cursor]!.trim()
+  }
+  return undefined
+}
+
 function composerDraft(frame: string): string | undefined {
   const lines = frame.split('\n')
   const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯'))
@@ -1225,5 +1244,150 @@ test('an archived sibling stays archived and read-only after a real Host restart
     throw error
   } finally {
     await disposeScene(scene, primary, 'Workspace durable archive restart')
+  }
+})
+
+test('forks a completed non-current Session with an official titled collision and explicitly opens the child', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const dirsA = clientDirectories(scene, 'workspace-fork-a')
+    const clientA = await scene.startClient({ label: 'workspace-fork-a', ...dirsA })
+    const sessionY = await openEmptySession(scene, clientA, 'fork A own Session')
+    await makeSessionNonblank(scene, clientA, sessionY, 'fork A seed')
+    // A's own current title is the REAL listed collision. It must make the
+    // official source-title increment skip the already-used number.
+    await clientA.submit('/title Topic (2)')
+    await scene.waitForSessionEvent(sessionY, 0,
+      event => event.type === 'session/title'
+        && (event.data as { title?: string } | undefined)?.title === 'Topic (2)',
+      'A durable collision title Topic (2)', 60_000)
+
+    const dirsB = clientDirectories(scene, 'workspace-fork-b')
+    const clientB = await scene.startClient({ label: 'workspace-fork-b', ...dirsB })
+    const sessionX = await openEmptySession(scene, clientB, 'fork B source Session')
+    await makeSessionNonblank(scene, clientB, sessionX, 'fork B seed')
+    await clientB.submit('/title Topic (1)')
+    await scene.waitForSessionEvent(sessionX, 0,
+      event => event.type === 'session/title'
+        && (event.data as { title?: string } | undefined)?.title === 'Topic (1)',
+      'B durable source title Topic (1)', 60_000)
+
+    const durableXBefore = durableEvents(scene, sessionX)
+    const inventoryBefore = new Set(await scene.sessionIds())
+    const hostBefore = await hostIdentity(scene, host)
+
+    await openWorkspace(clientA, 'A opens the Workspace to fork the completed non-current source')
+    // The Browse frame lists A's own Topic (2) as the real collision corpus.
+    await waitFrame(clientA, 'Topic (2)', 'A paints its own listed collision title before Fork', 60_000)
+    const focusedSource = await focusSearchResult(clientA, sessionX, 'A selects B as the non-current source')
+    expect(focusedSource, 'A paints the source durable title before Fork').toContain('Topic (1)')
+    await waitFrame(clientA, 'Topic (1)', 'the listed source title is painted before Fork', 60_000)
+    const durableYBefore = durableEvents(scene, sessionY)
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Session Actions', 'A Fork Actions page', 30_000)
+    await waitFrame(clientA, 'Fork session [F]', 'the Fork verb is painted', 30_000)
+    // Walk the painted highlight to Fork; each move waits for the real repaint.
+    for (let step = 0; step < 8; step += 1) {
+      const frame = await clientA.text()
+      const selected = frame.split('\n').find(line => line.startsWith('> '))
+      if (selected?.includes('Fork session')) break
+      const before = selected
+      await clientA.press('Down')
+      await waitFramePredicate(clientA, next => {
+        const nextSelected = next.split('\n').find(line => line.startsWith('> '))
+        return nextSelected !== undefined && nextSelected !== before
+      }, 'the Actions highlight moves', 15_000)
+    }
+    const beforeEnter = await clientA.text()
+    expect(beforeEnter.split('\n').some(line => line.startsWith('> ') && line.includes('Fork session')),
+      'Fork is the painted selection before commit').toBe(true)
+    await clientA.press('Enter')
+    const forkFrame = await waitFramePredicate(clientA,
+      frame => frame.split('\n').some(line => /^Forked · session-[0-9a-f-]{36}$/u.test(line.trim())),
+      'the real Fork reports one full-success canonical child id', 120_000)
+    const noticeLine = forkFrame.split('\n').map(line => line.trim())
+      .find(line => line.startsWith('Forked · '))
+    expect(noticeLine, 'the full-success notice is painted').toMatch(/^Forked · session-[0-9a-f-]{36}$/u)
+    expect(noticeLine, 'the packed positive is not a title/attach partial notice').not.toContain(' — ')
+    const childId = noticeLine!.replace(/^Forked · /u, '')
+    await scene.waitForHostSessionHeader(childId, 'the published child Session header')
+    // The official rename is a real post-publication step: wait for its durable
+    // title event instead of treating a pre-rename child-log sample as absence.
+    await scene.waitForSessionEvent(childId, 0,
+      event => event.type === 'session/title'
+        && (event.data as { title?: string } | undefined)?.title === 'Topic (3)',
+      'the official child title increment to Topic (3)', 60_000)
+    const childEvents = durableEvents(scene, childId)
+    const childTitles = childEvents.filter(event => event.type === 'session/title')
+    expect((childTitles.at(-1)?.data as { title?: string } | undefined)?.title,
+      'the official increaseTitle skips the listed collision').toBe('Topic (3)')
+
+    const inventoryAfter = new Set(await scene.sessionIds())
+    const added = [...inventoryAfter].filter(id => !inventoryBefore.has(id))
+    expect(added, 'Fork published exactly one new Session').toEqual([childId])
+    const seedIndex = childEvents.findIndex(event => event.type === 'session/end-seed'
+      && (event.data as { inherited?: unknown } | undefined)?.inherited === true)
+    expect(seedIndex, 'the child carries the official inherited end-seed lineage marker')
+      .toBe(durableXBefore.length)
+    // Index 0 is each log's OWN `session` header event; the inherited prefix
+    // starts after it and ends at the official inherited end-seed marker.
+    expect(childEvents.slice(1, seedIndex),
+      'the child prefix is the exact complete source prefix at the official cut')
+      .toEqual(durableXBefore.slice(1))
+    const childHeader = childEvents[0] as unknown as { readonly cwd?: string } | undefined
+    const sourceHeader = durableXBefore[0] as unknown as { readonly cwd?: string } | undefined
+    expect(childHeader?.cwd, 'the child is composed in the source workspace').toBe(dirsB.cwd)
+    expect(sourceHeader?.cwd, 'the source header names the same client workspace').toBe(dirsB.cwd)
+
+    expect(durableEvents(scene, sessionX), 'the fork mutated B history').toEqual(durableXBefore)
+    expect(durableEvents(scene, sessionY), 'the fork mutated A history').toEqual(durableYBefore)
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'the fork switched A').toBe(sessionY)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'the fork switched B').toBe(sessionX)
+    await expectHostIdentityKept(scene, host, hostBefore, 'selected Fork')
+
+    // Explicitly Open the published child through the SAME Browser. The fork
+    // was committed from Search results, so Backspace/Shift+Tab returns to Browse.
+    await leaveSearchToBrowse(clientA, 'A leaves the fork search context')
+    // Membership authority is the official Workspace tree, not the shared cwd.
+    // Both B and the published child are painted under the SAME official folder
+    // before any explicit Open; a flat/fallback list does not satisfy this.
+    const membershipFrame = await waitFramePredicate(clientA, frame => {
+      if (!frame.includes('Close [Esc]')) return false
+      const sourceFolder = workspaceFolderOfLine(frame, titledSessionRow(frame, 'Topic (1)'))
+      const childFolder = workspaceFolderOfLine(frame, titledSessionRow(frame, 'Topic (3)'))
+      return sourceFolder !== undefined && sourceFolder === childFolder
+        && !sourceFolder.includes('Unassigned')
+    }, 'B and the child are grouped in the same official Workspace folder', 60_000)
+    expect(workspaceFolderOfLine(membershipFrame, titledSessionRow(membershipFrame, 'Topic (3)')),
+      'the child shares the source official Workspace membership')
+      .toBe(workspaceFolderOfLine(membershipFrame, titledSessionRow(membershipFrame, 'Topic (1)')))
+    await clientA.press('/')
+    await waitFrame(clientA, 'Search all workspaces', 'A re-enters search for the child', 30_000)
+    await clientA.press('Ctrl+U')
+    await clientA.type(childId)
+    await clientA.press('Enter')
+    await waitFramePredicate(clientA, frame => {
+      const selected = frame.split('\n').find(line => line.startsWith('> '))
+      return selected !== undefined && frame.includes(`Search: ${childId}`)
+        && (frame.includes('Open [Enter]') || frame.includes('Return [Enter]'))
+    }, 'the published child result is focused', 60_000)
+    await clientA.press('Enter')
+    await clientA.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === childId,
+      'A explicitly opened the published child',
+    )
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'B adopted A forked child').toBe(sessionX)
+
+    await exitClientNormally(clientA, 'workspace fork A')
+    await exitClientNormally(clientB, 'workspace fork B')
+    await expectHostIdentityKept(scene, host, hostBefore, 'selected Fork after exits')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'selected Fork')
   }
 })

@@ -2,7 +2,33 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
-import { DirectSessionLifecycle } from '../../../src/runtime/direct/session-lifecycle-direct.ts'
+import { DirectSessionLifecycle, increasedForkTitle, type DirectSelectedForkDeps } from '../../../src/runtime/direct/session-lifecycle-direct.ts'
+
+/** The selected-only wiring is part of the real Direct composition. Ordinary
+ *  fork cases use this neutral stub; selected cases override the exact seam
+ *  they exercise. */
+function selectedForkDeps(overrides: Partial<DirectSelectedForkDeps> = {}): DirectSelectedForkDeps {
+  return {
+    liveSessionOf: () => undefined,
+    formatStat: async () => ({ kind: 'absent' }),
+    forkTakenTitles: async () => undefined,
+    titleService: {
+      rename: (_session, title) => ({ title, eventSeq: 0 }),
+      refresh: async () => undefined,
+    },
+    ...overrides,
+  }
+}
+
+function lifecycleWithSelectedDeps(
+  ctx: ConstructorParameters<typeof DirectSessionLifecycle>[0],
+  compose: ConstructorParameters<typeof DirectSessionLifecycle>[1],
+  ownerPool?: ConstructorParameters<typeof DirectSessionLifecycle>[2],
+  archiveEligibility?: ConstructorParameters<typeof DirectSessionLifecycle>[3],
+  selectedFork: DirectSelectedForkDeps = selectedForkDeps(),
+): DirectSessionLifecycle {
+  return new DirectSessionLifecycle(ctx, compose, ownerPool, archiveEligibility, selectedFork)
+}
 
 /** Fixture timestamp base; synthetic closers reuse the last real event time. */
 const T0 = 1_700_000_000_000
@@ -28,10 +54,11 @@ function directLifecycle(
     services?: Record<string, unknown>
     preset?: string
     defaultSelection?: { provider: string; model: string; reasoningEffort?: string }
+    selectedFork?: DirectSelectedForkDeps
   } = {},
 ) {
   const calls: Array<Record<string, unknown>> = []
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => {
       if (name === 'sessionQuery') {
         return {
@@ -55,7 +82,7 @@ function directLifecycle(
       if (name in (options.services ?? {})) return (options.services as Record<string, unknown>)[name]
       return undefined
     },
-  }, options.compose ?? (async preset => ({ agentPreset: preset, setup: () => {} })))
+  }, options.compose ?? (async preset => ({ agentPreset: preset, setup: () => {} })), undefined, undefined, options.selectedFork)
   return { lifecycle, calls }
 }
 
@@ -377,7 +404,7 @@ test('Direct omitted cut with no completed turn rejects', async () => {
 
 test('Direct rejects non-canonical fork cuts before Host observation', async () => {
   let observed = false
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'sessionQuery'
       ? { observeSession: async () => { observed = true; throw new Error('observation should not run') } }
       : name === 'agents'
@@ -476,7 +503,7 @@ test('Direct disposes the source observation on every settlement path', async ()
 })
 
 test('Direct preserves the official not-found code for a missing fork source', async () => {
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'sessionQuery'
       ? { observeSession: async () => { throw { code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'missing' } } }
       : name === 'agents'
@@ -490,7 +517,7 @@ test('Direct preserves the official not-found code for a missing fork source', a
 })
 
 test('Direct maps a persistence failure during fork observation to gateway/internal', async () => {
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'sessionQuery'
       ? { observeSession: async () => {
           throw Object.assign(new Error('corrupt log'), { code: 'SESSION_QUERY_PERSISTENCE_FAILED' })
@@ -602,7 +629,7 @@ test('Direct maps a throwing Host default read to gateway/internal instead of th
   const source = observation({
     events: [{ type: 'turn/end', seq: 0, time: T0, data: { turn: 1, reason: { kind: 'completed' } } }],
   })
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => {
       if (name === 'sessionQuery') return { observeSession: async () => source }
       if (name === 'agents') {
@@ -627,7 +654,7 @@ test('Direct maps a throwing Host default read to gateway/internal instead of th
 })
 
 test('Direct maps a missing Host fork service to gateway/internal', async () => {
-  const lifecycle = new DirectSessionLifecycle({ get: () => undefined }, async () => ({ setup: () => {} }))
+  const lifecycle = lifecycleWithSelectedDeps({ get: () => undefined }, async () => ({ setup: () => {} }))
   const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
   assert.equal(result.outcome.kind, 'rejected')
   if (result.outcome.kind === 'rejected') assert.equal(result.outcome.error.code, 'gateway/internal')
@@ -638,7 +665,7 @@ test('Direct open waits for a pending owner release before resuming', async () =
   const gate = new Promise<void>(resolve => { release = resolve })
   const waits: string[] = []
   const resumed: string[] = []
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'agents'
       ? {
           create: async () => { throw new Error('create should not run') },
@@ -669,7 +696,7 @@ test('Direct open cancels while waiting for a pending owner release', async () =
   const gate = new Promise<void>(resolve => { release = resolve })
   const controller = new AbortController()
   const resumed: string[] = []
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'agents'
       ? {
           create: async () => { throw new Error('create should not run') },
@@ -698,7 +725,7 @@ test('Direct open freezes the activation fallback before waiting for a release',
   const gate = new Promise<void>(resolve => { release = resolve })
   let defaultSelection = { provider: 'p1', model: 'm1' }
   const resumedOptions: unknown[] = []
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => {
       if (name === 'agents') {
         return {
@@ -731,7 +758,7 @@ test('Direct open freezes the activation fallback before waiting for a release',
 test('Direct open claims a parked fork owner before resume', async () => {
   const parked = { agent: { session: { id: 'session-parked' } }, dispose: async () => {} }
   let claimed = false
-  const lifecycle = new DirectSessionLifecycle({
+  const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'agents'
       ? { create: async () => { throw new Error('create should not run') }, resume: async () => { throw new Error('resume should not run') } }
       : undefined,
@@ -742,4 +769,216 @@ test('Direct open claims a parked fork owner before resume', async () => {
   const result = await lifecycle.open({ sessionId: 'session-parked' })
   assert.equal(result.outcome.kind, 'opened')
   assert.equal(claimed, true)
+})
+
+/** A canonical completed turn plus an OPTIONAL real durable title event after
+ *  the cut. The selected title must come from the SAME exact observation and
+ *  must not be limited by the completed-prefix boundary. */
+function selectedSource(title?: string) {
+  return observation({
+    header: { id: 'session-source' },
+    events: [
+      { type: 'turn/start', seq: 0, time: T0, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, time: T0, surfaceOp: 'append', data: { content: [{ type: 'text', text: 'A' }], source: { kind: 'user' } } },
+      { type: 'turn/end', seq: 2, time: T0, data: { turn: 1, reason: { kind: 'completed' } } },
+      ...(title === undefined
+        ? []
+        : [{
+            type: 'session/title',
+            seq: 3,
+            time: T0,
+            data: { title, messageSeqs: [], source: { kind: 'user' } },
+          }]),
+    ],
+  })
+}
+
+test('selected fork title increment mirrors the official ASCII/full-width/BigInt/taken rule', () => {
+  const cases: ReadonlyArray<readonly [string, readonly string[], string]> = [
+    ['Topic', [], 'Topic (1)'],
+    ['Topic (1)', [], 'Topic (2)'],
+    ['Topic (9)', ['Topic (10)', 'Topic (11)'], 'Topic (12)'],
+    ['Topic（1）', [], 'Topic（2）'],
+    ['Topic（9）', ['Topic（10）'], 'Topic（11）'],
+    ['Topic (007)', [], 'Topic (8)'],
+    ['A (1) (2)', [], 'A (1) (3)'],
+  ]
+  for (const [title, taken, expected] of cases) {
+    assert.equal(increasedForkTitle(title, new Set(taken)), expected, `${title} with ${JSON.stringify(taken)}`)
+  }
+})
+
+test('selected fork refuses a known migration-required cold source before observation or create', async () => {
+  let observes = 0
+  let creates = 0
+  const { lifecycle } = directLifecycle(observation(), {
+    services: {
+      sessionQuery: {
+        observeSession: async () => { observes += 1; return selectedSource() },
+      },
+    },
+    create: () => { creates += 1; return { agent: { session: { id: 'session-unexpected' } }, dispose: async () => {} } },
+    selectedFork: selectedForkDeps({
+      formatStat: async () => ({ kind: 'observed', formatStatus: 'migration-required' }),
+    }),
+  })
+  const result = await lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'rejected')
+  if (result.outcome.kind === 'rejected') {
+    assert.equal(result.outcome.error.code, 'session/migration-required')
+  }
+  assert.equal(observes, 0, 'the known cold migration refusal needs no observation')
+  assert.equal(creates, 0, 'a refused source dispatches no child create')
+})
+
+test('selected fork of a live source skips the cold format stat', async () => {
+  let stats = 0
+  const { lifecycle, calls } = directLifecycle(selectedSource(), {
+    selectedFork: selectedForkDeps({
+      liveSessionOf: () => ({ id: 'session-source' }),
+      formatStat: async () => { stats += 1; return { kind: 'observed', formatStatus: 'migration-required' } },
+    }),
+  })
+  const result = await lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'forked')
+  assert.equal(stats, 0, 'an already live source needs no cold format preflight')
+  assert.equal(calls.length, 1)
+})
+
+test('selected fork lets the real observation decide when the cold format is not reported', async () => {
+  let written: string | undefined
+  const { lifecycle, calls } = directLifecycle(selectedSource('Topic (2)'), {
+    selectedFork: selectedForkDeps({
+      formatStat: async () => ({ kind: 'observed' }),
+      forkTakenTitles: async () => new Set(['Topic (3)']),
+      titleService: {
+        rename: (_session, title) => { written = title; return { title, eventSeq: 0 } },
+        refresh: async () => undefined,
+      },
+    }),
+  })
+  const result = await lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'forked')
+  assert.equal(calls.length, 1)
+  assert.equal(written, 'Topic (4)',
+    'the durable source title after the cut is incremented and skips the listed taken title')
+})
+
+test('selected fork re-reads the combined dispatch admission before create and dispatches nothing when it becomes false', async () => {
+  let reads = 0
+  const { lifecycle, calls } = directLifecycle(selectedSource(), {
+    selectedFork: selectedForkDeps({
+      formatStat: async () => ({ kind: 'absent' }),
+    }),
+  })
+  const result = await lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: {
+      canDispatch: () => {
+        reads += 1
+        return reads === 1
+      },
+    },
+  })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.ok(reads >= 2, 'the gesture is re-admitted after the async preflight')
+  assert.equal(calls.length, 0, 'a stale gesture creates no child')
+})
+
+test('selected fork with no source title skips the taken scan and rename', async () => {
+  let takenCalls = 0
+  let renameCalls = 0
+  const { lifecycle, calls } = directLifecycle(selectedSource(), {
+    selectedFork: selectedForkDeps({
+      forkTakenTitles: async () => { takenCalls += 1; return new Set() },
+      titleService: {
+        rename: (_session, title) => { renameCalls += 1; return { title, eventSeq: 0 } },
+        refresh: async () => undefined,
+      },
+    }),
+  })
+  const result = await lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'forked')
+  assert.equal(calls.length, 1)
+  assert.equal(takenCalls, 0)
+  assert.equal(renameCalls, 0)
+})
+
+test('selected fork whose title corpus read fails keeps the exact published child as a partial outcome', async () => {
+  const { lifecycle, calls } = directLifecycle(selectedSource('Topic'), {
+    selectedFork: selectedForkDeps({
+      forkTakenTitles: async () => undefined,
+    }),
+  })
+  const result = await lifecycle.fork({
+    sourceSessionId: 'session-source',
+    selected: { canDispatch: () => true },
+  })
+  assert.equal(result.outcome.kind, 'published-with-error')
+  if (result.outcome.kind === 'published-with-error') {
+    assert.equal(result.outcome.error.code, 'session/fork-child-title-failed')
+    assert.ok(result.outcome.handle, 'the real published Direct handle stays authoritative')
+    assert.equal(result.outcome.sessionId, result.outcome.handle?.session.id)
+  }
+  assert.equal(calls.length, 1, 'a title-phase failure never forks again')
+})
+
+test('an ordinary fork request never reads the selected preflight, taken corpus or title writer', async () => {
+  let stats = 0
+  let takenCalls = 0
+  let renameCalls = 0
+  const { lifecycle } = directLifecycle(selectedSource('Topic'), {
+    selectedFork: selectedForkDeps({
+      formatStat: async () => { stats += 1; return { kind: 'observed' } },
+      forkTakenTitles: async () => { takenCalls += 1; return new Set() },
+      titleService: {
+        rename: (_session, title) => { renameCalls += 1; return { title, eventSeq: 0 } },
+        refresh: async () => undefined,
+      },
+    }),
+  })
+  const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
+  assert.equal(result.outcome.kind, 'forked')
+  assert.equal(stats, 0)
+  assert.equal(takenCalls, 0)
+  assert.equal(renameCalls, 0)
+})
+
+test('a selected fork propagates an actual cold format-stat failure before observation or create', async () => {
+  const failure = new Error('persistence stat failed')
+  let observes = 0
+  let creates = 0
+  const { lifecycle } = directLifecycle(observation(), {
+    services: {
+      sessionQuery: {
+        observeSession: async () => { observes += 1; return selectedSource() },
+      },
+    },
+    create: () => {
+      creates += 1
+      return { agent: { session: { id: 'session-unexpected' } }, dispose: async () => {} }
+    },
+    selectedFork: selectedForkDeps({
+      formatStat: async () => { throw failure },
+    }),
+  })
+  await assert.rejects(
+    lifecycle.fork({ sourceSessionId: 'session-source', selected: { canDispatch: () => true } }),
+    error => error === failure,
+    'the original persistence failure is not reclassified as a capability/unavailable',
+  )
+  assert.equal(observes, 0, 'a failed format read performs no observation')
+  assert.equal(creates, 0, 'a failed format read dispatches no child create')
 })

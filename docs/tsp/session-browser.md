@@ -282,7 +282,7 @@ production default; TSP keeps the experimental opt-in described in
   action ids; Cancel is the initial focus, Stop & Archive is withheld once its
   exact target is no longer painted, and a stale/closed/replaced surface
   dispatches nothing.
-- **Rename is the last Session mutation verb of the same native layer.** It
+- **Rename edits the exact painted Session title in the same native layer.** It
   opens a same-layer non-modal overlay card (the same card surface the Actions
   picker gets, so the inline transcript cannot show through the editor; no
   modal-first takeover, so Back/Close ladders are unchanged) holding ONE
@@ -304,6 +304,14 @@ production default; TSP keeps the experimental opt-in described in
   without both is offered no Rename verb at all (the other Browser commands
   stay on the base gate), never a form it cannot present. The editor has no
   footer; Tab/Shift+Tab are left to the client's native focus behaviour.
+- **Fork is the same-layer publication-only action.** The native Actions page
+  offers `Fork session [F]` for a painted main Session whose archive is current
+  and whose format is not known migration-required; `select` only highlights,
+  and `Select`, Enter or the page-local plain `f` commits the SAME shared
+  admission as PiTUI. The original Browser query, selection and scroll context
+  are preserved, the child is never auto-opened, and the returned
+  publication/partial semantics are owned by
+  [surface-session.md](../architecture/surface-session.md).
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a

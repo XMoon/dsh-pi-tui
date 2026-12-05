@@ -55,6 +55,8 @@ import type {
 import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
   type SessionArchiveActionOutcome,
+  type SessionForkActionOutcome,
+  type SessionForkTarget,
   type SessionRenameActionOutcome,
   type SessionRenameIntent,
   type SessionRenameTarget,
@@ -194,6 +196,13 @@ export interface SessionWorkspacePanelHost {
   readonly onRenameAdmission?: (
     target: SessionRenameTarget,
   ) => SessionBrowserRenameAdmission
+  /** SB-4C: the ONE publication-only selected Fork owner. Absent = no Fork
+   *  item. The panel supplies its live page/seat proof; the shared owner
+   *  composes the accepted-row/query and live root archive admission. */
+  readonly onForkSession?: (
+    target: SessionForkTarget,
+    liveAdmission?: () => boolean,
+  ) => Promise<SessionForkActionOutcome>
   /** SB-3: the ONE Client-local archive-filter write. Absent = this
    *  composition has no filter owner, so F4/the View page is not painted. */
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
@@ -361,7 +370,7 @@ interface SessionRenamePage {
 }
 
 /** One actions-page item. The letters are the menu-local bare shortcuts. */
-type SessionActionItem = 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename'
+type SessionActionItem = 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'fork'
 
 const ARCHIVE_FILTER_OPTIONS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
 const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
@@ -1320,6 +1329,15 @@ export class SessionWorkspacePanel implements Component {
     return this.actionTargetAdmitted(page.sessionId, page.returnFocus)
   }
 
+  /** SB-4C: the renderer-local live proof of the ORIGINAL Fork gesture. It
+   *  deliberately reuses the ordinary page/seat/painted-target admission and
+   *  adds no copied revision/format snapshot: the read owner owns the accepted
+   *  row/query proof and the action owner owns the live root archive fact. */
+  private forkAdmissionCurrent(page: SessionActionsPage): boolean {
+    if (this.disposed || this.actionsPage !== page || this.focus !== 'actions') return false
+    return this.actionTargetAdmitted(page.sessionId, page.returnFocus)
+  }
+
   private archiveOutcomeStatus(outcome: SessionArchiveActionOutcome): string {
     if (outcome.kind === 'stale') return 'Archive unavailable — view changed'
     if (outcome.kind === 'needs-confirmation') return 'Not archived · Session is still active'
@@ -1764,9 +1782,15 @@ export class SessionWorkspacePanel implements Component {
       && this.host.onRenameAdmission !== undefined
       && (formatStatus === 'current'
         || (formatStatus === undefined && target.sessionId === this.options.currentSessionId))
+    // SB-4C: root archive=current, a real main Session row and a known
+    // non-migration format. An unreported format is NOT a refusal: the
+    // lifecycle's independent known-migration preflight owns that truth.
+    const forkOffered = !archived
+      && this.host.onForkSession !== undefined
+      && formatStatus !== 'migration-required'
     const hasMutation = archived
       ? this.host.onUnarchiveSession !== undefined
-      : this.host.onArchiveSession !== undefined || pinVerb !== undefined || renameOffered
+      : this.host.onArchiveSession !== undefined || pinVerb !== undefined || renameOffered || forkOffered
     if (!hasCopy && !hasMutation) return
     this.actionsPage = {
       sessionId: target.sessionId,
@@ -1800,6 +1824,7 @@ export class SessionWorkspacePanel implements Component {
       || this.host.onPinSession !== undefined
       || this.host.onUnpinSession !== undefined
       || this.host.onRenameSession !== undefined
+      || this.host.onForkSession !== undefined
   }
 
   private actionItems(page: SessionActionsPage): readonly SessionActionItem[] {
@@ -1826,6 +1851,11 @@ export class SessionWorkspacePanel implements Component {
           || (page.formatStatus === undefined && page.sessionId === this.options.currentSessionId))) {
         items.push('rename')
       }
+      // SB-4C: the publication-only verb. Root archive is already proven
+      // current by this branch; a known migration-required row offers nothing.
+      if (this.host.onForkSession !== undefined && page.formatStatus !== 'migration-required') {
+        items.push('fork')
+      }
     }
     return items
   }
@@ -1838,6 +1868,7 @@ export class SessionWorkspacePanel implements Component {
       case 'pin': return 'Pin session [P]'
       case 'unpin': return 'Unpin session [P]'
       case 'rename': return 'Rename session [R]'
+      case 'fork': return 'Fork session [F]'
     }
   }
 
@@ -1881,7 +1912,9 @@ export class SessionWorkspacePanel implements Component {
             ? page.pin === 'pinned' ? 'unpin' : page.pin === 'unpinned' ? 'pin' : undefined
             : data === 'r'
               ? 'rename'
-              : undefined
+              : data === 'f'
+                ? 'fork'
+                : undefined
     if (shortcut === undefined) return
     const index = items.indexOf(shortcut)
     if (index < 0 || !this.lastPaintedActionItems.includes(shortcut)) return
@@ -1917,6 +1950,47 @@ export class SessionWorkspacePanel implements Component {
       this.focus = page.returnFocus
       this.statusMessage = admission.kind === 'stale' ? 'Rename unavailable — view changed' : admission.notice
       this.host.requestRender()
+      return
+    }
+    if (item === 'fork') {
+      const run = this.host.onForkSession
+      if (run === undefined) return
+      page.busy = true
+      page.pending = item
+      this.host.requestRender()
+      // The busy repaint can synchronously retire/replace this page. Fork does
+      // not make pin a prerequisite; its ONE live predicate is the original
+      // page/seat/painted target, while the shared owner adds the accepted-row
+      // query and live root archive at the real dispatch cut.
+      if (!this.forkAdmissionCurrent(page)) {
+        page.busy = false
+        page.pending = undefined
+        if (this.actionsPage === page) {
+          this.actionsPage = undefined
+          this.focus = page.returnFocus
+        }
+        this.statusMessage = 'Fork unavailable — view changed'
+        this.host.requestRender()
+        return
+      }
+      const target: SessionForkTarget = {
+        sessionId: page.sessionId,
+        viewRevision: page.viewRevision,
+        ...(page.formatStatus === undefined ? {} : { formatStatus: page.formatStatus }),
+        origin: page.returnFocus,
+      }
+      const liveSeat = (): boolean => this.forkAdmissionCurrent(page)
+      let pending: Promise<SessionForkActionOutcome>
+      try {
+        pending = run(target, liveSeat)
+      } catch (error) {
+        this.failForkPage(page, error)
+        return
+      }
+      pending.then(
+        outcome => this.settleForkOutcome(page, outcome),
+        error => this.failForkPage(page, error),
+      )
       return
     }
     if (item === 'copy') {
@@ -2203,6 +2277,38 @@ export class SessionWorkspacePanel implements Component {
     }
   }
 
+  /** SB-4C: settle the ONE Fork gesture. The page context is committed before
+   *  any notice; a page retired while the Host work was in flight keeps its
+   *  business result out of the successor page (the canonical id remains in the
+   *  refreshed roster). */
+  private settleForkOutcome(page: SessionActionsPage, outcome: SessionForkActionOutcome): void {
+    if (this.disposed) return
+    if (this.actionsPage !== page) return
+    page.busy = false
+    page.pending = undefined
+    this.actionsPage = undefined
+    this.focus = page.returnFocus
+    this.statusMessage = this.forkOutcomeStatus(outcome)
+    this.host.requestRender()
+  }
+
+  private forkOutcomeStatus(outcome: SessionForkActionOutcome): string {
+    return outcome.kind === 'stale' ? 'Fork unavailable — view changed' : outcome.notice
+  }
+
+  /** A Fork rejection belongs to the ORIGINAL page only. A page retired while
+   *  the Host work was in flight keeps its real error in the shared owner's
+   *  diagnostics but never writes it into the successor page. */
+  private failForkPage(page: SessionActionsPage, error: unknown): void {
+    if (this.disposed || this.actionsPage !== page) return
+    page.busy = false
+    page.pending = undefined
+    this.actionsPage = undefined
+    this.focus = page.returnFocus
+    this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+    this.host.requestRender()
+  }
+
   /** The busy row of the in-flight Actions verb, so a pin never claims it is
    *  archiving. */
   private actionPendingLabel(page: SessionActionsPage): string {
@@ -2212,6 +2318,7 @@ export class SessionWorkspacePanel implements Component {
       case 'unarchive': return 'Unarchiving…'
       case 'pin': return 'Pinning…'
       case 'unpin': return 'Unpinning…'
+      case 'fork': return 'Forking…'
       default: return page.archive === 'archived' ? 'Unarchiving…' : 'Archiving…'
     }
   }
@@ -4495,6 +4602,8 @@ export class SessionWorkspacePanel implements Component {
       lines.push(fit(color.textMuted('A pinned Session leads its Workspace; its history and activity are unchanged.'), width))
     } else if (items.includes('unpin') && lines.length < budget) {
       lines.push(fit(color.textMuted('Unpin returns the Session to its ordinary Workspace order.'), width))
+    } else if (items.includes('fork') && lines.length < budget) {
+      lines.push(fit(color.textMuted('A new Session is created from the latest completed turn; this view stays open.'), width))
     } else if (items.length > 0 && lines.length < budget) {
       lines.push(fit(color.textMuted('Archive state is unknown — no archive or pin action is available.'), width))
     }

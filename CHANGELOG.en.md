@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Selected Rename in the Session Browser:** choose Rename in a Session's Actions to edit and save that exact Session's title. The current Session reuses the existing writer admission; a cold Direct Session is told to Open first and is never implicitly opened; archived, migration-required, unknown-format and stale targets write nothing. A failed save is never retried automatically, and an unknown outcome is reported truthfully.
+- **Selected Fork in the Session Browser:** choose Fork in a Session's Actions to create a new independent Session from the selected Session's latest completed turn and report its full Session id in the original list. The current Session, draft, working queue and Workspace next intent stay unchanged; the child is never opened automatically and still requires an explicit Open. Available in Direct and Daemon modes; archived, migration-required or stale targets create nothing.
 
 ### Security
 

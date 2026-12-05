@@ -101,6 +101,10 @@ function harness(options: {
   onRetire?: (gateBusy: boolean) => void
   /** SB-3: the Client-root archive fact for the open admission. */
   archive?: (sessionId: string) => import('../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-4C: map a Direct-shaped fork handle to this owner through the existing
+   *  owner registry so the runtime's real park path is observable; Remote
+   *  publication-only handles (no `direct`) stay ownerless. */
+  directOwner?: SessionOwnerRef
 } = {}) {
   const events: string[] = []
   const diagnostics: Array<{ readonly message: string; readonly fields?: Record<string, unknown> }> = []
@@ -119,6 +123,8 @@ function harness(options: {
   const live = new Map<string, { binding: FakeBinding; refs: number }>()
   const arms = new Map<string, OpenArm>()
   let forkHook: (() => void) | undefined
+  /** A test-owned hold before the fork settlement (the exit-race window). */
+  let forkGate: Promise<void> | undefined
   /** A test-owned override of the Host fork settlement (a refusal shape). */
   let forkOutcomeOverride: ForkResult['outcome'] | undefined
   let nextChildId = 0
@@ -181,6 +187,7 @@ function harness(options: {
       ...services.owners,
       fromHandle: (handle: SessionHandle): SessionOwnerRef | undefined => {
         calls.fromHandle += 1
+        if (options.directOwner !== undefined && handle.direct !== undefined) return options.directOwner
         return services.owners.fromHandle(handle)
       },
       sessionId: (owner: SessionOwnerRef): string => {
@@ -252,6 +259,7 @@ function harness(options: {
     },
     fork: async (request): Promise<ForkResult> => {
       calls.forks += 1
+      if (forkGate !== undefined) await forkGate
       forkHook?.()
       if (forkOutcomeOverride !== undefined) {
         const outcome = forkOutcomeOverride
@@ -424,6 +432,7 @@ function harness(options: {
     countRefs: (id: string): number => live.get(id)?.refs ?? 0,
     disposeSurface: (): void => { disposed = true },
     setForkHook: (hook: (() => void) | undefined): void => { forkHook = hook },
+    setForkGate: (gate: Promise<void> | undefined): void => { forkGate = gate },
     setForkOutcome: (outcome: ForkResult['outcome']): void => { forkOutcomeOverride = outcome },
     failNextGenerationReset: (): void => { explodeNextGenerationReset = true },
     failNextCommitBeforePublication,
@@ -3238,4 +3247,151 @@ test('a held navigation gate never lets a stale archive detach re-target the new
     'the queued A task observes the replaced owner before entering the barrier')
   assert.equal(h.core.currentSessionId(), 'session-b')
   assert.equal(h.countRefs('session-b'), 1, 'the new owner reference is untouched')
+})
+
+test('a selected fork parks a Direct published child once without navigation, adoption or draft mutation', async () => {
+  const parked: SessionOwnerRef[] = []
+  const directOwner = {} as SessionOwnerRef
+  const h = harness({
+    directOwner,
+    retirement: { park: (owner) => { parked.push(owner) } },
+  })
+  h.publishRetained('session-a')
+  const fromHandleBefore = h.calls.fromHandle
+  const generation = h.core.generation()
+  const navigation = h.core.captureNavigationIdentity()
+  h.events.length = 0
+  h.setForkOutcome({
+    kind: 'forked',
+    handle: { session: { id: 'session-direct-child' }, direct: { agent: {}, ownerHandle: {} } },
+  })
+
+  const result = await h.runtime.forkSelectedSession('session-a', () => true)
+
+  assert.deepEqual(result, {
+    ownership: 'current',
+    outcome: { kind: 'forked', sessionId: 'session-direct-child' },
+  })
+  assert.deepEqual(parked, [directOwner], 'the real published Direct owner is parked exactly once')
+  assert.equal(h.calls.fromHandle - fromHandleBefore, 1)
+  assert.equal(h.core.currentSessionId(), 'session-a', 'the main view never switches')
+  assert.deepEqual(h.core.captureNavigationIdentity(), navigation, 'the navigation epoch is never bumped')
+  assert.equal(h.core.generation(), generation, 'the visible generation is untouched')
+  assert.equal(h.calls.opens.length, 0, 'the child is never adopted or opened')
+  assert.equal(h.calls.creates, 0)
+  assert.deepEqual(h.events, [], 'no draft clear, queue recall, switch, catalog or surface init runs')
+})
+
+test('a selected fork partial outcome parks the same Direct owner once and keeps the child identity', async () => {
+  const parked: SessionOwnerRef[] = []
+  const directOwner = {} as SessionOwnerRef
+  const h = harness({
+    directOwner,
+    retirement: { park: (owner) => { parked.push(owner) } },
+  })
+  h.publishRetained('session-a')
+  const fromHandleBefore = h.calls.fromHandle
+  const error = { code: 'session/fork-child-title-failed', message: 'title adjustment failed' }
+  h.setForkOutcome({
+    kind: 'published-with-error',
+    sessionId: 'session-direct-partial',
+    error,
+    handle: { session: { id: 'session-direct-partial' }, direct: { agent: {}, ownerHandle: {} } },
+  })
+
+  const result = await h.runtime.forkSelectedSession('session-a', () => true)
+
+  assert.deepEqual(result.outcome, {
+    kind: 'published-with-error',
+    sessionId: 'session-direct-partial',
+    error,
+  })
+  assert.deepEqual(parked, [directOwner])
+  assert.equal(h.calls.fromHandle - fromHandleBefore, 1)
+  assert.equal(h.core.currentSessionId(), 'session-a')
+})
+
+test('a selected Remote fork publication parks nothing and opens no main view', async () => {
+  const parked: SessionOwnerRef[] = []
+  const h = harness({ retirement: { park: (owner) => { parked.push(owner) } } })
+  h.setForkOutcome({ kind: 'forked', handle: { session: { id: 'session-remote-child' } } })
+
+  const result = await h.runtime.forkSelectedSession('session-remote', () => true)
+
+  assert.deepEqual(result, {
+    ownership: 'current',
+    outcome: { kind: 'forked', sessionId: 'session-remote-child' },
+  })
+  assert.deepEqual(parked, [], 'a Remote publication-only handle has no Direct owner to park')
+  assert.equal(h.isLive('session-remote-child'), false, 'the child is not retained')
+  assert.equal(h.calls.opens.length, 0)
+})
+
+test('a child published after a newer navigation stays real and is parked, never adopted', async () => {
+  const parked: SessionOwnerRef[] = []
+  const directOwner = {} as SessionOwnerRef
+  const h = harness({
+    directOwner,
+    retirement: { park: (owner) => { parked.push(owner) } },
+  })
+  h.publishRetained('session-a')
+  let releaseFork!: () => void
+  h.setForkGate(new Promise<void>(resolve => { releaseFork = resolve }))
+  h.setForkOutcome({
+    kind: 'forked',
+    handle: { session: { id: 'session-direct-child' }, direct: { agent: {}, ownerHandle: {} } },
+  })
+  const fork = h.runtime.forkSelectedSession('session-a', () => true)
+  assert.equal(h.calls.forks, 1)
+  h.publishRetained('session-b')
+  releaseFork()
+
+  const result = await fork
+  assert.equal(result.outcome.kind, 'forked')
+  assert.deepEqual(parked, [directOwner], 'the known child is parked even after supersession')
+  assert.equal(h.core.currentSessionId(), 'session-b', 'the newer navigation is never overwritten')
+  assert.equal(h.calls.opens.length, 0)
+})
+
+test('exit waits for a pending selected fork before it retires the current and parked owners', async () => {
+  const parked: SessionOwnerRef[] = []
+  const directOwner = {} as SessionOwnerRef
+  const h = harness({
+    directOwner,
+    retirement: { park: (owner) => { parked.push(owner) } },
+  })
+  h.publishRetained('session-a')
+  let releaseFork!: () => void
+  h.setForkGate(new Promise<void>(resolve => { releaseFork = resolve }))
+  h.setForkOutcome({
+    kind: 'forked',
+    handle: { session: { id: 'session-direct-child' }, direct: { agent: {}, ownerHandle: {} } },
+  })
+  const fork = h.runtime.forkSelectedSession('session-a', () => true)
+  assert.equal(h.calls.forks, 1)
+
+  const retiring = h.runtime.retireOwnedSession()
+  let retired = false
+  void retiring.then(() => { retired = true })
+  await Promise.resolve()
+  assert.equal(retired, false, 'the exit retirement waits for the pending fork settlement')
+  assert.deepEqual(parked, [], 'the child is not torn down before its fork settles')
+
+  releaseFork()
+  const result = await fork
+  assert.equal(result.outcome.kind, 'forked')
+  await retiring
+  assert.deepEqual(parked, [directOwner], 'the settled child is still parked exactly once')
+})
+
+test('a selected fork pre-dispatch throw is not reclassified as an indeterminate Host outcome', async () => {
+  const h = harness()
+  const failure = new Error('persistence stat failed')
+  h.setForkHook(() => { throw failure })
+  await assert.rejects(
+    h.runtime.forkSelectedSession('session-source', () => true),
+    error => error === failure,
+    'the real pre-dispatch failure reaches the caller unchanged',
+  )
+  assert.equal(h.calls.fromHandle, 0, 'a failed pre-dispatch park path has no owner to map')
 })

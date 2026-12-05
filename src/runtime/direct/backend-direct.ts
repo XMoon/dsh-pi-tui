@@ -36,7 +36,7 @@ import { DirectCatalogPort } from './catalog-direct.ts'
 import { DirectConfigPort } from './config-direct.ts'
 import { DirectHostFilePort } from './host-file-direct.ts'
 import { DirectSessionArchive } from './session-archive-direct.ts'
-import { DirectSessionMarkdown } from './session-markdown-direct.ts'
+import { DirectSessionMarkdown, directSessionFormatStat } from './session-markdown-direct.ts'
 import { DirectHostCommandPort } from './host-command-direct.ts'
 import { DirectPluginManagerPort } from './plugin-manager-direct.ts'
 import { DirectJobObservationPort } from './job-observation-direct.ts'
@@ -186,7 +186,7 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
   // projection cut/change feed; the Markdown owner owns the official cold
   // stat/observeSession primitives). The facts adapter stays free of new Host
   // service coupling.
-  const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections)
+  const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections, deps.diag)
   const selectedSessionTitle = new DirectSelectedSessionTitle({
     titles: directSessionTitleService(deps.ctx),
     borrowedAgentFor: deps.borrowedAgentFor,
@@ -203,7 +203,20 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     sessionReader,
     new DirectPendingInputReader(deps.queueAgentFor),
     new DirectSessionWriter(deps.ctx, deps.agentFor, deps.queueAgentFor),
-    new DirectSessionLifecycle(deps.ctx, deps.compose, deps.ownerPool, deps.archiveEligibility),
+    new DirectSessionLifecycle(
+      deps.ctx,
+      deps.compose,
+      deps.ownerPool,
+      deps.archiveEligibility,
+      // SB-4C: the selected-only preflight/title capabilities reuse the SAME
+      // Direct reader, Markdown stat seam and official title service above.
+      {
+        liveSessionOf: sessionId => sessionReader.inspectorLiveSession(sessionId),
+        formatStat: sessionId => directSessionFormatStat(deps.ctx, sessionId),
+        forkTakenTitles: signal => sessionReader.forkTakenTitles(signal),
+        titleService: directSessionTitleService(deps.ctx),
+      },
+    ),
     new DirectInteractionPort(deps.ctx, deps.agentFor, deps.archiveEligibility),
     new DirectCatalogPort(deps.ctx, deps.agentFor, deps.modelSelections, deps.diag),
     new DirectConfigPort(deps.ctx, deps.tuiSettings, deps.agentFor, () => mcpServers.currentGeneration()),

@@ -17,12 +17,14 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { observeSettled, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { WriteOutcome } from '../../runtime/session-writer-port.ts'
+import type { OperationOwnership, WriteError } from '../../runtime/write-outcome.ts'
 import {
   LifecycleError,
   clientOwnerOf,
   requireCreated,
   requireOpened,
   WorkspaceSelectionError,
+  type ForkOutcome,
   type ResolvedWorkspaceSelection,
   type SessionHandle,
   type SessionLifecycle,
@@ -328,6 +330,48 @@ interface ForkAdoptionLedger {
 }
 
 /** The narrow entries the runner consumes. */
+/**
+ * SB-4C: the UI-safe settlement of one publication-only SELECTED fork. The
+ * Direct ownership handle is deliberately stripped here: the runner keeps it
+ * in the existing parked-owner pool, and the caller only ever receives the
+ * published identity (or the real Host refusal/unknown). This is a projection
+ * of {@link ForkOutcome}; it is not a second settlement taxonomy.
+ */
+export type SelectedForkOutcome =
+  | { readonly kind: 'forked'; readonly sessionId: string }
+  | {
+      readonly kind: 'published-with-error'
+      readonly sessionId: string
+      readonly error: WriteError
+    }
+  | { readonly kind: 'rejected'; readonly error: WriteError }
+  | { readonly kind: 'indeterminate'; readonly error: WriteError }
+  | { readonly kind: 'unavailable'; readonly message: string }
+
+/** A selected-fork settlement paired with whether the caller's original view
+ *  still owns the visible surface. The published identity stays a real fact on
+ *  every axis. */
+export interface SelectedForkResult {
+  readonly ownership: OperationOwnership
+  readonly outcome: SelectedForkOutcome
+}
+
+/** Strip the backend ownership handle from the semantic fork outcome. */
+function projectSelectedForkOutcome(outcome: ForkOutcome): SelectedForkOutcome {
+  switch (outcome.kind) {
+    case 'forked':
+      return { kind: 'forked', sessionId: outcome.handle.session.id }
+    case 'published-with-error':
+      return { kind: 'published-with-error', sessionId: outcome.sessionId, error: outcome.error }
+    case 'rejected':
+      return { kind: 'rejected', error: outcome.error }
+    case 'indeterminate':
+      return { kind: 'indeterminate', error: outcome.error }
+    case 'unavailable':
+      return { kind: 'unavailable', message: outcome.message }
+  }
+}
+
 /** The SETTLED result of a tracked session switch. `matched`/accepted is not
  *  success: only `committed` means the target own the visible surface.
  *  `superseded` is a locally stale intent (definitely not applied);
@@ -429,6 +473,19 @@ export interface SessionRuntime {
     onAdopted?: () => void,
     pickerIdentity?: RewindNavigationIdentity,
   ): Promise<SessionForkOutcome>
+  /** SB-4C: fork one SELECTED source Session (publication only). It captures
+   *  the visible navigation identity as a UI stale fence (never bumps/writes
+   *  it), registers the existing `pendingForks` settlement, dispatches the
+   *  selected lifecycle once, parks a published Direct child exactly once and
+   *  never adopts, pins the source, clears drafts or touches navigation.
+   *  `canDispatch` is the caller's exact view/seat/row admission and is
+   *  re-read at the real Host create/fork invocation. Known semantic
+   *  settlements are projected; a real pre-dispatch or internal failure
+   *  propagates through the existing lifecycle failure observation. */
+  forkSelectedSession(
+    sourceSessionId: string,
+    canDispatch: () => boolean,
+  ): Promise<SelectedForkResult>
   /** Park one refused fork's owner for a later claim. */
   parkForkOwner(handle: SessionHandle | undefined): void
   /** Whether a captured fork/rewind identity still owns the visible surface. */
@@ -1945,6 +2002,53 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   }
 
   /**
+   * SB-4C: fork one SELECTED source Session without touching navigation.
+   *
+   * The captured navigation identity is a UI stale fence only: A→B→A must not
+   * revive an old row, and a newer page/seat makes the final admission false.
+   * It never claims an epoch, pins the source, adopts, opens, stops or clears
+   * drafts. The existing `pendingForks` ledger covers the settlement (teardown
+   * drains it before current/parked owners), and the existing owner pool is the
+   * only destination of a published Direct child.
+   */
+  const forkSelectedSession = async (
+    sourceSessionId: string,
+    canDispatch: () => boolean,
+  ): Promise<SelectedForkResult> => {
+    // UI stale fence only: capture the visible identity, never bump/write it.
+    // The caller's predicate already carries the exact gesture/seat/row and the
+    // live root archive fact; this runtime adds only what it owns (surface,
+    // lifecycle and navigation currentness) and forwards ONE combined predicate
+    // to the adapter's real dispatch cut. It never re-runs the same full
+    // predicate itself.
+    const expected = core.captureNavigationIdentity()
+    const admitted = (): boolean => !deps.surface.isSurfaceDisposed()
+      && !deps.lifecycleSignal.aborted
+      && isNavigationCurrent(expected)
+      && canDispatch()
+    let settleFork!: () => void
+    const pending = new Promise<void>(resolve => { settleFork = resolve })
+    trackFork(pending)
+    try {
+      const result = await deps.lifecycle.fork({
+        sourceSessionId,
+        selected: { canDispatch: admitted },
+      })
+      const outcome = result.outcome
+      // A published child is a real business fact regardless of the caller's
+      // currentness, disposal or refusal. Park its Direct owner exactly once
+      // BEFORE returning; a Remote handle has no Direct Agent and parks
+      // nothing. A real owner-pool invariant failure is not caught here.
+      if (outcome.kind === 'forked' || outcome.kind === 'published-with-error') {
+        parkForkOwner(outcome.handle)
+      }
+      return { ownership: result.ownership, outcome: projectSelectedForkOutcome(outcome) }
+    } finally {
+      settleFork()
+    }
+  }
+
+  /**
    * Run the first-session commit (plan §4C: publish → completion → await the
    * child's idle → bump → init). Post-create initialization is best-effort: the
    * child is committed, so a failure is warned (never a fallback), the same
@@ -3295,6 +3399,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     switchSessionOutcome,
     adoptFork,
     forkSession,
+    forkSelectedSession,
     parkForkOwner,
     isNavigationCurrent,
     trackFork,

@@ -101,6 +101,10 @@ function harness(options: {
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('../../src/app/command/session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onRenameSession?: (intent: import('../../src/app/command/session-archive-action.ts').SessionRenameIntent, rawTitle: string) => Promise<import('../../src/app/command/session-archive-action.ts').SessionRenameActionOutcome>
   readonly onRenameAdmission?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget) => import('../../src/app/command/session-browser-presentation.ts').SessionBrowserRenameAdmission
+  readonly onForkSession?: (target: import('../../src/app/command/session-archive-action.ts').SessionForkTarget, liveAdmission?: () => boolean) => Promise<import('../../src/app/command/session-archive-action.ts').SessionForkActionOutcome>
+  /** A main-composer draft already present before the programmatic Browser
+   *  entry (the same API the registered /sessions command invokes). */
+  readonly initialDraft?: string
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
   readonly isCurrent?: () => boolean
@@ -111,6 +115,7 @@ function harness(options: {
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
   started.add(app)
+  if (options.initialDraft !== undefined) vt.sendInput(options.initialDraft)
   const resumes: string[] = []
   const queries: string[] = []
   const reads: Array<{ readonly sessionId: string; readonly signal: AbortSignal }> = []
@@ -143,6 +148,7 @@ function harness(options: {
     ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
     ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
     ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
+    ...(options.onForkSession === undefined ? {} : { onForkSession: options.onForkSession }),
     ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
     ...(options.onSetArchiveFilter === undefined ? {} : { onSetArchiveFilter: options.onSetArchiveFilter }),
     onClose: () => { state.closes += 1 },
@@ -7026,7 +7032,7 @@ test('F3 opens the same-lease Actions page and copies the complete canonical Ses
   assert.ok(page.includes('Session Actions · other-se'), `F3 opens the same-lease Actions page:\n${page}`)
   assert.ok(page.includes('Copy Session ID') && page.includes('Archive session'), `only the installed actions are painted:\n${page}`)
   assert.ok(!page.includes('Pin session') && !page.includes('Fork session'),
-    'a composition without the pin owner paints no pin verb, and no unimplemented Fork action is fabricated')
+    'a composition without the pin/Fork owners paints no such verb')
   h.vt.sendInput('\r')
   await h.paint()
   assert.deepEqual(copies, [OTHER], 'Copy sends the COMPLETE canonical id, never the short display id')
@@ -8345,4 +8351,329 @@ test('Rename Save is a real painted bar target for pointer down/up', async () =>
   h.vt.sendInput(`\x1b[<0;${x + 1};${frame.length}m`)
   await h.paint()
   assert.deepEqual(calls, ['Pointer session updated'])
+})
+
+test('F3 Fork commits the exact painted target through f and Enter and returns to Browse with the canonical id', async () => {
+  const calls: Array<{
+    readonly target: import('../../src/app/command/session-archive-action.ts').SessionForkTarget
+    readonly live: boolean
+  }> = []
+  const h = harness({
+    onForkSession: async (target, liveAdmission) => {
+      calls.push({ target, live: liveAdmission?.() === true })
+      return { kind: 'forked', sessionId: 'session-fork-child', notice: 'Forked · session-fork-child' }
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' }),
+    ],
+    workspace: {
+      revision: 4, state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.match(h.view(), /^> .*Other session/m)
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Fork session [F]'), `the Actions page paints the Fork item:\n${h.view()}`)
+  h.vt.sendInput('f')
+  await h.paint()
+  assert.deepEqual(calls, [{
+    target: { sessionId: OTHER, viewRevision: 4, formatStatus: 'current', origin: 'list' },
+    live: true,
+  }], 'the f shortcut commits the exact painted target once')
+  assert.ok(h.view().includes('Forked · session-fork-child'), 'the canonical child id is reported in the original context')
+  assert.ok(!h.view().includes('Session Actions'), 'the successful action returns to Browse')
+  assert.match(h.view(), /^> .*Other session/m, 'the original Browse selection is preserved')
+
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(calls.length, 2, 'Enter commits the same explicit action once')
+  assert.deepEqual(calls[1]!.target, { sessionId: OTHER, viewRevision: 4, formatStatus: 'current', origin: 'list' })
+  h.dispose()
+})
+
+test('Fork is not painted for archived, unknown-archive or known migration-required rows', async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string
+    readonly row: SessionBrowserReadSnapshot['rows'][number]
+    readonly archivedSessionIds: ReadonlySet<string>
+    readonly archiveFilter?: 'show'
+  }> = [
+    {
+      label: 'archived',
+      row: row(OTHER, 2_000, { title: 'Other session', archive: 'archived' }),
+      archivedSessionIds: new Set([OTHER]),
+      archiveFilter: 'show',
+    },
+    {
+      label: 'unknown archive',
+      row: row(OTHER, 2_000, { title: 'Other session', archive: 'unknown' }),
+      archivedSessionIds: new Set<string>(),
+    },
+    {
+      label: 'known migration-required',
+      row: row(OTHER, 2_000, { title: 'Other session', formatStatus: 'migration-required' }),
+      archivedSessionIds: new Set<string>(),
+    },
+  ]
+  for (const entry of cases) {
+    let dispatches = 0
+    const h = harness({
+      onCopySessionId: async () => true,
+      onForkSession: async () => {
+        dispatches += 1
+        return { kind: 'forked', sessionId: 'session-unexpected', notice: 'Forked · session-unexpected' }
+      },
+    })
+    h.handle.setSnapshot(snapshot({
+      rows: [row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }), entry.row],
+      workspace: {
+        revision: 3, state: 'ready',
+        facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+        archivedSessionIds: entry.archivedSessionIds,
+        pinnedSessionIds: [],
+        baselineProven: true,
+        answerEligibility: undefined,
+      },
+      ...(entry.archiveFilter === undefined ? {} : { archiveFilter: entry.archiveFilter }),
+    }))
+    await h.paint()
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+    assert.match(h.view(), /^> .*Other session/m, `${entry.label}: the target row is painted selected`)
+    h.vt.sendInput('\x1bOR')
+    await h.paint()
+    assert.ok(h.view().includes('Copy Session ID'), `${entry.label}: the safe read-only action remains`)
+    assert.ok(!h.view().includes('Fork session [F]'), `${entry.label}: no Fork verb is offered:\n${h.view()}`)
+    h.vt.sendInput('f')
+    await h.paint()
+    assert.equal(dispatches, 0, `${entry.label}: the shortcut dispatches nothing`)
+    h.dispose()
+  }
+})
+
+test('Fork from a typed Search result preserves the query and result selection', async () => {
+  let target: import('../../src/app/command/session-archive-action.ts').SessionForkTarget | undefined
+  const h = harness({
+    columns: 100,
+    rows: 24,
+    initialMode: 'search',
+    onForkSession: async (next) => {
+      target = next
+      return { kind: 'forked', sessionId: 'session-search-child', notice: 'Forked · session-search-child' }
+    },
+  })
+  const hit = row(OTHER, 2_000, { title: 'Searchable sibling title', formatStatus: 'current' })
+  h.handle.setSnapshot(snapshot({
+    rows: [hit],
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [{ row: hit, source: 'Content', snippet: 'needle found' }],
+  }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Fork session [F]'), `the Search result owns the Fork fact:\n${h.view()}`)
+  h.vt.sendInput('f')
+  await h.paint()
+  assert.deepEqual(target, {
+    sessionId: OTHER,
+    viewRevision: 0,
+    formatStatus: 'current',
+    origin: 'search-results',
+  })
+  assert.ok(h.view().includes('Forked · session-search-child'))
+  assert.ok(h.view().includes('needle'), 'the original Search query is preserved')
+  h.dispose()
+})
+
+test('a reentrant snapshot during the busy repaint revokes the PiTUI Fork dispatch; a fresh page still forks', () => {
+  const forks: string[] = []
+  let inject: (() => void) | undefined
+  let panel!: SessionWorkspacePanel
+  const readSnapshot = (revision: number, includeOther: boolean): SessionBrowserReadSnapshot => snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      ...(includeOther ? [row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' })] : []),
+    ],
+    workspace: {
+      revision,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  const host: SessionWorkspacePanelHost = {
+    rows: () => 30,
+    columns: () => 100,
+    requestRender: () => {
+      const run = inject
+      inject = undefined
+      run?.()
+    },
+    notice: () => undefined,
+    onQueryChange: () => {},
+    onResume: () => {},
+    readMarkdown: async () => ({ kind: 'unavailable' }),
+    onClose: () => {},
+    onForkSession: async (target) => {
+      forks.push(target.sessionId)
+      return { kind: 'forked', sessionId: 'session-fork-child', notice: 'Forked · session-fork-child' }
+    },
+    onCopySessionId: async () => true,
+  }
+  panel = new SessionWorkspacePanel(host, { initialMode: 'browse', initialBrowseScope: 'all', currentSessionId: CURRENT })
+  panel.setSnapshot(readSnapshot(4, true))
+  const paint = (): string => stripTerminalSequences(panel.render(100).join('\n'))
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(paint()); step += 1) {
+    panel.handleInput('\x1b[B')
+  }
+  assert.match(paint(), /^> .*Other session/m, 'Other is the painted selected row')
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Session Actions') && paint().includes('Fork session [F]'))
+
+  // The busy repaint synchronously accepts a newer root revision that removes
+  // the painted target. The page's final admission must stop before the sink.
+  inject = () => panel.setSnapshot(readSnapshot(5, false))
+  panel.handleInput('f')
+  const after = paint()
+  assert.deepEqual(forks, [], 'the reentrant retirement never dispatches the fork sink')
+  assert.ok(!after.includes('Session Actions'), 'the revoked page returns to its legal context')
+  assert.ok(after.includes('Fork unavailable — view changed'), 'the stale attempt is stated truthfully')
+
+  // Positive control: the fresh accepted view offers Fork and dispatches once.
+  panel.setSnapshot(readSnapshot(6, true))
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(paint()); step += 1) {
+    panel.handleInput('\x1b[B')
+  }
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Fork session [F]'), 'the fresh page offers the legal Fork verb')
+  panel.handleInput('f')
+  assert.deepEqual(forks, [OTHER], 'the fresh page dispatches exactly once')
+  panel.dispose()
+})
+
+test('a PiTUI Fork rejection after its page is retired does not write the successor status', async () => {
+  let rejectFork!: (error: Error) => void
+  let starts = 0
+  const readSnapshot = (revision: number, includeOther: boolean): SessionBrowserReadSnapshot => snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      ...(includeOther ? [row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' })] : []),
+    ],
+    workspace: {
+      revision,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  })
+  const host: SessionWorkspacePanelHost = {
+    rows: () => 30,
+    columns: () => 100,
+    requestRender: () => {},
+    notice: () => undefined,
+    onQueryChange: () => {},
+    onResume: () => {},
+    readMarkdown: async () => ({ kind: 'unavailable' }),
+    onClose: () => {},
+    onForkSession: () => {
+      starts += 1
+      return new Promise((_, reject) => { rejectFork = reject })
+    },
+    onCopySessionId: async () => true,
+  }
+  const panel = new SessionWorkspacePanel(host, { initialMode: 'browse', initialBrowseScope: 'all', currentSessionId: CURRENT })
+  panel.setSnapshot(readSnapshot(4, true))
+  const paint = (): string => stripTerminalSequences(panel.render(100).join('\n'))
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(paint()); step += 1) {
+    panel.handleInput('\x1b[B')
+  }
+  assert.match(paint(), /^> .*Other session/m, 'Other is the painted selected row')
+  panel.handleInput('\x1bOR')
+  assert.ok(paint().includes('Fork session [F]'), 'the page offers Fork')
+  panel.handleInput('f')
+  assert.equal(starts, 1, 'the selected Fork reached its sink once')
+  assert.ok(paint().includes('Forking…'), `the busy page states the pending work:\n${paint()}`)
+
+  // The target disappears while the Host sink is still pending: the page
+  // retires first, then the old promise rejects into the successor context.
+  panel.setSnapshot(readSnapshot(5, false))
+  assert.ok(!paint().includes('Session Actions'), 'the retired page returned to its legal successor')
+  rejectFork(new Error('cold selected preflight failed'))
+  await Promise.resolve()
+  const after = paint()
+  assert.ok(!after.includes('cold selected preflight failed'),
+    'the old Fork rejection never writes the successor status')
+  assert.ok(!after.includes('Fork unavailable'),
+    'the old rejection is not misreported as a new stale attempt')
+  assert.match(after, /Current session/, 'the successor still paints the same current Session')
+  assert.ok(after.includes('Sessions · 1'), 'the successor is the legal Browse context')
+  panel.dispose()
+})
+
+
+test('a selected Fork does not clear the retained main composer draft', async () => {
+  const draft = 'draft kept across selected fork'
+  const h = harness({
+    initialDraft: draft,
+    onForkSession: async () => ({
+      kind: 'forked',
+      sessionId: 'session-fork-child',
+      notice: 'Forked · session-fork-child',
+    }),
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' }),
+    ],
+    workspace: {
+      revision: 4,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(h.view()); step += 1) {
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+  }
+  assert.match(h.view(), /^> .*Other session/m, 'Other is the painted selected row')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('f')
+  await h.paint()
+  assert.ok(h.view().includes('Forked · session-fork-child'), 'the Fork settled in the original context')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the Browser closed to the main surface')
+  assert.ok(h.view().includes(draft), 'the main composer draft survived the selected Fork')
+  h.dispose()
 })

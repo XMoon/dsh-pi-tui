@@ -3440,6 +3440,11 @@ export function applyRunnerWithRuntime(
       ...(selectedSessionTitle === undefined ? {} : { selectedTitle: selectedSessionTitle }),
       admitCurrent: admitCurrentRename,
       currentRename,
+      // SB-4C: the publication-only runtime operation. The action owner supplies
+      // the ONE combined gesture + live root-archive admission; the runtime adds
+      // its own surface/lifecycle/navigation currentness at the real dispatch cut.
+      onForkSession: (target, canDispatch) =>
+        sessionRuntime.forkSelectedSession(target.sessionId, canDispatch),
       diag,
     })
     const command: CommandSurface<ModelSelection, Agent> = createCommandSurface<ModelSelection, SessionId, Agent>({

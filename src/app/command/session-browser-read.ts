@@ -47,6 +47,9 @@ import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../sessi
 import type { SessionBrowserViewOwner } from './session-browser-view-owner.ts'
 import {
   SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE,
+  type SessionForkActionOutcome,
+  type SessionForkLiveAdmission,
+  type SessionForkTarget,
   type SessionRenameActionOutcome,
   type SessionRenameIntent,
   type SessionRenameTarget,
@@ -266,6 +269,13 @@ export interface SessionBrowserReadOwnerOptions {
   readonly onRenameAdmission?: (
     target: SessionRenameTarget,
   ) => import('./session-archive-action.ts').SessionRenameAdmissionOutcome
+  /** SB-4C: the ONE publication-only selected Fork owner. The read owner adds
+   *  the exact accepted-row/query/seat live proof and the one coalesced
+   *  post-publication refresh; it never dispatches the fork itself. */
+  readonly onForkSession?: (
+    target: SessionForkTarget,
+    liveAdmission?: SessionForkLiveAdmission,
+  ) => Promise<SessionForkActionOutcome>
   /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
@@ -353,7 +363,13 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     }
   }
 
-  const renameRowOf = (panel: ActiveRead, target: SessionRenameTarget): SessionBrowserRow | undefined => {
+  /** The ONE accepted-row lookup shared by Rename and Fork: the caller's
+   *  painted origin selects the exact Browse/Search corpus, never a mixed
+   *  fallback that could accept a stale row from the other view. */
+  const targetRowOf = (panel: ActiveRead, target: {
+    readonly sessionId: string
+    readonly origin?: 'list' | 'search-results'
+  }): SessionBrowserRow | undefined => {
     const search = panel.searchResults.find(result => result.row.id === target.sessionId)?.row
     const roster = panel.rows.find(row => row.id === target.sessionId)
     if (target.origin === 'search-results') return search
@@ -384,7 +400,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
    *  every final dispatch cut; it is never a new target lookup. */
   const renameReadLive = (panel: ActiveRead, witness: RenameReadWitness): boolean => {
     if (witness.panel !== panel || !isActive(panel)) return false
-    const row = renameRowOf(panel, witness.target)
+    const row = targetRowOf(panel, witness.target)
     if (row === undefined || row.id !== witness.target.sessionId) return false
     return row.formatStatus === witness.formatStatus && row.archive === witness.archive
   }
@@ -1627,7 +1643,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
               if (!isActive(panel)) return { kind: 'stale' }
               const admission = options.onRenameAdmission!(target)
               if (admission.kind !== 'editable') return admission
-              const row = renameRowOf(panel, target)
+              const row = targetRowOf(panel, target)
               if (row === undefined) return { kind: 'stale' }
               const title = exactRenameTitleOf(panel, target)
               if (title === undefined) {
@@ -1670,6 +1686,36 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
               if (outcome.kind === 'renamed'
                 || outcome.kind === 'indeterminate'
                 || outcome.kind === 'committed-with-cleanup-issue') {
+                requestPostMutationRefresh(panel)
+              }
+              return outcome
+            },
+          }),
+          ...(options.onForkSession === undefined ? {} : {
+            onForkSession: async (
+              target: SessionForkTarget,
+              liveSeat?: () => boolean,
+            ): Promise<SessionForkActionOutcome> => {
+              if (!isActive(panel)) return { kind: 'stale' }
+              // The gesture's accepted query is the only captured field: the
+              // live proof reuses the SAME accepted-row lookup and never
+              // requires an unchanged revision/metadata/title snapshot.
+              const gestureQuery = panel.query
+              const liveAdmission = (): boolean => {
+                if (!isActive(panel)) return false
+                if (panel.query !== gestureQuery) return false
+                if (liveSeat !== undefined && !liveSeat()) return false
+                const row = targetRowOf(panel, target)
+                return row !== undefined && row.formatStatus !== 'migration-required'
+              }
+              if (!liveAdmission()) return { kind: 'stale' }
+              const outcome = await options.onForkSession!(target, liveAdmission)
+              // A published or possibly-published child needs the ONE
+              // authoritative roster reconciliation; a refusal/dispatch-less
+              // outcome starts none.
+              if (outcome.kind === 'forked'
+                || outcome.kind === 'published-with-error'
+                || outcome.kind === 'indeterminate') {
                 requestPostMutationRefresh(panel)
               }
               return outcome

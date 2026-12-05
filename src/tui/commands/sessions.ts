@@ -368,6 +368,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         ...(request.onListDirectory === undefined ? {} : { onListDirectory: request.onListDirectory }),
         ...(request.onRenameSession === undefined ? {} : { onRenameSession: request.onRenameSession }),
         ...(request.onRenameAdmission === undefined ? {} : { onRenameAdmission: request.onRenameAdmission }),
+        ...(request.onForkSession === undefined ? {} : { onForkSession: request.onForkSession }),
         // SB-3: the ONE archive action owner and the Client-root view filter
         // cross ONLY when this composition really installed them. The panel
         // paints no action whose owner could not settle it.
@@ -501,6 +502,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           onRenameSession: (target, rawTitle, liveAdmission, signal) =>
             runner.sessionArchiveAction!.rename(target, rawTitle, liveAdmission, signal),
           onRenameAdmission: target => runner.sessionArchiveAction!.renameAdmission(target),
+        }),
+        ...(!runner.sessionArchiveAction!.forkAvailable ? {} : {
+          onForkSession: (target, liveAdmission) =>
+            runner.sessionArchiveAction!.fork(target, liveAdmission),
         }),
       }),
       onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
