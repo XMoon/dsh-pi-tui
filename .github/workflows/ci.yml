@@ -1448,7 +1448,7 @@ jobs:
               fail discovery "$project-native-discovery-mismatch" "project=$project" "file=$file"
             fi
             local args=(run --config vitest.split.config.ts --project "$project" "$file"
-              --reporter=json --outputFile="$result" --passWithNoTests=false --allowOnly=false)
+              --reporter=default --reporter=json --outputFile.json="$result" --passWithNoTests=false --allowOnly=false)
             if [ -n "$title" ]; then args+=(--testNamePattern "^${title}\$"); fi
             rc=0
             if pnpm exec vitest "${args[@]}"; then
