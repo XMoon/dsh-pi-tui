@@ -21,6 +21,7 @@ import type { SessionScope } from '../../src/app/session/scope.ts'
 import type { SessionInspectorData, SessionWorkspaceFactsPort, WorkspaceFactsFrame, WorkspaceFactsHandle } from '../../src/runtime/session-workspace-facts-port.ts'
 import {
   layerNodes,
+  sf,
   pickerActionByBase,
   pickerNode,
   pickerProps,
@@ -88,6 +89,30 @@ const order = (pane: TspPane): Array<string | PickerGroup> => props(pane).order 
 const details = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER).find((node) => node.k === 'overlay')
 const detailBody = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
   .find((node) => node.k === 'col' && node.id.includes('session-browser-details-body-'))
+
+/** The native Rename editor's ONE input node (same-layer `ui.input`), or
+ *  `undefined` while it is not painted. */
+const renameInput = (pane: TspPane): WireNode | undefined =>
+  layerNodes(pane, BROWSER).find((node) => node.k === 'input' && node.id.includes('session-browser-rename-'))
+/** The raw title buffer the editor currently shows. */
+const renameValue = (pane: TspPane): string | undefined => {
+  const value = renameInput(pane)?.p.text
+  return typeof value === 'string' ? value : undefined
+}
+/** Deliver the client's native `edit` (replace UTF-16 [from,to) with text). */
+const sendRenameEdit = (pane: TspPane, from: number, to: number, text: string): void => {
+  const node = renameInput(pane)
+  assert.ok(node, 'the native Rename editor must be painted to edit')
+  pane.event({ ev: 'edit', sf: sf(pane), id: node.id, from, to, text, cursor: from + text.length, len: text.length })
+}
+/** Click one of the field's attached buttons (the revision-tokened act). */
+const sendRenameButton = (pane: TspPane, act: 'rename-save' | 'rename-cancel'): void => {
+  const node = renameInput(pane)
+  assert.ok(node, 'the native Rename editor must be painted to act')
+  const revision = Number(/#(\d+)$/u.exec(String((node.p.buttons as Array<{ act: string }>)[0]?.act))?.[1])
+  assert.ok(Number.isInteger(revision), `the attached buttons carry a revision token: ${JSON.stringify(node.p.buttons)}`)
+  pane.event({ ev: 'action', sf: sf(pane), id: node.id, act: `${act}#${revision}` })
+}
 
 /** Every footer action the pane really received, in painted order. */
 const footerActions = (pane: TspPane): Array<Record<string, unknown>> => (props(pane).actions ?? []) as Array<Record<string, unknown>>
@@ -3669,12 +3694,18 @@ test('the native Rename editor edits the exact title and Save dispatches one typ
   await openActions(pane)
   assert.ok(items(pane).some(item => item.label === 'Rename session [R]'), JSON.stringify(items(pane).map(item => item.label)))
   await chooseMenuItem(pane, 'Rename session [R]')
-  await waitUntil('the native Rename editor is painted', () => String(props(pane).title) === 'Rename session')
-  assert.equal(props(pane).query, 'Other title', 'the raw durable title is prefilled')
-  await pane.input.type(' updated')
-  await waitUntil('the native edit updates the picker query', () => props(pane).query === 'Other title updated')
-  await pane.input.type('\r')
-  await waitUntil('the editor returns to the Browser after the commit', () => String(props(pane).title) !== 'Rename session')
+  await waitUntil('the native Rename editor is painted', () => renameInput(pane) !== undefined)
+  assert.equal(renameValue(pane), 'Other title', 'the raw durable title is prefilled in the native field')
+  const attached = renameInput(pane)!.p.buttons as Array<{ act: string; text: string }>
+  assert.deepEqual(attached.map(button => button.text), ['Cancel', 'Save'],
+    'the field carries its own explicit Cancel/Save buttons')
+  assert.match(String(attached[1]!.act), /^rename-save#\d+$/u, 'Save carries the page revision token')
+  // The client's real native edit: append at the caret.
+  sendRenameEdit(pane, 'Other title'.length, 'Other title'.length, ' updated')
+  await waitUntil('the native edit updates the same raw buffer', () => renameValue(pane) === 'Other title updated')
+  sendRenameButton(pane, 'rename-save')
+  await waitUntil('the editor returns to the Browser after the commit', () =>
+    renameInput(pane) === undefined && picker(pane) !== undefined)
   assert.deepEqual(calls, [{
     target: { sessionId: 'session-rename', viewRevision: 1, formatStatus: 'current', origin: 'list' },
     title: 'Other title updated',
@@ -3739,9 +3770,10 @@ test('a modal seat taken during the Rename busy repaint suppresses the TSP Save'
   await waitUntil('the exact title is proved before Rename', () => m.latestInspector()?.state === 'ready')
   await openActions(pane)
   await chooseMenuItem(pane, 'Rename session [R]')
-  await waitUntil('the Rename editor opens', () => String(props(pane).title) === 'Rename session')
-  await pane.input.type(' updated')
-  await waitUntil('the raw Rename edit is painted', () => props(pane).query === 'Seat title updated')
+  await waitUntil('the Rename editor opens', () => renameInput(pane) !== undefined)
+  sendRenameEdit(pane, 'Seat title'.length, 'Seat title'.length, ' updated')
+  await waitUntil('the raw Rename edit is painted', () => renameValue(pane) === 'Seat title updated')
+  // The keyboard Enter commits the SAME Save route as the attached button.
   pane.key('\r')
   await waitUntil('the modal takes the seat during the busy repaint', () => approval !== undefined)
   await waitUntil('the modal overlay is painted', () => layerNodes(pane, 'modal-').some(node => node.k === 'overlay'))

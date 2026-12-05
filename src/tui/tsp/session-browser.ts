@@ -1,6 +1,6 @@
 /** The internal native TSP Session Browser: read-only panel state and admission. */
 import { View, span, ui, type Key, type Node, type ScrollTo, type TspEvent } from '@stencil-hq/tern'
-import type { PickerAction, PickerGroup, PickerItem, PickerProps } from '@stencil-hq/tern'
+import type { InputProps, PickerAction, PickerGroup, PickerItem, PickerProps } from '@stencil-hq/tern'
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
@@ -540,12 +540,8 @@ interface FooterAction {
 }
 
 function footerActions(panel: SessionBrowserPanel): FooterAction[] {
-  if (panel.page === 'rename') {
-    return [
-      { base: 'select', id: `rename-save#${panel.revision}`, label: 'Save', primary: true },
-      { base: 'back', id: `rename-cancel#${panel.revision}`, label: 'Cancel' },
-    ]
-  }
+  // The Rename editor paints no footer: its Save/Cancel are the field's own
+  // attached buttons (see `renameLayer`).
   if (panel.page === 'actions' || panel.page === 'view') {
     return [
       { base: 'back', id: actionId(panel, 'back'), label: footerLabel(panel, 'back') },
@@ -1232,9 +1228,10 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   )
 }
 
-/** The same-layer Actions picker: the exact painted Session/Folder subject,
- *  every applicable SB-3 action, and the explicit `Select` footer. `select`
- *  only highlights; `Select`/the row activation of a read-only item opens. */
+/** The same-layer Rename editor: ONE native single-line field on the Browser
+ *  layer (no second Picker, overlay or preview). The field is the ONLY raw
+ *  title buffer; `Save`/`Cancel` are its own attached buttons and carry the
+ *  page's revision token so an action from an earlier visit can never commit. */
 function renameLayer(panel: SessionBrowserPanel): Node {
   const page = panel.actionsPage
   if (page === undefined || page.target.sessionId === undefined) {
@@ -1242,30 +1239,51 @@ function renameLayer(panel: SessionBrowserPanel): Node {
   }
   const target = page.target
   const targetSessionId = target.sessionId as string
-  const actions = footerActions(panel).map((action): PickerAction => ({
-    id: action.id,
-    label: action.label,
-    ...(action.primary === true ? { primary: true } : {}),
-  }))
-  const props: PickerProps & { readonly key: string } = {
+  const submitting = panel.renameSubmitting
+  const props: InputProps & { readonly key: string } = {
     key: `session-browser-rename-${panel.serial}-${panel.pageVisit}`,
-    title: 'Rename session',
-    subtitle: `Target: ${sanitizeTerminalText(shortSessionId(targetSessionId))}`,
-    layout: 'rows',
-    size: 'md',
-    preview: 'none',
-    query: panel.renameTitle,
+    variant: 'field',
+    text: panel.renameTitle,
     cursor: panel.renameCursor,
     placeholder: 'Session title',
-    focus: panel.zone === 'list' ? 'list' : undefined,
-    state: 'ready',
-    ...(panel.renameSubmitting ? { message: 'Saving title…' } : {}),
-    empty: 'Save replaces the Session title; Cancel leaves it unchanged.',
-    items: [],
-    order: [],
-    actions,
+    clear: !submitting && panel.renameTitle !== '',
+    buttons: [
+      { act: `rename-cancel#${panel.revision}`, text: 'Cancel', variant: 'quiet', keys: ['esc'], disabled: submitting },
+      {
+        act: `rename-save#${panel.revision}`,
+        text: 'Save',
+        variant: 'primary',
+        keys: ['⏎'],
+        busy: submitting,
+        disabled: submitting || panel.renameTitle.trim() === '',
+      },
+    ],
   }
-  return ui.col({ key: `session-browser-rename-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
+  return ui.col(
+    { key: `session-browser-rename-layer-${panel.serial}-${panel.pageVisit}`, gap: 'sm' },
+    ui.text({ key: `session-browser-rename-title-${panel.serial}-${panel.pageVisit}`, text: 'Rename session' }),
+    ui.text({
+      key: `session-browser-rename-target-${panel.serial}-${panel.pageVisit}`,
+      text: `Target: ${sanitizeTerminalText(shortSessionId(targetSessionId))}`,
+      tone: 'muted',
+    }),
+    // The native labelled form field owns the label and the help line; the
+    // field is the one control, so no hand-painted label/hint rows exist.
+    ui.field(
+      {
+        key: `session-browser-rename-field-${panel.serial}-${panel.pageVisit}`,
+        label: 'Session title',
+        // Stacked: the label sits above and the field keeps the full layer
+        // width (the `row` variant squeezes the control into a narrow column
+        // beside the label, hiding a long title behind the attached buttons).
+        variant: 'stacked',
+        hint: submitting
+          ? 'Saving title…'
+          : 'The Host normalizes the accepted title. Save replaces the Session title; Cancel leaves it unchanged.',
+      },
+      ui.input(props),
+    ),
+  )
 }
 
 function actionsLayer(panel: SessionBrowserPanel): Node {
@@ -2776,6 +2794,9 @@ export class TspSessionBrowser {
         return { kind: 'rename-edit', title, cursor: event.cursor }
       }
       if (event.ev === 'action') {
+        // The field's own clear affordance empties the same raw buffer; it is
+        // an edit, never a write.
+        if (event.act === 'clear' && target.kind === 'picker') return { kind: 'rename-edit', title: '', cursor: 0 }
         const match = /^(rename-save|rename-cancel)#(\d+)$/u.exec(event.act ?? '')
         if (match === null || Number(match[2]) !== panel.revision) return undefined
         return match[1] === 'rename-save' ? { kind: 'rename-save' } : { kind: 'rename-cancel' }

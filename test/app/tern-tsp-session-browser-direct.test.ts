@@ -21,7 +21,7 @@ import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts
 import type { SessionScope } from '../../src/app/session/scope.ts'
 import { createDirectTspFixture, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
 import { unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
-import { pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes } from '../support/tsp-picker-wire.ts'
+import { layerNodes, pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 
 const BROWSER = 'session-browser-'
 const props = (pane: TspPane): Record<string, unknown> => pickerProps(pane, BROWSER)
@@ -312,6 +312,16 @@ test('DirectSessionReader: persisted subagent is excluded from native typed-matc
 function composerText(pane: Parameters<typeof pickerProps>[0]): string | undefined {
   const composer = wireNodes(pane).find((node) => node.id === 'dock.composer')
   return typeof composer?.p.text === 'string' ? composer.p.text : undefined
+}
+
+/** The native Rename editor's ONE input node (same-layer `ui.input`), or
+ *  `undefined` while it is not painted. */
+const renameInput = (pane: Parameters<typeof pickerProps>[0]): WireNode | undefined =>
+  layerNodes(pane, BROWSER).find((node) => node.k === 'input' && node.id.includes('session-browser-rename-'))
+/** The raw title buffer the native Rename editor currently shows. */
+const renameValue = (pane: Parameters<typeof pickerProps>[0]): string | undefined => {
+  const value = renameInput(pane)?.p.text
+  return typeof value === 'string' ? value : undefined
 }
 
 /** Submit one real composer line and wait for its exact text before Enter. */
@@ -680,7 +690,7 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
       dockText().includes(openRequiredNotice))
     await waitFor('the refusal returns to Browse with the exact cold B still selected', () =>
       String(props(fixture.pane).title) !== 'Session Actions' && props(fixture.pane).selected === `session:${b}`)
-    assert.notEqual(String(props(fixture.pane).title), 'Rename session', 'the refusal opens no writable editor')
+    assert.equal(renameInput(fixture.pane), undefined, 'the refusal opens no writable editor')
     assert.equal(agents.get(b), undefined, 'cold Rename acquires no Agent')
     assert.equal(acquisitions.length, 0, 'the settled cold refusal performed zero resume and zero create')
     assert.deepEqual(await readEvents(b), bEventsBefore, 'cold Rename appends no title/turn/queue event')
@@ -724,11 +734,11 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the current B Rename is highlighted', () => props(fixture.pane).selected === 'action:rename')
     sendPickerAction(fixture.pane, 'select', BROWSER)
-    await waitFor('the current B editor opens', () => String(props(fixture.pane).title) === 'Rename session')
+    await waitFor('the current B editor opens', () => renameInput(fixture.pane) !== undefined)
     await fixture.pane.input.type(' ordinary Current Title ')
-    await waitFor('the current raw title edit paints', () => String(props(fixture.pane).query).endsWith(' ordinary Current Title '))
+    await waitFor('the current raw title edit paints', () => renameValue(fixture.pane)?.endsWith(' ordinary Current Title ') === true)
     fixture.pane.input.type('\r')
-    await waitFor('the current editor closes after Save', () => String(props(fixture.pane).title) !== 'Rename session')
+    await waitFor('the current editor closes after Save', () => renameInput(fixture.pane) === undefined)
     await waitForAsync('the current B durable user title appears exactly once', async () => {
       const events = await readEvents(b)
       return events.filter(event => event.type === 'session/title'
@@ -757,10 +767,9 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the same-title Rename is highlighted', () => props(fixture.pane).selected === 'action:rename')
     sendPickerAction(fixture.pane, 'select', BROWSER)
-    await waitFor('the same-title editor prefills the accepted exact title', () => String(props(fixture.pane).title) === 'Rename session'
-      && String(props(fixture.pane).query) === 'ordinary Current Title')
+    await waitFor('the same-title editor prefills the accepted exact title', () => renameValue(fixture.pane) === 'ordinary Current Title')
     fixture.pane.input.type('\r')
-    await waitFor('the same-title editor closes after Save', () => String(props(fixture.pane).title) !== 'Rename session')
+    await waitFor('the same-title editor closes after Save', () => renameInput(fixture.pane) === undefined)
     await waitForAsync('the explicit same-title Save appends one more user-title event', async () => {
       const events = await readEvents(b)
       return events.filter(event => event.type === 'session/title'
@@ -847,25 +856,25 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the Rename action is highlighted', () => props(fixture.pane).selected === 'action:rename')
     sendPickerAction(fixture.pane, 'select', BROWSER)
-    await waitFor('the production Rename editor opens', () => String(props(fixture.pane).title) === 'Rename session')
-    assert.equal(props(fixture.pane).query, 'Production seed')
+    await waitFor('the production Rename editor opens', () => renameInput(fixture.pane) !== undefined)
+    assert.equal(renameValue(fixture.pane), 'Production seed')
     // Cancel the edit: nothing is written and the main draft is untouched. The
     // baseline is captured BEFORE the Cancel so a Cancel write would be detected.
     const titlesBeforeCancel = (await readCurrentEvents()).filter(isUserTitle).length
     fixture.pane.key('\x1b')
     await waitFor('Cancel returns to the Actions page without an editor', () =>
-      String(props(fixture.pane).title) !== 'Rename session' && props(fixture.pane).selected === 'action:rename')
+      renameInput(fixture.pane) === undefined && props(fixture.pane).selected === 'action:rename')
     assert.equal(composerText(fixture.pane), draft, 'Rename Cancel leaves the main composer draft byte-exact')
     await sessions.flush(agents.get(currentId)!.session)
     assert.equal((await readCurrentEvents()).filter(isUserTitle).length, titlesBeforeCancel,
       'a settled Rename Cancel writes no title')
     // Re-enter and perform the real Save; the typed edit buffer is NOT the draft.
     sendPickerAction(fixture.pane, 'select', BROWSER)
-    await waitFor('the production Rename editor reopens', () => String(props(fixture.pane).title) === 'Rename session')
+    await waitFor('the production Rename editor reopens', () => renameInput(fixture.pane) !== undefined)
     await fixture.pane.input.type(' updated')
-    await waitFor('the production editor receives the raw edit', () => props(fixture.pane).query === 'Production seed updated')
+    await waitFor('the production editor receives the raw edit', () => renameValue(fixture.pane) === 'Production seed updated')
     fixture.pane.input.type('\r')
-    await waitFor('the production editor closes after save', () => String(props(fixture.pane).title) !== 'Rename session')
+    await waitFor('the production editor closes after save', () => renameInput(fixture.pane) === undefined)
     await sessions.flush(agents.get(currentId)!.session)
     const titles = (await readCurrentEvents()).filter(isUserTitle)
     assert.equal((titles.at(-1)?.data as { title?: string } | undefined)?.title, 'Production seed updated')
