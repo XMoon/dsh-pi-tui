@@ -4830,7 +4830,9 @@ function createNativeInteractionReceivers(
       if (classified === 'retry') return { kind: 'retry' }
       throw error
     } finally {
-      attempt.abort(new Error('native-client: interaction attempt ended'))
+      // A successful/genuine-error attempt is not a revoke. Do not synthesize
+      // an abort here: the public callback signal's abort listeners are live
+      // consumer code, and the official invocation is still current.
       state.handleListeners.delete(check)
       offGeneration?.()
       state.lifetime.signal.removeEventListener('abort', check)
@@ -4858,7 +4860,15 @@ function createNativeInteractionReceivers(
         continue
       }
       const outcome = await runAttempt(invocation, handle, invoke, convert)
-      if (outcome.kind === 'result') return outcome.value as T
+      if (outcome.kind === 'result') {
+        // The invocation owner's final synchronous publication fence. The
+        // attempt cleanup has completed; only a still-current exact handle may
+        // publish the success.
+        const publication = attemptClass(invocation, handle)
+        if (publication === 'permanent') return await awaitOfficialAbort(invocation.official)
+        if (publication === 'retry') continue
+        return outcome.value as T
+      }
       if (outcome.kind === 'permanent') return await awaitOfficialAbort(invocation.official)
     }
   }

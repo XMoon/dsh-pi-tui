@@ -9227,6 +9227,53 @@ test('delivers optional interaction identities to the exact session', { timeout:
       }
     }
 
+    // P1 regression: a legal consumer abort listener closes the selected
+    // handle. Successful-attempt cleanup must not synthesize an abort after the
+    // final currentness check and let the old answer escape.
+    {
+      const host = await scene.startHost({ scenario: 'question' })
+      let client: NativeClient | undefined
+      let session: NativeSession | undefined
+      try {
+        let hostSettled = false
+        let abortedBeforeHost = 0
+        client = await attach(scene, host, { onQuestion: async request => {
+          request.signal?.addEventListener('abort', () => {
+            // The attempt-cleanup abort is the only synthetic source; an
+            // official/local revoke keeps its own reason.
+            const reason = request.signal?.reason
+            if (reason instanceof Error && reason.message.includes('interaction attempt ended')) {
+              if (!hostSettled) abortedBeforeHost += 1
+              void session?.close()
+            }
+          }, { once: true })
+          return { answers: [{ id: 'c1-question', selected: ['Proceed'] }] }
+        } })
+        const created = await createSession(scene, client, 'successful-attempt-reentry')
+        session = created.session
+        accepted(await created.session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'successful-attempt prompt')
+        const toolCall = await scene.waitForSessionEvent(created.sessionId, 0,
+          event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+          'successful-attempt tool/call')
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === created.sessionId,
+          'successful-attempt Host settlement')
+        hostSettled = true
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        expect(abortedBeforeHost, 'successful attempt cleanup must not synthesize an abort before Host settlement').toBe(0)
+        const result = await scene.waitForSessionEvent(created.sessionId, 0,
+          event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
+          'successful-attempt tool/result')
+        expect(result.data?.message?.isError).not.toBe(true)
+        await waitFor('successful-attempt pending zero', () => ok(client!.status(), 'successful-attempt status').pendingInteractions,
+          pending => pending === 0)
+      } finally {
+        await session?.close().catch(() => undefined)
+        await client?.close()
+        await scene.stopHost(host)
+      }
+    }
+
     // Genuine current callback failures still fail closed: a current throw
     // must produce one Host failure and must not be retried or swallowed.
     {
@@ -9503,7 +9550,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
           requests.push(request)
           const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
           gates.push(gate)
-          return await withAbort(gate.promise, request.signal)
+          return gates.length === 1 ? await gate.promise : await withAbort(gate.promise, request.signal)
         } })
         const { sessionId, session } = await createSession(scene, client, 'withdrawal-question')
         const sibling = ok(await client.openSession(sessionId), 'open Question sibling')
@@ -9700,7 +9747,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
           requests.push(request)
           const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>()
           gates.push(gate)
-          return await withAbort(gate.promise, request.signal)
+          return gates.length === 1 ? await gate.promise : await withAbort(gate.promise, request.signal)
         } })
         const { sessionId, session } = await createSession(scene, client, 'withdrawal-approval')
         const sibling = ok(await client.openSession(sessionId), 'open Approval sibling')
@@ -9713,6 +9760,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
         const second = defined(await waitFor('successor Approval callback', () => requests[1], value => value !== undefined), 'successor Approval callback')
         expect(second.callId).toBeUndefined()
         expect(ok(await client.status(), 'Approval pending while successor waits').pendingInteractions).toBe(1)
+        void gates[0]!.promise.catch(() => undefined)
         gates[0]!.reject(new Error('withdrawn approval late rejection'))
         gates[1]!.resolve('allowed-once')
         const asked = await scene.waitForSessionEvent(sessionId, 0,
@@ -9834,6 +9882,8 @@ test('preserves pending interactions across native root startup and replacement'
   let tui: SplitProcessClient | undefined
   let firstClient: NativeClient | undefined
   let firstHandle: NativeSession | undefined
+  let releaseList: (() => void) | undefined
+  let firstAttach: Promise<NativeClient> | undefined
   try {
     process.env.HOME = scene.installation.base.env.HOME
     process.env.DSH_HOME = scene.installation.dshHome
@@ -9859,7 +9909,6 @@ test('preserves pending interactions across native root startup and replacement'
     let listReleased = false
     let listResponse: Record<string, any> | undefined
     const wireResults: Array<Record<string, any>> = []
-    let releaseList: (() => void) | undefined
     const listGate = new Promise<void>(resolve => {
       releaseList = () => { listReleased = true; resolve() }
     })
@@ -9882,7 +9931,7 @@ test('preserves pending interactions across native root startup and replacement'
           contentType: response.headers.get('content-type'),
           bodyBytes: (await response.clone().text()).length,
         }
-        if (!listReleased) await listGate
+        if (!listReleased) await Promise.race([listGate, abortPromise(init?.signal)])
         return response
       }
       return await originalFetch(input, init)
@@ -9891,7 +9940,7 @@ test('preserves pending interactions across native root startup and replacement'
     const questionCallbacks: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
     const callbackGates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
     let firstAttachSettled = false
-    const firstAttach = attach(scene, host, { onQuestion: async request => {
+    firstAttach = attach(scene, host, { onQuestion: async request => {
       questionCallbacks.push(request)
       const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
       callbackGates.push(gate)
@@ -10126,6 +10175,11 @@ test('preserves pending interactions across native root startup and replacement'
 
     await scene.stopHost(host)
   } finally {
+    releaseList?.()
+    if (firstClient === undefined && firstAttach !== undefined) {
+      const recovered = await settleWithin(firstAttach, 'cleanup startup attach settlement', 60_000)
+      await recovered.close()
+    }
     globalThis.fetch = originalFetch
     await firstHandle?.close().catch(() => undefined)
     await firstClient?.close().catch(() => undefined)
