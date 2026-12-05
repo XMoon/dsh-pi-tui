@@ -605,6 +605,20 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   if (readyAdmission.kind !== 'editable') assert.fail('ready-window admission')
   const generationBeforeReadyWindow = client.connection.generation.getSnapshot()
   const renamesBeforeReadyWindow = renameCalls.length
+  // Narrow test-local call-through over the REAL `retain`: the unbound original
+  // is saved and the exact reference `release` is observed once (receiver
+  // preserved, original restored in finally). No synthetic ready/race.
+  const originalRetainForRelease = client.sessions.retain
+  const releasedSessions: string[] = []
+  client.sessions.retain = function (this: unknown, ...args: Parameters<typeof originalRetainForRelease>) {
+    const reference = originalRetainForRelease.apply(this, args)
+    const originalRelease = reference.release
+    reference.release = function (this: unknown) {
+      releasedSessions.push(String(reference.sessionId))
+      return originalRelease.call(reference)
+    }
+    return reference
+  } as typeof client.sessions.retain
   holdFollowId = String(coldId)
   let readyOutcome: { readonly kind: string } | undefined
   const readyPromise = presentation.requests[0]!.onRenameSession!(readyAdmission.intent, 'must not write')
@@ -612,16 +626,27 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     await waitFor('the real carrier holds B\'s official opening', () => followHeld(), 5_000)
     assert.equal(renameCalls.length, renamesBeforeReadyWindow,
       'the held official opening precedes any rename dispatch')
+    assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 1,
+      'the selected Save acquired exactly one operation reference for the held opening')
     ownerHandle.close()
     // The panel retirement aborts the existing read-owner controller; the
     // official `reference.ready` waiter must settle and release BEFORE the held
     // opening is allowed to complete.
     readyOutcome = await readyPromise
     assert.deepEqual(readyOutcome, { kind: 'stale' })
+    // The release edge is observed WHILE the opening is still held: the official
+    // reference was released exactly once, before `releaseFollow()` below.
+    assert.equal(followHeld(), true, 'the official opening is still held at settlement')
+    assert.deepEqual(releasedSessions, [String(coldId)], 'the operation reference was released exactly once, before the opening completed')
+    assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 0,
+      'the operation reference count is already zero before the opening is released')
   } finally {
     releaseFollow()
+    client.sessions.retain = originalRetainForRelease
   }
   assert.equal(renameCalls.length, renamesBeforeReadyWindow, 'the closed original panel reaches no official rename')
+  assert.deepEqual(releasedSessions, [String(coldId)],
+    'releasing the held opening afterwards triggers no second release')
   assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 0,
     'the ready-window stale leaves no operation reference')
   assert.equal(client.connection.generation.getSnapshot(), generationBeforeReadyWindow,
