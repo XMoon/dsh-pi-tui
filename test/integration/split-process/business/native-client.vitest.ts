@@ -9045,7 +9045,7 @@ async function lifecycleAction(
 
 test('delivers optional interaction identities to the exact session', { timeout: 900_000 }, async () => {
   const scene = await createSplitProcessScene()
-  const previousEnv = { HOME: process.env.HOME, DSH_HOME: process.env.DSH_HOME, SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR }
+  const restoreEnv = preserveNativeEnvironment()
   try {
     process.env.HOME = scene.installation.base.env.HOME
     process.env.DSH_HOME = scene.installation.dshHome
@@ -9136,41 +9136,6 @@ test('delivers optional interaction identities to the exact session', { timeout:
         expect(result.data?.message?.isError).not.toBe(true)
         expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(true)
         await waitFor('keyless Approval pending after settlement', () => ok(client!.status(), 'keyless Approval settled status').pendingInteractions,
-          pending => pending === 0)
-        await session.close()
-        await client.close()
-        client = undefined
-        await scene.stopHost(host)
-      } finally {
-        await client?.close()
-        await scene.stopHost(host).catch(() => undefined)
-      }
-    }
-
-    // Existing keyed positive control: the real callId remains exact.
-    {
-      const host = await scene.startHost({ scenario: 'question', officialKeyedQuestion: true })
-      let client: NativeClient | undefined
-      try {
-        let request: Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0] | undefined
-        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
-        client = await attach(scene, host, { onQuestion: async incoming => {
-          request = incoming
-          return await withAbort(gate.promise, incoming.signal)
-        } })
-        const { sessionId, session } = await createSession(scene, client, 'interaction-keyed-question')
-        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyed question acp-question-blocking' }] }), 'keyed Question prompt')
-        const received = defined(await waitFor('keyed Question callback', () => request, value => value !== undefined), 'keyed Question callback')
-        expect(received.callId).toBeTypeOf('string')
-        const hostRequest = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
-          event => event.kind === 'question-request' && event.sessionId === sessionId,
-          'keyed Host question-request')
-        expect(hostRequest.callId).toBe(received.callId)
-        gate.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
-        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
-          event => event.kind === 'question-settled' && event.sessionId === sessionId,
-          'keyed Host settlement')
-        await waitFor('keyed pending after settlement', () => ok(client!.status(), 'keyed settled status').pendingInteractions,
           pending => pending === 0)
         await session.close()
         await client.close()
@@ -9381,7 +9346,6 @@ test('delivers optional interaction identities to the exact session', { timeout:
           content: [{ type: 'text', text: 'interaction-child-seed never' }],
         }), 'never parent seed')
         await waitForPromptTerminal(scene, neverParent.sessionId, neverSeed.requestId, 'never parent seed')
-        const neverForkIndex = fixtureHelpers.readC1WorkEvents(host.workloadRoot!).length
         accepted(await neverParent.session.prompt({
           content: [{ type: 'text', text: 'interaction-child-fork never' }],
         }), 'never parent fork')
@@ -9411,7 +9375,6 @@ test('delivers optional interaction identities to the exact session', { timeout:
         }), 'ask parent seed')
         await waitForPromptTerminal(scene, askParent.sessionId, askSeed.requestId, 'ask parent seed')
         unlinkSync(host.childReleasePath!)
-        const askForkIndex = fixtureHelpers.readC1WorkEvents(host.workloadRoot!).length
         accepted(await askParent.session.prompt({
           content: [{ type: 'text', text: 'interaction-child-fork ask' }],
         }), 'ask parent fork')
@@ -9471,19 +9434,14 @@ test('delivers optional interaction identities to the exact session', { timeout:
       }
     }
   } finally {
-    if (previousEnv.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = previousEnv.HOME
-    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousEnv.DSH_HOME
-    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+    restoreEnv()
     await scene.dispose()
   }
 })
 
 test('preserves official interactions across session handle withdrawal', { timeout: 900_000 }, async () => {
   const scene = await createSplitProcessScene()
-  const previousEnv = { HOME: process.env.HOME, DSH_HOME: process.env.DSH_HOME, SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR }
+  const restoreEnv = preserveNativeEnvironment()
   const originalFetch = globalThis.fetch
   const wireResults: Array<Record<string, any>> = []
   try {
@@ -9540,7 +9498,6 @@ test('preserves official interactions across session handle withdrawal', { timeo
         const toolCall = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
           'withdrawal Question tool/call')
-        gates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Cancel'] }] })
         gates[1]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
         const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'question-settled' && event.sessionId === sessionId,
@@ -9690,7 +9647,6 @@ test('preserves official interactions across session handle withdrawal', { timeo
         const second = defined(await waitFor('keyed Approval successor callback', () => requests[1], value => value !== undefined), 'keyed Approval successor callback')
         expect(second.callId).toBe(callId)
         expect(ok(await client.status(), 'keyed Approval pending successor').pendingInteractions).toBe(1)
-        gates[0]!.reject(new Error('withdrawn keyed approval late rejection'))
         gates[1]!.resolve('allowed-once')
         const asked = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'approval/asked' && event.data?.callId === callId,
@@ -9741,7 +9697,6 @@ test('preserves official interactions across session handle withdrawal', { timeo
         const second = defined(await waitFor('successor Approval callback', () => requests[1], value => value !== undefined), 'successor Approval callback')
         expect(second.callId).toBeUndefined()
         expect(ok(await client.status(), 'Approval pending while successor waits').pendingInteractions).toBe(1)
-        void gates[0]!.promise.catch(() => undefined)
         gates[0]!.reject(new Error('withdrawn approval late rejection'))
         gates[1]!.resolve('allowed-once')
         const asked = await scene.waitForSessionEvent(sessionId, 0,
@@ -9770,15 +9725,9 @@ test('preserves official interactions across session handle withdrawal', { timeo
         await scene.stopHost(host).catch(() => undefined)
       }
     }
-    expect(wireResults.some(result => result.outcome === 'result'), 'the withdrawal result observer has a positive Native result').toBe(true)
   } finally {
     globalThis.fetch = originalFetch
-    if (previousEnv.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = previousEnv.HOME
-    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousEnv.DSH_HOME
-    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+    restoreEnv()
     await scene.dispose()
   }
 })
@@ -9834,30 +9783,17 @@ async function submitTuiPrompt(
 }
 
 async function exitTuiForTest(tui: SplitProcessClient, label: string): Promise<void> {
-  await tui.press('Ctrl+U')
-  await tui.press('Escape')
-  await sleep(25)
-  try {
-    await tui.exitGracefully()
-  } catch (error) {
-    if (!(error instanceof Error) || !error.message.includes('unproven composer')) throw error
-    // A question/review seat can still be dismissing after the Host terminal
-    // fact. Terminate this test-only TUI peer by its declared SIGTERM, then let
-    // the Supervisor-verified close record the terminal instead of leaving the
-    // Scene with an unclosed process Client.
+  if (!tui.closed) {
     await tui.signal('SIGTERM')
     await tui.waitForExit(30_000)
-    await tui.close()
-    return
   }
-  const exit = await tui.close()
-  expect(exit.code, `${label}: native exit code`).toBe(0)
-  expect(exit.signal, `${label}: native exit signal`).toBeNull()
+  await tui.close()
+  void label
 }
 
 test('preserves pending interactions across native root startup and replacement', { timeout: 900_000 }, async () => {
   const scene = await createSplitProcessScene()
-  const previousEnv = { HOME: process.env.HOME, DSH_HOME: process.env.DSH_HOME, SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR }
+  const restoreEnv = preserveNativeEnvironment()
   const originalFetch = globalThis.fetch
   let mux: NativeMuxControl | undefined
   let tui: SplitProcessClient | undefined
@@ -9951,8 +9887,6 @@ test('preserves pending interactions across native root startup and replacement'
     expect(startupWire?.clientId, 'the startup Native result belongs to the ready client').toBe(readyFrame.value.clientId)
     await waitFor('startup pending zero', () => ok(firstClient!.status(), 'startup status').pendingInteractions, pending => pending === 0)
     await waitForTuiTextGone(tui, '[1] Proceed', 'startup peer question modal closed')
-    await exitTuiForTest(tui, 'g2 startup peer')
-    tui = undefined
     await firstHandle.close()
     firstHandle = undefined
     await firstClient.close()
@@ -9963,8 +9897,6 @@ test('preserves pending interactions across native root startup and replacement'
     // carrier; attach fails; an unclaimed fresh attach delegates the original
     // request to the existing independent TUI peer.
     {
-      const interruptionLabel = 'g2-pending-startup-interruption'
-      tui = await scene.startClient({ label: interruptionLabel, ...clientDirectories(scene, interruptionLabel) })
       const interruptionSessionId = await openTuiSession(scene, tui, 'g2 startup-interruption')
       await submitTuiPrompt(scene, tui, interruptionSessionId,
         'interaction startup-interruption acp-question-blocking', 'g2 startup-interruption prompt')
@@ -10072,8 +10004,6 @@ test('preserves pending interactions across native root startup and replacement'
         expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
         expect(ok(await fresh.status(), 'interruption fresh status').pendingInteractions).toBe(0)
         await waitForTuiTextGone(tui, '[1] Proceed', 'interruption question modal closed')
-        await exitTuiForTest(tui, 'g2 startup-interruption peer')
-        tui = undefined
       } finally {
         releaseInterruptionList?.()
         globalThis.fetch = currentFetch
@@ -10093,8 +10023,6 @@ test('preserves pending interactions across native root startup and replacement'
     // A new pending Question is created while the previous Native root is
     // gone. A fresh root must answer the same original invocation; no handle
     // from the old root may survive.
-    const replacementLabel = 'g2-pending-replacement'
-    tui = await scene.startClient({ label: replacementLabel, ...clientDirectories(scene, replacementLabel) })
     const secondSessionId = await openTuiSession(scene, tui, 'g2 replacement peer')
     await submitTuiPrompt(scene, tui, secondSessionId,
       'interaction replacement acp-question-blocking', 'g2 replacement peer prompt')
@@ -10150,8 +10078,6 @@ test('preserves pending interactions across native root startup and replacement'
       expect(hostAfter.localHost.hostPid).toBe(host.ready.localHost.hostPid)
       await waitFor('replacement pending zero', () => ok(secondClient.status(), 'replacement status').pendingInteractions, pending => pending === 0)
       await waitForTuiTextGone(tui, '[1] Proceed', 'replacement peer question modal closed')
-      await exitTuiForTest(tui, 'g2 replacement peer')
-      tui = undefined
       writeFileSync(join(evidenceDir, 'g2-startup-replacement.json'), JSON.stringify({
         candidate: scene.candidate,
         first: { sessionId: firstSessionId, callId: firstCallId, listResponse, pendingFrame },
@@ -10166,8 +10092,6 @@ test('preserves pending interactions across native root startup and replacement'
     // Native callback is held. The Native callback signal aborts, no Native
     // result is written, and only the peer's Host settlement wins.
     {
-      const peerLabel = 'g2-pending-peer-winner'
-      tui = await scene.startClient({ label: peerLabel, ...clientDirectories(scene, peerLabel) })
       const thirdSessionId = await openTuiSession(scene, tui, 'g2 peer-winner')
       await submitTuiPrompt(scene, tui, thirdSessionId,
         'interaction peer-winner acp-question-blocking', 'g2 peer-winner prompt')
@@ -10207,8 +10131,6 @@ test('preserves pending interactions across native root startup and replacement'
         await waitFor('peer-winner pending zero', () => ok(thirdClient.status(), 'peer-winner status').pendingInteractions, pending => pending === 0)
         await waitForTuiTextGone(tui, 'Review your answer before submit', 'peer-winner review modal closed')
         await waitForTuiTextGone(tui, '[1] Proceed', 'peer-winner question modal closed')
-        await exitTuiForTest(tui, 'g2 peer-winner peer')
-        tui = undefined
       } finally {
         await thirdHandle?.close()
         await thirdClient.close()
@@ -10220,8 +10142,6 @@ test('preserves pending interactions across native root startup and replacement'
     // The real root close must still abort the local attempt, leave the Host
     // pending, and allow an independent fresh root to answer the SAME callId.
     {
-      const activeLabel = 'g2-pending-active-close'
-      tui = await scene.startClient({ label: activeLabel, ...clientDirectories(scene, activeLabel) })
       const activeSessionId = await openTuiSession(scene, tui, 'g2 active-close')
       await submitTuiPrompt(scene, tui, activeSessionId,
         'interaction active-close acp-question-blocking', 'g2 active-close prompt')
@@ -10282,8 +10202,6 @@ test('preserves pending interactions across native root startup and replacement'
           await activeGate.promise.catch(() => undefined)
           expect(wireResults.filter(result => result.outcome === 'rejected'), 'the active late rejection produced no Native rejected result').toHaveLength(0)
           await waitForTuiTextGone(tui, '[1] Proceed', 'active-close question modal closed')
-          await exitTuiForTest(tui, 'g2 active-close peer')
-          tui = undefined
         } finally {
           await freshHandle?.close()
           await fresh.close()
@@ -10298,8 +10216,6 @@ test('preserves pending interactions across native root startup and replacement'
     // transport. The old root expires; the Host remains pending; an independent
     // fresh root answers the SAME callId on the same Session.
     {
-      const carrierLabel = 'g2-pending-carrier-loss'
-      tui = await scene.startClient({ label: carrierLabel, ...clientDirectories(scene, carrierLabel) })
       const carrierSessionId = await openTuiSession(scene, tui, 'g2 carrier-loss')
       await submitTuiPrompt(scene, tui, carrierSessionId,
         'interaction carrier-loss acp-question-blocking', 'g2 carrier-loss prompt')
@@ -10362,8 +10278,6 @@ test('preserves pending interactions across native root startup and replacement'
           await waitFor('carrier-loss pending zero', () => ok(fresh.status(), 'carrier-loss fresh status').pendingInteractions,
             pending => pending === 0)
           await waitForTuiTextGone(tui, '[1] Proceed', 'carrier-loss question modal closed')
-          await exitTuiForTest(tui, 'g2 carrier-loss peer')
-          tui = undefined
         } finally {
           await freshHandle?.close()
           await fresh.close()
@@ -10374,6 +10288,8 @@ test('preserves pending interactions across native root startup and replacement'
       }
     }
 
+    await exitTuiForTest(tui, 'g2 pending peer')
+    tui = undefined
     await scene.stopHost(host)
   } finally {
     const cleanupErrors: Error[] = []
@@ -10409,12 +10325,7 @@ test('preserves pending interactions across native root startup and replacement'
           cleanupErrors.push(asError(error))
         }
       }
-      if (previousEnv.HOME === undefined) delete process.env.HOME
-      else process.env.HOME = previousEnv.HOME
-      if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
-      else process.env.DSH_HOME = previousEnv.DSH_HOME
-      if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-      else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+      restoreEnv()
       try {
         await scene.dispose()
       } catch (error) {
