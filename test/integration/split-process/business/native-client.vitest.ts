@@ -9498,6 +9498,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
         const toolCall = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
           'withdrawal Question tool/call')
+        gates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Cancel'] }] })
         gates[1]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
         const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'question-settled' && event.sessionId === sessionId,
@@ -9598,7 +9599,6 @@ test('preserves official interactions across session handle withdrawal', { timeo
         const second = defined(await waitFor('keyed successor callback', () => requests[1], value => value !== undefined), 'keyed successor callback')
         expect(second.callId).toBe(callId)
         expect(ok(await client.status(), 'keyed pending successor').pendingInteractions).toBe(1)
-        gates[0]!.resolve({ answers: [{ id: 'c1-question', selected: ['Cancel'] }] })
         gates[1]!.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
         const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'question-settled' && event.sessionId === sessionId,
