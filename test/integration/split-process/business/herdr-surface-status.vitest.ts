@@ -10,7 +10,6 @@
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 import { expect, test } from 'vitest'
@@ -286,22 +285,17 @@ test.skipIf(process.platform !== 'linux')('reports a real Host Question as block
     await pane.waitForStates(['blocked'], 'herdr Question blocked')
     // The reporter observes the logical blocked state before the modal paints;
     // the modal is the human answer seat and must be proven before typing.
-    const frame = await waitForFrame(client, current => current.includes('[1] Proceed'),
+    await waitForFrame(client, current => current.includes('[1] Proceed'),
       'herdr Question modal', 120_000)
-    expect(frame, 'the real Question modal is not painted').toContain('[1] Proceed')
 
     // The legal answer goes through the real modal and its review step.
     await client.type('1')
-    const review = await (async () => {
-      const started = Date.now()
-      for (;;) {
-        const current = await client.text()
-        if (current.includes('Review your answer before submit')) return current
-        if (Date.now() - started >= 30_000) throw new Error('the Question review step was never painted')
-        await sleep(50)
-      }
-    })()
-    expect(review, 'the Question review step is missing').toContain('Review your answer before submit')
+    await waitForFrame(
+      client,
+      current => current.includes('Review your answer before submit'),
+      'herdr Question review',
+      30_000,
+    )
     const stateCut = herdrPaneStates(pane.invocations()).length
     await client.press('Enter')
     await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,

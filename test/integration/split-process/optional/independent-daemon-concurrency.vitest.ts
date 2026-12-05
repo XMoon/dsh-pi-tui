@@ -163,10 +163,6 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     }
     const [leftRow, rightRow] = raceRows
     expect(leftRow!.helper!.pid).not.toBe(rightRow!.helper!.pid)
-    // Linux starttime ticks are not unique for processes started in the same
-    // tick; the exact kernel identity is the PID+birth pair, which must differ.
-    expect(`${String(leftRow!.helper!.pid)}:${String(leftRow!.helper!.birth)}`)
-      .not.toBe(`${String(rightRow!.helper!.pid)}:${String(rightRow!.helper!.birth)}`)
     const leftStart = Date.parse(leftRow!.helper!.startedAt!)
     const leftEnd = Date.parse(leftRow!.helper!.closedAt!)
     const rightStart = Date.parse(rightRow!.helper!.startedAt!)
