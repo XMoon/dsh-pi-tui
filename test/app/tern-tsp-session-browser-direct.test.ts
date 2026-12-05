@@ -21,7 +21,7 @@ import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts
 import type { SessionScope } from '../../src/app/session/scope.ts'
 import { createDirectTspFixture, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
 import { unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
-import { pickerNode, pickerProps, sendPickerAction, sendSelect, wireNodes } from '../support/tsp-picker-wire.ts'
+import { pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes } from '../support/tsp-picker-wire.ts'
 
 const BROWSER = 'session-browser-'
 const props = (pane: TspPane): Record<string, unknown> => pickerProps(pane, BROWSER)
@@ -587,157 +587,156 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
   }
 })
 
-test('REAL_DIRECT_HEADLESS: the selected action writes the current title and refuses a cold target before acquisition', async (t) => {
+test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit Rename and explicitly opens', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const life = testLifecycle(t)
+  const workRoot = life.tempDir('sb4b-cold-production-')
+  const seededIds: string[] = []
+  for (const prompt of ['seed ordinary A', 'seed ordinary B']) {
+    const seed = await createDirectTspFixture(life, { workRoot })
+    try {
+      await waitForInputDelivery(seed.pane)
+      seed.pane.input.type(prompt)
+      await waitFor(`the seed prompt ${prompt} reaches the composer`, () => composerText(seed.pane) === prompt)
+      seed.pane.input.type('\r')
+      await waitFor(`the seed turn ${prompt} starts`, () => seed.modelCalls() === 1)
+      const ctx = seed.ctx as unknown as { get(name: string): unknown }
+      const seedAgents = ctx.get('agents') as {
+        list(): readonly { readonly session: { readonly id: string }; readonly status: string }[]
+      }
+      await waitFor(`the seed Agent ${prompt} is idle`, () => seedAgents.list()[0]?.status === 'idle')
+      seededIds.push(seedAgents.list()[0]!.session.id)
+    } finally {
+      // bounded teardown window owned by the real Direct seed fixture
+      await seed.settle()
+    }
+  }
+  const [a, b] = seededIds
+  assert.ok(a && b && a !== b, 'the two seed runners produced distinct persisted ordinary Sessions')
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     officialServices: { sessionTitle: true },
-    persistedBlankSession: { id: 'cold-selected' },
+    workRoot,
   })
-  const diag = createDiag({ stderrLevel: 'off' })
-  let owner: ReturnType<typeof createSessionBrowserReadOwner> | undefined
   try {
-    await waitFor('the Direct runner owns its TSP pane', () => fixture.pane.output.text().includes('dock.composer'))
+    await waitForInputDelivery(fixture.pane)
     const ctx = fixture.ctx as unknown as { get(name: string): unknown }
     const agents = ctx.get('agents') as {
-      get(id: string): { readonly session: { readonly id: string }; readonly status: string } | undefined
-      list(): readonly { readonly session: { readonly id: string }; readonly status: string }[]
+      get(id: string): { readonly session: { readonly id: string } } | undefined
+      resume(options: unknown): Promise<unknown>
     }
-    const sessions = ctx.get('sessions') as { get(id: string): unknown; flush(session: unknown): Promise<void> }
     const persistence = ctx.get('sessionPersistence') as {
-      list(): Promise<readonly { header: { id: string } }[]>
-      open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown; seq?: number }[] }>; close(): Promise<void> }>
+      open(id: never, access: 'read'): Promise<{ read(): Promise<{ events: readonly { type: string; data?: unknown }[] }>; close(): Promise<void> }>
     }
-    const readEvents = async (id: string): Promise<readonly { type: string; data?: unknown; seq?: number }[]> => {
+    const readEvents = async (id: string): Promise<readonly { type: string; data?: unknown }[]> => {
       const handle = await persistence.open(id as never, 'read')
       try { return (await handle.read()).events } finally { await handle.close() }
     }
-    await waitForInputDelivery(fixture.pane)
-    fixture.pane.input.type('create the current selected target')
-    await waitFor('the prompt reaches the composer', () => composerText(fixture.pane) === 'create the current selected target')
+    const resumeCalls: string[] = []
+    const originalResume = agents.resume.bind(agents)
+    agents.resume = (async function (this: typeof agents, options: unknown) {
+      resumeCalls.push(String((options as { readonly resumeSessionId?: unknown }).resumeSessionId))
+      return await originalResume(options)
+    }) as typeof agents.resume
+    t.after(() => { agents.resume = originalResume as typeof agents.resume })
+    const bEventsBefore = await readEvents(b)
+    assert.equal(agents.get(b), undefined, 'the ordinary B is cold with no Agent')
+    assert.ok(bEventsBefore.some(event => event.type === 'user/message'), 'B is a real nonblank persisted Session')
+
+    await submitCommand(fixture.pane, '/sessions')
+    await waitFor('the production Browser lists both persisted ordinary Sessions', () =>
+      pickerNode(fixture.pane, BROWSER) !== undefined
+      && (props(fixture.pane).items as Array<{ id?: string }>).some(item => item.id === `session:${a}`)
+      && (props(fixture.pane).items as Array<{ id?: string }>).some(item => item.id === `session:${b}`))
+    sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('B is selected as an ordinary current-format cold row', () => props(fixture.pane).selected === `session:${b}`)
+    fixture.pane.key('\x1bOR')
+    await waitFor('the ordinary cold Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
+    assert.ok((props(fixture.pane).items as Array<{ label?: string }>).some(item => item.label === 'Rename session [R]'),
+      'the ordinary cold row offers Rename')
+    sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the ordinary cold Rename is highlighted', () => props(fixture.pane).selected === 'action:rename')
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the ordinary cold refusal does not open a writable editor', () =>
+      String(props(fixture.pane).title) !== 'Rename session')
+    assert.equal(agents.get(b), undefined, 'cold Rename acquires no Agent')
+    assert.deepEqual(resumeCalls, [], 'cold Rename performs no explicit Open')
+    assert.deepEqual(await readEvents(b), bEventsBefore, 'cold Rename appends no title/turn/queue event')
+
+    if (pickerNode(fixture.pane, BROWSER) === undefined) await submitCommand(fixture.pane, '/sessions')
+    await waitFor('the Browser is available for explicit Open', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('B remains selected for explicit Open', () => props(fixture.pane).selected === `session:${b}`)
+    sendActivate(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('ordinary explicit Open acquires B through the production resume path', () =>
+      agents.get(b) !== undefined && resumeCalls.some(call => call === b))
+    assert.equal(agents.get(b)?.session.id, b)
+
+    // The current positive uses the same ordinary B and the real current writer.
+    await submitCommand(fixture.pane, '/sessions')
+    await waitFor('the current B Browser opens', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the current B row is selected', () => props(fixture.pane).selected === `session:${b}`)
+    await waitFor('the current B exact Inspector is painted', () => {
+      const preview = wireNodes(fixture.pane)
+        .filter(node => node.id.includes('session-browser-preview'))
+        .map(node => typeof node.p.text === 'string' ? node.p.text : JSON.stringify(node.p))
+        .join(' ')
+      return !preview.includes('Loading statistics') && preview.includes('Model & Context')
+    })
+    fixture.pane.key('\x1bOR')
+    await waitFor('the current B Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
+    sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the current B Rename is highlighted', () => props(fixture.pane).selected === 'action:rename')
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the current B editor opens', () => String(props(fixture.pane).title) === 'Rename session')
+    await fixture.pane.input.type(' ordinary Current Title ')
+    await waitFor('the current raw title edit paints', () => String(props(fixture.pane).query).endsWith(' ordinary Current Title '))
     fixture.pane.input.type('\r')
-    await waitFor('the scripted turn starts', () => fixture.modelCalls() === 1)
-    await waitFor('the current Agent finishes the scripted turn', () => agents.list()[0]?.status === 'idle')
-    const a = agents.list()[0]!.session.id
-    const b = (await persistence.list()).map(row => row.header.id).find(id => id !== a)!
-    await sessions.flush(agents.get(a)!.session)
-
-    const { DirectSelectedSessionTitle } = await import('../../src/runtime/direct/selected-session-title-direct.ts')
-    const { SessionArchiveActionOwner } = await import('../../src/app/command/session-archive-action.ts')
-    const selectedTitle = new DirectSelectedSessionTitle({
-      titles: ctx.get('sessionTitle') as never,
-      borrowedAgentFor: id => agents.get(id),
-      liveAgentFor: id => agents.get(id),
-      liveSessionFor: id => sessions.get(id) as { readonly id: string } | undefined,
-      archiveEligibility: () => 'current',
+    await waitFor('the current editor closes after Save', () => String(props(fixture.pane).title) !== 'Rename session')
+    await waitForAsync('the current B durable user title appears exactly once', async () => {
+      const events = await readEvents(b)
+      return events.filter(event => event.type === 'session/title'
+        && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length === 1
     })
-    const action = new SessionArchiveActionOwner({
-      mutation: undefined,
-      observation: { archiveState: () => 'current', revision: () => 0 } as never,
-      hasUnresolvedContent: () => false,
-      currentSessionId: () => a,
-      selectedTitle,
-      admitCurrent: sessionId => selectedTitle.admitCurrent(sessionId),
-      currentRename: (intent, title, liveAdmission) =>
-        selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority, liveAdmission),
-      diag,
-    })
-    const directReader = new DirectSessionReader(
-      ctx,
-      {
-        sessionOf: (id: never) => sessions.get(id as unknown as string),
-        agentOf: (id: never) => agents.get(id as unknown as string),
-      },
-      { durableProjectionForSession: () => ({ lastUsed: null, next: null }) },
-    )
-    const exactProjection = (sessionId: string): { readonly title: string | null } | undefined => {
-      const agent = agents.get(sessionId)
-      if (agent === undefined) return undefined
-      const projections = ctx.get('sessionProjections') as
-        | { snapshot(session: unknown, keys: readonly string[]): { readonly values?: Readonly<Record<string, unknown>> } | undefined }
-        | undefined
-      const values = projections?.snapshot(agent.session, ['title'])?.values
-      if (values === undefined || !Object.prototype.hasOwnProperty.call(values, 'title')) return undefined
-      return values.title === null || typeof values.title === 'string' ? { title: values.title } : undefined
-    }
-    const exactFacts = {
-      ...unconfiguredSessionWorkspaceFacts(),
-      openInspector: (sessionId: string) => ({
-        read: async () => {
-          const exact = exactProjection(sessionId)
-          if (exact === undefined) return { kind: 'unavailable' as const, message: 'exact title unavailable' }
-          return {
-            kind: 'ready' as const,
-            data: {
-              sessionId,
-              asOfSeq: 0,
-              titleKnown: true,
-              ...(exact.title === null || exact.title === '' ? {} : { title: exact.title }),
-            },
-          }
-        },
-        dispose: () => {},
-      }),
-    }
-    const snapshots: SessionBrowserReadSnapshot[] = []
-    const probe = {
-      open: (request: SessionBrowserPanelRequest) => {
-        probeRequest = request
-        return { isDisposed: () => false, setSnapshot: (snapshot: SessionBrowserReadSnapshot) => { snapshots.push(snapshot) }, close: () => {} }
-      },
-      notify: () => {},
-    }
-    let probeRequest: SessionBrowserPanelRequest | undefined
-    owner = createSessionBrowserReadOwner({
-      reader: directReader,
-      presentation: probe,
-      captureSubject: () => ({
-        subject: { currentSessionId: a, currentCwd: fixture.workRoot, isCurrent: () => true },
-        scope: { sessionId: a } as SessionScope,
-      }),
-      diag,
-      sessionId: () => a,
-      sessionWorkspaceFacts: exactFacts,
-      onRenameAdmission: target => action.renameAdmission(target),
-      onRenameSession: (intent, rawTitle, liveAdmission, signal) =>
-        action.rename(intent, rawTitle, liveAdmission, signal),
-    })
-    owner.open()
-    await waitFor('both persisted rows reach the read owner', () => {
-      const ids = snapshots.at(-1)?.rows.map(row => row.id) ?? []
-      return ids.includes(a) && ids.includes(b)
-    })
-    const rowB = snapshots.at(-1)!.rows.find(row => row.id === b)!
-    assert.equal(rowB.formatStatus, 'current', 'the persisted cold target carries the official current-format fact')
-
-    probeRequest!.onInspectorSelection?.({ sessionId: a, origin: 'browse' })
-    await waitFor('the exact Inspector title is ready', () => snapshots.at(-1)?.inspector?.state === 'ready')
-    const currentAdmission = probeRequest!.onRenameAdmission!({ sessionId: a, viewRevision: 0, formatStatus: 'current' })
-    assert.equal(currentAdmission.kind, 'editable', JSON.stringify(currentAdmission))
-    if (currentAdmission.kind !== 'editable') assert.fail('current read-owner admission')
-    assert.deepEqual(action.renameAdmission({ sessionId: b, viewRevision: 0, formatStatus: 'current' }),
-      { kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' })
-    const current = await probeRequest!.onRenameSession!(currentAdmission.intent, '  selected current title ')
-    assert.deepEqual(current, { kind: 'renamed', title: 'selected current title', notice: 'Session renamed' })
-    await sessions.flush(agents.get(a)!.session)
-    const titles = (await readEvents(a)).filter(event => event.type === 'session/title'
+    const currentTitles = (await readEvents(b)).filter(event => event.type === 'session/title'
       && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
-    assert.equal(titles.length, 1)
-    assert.equal((titles[0]!.data as { title: string }).title, 'selected current title')
-    assert.equal(agents.get(a)?.session.id, a, 'the current exact Agent survives the selected title write')
-    await waitFor('the read owner refresh projects the accepted current title', () =>
-      snapshots.at(-1)?.rows.find(row => row.id === a)?.title === 'selected current title')
+    const normalized = (currentTitles.at(-1)?.data as { title?: string } | undefined)?.title
+    assert.equal(normalized, 'ordinary Current Title', 'the official title sink normalizes the current Save')
 
-    const coldEvents = await readEvents(b)
-    assert.deepEqual(action.renameAdmission({ sessionId: b, viewRevision: 0, formatStatus: 'current' }),
-      { kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' })
-    assert.equal(agents.get(b), undefined, 'the cold target acquires no Agent')
-    assert.equal((await readEvents(b)).length, coldEvents.length, 'the cold refusal appends no title/turn event')
+    // An explicit same-title Save is still a real user operation, not a
+    // title-value CAS: it appends one more official user-title event.
+    if (pickerNode(fixture.pane, BROWSER) === undefined) await submitCommand(fixture.pane, '/sessions')
+    await waitFor('the Browser reopens for the explicit same-title Save', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the current B row is selected for the same-title Save', () => props(fixture.pane).selected === `session:${b}`)
+    await waitFor('the current B exact Inspector is painted for the same-title Save', () => {
+      const preview = wireNodes(fixture.pane)
+        .filter(node => node.id.includes('session-browser-preview'))
+        .map(node => typeof node.p.text === 'string' ? node.p.text : JSON.stringify(node.p))
+        .join(' ')
+      return !preview.includes('Loading statistics') && preview.includes('Model & Context')
+    })
+    fixture.pane.key('\x1bOR')
+    await waitFor('the same-title Actions page opens', () => String(props(fixture.pane).title) === 'Session Actions')
+    sendSelect(fixture.pane, 'action:rename', pickerNode(fixture.pane, BROWSER)!.id)
+    await waitFor('the same-title Rename is highlighted', () => props(fixture.pane).selected === 'action:rename')
+    sendPickerAction(fixture.pane, 'select', BROWSER)
+    await waitFor('the same-title editor prefills the accepted exact title', () => String(props(fixture.pane).title) === 'Rename session'
+      && String(props(fixture.pane).query) === 'ordinary Current Title')
+    fixture.pane.input.type('\r')
+    await waitFor('the same-title editor closes after Save', () => String(props(fixture.pane).title) !== 'Rename session')
+    await waitForAsync('the explicit same-title Save appends one more user-title event', async () => {
+      const events = await readEvents(b)
+      return events.filter(event => event.type === 'session/title'
+        && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length === 2
+    })
+    const sameTitleEvents = (await readEvents(b)).filter(event => event.type === 'session/title'
+      && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+    assert.equal((sameTitleEvents.at(-1)?.data as { title?: string } | undefined)?.title, 'ordinary Current Title',
+      'explicit same-title Save writes the same normalized title, not a no-op/CAS')
   } finally {
-    owner?.dispose()
-    diag.dispose()
-    // bounded teardown window owned by the real Direct fixture
+    // bounded teardown window owned by the real Direct production fixture
     await fixture.settle()
   }
 })
