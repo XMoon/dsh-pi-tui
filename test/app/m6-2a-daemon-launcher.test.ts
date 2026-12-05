@@ -19,6 +19,7 @@ import {
   AcpStdioRunner,
   DaemonControlRunner,
   DaemonCoordinator,
+  apply,
   buildAcpStdioEnvironment,
   encodeLaunchEnvelope,
   buildChildEnvironment,
@@ -27,6 +28,7 @@ import {
   writeQualificationDump,
   createLoaderDumpScheduler,
 } from '../../src/app/remote-process/daemon-launcher.ts'
+import { ensureInstalledProfileScopeDirectory, inspectProfileScope } from '../../src/app/remote-process/local-scope.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { PROGRAM_RESUME_HANDOFF_ENV, PROGRAM_RESUME_TOKEN_ENV } from '../../src/client/program-resume/handoff.ts'
@@ -910,5 +912,82 @@ test('B3-U4-NEG: a hung management operation still takes the whole budget and re
     assert.match(fatalLines[0], /did not settle within the shutdown budget/u)
   } finally {
     timers.restore()
+  }
+})
+
+test('apply resolves packageRoot/dshVersion lazily for control while sibling entrypoints fail eagerly', async (t: TestContext) => {
+  const root = testLifecycle(t).tempDir('m62a-apply-lazy-')
+  const home = join(root, 'dsh-home')
+  const profileDir = join(root, 'profiles', 'pi-tui')
+  const missingAnchor = join(root, 'missing-dsh', 'package.json')
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+
+  const scope = ensureInstalledProfileScopeDirectory(inspectProfileScope({ dshHome: home, profileDir }))
+  writeFileSync(join(scope.dir, 'host.log'), 'host booted cleanly\n', { mode: 0o600 })
+
+  const profileContext = {
+    name: 'pi-tui',
+    dir: profileDir,
+    home,
+    installAnchor: missingAnchor,
+    cwd: root,
+  }
+  const disposers: Array<() => unknown> = []
+  let exitCode: number | undefined
+  let exited!: () => void
+  const done = new Promise<void>(resolve => { exited = resolve })
+
+  const fakeCtx = (startup: unknown, appExit: (code: number) => void) => ({
+    get(key: string): unknown {
+      if (key === 'tuiDaemonStartup') return startup
+      if (key === 'appExit') return appExit
+      if (key === 'profileContext') return profileContext
+      return undefined
+    },
+    effect(fn: () => () => unknown): void {
+      disposers.push(fn())
+    },
+  })
+
+  const stdoutChunks: string[] = []
+  const stderrChunks: string[] = []
+  const realStdoutWrite = process.stdout.write.bind(process.stdout)
+  const realStderrWrite = process.stderr.write.bind(process.stderr)
+  process.stdout.write = ((chunk: unknown): boolean => {
+    stdoutChunks.push(String(chunk))
+    return true
+  }) as typeof process.stdout.write
+  process.stderr.write = ((chunk: unknown): boolean => {
+    stderrChunks.push(String(chunk))
+    return true
+  }) as typeof process.stderr.write
+
+  try {
+    apply(fakeCtx({ kind: 'control', control: { verb: 'logs' } }, code => {
+      exitCode = code
+      exited()
+    }) as never)
+    await done
+    for (const dispose of disposers) await dispose()
+  } finally {
+    process.stdout.write = realStdoutWrite
+    process.stderr.write = realStderrWrite
+  }
+
+  assert.equal(exitCode, 0, 'daemon logs must succeed even when profile packageRoot and installAnchor are unreadable')
+  assert.match(stdoutChunks.join(''), /host booted cleanly/u)
+  assert.match(stderrChunks.join(''), /best-effort sanitized/u)
+
+  for (const sibling of [
+    { kind: 'web-control', control: { verb: 'status' } },
+    { kind: 'acp-control', control: { verb: 'status' } },
+    { kind: 'acp-stdio' },
+  ] as const) {
+    assert.throws(
+      () => apply(fakeCtx(sibling, () => {}) as never),
+      /package\.json|ENOENT|does not resolve/iu,
+      `${sibling.kind} must keep eager profile packageRoot/dshVersion validation`,
+    )
   }
 })

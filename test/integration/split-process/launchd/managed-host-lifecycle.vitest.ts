@@ -238,8 +238,9 @@ test(TEST_TITLE, async () => {
     const recoveredBirth = kernelBirth(recoveredPid)
     await waitForManagedAuthentication(scene, 'the recovered launchd Host', recoveredPid)
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      host: 'unknown',
       manager: 'unmanaged',
+      compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
     }, 'the active managed uninstall')

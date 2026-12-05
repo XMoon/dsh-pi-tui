@@ -239,7 +239,14 @@ test('controls an independent Host through the installed daemon CLI without a se
     const uninstall = await scene.runIndependentDaemon('uninstall')
     expect(uninstall.exit).toEqual({ code: 0, signal: null })
     assertNoManagementEntryPendingWarnings(uninstall, 'uninstall')
-    expect(statusFields(uninstall.stdout)).toMatchObject({ unit: 'none' })
+    expect(statusFields(uninstall.stdout)).toMatchObject({
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
+      unit: 'none',
+      'unit-state': 'not-found',
+    })
+    expect(statusFields(uninstall.stdout).pid).toBeUndefined()
     expect(uninstall.scope.service, 'uninstall created a service definition').toBe('absent')
     const afterUninstallStatus = await scene.runIndependentDaemon('status')
     expect(afterUninstallStatus.exit).toEqual({ code: 0, signal: null })
