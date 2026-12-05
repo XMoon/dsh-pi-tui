@@ -15,7 +15,7 @@ import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
-import { SessionArchiveActionOwner } from '../../src/app/command/session-archive-action.ts'
+import { SessionArchiveActionOwner, type SessionRenameActionOutcome } from '../../src/app/command/session-archive-action.ts'
 import { RemoteSelectedSessionTitle } from '../../src/runtime/remote/selected-session-title-remote.ts'
 import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import type {
@@ -308,21 +308,35 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     })()
   }
   // Every official `session/rename` unary call passes through the genuine
-  // Host; this recorder only counts it (the dispatch proof) and, when armed,
-  // drops the REAL correlated response AFTER the Host committed the write.
+  // Host. The dispatch is recorded AT ENTRY (before the call is forwarded), so
+  // the counter measures actual dispatch starts — a pending dispatched call
+  // cannot escape a zero-dispatch observation. When armed, the REAL correlated
+  // response is dropped only AFTER the Host committed the write.
   const renameCalls: string[] = []
+  const renameDispatchCounts: number[] = []
+  let clientSessionsAtDispatch: (() => Map<string, { readonly referenceCount: number }>) | undefined
   let dropRenameResponseFor: string | undefined
   let renameResponseDropped = false
   carrier.fetch = async (input, init) => {
     const url = input instanceof Request ? input.url : String(input)
+    const renameRequest = url.endsWith('api/session/rename')
+      ? (() => {
+        const body = init?.body
+        return typeof body === 'string'
+          ? String((JSON.parse(body) as { readonly payload?: { readonly args?: { readonly request?: { readonly sessionId?: unknown } } } })
+            .payload?.args?.request?.sessionId)
+          : ''
+      })()
+      : undefined
+    if (renameRequest !== undefined) {
+      renameCalls.push(renameRequest)
+      // The reference count observed AT the dispatch cut (after the selected
+      // operation's own retain, before its release).
+      renameDispatchCounts.push(clientSessionsAtDispatch?.().get(String(renameRequest))?.referenceCount ?? -1)
+    }
     const response = await originalFetch(input, init)
-    if (!url.endsWith('api/session/rename')) return response
-    const body = init?.body
-    const sessionId = typeof body === 'string'
-      ? String((JSON.parse(body) as { readonly payload?: { readonly args?: { readonly request?: { readonly sessionId?: unknown } } } })
-        .payload?.args?.request?.sessionId)
-      : ''
-    renameCalls.push(sessionId)
+    if (renameRequest === undefined) return response
+    const sessionId = renameRequest
     if (dropRenameResponseFor !== undefined && sessionId === dropRenameResponseFor) {
       dropRenameResponseFor = undefined
       renameResponseDropped = true
@@ -336,6 +350,13 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     carrier.fetch = originalFetch
   })
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  clientSessionsAtDispatch = () => {
+    const counts = new Map<string, { readonly referenceCount: number }>()
+    for (const id of client.sessions.list.getSnapshot().ids) {
+      counts.set(String(id), { referenceCount: client.sessions.retainInfo(id).getSnapshot().referenceCount })
+    }
+    return counts
+  }
   const allocation = createSessionAllocationClient({
     remote: client.remote.piTuiSessionAllocation,
     generation: client.connection.generation,
@@ -661,30 +682,73 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     coldTitles.filter(event => event.type === 'session/title').length,
     'a pre-dispatch ready-window stale appends no title event')
 
-  // A fresh admission after the stale must still write through the same
-  // production read owner -> action owner -> official sink.
+  // The fresh success after the stale is ALSO the already-bound, non-current B
+  // positive: one INDEPENDENT official reference binds B in THIS operating
+  // Client (n=1). The selected operation must then reuse that exact binding
+  // through its own reference (n=2 at dispatch), release only its own (n=1),
+  // leave the same exact binding in place, and append exactly one title.
+  const independentBoundRef = client.sessions.retain(coldId, { source: 'controllerOperation' })
+  t.after(() => independentBoundRef.release())
+  const independentBinding = await independentBoundRef.ready
+  await waitFor('the independent reference opens the B history', () =>
+    independentBinding.session.getSnapshot().openState === 'open')
+  assert.equal(client.sessions.binding(coldId), independentBinding, 'B is bound in the operating Client')
+  assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 1, 'exactly the independent reference holds B')
+  const originalRetainForBound = client.sessions.retain
+  const boundReleases: string[] = []
+  client.sessions.retain = function (this: unknown, ...args: Parameters<typeof originalRetainForBound>) {
+    const reference = originalRetainForBound.apply(this, args)
+    const originalRelease = reference.release
+    reference.release = function (this: unknown) {
+      boundReleases.push(String(reference.sessionId))
+      return originalRelease.call(reference)
+    }
+    return reference
+  } as typeof client.sessions.retain
+  const boundTitleCountBefore = afterReadyStaleEvents.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length
+  const renamesBeforeBound = renameCalls.length
   owner.open()
-  await waitFor('the reopened panel lists the cold target', () =>
-    presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
-  await selectExact(coldId)
-  const freshReadyAdmission = presentation.requests.at(-1)!.onRenameAdmission!(
-    { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
-  )
-  assert.equal(freshReadyAdmission.kind, 'editable', JSON.stringify(freshReadyAdmission))
-  if (freshReadyAdmission.kind !== 'editable') assert.fail('fresh ready admission')
-  const freshReadyOutcome = await presentation.requests.at(-1)!.onRenameSession!(
-    freshReadyAdmission.intent, 'ready window recovered',
-  )
-  assert.deepEqual(freshReadyOutcome, { kind: 'renamed', title: 'ready window recovered', notice: 'Session renamed' })
-  const freshCold = host.ctx.sessions.get(coldId)
-  assert.ok(freshCold, 'the cold Session remains persisted after the fresh write')
-  await host.ctx.sessions.flush(freshCold)
-  const afterFresh = await persistence.open(coldId as never, 'read')
-  let afterFreshEvents: readonly { type: string; data?: unknown }[] = []
-  try { afterFreshEvents = (await afterFresh.read()).events } finally { await afterFresh.close() }
-  assert.equal(afterFreshEvents.filter(event => event.type === 'session/title').length,
-    coldTitles.filter(event => event.type === 'session/title').length + 1,
-    'a fresh admitted intent appends exactly one durable title')
+  let boundOutcome: SessionRenameActionOutcome | undefined
+  const onRenameSessionOf = (request: SessionBrowserPanelRequest): NonNullable<SessionBrowserPanelRequest['onRenameSession']> => {
+    assert.ok(request.onRenameSession, 'the reopened request carries the selected rename owner')
+    return request.onRenameSession
+  }
+  try {
+    await waitFor('the reopened panel lists the bound B', () =>
+      presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
+    await selectExact(coldId)
+    const boundAdmission = presentation.requests.at(-1)!.onRenameAdmission!(
+      { sessionId: String(coldId), viewRevision: workspaceArchive.revision(), formatStatus: 'current' },
+    )
+    assert.equal(boundAdmission.kind, 'editable', JSON.stringify(boundAdmission))
+    if (boundAdmission.kind !== 'editable') assert.fail('bound non-current B admission')
+    boundOutcome = await onRenameSessionOf(presentation.requests.at(-1)!)(boundAdmission.intent, 'bound title reused')
+  } finally {
+    client.sessions.retain = originalRetainForBound
+  }
+  assert.deepEqual(boundOutcome, { kind: 'renamed', title: 'bound title reused', notice: 'Session renamed' })
+  assert.equal(renameCalls.length, renamesBeforeBound + 1, 'the bound B write dispatched exactly one official rename')
+  assert.equal(renameDispatchCounts.at(-1), 2,
+    'AT the dispatch cut B is held by the independent reference AND the operation reference (n+1 = 2)')
+  assert.equal(client.sessions.binding(coldId), independentBinding,
+    'the SAME exact B binding remains after the operation (not replaced, not re-opened)')
+  assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 1,
+    'the operation released only its own reference; the independent one still holds B')
+  assert.deepEqual(boundReleases, [String(coldId)],
+    'exactly one release belonged to the selected operation')
+  const boundCold = host.ctx.sessions.get(coldId)
+  assert.ok(boundCold, 'B remains live in the Host after the bound write')
+  await host.ctx.sessions.flush(boundCold)
+  const afterBound = await persistence.open(coldId as never, 'read')
+  let afterBoundEvents: readonly { type: string; data?: unknown }[] = []
+  try { afterBoundEvents = (await afterBound.read()).events } finally { await afterBound.close() }
+  const boundUserTitles = afterBoundEvents.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+  assert.equal(boundUserTitles.length, boundTitleCountBefore + 1,
+    'the bound non-current write appended exactly one durable user title')
+  assert.equal((boundUserTitles.at(-1)?.data as { title?: string } | undefined)?.title, 'bound title reused',
+    'the durable value is the official normalized title')
 })
 
 /** A hold-aware scripted LLM: one real text turn, but the stream waits on an
@@ -767,14 +831,17 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   await cold.close()
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
-  t.after(async () => {
-    await client.dispose()
-    await hostRuntime.dispose()
-    await host.dispose()
-  })
   const allocation = createSessionAllocationClient({
     remote: client.remote.piTuiSessionAllocation,
     generation: client.connection.generation,
+  })
+  // The allocation owner holds a generation subscription and a diagnostic/sync
+  // lifetime: dispose it BEFORE the Client it observes (the adjacent case's order).
+  t.after(async () => {
+    await allocation.dispose()
+    await client.dispose()
+    await hostRuntime.dispose()
+    await host.dispose()
   })
   await host.ctx.plugin(SessionTitleService as never, {
     fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80,
@@ -821,6 +888,8 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   await waitFor('the queued input is spliced into the real next-turn inbox', () => queuedOccurrence() !== undefined)
   const queuedBefore = queuedOccurrence()!
   assert.equal(queuedBefore.target, 'next-turn')
+  // The Host event cut of A's live Session log (an in-memory Host fact; this
+  // case does not claim independently flushed A persistence).
   const eventCutBefore = sessionEvents().length
   // The current A reference count BEFORE the B write (the lifecycle's own
   // retained current plus the main-view reference); the B write must not
@@ -911,7 +980,7 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   assert.equal(llm.calls, 1, 'the B title write dispatched no model work')
   assert.deepEqual(queuedOccurrence(), queuedBefore, 'the queued A occurrence keeps its exact target and rpcId')
   const afterWrite = sessionEvents()
-  assert.equal(afterWrite.length, eventCutBefore, 'the A durable event cut is unchanged by the B write')
+  assert.equal(afterWrite.length, eventCutBefore, 'the A Host event cut is unchanged by the B write')
   assert.equal(afterWrite.filter(event => event.type === 'session/title').length, titlesBefore,
     'A\'s own title events are untouched')
   assert.equal(host.ctx.agents.get(currentSessionId)?.status, 'running')

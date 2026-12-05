@@ -693,10 +693,11 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     // The positive control: ordinary Open performs exactly one resume of B and
     // zero create, and B becomes the committed current subject.
     const resumesOfB = (): number => acquisitions.filter(call => call.verb === 'resume' && call.sessionId === b).length
-    await waitFor('ordinary explicit Open resumes B exactly once and commits it current', () =>
+    await waitFor('ordinary explicit Open resumes B exactly once and retires the Browser', () =>
       resumesOfB() === 1 && pickerNode(fixture.pane, BROWSER) === undefined)
-    await waitFor('the committed current surface shows B', () =>
-      fixture.pane.output.text().includes(b.slice(0, 8)))
+    // The currentness oracle is the REOPENED Browser's own current marker, not a
+    // selected row or an output substring. The existing later step reopens the
+    // Browser anyway; observe the marker there instead of opening a second one.
     assert.equal(acquisitions.length, 1, 'the whole segment performed exactly one acquisition')
     assert.equal(resumesOfB(), 1, 'ordinary explicit Open resumed B exactly once')
     assert.equal(acquisitions.filter(call => call.verb === 'create').length, 0, 'ordinary explicit Open created nothing')
@@ -705,6 +706,10 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     // The current positive uses the same ordinary B and the real current writer.
     await submitCommand(fixture.pane, '/sessions')
     await waitFor('the current B Browser opens', () => pickerNode(fixture.pane, BROWSER) !== undefined)
+    await waitFor('the reopened Browser paints B as its own current row', () => {
+      const current = props(fixture.pane).current
+      return Array.isArray(current) && current.includes(`session:${b}`)
+    })
     sendSelect(fixture.pane, `session:${b}`, pickerNode(fixture.pane, BROWSER)!.id)
     await waitFor('the current B row is selected', () => props(fixture.pane).selected === `session:${b}`)
     await waitFor('the current B exact Inspector is painted', () => {
@@ -844,12 +849,16 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
     sendPickerAction(fixture.pane, 'select', BROWSER)
     await waitFor('the production Rename editor opens', () => String(props(fixture.pane).title) === 'Rename session')
     assert.equal(props(fixture.pane).query, 'Production seed')
-    // Cancel the edit: nothing is written and the main draft is untouched.
+    // Cancel the edit: nothing is written and the main draft is untouched. The
+    // baseline is captured BEFORE the Cancel so a Cancel write would be detected.
+    const titlesBeforeCancel = (await readCurrentEvents()).filter(isUserTitle).length
     fixture.pane.key('\x1b')
     await waitFor('Cancel returns to the Actions page without an editor', () =>
       String(props(fixture.pane).title) !== 'Rename session' && props(fixture.pane).selected === 'action:rename')
     assert.equal(composerText(fixture.pane), draft, 'Rename Cancel leaves the main composer draft byte-exact')
-    const titlesBeforeCancel = ((await readCurrentEvents())).filter(isUserTitle).length
+    await sessions.flush(agents.get(currentId)!.session)
+    assert.equal((await readCurrentEvents()).filter(isUserTitle).length, titlesBeforeCancel,
+      'a settled Rename Cancel writes no title')
     // Re-enter and perform the real Save; the typed edit buffer is NOT the draft.
     sendPickerAction(fixture.pane, 'select', BROWSER)
     await waitFor('the production Rename editor reopens', () => String(props(fixture.pane).title) === 'Rename session')
