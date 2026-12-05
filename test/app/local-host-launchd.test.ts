@@ -18,7 +18,7 @@ import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import {
-  assertLaunchdProfileAnchors,
+  assertLaunchdProfileBinding,
   buildLaunchdLabel,
   inspectLaunchdService,
   inspectOwnedLaunchdUnit,
@@ -36,6 +36,7 @@ import {
   type LaunchctlRunner,
   type LaunchdAdapterDeps,
   type LaunchdLoadedService,
+  type LaunchdStopCapture,
   type LaunchdUnitFacts,
   type OwnedLaunchdUnit,
 } from '../../src/app/remote-process/local-host-launchd.ts'
@@ -47,6 +48,23 @@ const DSH_VERSION = '0.2.2-rc.3'
 
 function exited(code: number, stdout = '', stderr = ''): LaunchctlResult {
   return { kind: 'exited', code, stdout, stderr }
+}
+
+function captureExpectedPid(
+  expectedPid?: number,
+  onWait?: () => Promise<void>,
+): LaunchdStopCapture {
+  return final => {
+    if (expectedPid !== undefined && final.kind === 'loaded' && final.service.pid !== expectedPid) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: loaded job PID does not match expected PID')
+    }
+    if (expectedPid === undefined && final.kind === 'loaded' && (final.service.pid !== undefined || final.service.state !== 'not running')) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: loaded job became active without an expected PID')
+    }
+    return async () => {
+      if (onWait !== undefined) await onWait()
+    }
+  }
 }
 
 interface Fixture {
@@ -384,10 +402,19 @@ test('service matching requires the same loaded source and core profile anchors,
     ...service,
     environment: { ...service.environment, OSLogRateLimit: '64', XPC_SERVICE_NAME: unit.label, EXTRA: 'x' },
   }), true, 'launchd-injected and extra environment keys do not break the anchor match')
+  assert.equal(launchdServiceMatches(fx.facts, unit, {
+    ...service,
+    environment: { ...service.environment, SPLIT_PROCESS_DSH_ANCHOR: '/other' },
+  }), true, 'an older or custom SPLIT_PROCESS_DSH_ANCHOR does not revoke LaunchAgent ownership')
+  const envWithoutAnchor = { ...service.environment }
+  delete envWithoutAnchor.SPLIT_PROCESS_DSH_ANCHOR
+  assert.equal(launchdServiceMatches(fx.facts, unit, {
+    ...service,
+    environment: envWithoutAnchor,
+  }), true, 'a custom plist without SPLIT_PROCESS_DSH_ANCHOR remains owned by profile binding')
   const mismatches: Array<[string, LaunchdLoadedService]> = [
     ['source path', { ...service, path: `${service.path}.other` }],
     ['DSH_HOME anchor', { ...service, environment: { ...service.environment, DSH_HOME: '/other' } }],
-    ['DSH anchor', { ...service, environment: { ...service.environment, SPLIT_PROCESS_DSH_ANCHOR: '/other' } }],
     ['profile anchor', { ...service, environment: { ...service.environment, SPLIT_PROCESS_PROFILE: 'other' } }],
   ]
   for (const [label, value] of mismatches) {
@@ -858,11 +885,11 @@ test('start executes a user-customized ProgramArguments/cwd/log sinks through la
   assert.equal(readFileSync(installed.filePath, 'utf8'), changed, 'the user plist bytes are preserved')
 })
 
-test('the profile-anchor reader keeps harmless edits and rejects only wrong identity anchors', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+test('the profile-binding reader keeps harmless edits and rejects only wrong identity bindings', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
   const fx = fixture(t)
   const canonical = renderLaunchdPlist({ ...fx.facts, hostEntryPath: namedEntryOf(fx) })
-  assert.doesNotThrow(() => assertLaunchdProfileAnchors(fx.facts, `${canonical}\n<!-- comment -->\n`))
-  assert.doesNotThrow(() => assertLaunchdProfileAnchors(
+  assert.doesNotThrow(() => assertLaunchdProfileBinding(fx.facts, `${canonical}\n<!-- comment -->\n`))
+  assert.doesNotThrow(() => assertLaunchdProfileBinding(
     fx.facts,
     canonical
       .replace('<key>RunAtLoad</key>\n  <false/>', '<key>RunAtLoad</key>\n  <true/>')
@@ -870,22 +897,23 @@ test('the profile-anchor reader keeps harmless edits and rejects only wrong iden
       .replace(namedEntryOf(fx), '/usr/local/bin/my-wrapper')
       .replace('\n  </dict>\n</plist>', '\n  <key>WatchPaths</key>\n  <array><string>/tmp</string></array>\n  <key>ThrottleInterval</key>\n  <integer>10</integer>\n</dict>\n</plist>'),
   ), 'user-owned launchd directives are never identity requirements')
+  assert.doesNotThrow(() => assertLaunchdProfileBinding(
+    fx.facts,
+    canonical.replace('<key>SPLIT_PROCESS_DSH_ANCHOR</key>\n    <string>', '<key>SPLIT_PROCESS_DSH_ANCHOR</key>\n    <string>/other'),
+  ), 'startup DSH anchor differences must not break service binding')
+  assert.doesNotThrow(() => assertLaunchdProfileBinding(
+    fx.facts,
+    canonical.replace(new RegExp(`    <key>SPLIT_PROCESS_DSH_ANCHOR<\\/key>\\n    <string>[^<]*<\\/string>\\n`, 'u'), ''),
+  ), 'a user plist omitting SPLIT_PROCESS_DSH_ANCHOR remains bound to its profile')
   assert.throws(
-    () => assertLaunchdProfileAnchors(
+    () => assertLaunchdProfileBinding(
       fx.facts,
       canonical.replace('<key>DSH_HOME</key>\n    <string>', '<key>DSH_HOME</key>\n    <string>/other'),
     ),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.throws(
-    () => assertLaunchdProfileAnchors(
-      fx.facts,
-      canonical.replace('<key>SPLIT_PROCESS_DSH_ANCHOR</key>\n    <string>', '<key>SPLIT_PROCESS_DSH_ANCHOR</key>\n    <string>/other'),
-    ),
-    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
-  )
-  assert.throws(
-    () => assertLaunchdProfileAnchors(
+    () => assertLaunchdProfileBinding(
       fx.facts,
       canonical.replace('<key>SPLIT_PROCESS_PROFILE</key>\n    <string>pi-tui', '<key>SPLIT_PROCESS_PROFILE</key>\n    <string>other'),
     ),
@@ -921,15 +949,26 @@ test('stop boots out only a matched job, verifies removal and never signals twic
   launchctl.job.pid = 4242
   const unit = ownedUnitOf(fx, deps)
   launchctl.calls.length = 0
-  const result = await stopLaunchdService(fx.facts, unit, { ...deps, sleep: async () => {}, now: () => 0 }, 4242)
+  const events: string[] = []
+  const trackedLaunchctl: LaunchctlRunner = async args => {
+    events.push(`launchctl:${args[0]}`)
+    return await launchctl.run(args)
+  }
+  const result = await stopLaunchdService(
+    fx.facts,
+    unit,
+    { ...deps, launchctl: trackedLaunchctl, sleep: async () => {}, now: () => 0 },
+    captureExpectedPid(4242, async () => { events.push('wait-terminal') }),
+  )
   assert.equal(result.stopped, true)
   assert.deepEqual(launchctl.calls, [
     ['print', `gui/${String(UID)}/${unit.label}`],
     ['bootout', `gui/${String(UID)}/${unit.label}`],
     ['print', `gui/${String(UID)}/${unit.label}`],
   ])
+  assert.deepEqual(events, ['launchctl:print', 'launchctl:bootout', 'launchctl:print', 'wait-terminal'])
   launchctl.calls.length = 0
-  const second = await stopLaunchdService(fx.facts, unit, deps)
+  const second = await stopLaunchdService(fx.facts, unit, deps, captureExpectedPid())
   assert.equal(second.stopped, false)
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'an already removed job is an idempotent no-op')
 })
@@ -963,13 +1002,13 @@ test('stop refuses a loaded job whose real PID changed before bootout', { skip: 
   const unit = ownedUnitOf(fx, deps)
   launchctl.calls.length = 0
   await assert.rejects(
-    stopLaunchdService(fx.facts, unit, { ...deps, sleep: async () => {}, now: () => 0 }, 5151),
+    stopLaunchdService(fx.facts, unit, { ...deps, sleep: async () => {}, now: () => 0 }, captureExpectedPid(5151)),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'a changed real PID is never booted out')
 })
 
-test('stop refuses an idle job that becomes running before inspection without an expected PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('ordinary idle reload refuses a job that becomes running during reload without an explicit capture', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -978,22 +1017,27 @@ test('stop refuses an idle job that becomes running before inspection without an
   base.job.state = 'not running'
   delete base.job.pid
   const unit = ownedUnitOf(fx, deps)
+  let prints = 0
   const launchctl: LaunchctlRunner = async args => {
     if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      base.job.state = 'running'
-      base.job.pid = 5151
+      prints += 1
+      if (prints === 2) {
+        base.job.state = 'running'
+        base.job.pid = 5151
+      }
     }
     return await base.run(args)
   }
   base.calls.length = 0
   await assert.rejects(
-    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
+    startLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-running job without an authenticated PID is never booted out')
+  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'ordinary idle reload must never boot out a running job')
+  assert.equal(base.calls.some(args => args[0] === 'kickstart'), false, 'a refused idle reload must never kickstart')
 })
 
-test('stop refuses an idle job that becomes spawn scheduled before inspection without an expected PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('ordinary idle reload refuses a job that enters spawn scheduled during reload without an explicit capture', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1002,19 +1046,24 @@ test('stop refuses an idle job that becomes spawn scheduled before inspection wi
   base.job.state = 'not running'
   delete base.job.pid
   const unit = ownedUnitOf(fx, deps)
+  let prints = 0
   const launchctl: LaunchctlRunner = async args => {
     if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${unit.label}`) {
-      base.job.state = 'spawn scheduled'
-      delete base.job.pid
+      prints += 1
+      if (prints === 2) {
+        base.job.state = 'spawn scheduled'
+        delete base.job.pid
+      }
     }
     return await base.run(args)
   }
   base.calls.length = 0
   await assert.rejects(
-    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
+    startLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 })),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-starting job without an authenticated PID is never booted out')
+  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'ordinary idle reload must never boot out a starting job')
+  assert.equal(base.calls.some(args => args[0] === 'kickstart'), false, 'a refused idle reload must never kickstart')
 })
 
 test('stop re-proves the plist identity after the async inspection and before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
@@ -1038,13 +1087,13 @@ test('stop re-proves the plist identity after the async inspection and before bo
   }
   base.calls.length = 0
   await assert.rejects(
-    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), 4242),
+    stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a plist changed after inspection is never booted out')
 })
 
-test('uninstall removes only the verified plist and leaves the private logs', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('uninstall awaits capture terminal proof before unlinking plist and keeps plist on terminal failure', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1057,11 +1106,40 @@ test('uninstall removes only the verified plist and leaves the private logs', { 
   writeFileSync(logs.stderr, 'stderr retained\n', { mode: 0o600 })
   const unit = ownedUnitOf(fx, deps)
   launchctl.calls.length = 0
-  await uninstallLaunchdUnit(fx.facts, unit, { ...deps, sleep: async () => {}, now: () => 0 }, 4242)
+  let filePresentAtWaitStart = false
+  const outcome = await uninstallLaunchdUnit(
+    fx.facts,
+    unit,
+    { ...deps, sleep: async () => {}, now: () => 0 },
+    captureExpectedPid(4242, async () => {
+      filePresentAtWaitStart = existsSync(installed.filePath)
+    }),
+  )
+  assert.equal(outcome.stopped, true)
+  assert.equal(filePresentAtWaitStart, true, 'plist must still exist until terminal proof finishes')
   assert.equal(existsSync(installed.filePath), false)
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), true)
   assert.equal(readFileSync(logs.stdout, 'utf8'), 'stdout retained\n')
   assert.equal(readFileSync(logs.stderr, 'utf8'), 'stderr retained\n')
+
+  // Terminal proof failure must keep the plist rather than unlinking an unconfirmed job.
+  const installed2 = await installLaunchdUnit(fx.facts, deps)
+  launchctl.job.loaded = true
+  launchctl.job.state = 'running'
+  launchctl.job.pid = 5252
+  const unit2 = ownedUnitOf(fx, deps)
+  await assert.rejects(
+    uninstallLaunchdUnit(
+      fx.facts,
+      unit2,
+      { ...deps, sleep: async () => {}, now: () => 0 },
+      captureExpectedPid(5252, async () => {
+        throw new LocalScopeError('HOST_STOP_TIMEOUT', 'the old Host process did not exit within the bounded window')
+      }),
+    ),
+    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_STOP_TIMEOUT',
+  )
+  assert.equal(existsSync(installed2.filePath), true, 'terminal verification failure must preserve the plist')
 })
 
 test('uninstall refuses a plist whose captured identity changed and keeps the file', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
@@ -1099,7 +1177,7 @@ test('uninstall re-proves the plist identity after inspection and before any boo
   }
   base.calls.length = 0
   await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), 4242),
+    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a changed plist is never booted out first')
@@ -1125,7 +1203,7 @@ test('uninstall refuses an idle job that becomes running with another PID before
   }
   base.calls.length = 0
   await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), 4242),
+    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a job that became running with another PID is never booted out')
@@ -1150,7 +1228,7 @@ test('uninstall refuses an idle job that enters spawn scheduled without a PID be
   }
   base.calls.length = 0
   await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), 4242),
+    uninstallLaunchdUnit(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), captureExpectedPid(4242)),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a transitional job without a verifiable PID is never booted out')
@@ -1185,6 +1263,30 @@ test('a public managed start uses the installed LaunchAgent instead of the detac
     ['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`],
   ])
   assert.equal(existsSync(join(fx.scope.dir, 'host.log')), false, 'the managed public start must never spawn the detached Host fallback')
+})
+
+test('a public managed start with requiredNativeTarget refuses a removed LaunchAgent plist without detached fallback', { skip: process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false }, async t => {
+  const fx = fixture(t)
+  const launchctl = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: launchctl.run })
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  const unit = ownedUnitOf(fx, deps)
+  unlinkSync(installed.filePath)
+  await assert.rejects(
+    () => startManagedHostCandidate(
+      {
+        scope: fx.scope,
+        hostEntryPath: join(fx.packageRoot, 'dist', 'local-host.mjs'),
+        dshAnchor: realpathSync(fx.anchor),
+        profile: 'pi-tui',
+        hostStartPolicy: 'public',
+        requiredNativeTarget: { kind: 'launchd', unit, facts: fx.facts },
+      },
+      { launchd: deps },
+    ),
+    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
+  )
+  assert.equal(existsSync(join(fx.scope.dir, 'host.log')), false, 'removed LaunchAgent requiredNativeTarget must never fall back to detached spawn')
 })
 
 test('the public managed start reloads an edited idle LaunchAgent before starting', { skip: process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false }, async t => {
@@ -1248,7 +1350,12 @@ async function cleanupNativeLaunchdTest(
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'native test cleanup: the job is starting without a PID; preserving it')
     }
   }
-  await uninstallLaunchdUnit(facts, unit, deps, observed.kind === 'loaded' ? observed.service.pid : expectedPid)
+  await uninstallLaunchdUnit(
+    facts,
+    unit,
+    deps,
+    captureExpectedPid(observed.kind === 'loaded' ? observed.service.pid : expectedPid),
+  )
 }
 
 // ── native launchd (macOS only) ────────────────────────────────────────────
@@ -1382,7 +1489,7 @@ test('native launchd bootstrap/kickstart/bootout runs the real foreground entry'
   const logs = launchdLogPaths(facts.scopeDir)
   assert.equal(statSync(logs.stdout).mode & 0o777, 0o600)
   assert.equal(statSync(logs.stderr).mode & 0o777, 0o600)
-  await stopLaunchdService(facts, unit, deps, pid)
+  await stopLaunchdService(facts, unit, deps, captureExpectedPid(pid))
   const goneDeadline = Date.now() + 10_000
   while (Date.now() < goneDeadline) {
     try { process.kill(pid as number, 0) } catch { break }
@@ -1390,6 +1497,6 @@ test('native launchd bootstrap/kickstart/bootout runs the real foreground entry'
   }
   assert.throws(() => process.kill(pid as number, 0), 'the booted-out child process must really exit')
   assert.equal((await inspectLaunchdService(unit, deps)).kind, 'not-loaded')
-  await uninstallLaunchdUnit(facts, unit, deps, pid)
+  await uninstallLaunchdUnit(facts, unit, deps, captureExpectedPid(pid))
   assert.equal(existsSync(installed.filePath), false)
 })

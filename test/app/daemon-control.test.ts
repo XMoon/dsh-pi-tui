@@ -72,6 +72,21 @@ function exited(code: number, stdout = '', stderr = ''): SystemctlResult {
   return { kind: 'exited', code, stdout, stderr }
 }
 
+function linuxKernel(pid: number, startTicks = '12345', state = 'S'): KernelObservation {
+  return {
+    kind: 'alive',
+    identity: {
+      platform: 'linux',
+      pid,
+      startTicks,
+      ppid: 1,
+      pgid: pid,
+      sid: pid,
+      state,
+    },
+  }
+}
+
 interface Fixture {
   readonly profile: DaemonControlProfile
   readonly scope: LocalScope
@@ -956,11 +971,204 @@ test('a unit file the manager has not loaded cannot claim a healthy live Host', 
   assert.equal(existsSync(unit.path), true, 'the unowned-by-manager file must stay untouched')
 })
 
+test('explicit stop, restart and uninstall manage a deactivating or reloading unit without making status healthy', { skip: process.platform !== 'linux' }, async t => {
+  for (const activeState of ['deactivating', 'reloading'] as const) {
+    await t.test(`${activeState} stop`, async t => {
+      const fx = fixture(t)
+      const unit = writeOwnedUnit(fx)
+      const systemctl = unitSystemctl(unit.path, { activeState, mainPid: 4242 })
+      let stopped = false
+      const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+        systemctl: async args => {
+          const outcome = await systemctl.run(args)
+          if (args.includes('stop')) stopped = true
+          return outcome
+        },
+        readKernel: pid => (stopped ? { kind: 'gone' } : linuxKernel(pid)),
+        sleep: async () => {},
+        now: () => 0,
+      }))
+      assertCode(result, 0)
+      assert.match(result.stdout, /^host=stopped$/mu)
+      assert.equal(systemctl.calls.some(args => args.includes('stop')), true)
+    })
+
+    await t.test(`${activeState} restart proves old kernel terminal before ensureHost`, async t => {
+      const fx = fixture(t)
+      const unit = writeOwnedUnit(fx)
+      const newRecord = recordOf(fx.scope, { instanceId: '66666666-6666-4666-8666-666666666666', hostPid: 6666 })
+      const systemctl = unitSystemctl(unit.path, { activeState, mainPid: 4242, startPid: newRecord.hostPid })
+      let stopped = false
+      let oldTerminal = false
+      let ensured = 0
+      const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+        systemctl: async args => {
+          const outcome = await systemctl.run(args)
+          if (args.includes('stop')) {
+            stopped = true
+            oldTerminal = true
+          }
+          return outcome
+        },
+        readRecord: () => (ensured > 0 ? newRecord : undefined),
+        inspectProcess: recordValue => (recordValue.instanceId === newRecord.instanceId && ensured > 0 ? 'alive' : 'dead'),
+        authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+        readKernel: pid => {
+          if (pid === 4242) return oldTerminal ? { kind: 'gone' } : linuxKernel(4242)
+          return linuxKernel(pid)
+        },
+        ensureHost: async options => {
+          assert.equal(stopped, true)
+          assert.equal(oldTerminal, true)
+          assert.equal(options.requiredNativeTarget?.kind, 'systemd')
+          ensured += 1
+          await systemctl.run(['--user', '--no-pager', 'start', fx.unitName])
+          return { record: newRecord, cookie: 'c', identity: newRecord }
+        },
+        sleep: async () => {},
+        now: () => 0,
+      }))
+      assertCode(result, 0)
+      assert.equal(ensured, 1)
+      assert.match(result.stdout, /^previous=none$/mu)
+      assert.match(result.stdout, /^instance=66666666$/mu)
+      assert.match(result.stdout, /^manager=systemd$/mu)
+    })
+
+    await t.test(`${activeState} uninstall awaits terminal before removing unit`, async t => {
+      const fx = fixture(t)
+      const unit = writeOwnedUnit(fx)
+      const systemctl = unitSystemctl(unit.path, { activeState, mainPid: 4242 })
+      let stopped = false
+      let fileExistedWhenKernelSettled = false
+      const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, {
+        systemctl: async args => {
+          const outcome = await systemctl.run(args)
+          if (args.includes('stop')) stopped = true
+          return outcome
+        },
+        readKernel: pid => {
+          if (stopped) {
+            fileExistedWhenKernelSettled ||= existsSync(unit.path)
+            return { kind: 'gone' }
+          }
+          return linuxKernel(pid)
+        },
+        sleep: async () => {},
+        now: () => 0,
+      }))
+      assertCode(result, 0)
+      assert.equal(fileExistedWhenKernelSettled, true, 'unit file must stay on disk until kernel terminal check completes')
+      assert.equal(existsSync(unit.path), false)
+    })
+  }
+})
+
+test('linux no-record native capture refuses changed PID/birth or unknown kernel and accepts final PID0->PID transition and zombie terminal', { skip: process.platform !== 'linux' }, async t => {
+  await t.test('refuses changed final MainPID with zero systemctl stop', async t => {
+    const fx = fixture(t)
+    const unit = writeOwnedUnit(fx)
+    const base = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
+    let shows = 0
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+      systemctl: async args => {
+        if (args.includes('show')) {
+          shows += 1
+          if (shows >= 2) {
+            return exited(0, `LoadState=loaded\nActiveState=active\nFragmentPath=${unit.path}\nDropInPaths=\nMainPID=5151\nUnitFileState=disabled\n`)
+          }
+        }
+        return await base.run(args)
+      },
+      readKernel: pid => linuxKernel(pid),
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.equal(base.calls.some(args => args.includes('stop')), false)
+  })
+
+  await t.test('refuses changed kernel startTicks on same numeric MainPID with zero systemctl stop', async t => {
+    const fx = fixture(t)
+    const unit = writeOwnedUnit(fx)
+    const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
+    let reads = 0
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readKernel: pid => {
+        reads += 1
+        return linuxKernel(pid, reads === 1 ? '100' : '999')
+      },
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.equal(systemctl.calls.some(args => args.includes('stop')), false)
+  })
+
+  await t.test('refuses restart as uncertain when final MainPID kernel identity is unknown', async t => {
+    const fx = fixture(t)
+    const unit = writeOwnedUnit(fx)
+    const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
+    let ensures = 0
+    const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readKernel: () => ({ kind: 'unknown', code: 'ACCESS_DENIED' }),
+      ensureHost: async () => { ensures += 1; throw new Error('must not start on unknown kernel') },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+    assert.equal(ensures, 0)
+  })
+
+  await t.test('captures final MainPID from activating PID=0 and treats Linux zombie as terminal before start', async t => {
+    const fx = fixture(t)
+    const unit = writeOwnedUnit(fx)
+    const newRecord = recordOf(fx.scope, { instanceId: '77777777-7777-4777-8777-777777777777', hostPid: 7777 })
+    const base = unitSystemctl(unit.path, { activeState: 'activating', mainPid: 0, startPid: newRecord.hostPid })
+    let shows = 0
+    let stopped = false
+    let ensured = 0
+    const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+      systemctl: async args => {
+        if (args.includes('show')) {
+          shows += 1
+          if (shows === 2 && !stopped) {
+            return exited(0, `LoadState=loaded\nActiveState=active\nFragmentPath=${unit.path}\nDropInPaths=\nMainPID=5151\nUnitFileState=disabled\n`)
+          }
+        }
+        const outcome = await base.run(args)
+        if (args.includes('stop')) stopped = true
+        return outcome
+      },
+      readRecord: () => (ensured > 0 ? newRecord : undefined),
+      inspectProcess: recordValue => (recordValue.instanceId === newRecord.instanceId && ensured > 0 ? 'alive' : 'dead'),
+      authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+      readKernel: pid => {
+        if (pid === 5151) return stopped ? linuxKernel(5151, '555', 'Z') : linuxKernel(5151, '555', 'S')
+        return linuxKernel(pid)
+      },
+      ensureHost: async () => {
+        assert.equal(stopped, true)
+        ensured += 1
+        await base.run(['--user', '--no-pager', 'start', fx.unitName])
+        return { record: newRecord, cookie: 'c', identity: newRecord }
+      },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.equal(ensured, 1)
+    assert.match(result.stdout, /^previous=none$/mu)
+    assert.match(result.stdout, /^instance=77777777$/mu)
+  })
+})
+
 test('a rejected systemctl stop is not reported as a committed action', { skip: process.platform !== 'linux' }, async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242, stopResult: exited(1, '', 'rejected') })
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    readKernel: pid => linuxKernel(pid),
+  }))
   assertCode(result, 4, /could not stop the unit/u)
   assert.doesNotMatch(result.stderr, /may already be committed|Run daemon status/u,
     'the manager rejected stop before a committed stop request was observed')
@@ -986,10 +1194,11 @@ test('an active unit that accepts stop but misses its deadline reports committed
   }
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
     systemctl,
+    readKernel: pid => linuxKernel(pid),
     stopTimeoutMs: 1,
   }))
   assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
-  assert.match(result.stderr, /Host stop may already be committed; final verification failed/u)
+  assert.match(result.stderr, /stop may already be committed; final verification failed/u)
   assert.match(result.stderr, /Run daemon status before retrying/u)
   assert.equal(stopCalls, 1, 'systemd accepted the stop request before the confirmation timeout')
 })
@@ -1007,6 +1216,7 @@ test('post-stop manager query failure retains ownership refusal and recovery gui
       }
       return fake.run(args)
     },
+    readKernel: pid => linuxKernel(pid),
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
   assert.equal(stopCalls, 1)
@@ -1789,121 +1999,251 @@ test('darwin stop refuses a launchd PID that is not the live Host with zero boot
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'a mismatched job is never booted out')
 })
 
-test('darwin stop refuses a loaded running job with no authenticated Host record with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'no record means no proven process identity; never bootout')
-})
+test('darwin stop and restart manage a running LaunchAgent with no Host registry using captured kernel terminal', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  await t.test('stop', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    let alive = true
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242, onBootout: () => { alive = false } })
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => undefined,
+      inspectProcess: () => 'dead',
+      readKernel: pid => (pid === 4242 && alive ? { kind: 'alive', identity: darwinIdentityOf(4242) } : { kind: 'gone' }),
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.match(result.stdout, /^host=stopped$/mu)
+    assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
+  })
 
-test('darwin stop refuses a spawn-scheduled job with no authenticated Host record with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'spawn scheduled', pid: undefined })
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'a starting job without a record is never booted out')
-})
-
-test('darwin restart refuses a loaded running job with no authenticated Host record and never starts', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
-  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout' || args[0] === 'bootstrap' || args[0] === 'kickstart'), false,
-    'an unproven old process is never replaced by a new start')
-})
-
-test('darwin stop refuses an idle job that becomes running after the snapshot with no record', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
-  const label = buildLaunchdLabel(fx.scope.scopeId)
-  let labelPrints = 0
-  const run: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${label}`) {
-      labelPrints += 1
-      if (labelPrints === 2) {
+  await t.test('restart waits for old kernel terminal before ensureHost and preserves LaunchAgent route', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const oldPid = 4242
+    const newRecord = darwinRecordOf(fx.scope, { instanceId: '66666666-6666-4666-8666-666666666666', hostPid: 6666 })
+    let oldKernelAlive = true
+    let kernelReadsAfterBootout = 0
+    let ensured = 0
+    const launchctl = fakeLaunchd(fx, {
+      loaded: true,
+      state: 'running',
+      pid: oldPid,
+      onBootout: () => { oldKernelAlive = true },
+    })
+    const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => (ensured > 0 ? newRecord : undefined),
+      inspectProcess: recordValue => (recordValue.instanceId === newRecord.instanceId && ensured > 0 ? 'alive' : 'dead'),
+      authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+      readKernel: pid => {
+        if (pid === oldPid) {
+          if (launchctl.calls.some(args => args[0] === 'bootout')) {
+            kernelReadsAfterBootout += 1
+            if (kernelReadsAfterBootout >= 2) oldKernelAlive = false
+          }
+          return oldKernelAlive ? { kind: 'alive', identity: darwinIdentityOf(oldPid) } : { kind: 'gone' }
+        }
+        return { kind: 'alive', identity: newRecord.hostKernelIdentity }
+      },
+      ensureHost: async options => {
+        assert.equal(oldKernelAlive, false, 'old pre-Ready process must reach kernel terminal before starting replacement')
+        assert.equal(options.requiredNativeTarget?.kind, 'launchd')
+        ensured += 1
+        launchctl.job.loaded = true
         launchctl.job.state = 'running'
-        launchctl.job.pid = 5151
-      }
-    }
-    return await launchctl.run(args)
-  }
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-running race without a record is never booted out')
+        launchctl.job.pid = newRecord.hostPid
+        return { record: newRecord, cookie: 'c', identity: newRecord }
+      },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.equal(ensured, 1)
+    assert.match(result.stdout, /^previous=none$/mu)
+    assert.match(result.stdout, /^instance=66666666$/mu)
+    assert.match(result.stdout, /^manager=launchd$/mu)
+  })
 })
 
-test('darwin restart refuses an idle job that becomes running after the snapshot with no record', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
-  const label = buildLaunchdLabel(fx.scope.scopeId)
-  let labelPrints = 0
-  const run: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${label}`) {
-      labelPrints += 1
-      if (labelPrints === 2) {
+test('darwin stop, restart and uninstall cancel a PID-less spawn-scheduled LaunchAgent without a Host registry', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  await t.test('stop', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'spawn scheduled', pid: undefined })
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.match(result.stdout, /^host=stopped$/mu)
+    assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
+  })
+
+  await t.test('restart', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const newRecord = darwinRecordOf(fx.scope, { instanceId: '77777777-7777-4777-8777-777777777777', hostPid: 7777 })
+    let ensured = 0
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'spawn scheduled', pid: undefined })
+    const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => (ensured > 0 ? newRecord : undefined),
+      inspectProcess: recordValue => (recordValue.instanceId === newRecord.instanceId && ensured > 0 ? 'alive' : 'dead'),
+      authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+      readKernel: pid => (pid === newRecord.hostPid ? { kind: 'alive', identity: newRecord.hostKernelIdentity } : { kind: 'gone' }),
+      ensureHost: async options => {
+        assert.equal(options.requiredNativeTarget?.kind, 'launchd')
+        ensured += 1
+        launchctl.job.loaded = true
         launchctl.job.state = 'running'
-        launchctl.job.pid = 5151
-      }
-    }
-    return await launchctl.run(args)
-  }
-  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout' || args[0] === 'bootstrap' || args[0] === 'kickstart'), false,
-    'an idle-to-running race never starts a replacement')
+        launchctl.job.pid = newRecord.hostPid
+        return { record: newRecord, cookie: 'c', identity: newRecord }
+      },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.match(result.stdout, /^previous=none$/mu)
+    assert.match(result.stdout, /^manager=launchd$/mu)
+    assert.match(result.stdout, /^instance=77777777$/mu)
+  })
+
+  await t.test('uninstall removes plist without interrupted-session notice for PID-less scheduled job', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'spawn scheduled', pid: undefined })
+    const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.equal(existsSync(launchdPlistPathOf(fx)), false)
+    assert.equal(result.stderr, '', 'cancelling a PID-less scheduled job must not emit an interrupted-session warning')
+  })
 })
 
-test('darwin uninstall refuses an idle job that becomes running after the snapshot with no record', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
-  const label = buildLaunchdLabel(fx.scope.scopeId)
-  let labelPrints = 0
-  const run: LaunchctlRunner = async args => {
-    if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${label}`) {
-      labelPrints += 1
-      if (labelPrints === 2) {
-        launchctl.job.state = 'running'
-        launchctl.job.pid = 5151
+test('darwin stop refuses changed PID, changed kernel identity or unknown kernel on a no-record job with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  await t.test('changed numeric PID before bootout', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
+    const label = buildLaunchdLabel(fx.scope.scopeId)
+    let prints = 0
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: async args => {
+        if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${label}`) {
+          prints += 1
+          if (prints === 2) launchctl.job.pid = 5151
+        }
+        return await launchctl.run(args)
+      },
+      readKernel: pid => ({ kind: 'alive', identity: darwinIdentityOf(pid) }),
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false)
+  })
+
+  await t.test('changed kernel identity on same numeric PID', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
+    let reads = 0
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readKernel: pid => {
+        reads += 1
+        return { kind: 'alive', identity: darwinIdentityOf(pid, { uniqueId: reads === 1 ? '9001' : '9999' }) }
+      },
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false)
+  })
+
+  await t.test('unknown kernel identity at final capture', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
+    let reads = 0
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readKernel: pid => {
+        reads += 1
+        return reads === 1
+          ? { kind: 'alive', identity: darwinIdentityOf(pid) }
+          : { kind: 'unknown', code: 'ACCESS_DENIED' }
+      },
+    }))
+    assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+    assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false)
+  })
+})
+
+test('darwin uninstall captures an idle-to-running job with no record, proves terminal before unlinking, and keeps plist on terminal timeout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  await t.test('captures final running PID, awaits terminal before unlink, zero auth dependency', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
+    const label = buildLaunchdLabel(fx.scope.scopeId)
+    let labelPrints = 0
+    let bootedOut = false
+    let pidAlive = true
+    let plistPresentAtTerminalCheck = false
+    const run: LaunchctlRunner = async args => {
+      if (args[0] === 'print' && args[1] === `gui/${String(UID)}/${label}`) {
+        labelPrints += 1
+        if (labelPrints === 2) {
+          launchctl.job.state = 'running'
+          launchctl.job.pid = 5151
+        }
       }
+      if (args[0] === 'bootout') bootedOut = true
+      return await launchctl.run(args)
     }
-    return await launchctl.run(args)
-  }
-  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'an idle-to-running race is never booted out')
-  assert.equal(existsSync(launchdPlistPathOf(fx)), true, 'a refused uninstall keeps the plist')
+    const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: run,
+      readRecord: () => undefined,
+      inspectProcess: () => 'dead',
+      authenticate: async () => { throw new Error('must not require Host /connect auth') },
+      readKernel: pid => {
+        if (pid === 5151 && bootedOut && pidAlive) {
+          pidAlive = false
+          plistPresentAtTerminalCheck = existsSync(launchdPlistPathOf(fx))
+          return { kind: 'alive', identity: darwinIdentityOf(5151) }
+        }
+        return pid === 5151 && pidAlive ? { kind: 'alive', identity: darwinIdentityOf(5151) } : { kind: 'gone' }
+      },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
+    assert.equal(plistPresentAtTerminalCheck, true, 'plist must remain on disk while waiting for captured PID terminal')
+    assert.equal(existsSync(launchdPlistPathOf(fx)), false)
+    assert.match(result.stderr, /may interrupt a running Session/u)
+  })
+
+  await t.test('keeps plist on terminal wait timeout after bootout', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
+    let now = 0
+    const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => undefined,
+      inspectProcess: () => 'dead',
+      readKernel: pid => ({ kind: 'alive', identity: darwinIdentityOf(pid) }),
+      stopTimeoutMs: 100,
+      sleep: async () => { now += 60 },
+      now: () => now,
+    }))
+    assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+    assert.match(result.stderr, /may already be committed; final verification failed/u)
+    assert.equal(existsSync(launchdPlistPathOf(fx)), true, 'unconfirmed terminal must preserve the plist')
+  })
 })
 
 test('darwin uninstall refuses a job that starts with another PID after the snapshot with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -1966,19 +2306,7 @@ test('darwin uninstall refuses a job that enters spawn scheduled without a PID a
   assert.equal(existsSync(launchdPlistPathOf(fx)), true, 'a refused uninstall keeps the owned plist')
 })
 
-test('darwin uninstall refuses a loaded running job with no authenticated Host record', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  const fx = fixture(t)
-  writeOwnedLaunchd(fx)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
-  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => undefined,
-    inspectProcess: () => 'dead',
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'no record means no proven process identity; never bootout')
-  assert.equal(existsSync(launchdPlistPathOf(fx)), true, 'a refused uninstall keeps the plist')
-})
+// (Covered positively by 'darwin uninstall captures an idle-to-running job' and 'darwin stop and restart manage a running LaunchAgent with no Host registry' above.)
 
 test('darwin uninstall removes a loaded not-running job with no authenticated Host record', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
   const fx = fixture(t)
@@ -2151,7 +2479,11 @@ test('darwin restart accepts a new authenticated compatible Host from a custom L
       if (pid === oldRecord.hostPid) return alive ? { kind: 'alive', identity: oldRecord.hostKernelIdentity } : { kind: 'gone' }
       return { kind: 'alive', identity: otherBuildRecord.hostKernelIdentity }
     },
-    ensureHost: async () => {
+    ensureHost: async options => {
+      assert.equal(options.requiredNativeTarget?.kind, 'launchd')
+      await launchctl.run(['bootstrap', `gui/${String(UID)}`, launchdPlistPathOf(fx)])
+      await launchctl.run(['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`])
+      launchctl.job.pid = otherBuildRecord.hostPid
       current = otherBuildRecord
       return { record: otherBuildRecord, cookie: 'c', identity: otherBuildRecord }
     },
@@ -2160,10 +2492,144 @@ test('darwin restart accepts a new authenticated compatible Host from a custom L
   }))
   assertCode(result, 0)
   assert.match(result.stdout, /^previous=11111111$/mu)
+  assert.match(result.stdout, /^manager=launchd$/mu)
   assert.match(result.stdout, /^instance=55555555$/mu)
   assert.match(result.stdout, /^host=ready$/mu)
   assert.match(result.stdout, /^compatibility=compatible$/mu)
   assert.doesNotMatch(result.stderr, /running build differs|fingerprint unavailable/u)
+})
+
+test('darwin restart refuses when the post-Ready Host is not supervised by the LaunchAgent or when a successor blocks start', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  await t.test('post-Ready Host running unmanaged instead of LaunchAgent', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const oldRecord = darwinRecordOf(fx.scope)
+    const newRecord = darwinRecordOf(fx.scope, { instanceId: '55555555-5555-4555-8555-555555555555', hostPid: 7575 })
+    let alive = true
+    let current: LocalInstanceRecord | undefined = oldRecord
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: oldRecord.hostPid, onBootout: () => { alive = false } })
+    const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => current,
+      inspectProcess: record => (record.instanceId === oldRecord.instanceId ? (alive ? 'alive' : 'dead') : 'alive'),
+      authenticate: async record => ({ record, cookie: 'c', identity: record }),
+      readKernel: pid => {
+        if (pid === oldRecord.hostPid) return alive ? { kind: 'alive', identity: oldRecord.hostKernelIdentity } : { kind: 'gone' }
+        return { kind: 'alive', identity: newRecord.hostKernelIdentity }
+      },
+      ensureHost: async () => {
+        current = newRecord
+        return { record: newRecord, cookie: 'c', identity: newRecord }
+      },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 5, /not supervised by the verified profile LaunchAgent/u)
+    assert.match(result.stderr, /Host restart may already be committed/u)
+  })
+
+  await t.test('live successor appears after native stop before ensureHost', async t => {
+    const fx = fixture(t)
+    writeOwnedLaunchd(fx)
+    const oldRecord = darwinRecordOf(fx.scope)
+    const successor = darwinRecordOf(fx.scope, { instanceId: '88888888-8888-4888-8888-888888888888', hostPid: 8888 })
+    let alive = true
+    let ensured = 0
+    const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: oldRecord.hostPid, onBootout: () => { alive = false } })
+    const result = await runDaemonControl({ verb: 'restart' }, fx.profile, darwinDepsOf(fx, {
+      launchctl: launchctl.run,
+      readRecord: () => (alive ? oldRecord : successor),
+      inspectProcess: record => (record.instanceId === successor.instanceId ? 'alive' : alive ? 'alive' : 'dead'),
+      authenticate: async record => ({ record, cookie: 'c', identity: record }),
+      readKernel: pid => {
+        if (pid === oldRecord.hostPid) return alive ? { kind: 'alive', identity: oldRecord.hostKernelIdentity } : { kind: 'gone' }
+        return { kind: 'alive', identity: successor.hostKernelIdentity }
+      },
+      ensureHost: async () => { ensured += 1; throw new Error('must not start when a live successor exists') },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 5, /another Host is live in this scope/u)
+    assert.equal(ensured, 0)
+  })
+})
+
+test('darwin LaunchAgent installed with an old DSH anchor stays manageable across status, stop, restart and uninstall', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+  const fx = fixture(t)
+  const facts = launchdFactsOf(fx)
+  const oldAnchor = join(fx.profile.home, 'old-dsh', 'package.json')
+  mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
+  const oldContent = renderLaunchdPlist({ ...facts, dshAnchor: oldAnchor })
+  const plistPath = launchdPlistPathOf(fx)
+  writeFileSync(plistPath, oldContent, { mode: 0o600 })
+  const oldHost = darwinRecordOf(fx.scope, { dshVersion: '0.2.2-rc.1', hostPid: 4242 })
+  const newHost = darwinRecordOf(fx.scope, { instanceId: '55555555-5555-4555-8555-555555555555', hostPid: 5353 })
+  let current: LocalInstanceRecord | undefined = oldHost
+  let oldAlive = true
+  const launchctl = fakeLaunchd(fx, {
+    loaded: true,
+    state: 'running',
+    pid: oldHost.hostPid,
+    onBootout: () => { oldAlive = false },
+  })
+  launchctl.job.environment = {
+    DSH_HOME: fx.scope.dshHome,
+    SPLIT_PROCESS_DSH_ANCHOR: oldAnchor,
+    SPLIT_PROCESS_PROFILE: fx.profile.name,
+  }
+  const commonDeps = darwinDepsOf(fx, {
+    launchctl: launchctl.run,
+    readRecord: () => current,
+    inspectProcess: r => (r.instanceId === oldHost.instanceId ? (oldAlive ? 'alive' : 'dead') : 'alive'),
+    authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
+    readKernel: pid => {
+      if (pid === oldHost.hostPid) return oldAlive ? { kind: 'alive', identity: oldHost.hostKernelIdentity } : { kind: 'gone' }
+      return { kind: 'alive', identity: newHost.hostKernelIdentity }
+    },
+    sleep: async () => {},
+    now: () => 0,
+  })
+
+  const status = await runDaemonControl({ verb: 'status' }, fx.profile, commonDeps)
+  assertCode(status, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.match(status.stdout, /^host=incompatible$/mu)
+  assert.match(status.stdout, /^manager=launchd$/mu)
+
+  const restart = await runDaemonControl({ verb: 'restart' }, fx.profile, {
+    ...commonDeps,
+    ensureHost: async () => {
+      await launchctl.run(['bootstrap', `gui/${String(UID)}`, plistPath])
+      await launchctl.run(['kickstart', `gui/${String(UID)}/${buildLaunchdLabel(fx.scope.scopeId)}`])
+      launchctl.job.pid = newHost.hostPid
+      current = newHost
+      return { record: newHost, cookie: 'c', identity: newHost }
+    },
+  })
+  assertCode(restart, 0)
+  assert.match(restart.stdout, /^manager=launchd$/mu)
+  assert.equal(readFileSync(plistPath, 'utf8'), oldContent, 'old-anchor LaunchAgent plist bytes are never rewritten')
+
+  const stop = await runDaemonControl({ verb: 'stop' }, fx.profile, {
+    ...commonDeps,
+    launchctl: async args => {
+      const outcome = await launchctl.run(args)
+      if (args[0] === 'bootout') current = undefined
+      return outcome
+    },
+    readKernel: pid => (pid === newHost.hostPid && current !== undefined
+      ? { kind: 'alive', identity: newHost.hostKernelIdentity }
+      : { kind: 'gone' }),
+  })
+  assertCode(stop, 0)
+  assert.match(stop.stdout, /^host=stopped$/mu)
+
+  const uninstall = await runDaemonControl({ verb: 'uninstall' }, fx.profile, {
+    ...commonDeps,
+    readRecord: () => undefined,
+    inspectProcess: () => 'dead',
+  })
+  assertCode(uninstall, 0)
+  assert.equal(existsSync(plistPath), false)
 })
 
 test('darwin restart refuses before stop when the old job identity is unmatched, leaving the plist untouched', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
@@ -3938,10 +4404,16 @@ test('uninstall stops and removes only the verified profile unit, then reloads',
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
+  const stoppedRef = { stopped: false }
   const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, {
-    systemctl: systemctl.run,
+    systemctl: async args => {
+      const outcome = await systemctl.run(args)
+      if (args.includes('stop')) stoppedRef.stopped = true
+      return outcome
+    },
     readRecord: () => undefined,
     inspectProcess: () => 'dead',
+    readKernel: pid => (stoppedRef.stopped ? { kind: 'gone' } : linuxKernel(pid)),
     sleep: async () => {},
     now: () => 0,
   }))
@@ -4152,9 +4624,17 @@ test('uninstall verifies the unit file is gone without querying the manager agai
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   let showCalls = 0
+  let reloaded = false
+  let showAfterReload = false
   const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
-    if (args.includes('show')) showCalls += 1
-    if (args.includes('daemon-reload')) return exited(0)
+    if (args.includes('show')) {
+      showCalls += 1
+      if (reloaded) showAfterReload = true
+    }
+    if (args.includes('daemon-reload')) {
+      reloaded = true
+      return exited(0)
+    }
     return exited(0, [
       'LoadState=loaded',
       'ActiveState=inactive',
@@ -4168,7 +4648,8 @@ test('uninstall verifies the unit file is gone without querying the manager agai
   const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, { systemctl }))
   assertCode(result, 0)
   assert.equal(existsSync(unit.path), false)
-  assert.equal(showCalls, 1, 'only the pre-flight snapshot queries the manager')
+  assert.equal(showAfterReload, false, 'post-removal verification must not query the manager again')
+  assert.equal(showCalls, 2, 'only pre-flight and final pre-disable check query the manager')
 })
 
 test('uninstall reports a failed daemon-reload instead of claiming completion', { skip: process.platform !== 'linux' }, async t => {

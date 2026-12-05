@@ -1299,6 +1299,73 @@ test('a stop that never leaves the active state is HOST_STOP_TIMEOUT, never succ
   await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, fake.run, 50), error => isCode(error, 'HOST_STOP_TIMEOUT'))
 })
 
+test('a public start with requiredNativeTarget refuses a removed or replaced unit without detached fallback', LINUX_MANAGER_ONLY, async t => {
+  const fx = controlledUnitFixture(t)
+  const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
+  if (unit.kind !== 'owned') return assert.fail('expected owned unit')
+  unlinkSync(fx.unitPath)
+  const systemctl = fakeManager({ finalPath: fx.unitPath, unitPath: fx.unitDir, loaded: true })
+  await assert.rejects(
+    () => startManagedHostCandidate(
+      { ...hostOptions(fx), hostStartPolicy: 'public', requiredNativeTarget: { kind: 'systemd', unit } },
+      { unitDir: () => fx.unitDir, systemctl: systemctl.run },
+    ),
+    error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'),
+  )
+  assert.equal(existsSync(join(fx.scope.dir, 'host.log')), false, 'removed requiredNativeTarget must never fall back to detached Host spawn')
+  assert.equal(existsSync(fx.markerPath), false, 'removed requiredNativeTarget must never run detached Host entry')
+})
+
+test('stopOwnedProfileUnit rejects inactive or failed units with non-zero MainPID and invokes capture before stop', async t => {
+  const fx = controlledUnitFixture(t)
+  const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
+  if (unit.kind !== 'owned') return assert.fail('expected owned unit')
+
+  // Initial contradictory inactive + MainPID !== 0 fails before stop and never runs capture/stop.
+  let capturedInitial = false
+  const initialBad = managerState(fx.unitPath, 'inactive', 4242)
+  await assert.rejects(
+    () => stopOwnedProfileUnit(unit, undefined, initialBad.run, 50, () => {
+      capturedInitial = true
+      return async () => {}
+    }),
+    error => isCode(error, 'HOST_MANAGER_START_FAILED'),
+  )
+  assert.equal(capturedInitial, false)
+  assert.equal(initialBad.calls.some(args => args.includes('stop')), false)
+
+  // Settling as inactive while a non-zero MainPID remains must never count as settled.
+  const events: string[] = []
+  let stoppedOnce = false
+  const nonZeroSettleRun = async (args: readonly string[]): Promise<SystemctlResult> => {
+    events.push(args.includes('stop') ? 'systemctl:stop' : 'systemctl:show')
+    if (args.includes('stop')) {
+      stoppedOnce = true
+      return exited(0)
+    }
+    return exited(0, [
+      'LoadState=loaded',
+      `ActiveState=${stoppedOnce ? 'inactive' : 'active'}`,
+      `FragmentPath=${fx.unitPath}`,
+      'DropInPaths=',
+      'MainPID=4242',
+      'UnitFileState=disabled',
+      '',
+    ].join('\n'))
+  }
+  await assert.rejects(
+    () => stopOwnedProfileUnit(unit, undefined, nonZeroSettleRun, 50, final => {
+      events.push(`capture:${final.activeState}:${String(final.mainPid)}`)
+      return async () => { events.push('wait-terminal') }
+    }),
+    error => isCode(error, 'HOST_STOP_TIMEOUT'),
+  )
+  assert.equal(events[0], 'systemctl:show')
+  assert.equal(events[1], 'capture:active:4242')
+  assert.equal(events[2], 'systemctl:stop')
+  assert.equal(events.includes('wait-terminal'), false, 'terminal closure only runs once manager settles')
+})
+
 test('uninstallOwnedProfileUnit removes only the verified profile unit file', t => {
   const fx = controlledUnitFixture(t)
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)

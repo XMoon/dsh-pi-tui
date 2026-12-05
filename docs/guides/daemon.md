@@ -374,10 +374,14 @@ an older or cross-DSH reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before
 authentication and never stops, replaces or starts a second Host on its own.
 Finish important work first. If the new CLI is already installed while the old
 Host is still running, `daemon status` reports it as `incompatible`, and the new
-CLI's explicit `daemon stop` or `daemon restart` can manage both an
-independent Host whose administrative identity it authenticates and a live Host
-verified under this Profile's `systemd`/`launchd` service (the stop may
-interrupt running work, as above). A Host whose identity cannot be proven, or one
+CLI's explicit `daemon stop`, `daemon restart` or `daemon uninstall` can manage
+both an independent Host whose administrative identity it authenticates and a
+verified current-Profile `systemd` unit or `launchd` LaunchAgent — including
+pre-Ready startup, `spawn scheduled`, `deactivating`/`reloading`, or a plist
+with an older `SPLIT_PROCESS_DSH_ANCHOR` (the stop may interrupt running work,
+as above). When `daemon restart` selects an installed service definition, it
+starts only through that definition and fails rather than falling back to a
+detached Host if the definition vanishes or fails. A Host whose identity cannot be proven, or one
 with a supervision conflict or unconfirmed manager state, is refused: use the
 matching CLI or the native manager directly, and never guess the PID or
 force-kill it. The protocol bump does not change the Session JSONL/Workspace data

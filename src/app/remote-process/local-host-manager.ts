@@ -56,6 +56,7 @@ import {
   type LaunchdAdapterDeps,
   type LaunchdProfileFacts,
   type LaunchdUnitFacts,
+  type OwnedLaunchdUnit,
 } from './local-host-launchd.ts'
 
 /** The system manager executable resolved through PATH (distribution-agnostic). */
@@ -84,6 +85,11 @@ export type SystemctlResult =
   | { readonly kind: 'spawn-error'; readonly error: NodeJS.ErrnoException }
   | { readonly kind: 'output-overflow' }
 
+/** An already-selected native definition that a restart must execute without falling back to detached spawn. */
+export type RequiredNativeTarget =
+  | { readonly kind: 'systemd'; readonly unit: OwnedProfileUnit }
+  | { readonly kind: 'launchd'; readonly unit: OwnedLaunchdUnit; readonly facts: LaunchdProfileFacts }
+
 /** The installed facts a managed Host start needs; the same shape the process fallback reads. */
 export interface HostStartOptions {
   readonly scope: LocalScopeIdentity
@@ -96,6 +102,8 @@ export interface HostStartOptions {
   /** The public start policy. Only `public` may consult an installed manager
    *  job; internal/peer/reexec launches keep the detached process path. */
   readonly hostStartPolicy?: 'public' | 'public-managed'
+  /** Internal restart binding: execute this selected native target or fail without detached fallback. */
+  readonly requiredNativeTarget?: RequiredNativeTarget
 }
 
 /** The validated facts ONE unit file is rendered from. */
@@ -877,29 +885,29 @@ export async function queryOwnedProfileUnit(
 
 /**
  * Stop ONE verified owned profile unit through the user manager and wait for
- * its original MainPID to actually disappear. This never falls back to a PID
- * signal: the manager is the only supervision authority. A timeout is the
- * stable `HOST_STOP_TIMEOUT`, never a claimed stop.
+ * the manager to settle (`not-found` or `inactive`/`failed` with `MainPID=0`),
+ * then await the caller's synchronous terminal capture when provided. This
+ * never falls back to a PID signal: the manager is the only supervision
+ * authority. A timeout is the stable `HOST_STOP_TIMEOUT`, never a claimed stop.
  */
 export async function stopOwnedProfileUnit(
   unit: OwnedProfileUnit,
   runtimeDir: string | undefined,
   systemctl: SystemctlRunner,
   timeoutMs: number = UNIT_STOP_TIMEOUT_MS,
+  capture?: (final: OwnedProfileUnitState) => () => Promise<void>,
 ): Promise<StopOwnedProfileUnitResult> {
   const before = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
-  // Only a state systemd itself reports as ENDED is a stop no-op. A transition
-  // state (`activating`/`deactivating`/`reloading`) or an unrecognized state
-  // must go through `systemctl stop` even with MainPID not yet assigned —
-  // an `activating` unit with MainPID=0 can still finish starting a Host, and
-  // returning early there would claim success while the Host comes up.
-  const ended = before.activeState === 'inactive' || before.activeState === 'failed'
-  if (ended) {
-    return { stopped: false, alreadyInactive: true, mainPid: before.mainPid }
-  }
-  if (before.activeState !== 'active' && before.activeState !== 'activating'
+  const ended = before.loadState === 'not-found'
+    || ((before.activeState === 'inactive' || before.activeState === 'failed') && before.mainPid === 0)
+  if (!ended && before.activeState !== 'active' && before.activeState !== 'activating'
     && before.activeState !== 'deactivating' && before.activeState !== 'reloading') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', `managed Host: the unit is in an unrecognized state (${before.activeState})`)
+  }
+  const waitTerminal = capture?.(before)
+  if (ended) {
+    await waitTerminal?.()
+    return { stopped: false, alreadyInactive: true, mainPid: before.mainPid }
   }
   assertUnitFileIdentity(unit)
   const stop = await systemctl(['--user', '--no-pager', '--no-ask-password', 'stop', unit.unitName], runtimeDir)
@@ -916,9 +924,9 @@ export async function stopOwnedProfileUnit(
       throw new LocalScopeError(error.code, `managed Host stop may already be committed; final verification failed. Run daemon status before retrying. ${error.message}`, error)
     }
     const settled = after.loadState === 'not-found'
-      || after.activeState === 'inactive'
-      || after.activeState === 'failed'
-    if (settled && (after.mainPid === 0 || after.mainPid !== before.mainPid)) {
+      || ((after.activeState === 'inactive' || after.activeState === 'failed') && after.mainPid === 0)
+    if (settled) {
+      await waitTerminal?.()
       return { stopped: true, alreadyInactive: false, mainPid: before.mainPid }
     }
     if (Date.now() >= deadline) {
@@ -1209,6 +1217,24 @@ function rollbackFreshUnit(unit: OwnedProfileUnit): Error | undefined {
   }
 }
 
+/** Verify and start ONE already-inspected systemd profile unit without detached fallback. */
+async function startVerifiedProfileUnit(
+  unit: OwnedProfileUnit,
+  runtimeDir: string | undefined,
+  systemctl: SystemctlRunner,
+): Promise<HostStartObservation> {
+  const state = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
+  if (state.loadState === 'not-found') {
+    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the installed unit is not loaded by the manager')
+  }
+  assertUnitFileIdentity(unit)
+  const start = await systemctl(['--user', '--no-pager', '--no-ask-password', 'start', unit.unitName], runtimeDir)
+  if (start.kind !== 'exited' || start.code !== 0) {
+    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: systemctl could not start the unit')
+  }
+  return () => undefined
+}
+
 /**
  * Start the public daemon Host candidate. The ONE decision input is the
  * installed unit fact: no unit means the basic detached Host immediately, with
@@ -1227,29 +1253,17 @@ export async function startPublicHostCandidate(
   if (unitDir === undefined) return spawnHostCandidate(options)
   const unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
   if (unit.kind === 'none') return spawnHostCandidate(options)
-  const systemctl = deps.systemctl ?? runSystemctl
-  const runtimeDir = selectRuntimeDir(uid)
-  const state = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
-  if (state.loadState === 'not-found') {
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the installed unit is not loaded by the manager')
-  }
-  assertUnitFileIdentity(unit)
-  const start = await systemctl(['--user', '--no-pager', '--no-ask-password', 'start', unit.unitName], runtimeDir)
-  if (start.kind !== 'exited' || start.code !== 0) {
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: systemctl could not start the unit')
-  }
-  return () => undefined
+  return await startVerifiedProfileUnit(unit, selectRuntimeDir(uid), deps.systemctl ?? runSystemctl)
 }
 
 /**
- * Validate only the canonical DSH anchor and profile facts needed to read an
- * installed LaunchAgent. This deliberately does not validate the current Node,
- * Host entry or build.
+ * Collect only the profile ownership facts needed to inspect or control an
+ * installed LaunchAgent. This deliberately does not validate the current DSH
+ * anchor, Node, Host entry or build.
  */
 export function collectLaunchdProfileFacts(
   scope: LocalScopeIdentity,
   profile: string,
-  dshAnchor: string,
 ): LaunchdProfileFacts {
   return {
     dshHome: scope.dshHome,
@@ -1257,7 +1271,6 @@ export function collectLaunchdProfileFacts(
     profileRealpath: scope.profileRealpath,
     profile,
     scopeId: scope.scopeId,
-    dshAnchor: readVerifiedDshAnchor(dshAnchor, scope.dshVersion),
   }
 }
 
@@ -1284,6 +1297,25 @@ export async function startManagedHostCandidate(
   options: HostStartOptions,
   deps: HostManagerDeps = {},
 ): Promise<HostStartObservation> {
+  if (options.requiredNativeTarget !== undefined) {
+    if (options.requiredNativeTarget.kind === 'systemd') {
+      const uid = requireLinuxUid()
+      return await startVerifiedProfileUnit(
+        options.requiredNativeTarget.unit,
+        selectRuntimeDir(uid),
+        deps.systemctl ?? runSystemctl,
+      )
+    }
+    if (process.platform !== 'darwin') {
+      throw new LocalScopeError('B1_PLATFORM_UNSUPPORTED', 'managed Host: this LaunchAgent target requires macOS')
+    }
+    await startLaunchdService(
+      options.requiredNativeTarget.facts,
+      options.requiredNativeTarget.unit,
+      deps.launchd ?? {},
+    )
+    return () => undefined
+  }
   if (process.platform === 'win32') {
     // Windows has no OS service-manager owner in PR2: the public start is the
     // same detached process path as the internal qualification/peer path.
@@ -1292,7 +1324,7 @@ export async function startManagedHostCandidate(
   if (process.platform === 'darwin') {
     if (options.hostStartPolicy !== 'public') return spawnHostCandidate(options)
     const launchdDeps = deps.launchd ?? {}
-    const facts = collectLaunchdProfileFacts(options.scope, options.profile, options.dshAnchor)
+    const facts = collectLaunchdProfileFacts(options.scope, options.profile)
     const inspected = inspectOwnedLaunchdUnit(facts, launchdDeps)
     if (inspected.kind === 'none') return spawnHostCandidate(options)
     await startLaunchdService(facts, inspected.unit, launchdDeps)

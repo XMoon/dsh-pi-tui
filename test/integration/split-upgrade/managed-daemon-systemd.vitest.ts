@@ -524,7 +524,6 @@ test(TEST_TITLE, async () => {
     assert.equal(sha256File(scene.pair.new.path), scene.pair.new.sha256, 'the frozen new tarball changed before the Scene started')
 
     const oldProfile = scene.initialOldProfile
-    if (scene.pair.old.version !== '0.5.8') failInput('the managed systemd scene requires the stable v0.5.8 old artifact')
 
     // ── one real seed Host and durable Session ──────────────────────────────
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
@@ -728,7 +727,7 @@ test(TEST_TITLE, async () => {
     const stableProfileEntry = join(realpathSync(scene.installation.profileDir),
       'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
     if (typeof oldExecStart !== 'string' || !oldExecStart.includes(stableProfileEntry)) {
-      failInput('the old v0.5.8 unit does not name the stable Profile entry')
+      failInput('the old baseline unit does not name the stable Profile entry')
     }
 
     if (killPoint === KILL_INSTALL) {

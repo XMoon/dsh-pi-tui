@@ -67,7 +67,7 @@ const LAUNCHD_STOP_POLL_MS = 100
 /** The fixed launchd job umask (0077 octal). */
 const LAUNCHD_UMASK = 0o077
 
-/** The validated profile ownership/anchor facts one LaunchAgent can be read with. */
+/** The validated profile ownership/binding facts one LaunchAgent can be read with. */
 export interface LaunchdProfileFacts {
   readonly dshHome: string
   /** The private profile scope run directory (`<dshHome>/run/dsh-pi-tui/<scopeId>`). */
@@ -75,13 +75,13 @@ export interface LaunchdProfileFacts {
   readonly profileRealpath: string
   readonly profile: string
   readonly scopeId: string
-  readonly dshAnchor: string
 }
 
 /** The validated installed facts one NEW LaunchAgent plist is rendered from. */
 export interface LaunchdUnitFacts extends LaunchdProfileFacts {
   readonly nodePath: string
   readonly hostEntryPath: string
+  readonly dshAnchor: string
 }
 
 /**
@@ -342,21 +342,20 @@ export function resolveNamedLaunchdEntry(facts: LaunchdUnitFacts): string {
 }
 
 /**
- * Prove the installed plist's PROFILE LAUNCH ANCHORS before `bootstrap`.
+ * Prove the installed plist's PROFILE BINDING before `bootstrap`.
  *
  * The native plist decoder is the authority for the top-level semantics: XML
  * comments, character references, CDATA and tag whitespace all normalize to the
  * same keys/values. Only the facts that bind the job to THIS profile are
- * checked: the three official environment anchors (`DSH_HOME`,
- * `SPLIT_PROCESS_DSH_ANCHOR`, `SPLIT_PROCESS_PROFILE`). Every
- * other runtime directive — `ProgramArguments`, `WorkingDirectory`, log
- * sinks, `RunAtLoad`, `KeepAlive`, triggers, extra environment keys and
- * comments — belongs to the user and launchd, and is executed as written; the
+ * checked: `DSH_HOME` and `SPLIT_PROCESS_PROFILE`. `SPLIT_PROCESS_DSH_ANCHOR`
+ * and every other runtime directive — `ProgramArguments`, `WorkingDirectory`,
+ * log sinks, `RunAtLoad`, `KeepAlive`, triggers, extra environment keys and
+ * comments — belong to the user and launchd, and are executed as written; the
  * caller proves the resulting Host through the official authentication.
  */
-export function assertLaunchdProfileAnchors(facts: LaunchdProfileFacts, content: string): void {
+export function assertLaunchdProfileBinding(facts: LaunchdProfileFacts, content: string): void {
   const reject = (reason: string): never => {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', `launchd: the profile plist has a changed profile launch anchor (${reason}); refusing to bootstrap it`)
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', `launchd: the profile plist has a changed profile launch binding (${reason}); refusing to bootstrap it`)
   }
   const root = decodeLaunchdPlist(content)
   const environment = root.EnvironmentVariables
@@ -364,7 +363,6 @@ export function assertLaunchdProfileAnchors(facts: LaunchdProfileFacts, content:
   const env = environment as Record<string, unknown>
   const expectedEnvironment: Readonly<Record<string, string>> = {
     DSH_HOME: facts.dshHome,
-    SPLIT_PROCESS_DSH_ANCHOR: facts.dshAnchor,
     SPLIT_PROCESS_PROFILE: facts.profile,
   }
   for (const [key, value] of Object.entries(expectedEnvironment)) {
@@ -742,17 +740,18 @@ export async function inspectLaunchdService(
 
 /**
  * Answer ONE question: is the currently loaded `gui/<uid>/<label>` job
- * bootstrapped from THIS profile's verified LaunchAgent plist and carrying the
- * same target profile's runtime anchors?
+ * bootstrapped from THIS profile's verified LaunchAgent plist and bound to
+ * this same profile?
  *
  * YES requires `service.type === 'LaunchAgent'`, the printed `path` to be the
  * canonical target of the verified plist (a lexical alias is admitted only
- * while it resolves to the same real file), and the three official profile
- * environment anchors to match the current installed facts. Everything else —
- * program, arguments, working directory, log sinks, `RunAtLoad`/`KeepAlive`,
- * extra environment keys — is the user's own launchd configuration and is NOT
- * identity. This is NEVER Host readiness and NEVER a PID authorization: the
- * caller separately proves the real PID against the authenticated Host.
+ * while it resolves to the same real file), and `DSH_HOME` /
+ * `SPLIT_PROCESS_PROFILE` to match this profile. `SPLIT_PROCESS_DSH_ANCHOR`
+ * and everything else — program, arguments, working directory, log sinks,
+ * `RunAtLoad`/`KeepAlive`, extra environment keys — is startup configuration
+ * and is NOT service identity. This is NEVER Host readiness and NEVER a PID
+ * authorization: the caller separately proves the real PID against the
+ * authenticated Host or kernel identity.
  */
 export function launchdServiceMatches(
   facts: LaunchdProfileFacts,
@@ -760,21 +759,20 @@ export function launchdServiceMatches(
   service: LaunchdLoadedService,
 ): boolean {
   if (service.type !== 'LaunchAgent') return false
-  if (service.path === unit.resolvedPath) return sameLaunchdProfileAnchors(facts, service)
+  if (service.path === unit.resolvedPath) return sameLaunchdProfileBinding(facts, service)
   // launchd may print a lexical alias of the same canonical target; admit it
   // only while the alias resolves to the very same real file as the captured
   // plist identity, never to another same-named path.
   try {
-    return realpathSync(service.path) === unit.resolvedPath && sameLaunchdProfileAnchors(facts, service)
+    return realpathSync(service.path) === unit.resolvedPath && sameLaunchdProfileBinding(facts, service)
   } catch {
     return false
   }
 }
 
-/** The three official profile anchors of one loaded job environment. */
-function sameLaunchdProfileAnchors(facts: LaunchdProfileFacts, service: LaunchdLoadedService): boolean {
+/** The profile routing bindings of one loaded job environment. */
+function sameLaunchdProfileBinding(facts: LaunchdProfileFacts, service: LaunchdLoadedService): boolean {
   return service.environment.DSH_HOME === facts.dshHome
-    && service.environment.SPLIT_PROCESS_DSH_ANCHOR === facts.dshAnchor
     && service.environment.SPLIT_PROCESS_PROFILE === facts.profile
 }
 
@@ -982,7 +980,7 @@ export async function installLaunchdUnit(
   // directory, so an official profile package upgrade does not orphan the
   // generated path. This is the only place the named entry is resolved for a
   // new file; existing owned plists are never rewritten here.
-  const full = 'nodePath' in facts && 'hostEntryPath' in facts
+  const full = 'nodePath' in facts && 'hostEntryPath' in facts && 'dshAnchor' in facts
     ? facts as LaunchdUnitFacts
     : strictFacts?.()
   if (full === undefined) {
@@ -1053,10 +1051,11 @@ export async function startLaunchdService(
   deps: LaunchdAdapterDeps = {},
 ): Promise<void> {
   const uid = effectiveUid(deps)
-  // Prove only the profile launch anchors (Label + the three official env
-  // values). Everything else in the plist is the user's launchd
-  // configuration and is executed by launchd exactly as written.
-  assertLaunchdProfileAnchors(facts, unit.content)
+  assertLaunchdFileIdentity(unit)
+  // Prove only the profile launch binding (`DSH_HOME` and
+  // `SPLIT_PROCESS_PROFILE`). Everything else in the plist is the user's
+  // launchd configuration and is executed by launchd exactly as written.
+  assertLaunchdProfileBinding(facts, unit.content)
   let observed = await inspectLaunchdService(unit, deps)
   if (observed.kind === 'unknown') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job state is not recognizable; refusing to start')
@@ -1124,47 +1123,57 @@ async function waitForLaunchdJobRemoved(unit: OwnedLaunchdUnit, deps: LaunchdAda
   }
 }
 
+/** Synchronous terminal-proof capture run after final inspection and before `bootout`. */
+export type LaunchdStopCapture = (final: LaunchdServiceObservation) => () => Promise<void>
+
 /**
  * Stop the verified profile job through `bootout` only. `bootout` is a shutdown
- * REQUEST, not proof of process exit: the caller still waits for the recorded
- * Darwin kernel identity to become gone/different. A loaded job that does not
- * match the current profile plist is never booted out.
+ * REQUEST, not proof of process exit: when `capture` is supplied (explicit
+ * native stop/restart/uninstall), its returned terminal verification closure is
+ * awaited after the manager settles. When `capture` is omitted (only the
+ * ordinary idle-reload path in `startLaunchdService`), only a provably
+ * PID-less `not running` or `not-loaded` job is admitted. A loaded job that
+ * does not match the current profile plist is never booted out.
  */
 export async function stopLaunchdService(
   facts: LaunchdProfileFacts,
   unit: OwnedLaunchdUnit,
   deps: LaunchdAdapterDeps = {},
-  /** The authenticated live Host PID the caller verified, when one exists.
-   *  A loaded job that now runs a DIFFERENT real PID is never booted out. */
-  expectedPid?: number,
+  capture?: LaunchdStopCapture,
 ): Promise<{ readonly stopped: boolean }> {
   const observed = await inspectLaunchdService(unit, deps)
-  if (observed.kind === 'not-loaded') return { stopped: false }
   if (observed.kind === 'unknown') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job state is not recognizable; refusing to stop')
   }
-  if (!launchdServiceMatches(facts, unit, observed.service)) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; refusing to stop an unknown process')
+  if (observed.kind === 'loaded') {
+    if (!launchdServiceMatches(facts, unit, observed.service)) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; refusing to stop an unknown process')
+    }
+    if (observed.service.pid !== undefined) {
+      if (observed.service.state !== 'running') {
+        throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job has a process in an unconfirmed state; refusing to stop')
+      }
+    } else {
+      if (observed.service.state === 'running') {
+        throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job reports running without a PID; refusing to stop')
+      }
+      if (observed.service.state !== 'spawn scheduled' && observed.service.state !== 'not running') {
+        throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', `launchd: the loaded job is in an unconfirmed state (${observed.service.state === '' ? 'unknown' : observed.service.state}); refusing to stop`)
+      }
+    }
+    if (capture === undefined && (observed.service.pid !== undefined || observed.service.state !== 'not running')) {
+      throw new LocalScopeError(
+        'HOST_MANAGER_UNIT_CONFLICT',
+        observed.service.state === 'spawn scheduled'
+          ? 'launchd: the loaded job is starting without a verifiable PID; refusing to stop'
+          : 'launchd: the loaded job has a process but no explicit stop capture authorizes unloading it; refusing to stop',
+      )
+    }
   }
-  if (observed.service.pid !== undefined) {
-    if (observed.service.state !== 'running') {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job has a process in an unconfirmed state; refusing to stop')
-    }
-    if (expectedPid === undefined) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job has a process but no authenticated Host record proves its identity; refusing to stop')
-    }
-    if (observed.service.pid !== expectedPid) {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job PID changed before the stop; refusing to bootout an unverified process')
-    }
-  } else {
-    if (observed.service.state === 'running' || observed.service.state === 'spawn scheduled') {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job is starting without a verifiable PID; refusing to stop')
-    }
-    if (observed.service.state !== 'not running') {
-      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', `launchd: the loaded job is in an unconfirmed state (${observed.service.state === '' ? 'unknown' : observed.service.state}); refusing to stop`)
-    }
-    // A genuinely not-running, PID-less job has no process to signal; bootout
-    // is the safe way to remove the loaded definition.
+  const waitTerminal = capture?.(observed)
+  if (observed.kind === 'not-loaded') {
+    await waitTerminal?.()
+    return { stopped: false }
   }
   const stopped = observed.service.pid !== undefined
   assertLaunchdFileIdentity(unit)
@@ -1174,23 +1183,31 @@ export async function stopLaunchdService(
   if (result.kind !== 'exited' || (result.code !== 0 && result.code !== 3)) {
     throw launchctlFailure(result, 'bootout')
   }
-  await waitForLaunchdJobRemoved(unit, deps)
+  try {
+    await waitForLaunchdJobRemoved(unit, deps)
+  } catch (error) {
+    if (error instanceof LocalScopeError) {
+      throw new LocalScopeError(error.code, `launchd: bootout may already be committed; final verification failed. Run daemon status before retrying. ${error.message}`, error)
+    }
+    throw error
+  }
+  await waitTerminal?.()
   return { stopped }
 }
 
 /**
  * Remove ONE verified profile plist and, only when it is loaded from THIS exact
- * file, the verified job. An independent Host, Sessions, Workspace,
- * credentials, `host.log` and the launchd private logs are never removed.
+ * file, the verified job after its manager and process terminal proofs succeed.
+ * An independent Host, Sessions, Workspace, credentials, `host.log` and the
+ * launchd private logs are never removed.
  */
 export async function uninstallLaunchdUnit(
   facts: LaunchdProfileFacts,
   unit: OwnedLaunchdUnit,
   deps: LaunchdAdapterDeps = {},
-  /** The authenticated live Host PID the caller verified, when one exists. */
-  expectedPid?: number,
-): Promise<void> {
-  await stopLaunchdService(facts, unit, deps, expectedPid)
+  capture?: LaunchdStopCapture,
+): Promise<{ readonly stopped: boolean }> {
+  const stopResult = await stopLaunchdService(facts, unit, deps, capture)
   assertLaunchdFileIdentity(unit)
   try {
     unlinkSync(unit.filePath)
@@ -1200,4 +1217,5 @@ export async function uninstallLaunchdUnit(
     }
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the profile plist could not be removed', error)
   }
+  return stopResult
 }
