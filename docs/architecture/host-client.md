@@ -432,7 +432,7 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   leaving the live Host untouched. Only `daemon status` and an explicit daemon
   `stop`/`restart` authenticate such a Host through the administrative identity
   carrier, to diagnose it truthfully and let the operator stop or restart it
-  safely (see [host-daemon.md](./host-daemon.md#profile-scoped-daemon-manager-control-plane-for-dsh---profile-pi-tui-daemon)).
+  safely (see [host-daemon.md](./host-daemon.md#daemon-management-commands)).
 - **Explicit Host-stop-on-exit (M6 UX PR2).** The ordinary Client detach above
   is the default and never stops a Host. ONE narrow, separately authorized
   exception exists: when a running Daemon Client has itself made a verified
@@ -649,7 +649,7 @@ Host's full identity. A protocol or DSH mismatch never lets a business Client
 stop, replace or mutate the live Host; the Client reports the refusal and
 in-memory work stays with the Host (explicit administrative `daemon
 stop`/`restart` identity recovery is governed separately by
-[host-daemon.md](./host-daemon.md#profile-scoped-daemon-manager-control-plane-for-dsh---profile-pi-tui-daemon)).
+[host-daemon.md](./host-daemon.md#daemon-management-commands)).
 
 ### Host composition and the built-in PiTui runtime
 

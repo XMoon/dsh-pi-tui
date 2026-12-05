@@ -476,25 +476,24 @@ result is the verification it owns (no extra polling).
   when identity fails, it reports `host=incompatible` (with authentication
   failure details) and `manager=unmanaged`. Business paths (`start`, ACP/Web,
   Client attach) always refuse an incompatible Host before authentication. An
-  explicit `stop`/`restart` can recover an **independent** incompatible Host
-  (`independentStopRoute` true: no owning service definition, or an ended/idle
-  definition with no PID) only when both identity authentication and OS kernel
-  currentness succeed, delivering one verified POSIX `SIGTERM` (Linux/macOS) or
-  one Windows process handle wait plus per-instance Event signal (Windows never
-  uses `SIGTERM` or `/proc`); identity or currentness failure refuses without
-  signalling. `restart` starts a new Host only after the old instance is
-  confirmed terminal and the scope shows no live successor. Both failures are
-  nonzero diagnostics, and the product never restarts, stops, rewrites or enables
-  a service definition on its own. An explicit `stop`, `restart` or `uninstall`
-  may still act on an already-verified current-Profile native service when the
-  manager is available and its `MainPID`/printed PID equals the live Host PID
-  (or there is no live registry Host): readiness and compatibility are Host
-  verdicts, not the service-ownership verdict. Any manager query/inspection
-  failure, foreign identity, wrong scope, wrong `FragmentPath`/plist source,
-  transitional unit/job, contradictory `not running` job with a PID,
-  mismatched `MainPID`/PID, or independent Host without a proven identity
-  leaves `manager=unmanaged`, takes precedence over Host compatibility or auth
-  diagnostics, and is refused without signalling or starting a replacement Host.
+  explicit `stop`/`restart` can recover an **independent** incompatible Host (no
+  owning service definition, or an ended/idle definition with no PID) only when
+  both identity authentication and OS kernel currentness succeed, delivering one
+  verified POSIX `SIGTERM` (Linux/macOS) or one Windows process handle wait plus
+  per-instance Event signal (Windows never uses `SIGTERM` or `/proc`); identity
+  or currentness failure refuses without signalling. `restart` starts a new Host
+  only after the old instance is confirmed terminal and the scope shows no live
+  successor. Both failures are nonzero diagnostics, and the product never
+  restarts, stops, rewrites or enables a service definition on its own. An
+  explicit `stop`, `restart` or `uninstall` may still act on an already-verified
+  current-Profile native service when the manager is available and its
+  `MainPID`/printed PID equals the live Host PID (or there is no live registry
+  Host), keeping verified `active`/`activating` systemd routes and existing
+  launchd pre-Ready limits intact: readiness and compatibility are Host
+  verdicts, not the service-ownership verdict. Manager inspection or query
+  failures, ownership conflicts, or unconfirmed supervision states take
+  precedence over Host diagnostics and prevent destructive action; an independent
+  target without an authenticated and current identity cannot be stopped.
   A restart still stops the old instance and proves a new authenticated Ready
   instance; a failed recovery reports the real failure. A live-Host typed
   refusal (`LocalScopeError` protocol/DSH/authentication class) prints the
