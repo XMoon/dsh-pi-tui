@@ -290,6 +290,7 @@ function depsOf(fx: Fixture, overrides: Partial<DaemonControlDeps> = {}): Daemon
     platform: 'linux',
     uid: process.getuid?.() ?? 1000,
     unitDir: fx.unitDir,
+    darwinAccountHome: fx.accountHome,
     readRecord: () => undefined,
     inspectProcess: () => 'dead',
     ...overrides,
@@ -4685,7 +4686,7 @@ test('uninstall verifies the unit file is gone without querying the manager agai
 })
 
 test('verified native authority, unreadable vs unverifiable records, final contradictory state, win32 restart, and cold restart reuse', async t => {
-  await t.test('win32 live restart authenticates incompatible Host and enters win32 stop route without POSIX SIGTERM', { skip: process.platform === 'linux' ? 'win32 admin seat test uses non-Linux kernel seat' : false }, async t => {
+  await t.test('win32 live restart authenticates incompatible Host and enters win32 stop route without POSIX SIGTERM', async t => {
     const fx = fixture(t)
     const oldRecord: LocalInstanceRecord = {
       schema: 3,

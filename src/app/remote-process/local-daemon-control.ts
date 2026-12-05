@@ -881,9 +881,10 @@ function statusResult(
 async function withAdminSeat<T>(scope: LocalScopeIdentity, deps: DaemonControlDeps, operation: () => Promise<T>): Promise<T> {
   let seat
   try {
-    if (platformOf(deps) === 'linux') {
+    // Kernel lock backend must match the host OS running this process even when tests override `deps.platform`.
+    if (process.platform === 'linux') {
       seat = await bindProcessSeat(`${ADMIN_SEAT_PREFIX}${scope.scopeId.slice(0, 40)}`, 'DAEMON_CONTROL_BUSY')
-    } else if (platformOf(deps) === 'win32') {
+    } else if (process.platform === 'win32') {
       seat = await bindProfileKernelSeat(scope, 'admin', 'DAEMON_CONTROL_BUSY')
     } else {
       seat = await bindDarwinKernelSeat(
