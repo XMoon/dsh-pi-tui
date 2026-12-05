@@ -150,6 +150,8 @@ function setup(options: { columns?: number; rows?: number } = {}): Harness {
       // reports unavailable instead of claiming "not configured".
       credentials: { available: () => false },
     }),
+    displayPreset: () => app.displayPreset(),
+    setDisplayPreset: (preset: Parameters<TuiApp['setDisplayPreset']>[0]) => app.setDisplayPreset(preset),
     catalog: { models: { available: () => false } },
   }
   const runner = new Proxy(base, {
