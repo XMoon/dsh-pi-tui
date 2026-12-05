@@ -812,7 +812,8 @@ export class DirectSessionLifecycle implements SessionLifecycle {
     if (stat.kind === 'unavailable') {
       return selectedForkUnavailable('the source Session format could not be read')
     }
-    if (stat.kind === 'observed' && stat.formatStatus === 'migration-required') {
+    if (stat.kind === 'observed' && stat.formatStatus === 'migration-required'
+      && this.selectedFork.liveSessionOf(sourceSessionId) === undefined) {
       return currentForkRejected(
         'session/migration-required',
         `open session "${sourceSessionId}" to complete migration before forking`,

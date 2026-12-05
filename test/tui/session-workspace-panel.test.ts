@@ -102,6 +102,9 @@ function harness(options: {
   readonly onRenameSession?: (intent: import('../../src/app/command/session-archive-action.ts').SessionRenameIntent, rawTitle: string) => Promise<import('../../src/app/command/session-archive-action.ts').SessionRenameActionOutcome>
   readonly onRenameAdmission?: (target: import('../../src/app/command/session-archive-action.ts').SessionRenameTarget) => import('../../src/app/command/session-browser-presentation.ts').SessionBrowserRenameAdmission
   readonly onForkSession?: (target: import('../../src/app/command/session-archive-action.ts').SessionForkTarget, liveAdmission?: () => boolean) => Promise<import('../../src/app/command/session-archive-action.ts').SessionForkActionOutcome>
+  /** A main-composer draft already present before the programmatic Browser
+   *  entry (the same API the registered /sessions command invokes). */
+  readonly initialDraft?: string
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
   readonly isCurrent?: () => boolean
@@ -112,6 +115,7 @@ function harness(options: {
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
   started.add(app)
+  if (options.initialDraft !== undefined) vt.sendInput(options.initialDraft)
   const resumes: string[] = []
   const queries: string[] = []
   const reads: Array<{ readonly sessionId: string; readonly signal: AbortSignal }> = []
@@ -8628,4 +8632,48 @@ test('a PiTUI Fork rejection after its page is retired does not write the succes
   assert.match(after, /Current session/, 'the successor still paints the same current Session')
   assert.ok(after.includes('Sessions · 1'), 'the successor is the legal Browse context')
   panel.dispose()
+})
+
+
+test('a selected Fork does not clear the retained main composer draft', async () => {
+  const draft = 'draft kept across selected fork'
+  const h = harness({
+    initialDraft: draft,
+    onForkSession: async () => ({
+      kind: 'forked',
+      sessionId: 'session-fork-child',
+      notice: 'Forked · session-fork-child',
+    }),
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session', formatStatus: 'current' }),
+      row(OTHER, 2_000, { title: 'Other session', formatStatus: 'current' }),
+    ],
+    workspace: {
+      revision: 4,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  for (let step = 0; step < 6 && !/^> .*Other session/m.test(h.view()); step += 1) {
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+  }
+  assert.match(h.view(), /^> .*Other session/m, 'Other is the painted selected row')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('f')
+  await h.paint()
+  assert.ok(h.view().includes('Forked · session-fork-child'), 'the Fork settled in the original context')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'the Browser closed to the main surface')
+  assert.ok(h.view().includes(draft), 'the main composer draft survived the selected Fork')
+  h.dispose()
 })

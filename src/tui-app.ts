@@ -29576,7 +29576,6 @@ export class TuiApp {
           }
           const live = (): boolean => (liveSeat === undefined || liveSeat())
             && !this.disposed && this.workspaceLease === record
-          if (!live()) return Promise.resolve({ kind: 'stale' } as const)
           return options.onForkSession!(target, live)
         },
       }),
