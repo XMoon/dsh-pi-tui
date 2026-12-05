@@ -266,24 +266,28 @@ the declared mode. Fresh Profile is required for every npm-mode candidate,
 including ordinary PRs, and is skipped only in Source Mode. Its single-package
 install in a fresh isolated Profile must prove both Direct and Daemon surfaces.
 The `pi2dsh` ecosystem check is nonblocking, not a release-qualification
-substitute. The Linux split-process smoke is required for tag publication. To exercise that exact lane against a branch's
-current candidate before tagging, use GitHub Actions **Run workflow** on an
-npm-mode remote branch and enable `Run full Host/Client Split qualification on
-the selected npm-mode branch`, leaving `split_process_case` empty. A non-empty
-case selector proves only the selected case, not the full lane. Ordinary PRs
-and Source Mode skip the Split lane; a manual request on a Source Mode or
-non-branch ref fails explicitly. See the [test guide](./testing.md#2-running-the-tests)
-for selected-case and full-lane procedures. A manual run qualifies only its
-actual candidate; it cannot replace a release-tag gate or authorize publication.
-When the Split smoke writes its bounded failure report, the job uploads
-`failure.json` as the `split-process-failure` artifact with the real error
-message/stack (Web credential values redacted). Download it before rerunning:
+substitute. The packed Split qualification (the `split-process` job's two
+native Vitest Release cases) is required for tag publication. To exercise that
+exact gate against a branch's current candidate before tagging, use GitHub
+Actions **Run workflow** on an npm-mode remote branch and enable **Run packed
+Host/Client Split qualification on this npm-mode branch**, leaving
+`split_process_test_file` empty. A non-empty file selector runs that one whole
+tracked Split Vitest file and proves only that file, not the Release gate;
+the file never enables the job by itself. Ordinary PRs and Source Mode skip
+the Split job; a manual request on a Source Mode or non-branch ref, or a file
+selector without the boolean, fails explicitly. See the
+[test guide](./testing.md#packed-split-qualification-release-gate-and-manual-runs)
+for the selection and refusal rules. A manual run qualifies only its actual
+candidate; it cannot replace a release-tag gate or authorize publication.
+When the Split job refuses a run, it uploads a safe `failure.json` (the
+selection, stage, exit code and counts; never raw output or credentials) as
+the `split-process-failure` artifact. Download it before rerunning:
 
 ```sh
 gh run download <RUN_ID> --name split-process-failure --dir <destination>
 ```
 
-Raw PTY logs and credentials are not included in that artifact.
+Raw PTY logs, reporter JSON and credentials are not included in that artifact.
 
 To recover a failed phase on the same candidate, use GitHub's **Re-run failed
 jobs** (`gh run rerun <RUN_ID> --failed`). Successful jobs and their artifacts

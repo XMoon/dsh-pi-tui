@@ -17,7 +17,7 @@
  *
  * EVIDENCE LEVEL: L5 (real official Client runtime over the in-process Host
  * carrier). This is NOT the real split-process qualification — the installed
- * two-PID lane is `scripts/split-process-smoke.mjs`.
+ * two-PID proof is the split-process Vitest business project.
  *
  * @module @xmoon76/dsh-pi-tui/remote-process-client-domain.test
  */

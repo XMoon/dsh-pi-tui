@@ -30,6 +30,9 @@
  *   node scripts/ci-verdict.mjs summary --mode <npm|source> --ref <github-ref> [--release] [--started <epoch>] \
  *     --phase <job>=<result>...
  *
+ * Both roles also accept `--event <name>`, `--run-split-process` and
+ * `--split-process-file-requested`; see `verdict()` for what they decide.
+ *
  * @module @xmoon76/dsh-pi-tui/scripts/ci-verdict
  */
 
@@ -154,10 +157,10 @@ function fail(message) {
 /**
  * Decide whether this run qualifies.
  *
- * @param {{role: 'qualify'|'summary', mode: string, ref: string, phases: Array<{name: string, result: string}>, eventName?: string, runSplitProcess?: boolean, release?: boolean, started?: string}} options
+ * @param {{role: 'qualify'|'summary', mode: string, ref: string, phases: Array<{name: string, result: string}>, eventName?: string, runSplitProcess?: boolean, splitProcessFileRequested?: boolean, release?: boolean, started?: string}} options
  * @returns {{ok: boolean, failures: string[], lines: string[], elapsedSeconds: number|null}} the verdict.
  */
-export function verdict({ role, mode, ref, phases, eventName = '', runSplitProcess = false, release = false, started }) {
+export function verdict({ role, mode, ref, phases, eventName = '', runSplitProcess = false, splitProcessFileRequested = false, release = false, started }) {
   const failures = []
   const byName = new Map()
   for (const phase of phases) byName.set(phase.name, phase.result)
@@ -205,7 +208,12 @@ export function verdict({ role, mode, ref, phases, eventName = '', runSplitProce
   // be exercised before a release tag exists; no other manual ref/mode may
   // claim that proof, and a Source Mode or tag-shaped manual request fails
   // explicitly instead of degrading into a green "skipped" run.
-  if (runSplitProcess && !(eventName === 'workflow_dispatch' && refOk
+  //
+  // A non-empty `split_process_test_file` selector is itself a request: a
+  // dispatch that names a file but leaves `run_split_process` off would
+  // otherwise skip the job and still read as a legitimate skipped proof.
+  if ((runSplitProcess || splitProcessFileRequested) && !(runSplitProcess === true
+    && eventName === 'workflow_dispatch' && refOk
     && /^refs\/heads\//u.test(ref) && mode === 'npm')) {
     failures.push('a manual split-process request is allowed only for npm workflow_dispatch on a refs/heads/... branch')
   }
@@ -270,7 +278,7 @@ function main() {
   const args = process.argv.slice(2)
   const role = args[0]
   if (role !== 'qualify' && role !== 'summary') {
-    console.error('usage: node scripts/ci-verdict.mjs <qualify|summary> --mode <npm|source> --ref <github-ref> [--event <event>] [--run-split-process] [--release] [--started <epoch>] --phase <job>=<result>...')
+    console.error('usage: node scripts/ci-verdict.mjs <qualify|summary> --mode <npm|source> --ref <github-ref> [--event <event>] [--run-split-process] [--split-process-file-requested] [--release] [--started <epoch>] --phase <job>=<result>...')
     process.exit(2)
   }
   const valueOf = (name) => {
@@ -294,6 +302,7 @@ function main() {
     ref,
     eventName: valueOf('--event') ?? process.env.GITHUB_EVENT_NAME ?? '',
     runSplitProcess: args.includes('--run-split-process'),
+    splitProcessFileRequested: args.includes('--split-process-file-requested'),
     phases,
     release: args.includes('--release'),
     started: valueOf('--started'),

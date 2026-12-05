@@ -173,7 +173,7 @@ test('--help alone exits zero and names the operator model/credential inputs', (
 test('the native lane stays an explicit opt-in outside test, pack and ordinary smokes', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.scripts?.['smoke:macos-cua'], 'node scripts/smoke/macos-cua-parity.mjs')
-  for (const scriptName of ['test', 'pack:release', 'verify:release', 'smoke:release', 'smoke:macos-split']) {
+  for (const scriptName of ['test', 'pack:release', 'verify:release', 'smoke:release']) {
     const body = pkg.scripts?.[scriptName]
     assert.equal(typeof body, 'string', `the ${scriptName} script is missing`)
     assert.doesNotMatch(body, /smoke:macos-cua\b|macos-cua-parity/u,

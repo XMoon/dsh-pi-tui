@@ -834,73 +834,6 @@ export function createSplitProcessScope() {
   }
 }
 
-/** The last `surface-status` record of a surface Client (no stdin channel). */
-export function lastSurfaceStatus(client) {
-  return client.records.filter(record => record.m4b2s === 'surface-status').at(-1)
-}
-
-/** Wait for a surface status matching the predicate. */
-export async function waitForSurfaceStatus(client, predicate, label, timeoutMs = 120_000) {
-  const started = Date.now()
-  const deadline = started + timeoutMs
-  /** Read the complete JSONL tail once, then re-check the status. */
-  const settleOrFail = (category, code) => {
-    const unread = client.finalRecordRead(label)
-    if (unread !== undefined) throw unread
-    const late = lastSurfaceStatus(client)
-    if (late !== undefined && predicate(late)) return late
-    throw new SplitSmokeWaitError(category, {
-      code,
-      waitLabel: label,
-      processRole: client.role,
-      elapsedMs: Date.now() - started,
-      process: client,
-    })
-  }
-  while (Date.now() < deadline) {
-    const status = lastSurfaceStatus(client)
-    if (status !== undefined && predicate(status)) return status
-    // A Client that died while the status never arrived is not a timeout: that
-    // is the failure itself, and it must not consume the whole budget. The
-    // poller stops on close, so the LAST line may still be unread — read it
-    // before deciding the status is missing.
-    if (client.exited) return settleOrFail('PROCESS_EXITED', 'PROCESS_EXITED_BEFORE_STATUS')
-    await sleep(25)
-  }
-  // Same read before a timeout: a status written just before the deadline must
-  // not be reported as never having arrived.
-  return settleOrFail('WAIT_TIMEOUT', 'SURFACE_STATUS_WAIT_TIMEOUT')
-}
-
-/** Wait for the first ready record among concurrent entries. */
-export async function waitForAnyReady(processes, label, timeoutMs) {
-  const started = Date.now()
-  const deadline = started + timeoutMs
-  while (Date.now() < deadline) {
-    for (const process of processes) {
-      const record = process.records.find(candidate => candidate.m4a0 === 'ready')
-      if (record !== undefined) return { process, record }
-    }
-    if (processes.every(process => process.exited)) {
-      // The close callback removed every contender from `activeProcesses`, so a
-      // report built later would show NO process at all for exactly the failure
-      // that involves all of them. Carry them on the error for the projection.
-      throw new SplitSmokeWaitError('PROCESS_EXITED', {
-        code: 'READY_RACE_EXITED',
-        waitLabel: label,
-        elapsedMs: Date.now() - started,
-        processes,
-      })
-    }
-    await sleep(25)
-  }
-  throw new SplitSmokeWaitError('WAIT_TIMEOUT', {
-    code: 'READY_RACE_TIMEOUT',
-    waitLabel: label,
-    elapsedMs: Date.now() - started,
-  })
-}
-
 /**
  * Wait until one seat is released.
  *
@@ -1029,10 +962,8 @@ export async function seatIsFree(name) {
 }
 
 // ── Shared operational helpers ───────────────────────────────────────────────
-// Moved out of `scripts/split-process-smoke.mjs` so the extracted selectable
-// scenarios and the still-inline full-lane blocks call the SAME implementation.
-// The Host HTTP/identity helpers are also consumed by the still-inline Web
-// qualification; PR2-D re-homes the Web-only part into its own owner module.
+// The Host HTTP/identity helpers consumed by the Supervisor, the Fresh smoke
+// and the Upgrade support module.
 
 /** The repository root, for the installed-payload helpers below. */
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -1072,18 +1003,6 @@ export function restoreFile(path, saved) {
   try { unlinkSync(path) } catch { /* missing is fine */ }
   writeFileSync(path, saved.bytes, { mode: saved.mode })
   chmodSync(path, saved.mode)
-}
-
-/** Wait for the ONE ready/failure outcome a Host or Client entry reports. */
-export async function waitForOutcome(process, label, timeoutMs = 120_000) {
-  return await process.waitFor(record => record.m4a0 === 'ready' || record.m4a0 === 'failure', label, timeoutMs)
-}
-
-/** Assert the refusal record carries the exact expected stable code. */
-export function expectFailureRecord(process, label, expectedCode) {
-  const failure = process.records.find(record => record.m4a0 === 'failure')
-  assert(failure !== undefined, `${label}: no failure record; records=${JSON.stringify(process.records.slice(-3))}`)
-  assert(failure.code === expectedCode, `${label}: expected ${expectedCode}, got ${JSON.stringify(failure.code ?? failure.error)}`)
 }
 
 /** The ONE installed dist chunk whose file name starts with the prefix. */
@@ -1138,65 +1057,4 @@ export async function connectCookie(origin, launch) {
   assert(setCookie.length > 0, '/connect returned no signed cookie')
   await response.body?.cancel()
   return setCookie[0].split(';', 1)[0].trim()
-}
-
-/** Every published Host identity field must match the expected facts. */
-export function assertIdentityFields(actual, expected, label) {
-  for (const key of [
-    'schema',
-    'scopeId',
-    'profileRealpath',
-    'instanceId',
-    'hostPid',
-    'hostStarttime',
-    'origin',
-    'protocol',
-    'bundleVersion',
-    'dshVersion',
-    'buildId',
-  ]) {
-    assert(actual?.[key] === expected?.[key], `${label}: ${key} mismatch`)
-  }
-}
-
-/** A Client's echoed Host facts must name the SAME Host the lane is proving. */
-export function assertClientHostFacts(client, host, label) {
-  for (const key of [
-    'scopeId',
-    'instanceId',
-    'hostPid',
-    'hostStarttime',
-    'origin',
-    'protocol',
-    'bundleVersion',
-    'dshVersion',
-    'buildId',
-  ]) {
-    assert(client?.[key] === host?.[key], `${label}: Client host ${key} mismatch`)
-  }
-}
-
-/**
- * Bounded wait for one qualification condition. A caller-owned `signal` stops
- * the polling loop for real: a race that only *returns* early would leave the
- * loop's own timer holding the process until the full budget.
- */
-export async function waitForCondition(predicate, label, timeoutMs, signal) {
-  const started = Date.now()
-  while (Date.now() - started < timeoutMs) {
-    if (signal?.aborted === true) {
-      throw new SplitSmokeWaitError('WAIT_TIMEOUT', {
-        code: 'QUALIFICATION_CONDITION_ABORTED',
-        waitLabel: label,
-        elapsedMs: Date.now() - started,
-      })
-    }
-    if (await predicate()) return true
-    await sleep(100)
-  }
-  throw new SplitSmokeWaitError('WAIT_TIMEOUT', {
-    code: 'QUALIFICATION_CONDITION_TIMEOUT',
-    waitLabel: label,
-    elapsedMs: Date.now() - started,
-  })
 }
