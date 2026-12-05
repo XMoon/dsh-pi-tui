@@ -2694,35 +2694,41 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         const verifyToken = workspaceIntent.intent.kind === 'host-path'
           ? intentOwner().beginPathVerification()
           : undefined
+        // ONE guard spans the resolve AND the launch phases: every superseded,
+        // aborted or refused exit that never reached the commit must terminate
+        // the verification it minted, so no live `verifying` state or
+        // operation-local removal memory outlives its attempt.
         let workspace: ResolvedWorkspaceSelection
-        try {
-          workspace = await deps.lifecycle.resolveWorkspace(workspaceIntent.intent, controller.signal, workspaceNewCapture)
-        } catch (error) {
-          const reason = supersededReasonOf()
-          if (reason !== undefined) return { kind: 'superseded', reason }
-          if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-          if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
-          if (error instanceof WorkspaceSelectionError && error.kind === 'superseded') {
-            return { kind: 'superseded', reason: 'workspace-changed' }
-          }
-          if (error instanceof LifecycleError && error.ownership === 'superseded') {
-            return { kind: 'superseded', reason: 'connection-changed' }
-          }
-          const message = safeErrorMessage(error)
-          intentOwner().rejectCreateResolution(workspaceIntent, message)
-          if (verifyToken !== undefined) intentOwner().rejectPathVerification(verifyToken, message)
-          deps.surface.reportFirstSessionCreateFailure(message)
-          return {
-            kind: 'refused',
-            message,
-            error,
-            recoverableWorkspace: error instanceof WorkspaceSelectionError && error.kind === 'refused',
-            joinedByInput: activationRecord.joinedByInput,
-          }
-        }
-
         let launched: Awaited<ReturnType<SessionRuntimeSurface['launchComposition']>>
         try {
+          try {
+            workspace = await deps.lifecycle.resolveWorkspace(workspaceIntent.intent, controller.signal, workspaceNewCapture)
+          } catch (error) {
+            const reason = supersededReasonOf()
+            if (reason !== undefined) return { kind: 'superseded', reason }
+            if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
+            if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
+            if (error instanceof WorkspaceSelectionError && error.kind === 'superseded') {
+              return { kind: 'superseded', reason: 'workspace-changed' }
+            }
+            if (error instanceof LifecycleError && error.ownership === 'superseded') {
+              return { kind: 'superseded', reason: 'connection-changed' }
+            }
+            const message = safeErrorMessage(error)
+            intentOwner().rejectCreateResolution(workspaceIntent, message)
+            // Keep the REAL failure reason visible; the finally below is then a
+            // no-op because this token is no longer current.
+            if (verifyToken !== undefined) intentOwner().rejectPathVerification(verifyToken, message)
+            deps.surface.reportFirstSessionCreateFailure(message)
+            return {
+              kind: 'refused',
+              message,
+              error,
+              recoverableWorkspace: error instanceof WorkspaceSelectionError && error.kind === 'refused',
+              joinedByInput: activationRecord.joinedByInput,
+            }
+          }
+
           const afterResolveReason = supersededReasonOf()
           if (afterResolveReason !== undefined) return { kind: 'superseded', reason: afterResolveReason }
           if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
