@@ -241,6 +241,8 @@ export interface StartProcessHostOptions {
   keylessApproval?: true
   /** Opt-in only: the official timed Question preset without a fixed deadline. */
   officialKeyedQuestion?: true
+  /** Opt-in only: two real Sessions use the same official Question callId. */
+  sharedQuestionKey?: true
   /** Opt-in only: the real seeded child approval/history producer. */
   interactionChildFork?: true
   questionEligibility?: true
@@ -2258,6 +2260,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.holdChild === undefined ? {} : { holdChild: options.holdChild }),
       ...(options.keylessApproval === undefined ? {} : { keylessApproval: options.keylessApproval }),
       ...(options.officialKeyedQuestion === undefined ? {} : { officialKeyedQuestion: options.officialKeyedQuestion }),
+      ...(options.sharedQuestionKey === undefined ? {} : { sharedQuestionKey: options.sharedQuestionKey }),
       ...(options.interactionChildFork === undefined ? {} : { interactionChildFork: options.interactionChildFork }),
       ...(options.questionEligibility === undefined ? {} : { questionEligibility: options.questionEligibility }),
       ...(options.timedQuestion === undefined ? {} : { timedQuestion: options.timedQuestion }),

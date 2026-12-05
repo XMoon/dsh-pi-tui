@@ -6109,6 +6109,12 @@ async function handleStartHost(message) {
     if (message.officialKeyedQuestion === true && message.timedQuestion === true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST officialKeyedQuestion and timedQuestion are separate variants')
     }
+    if (message.sharedQuestionKey !== undefined && message.sharedQuestionKey !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST sharedQuestionKey may only be true when set')
+    }
+    if (message.sharedQuestionKey === true && scenario !== 'question') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST sharedQuestionKey requires the question workload')
+    }
     if (message.interactionChildFork !== undefined && message.interactionChildFork !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST interactionChildFork may only be true when set')
     }
@@ -6358,9 +6364,6 @@ async function handleStartHost(message) {
                         : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
-        if (message.interactionChildFork === true) {
-          appendFileSync(processC1Work.patchPath, '\n- id: subagent\n  config:\n    maxDepth: 2\n', { mode: 0o600 })
-        }
       }
       const workloadLabel = `${scenario}-${generationLabel}`
       workloadRoot = scenario === 'job'
@@ -6643,6 +6646,10 @@ async function handleStartHost(message) {
       }
       if (message.officialKeyedQuestion === true) {
         env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.timedPatchPath
+      }
+      if (message.sharedQuestionKey === true) {
+        env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.timedPatchPath
+        env.C1_SHARED_QUESTION_CALL_ID = 'interaction-shared-question-key'
       }
       if (message.interactionChildFork === true) {
         lifecycleControlPath = join(workloadRoot, 'lifecycle-control')

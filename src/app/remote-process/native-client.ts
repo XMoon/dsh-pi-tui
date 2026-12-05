@@ -4590,7 +4590,6 @@ function createNativeInteractionReceivers(
     readonly binding: object
     readonly callId: string
     generation: Generation
-    live: boolean
   }
 
   interface LiveInvocation {
@@ -4598,7 +4597,6 @@ function createNativeInteractionReceivers(
     readonly session: unknown
     readonly binding: object
     readonly official: AbortSignal
-    readonly callId: string | undefined
     readonly questionRecord: LiveQuestionRecord | undefined
     captured: Generation
   }
@@ -4609,8 +4607,8 @@ function createNativeInteractionReceivers(
       .find(handle => !handle.isClosed && handle.bindingIdentity() === binding && handle.isCurrentBinding())
 
   const hasLiveQuestion = (sessionId: string, binding: object, callId: string, generation: Generation): boolean =>
-    [...liveQuestionRecords].some(record => record.live
-      && record.sessionId === sessionId
+    [...liveQuestionRecords].some(record =>
+      record.sessionId === sessionId
       && record.binding === binding
       && record.callId === callId
       && record.generation !== undefined
@@ -4811,7 +4809,11 @@ function createNativeInteractionReceivers(
       const className = attemptClass(invocation, handle)
       if (className === 'permanent') return { kind: 'permanent' }
       if (className === 'retry') return { kind: 'retry' }
-      const callback = Promise.resolve().then(() => invoke(callbackSignal))
+      // Invoke synchronously after the final fence: no microtask gap may let
+      // a queued close enter the consumer with an already-aborted attempt.
+      const callback = (() => {
+        try { return Promise.resolve(invoke(callbackSignal)) } catch (error) { return Promise.reject(error) }
+      })()
       const value = await abortable(callback, callbackSignal)
       const post = attemptClass(invocation, handle)
       if (post === 'permanent') return { kind: 'permanent' }
@@ -4876,7 +4878,7 @@ function createNativeInteractionReceivers(
     const callId = request.wait?.callId ?? planCallId
     const keyed = typeof callId === 'string'
     const record: LiveQuestionRecord | undefined = keyed
-      ? { sessionId, binding, callId, generation: undefined, live: true }
+      ? { sessionId, binding, callId, generation: undefined }
       : undefined
     if (record !== undefined) liveQuestionRecords.add(record)
     const invocation: LiveInvocation = {
@@ -4884,7 +4886,6 @@ function createNativeInteractionReceivers(
       session,
       binding,
       official,
-      callId: keyed ? callId : undefined,
       questionRecord: record,
       captured: currentGeneration(state),
     }
@@ -4899,10 +4900,7 @@ function createNativeInteractionReceivers(
         signal,
       }), value => ({ answers: officialQuestionAnswers(value as NativeQuestionAnswer) }))
     } finally {
-      if (record !== undefined) {
-        record.live = false
-        liveQuestionRecords.delete(record)
-      }
+      if (record !== undefined) liveQuestionRecords.delete(record)
       pending -= 1
       changed()
       continued?.reconcile()
@@ -4924,7 +4922,6 @@ function createNativeInteractionReceivers(
       session,
       binding,
       official,
-      callId: keyed ? callId : undefined,
       questionRecord: undefined,
       captured: currentGeneration(state),
     }

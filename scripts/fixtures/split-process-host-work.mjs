@@ -591,7 +591,7 @@ const B1_APPROVAL_B_MARKER = 'B1_APPROVAL_B'
 const B1_ECHO_TOOL = 'mcp__b1scope__echo'
 const B1_HOLD_TOOL = 'mcp__b1scope__hold'
 const B1_FAIL_TOOL = 'mcp__b1scope__fail'
-const B1_PROMPT_PATTERN = /\b(B1_(?:ECHO|HOLD|FAIL|PLAIN|APPROVAL)_[AB])\b(?:\s+([A-Za-z0-9_-]+))?/u
+const B1_PROMPT_PATTERN = /\b(B1_(?:ECHO|HOLD|FAIL|PLAIN|APPROVAL|QUESTION)_[AB])\b(?:\s+([A-Za-z0-9_-]+))?/u
 
 /** The newest authored B1 prompt marker and its optional nonce. */
 function b1PromptOf(messages) {
@@ -2644,6 +2644,35 @@ class C1Model extends LlmAdapter {
         yield* this.textAnswer(`interaction-child-fork-complete ${token}`)
         return
       }
+      if (phaseText.includes('interaction-child-question-fork') && !this.toolIssued.has(`interaction-child-question-fork:${sessionId}`)) {
+        this.toolIssued.add(`interaction-child-question-fork:${sessionId}`)
+        this.toolIssued.add(sessionId)
+        yield* this.toolCall('subagent_fork', `interaction-child-question-fork-${sessionId}`, {
+          description: 'G2-1 delegated child Question refusal',
+          prompt: `interaction-child-question ${token}`,
+        })
+        return
+      }
+      if (phaseText.includes('interaction-child-question-fork') && afterTool === true) {
+        yield* this.textAnswer(`interaction-child-question-fork-complete ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-question')) {
+        if (afterTool !== true) {
+          this.toolIssued.add(sessionId)
+          yield* this.toolCall('ask_user_question', `interaction-child-question-${sessionId}`, {
+            questions: [{
+              id: 'c1-question',
+              question: 'Continue the delegated child test?',
+              options: [{ label: 'Proceed' }, { label: 'Cancel' }],
+            }],
+            timeout: -1,
+          })
+          return
+        }
+        yield* this.textAnswer(`interaction-child-question-answer ${token}`)
+        return
+      }
       if (phaseText.includes('interaction-child-approval')) {
         if (afterTool !== true) {
           this.toolIssued.add(sessionId)
@@ -2749,7 +2778,7 @@ class C1Model extends LlmAdapter {
             // Real tool-call ids are unique across turns and Host restarts. The
             // fixture must not reuse the original id when a resumed Session asks
             // its next scripted Question, or withdrawal proofs become ambiguous.
-            id: `c1-question-${sessionId}-${createHash('sha256')
+            id: process.env.C1_SHARED_QUESTION_CALL_ID ?? `c1-question-${sessionId}-${createHash('sha256')
               .update(`${sessionId}:${process.pid}:${Date.now()}`).digest('hex').slice(0, 8)}`,
             name: 'ask_user_question',
             arguments: JSON.stringify({
@@ -3182,6 +3211,39 @@ class C1Model extends LlmAdapter {
         afterTool,
         nativeSystemPrompt: nativeAppendRequestFacts(options),
       })
+      if (prompt.marker === 'B1_QUESTION_A' && !afterTool) {
+        const questionKey = `b1-question:${sessionId}`
+        if (!this.toolIssued.has(questionKey)) {
+          this.toolIssued.add(questionKey)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `b1-question-${sessionId}`,
+              name: 'ask_user_question',
+              arguments: JSON.stringify({
+                questions: [{
+                  id: 'c1-question',
+                  question: 'Continue the contribution-loss test?',
+                  options: [{ label: 'Proceed' }, { label: 'Cancel' }],
+                }],
+                timeout: -1,
+              }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+      }
+      if (prompt.marker === 'B1_QUESTION_A' && afterTool) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `b1 question answer ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `b1 question answer ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       if ((prompt.marker === B1_APPROVAL_A_MARKER || prompt.marker === B1_APPROVAL_B_MARKER) && !afterTool) {
         const approvalKey = `b1-approval:${sessionId}`
         if (!this.toolIssued.has(approvalKey)) {
