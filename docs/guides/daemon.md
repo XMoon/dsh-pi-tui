@@ -366,12 +366,14 @@ in-flight work survives the Host change.
 **Across the `local/2` → `local/3` protocol boundary**, the same-protocol
 hot-upgrade path above does not apply. A newer Client refuses an older
 reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before authentication and never
-stops, replaces or starts a second Host. Finish important work first, use the
-OLD compatible CLI (or its normal daemon management path) to stop the old Host,
-then install the new package and start it. If the new CLI is already installed
-while the old Host is still running, use a still-available matching older
-installation or its original management command to stop it; do not guess the
-PID or force-kill it, and do not fabricate an incompatible stop bypass. The
+stops, replaces or starts a second Host on its own. Finish important work first.
+If the new CLI is already installed while the old Host is still running,
+`daemon status` reports it as `incompatible` and the new CLI's explicit
+`daemon stop` or `daemon restart` can manage an independent Host whose identity
+it can authenticate (the stop may interrupt running work, as above). A Host
+whose identity cannot be proven, or one owned by a native service, is still
+refused: use the old matching CLI or the native manager instead. Never guess the
+PID or force-kill it. The
 protocol bump does not change the Session JSONL/Workspace data format or the
 package SemVer.
 

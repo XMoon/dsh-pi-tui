@@ -1229,16 +1229,43 @@ test('uninstall removes a verified incompatible Host unit', { skip: process.plat
   assert.equal(systemctl.calls.some(args => args.includes('stop')), true)
 })
 
-test('a live Host with a different DSH runtime reports incompatible, not stopped', async t => {
+const INCOMPATIBLE_HOSTS: ReadonlyArray<readonly [string, Partial<LinuxLocalInstanceRecord>]> = [
+  ['protocol', { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL }],
+  ['DSH runtime', { dshVersion: '0.1.0' }],
+]
+
+for (const [kind, overrides] of INCOMPATIBLE_HOSTS) {
+  test(`status reports an authenticated Host with a different ${kind} as incompatible, never ready or stopped`, async t => {
+    const fx = fixture(t)
+    const record = recordOf(fx.scope, overrides)
+    const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate: async () => ({ record, cookie: 'c', identity: record }),
+      observeAcpStatus: async () => { throw new Error('an incompatible Host never receives the business ACP request') },
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.match(result.stdout, /^host=incompatible$/mu)
+    assert.match(result.stdout, /^compatibility=incompatible$/mu)
+    assert.match(result.stdout, /^manager=process$/mu, 'the proven independent process is attributed truthfully')
+    assert.match(result.stdout, /^acp=unavailable$/mu)
+    assert.doesNotMatch(result.stdout, /acp-socket=/u)
+  })
+}
+
+test('status of an incompatible Host that cannot prove its identity reports the authentication failure and no supervisor', async t => {
   const fx = fixture(t)
   const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
   const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
     readRecord: () => record,
     inspectProcess: () => 'alive',
+    authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'launch material rejected') },
   }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assertCode(result, 3, /launch material rejected/u)
   assert.match(result.stdout, /^host=incompatible$/mu)
   assert.match(result.stdout, /^compatibility=incompatible$/mu)
+  assert.match(result.stdout, /^manager=unmanaged$/mu)
+  assert.match(result.stdout, /^acp=unavailable$/mu)
 })
 
 test('an unreadable registry is nonzero with an unknown Host, never stopped', async t => {
@@ -3051,6 +3078,127 @@ test('restart starts a fresh authenticated instance after the old Host stopped',
   assertCode(result, 0)
   assert.equal(ensured, 1)
   assert.match(result.stdout, /^instance=22222222$/mu)
+})
+
+const HOST_ENTRY = (fx: Fixture): string => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`
+
+for (const [kind, overrides] of INCOMPATIBLE_HOSTS) {
+  test(`stop signals the exact authenticated independent Host with a different ${kind} once`, { skip: process.platform !== 'linux' }, async t => {
+    const fx = fixture(t)
+    const record = recordOf(fx.scope, { hostPid: 7777, ...overrides })
+    let alive = true
+    const signals: Array<[number, NodeJS.Signals]> = []
+    const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+      readRecord: () => (alive ? record : undefined),
+      inspectProcess: () => (alive ? 'alive' : 'dead'),
+      authenticate: async () => ({ record, cookie: 'c', identity: record }),
+      readCmdline: () => HOST_ENTRY(fx),
+      readStarttime: () => (alive ? record.hostStarttime : undefined),
+      kill: (pid, signal) => { signals.push([pid, signal]); alive = false },
+      sleep: async () => {},
+      now: () => 0,
+    }))
+    assertCode(result, 0)
+    assert.deepEqual(signals, [[7777, 'SIGTERM']])
+    assert.match(result.stdout, /^host=stopped$/mu)
+  })
+}
+
+test('restart of an authenticated incompatible independent Host starts a compatible instance only after the old one is terminal', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const oldRecord = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  const newRecord = recordOf(fx.scope, { instanceId: '44444444-4444-4444-8444-444444444444', hostPid: 4444 })
+  let alive = true
+  let ensured = 0
+  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+    readRecord: () => (alive ? oldRecord : (ensured > 0 ? newRecord : undefined)),
+    inspectProcess: recordValue => (recordValue.instanceId === newRecord.instanceId || alive ? 'alive' : 'dead'),
+    authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+    readCmdline: () => HOST_ENTRY(fx),
+    readStarttime: () => oldRecord.hostStarttime,
+    kill: () => { alive = false },
+    ensureHost: async () => {
+      assert.equal(alive, false, 'the replacement starts only after the old instance is terminal')
+      ensured += 1
+      return { record: newRecord, cookie: 'c', identity: newRecord }
+    },
+    sleep: async () => {},
+    now: () => 0,
+  }))
+  assertCode(result, 0)
+  assert.equal(ensured, 1)
+  assert.match(result.stdout, /^previous=11111111$/mu)
+  assert.match(result.stdout, /^instance=44444444$/mu)
+})
+
+for (const verb of ['stop', 'restart'] as const) {
+  test(`${verb} refuses an incompatible independent Host that cannot prove its identity, even beside an idle verified unit`, { skip: process.platform !== 'linux' }, async t => {
+    const fx = fixture(t)
+    const unit = writeOwnedUnit(fx)
+    const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
+    const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+    const result = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'launch material rejected') },
+      readCmdline: () => HOST_ENTRY(fx),
+      readStarttime: () => record.hostStarttime,
+      kill: () => { throw new Error('an unauthenticated Host must not be signalled') },
+      ensureHost: async () => { throw new Error('an unauthenticated Host must not be replaced') },
+    }))
+    assertCode(result, 3, /launch material rejected/u)
+    assert.equal(systemctl.calls.some(args => args.includes('stop') || args.includes('start')), false)
+  })
+}
+
+test('stop refuses and signals nothing when the registry names another instance after the fresh authentication', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  const replacement = recordOf(fx.scope, { instanceId: '66666666-6666-4666-8666-666666666666' })
+  let authentications = 0
+  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+    readRecord: () => (authentications >= 2 ? replacement : record),
+    inspectProcess: () => 'alive',
+    authenticate: async () => { authentications += 1; return { record, cookie: 'c', identity: record } },
+    readCmdline: () => HOST_ENTRY(fx),
+    readStarttime: () => record.hostStarttime,
+    kill: () => { throw new Error('a replaced registry must not be signalled') },
+  }))
+  assertCode(result, 3, /registry changed before the stop dispatch/u)
+})
+
+test('restart does not start a Host when a live successor appears after the old instance stopped', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const oldRecord = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  const successor = recordOf(fx.scope, { instanceId: '88888888-8888-4888-8888-888888888888', hostPid: 8888 })
+  let stopped = false
+  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+    readRecord: () => (stopped ? successor : oldRecord),
+    inspectProcess: recordValue => (recordValue.instanceId === successor.instanceId ? 'alive' : stopped ? 'dead' : 'alive'),
+    authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
+    readCmdline: () => HOST_ENTRY(fx),
+    readStarttime: () => oldRecord.hostStarttime,
+    kill: () => { stopped = true },
+    ensureHost: async () => { throw new Error('a live successor must not be controlled or replaced') },
+    sleep: async () => {},
+    now: () => 0,
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.match(result.stderr, /Host restart may already be committed/u)
+})
+
+test('start and the ACP stdio target never authenticate or replace an incompatible live Host', { skip: process.platform !== 'linux' }, async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
+  const deps = depsOf(fx, {
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => { throw new Error('the business path must not authenticate an incompatible Host') },
+    ensureHost: async () => { throw new Error('an incompatible Host must not be replaced by start') },
+  })
+  assertCode(await runDaemonControl({ verb: 'start' }, fx.profile, deps), 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.deepEqual(await readAcpStdioTarget(fx.profile, undefined, deps), { kind: 'host-unavailable' })
 })
 
 // ── logs ────────────────────────────────────────────────────────────────────

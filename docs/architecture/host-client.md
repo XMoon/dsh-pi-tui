@@ -429,7 +429,8 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   same authenticated carrier and leaves the live Host, its work and its
   registry/launch files untouched. A Client whose protocol or DSH runtime
   differs is refused before authentication, also leaving the live Host
-  untouched.
+  untouched. Only an explicit daemon `stop`/`restart` may authenticate such a
+  Host, to manage it as an independent process (see host-daemon.md).
 - **Explicit Host-stop-on-exit (M6 UX PR2).** The ordinary Client detach above
   is the default and never stops a Host. ONE narrow, separately authorized
   exception exists: when a running Daemon Client has itself made a verified
@@ -641,8 +642,8 @@ compares only the protocol and exact DSH runtime, while the Host must publish
 its own exact protocol, bundle, DSH runtime and build fingerprint.
 Authentication then compares every identity field, including the Host buildId
 and bundle, against the registry, and generation currentness compares the same
-Host's full identity. A protocol or DSH mismatch never stops, replaces or
-mutates the live Host; the Client reports the refusal and in-memory work stays
+Host's full identity. A protocol or DSH mismatch never lets a Client stop, replace or
+mutate the live Host; the Client reports the refusal and in-memory work stays
 with the Host.
 
 ### Host composition and the built-in PiTui runtime

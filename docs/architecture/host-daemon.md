@@ -465,7 +465,14 @@ result is the verification it owns (no extra polling).
 - **Authentication or compatibility failure is reported, not auto-recovered.**
   A live Host that fails the Cookie/identity/starttime handshake is
   `unresponsive`; one whose protocol or DSH runtime differs is `incompatible`.
-  Both are nonzero diagnostics, and the product never restarts, stops,
+  For `status` and for an explicit `stop`/`restart` of an independent Host (no
+  supervisor owns it) the same authentication chain also runs for an
+  incompatible Host: identity proven keeps `host=incompatible` (never `ready`)
+  and `manager=process`, and admits the one verified SIGTERM; identity not
+  proven refuses with that authentication failure. `restart` starts a Host only
+  after the old instance is terminal and the scope shows no live successor.
+  Business paths (`start`, ACP/Web, Client attach) still refuse an incompatible
+  Host before authentication. Both are nonzero diagnostics, and the product never restarts, stops,
   rewrites or enables a service definition on its own. An explicit `stop`,
   `restart` or `uninstall` may still act on an already-verified current-Profile
   service when the manager is available and its `MainPID`/printed PID is the
