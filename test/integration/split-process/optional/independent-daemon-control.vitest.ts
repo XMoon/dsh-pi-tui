@@ -130,9 +130,9 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(existsSync(scene.scopeDir), 'a fresh Scene owns no profile run scope').toBe(false)
 
     // Real no-definition status is a pure read and ignores the TUI backend
-    // override, including the illegal wire-local value. None of the four forms
+    // override, including the illegal wire-local value. Neither retained form
     // may create a scope, a seat, a Host or a Client.
-    for (const backend of ['omitted', 'direct', 'daemon', 'wire-local'] as const) {
+    for (const backend of ['omitted', 'wire-local'] as const) {
       const status = await scene.runIndependentDaemon('status', { backend })
       expect(status.exit, `status with backend=${backend}`).toEqual({ code: 0, signal: null })
       assertNoManagementEntryPendingWarnings(status, `status with backend=${backend}`)

@@ -139,7 +139,7 @@ let independentAdminSeat
 let independentAdminSeatAcquisition
 const INDEPENDENT_ADMIN_SEAT_PREFIX = '\0dsh-pi-tui-admin-'
 const INDEPENDENT_DAEMON_VERBS = new Set(['status', 'start', 'stop', 'restart', 'logs', 'uninstall'])
-const INDEPENDENT_DAEMON_BACKENDS = new Set(['omitted', 'direct', 'daemon', 'wire-local'])
+const INDEPENDENT_DAEMON_BACKENDS = new Set(['omitted', 'wire-local'])
 /** The one in-flight two-cold batch, or undefined outside it. */
 let publicActivePair
 /**
@@ -15105,7 +15105,7 @@ function validateIndependentDaemonInput(message) {
     throw new Error('INPUT_UNQUALIFIED: INDEPENDENT_DAEMON label must be a path-safe lowercase component')
   }
   if (message.backend !== undefined && !INDEPENDENT_DAEMON_BACKENDS.has(message.backend)) {
-    throw new Error('INPUT_UNQUALIFIED: INDEPENDENT_DAEMON backend must be omitted, direct, daemon or wire-local')
+    throw new Error('INPUT_UNQUALIFIED: INDEPENDENT_DAEMON backend must be omitted or wire-local')
   }
   if (message.backend !== undefined && verb !== 'status') {
     throw new Error('INPUT_UNQUALIFIED: only daemon status accepts a backend override')

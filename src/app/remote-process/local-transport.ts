@@ -256,15 +256,6 @@ function cookieFetch(
   // then recover through the SAME read owner once the marker is removed. The
   // smoke owns the marker; production never sets this variable.
   const failPresetRosterDir = process.env.SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER
-  const expireOperatorOnce = process.env.SPLIT_PROCESS_CLIENT_EXPIRE_OPERATOR_ONCE
-  /**
-   * Qualification-only delay before the forged operator expires: a real TTL
-   * can only elapse while the Client is already live, so the injected 401 must
-   * land mid-session instead of inside the startup request chain.
-   */
-  const expireOperatorAfterMs = Number(process.env.SPLIT_PROCESS_CLIENT_EXPIRE_OPERATOR_AFTER_MS ?? '0')
-  const installedAt = Date.now()
-  let expiredOperatorInjected = false
   return async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.href, `${origin}/`)
     if (url.origin !== origin) {
@@ -272,20 +263,6 @@ function cookieFetch(
     }
     const headers = new Headers(init.headers)
     if (includeCookie) headers.set('cookie', currentCookie())
-    // Qualification-only: forge the operator Cookie on exactly ONE replayable
-    // request whose route contains this substring ('1' matches any), so the
-    // Host answers a REAL 401 and the operator-recovery path runs against the
-    // real wire at a controlled point in the scene. Production never sets it.
-    const forgeThis = expireOperatorOnce !== undefined
-      && Date.now() - installedAt >= expireOperatorAfterMs
-      && (expireOperatorOnce === '1' || url.pathname.includes(expireOperatorOnce))
-    if (!expiredOperatorInjected && forgeThis
-      && typeof init.body === 'string' && !url.pathname.includes('$events/')) {
-      expiredOperatorInjected = true
-      const pair = currentCookie()
-      const separator = pair.indexOf('=')
-      headers.set('cookie', `${separator > 0 ? pair.slice(0, separator) : 'dsh-auth'}=qualification-forged-operator`)
-    }
     const request: LocalRequestInit = { ...init, headers, redirect: 'manual', cache: 'no-store' }
     if (failPresetRosterDir !== undefined && failPresetRosterDir !== ''
       && typeof init.body === 'string'
@@ -935,9 +912,8 @@ export async function installLocalTransport(
   )
   // The official unary carrier is ONE installation-lifetime object, exactly
   // like `fetchAuthenticated`: its once-only qualification injections (the
-  // prompt/model ACK drops and the forged operator Cookie) are factory-local
-  // state. Constructing it per request would reset those flags and the
-  // AFTER_MS timer on every RPC.
+  // prompt/model ACK drops) are factory-local state. Constructing it per
+  // request would reset those flags on every RPC.
   const fetchOfficial = cookieFetch(
     origin,
     () => cookie,

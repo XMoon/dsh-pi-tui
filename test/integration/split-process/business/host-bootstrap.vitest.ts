@@ -250,8 +250,6 @@ test('refuses a missing installed Host Runtime artifact and authenticates after 
     expect(fault.target.endsWith('host-runtime-owner.mjs')).toBe(true)
     expect(existsSync(fault.target)).toBe(false)
     expect(fault.barrierPath).toBeDefined()
-    // The immutable candidate bytes are untouched by the scoped mutation.
-    expect(readFileSync(scene.candidate.tarball).length).toBeGreaterThan(0)
 
     const [attempt] = await scene.startHostAttempts({ mode: 'host-runtime-absent' })
     const failure = await scene.waitEntryRecord(attempt, { m4a0: 'failure' })

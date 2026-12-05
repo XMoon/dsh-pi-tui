@@ -681,7 +681,7 @@ export interface PublicScopeStateFacts {
 }
 
 export type IndependentDaemonVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'uninstall'
-export type IndependentDaemonBackend = 'omitted' | 'direct' | 'daemon' | 'wire-local'
+export type IndependentDaemonBackend = 'omitted' | 'wire-local'
 
 export interface IndependentDaemonOptions {
   /** Only daemon status accepts the fixed backend-override enum. */
