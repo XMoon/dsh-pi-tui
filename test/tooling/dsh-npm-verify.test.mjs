@@ -170,7 +170,7 @@ test('Source Mode matrix uses a clean distribution-aware fresh install; the pi2d
   // The published pi2dsh probe resolves its own published pairing on every run
   // and never consults a source pack or the formal qualification graph.
   assert.match(ecosystem, /needs:\n\s+- dsh-context\n\s+- candidate/u)
-  assert.match(ecosystem, /if: \$\{\{ always\(\) && needs\.dsh-context\.result == 'success' && needs\.candidate\.result == 'success' \}\}/u)
+  assert.match(ecosystem, /if: \$\{\{ always\(\) && github\.event_name == 'workflow_dispatch' && inputs\.run_pi2dsh_compat && needs\.dsh-context\.result == 'success' && needs\.candidate\.result == 'success' \}\}/u)
   assert.doesNotMatch(ecosystem, /needs\.qualify\.result/u)
   assert.doesNotMatch(ecosystem, /prepare-dsh-source/u)
   assert.match(ecosystem, /continue-on-error: true/u)

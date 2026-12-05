@@ -377,7 +377,13 @@ test('the optional ecosystem job is independent, visible and non-blocking', () =
   const graph = workflow()
   const job = graph.jobs['ecosystem-compat']
   assert.deepEqual(needsOf(job).sort(), ['candidate', 'dsh-context'],
-    'the probe must run whenever a provisional candidate exists, independent of the formal qualification')
+    'the requested probe consumes the candidate independently of formal qualification')
+  const manualInput = (graph.on ?? graph['on'])?.workflow_dispatch?.inputs?.run_pi2dsh_compat
+  assert.equal(manualInput?.type, 'boolean')
+  assert.equal(manualInput.default, false)
+  assert.equal(manualInput.required, false)
+  assert.match(graph.concurrency.group, /inputs\.run_pi2dsh_compat.*-pi2dsh-manual/u,
+    'an explicit external compatibility run is isolated from ordinary pushes')
   assert.equal(job['continue-on-error'], true, 'the job failure stays visible but never fails the workflow')
   assert.equal(job.outputs, undefined, 'there is no disposition transport and therefore no second ecosystem truth')
 

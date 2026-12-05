@@ -102,8 +102,9 @@ the published npm ecosystem and requires online registry access; `--distribution
 INVESTIGATIVE manual run that ignores only the bridge's DSH peers; it is never
 used in CI and never produces a published compatibility claim.
 
-The checks are optional external-ecosystem signals: the `ecosystem-compat` job
-uses Job-level `continue-on-error`, is not a dependency of the release
+The `ecosystem-compat` job is disabled by default. To run it, use CI's **Run
+workflow** with `run_pi2dsh_compat` enabled (npm or Source Mode). It
+uses job-level `continue-on-error`, is not a dependency of the release
 qualification graph, and its own job/log/debug artifact is the only authority
 for its result. The official preset, runtime-boundary and Source Mode lanes
 remain the hard gates for this repository's own qualification.
