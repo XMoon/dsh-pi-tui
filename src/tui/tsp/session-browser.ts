@@ -1259,29 +1259,37 @@ function renameLayer(panel: SessionBrowserPanel): Node {
       },
     ],
   }
+  // The Browser is an INLINE surface region: the client paints `layer` over the
+  // live transcript on the same rows. A bare field is transparent, so the
+  // chat's lines would show through its label and hint. The SAME non-modal
+  // overlay card the Actions picker already gets gives the editor an opaque
+  // surface; `modal:false` keeps the layer's existing seat semantics (no
+  // modal-first takeover, Back/Close ladders unchanged).
   return ui.col(
-    { key: `session-browser-rename-layer-${panel.serial}-${panel.pageVisit}`, gap: 'sm' },
-    ui.text({ key: `session-browser-rename-title-${panel.serial}-${panel.pageVisit}`, text: 'Rename session' }),
-    ui.text({
-      key: `session-browser-rename-target-${panel.serial}-${panel.pageVisit}`,
-      text: `Target: ${sanitizeTerminalText(shortSessionId(targetSessionId))}`,
-      tone: 'muted',
-    }),
-    // The native labelled form field owns the label and the help line; the
-    // field is the one control, so no hand-painted label/hint rows exist.
-    ui.field(
+    { key: `session-browser-rename-layer-${panel.serial}-${panel.pageVisit}` },
+    ui.overlay(
       {
-        key: `session-browser-rename-field-${panel.serial}-${panel.pageVisit}`,
-        label: 'Session title',
-        // Stacked: the label sits above and the field keeps the full layer
-        // width (the `row` variant squeezes the control into a narrow column
-        // beside the label, hiding a long title behind the attached buttons).
-        variant: 'stacked',
-        hint: submitting
-          ? 'Saving title…'
-          : 'The Host normalizes the accepted title. Save replaces the Session title; Cancel leaves it unchanged.',
+        key: `session-browser-rename-card-${panel.serial}-${panel.pageVisit}`,
+        modal: false,
+        anchor: 'center',
+        size: 'md',
+        head: 'Rename session',
+        meta: `Target: ${sanitizeTerminalText(shortSessionId(targetSessionId))}`,
       },
-      ui.input(props),
+      ui.field(
+        {
+          key: `session-browser-rename-field-${panel.serial}-${panel.pageVisit}`,
+          label: 'Session title',
+          // Stacked: the label sits above and the field keeps the full card
+          // width (the `row` variant squeezes the control into a narrow column
+          // beside the label, hiding a long title behind the attached buttons).
+          variant: 'stacked',
+          hint: submitting
+            ? 'Saving title…'
+            : 'The Host normalizes the accepted title. Save replaces the Session title; Cancel leaves it unchanged.',
+        },
+        ui.input(props),
+      ),
     ),
   )
 }

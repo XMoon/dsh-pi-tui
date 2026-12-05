@@ -283,21 +283,24 @@ production default; TSP keeps the experimental opt-in described in
   exact target is no longer painted, and a stale/closed/replaced surface
   dispatches nothing.
 - **Rename is the last Session mutation verb of the same native layer.** It
-  opens a same-layer native single-line form field (no second Picker, overlay
-  or preview) with the accepted raw title prefilled as the field's text and
-  caret; the client's native `edit` event updates the same raw buffer, and the
-  field's own attached `Cancel` and `Save` buttons (plus the equivalent Esc /
-  Enter keys) carry the page's revision token through the shared
-  selected-title owner. A title only a list/cache/predecessor hint shows is
-  not an editable prefill; the selected exact Inspector cut's own value or
-  proved null is the prefill. The original target/context/format/archive and
-  current page/seat remain the write admission; Save does not compare the old
-  title value. A changed roster/Search target, lost edit seat or genuine
-  identity/ownership change makes Save stale. A proved empty title prefill
-  stays empty. The row title is never optimistically rewritten; the shared
-  read owner's post-settlement authoritative refresh owns the visible title
-  and Search metadata. An empty title disables Save; a pending Save disables
-  both buttons and shows the busy state.
+  opens a same-layer non-modal overlay card (the same card surface the Actions
+  picker gets, so the inline transcript cannot show through the editor; no
+  modal-first takeover, so Back/Close ladders are unchanged) holding ONE
+  native single-line form field with the accepted raw title prefilled as the
+  field's text and caret; the client's native `edit` event updates the same
+  raw buffer, and the field's own attached `Cancel` and `Save` buttons (plus
+  the equivalent Esc / Enter keys) carry the page's revision token through
+  the shared selected-title owner. A title only a list/cache/predecessor hint
+  shows is not an editable prefill; the selected exact Inspector cut's own
+  value or proved null is the prefill. The original
+  target/context/format/archive and current page/seat remain the write
+  admission; Save does not compare the old title value. A changed
+  roster/Search target, lost edit seat or genuine identity/ownership change
+  makes Save stale. A proved empty title prefill stays empty. The row title
+  is never optimistically rewritten; the shared read owner's post-settlement
+  authoritative refresh owns the visible title and Search metadata. An empty
+  title disables Save; a pending Save disables both buttons and shows the
+  busy state.
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a
