@@ -326,37 +326,20 @@ to keep the repository's pinned Node/pnpm toolchain.
 artifact path: the artifact must never depend on the developer git/CI
 environment.
 
-### Packed Split qualification (release gate and manual runs)
-
 The packed Split qualification is the CI `split-process` job: two native
-Vitest Release cases against the ONE downloaded candidate tarball — the
-installed public CLI multi-Client/durable-Session journey
-(`split-process-business`, `session-write-recovery.vitest.ts`) and the
-installed Web composition with a real Chromium (`split-process-browser`,
-`web-composition.vitest.ts`). It is required on every npm release-tag push and
-is not part of local `verify:release`: ordinary PRs and Source Mode skip it,
-and a skipped status is never the proof.
+Vitest Release cases against the ONE downloaded candidate tarball, required on
+every npm release-tag push. It is not a local lane: ordinary PRs and Source
+Mode skip it, and a skipped status is never the proof.
 
-To exercise the same candidate-backed gate on an npm-mode branch before
-tagging, use GitHub Actions **Run workflow** on that branch with **Run packed
-Host/Client Split qualification on this npm-mode branch**
-(`run_split_process=true`):
-
-- an empty **Optional Split Vitest file** runs the two fixed Release cases;
-- a non-empty value runs ONE whole tracked
-  `test/integration/split-process/{business,optional,browser}/*.vitest.ts`
-  file of that project. The file never enables the job by itself; a path
-  outside those projects is refused before any Browser download or Scene
-  exists; the tag push always runs the two fixed cases. A manual single file
-  proves only that file, not the Release gate.
-
-The job discovers the selected file with the native CLI, runs it with the JSON
-reporter, and refuses a run whose exit code or report does not show the exact
-target passed: a filtered-out or skipped target, an empty file, a `.only`
-island or a failed cleanup is a failure even when Vitest exits zero. On failure
-the job uploads only a safe `failure.json` (stage, project, file, fixed title,
-exit code, counts, candidate SHA) as the `split-process-failure` artifact; raw
-terminal output, reporter JSON and credentials are never uploaded.
+To exercise the same gate on an npm-mode branch before tagging, use GitHub
+Actions **Run workflow** on that branch with **Run packed Host/Client Split
+qualification on this npm-mode branch** (`run_split_process=true`). An empty
+**Optional Split Vitest file** runs the two fixed Release cases; a non-empty
+value runs ONE whole tracked
+`test/integration/split-process/{business,optional,browser}/*.vitest.ts` file
+and proves only that file. The file never enables the job by itself. On
+failure the job uploads only a safe `failure.json` as the
+`split-process-failure` artifact; raw output is never uploaded.
 
 ### Fresh single-package installation smoke
 
@@ -500,25 +483,16 @@ Linux CI lane. Its L0 input/opt-in guard is
 
 ### Split-process Vitest E2E
 
-All Split Vitest projects take one explicit `--project`. To run or inspect a
-single file, let the native CLI discover it in the real project instead of
-guessing a roster:
+To run one file, select its real project and let the native CLI discover it:
 
 ```sh
-mise exec -- pnpm exec vitest list --config vitest.split.config.ts \
-  --project split-process-business --filesOnly
-mise exec -- pnpm exec vitest run --config vitest.split.config.ts \
-  --project split-process-business \
-  test/integration/split-process/business/session-write-recovery.vitest.ts
-# one exact top-level case of that file:
-mise exec -- pnpm exec vitest run --config vitest.split.config.ts \
-  --project split-process-business \
-  test/integration/split-process/business/session-write-recovery.vitest.ts \
-  --testNamePattern '^<the exact case title>$'
+mise exec -- pnpm exec vitest list --config vitest.split.config.ts --project <project> --filesOnly
+mise exec -- pnpm exec vitest run --config vitest.split.config.ts --project <project> <repo-file> [--testNamePattern '^<title>$']
 ```
 
-A name pattern filters the other cases out; they are not run and not a pass.
-A project-conditional skip is a skip, not a pass, and an unrun project is
+A name pattern filters the other cases out; a filtered-out or skipped case is
+not a pass, and an unrun project is `NOT_VERIFIED`.
+
 `NOT_VERIFIED`. Every project needs the private `SPLIT_VITEST_TMP_BASE` and
 immutable `SPLIT_VITEST_CANDIDATE_TGZ` inputs described under the business
 Project below; the Browser project also needs the external Playwright inputs.

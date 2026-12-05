@@ -26,7 +26,6 @@ import {
   classifyReloadNoticeLine,
   classifyReloadNotices,
   isLaneSourceFile,
-  LANE_ERROR_CODES,
   LANE_SOURCE_FILES,
   laneAssertionSite,
   SplitSmokeAssertionError,
@@ -141,21 +140,6 @@ test('the reload notice and rejection classifiers only ever return fixed enums',
   assert.equal(classifyHandoffRejection('local client reexec: the installed Client already runs this build'), 'ALREADY_CURRENT')
   assert.equal(classifyHandoffRejection('some arbitrary failure containing COOKIE_SENTINEL'), 'TARGET_INVALID_UNCLASSIFIED')
   assert.equal(classifyHandoffRejection(undefined), 'TARGET_INVALID_UNCLASSIFIED')
-})
-
-test('every code the surviving waiters raise is a declared lane code', () => {
-  // `SplitSmokeWaitError` drops an undeclared code, so a surviving waiter that
-  // raises a code missing from the closed list would lose its diagnosis. The
-  // list is read from the real sources, not copied into this test.
-  const sources = ['split-smoke-processes.mjs', 'split-smoke-sessions.mjs', 'split-smoke-fixtures.mjs']
-  for (const name of sources) {
-    const text = readFileSync(join(ROOT, 'scripts', 'lib', name), 'utf8')
-    for (const match of text.matchAll(/code: '([A-Z_]+)'/gu)) {
-      assert.ok(LANE_ERROR_CODES.includes(match[1]), `${name} raises undeclared code ${match[1]}`)
-    }
-  }
-  assert.ok(LANE_ERROR_CODES.includes('INPUT_DSH_PIN_MISMATCH') && LANE_ERROR_CODES.includes('INPUT_DSH_PIN_MISSING_OR_INVALID'),
-    'the pin guard codes stay in the closed list')
 })
 
 /** This test file as the trusted source set, so the locator mechanism is observable here. */

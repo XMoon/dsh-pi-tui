@@ -1263,8 +1263,6 @@ jobs:
       # here with a fixed category and never echoes the unverified input.
       - name: Admit the Split run root and the selected test file
         id: split_inputs
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           umask 077
@@ -1283,19 +1281,11 @@ jobs:
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
 
           FILE="${SPLIT_PROCESS_TEST_FILE:-}"
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] && [ -n "$FILE" ]; then
-            echo "selection: a file selector is accepted only on a workflow_dispatch" >&2
-            exit 1
-          fi
           PROJECT=""
           NEEDS_BROWSER=true
           if [ -n "$FILE" ]; then
-            if [[ ! "$FILE" =~ ^(test/integration/split-process/(business|optional|browser)/[A-Za-z0-9._/-]+\.vitest\.ts)$ ]]; then
+            if [[ ! "$FILE" =~ ^(test/integration/split-process/(business|optional|browser)/[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*\.vitest\.ts)$ ]]; then
               echo "selection: the file selector is not a business/optional/browser Vitest path" >&2
-              exit 1
-            fi
-            if [[ "$FILE" == *"/../"* || "$FILE" == *"/./"* || "$FILE" == *"/-"* || "$FILE" == *"/." || "$FILE" == *"//"* ]]; then
-              echo "selection: the file selector has an unsafe path segment" >&2
               exit 1
             fi
             if [ "$(git --literal-pathspecs ls-files --error-unmatch -- "$FILE" 2>/dev/null | wc -l | tr -d ' ')" != "1" ]; then
@@ -1386,8 +1376,9 @@ jobs:
 
       # The ONE execution step. Native Vitest CLI only: the fixed Release
       # cases are two exact top-level titles; a manual selector runs its whole
-      # file without a name filter. stdout/stderr and the JSON reporter stay in
-      # private files; only fixed categories, counts and identities are printed.
+      # file without a name filter. The JSON reporter and the raw stdout/stderr
+      # stay in the job-private report directory and are never uploaded; a
+      # refused run prints the caught failure so the job log can name its cause.
       - name: Run packed Split qualification
         id: split_qualification
         shell: bash
@@ -1420,7 +1411,8 @@ jobs:
           fail() {
             # $1 = fixed stage; $2 = fixed category; the rest are key=value facts.
             local stage="$1" category="$2"; shift 2
-            write_failure "$(printf '%s\n' "stage=$stage" "category=$category" "candidateSha256=${CANDIDATE_SHA256:-}" "$@")" || true
+            write_failure "$(printf '%s\n' "stage=$stage" "category=$category" "candidateSha256=${CANDIDATE_SHA256:-}" "$@")" \
+              || echo "the failure record could not be written; the refusal below is the real outcome" >&2
             echo "split qualification refused at stage '$stage': $category" >&2
             exit 1
           }
@@ -1442,6 +1434,7 @@ jobs:
               list_rc=$?
             fi
             if [ "$list_rc" -ne 0 ]; then
+              cat "$case_root/list.stdout" "$case_root/list.stderr"
               fail discovery "$project-native-discovery-failed" "project=$project" "file=$file" "exitCode=$list_rc"
             fi
             if ! node - "$list" "$project" "$expected" <<'NODE'
@@ -1453,6 +1446,7 @@ jobs:
           if (fs.realpathSync(rows[0].file) !== expected) process.exit(1)
           NODE
             then
+              cat "$case_root/list.stdout" "$case_root/list.stderr"
               fail discovery "$project-native-discovery-mismatch" "project=$project" "file=$file"
             fi
             local args=(run --config vitest.split.config.ts --project "$project" "$file"
@@ -1464,9 +1458,9 @@ jobs:
             else
               rc=$?
             fi
-            if ! counts="$(node - "$result" "$project" "$expected" "$title" <<'NODE'
+            if ! counts="$(node - "$result" "$expected" "$title" <<'NODE'
           const fs = require('node:fs')
-          const [result, project, expected, title] = process.argv.slice(2)
+          const [result, expected, title] = process.argv.slice(2)
           let report
           try { report = JSON.parse(fs.readFileSync(result, 'utf8')) } catch { process.exit(3) }
           const failed = () => process.exit(1)
@@ -1495,9 +1489,9 @@ jobs:
           console.log(Object.entries(out).map(([k, v]) => `${k}=${v}`).join('\n'))
           NODE
             )"; then
+              cat "$case_root/run.stdout" "$case_root/run.stderr"
               fail result "$project-native-result-refused" "project=$project" "file=$file" ${title:+"title=$title"} "exitCode=$rc"
             fi
-            rm -f "$case_root/run.stdout" "$case_root/run.stderr" "$case_root/list.stdout" "$case_root/list.stderr"
             echo "passed $project $file"
             echo "$counts" | sed 's/^/  /'
           }
@@ -1537,11 +1531,6 @@ jobs:
             exit 1
           fi
 
-      - name: Remove the job-private run root after a clean qualification
-        if: ${{ success() }}
-        run: |
-          set -euo pipefail
-          rm -rf -- "${SPLIT_RUN_ROOT:?}"
   # ---------------------------------------------------------------------------
   # THE QUALIFIED ARTIFACT.
   #

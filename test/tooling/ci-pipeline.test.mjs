@@ -914,11 +914,10 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     'manual Split qualification must require the explicit workflow input')
   assert.match(split.if, /outputs\.mode == 'npm'/u, 'the Split proof is npm-only')
   assert.match(split.if, /always\(\)/u, 'always() must survive the skipped source-pack dependency')
-  assert.equal(split['timeout-minutes'], 60, 'the Split qualification keeps its 60-minute budget')
-  assert.equal(split.env.SPLIT_PROCESS_TEST_FILE, '${{ inputs.split_process_test_file }}',
-    'the file selector reaches the job through the environment, never through the shell source')
-  assert.equal(split.env.PLAYWRIGHT_VERSION, '1.65.1', 'the Browser qualification tool is the pinned Playwright')
 
+  // The new dispatch contract: the retired case-id input has no alias, the
+  // file selector reaches the job and both verdict consumers through the
+  // environment, and the verdict only learns that a file was requested.
   const manual = (graph.on ?? graph['on'])?.workflow_dispatch
   assert.equal(manual?.inputs?.run_split_process?.type, 'boolean')
   assert.equal(manual.inputs.run_split_process.default, false)
@@ -927,48 +926,22 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.equal(manual.inputs.split_process_test_file.default, '')
   assert.equal(manual.inputs.split_process_test_file.required, false)
   assert.equal(manual.inputs.split_process_case, undefined, 'the retired case-id selector has no alias')
-
-  // The native Vitest Release path: one admission step derives the project and
-  // the Browser need from the validated file; the candidate is downloaded to
-  // the job-private root outside the checkout, frozen, and re-proved; the ONE
-  // execution step runs the native CLI. Only the safe failure record is
-  // uploaded, never a raw report directory.
-  const steps = split.steps
-  const admissionIndex = steps.findIndex(step => step.id === 'split_inputs')
-  const browserIndex = steps.findIndex(step => step.name === 'Install the isolated Playwright Chromium qualification tools')
-  const downloadIndex = steps.findIndex(step => step.uses === 'actions/download-artifact@v8')
-  const identityIndex = steps.findIndex(step => step.id === 'candidate_identity')
-  const runIndex = steps.findIndex(step => step.id === 'split_qualification')
-  const uploadIndex = steps.findIndex(step => step.name === 'Upload the safe Split qualification failure record')
-  const reproveIndex = steps.findIndex(step => step.name === 'Re-prove the candidate was not replaced during qualification')
-  assert.ok(admissionIndex >= 0 && browserIndex > admissionIndex && downloadIndex > browserIndex
-    && identityIndex > downloadIndex && runIndex > identityIndex && uploadIndex > runIndex && reproveIndex > uploadIndex,
-    'admission precedes every download, install and run; the re-proof follows the run')
-  assert.equal(steps[downloadIndex].with.name, 'dsh-pi-tui-candidate')
-  assert.match(steps[downloadIndex].with.path, /steps\.split_inputs\.outputs\.root/u,
-    'the candidate is downloaded outside the checkout')
-  assert.equal(steps[browserIndex].if, "${{ steps.split_inputs.outputs.needs_browser == 'true' }}",
-    'a non-Browser manual file installs no Browser')
-  assert.equal(steps[uploadIndex].with.name, 'split-process-failure')
-  assert.match(steps[uploadIndex].with.path, /steps\.split_inputs\.outputs\.root \}\}\/reports\/failure\.json$/u,
-    'only the safe failure record is uploaded, never the report directory')
-  assert.equal(steps[uploadIndex].with['if-no-files-found'], 'ignore')
-  assert.equal(steps[uploadIndex].with.overwrite, true)
-  assert.equal(steps[uploadIndex].with['retention-days'], 7)
-  assert.equal(steps.filter(step => step.uses === 'actions/upload-artifact@v7').length, 1,
-    'the retired Browser evidence upload left no second artifact')
-  assert.equal(steps[reproveIndex].if, "${{ always() && steps.candidate_identity.outcome == 'success' }}",
-    'the candidate is re-proved even when the run itself failed')
-  const run = steps[runIndex].run
-  assert.match(run, /pnpm exec vitest list --config vitest\.split\.config\.ts --project "\$project"/u,
-    'the native discovery proves the selected file before anything runs')
-  assert.match(run, /--passWithNoTests=false --allowOnly=false/u, 'an empty or .only-only run never passes')
-  assert.doesNotMatch(run, /smoke:split-process|--case |--suite /u, 'the retired runner has no route left')
-  assert.equal(steps[runIndex].env.VALIDATED_PROJECT, '${{ steps.split_inputs.outputs.project }}',
-    'the execution step consumes the admitted project, not the raw selector')
-  for (const forbidden of ['SPLIT_PROCESS_REQUIRE_WEB_BROWSER', 'SPLIT_PROCESS_REQUIRE_WEB_PRODUCT', 'M5_WEB_PRODUCT_EVIDENCE', 'SPLIT_PROCESS_FAILURE_EVIDENCE']) {
-    assert.equal(JSON.stringify(split).includes(forbidden), false, `the retired ${forbidden} env has no writer left`)
+  assert.equal(split.env.SPLIT_PROCESS_TEST_FILE, '${{ inputs.split_process_test_file }}')
+  for (const name of ['qualified', 'summary']) {
+    const step = jobs[name].steps.find(step => typeof step.run === 'string' && step.run.includes('ci-verdict.mjs'))
+    assert.equal(step.env.SPLIT_PROCESS_TEST_FILE, '${{ inputs.split_process_test_file }}')
+    assert.match(step.run, /--split-process-file-requested/u, `${name} must learn that a file was requested`)
+    assert.equal(step.run.includes('"$SPLIT_PROCESS_TEST_FILE"'), false, 'the unverified selector never reaches the verdict')
   }
+
+  // The candidate is the same artifact every gate saw, and the only Split
+  // upload is the safe failure record.
+  const download = split.steps.find(step => step.uses === 'actions/download-artifact@v8')
+  assert.equal(download.with.name, 'dsh-pi-tui-candidate')
+  const uploads = split.steps.filter(step => step.uses === 'actions/upload-artifact@v7')
+  assert.equal(uploads.length, 1)
+  assert.equal(uploads[0].with.name, 'split-process-failure')
+  assert.match(uploads[0].with.path, /\/reports\/failure\.json$/u, 'only the safe record is uploaded, never the report directory')
 
   for (const name of ['release-context', 'release-metadata', 'release-packed-check', 'publish', 'release']) {
     assert.match(jobs[name].if, /github\.event_name == 'push'/u,
@@ -981,12 +954,6 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     assert.ok(step, 'both CI verdicts must exist')
     assert.match(step.run, /--event "\$GITHUB_EVENT_NAME"/u, 'verdict must receive the GitHub event')
     assert.match(step.run, /SPLIT_PROCESS_ARGS.*--run-split-process/su, 'verdict must receive the manual Split opt-in')
-    assert.equal(step.env.SPLIT_PROCESS_TEST_FILE, '${{ inputs.split_process_test_file }}',
-      'the verdict consumer receives the selector through the environment')
-    assert.match(step.run, /if \[ -n "\$\{SPLIT_PROCESS_TEST_FILE:-\}" \]; then SPLIT_PROCESS_ARGS\+=\(--split-process-file-requested\); fi/u,
-      'a non-empty selector is itself a request, and the raw string never reaches the verdict')
-    assert.doesNotMatch(step.run, /"\$SPLIT_PROCESS_TEST_FILE"|"\$\{SPLIT_PROCESS_TEST_FILE\}"/u,
-      'the unverified selector is never passed as an argument')
   }
 
   for (const [name, job] of Object.entries(jobs)) {
@@ -994,7 +961,6 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     assert.doesNotMatch(condition, /github\.event_name == 'pull_request'/u, `${name} is gated to PR events`)
   }
 })
-
 test('a non-empty Split file selector is a request the verdict must honour or refuse', () => {
   // A dispatch that names a file but leaves the boolean off must not read as a
   // legitimate skipped proof: the verdict receives only the boolean

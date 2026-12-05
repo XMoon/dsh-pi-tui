@@ -4,17 +4,16 @@ import { defineConfig } from 'vitest/config'
  * Split-process Vitest discovery and isolation.
  *
  * The config is the ONE project-selection authority for the split-process
- * business/optional/browser/native suites and the split-upgrade suite. Every
- * project carries its own explicit include, worker count and isolation settings;
- * the root has no wildcard include. The package.json entry scripts always pass
- * an explicit `--project`; invoking Vitest without `--project` is not a
- * repository entry point and runs every configured project, including opt-in
- * native projects once their files exist.
+ * business/optional suites and the split-upgrade suite. Every project carries
+ * its own explicit include, worker count and isolation settings; the root has no
+ * wildcard include. The package.json entry scripts always pass an explicit
+ * `--project`; invoking Vitest without `--project` is not a repository entry
+ * point and runs every configured project, including opt-in native projects
+ * once their files exist.
  *
- * This config is not part of the default `check` lane: the opt-in package
- * scripts run a whole project, and the CI `split-process` job selects the two
- * Release cases (or one manual file) from these projects through the native
- * `vitest list`/`vitest run` CLI against the packed candidate.
+ * This config exists for split-process Vitest E2E coverage; it does not
+ * replace the repository's node:test lanes. The CI `split-process` job
+ * selects its Release cases from these projects.
  */
 export default defineConfig({
   test: {

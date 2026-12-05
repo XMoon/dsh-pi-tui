@@ -276,7 +276,7 @@ tracked Split Vitest file and proves only that file, not the Release gate;
 the file never enables the job by itself. Ordinary PRs and Source Mode skip
 the Split job; a manual request on a Source Mode or non-branch ref, or a file
 selector without the boolean, fails explicitly. See the
-[test guide](./testing.md#packed-split-qualification-release-gate-and-manual-runs)
+[test guide](./testing.md#split-process-vitest-e2e)
 for the selection and refusal rules. A manual run qualifies only its actual
 candidate; it cannot replace a release-tag gate or authorize publication.
 When the Split job refuses a run, it uploads a safe `failure.json` (the
