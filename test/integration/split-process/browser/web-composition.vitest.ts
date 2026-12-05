@@ -124,8 +124,10 @@ test('a disabled web frontend serves no browser application until explicitly ena
     await waitForFrame(client, frame => frame.includes(tuiSession) && /❯/u.test(frame),
       'the OFF TUI composer', 60_000)
     const standardMarker = `t2-off-standard-${Date.now().toString(36)}`
-    await client.type(standardMarker)
-    await client.press('Enter')
+    // One typed submit, as the sibling Browser cases do: a separate bracketed
+    // paste followed by a bare Enter is two PTY writes the Client may observe
+    // out of order on a slow runner.
+    await client.submit(standardMarker)
     await scene.waitForSessionEvent(tuiSession, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(standardMarker),
       'the OFF TUI user message', 120_000)

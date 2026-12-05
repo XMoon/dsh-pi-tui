@@ -6,8 +6,8 @@
  * plugins standing in for the official Web packages. The Loader,
  * `Entry.update`, fiber activation/disposal/settlement, the fallback seat
  * semantics and the service registry are the real ones; only the package
- * modules are fixtures. The two-OS-process HTTP/Browser proof is
- * `scripts/split-process-smoke.mjs` `t73-web-runtime-toggle`.
+ * modules are fixtures. The two-OS-process HTTP/Browser proof is the packed
+ * `web-runtime-toggle.vitest.ts` scene of the split-process Browser project.
  *
  * The contract pinned here:
  *   - the toggle drives exactly the declared rows, in the frozen

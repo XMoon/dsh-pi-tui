@@ -156,22 +156,6 @@ export async function waitForHostSessionEventAfter(dshHome, sessionId, afterInde
   })
 }
 
-export async function waitForHostSessionEvent(dshHome, sessionId, predicate, label, timeoutMs = 60_000) {
-  const started = Date.now()
-  const deadline = started + timeoutMs
-  while (Date.now() < deadline) {
-    const events = hostSessionEvents(dshHome, sessionId)
-    const event = events?.find(predicate)
-    if (event !== undefined) return event
-    await sleep(50)
-  }
-  throw new SplitSmokeWaitError('WAIT_TIMEOUT', {
-    code: 'SESSION_EVENT_WAIT_TIMEOUT',
-    waitLabel: label,
-    elapsedMs: Date.now() - started,
-  })
-}
-
 /** The human-authored `user/message` texts of one persisted Host Session. */
 export function hostUserTexts(events) {
   return events

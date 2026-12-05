@@ -7,9 +7,9 @@
  * raw Playwright object from the Worker. The Host launch material is resolved
  * by the Supervisor's `hostAccess()` callback and stays in this process.
  *
- * DOM operations are adapted from the product Browser qualification driver
- * (`scripts/fixtures/m5-web-product-browser.mjs`); the detached coordination,
- * screenshot and command-loop mechanisms are deliberately not migrated.
+ * DOM operations follow the product's own Browser qualification patterns; the
+ * retired detached-coordination, screenshot and command-loop mechanisms of the
+ * former standalone Browser driver are deliberately not part of this owner.
  *
  * @module support/split-process-web-browser
  */

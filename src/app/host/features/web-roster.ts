@@ -13,7 +13,8 @@
  * not be derived from this module: `WEB_ROWS` in
  * `test/app/remote-process-host-foundation.test.ts` (that test imports this
  * production table only to compare the toggle roster with the real overlay)
- * and `PR_A_WEB_ROWS` in `scripts/smoke/split-process/web-helpers.mjs`.
+ * and the packed Web composition scene's own row expectations in
+ * `test/integration/split-process/browser/web-composition.vitest.ts`.
  *
  * @module @xmoon76/dsh-pi-tui/app/host/features/web-roster
  */

@@ -568,6 +568,9 @@ test('public Clients keep private launch workspaces and one resumed writer appen
   const launches: PublicDaemonLaunch[] = []
   let primary: unknown
   try {
+    // A cold public Client allocates its durable blank Session on startup,
+    // before any prompt: record the roster first, then name the Session it created.
+    const beforeA = new Set(await scene.sessionIds())
     const a = await scene.startPublicDaemon({
       label: 'public-workspace-a', backend: 'daemon', ownWorkspace: true, cols: 140, rows: 40,
     })
@@ -575,14 +578,14 @@ test('public Clients keep private launch workspaces and one resumed writer appen
     expect(a.ready).toBe(true)
     expect(a.launchCwd).not.toBe(scene.installation.profileDir)
     await waitFrame(a, '❯', 'A: public composer')
-    const beforeA = new Set(await scene.sessionIds())
-    await a.submit('public workspace seed A')
     const sessionX = await scene.waitForNewSessionId(beforeA, 'A: public Session X')
     const headerX = await scene.waitForHostSessionHeader(sessionX, 'A: public X header')
     expect(headerCwd(headerX)).toBe(a.launchCwd)
+    await a.submit('public workspace seed A')
     await waitForTurnSettlement(scene, sessionX, 0, 'public workspace seed A', 'stub answer', 'A')
     await waitFrameOrder(a, 'public workspace seed A', 'stub answer', 'A: public seed settlement')
 
+    const beforeB = new Set(await scene.sessionIds())
     const b = await scene.startPublicDaemon({
       label: 'public-workspace-b', backend: 'daemon', ownWorkspace: true, cols: 140, rows: 40,
     })
@@ -594,12 +597,11 @@ test('public Clients keep private launch workspaces and one resumed writer appen
     expect(b.host?.birth).toBe(a.host?.birth)
     expect(b.host?.instanceId).toBe(a.host?.instanceId)
     await waitFrame(b, '❯', 'B: public composer')
-    const beforeB = new Set(await scene.sessionIds())
-    await b.submit('public workspace seed B')
     const sessionY = await scene.waitForNewSessionId(beforeB, 'B: public Session Y')
     expect(sessionY).not.toBe(sessionX)
     const headerY = await scene.waitForHostSessionHeader(sessionY, 'B: public Y header')
     expect(headerCwd(headerY)).toBe(b.launchCwd)
+    await b.submit('public workspace seed B')
     await waitForTurnSettlement(scene, sessionY, 0, 'public workspace seed B', 'stub answer', 'B')
     await waitFrameOrder(b, 'public workspace seed B', 'stub answer', 'B: public seed settlement')
     expect((await a.text()).includes('public workspace seed B')).toBe(false)

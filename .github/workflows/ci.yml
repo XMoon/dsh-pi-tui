@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       run_split_process:
-        description: Run full Host/Client Split qualification on the selected npm-mode branch
+        description: Run packed Host/Client Split qualification on this npm-mode branch
         required: false
         type: boolean
         default: false
@@ -26,8 +26,8 @@ on:
         required: false
         type: boolean
         default: false
-      split_process_case:
-        description: Optional registered Split case id for the manual qualification (empty runs the full lane)
+      split_process_test_file:
+        description: Optional Split Vitest file (empty runs the two release cases)
         required: false
         type: string
         default: ''
@@ -1185,21 +1185,25 @@ jobs:
           retention-days: 3
 
   # ---------------------------------------------------------------------------
-  # THE SPLIT-PROCESS QUALIFICATION, as its own job.
+  # THE PACKED SPLIT QUALIFICATION, as its own job.
   #
-  # Its real-OS probe takes ~5 minutes. It only needs the candidate artifact,
-  # so it runs in parallel with `qualify` and the product shards. `qualified`
-  # still refuses publication unless this job succeeded on a release tag, and
-  # the digest is re-proven before and after the run so the probe can never
-  # qualify a tarball other than the one every other gate saw.
+  # Two native Vitest Release cases against the ONE downloaded candidate:
+  # the installed public CLI multi-Client/durable-Session journey and the
+  # installed Web composition with a real Chromium. It only needs the
+  # candidate artifact, so it runs in parallel with `qualify` and the product
+  # shards. `qualified` still refuses publication unless this job succeeded on
+  # a release tag, and the digest is re-proven after the run so the probe can
+  # never qualify a tarball other than the one every other gate saw.
   #
-  # The smoke is npm-only and required on release tags. Any npm-mode
+  # The qualification is npm-only and required on release tags. Any npm-mode
   # refs/heads/... branch may run the same candidate-backed proof through
   # workflow_dispatch when the explicit boolean input is enabled; ordinary
-  # pushes, PRs and Source Mode skip it.
+  # pushes, PRs and Source Mode skip it. An empty file selector runs the two
+  # fixed Release cases; a non-empty selector runs ONE whole
+  # business/optional/browser Vitest file of that project.
   # ---------------------------------------------------------------------------
   split-process:
-    name: Host/Client split-process bootstrap
+    name: Host/Client packed Split qualification
     needs:
       - dsh-context
       - candidate
@@ -1213,9 +1217,10 @@ jobs:
     timeout-minutes: 60
     env:
       DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
+      SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
       # The ONE pinned Playwright version of the product Browser qualification.
       # It is a qualification tool only: never a product dependency.
-      PLAYWRIGHT_VERSION: 1.64.1
+      PLAYWRIGHT_VERSION: 1.65.1
 
     steps:
       - name: Checkout
@@ -1241,8 +1246,8 @@ jobs:
             --workspace "$GITHUB_WORKSPACE"
 
       # The A14 Settings scene drives the real public CLI through a normal tmux
-      # terminal because the raw `script` PTY splits a legacy arrow. This is a
-      # qualification prerequisite only; tmux never enters the product tarball or
+      # terminal because the raw `script` PTY splits a legacy arrow. This is
+      # a qualification prerequisite only; tmux never enters the product tarball or
       # the runtime dependency graph.
       - name: Install tmux for the normal-terminal Settings driver
         run: |
@@ -1255,27 +1260,23 @@ jobs:
       # candidate. Playwright Chromium lives in an isolated tools directory and
       # never enters the product tarball or the runtime dependency graph.
       - name: Install the isolated Playwright Chromium qualification tools
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.split_process_case == '' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '' || startsWith(inputs.split_process_test_file, 'test/integration/split-process/browser/') }}
         run: |
           set -euo pipefail
-          TOOLS="$RUNNER_TEMP/m5-web-product-tools"
-          mkdir -p "$TOOLS"
+          TOOLS="$RUNNER_TEMP/split-browser-tools"
           npm install --prefix "$TOOLS" --no-save --no-audit --no-fund --ignore-scripts "playwright@$PLAYWRIGHT_VERSION"
           PLAYWRIGHT_BROWSERS_PATH="$TOOLS/browsers" "$TOOLS/node_modules/.bin/playwright" install --with-deps chromium
           node -e "console.log('qualified Playwright ' + require(process.argv[1] + '/node_modules/playwright/package.json').version)" "$TOOLS"
           {
             echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$TOOLS"
             echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$TOOLS/browsers"
-            echo "SPLIT_PROCESS_REQUIRE_WEB_BROWSER=1"
-            echo "SPLIT_PROCESS_REQUIRE_WEB_PRODUCT=1"
-            echo "M5_WEB_PRODUCT_EVIDENCE=$RUNNER_TEMP/m5-web-product-evidence"
           } >> "$GITHUB_ENV"
 
       - name: Download the candidate
         uses: actions/download-artifact@v8
         with:
           name: dsh-pi-tui-candidate
-          path: candidate
+          path: ${{ runner.temp }}/split-candidate
 
       - name: Prove the candidate is the tarball the pack job produced
         env:
@@ -1283,7 +1284,7 @@ jobs:
           EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
         run: |
           set -euo pipefail
-          mapfile -t TARBALLS < <(find candidate -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort)
+          mapfile -t TARBALLS < <(find "$RUNNER_TEMP/split-candidate" -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort)
           if [ "${#TARBALLS[@]}" -ne 1 ]; then
             echo "Expected exactly one downloaded tarball, found ${#TARBALLS[@]}" >&2
             exit 1
@@ -1297,47 +1298,88 @@ jobs:
             echo "the downloaded tarball is $(basename "${TARBALLS[0]}"), not $EXPECTED_TARBALL" >&2
             exit 1
           fi
+          chmod 0444 "${TARBALLS[0]}"
           echo "CANDIDATE=${TARBALLS[0]}" >> "$GITHUB_ENV"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=${TARBALLS[0]}" >> "$GITHUB_ENV"
+          echo "SPLIT_VITEST_TMP_BASE=$(mktemp -d "$RUNNER_TEMP/split-scenes.XXXXXXXX")" >> "$GITHUB_ENV"
           echo "the candidate is the produced tarball ($ACTUAL)"
 
-      - name: Prepare private Split failure evidence directory
+      # The ONE execution step: the native Vitest CLI runs the two fixed Release
+      # cases or one manual file. Vitest's default reporter streams its own
+      # output and errors to the job log; the JSON report each run writes is
+      # checked for the exact selected file/target afterwards.
+      - name: Run packed Split qualification
+        id: split_qualification
         run: |
           set -euo pipefail
-          EVIDENCE_DIR="$RUNNER_TEMP/dsh-pi-tui-split-failure"
-          install -d -m 700 "$EVIDENCE_DIR"
-          echo "SPLIT_PROCESS_FAILURE_EVIDENCE=$EVIDENCE_DIR/failure.json" >> "$GITHUB_ENV"
-
-      - name: Host/Client split-process bootstrap
-        id: split_smoke
-        env:
-          SPLIT_PROCESS_CASE: ${{ inputs.split_process_case }}
-        run: |
-          set -euo pipefail
-          if [ -n "${SPLIT_PROCESS_CASE}" ]; then
-            pnpm smoke:split-process -- --case "$SPLIT_PROCESS_CASE" "$CANDIDATE"
+          mkdir -p "$RUNNER_TEMP/split-results"
+          run_case() {
+            local project="$1" file="$2" report="$3" title="${4:-}"
+            local args=(run --config vitest.split.config.ts --project "$project" "$file"
+              --reporter=default --reporter=json --outputFile="$report")
+            if [ -n "$title" ]; then args+=(--testNamePattern "^${title}$"); fi
+            pnpm exec vitest "${args[@]}"
+            node --input-type=module - "$report" "$file" "$title" <<'JS'
+          import { readFileSync } from 'node:fs'
+          import { relative } from 'node:path'
+          const [report, file, title] = process.argv.slice(2)
+          const { testResults: results } = JSON.parse(readFileSync(report, 'utf8'))
+          if (results.length !== 1 || relative(process.cwd(), results[0].name) !== file) {
+            throw new Error(`Expected exactly the selected Vitest file: ${file}`)
+          }
+          const tests = results[0].assertionResults
+          const passed = tests.filter(test => test.status === 'passed')
+          if (title) {
+            const matches = tests.filter(test => test.title === title)
+            if (matches.length !== 1 || matches[0].status !== 'passed' || passed.length !== 1) {
+              throw new Error(`Selected Release case did not execute successfully: ${title}`)
+            }
+          } else if (passed.length === 0) {
+            throw new Error(`No tests passed in selected file: ${file}`)
+          }
+          JS
+          }
+          file="${SPLIT_PROCESS_TEST_FILE:-}"
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ -z "$file" ]; then
+            run_case split-process-business \
+              test/integration/split-process/business/session-write-recovery.vitest.ts \
+              "$RUNNER_TEMP/split-results/session-write.json" \
+              'public Clients keep private launch workspaces and one resumed writer appends exactly once'
+            run_case split-process-browser \
+              test/integration/split-process/browser/web-composition.vitest.ts \
+              "$RUNNER_TEMP/split-results/web-composition.json" \
+              'a disabled web frontend serves no browser application until explicitly enabled'
           else
-            pnpm smoke:split-process -- "$CANDIDATE"
+            case "$file" in
+              test/integration/split-process/business/*.vitest.ts) project=split-process-business ;;
+              test/integration/split-process/browser/*.vitest.ts) project=split-process-browser ;;
+              test/integration/split-process/optional/*.vitest.ts) project=split-process-optional ;;
+              *) echo "Select a business, browser or optional Vitest file" >&2; exit 1 ;;
+            esac
+            pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
+              --filesOnly --json="$RUNNER_TEMP/split-selection.json" "$file"
+            node --input-type=module - "$RUNNER_TEMP/split-selection.json" "$project" "$file" <<'JS'
+          import { readFileSync } from 'node:fs'
+          import { relative } from 'node:path'
+          const [report, project, file] = process.argv.slice(2)
+          const files = JSON.parse(readFileSync(report, 'utf8'))
+          if (files.length !== 1 || files[0].projectName !== project ||
+              relative(process.cwd(), files[0].file) !== file) {
+            throw new Error(`Expected exactly one discovered file in ${project}: ${file}`)
+          }
+          JS
+            run_case "$project" "$file" "$RUNNER_TEMP/split-results/selected.json"
           fi
 
-      - name: Upload sanitized Split smoke failure report
-        if: always()
+      - name: Upload the Split qualification failure reports
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: split-process-failure
-          path: ${{ runner.temp }}/dsh-pi-tui-split-failure/failure.json
+          path: ${{ runner.temp }}/split-results/*.json
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
-
-      - name: Upload the product Browser qualification evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: m5-web-product-evidence
-          path: ${{ runner.temp }}/m5-web-product-evidence
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 3
 
       - name: Re-prove the candidate was not replaced during qualification
         env:

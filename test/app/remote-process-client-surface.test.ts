@@ -16,9 +16,9 @@
  *   Client-local `tuiStartup` service fails instead of returning a fake ready.
  *
  * EVIDENCE LEVEL: unit / composition contract. The real tty mount, renderer,
- * Session open and prompt round trip are proven by the split-process smoke
- * (`scripts/split-process-smoke.mjs`, T27+) and the PTY integration suite; a
- * structural fake here never claims a real wire.
+ * Session open and prompt round trip are proven by the split-process Vitest
+ * PTY scenes and the PTY integration suite; a structural fake here never
+ * claims a real wire.
  *
  * @module @xmoon76/dsh-pi-tui/remote-process-client-surface.test
  */

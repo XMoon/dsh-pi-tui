@@ -12,7 +12,8 @@ import { defineConfig } from 'vitest/config'
  * once their files exist.
  *
  * This config exists for split-process Vitest E2E coverage; it does not
- * replace the repository's node:test lanes or add itself to any release gate.
+ * replace the repository's node:test lanes. The CI `split-process` job
+ * selects its Release cases from these projects.
  */
 export default defineConfig({
   test: {

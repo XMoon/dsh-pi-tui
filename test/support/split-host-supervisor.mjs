@@ -73,11 +73,11 @@ import {
   kernelGroupLiveMemberPids,
 } from './split-kernel-group-ownership.mjs'
 import {
-  PR_A_WELCOME_NOTICE_VERSION,
+  WEB_WELCOME_NOTICE_VERSION,
   readDeclaredWebRows,
   readHostWebIndex,
   sseProbe,
-} from '../../scripts/smoke/split-process/web-helpers.mjs'
+} from './split-process-web-observation.mjs'
 import { fetchStatus } from '../../scripts/lib/split-smoke-processes.mjs'
 import { withInvalidSignature } from '../../scripts/lib/split-smoke-cookie.mjs'
 import { protocolOnly } from '../../scripts/lib/split-smoke-acp-wire.mjs'
@@ -6659,7 +6659,7 @@ async function handleStartHost(message) {
         rows.push(
           '- id: ui-settings-general',
           '  config:',
-          `    welcomeNoticeVersion: '${PR_A_WELCOME_NOTICE_VERSION}'`,
+          `    welcomeNoticeVersion: '${WEB_WELCOME_NOTICE_VERSION}'`,
         )
       }
       const documentsDirectory = join(workRoot, 'documents')

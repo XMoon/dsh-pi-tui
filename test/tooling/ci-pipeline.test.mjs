@@ -919,9 +919,8 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.equal(manual?.inputs?.run_split_process?.type, 'boolean')
   assert.equal(manual.inputs.run_split_process.default, false)
   assert.equal(manual.inputs.run_split_process.required, false)
-
-  const upload = split.steps.find(step => step.name === 'Upload the product Browser qualification evidence')
-  assert.equal(upload?.uses, 'actions/upload-artifact@v7', 'use the available artifact upload major')
+  assert.equal(manual?.inputs?.split_process_test_file?.type, 'string',
+    'the manual Split input is a Vitest file, not the retired case id')
 
   for (const name of ['release-context', 'release-metadata', 'release-packed-check', 'publish', 'release']) {
     assert.match(jobs[name].if, /github\.event_name == 'push'/u,
