@@ -9341,7 +9341,11 @@ test('delivers optional interaction identities to the exact session', { timeout:
           expect(JSON.stringify(result.data?.message?.content)).toContain(
             'human interaction is unavailable while the calling agent is owned by another live agent',
           )
-          expect(questionRequests, 'a refused delegated Question never reaches the Native root callback').toHaveLength(0)
+          expect(questionRequests.map(request => ({
+            sessionId: request.sessionId,
+            callId: request.callId,
+            timed: request.timed,
+          })), 'a refused delegated Question never reaches the Native root callback').toEqual([])
           await scene.waitForSessionEvent(child.id, 0, event => event.type === 'turn/end', 'delegated Question child turn/end')
         } finally {
           off()
