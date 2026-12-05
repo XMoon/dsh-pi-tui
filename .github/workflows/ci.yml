@@ -1192,16 +1192,15 @@ jobs:
   # installed Web composition with a real Chromium. It only needs the
   # candidate artifact, so it runs in parallel with `qualify` and the product
   # shards. `qualified` still refuses publication unless this job succeeded on
-  # a release tag, and the digest is re-proven before and after the run so the
-  # probe can never qualify a tarball other than the one every other gate saw.
+  # a release tag, and the digest is re-proven after the run so the probe can
+  # never qualify a tarball other than the one every other gate saw.
   #
   # The qualification is npm-only and required on release tags. Any npm-mode
   # refs/heads/... branch may run the same candidate-backed proof through
   # workflow_dispatch when the explicit boolean input is enabled; ordinary
   # pushes, PRs and Source Mode skip it. An empty file selector runs the two
-  # fixed Release cases; a non-empty selector runs ONE whole tracked
-  # business/optional/browser Vitest file. The file never enables the job by
-  # itself, and a selector without the boolean is refused by the verdict.
+  # fixed Release cases; a non-empty selector runs ONE whole
+  # business/optional/browser Vitest file of that project.
   # ---------------------------------------------------------------------------
   split-process:
     name: Host/Client packed Split qualification
@@ -1256,273 +1255,138 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tmux
 
-      # Admission runs BEFORE any Browser download or test: it creates the
-      # job-private run root, validates the optional file selector against the
-      # real tracked checkout, and derives the Vitest project and the Browser
-      # requirement from the validated path only. An invalid selector fails
-      # here with a fixed category and never echoes the unverified input.
-      - name: Admit the Split run root and the selected test file
-        id: split_inputs
-        run: |
-          set -euo pipefail
-          umask 077
-          ROOT="$(mktemp -d "$RUNNER_TEMP/dsh-pi-tui-split.XXXXXXXX")"
-          ROOT="$(realpath "$ROOT")"
-          CHECKOUT="$(realpath "$GITHUB_WORKSPACE")"
-          case "$ROOT/" in "$CHECKOUT"/*) echo "selection: the private run root is inside the checkout" >&2; exit 1;; esac
-          install -d -m 700 "$ROOT/candidate" "$ROOT/scenes" "$ROOT/tmp" "$ROOT/reports" "$ROOT/tools"
-          {
-            echo "SPLIT_RUN_ROOT=$ROOT"
-            echo "SPLIT_VITEST_TMP_BASE=$ROOT/scenes"
-            echo "TMPDIR=$ROOT/tmp"
-            echo "TMP=$ROOT/tmp"
-            echo "TEMP=$ROOT/tmp"
-          } >> "$GITHUB_ENV"
-          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
-
-          FILE="${SPLIT_PROCESS_TEST_FILE:-}"
-          PROJECT=""
-          NEEDS_BROWSER=true
-          if [ -n "$FILE" ]; then
-            if [[ ! "$FILE" =~ ^(test/integration/split-process/(business|optional|browser)/[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*\.vitest\.ts)$ ]]; then
-              echo "selection: the file selector is not a business/optional/browser Vitest path" >&2
-              exit 1
-            fi
-            if [ "$(git --literal-pathspecs ls-files --error-unmatch -- "$FILE" 2>/dev/null | wc -l | tr -d ' ')" != "1" ]; then
-              echo "selection: the file selector is not exactly one tracked file" >&2
-              exit 1
-            fi
-            if [ -L "$FILE" ] || [ ! -f "$FILE" ]; then
-              echo "selection: the file selector is not a regular tracked file" >&2
-              exit 1
-            fi
-            if [ "$(realpath -e -- "$FILE")" != "$CHECKOUT/$FILE" ]; then
-              echo "selection: the file selector does not resolve inside the canonical checkout" >&2
-              exit 1
-            fi
-            GROUP="${FILE#test/integration/split-process/}"
-            GROUP="${GROUP%%/*}"
-            case "$GROUP" in
-              business) PROJECT=split-process-business; NEEDS_BROWSER=false ;;
-              optional) PROJECT=split-process-optional; NEEDS_BROWSER=false ;;
-              browser) PROJECT=split-process-browser ;;
-            esac
-          fi
-          {
-            echo "project=$PROJECT"
-            echo "needs_browser=$NEEDS_BROWSER"
-          } >> "$GITHUB_OUTPUT"
-          echo "admitted project='${PROJECT:-<fixed release cases>}' needs_browser=$NEEDS_BROWSER"
-
       # The product Browser x real Split TUI qualification runs on the SAME
       # release-tag job as the packed smoke, against the SAME downloaded
       # candidate. Playwright Chromium lives in an isolated tools directory and
       # never enters the product tarball or the runtime dependency graph.
       - name: Install the isolated Playwright Chromium qualification tools
-        if: ${{ steps.split_inputs.outputs.needs_browser == 'true' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '' || startsWith(inputs.split_process_test_file, 'test/integration/split-process/browser/') }}
         run: |
           set -euo pipefail
-          TOOLS="$SPLIT_RUN_ROOT/tools"
+          TOOLS="$RUNNER_TEMP/split-browser-tools"
           npm install --prefix "$TOOLS" --no-save --no-audit --no-fund --ignore-scripts "playwright@$PLAYWRIGHT_VERSION"
           PLAYWRIGHT_BROWSERS_PATH="$TOOLS/browsers" "$TOOLS/node_modules/.bin/playwright" install --with-deps chromium
+          node -e "console.log('qualified Playwright ' + require(process.argv[1] + '/node_modules/playwright/package.json').version)" "$TOOLS"
           {
             echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$TOOLS"
             echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$TOOLS/browsers"
           } >> "$GITHUB_ENV"
-          node -e "
-            const { createRequire } = require('node:module')
-            const { readFileSync } = require('node:fs')
-            const { dirname, join } = require('node:path')
-            const tools = process.argv[1]
-            const req = createRequire(join(tools, 'package.json'))
-            const version = req('playwright/package.json').version
-            const core = dirname(createRequire(req.resolve('playwright')).resolve('playwright-core'))
-            const chromium = JSON.parse(readFileSync(join(core, 'browsers.json'), 'utf8')).browsers.find(b => b.name === 'chromium')
-            console.log('qualified Playwright ' + version + ' / Chromium ' + chromium.browserVersion + ' rev' + chromium.revision)
-          " "$TOOLS"
 
       - name: Download the candidate
         uses: actions/download-artifact@v8
         with:
           name: dsh-pi-tui-candidate
-          path: ${{ steps.split_inputs.outputs.root }}/candidate
+          path: ${{ runner.temp }}/split-candidate
 
       - name: Prove the candidate is the tarball the pack job produced
-        id: candidate_identity
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
           EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
         run: |
           set -euo pipefail
-          CANDIDATE_DIR="$SPLIT_RUN_ROOT/candidate"
-          mapfile -t TARBALLS < <(find "$CANDIDATE_DIR" -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort)
+          mapfile -t TARBALLS < <(find "$RUNNER_TEMP/split-candidate" -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort)
           if [ "${#TARBALLS[@]}" -ne 1 ]; then
-            echo "candidate: expected exactly one downloaded tarball, found ${#TARBALLS[@]}" >&2
-            exit 1
-          fi
-          if [ "$(basename "${TARBALLS[0]}")" != "$EXPECTED_TARBALL" ]; then
-            echo "candidate: the downloaded tarball is not the produced $EXPECTED_TARBALL" >&2
+            echo "Expected exactly one downloaded tarball, found ${#TARBALLS[@]}" >&2
             exit 1
           fi
           ACTUAL="$(sha256sum "${TARBALLS[0]}" | cut -d' ' -f1)"
           if [ "$ACTUAL" != "$EXPECTED_SHA256" ]; then
-            echo "candidate: the downloaded tarball digest is not the produced $EXPECTED_SHA256" >&2
+            echo "the downloaded tarball is $ACTUAL, not the produced $EXPECTED_SHA256" >&2
+            exit 1
+          fi
+          if [ "$(basename "${TARBALLS[0]}")" != "$EXPECTED_TARBALL" ]; then
+            echo "the downloaded tarball is $(basename "${TARBALLS[0]}"), not $EXPECTED_TARBALL" >&2
             exit 1
           fi
           chmod 0444 "${TARBALLS[0]}"
-          echo "SPLIT_VITEST_CANDIDATE_TGZ=$(realpath "${TARBALLS[0]}")" >> "$GITHUB_ENV"
-          echo "CANDIDATE_SHA256=$ACTUAL" >> "$GITHUB_ENV"
+          echo "CANDIDATE=${TARBALLS[0]}" >> "$GITHUB_ENV"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=${TARBALLS[0]}" >> "$GITHUB_ENV"
+          echo "SPLIT_VITEST_TMP_BASE=$(mktemp -d "$RUNNER_TEMP/split-scenes.XXXXXXXX")" >> "$GITHUB_ENV"
           echo "the candidate is the produced tarball ($ACTUAL)"
 
-      # The ONE execution step. Native Vitest CLI only: the fixed Release
-      # cases are two exact top-level titles; a manual selector runs its whole
-      # file without a name filter. Vitest's own output streams to the job log
-      # like every other job; the JSON report stays in the job-private
-      # directory and only the fixed-key failure record is ever uploaded.
+      # The ONE execution step: the native Vitest CLI runs the two fixed Release
+      # cases or one manual file. Vitest's default reporter streams its own
+      # output and errors to the job log; the JSON report each run writes is
+      # checked for the exact selected file/target afterwards.
       - name: Run packed Split qualification
         id: split_qualification
-        shell: bash
-        env:
-          VALIDATED_PROJECT: ${{ steps.split_inputs.outputs.project }}
         run: |
           set -euo pipefail
-          umask 077
-          CHECKOUT="$(realpath "$GITHUB_WORKSPACE")"
-          REPORTS="$SPLIT_RUN_ROOT/reports"
-          FAILURE="$REPORTS/failure.json"
-
-          write_failure() {
-            # Fixed keys only; never a message, stack, report or unverified path.
-            node - "$FAILURE" "$1" <<'NODE'
-          const fs = require('node:fs')
-          const [path, spec] = process.argv.slice(2)
-          const fields = {}
-          for (const pair of spec.split('\n')) {
-            const index = pair.indexOf('=')
-            if (index > 0) fields[pair.slice(0, index)] = pair.slice(index + 1)
-          }
-          const allowed = ['stage', 'category', 'project', 'file', 'title', 'exitCode', 'signal', 'passed', 'failed', 'skipped', 'todo', 'pending', 'candidateSha256']
-          const report = {}
-          for (const key of allowed) if (fields[key] !== undefined && fields[key] !== '') report[key] = fields[key]
-          fs.writeFileSync(path, JSON.stringify(report, null, 2) + '\n', { mode: 0o600 })
-          NODE
-          }
-
-          fail() {
-            # $1 = fixed stage; $2 = fixed category; the rest are key=value facts.
-            local stage="$1" category="$2"; shift 2
-            write_failure "$(printf '%s\n' "stage=$stage" "category=$category" "candidateSha256=${CANDIDATE_SHA256:-}" "$@")" \
-              || echo "the failure record could not be written; the refusal below is the real outcome" >&2
-            echo "split qualification refused at stage '$stage': $category" >&2
-            exit 1
-          }
-
+          mkdir -p "$RUNNER_TEMP/split-results"
           run_case() {
-            # $1 project, $2 repo-relative file, $3 optional exact top-level title.
-            local project="$1" file="$2" title="${3:-}"
-            local case_root list result expected rc counts
-            case_root="$(mktemp -d "$REPORTS/case.XXXXXXXX")"
-            list="$case_root/list.json"
-            result="$case_root/result.json"
-            expected="$CHECKOUT/$file"
-            echo "running $project $file${title:+ (exact title)}"
-            local list_rc=0
-            if pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
-                 --filesOnly --json="$list" "$file"; then
-              list_rc=0
-            else
-              list_rc=$?
-            fi
-            if [ "$list_rc" -ne 0 ]; then
-              fail discovery "$project-native-discovery-failed" "project=$project" "file=$file" "exitCode=$list_rc"
-            fi
-            if ! node - "$list" "$project" "$expected" <<'NODE'
-          const fs = require('node:fs')
-          const [list, project, expected] = process.argv.slice(2)
-          const rows = JSON.parse(fs.readFileSync(list, 'utf8'))
-          if (!Array.isArray(rows) || rows.length !== 1) process.exit(1)
-          if (rows[0].projectName !== project) process.exit(1)
-          if (fs.realpathSync(rows[0].file) !== expected) process.exit(1)
-          NODE
-            then
-              fail discovery "$project-native-discovery-mismatch" "project=$project" "file=$file"
-            fi
+            local project="$1" file="$2" report="$3" title="${4:-}"
             local args=(run --config vitest.split.config.ts --project "$project" "$file"
-              --reporter=default --reporter=json --outputFile.json="$result" --passWithNoTests=false --allowOnly=false)
-            if [ -n "$title" ]; then args+=(--testNamePattern "^${title}\$"); fi
-            rc=0
-            if pnpm exec vitest "${args[@]}"; then
-              rc=0
-            else
-              rc=$?
-            fi
-            if ! counts="$(node - "$result" "$expected" "$title" <<'NODE'
-          const fs = require('node:fs')
-          const [result, expected, title] = process.argv.slice(2)
-          let report
-          try { report = JSON.parse(fs.readFileSync(result, 'utf8')) } catch { process.exit(3) }
-          const failed = () => process.exit(1)
-          if (report.success !== true) failed()
-          if (!Array.isArray(report.testResults) || report.testResults.length !== 1) failed()
-          const file = report.testResults[0]
-          let name
-          try { name = fs.realpathSync(file.name) } catch { failed() }
-          if (name !== expected || file.status !== 'passed') failed()
-          if (report.numFailedTests !== 0 || report.numFailedTestSuites !== 0) failed()
-          const assertions = file.assertionResults
-          if (!Array.isArray(assertions) || assertions.length === 0) failed()
-          const passed = assertions.filter(a => a.status === 'passed')
-          const terminal = new Set(['passed', 'skipped', 'todo', 'disabled'])
-          if (passed.length === 0) failed()
-          if (assertions.some(a => !terminal.has(a.status))) failed()
-          if (report.numPassedTests !== passed.length) failed()
-          if (title !== '') {
-            const matches = assertions.filter(a => a.title === title)
-            if (matches.length !== 1) failed()
-            if (matches[0].status !== 'passed') failed()
-            if ((matches[0].ancestorTitles ?? []).length !== 0) failed()
-            if (passed.length !== 1) failed()
+              --reporter=default --reporter=json --outputFile="$report")
+            if [ -n "$title" ]; then args+=(--testNamePattern "^${title}$"); fi
+            pnpm exec vitest "${args[@]}"
+            node --input-type=module - "$report" "$file" "$title" <<'JS'
+          import { readFileSync } from 'node:fs'
+          import { relative } from 'node:path'
+          const [report, file, title] = process.argv.slice(2)
+          const { testResults: results } = JSON.parse(readFileSync(report, 'utf8'))
+          if (results.length !== 1 || relative(process.cwd(), results[0].name) !== file) {
+            throw new Error(`Expected exactly the selected Vitest file: ${file}`)
           }
-          const out = { passed: passed.length, failed: 0, skipped: assertions.filter(a => a.status === 'skipped').length, todo: assertions.filter(a => a.status === 'todo' || a.status === 'disabled').length, pending: 0 }
-          console.log(Object.entries(out).map(([k, v]) => `${k}=${v}`).join('\n'))
-          NODE
-            )"; then
-              fail result "$project-native-result-refused" "project=$project" "file=$file" ${title:+"title=$title"} "exitCode=$rc"
-            fi
-            echo "passed $project $file"
-            echo "$counts" | sed 's/^/  /'
+          const tests = results[0].assertionResults
+          const passed = tests.filter(test => test.status === 'passed')
+          if (title) {
+            const matches = tests.filter(test => test.title === title)
+            if (matches.length !== 1 || matches[0].status !== 'passed' || passed.length !== 1) {
+              throw new Error(`Selected Release case did not execute successfully: ${title}`)
+            }
+          } else if (passed.length === 0) {
+            throw new Error(`No tests passed in selected file: ${file}`)
           }
-
-          FILE="${SPLIT_PROCESS_TEST_FILE:-}"
-          if [ -n "$FILE" ]; then
-            run_case "$VALIDATED_PROJECT" "$FILE"
-          else
+          JS
+          }
+          file="${SPLIT_PROCESS_TEST_FILE:-}"
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ -z "$file" ]; then
             run_case split-process-business \
               test/integration/split-process/business/session-write-recovery.vitest.ts \
+              "$RUNNER_TEMP/split-results/session-write.json" \
               'public Clients keep private launch workspaces and one resumed writer appends exactly once'
             run_case split-process-browser \
               test/integration/split-process/browser/web-composition.vitest.ts \
+              "$RUNNER_TEMP/split-results/web-composition.json" \
               'a disabled web frontend serves no browser application until explicitly enabled'
+          else
+            case "$file" in
+              test/integration/split-process/business/*.vitest.ts) project=split-process-business ;;
+              test/integration/split-process/browser/*.vitest.ts) project=split-process-browser ;;
+              test/integration/split-process/optional/*.vitest.ts) project=split-process-optional ;;
+              *) echo "Select a business, browser or optional Vitest file" >&2; exit 1 ;;
+            esac
+            pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
+              --filesOnly --json="$RUNNER_TEMP/split-selection.json" "$file"
+            node --input-type=module - "$RUNNER_TEMP/split-selection.json" "$project" "$file" <<'JS'
+          import { readFileSync } from 'node:fs'
+          import { relative } from 'node:path'
+          const [report, project, file] = process.argv.slice(2)
+          const files = JSON.parse(readFileSync(report, 'utf8'))
+          if (files.length !== 1 || files[0].projectName !== project ||
+              relative(process.cwd(), files[0].file) !== file) {
+            throw new Error(`Expected exactly one discovered file in ${project}: ${file}`)
+          }
+          JS
+            run_case "$project" "$file" "$RUNNER_TEMP/split-results/selected.json"
           fi
-          echo "packed Split qualification passed"
 
-      - name: Upload the safe Split qualification failure record
-        if: always()
+      - name: Upload the Split qualification failure reports
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: split-process-failure
-          path: ${{ steps.split_inputs.outputs.root }}/reports/failure.json
+          path: ${{ runner.temp }}/split-results/*.json
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
 
       - name: Re-prove the candidate was not replaced during qualification
-        if: ${{ always() && steps.candidate_identity.outcome == 'success' }}
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
         run: |
           set -euo pipefail
-          ACTUAL="$(sha256sum "$SPLIT_VITEST_CANDIDATE_TGZ" | cut -d' ' -f1)"
+          ACTUAL="$(sha256sum "$CANDIDATE" | cut -d' ' -f1)"
           if [ "$ACTUAL" != "$EXPECTED_SHA256" ]; then
             echo "the candidate changed during qualification: $ACTUAL, not $EXPECTED_SHA256" >&2
             exit 1
@@ -1594,12 +1458,10 @@ jobs:
         env:
           DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
           RUN_SPLIT_PROCESS: ${{ inputs.run_split_process }}
-          SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
         run: |
           set -euo pipefail
           SPLIT_PROCESS_ARGS=()
           if [ "${RUN_SPLIT_PROCESS:-false}" = "true" ]; then SPLIT_PROCESS_ARGS+=(--run-split-process); fi
-          if [ -n "${SPLIT_PROCESS_TEST_FILE:-}" ]; then SPLIT_PROCESS_ARGS+=(--split-process-file-requested); fi
           node scripts/ci-verdict.mjs qualify \
             --mode "$DSH_MODE" \
             --ref "$GITHUB_REF" \
@@ -1717,14 +1579,12 @@ jobs:
           STARTED: ${{ needs.dsh-context.outputs.started_epoch }}
           IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
           RUN_SPLIT_PROCESS: ${{ inputs.run_split_process }}
-          SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
         run: |
           set -euo pipefail
           RELEASE_ARG=""
           if [ "$IS_RELEASE" = "true" ]; then RELEASE_ARG="--release"; fi
           SPLIT_PROCESS_ARGS=()
           if [ "${RUN_SPLIT_PROCESS:-false}" = "true" ]; then SPLIT_PROCESS_ARGS+=(--run-split-process); fi
-          if [ -n "${SPLIT_PROCESS_TEST_FILE:-}" ]; then SPLIT_PROCESS_ARGS+=(--split-process-file-requested); fi
           echo "effective configuration: ${EFFECTIVE_CONFIG:-<unresolved>}"
           node scripts/ci-verdict.mjs summary \
             --mode "$DSH_MODE" \

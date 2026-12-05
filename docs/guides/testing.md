@@ -335,11 +335,11 @@ To exercise the same gate on an npm-mode branch before tagging, use GitHub
 Actions **Run workflow** on that branch with **Run packed Host/Client Split
 qualification on this npm-mode branch** (`run_split_process=true`). An empty
 **Optional Split Vitest file** runs the two fixed Release cases; a non-empty
-value runs ONE whole tracked
+value runs ONE whole
 `test/integration/split-process/{business,optional,browser}/*.vitest.ts` file
-and proves only that file. The file never enables the job by itself. On
-failure the job uploads only a safe `failure.json` as the
-`split-process-failure` artifact; raw output is never uploaded.
+and proves only that file. On failure the Vitest reporter output is in the
+Actions log and the native JSON results are uploaded as the
+`split-process-failure` artifact.
 
 ### Fresh single-package installation smoke
 

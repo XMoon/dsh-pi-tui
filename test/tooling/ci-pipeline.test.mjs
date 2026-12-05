@@ -915,33 +915,12 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.match(split.if, /outputs\.mode == 'npm'/u, 'the Split proof is npm-only')
   assert.match(split.if, /always\(\)/u, 'always() must survive the skipped source-pack dependency')
 
-  // The new dispatch contract: the retired case-id input has no alias, the
-  // file selector reaches the job and both verdict consumers through the
-  // environment, and the verdict only learns that a file was requested.
   const manual = (graph.on ?? graph['on'])?.workflow_dispatch
   assert.equal(manual?.inputs?.run_split_process?.type, 'boolean')
   assert.equal(manual.inputs.run_split_process.default, false)
   assert.equal(manual.inputs.run_split_process.required, false)
-  assert.equal(manual?.inputs?.split_process_test_file?.type, 'string')
-  assert.equal(manual.inputs.split_process_test_file.default, '')
-  assert.equal(manual.inputs.split_process_test_file.required, false)
-  assert.equal(manual.inputs.split_process_case, undefined, 'the retired case-id selector has no alias')
-  assert.equal(split.env.SPLIT_PROCESS_TEST_FILE, '${{ inputs.split_process_test_file }}')
-  for (const name of ['qualified', 'summary']) {
-    const step = jobs[name].steps.find(step => typeof step.run === 'string' && step.run.includes('ci-verdict.mjs'))
-    assert.equal(step.env.SPLIT_PROCESS_TEST_FILE, '${{ inputs.split_process_test_file }}')
-    assert.match(step.run, /--split-process-file-requested/u, `${name} must learn that a file was requested`)
-    assert.equal(step.run.includes('"$SPLIT_PROCESS_TEST_FILE"'), false, 'the unverified selector never reaches the verdict')
-  }
-
-  // The candidate is the same artifact every gate saw, and the only Split
-  // upload is the safe failure record.
-  const download = split.steps.find(step => step.uses === 'actions/download-artifact@v8')
-  assert.equal(download.with.name, 'dsh-pi-tui-candidate')
-  const uploads = split.steps.filter(step => step.uses === 'actions/upload-artifact@v7')
-  assert.equal(uploads.length, 1)
-  assert.equal(uploads[0].with.name, 'split-process-failure')
-  assert.match(uploads[0].with.path, /\/reports\/failure\.json$/u, 'only the safe record is uploaded, never the report directory')
+  assert.equal(manual?.inputs?.split_process_test_file?.type, 'string',
+    'the manual Split input is a Vitest file, not the retired case id')
 
   for (const name of ['release-context', 'release-metadata', 'release-packed-check', 'publish', 'release']) {
     assert.match(jobs[name].if, /github\.event_name == 'push'/u,
@@ -960,55 +939,6 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     const condition = typeof job.if === 'string' ? job.if : ''
     assert.doesNotMatch(condition, /github\.event_name == 'pull_request'/u, `${name} is gated to PR events`)
   }
-})
-test('a non-empty Split file selector is a request the verdict must honour or refuse', () => {
-  // A dispatch that names a file but leaves the boolean off must not read as a
-  // legitimate skipped proof: the verdict receives only the boolean
-  // "a file was requested" fact, never the unverified string.
-  const featureRef = 'refs/heads/fix/split-ci'
-  const requested = { eventName: 'workflow_dispatch', splitProcessFileRequested: true }
-  assert.equal(expectedSplitProcessStatus('npm', featureRef, requested), 'skipped',
-    'the file alone never turns the Split job on; the verdict rejects the request instead')
-
-  const unchecked = verdict({
-    role: 'qualify', mode: 'npm', ref: featureRef, ...requested,
-    phases: withSplitProcess(phasesAt('success', { ref: featureRef }), 'skipped'),
-  })
-  assert.equal(unchecked.ok, false, 'a file selector without the boolean must be refused, not skipped through')
-  assert.match(unchecked.failures.join('\n'), /manual split-process request/u)
-
-  const both = verdict({
-    role: 'qualify', mode: 'npm', ref: featureRef,
-    eventName: 'workflow_dispatch', runSplitProcess: true, splitProcessFileRequested: true,
-    phases: withSplitProcess(phasesAt('success', { ref: featureRef }), 'success'),
-  })
-  assert.equal(both.ok, true, both.failures.join('; '))
-  assert.equal(both.lines.length > 0, true)
-
-  for (const [name, mode, ref, eventName] of [
-    ['Source Mode', 'source', featureRef, 'workflow_dispatch'],
-    ['tag dispatch', 'npm', RELEASE_REF, 'workflow_dispatch'],
-    ['pull-request ref', 'npm', PR_REF, 'workflow_dispatch'],
-    ['branch push', 'npm', featureRef, 'push'],
-  ]) {
-    const decision = verdict({
-      role: 'qualify', mode, ref, eventName, splitProcessFileRequested: true,
-      phases: phasesAt('success', { mode, ref }),
-    })
-    assert.equal(decision.ok, false, `${name}: a file request must be rejected, not skipped`)
-    assert.match(decision.failures.join('\n'), /manual split-process request/u, name)
-  }
-
-  const args = cliPhases(withSplitProcess(phasesAt('success', { ref: featureRef }), 'success'))
-  const cliRefused = cli(['qualify', '--mode', 'npm', '--ref', featureRef, '--event', 'workflow_dispatch', '--split-process-file-requested', ...args])
-  assert.equal(cliRefused.status, 1, 'the CLI refuses a file request whose job was skipped')
-  assert.match(cliRefused.stderr, /manual split-process request/u)
-  const cliAccepted = cli(['qualify', '--mode', 'npm', '--ref', featureRef, '--event', 'workflow_dispatch',
-    '--run-split-process', '--split-process-file-requested', ...args])
-  assert.equal(cliAccepted.status, 0, cliAccepted.stderr)
-  const summaryAccepted = cli(['summary', '--mode', 'npm', '--ref', featureRef, '--event', 'workflow_dispatch',
-    '--run-split-process', '--split-process-file-requested', ...cliPhases([...withSplitProcess(phasesAt('success', { ref: featureRef }), 'success'), { name: 'qualified', result: 'success' }])])
-  assert.equal(summaryAccepted.status, 0, summaryAccepted.stderr)
 })
 
 test('the install RUNS with the planned environment, not merely reporting it', () => {

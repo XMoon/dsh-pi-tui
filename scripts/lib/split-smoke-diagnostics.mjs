@@ -12,9 +12,8 @@
  * problem instead of a product-looking failure.
  *
  * The remaining exports are fixed vocabularies: the closed reload-notice
- * classification, the bounded error classes whose codes/labels are validated
- * enums, and the assertion locator restricted to trusted lane sources. Nothing
- * here decides PASS or reads a product service.
+ * classification and the bounded error classes whose codes/labels are validated
+ * enums. Nothing here decides PASS or reads a product service.
  *
  * @module split-smoke-diagnostics
  */
@@ -305,94 +304,13 @@ export function smokeArtifactIdentity(role, manifest, checksum) {
     pin: exactPinOrUndefined(manifest?.devDependencies?.[DSH_AGENT_PACKAGE]),
   }
 }
-/**
- * A lane assertion that can be LOCATED without quoting it in the machine
- * summary.
- *
- * `ASSERTION_FAILED` used to be an ordinary `Error`, so a failed check became a
- * bare category and nothing else. This carries the one locator the summary
- * publishes — the calling file's BASENAME and its line number — derived from
- * the real stack and filtered against the lane's own
- * assert helpers, so it names the check site rather than a helper frame. The
- * message itself is printed by the default failure output and retained in the
- * report's `error`; `KEEP` only preserves the private scene.
- */
-const ASSERT_HELPER_FRAMES = /^(?:assert|SplitSmokeAssertionError)$/u
-
-/**
- * The ONLY files whose stack frames may become an `assertion` locator.
- *
- * The shape check alone would trust any `.mjs` frame, including a helper, a
- * vendored module or a forged path a caller managed to get onto the stack. The
- * locator is meant to point at the lane's own assertion, so the basename must be
- * one of the lanes this module serves; every other frame is skipped and, when
- * nothing trusted remains, the field is simply omitted (fail closed).
- */
-const LANE_SOURCE_LIST = Object.freeze([
-  // The extracted support modules that raise their own SplitSmokeAssertionError.
-  // `split-smoke-sessions.mjs` is deliberately absent: it only classifies waits.
-  'split-upgrade-support.mjs',
-  'split-smoke-processes.mjs',
-  'split-smoke-fixtures.mjs',
-  'split-smoke-profile.mjs',
-  'split-process-web-observation.mjs',
-])
-/** The trust set as a live Set, kept private so no caller can widen it. */
-const LANE_SOURCES = new Set(LANE_SOURCE_LIST)
-
-/** The lane scripts whose assertion frames may become a locator (read-only). */
-export const LANE_SOURCE_FILES = Object.freeze(LANE_SOURCE_LIST)
-
-/** Whether `basename` belongs to the default trusted lane sources. */
-export function isLaneSourceFile(basename) {
-  return LANE_SOURCES.has(basename)
-}
-/**
- * One V8 frame. The callee is captured as the text before the LAST ` (`: a
- * function stored on a registry entry is rendered with its alias —
- * `Object.runDetachedTurnInteractions [as run] (...)` — and an alias suffix,
- * including its brackets, is still the same callee.
- */
-const STACK_FRAME = /^at (?:async )?(?:(?<fn>.*?) \()?(?<path>[^\s()]+):(?<line>\d+):\d+\)?$/u
-const SAFE_BASENAME = /^[A-Za-z0-9._-]{1,64}\.mjs$/u
-/** The published assertion-site shape; the source check is separate. */
-const ASSERTION_SITE = /^[A-Za-z0-9._-]{1,64}\.mjs:[1-9][0-9]{0,6}$/u
-
+/** A lane assertion; the message and the ordinary Error stack name the check site. */
 export class SplitSmokeAssertionError extends Error {
-  constructor(message, facts = {}) {
+  constructor(message) {
     super(`ASSERTION_FAILED: ${message}`)
     this.name = 'SplitSmokeAssertionError'
     this.category = 'ASSERTION_FAILED'
-    this.assertion = laneAssertionSite(this.constructor, facts.sources)
-    this.checkpoint = facts.checkpoint
   }
-}
-
-/**
- * The caller's `<basename>:<line>` for a failure thrown from a lane assert
- * helper, restricted to a trusted source set (`sources`, defaulting to the lane
- * scripts). `holder` hides the error constructor's own frame.
- */
-export function laneAssertionSite(holder, sources) {
-  const trusted = sources ?? LANE_SOURCES
-  const site = new Error()
-  if (holder !== undefined) Error.captureStackTrace?.(site, holder)
-  const frames = String(site.stack ?? '').split('\n').slice(1)
-  for (const frame of frames) {
-    const m = STACK_FRAME.exec(frame.trim())
-    if (m === null) continue
-    const groups = m.groups ?? {}
-    // `[as alias]` is V8's rendering of an aliased callee, not a function name.
-    // Without stripping it the helper test below would compare `assert]`.
-    const fn = (groups.fn ?? '').trim().replace(/\s*\[as [^\]]*\]$/u, '').split(/\s+/).at(-1) ?? ''
-    if (ASSERT_HELPER_FRAMES.test(fn)) continue
-    const file = String(groups.path ?? groups.bare ?? '').split('/').pop()
-    const line = Number(groups.line)
-    if (!SAFE_BASENAME.test(file) || !trusted.has(file)) continue
-    if (!Number.isInteger(line) || line <= 0) continue
-    return `${file}:${line}`
-  }
-  return undefined
 }
 
 /**

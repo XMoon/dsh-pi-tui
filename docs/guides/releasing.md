@@ -272,22 +272,21 @@ exact gate against a branch's current candidate before tagging, use GitHub
 Actions **Run workflow** on an npm-mode remote branch and enable **Run packed
 Host/Client Split qualification on this npm-mode branch**, leaving
 `split_process_test_file` empty. A non-empty file selector runs that one whole
-tracked Split Vitest file and proves only that file, not the Release gate;
-the file never enables the job by itself. Ordinary PRs and Source Mode skip
-the Split job; a manual request on a Source Mode or non-branch ref, or a file
-selector without the boolean, fails explicitly. See the
-[test guide](./testing.md#split-process-vitest-e2e)
-for the selection and refusal rules. A manual run qualifies only its actual
-candidate; it cannot replace a release-tag gate or authorize publication.
-When the Split job refuses a run, it uploads a safe `failure.json` (the
-selection, stage, exit code and counts; never raw output or credentials) as
-the `split-process-failure` artifact. Download it before rerunning:
+tracked Split Vitest file and proves only that file, not the Release gate.
+Ordinary PRs and Source Mode skip the Split job; a manual request on a Source
+Mode or non-branch ref fails explicitly. See the
+[test guide](./testing.md#split-process-vitest-e2e) for the selection rules. A
+manual run qualifies only its actual candidate; it cannot replace a
+release-tag gate or authorize publication. When the Split job fails, Vitest's
+own reporter output and error stacks are in the Actions log, and the job
+uploads the native Vitest JSON results as the `split-process-failure`
+artifact. Download them before rerunning:
 
 ```sh
 gh run download <RUN_ID> --name split-process-failure --dir <destination>
 ```
 
-Raw PTY logs, reporter JSON and credentials are not included in that artifact.
+Do not upload the candidate, a Profile or a Session directory alongside them.
 
 To recover a failed phase on the same candidate, use GitHub's **Re-run failed
 jobs** (`gh run rerun <RUN_ID> --failed`). Successful jobs and their artifacts
