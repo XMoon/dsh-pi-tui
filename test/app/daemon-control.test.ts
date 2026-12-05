@@ -4721,12 +4721,18 @@ test('verified native authority, unreadable vs unverifiable records, final contr
   await t.test('genuine cold restart with no old Host reuses an appearing compatible Host via ensure', async t => {
     const fx = fixture(t)
     const appeared = recordOf(fx.scope, { instanceId: '88888888-8888-4888-8888-888888888888', hostPid: 8888 })
+    let readCalls = 0
     let ensured = 0
     const baseDeps = process.platform === 'darwin' ? darwinDepsOf(fx) : depsOf(fx)
     const result = await runDaemonControl({ verb: 'restart' }, fx.profile, {
       ...baseDeps,
-      readRecord: () => (ensured > 0 ? appeared : undefined),
-      inspectProcess: r => (r.instanceId === appeared.instanceId && ensured > 0 ? 'alive' : 'dead'),
+      readRecord: () => {
+        readCalls += 1
+        // First read sees a genuinely cold scope; a concurrent Host becomes
+        // visible before the legacy post-stop successor check / ensure boundary.
+        return readCalls === 1 ? undefined : appeared
+      },
+      inspectProcess: r => (r.instanceId === appeared.instanceId ? 'alive' : 'dead'),
       authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
       ensureHost: async () => {
         ensured += 1
@@ -4740,7 +4746,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
   })
 
   if (process.platform === 'linux') {
-    await t.test('linux unreadable readRecord still executes verified active unit stop/restart/uninstall with no SIGTERM, keeps post-unknown nonzero, and removes definition on uninstall', async t => {
+    await t.test('linux unreadable readRecord stops verified active and loaded-idle-becoming-active units without SIGTERM, keeps post-unknown nonzero/no-ensure, and uninstalls cleanly', async t => {
       const fx = fixture(t)
       const unit = writeOwnedUnit(fx)
       const signals: NodeJS.Signals[] = []
@@ -4762,23 +4768,41 @@ test('verified native authority, unreadable vs unverifiable records, final contr
       assert.equal(stopSc.calls.filter(a => a.includes('stop')).length, 1)
       assert.equal(signals.length, 0)
 
-      const restartSc = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
+      const baseRestartSc = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+      let restartShows = 0
+      let restartStopped = false
       let ensured = 0
-      kernelAlive = true
+      let pid5151Alive = true
       const restartRes = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
         systemctl: async args => {
-          const out = await restartSc.run(args)
-          if (args.includes('stop')) kernelAlive = false
-          return out
+          if (args.includes('stop')) {
+            const out = await baseRestartSc.run(args)
+            restartStopped = true
+            pid5151Alive = false
+            return out
+          }
+          if (args.includes('show')) {
+            restartShows += 1
+            if (restartShows === 1) {
+              return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nDropInPaths=\nMainPID=0\nUnitFileState=disabled\n`)
+            }
+            if (!restartStopped) {
+              return exited(0, `LoadState=loaded\nActiveState=active\nFragmentPath=${unit.path}\nDropInPaths=\nMainPID=5151\nUnitFileState=disabled\n`)
+            }
+            return exited(0, `LoadState=loaded\nActiveState=inactive\nFragmentPath=${unit.path}\nDropInPaths=\nMainPID=0\nUnitFileState=disabled\n`)
+          }
+          return await baseRestartSc.run(args)
         },
         readRecord: () => { throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'registry unreadable') },
-        readKernel: pid => (kernelAlive ? linuxKernel(pid) : { kind: 'gone' }),
+        readKernel: pid => (pid === 5151 && pid5151Alive ? linuxKernel(5151) : { kind: 'gone' }),
+        kill: (_pid, sig) => { signals.push(sig) },
         ensureHost: async () => { ensured += 1; throw new Error('must not start on unknown scope') },
         sleep: async () => {},
         now: () => 0,
       }))
       assertCode(restartRes, 3, /Host restart may already be committed/u)
-      assert.equal(restartSc.calls.filter(a => a.includes('stop')).length, 1)
+      assert.equal(baseRestartSc.calls.filter(a => a.includes('stop')).length, 1)
+      assert.equal(signals.length, 0)
       assert.equal(ensured, 0)
 
       const uninstallSc = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })

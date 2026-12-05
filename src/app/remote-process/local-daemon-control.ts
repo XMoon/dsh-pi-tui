@@ -1348,7 +1348,7 @@ function selectStopTarget(
       assertIndependentTargetAuthenticated(snapshot)
       return { kind: 'independent', requiredNativeTarget }
     }
-    if (snapshot.discoveryFailure !== undefined) throw snapshot.discoveryFailure
+    if (knownUnverifiedRecord) throw snapshot.discoveryFailure
     if (loaded) {
       return {
         kind: 'systemd',
@@ -1359,6 +1359,7 @@ function selectStopTarget(
         requiredNativeTarget,
       }
     }
+    if (snapshot.discoveryFailure !== undefined) throw snapshot.discoveryFailure
     return { kind: 'none', requiredNativeTarget }
   }
 
