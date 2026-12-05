@@ -9994,6 +9994,7 @@ test('preserves pending interactions across native root startup and replacement'
         expect(wireResults.filter(result => result.outcome === 'rejected'), 'the peer winner produced no Native rejected result').toHaveLength(0)
         await waitFor('peer-winner pending zero', () => ok(thirdClient.status(), 'peer-winner status').pendingInteractions, pending => pending === 0)
         await waitForTuiTextGone(tui, 'Review your answer before submit', 'peer-winner review modal closed')
+        await waitForTuiTextGone(tui, '[1] Proceed', 'peer-winner question modal closed')
       } finally {
         await thirdHandle?.close()
         await thirdClient.close()
