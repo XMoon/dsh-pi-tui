@@ -314,18 +314,31 @@ lines and never claims a startup state; when the definition already exists its
 bytes/task are preserved and stdout is unchanged, while one stderr note says the
 existing definition was preserved and the flag applies only to a new
 installation. A Windows `uninstall` prints `profile=<sanitized name>` and
-`task=none`, whether the exact task existed or was removed. A successful Linux
+`task=none`, whether the exact task existed or was removed. A POSIX
+`uninstall` prints the honest service-removal block (`profile=<sanitized name>`,
+`manager=unmanaged`, `user-manager=not-checked`, `host=unknown`, `unit=none`,
+`unit-state=not-found`, `unit-file-state=not-found` on Linux,
+`compatibility=unknown`, no `pid`/`instance`), without performing post-removal
+Host readiness, HTTP authentication, or current-package metadata queries; run
+`daemon status` to observe live Host readiness. A successful Linux
    `enable`/`disable` prints exactly `profile=<sanitized name>`,
    `unit=<verified name>` and `unit-file-state=<actual native state>` and no
    other stdout; a native exit 0 with legacy `static` is reported as `static`,
    not as a claim of automatic startup, and Linger notices are stderr hints
    only. `status`, a cold `start`
 and `restart` retain the full status block; `restart` prefixes it with
-`previous=` and prints the interruption notice. Warm `start` and `install` omit
-fields they did not query; scripts requiring full diagnostics run `status`. An
+`previous=` and prints the interruption notice. Non-start verbs (`status`,
+`logs`, `stop`, existing-definition `install` reuse, `uninstall`,
+`enable`/`disable`) resolve a metadata-free profile scope without requiring
+current package resolution or unused runtime version metadata; if `status`
+observes a live Host whose `dshVersion` is unavailable, it exits nonzero with
+`host=unknown` and `compatibility=unknown` while retaining provable
+`manager`/`pid`/`instance` identity when `/connect` succeeds. Warm `start` and
+`install` instead emit only the narrow fields they observe; scripts requiring
+full diagnostics run `status`. An
 `install` reads or authenticates no Host and performs no post-install
-Host/status/manager query; the native adapter's Task Scheduler registration
-result is the verification it owns (no extra polling).
+Host/status/manager query; only a fresh definition reads current entry/runtime
+inputs, and the native adapter verifies its own registration result.
 
 - **Status is a pure read.** The management command performs no Host
   control-plane mutation: it does not create the profile run directory or a
@@ -572,10 +585,17 @@ result is the verification it owns (no extra polling).
   failure is reported as a failure, never as a completed uninstall. A cold
   `start` never spawns a second Host beside a manager-started one and never
   silently rewrites a user-custom unit or plist. Cold `start`/`restart` exit 0
-  requires the post-transition snapshot to contain no blocking failure and the
-  expected outcome: an authenticated Ready Host, plus a new `instanceId` for
-  `restart`. `stop` needs `host=stopped`; `uninstall` needs the owned service
-  definition confirmed gone after the platform reload when one exists. Warm
+  requires post-ensure verification of the verified Host identity (fresh
+  registry, live kernel identity, expected native manager when a unit/plist was
+  targeted, plus a new `instanceId` for `restart`) without issuing a second
+  `/connect` roundtrip; detached `start`/`restart` validates
+  `dist/local-host.mjs` and materializes the build before creating a scope
+  directory or stopping a live predecessor. `stop` needs `host=stopped`
+  (confirmed from native termination and fresh registry/kernel process facts
+  without runtime compatibility checks); POSIX `uninstall` skips Host/manager
+  IO entirely when no owned definition exists, limits host registry/kernel
+  identity checks to owned-definition pre-stop fencing, and confirms removal
+  directly against the owned file/plist path. Warm
   `start` and `install` instead follow their narrow Host-only and native-adapter
   contracts above. A Ready observation never outranks a supervision/ownership
   failure, and an uninstall whose OS actions committed but whose confirmation

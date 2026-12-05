@@ -1199,7 +1199,6 @@ test('a public managed start with requiredNativeTarget refuses a removed LaunchA
     () => startManagedHostCandidate(
       {
         scope: fx.scope,
-        hostEntryPath: join(fx.packageRoot, 'dist', 'local-host.mjs'),
         dshAnchor: realpathSync(fx.anchor),
         profile: 'pi-tui',
         hostStartPolicy: 'public',

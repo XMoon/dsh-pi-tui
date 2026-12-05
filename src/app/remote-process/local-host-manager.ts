@@ -48,7 +48,15 @@ import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
-import { installedPackageRootFromEntry, LocalScopeError, materializeBuild, type LocalScope, type LocalScopeIdentity } from './local-scope.ts'
+import {
+  installedPackageRootFromEntry,
+  LocalScopeError,
+  materializeBuild,
+  readBundleVersion,
+  type LocalScope,
+  type LocalScopeIdentity,
+  type ProfileScopeIdentity,
+} from './local-scope.ts'
 import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import {
   inspectOwnedLaunchdUnit,
@@ -90,20 +98,50 @@ export type RequiredNativeTarget =
   | { readonly kind: 'systemd'; readonly unit: OwnedProfileUnit }
   | { readonly kind: 'launchd'; readonly unit: OwnedLaunchdUnit; readonly facts: LaunchdProfileFacts }
 
-/** The installed facts a managed Host start needs; the same shape the process fallback reads. */
-export interface HostStartOptions {
-  readonly scope: LocalScopeIdentity
-  /** Installed `dist/local-host.mjs` of this same package. */
-  readonly hostEntryPath: string
-  /** Installed `@deepseek-ai/dsh/package.json` anchor. */
-  readonly dshAnchor: string
+/** Runtime-bearing Profile scope accepted by Host start/ensure entrypoints. */
+export type RuntimeProfileScope = ProfileScopeIdentity & { readonly dshVersion: string }
+
+/** Shared fields for Host start options across detached and native routes. */
+export interface BaseHostStartOptions {
+  readonly scope: RuntimeProfileScope
   /** Installed profile name. */
   readonly profile: string
   /** The public start policy. Only `public` may consult an installed manager
    *  job; internal/peer/reexec launches keep the detached process path. */
   readonly hostStartPolicy?: 'public' | 'public-managed'
-  /** Internal restart binding: execute this selected native target or fail without detached fallback. */
-  readonly requiredNativeTarget?: RequiredNativeTarget
+}
+
+/** Detached Host start options (requires an installed `local-host.mjs` entry). */
+export type DetachedHostStartOptions = BaseHostStartOptions & {
+  /** Installed `dist/local-host.mjs` of this same package. */
+  readonly hostEntryPath: string
+  /** Installed `@deepseek-ai/dsh/package.json` anchor. */
+  readonly dshAnchor: string
+  readonly requiredNativeTarget?: undefined
+}
+
+/** Native service Host start options (executes the verified native target). */
+export type NativeHostStartOptions = BaseHostStartOptions & {
+  readonly hostEntryPath?: undefined
+  readonly dshAnchor?: string
+  /** Internal restart/start binding: execute this selected native target or fail without detached fallback. */
+  readonly requiredNativeTarget: RequiredNativeTarget
+}
+
+/** The installed facts a managed Host start needs; the same shape the process fallback reads. */
+export type HostStartOptions = DetachedHostStartOptions | NativeHostStartOptions
+
+/** Fresh-only inputs required when creating a new Linux systemd unit. */
+export interface FreshUnitStartInputs {
+  readonly hostEntryPath: string
+  readonly dshAnchor: string
+  readonly dshVersion: string
+}
+
+/** Stable target identity for installing or inspecting a Profile systemd unit. */
+export interface ProfileHostInstallTarget {
+  readonly scope: ProfileScopeIdentity
+  readonly profile: string
 }
 
 /** The validated facts ONE unit file is rendered from. */
@@ -322,12 +360,32 @@ function assertEntrySelfLocation(
   entryPath: string,
   code: 'HOST_MANAGER_UNIT_CONFLICT' | 'HOST_START_FAILED',
   label: string,
-): void {
+): string {
   try {
-    installedPackageRootFromEntry(pathToFileURL(entryPath).href)
+    return installedPackageRootFromEntry(pathToFileURL(entryPath).href)
   } catch (error) {
     throw new LocalScopeError(code, `managed Host: the ${label} cannot locate its installed package root`, error)
   }
+}
+
+/**
+ * Prove one detached Host entry exists as an absolute readable regular file and
+ * resolves its installed `@xmoon76/dsh-pi-tui` package root once.
+ */
+export function verifyDetachedHostEntry(hostEntryPath: string): string {
+  if (!isAbsolute(hostEntryPath)) {
+    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry path must be absolute')
+  }
+  let realEntry: string
+  try {
+    realEntry = realpathSync(hostEntryPath)
+  } catch (error) {
+    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry is not readable', error)
+  }
+  if (!lstatSync(realEntry).isFile()) {
+    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry must be a regular file')
+  }
+  return assertEntrySelfLocation(hostEntryPath, 'HOST_START_FAILED', 'installed Host entry')
 }
 
 /**
@@ -410,7 +468,9 @@ function readVerifiedDshAnchor(path: string, dshVersion: string): string {
 }
 
 /** Collect and validate the exact installed facts one service definition is rendered from. */
-export function collectUnitFacts(options: HostStartOptions): UnitFacts {
+export function collectUnitFacts(
+  options: Pick<DetachedHostStartOptions, 'scope' | 'hostEntryPath' | 'dshAnchor' | 'profile'>,
+): UnitFacts {
   // The Node interpreter is a system executable: trust absolute + executable.
   const nodePath = inspectTrustedExecutable(process.execPath, 'node executable')
   // The Host entry and DSH anchor are installed package files. A legal package
@@ -441,7 +501,7 @@ export function collectUnitFacts(options: HostStartOptions): UnitFacts {
  * CURRENT install, so this path survives a package update where a frozen pnpm
  * store path does not.
  */
-function stableProfileHostEntry(scope: LocalScopeIdentity): string {
+function stableProfileHostEntry(scope: ProfileScopeIdentity): string {
   return join(scope.profileRealpath, 'node_modules', PROFILE_PACKAGE_NAME, ...PROFILE_HOST_ENTRY)
 }
 
@@ -451,7 +511,7 @@ function stableProfileHostEntry(scope: LocalScopeIdentity): string {
  * launcher's real `createRequire` resolution result; a different real target
  * means this profile layout is not the official one and must not be written.
  */
-export function resolveStableProfileHostEntry(scope: LocalScopeIdentity, installedHostEntryPath: string): string {
+export function resolveStableProfileHostEntry(scope: ProfileScopeIdentity, installedHostEntryPath: string): string {
   const namedEntry = stableProfileHostEntry(scope)
   let installedReal: string
   let namedReal: string
@@ -817,7 +877,7 @@ function readUnitFileIdentity(filePath: string): {
 }
 
 /** Runtime directives belong to the user and systemd; only owner and full scope prove identity. */
-function inspectUnitIdentity(content: string, scope: LocalScopeIdentity): void {
+function inspectUnitIdentity(content: string, scope: ProfileScopeIdentity): void {
   const lines = content.split('\n')
   if (readUnitMetadata(lines, 'X-DshPiTuiOwner') !== UNIT_OWNER_MARKER) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit is not owned by this product')
@@ -839,7 +899,7 @@ function assertUnitFileIdentity(unit: OwnedProfileUnit): void {
 }
 
 /** Inspect the exact Profile unit path, following a user-created configuration link. */
-export function inspectOwnedProfileUnit(scope: LocalScopeIdentity, profile: string, unitDir?: string): OwnedProfileUnitInspection {
+export function inspectOwnedProfileUnit(scope: ProfileScopeIdentity, profile: string, unitDir?: string): OwnedProfileUnitInspection {
   const dir = unitDir ?? inspectExistingUserUnitDir()
   if (dir === undefined) return { kind: 'none' }
   const unitName = buildUnitName(profile, scope.scopeId)
@@ -1067,7 +1127,8 @@ function requireLinuxUid(): number {
  * enables or restarts a unit and never creates a Client/Host.
  */
 export async function installProfileHostUnit(
-  options: HostStartOptions,
+  target: ProfileHostInstallTarget,
+  freshInputs: () => FreshUnitStartInputs,
   deps: HostManagerDeps = {},
 ): Promise<ProfileHostUnitInstall> {
   const uid = requireLinuxUid()
@@ -1087,21 +1148,24 @@ export async function installProfileHostUnit(
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit directory is not accessible', error)
     }
   }
-  const unitName = buildUnitName(options.profile, options.scope.scopeId)
-  let unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
+  const unitName = buildUnitName(target.profile, target.scope.scopeId)
+  let unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   let created = false
   if (unit.kind === 'none') {
     // A FRESH unit launches the stable lexical Profile entry, never the frozen
     // physical store path the official resolution currently happens to expose.
+    const fresh = freshInputs()
     const content = renderUnitContent(collectUnitFacts({
-      ...options,
-      hostEntryPath: resolveStableProfileHostEntry(options.scope, options.hostEntryPath),
+      scope: { ...target.scope, dshVersion: fresh.dshVersion },
+      profile: target.profile,
+      dshAnchor: fresh.dshAnchor,
+      hostEntryPath: resolveStableProfileHostEntry(target.scope, fresh.hostEntryPath),
     }))
     // A fresh file may otherwise SHADOW a same-named unit the manager already
     // runs from a lower-priority path; refuse that before any write/reload.
     await assertFreshUnitNameIsNotShadowed(unitName, unitDir, runtimeDir, systemctl)
     created = installProfileUnit({ unitDir, unitName, content }).created
-    unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
+    unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   }
   if (unit.kind !== 'owned') {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the installed unit could not be confirmed')
@@ -1241,7 +1305,7 @@ async function startVerifiedProfileUnit(
  * never writes a unit.
  */
 export async function startPublicHostCandidate(
-  options: HostStartOptions,
+  options: DetachedHostStartOptions,
   deps: HostManagerDeps = {},
 ): Promise<HostStartObservation> {
   const uid = requireLinuxUid()
@@ -1258,7 +1322,7 @@ export async function startPublicHostCandidate(
  * anchor, Node, Host entry or build.
  */
 export function collectLaunchdProfileFacts(
-  scope: LocalScopeIdentity,
+  scope: ProfileScopeIdentity,
   profile: string,
 ): LaunchdProfileFacts {
   return {
@@ -1271,7 +1335,9 @@ export function collectLaunchdProfileFacts(
 }
 
 /** Collect the validated installed facts needed to render a new LaunchAgent. */
-export function collectLaunchdUnitFacts(options: HostStartOptions): LaunchdUnitFacts {
+export function collectLaunchdUnitFacts(
+  options: Pick<DetachedHostStartOptions, 'scope' | 'hostEntryPath' | 'dshAnchor' | 'profile'>,
+): LaunchdUnitFacts {
   const facts = collectUnitFacts(options)
   return {
     ...facts,
@@ -1362,23 +1428,16 @@ export function hostCandidateEnvironment(
  * the canonical profile as cwd, detaches/unrefs and never claims a periodic
  * auto-restart (that is systemd-only).
  */
-export function spawnHostCandidate(options: HostStartOptions): HostStartObservation {
-  if (!isAbsolute(options.hostEntryPath)) {
-    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry path must be absolute')
-  }
-  let realEntry: string
-  try {
-    realEntry = realpathSync(options.hostEntryPath)
-  } catch (error) {
-    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry is not readable', error)
-  }
-  if (!lstatSync(realEntry).isFile()) {
-    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry must be a regular file')
-  }
-  assertEntrySelfLocation(options.hostEntryPath, 'HOST_START_FAILED', 'installed Host entry')
+export function spawnHostCandidate(options: DetachedHostStartOptions): HostStartObservation {
+  const packageRoot = verifyDetachedHostEntry(options.hostEntryPath)
   const scope = 'buildId' in options.scope
     ? options.scope as LocalScope
-    : materializeBuild(options.scope, installedPackageRootFromEntry(pathToFileURL(options.hostEntryPath).href))
+    : materializeBuild(
+        'bundleVersion' in options.scope
+          ? options.scope as LocalScopeIdentity
+          : Object.freeze({ ...options.scope, bundleVersion: readBundleVersion(packageRoot) }),
+        packageRoot,
+      )
   const logPath = join(scope.dir, 'host.log')
   let fd: number | undefined
   try {

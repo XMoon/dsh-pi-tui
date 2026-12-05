@@ -262,7 +262,9 @@ test(TEST_TITLE, async () => {
     await waitForKernelTerminal(inheritedPid, inheritedBirth, 'the inherit managed PATH Host')
     await waitForLaunchdJob(environment, reservation.unitName, service => service === 'not-loaded', 'the closing job removal', 60_000)
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
     }, 'the closing PATH uninstall')

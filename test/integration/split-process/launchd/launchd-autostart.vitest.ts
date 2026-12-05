@@ -179,7 +179,9 @@ test(TEST_TITLE, async () => {
 
     // ── uninstall removes only the plist; logs and scope stay ──────────────
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
     }, 'the opted-in uninstall')

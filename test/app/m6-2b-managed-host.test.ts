@@ -447,6 +447,18 @@ function hostOptions(fx: ManagedFixture, overrides: { hostEntryPath?: string; ds
   }
 }
 
+function installTarget(fx: ManagedFixture) {
+  return { scope: fx.scope, profile: 'pi-tui' }
+}
+
+function freshUnitInputs(fx: ManagedFixture, overrides: { hostEntryPath?: string; dshAnchor?: string; dshVersion?: string } = {}) {
+  return () => ({
+    hostEntryPath: overrides.hostEntryPath ?? fx.entry,
+    dshAnchor: overrides.dshAnchor ?? fx.anchor,
+    dshVersion: overrides.dshVersion ?? fx.scope.dshVersion,
+  })
+}
+
 test('install accepts a reachable manager that omits the still-empty target directory from UnitPath', LINUX_MANAGER_ONLY, async t => {
   const fx = managedFixture(t)
   const root = testLifecycle(t).tempDir('m62b-install-empty-unitpath-')
@@ -455,7 +467,7 @@ test('install accepts a reachable manager that omits the still-empty target dire
   // systemd omits still-empty directories from `show -p UnitPath --value`, so an
   // empty/default-only UnitPath must NOT block a clean account's first install.
   const systemctl = fakeManager({ finalPath: join(unitDir, unitName), unitPath: '/usr/lib/systemd/user /etc/systemd/user' })
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  const result = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
   assert.equal(result.created, true)
   assert.equal(result.reloaded, true)
   assert.equal(existsSync(unitDir), true)
@@ -471,7 +483,7 @@ test('install refuses an unusable user manager instead of writing or falling bac
     unitPathResult: exited(1, '', 'Failed to connect to bus: No such file or directory'),
   })
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: systemctl.run }),
     error => isCode(error, 'HOST_MANAGER_ERROR'),
   )
   assert.deepEqual(readdirSync(unitDir), [])
@@ -492,7 +504,7 @@ test('install queries the real manager BEFORE creating a missing user unit direc
     return await base.run(args)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: failingManager }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: failingManager }),
     error => isCode(error, 'HOST_MANAGER_ERROR'),
   )
   assert.equal(existedAtQuery, false, 'the manager gate must run before any directory write')
@@ -506,7 +518,7 @@ test('install queries the real manager BEFORE creating a missing user unit direc
     }
     return await base.run(args)
   }
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: workingManager })
+  const result = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: workingManager })
   assert.equal(existedAtQuery2, false, 'the gate still runs before creation')
   assert.equal(result.created, true)
   assert.equal(existsSync(unitDir), true)
@@ -518,7 +530,7 @@ test('install creates one unit with the stable Profile entry, reloads once and n
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   const systemctl = fakeManager({ finalPath, unitPath: unitDir })
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  const result = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
   assert.equal(result.created, true)
   assert.equal(result.reloaded, true)
   assert.equal(result.unitName, unitName)
@@ -562,7 +574,7 @@ test('install reloads a freshly created unit even when the manager still reports
   // systemd may still cache a previously removed unit at the SAME FragmentPath.
   // The file does not exist yet, but `show` already reports it loaded.
   const systemctl = fakeManager({ finalPath, unitPath: unitDir, loaded: true })
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  const result = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
   assert.equal(result.created, true)
   assert.equal(result.reloaded, true, 'a fresh unit must force one daemon-reload even when LoadState=loaded is cached')
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
@@ -573,11 +585,18 @@ test('repeat install is fully idempotent once the manager has loaded the unit', 
   const unitDir = testLifecycle(t).tempDir('m62b-install-repeat-')
   const finalPath = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
   const systemctl = fakeManager({ finalPath, unitPath: unitDir })
-  const first = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  let freshCalls = 0
+  const readFresh = () => {
+    freshCalls += 1
+    return freshUnitInputs(fx)()
+  }
+  const first = await installProfileHostUnit(installTarget(fx), readFresh, { unitDir: () => unitDir, systemctl: systemctl.run })
   assert.equal(first.created, true)
-  const second = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  assert.equal(freshCalls, 1)
+  const second = await installProfileHostUnit(installTarget(fx), readFresh, { unitDir: () => unitDir, systemctl: systemctl.run })
   assert.equal(second.created, false)
   assert.equal(second.reloaded, false, 'an already loaded unit is not reloaded again')
+  assert.equal(freshCalls, 1, 'reusing an installed unit must not read fresh host entry/dshVersion inputs')
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
@@ -605,7 +624,7 @@ test('a freshly created unit reloads before verifying a cached different Fragmen
     }
     return exited(0)
   }
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run })
+  const result = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run })
   assert.equal(result.created, true)
   assert.equal(result.reloaded, true, 'a fresh unit must reload before checking the cached FragmentPath')
   assert.equal(calls.filter(args => args.includes('daemon-reload')).length, 1)
@@ -634,7 +653,7 @@ test('install refuses to shadow a manager-loaded foreign unit of the same name b
     return exited(0)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run }),
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /shadow a foreign service/u.test(String(error)),
   )
   assert.equal(existsSync(join(unitDir, unitName)), false, 'a shadowing install must write no unit file')
@@ -664,7 +683,7 @@ test('a running foreign unit whose source file is gone is not shadowed', LINUX_M
     return exited(0)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run }),
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /possibly running foreign service/u.test(String(error)),
   )
   assert.equal(reloads, 0, 'a running foreign unit must not be reloaded')
@@ -693,7 +712,7 @@ test('a not-found unit still reported active is not treated as unused', LINUX_MA
     return exited(0)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run }),
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /not loaded/u.test(String(error)),
   )
   assert.equal(reloads, 0, 'an active not-found name must not be reloaded')
@@ -724,7 +743,7 @@ test('install still recovers when the manager only caches a removed same-name un
     }
     return exited(0)
   }
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run })
+  const result = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run })
   assert.equal(result.created, true)
   assert.equal(result.reloaded, true)
   assert.equal(existsSync(finalPath), true)
@@ -737,14 +756,14 @@ test('a failed reload of a fresh unit is rolled back so a retry reloads again', 
   const finalPath = join(unitDir, unitName)
   const failing = fakeManager({ finalPath, unitPath: unitDir, reloadResult: exited(1, '', 'reload failed') })
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: failing.run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: failing.run }),
     error => isCode(error, 'HOST_MANAGER_START_FAILED'),
   )
   assert.equal(failing.calls.filter(args => args.includes('daemon-reload')).length, 1)
   assert.equal(existsSync(finalPath), false, 'a failed fresh install must roll its unit file back')
 
   const stale = fakeManager({ finalPath, unitPath: unitDir, loaded: true })
-  const retry = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: stale.run })
+  const retry = await installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: stale.run })
   assert.equal(retry.created, true, 'the retry must create the unit again')
   assert.equal(retry.reloaded, true, 'the retry must reload instead of trusting the stale cached LoadState')
   assert.equal(stale.calls.filter(args => args.includes('daemon-reload')).length, 1)
@@ -766,7 +785,11 @@ test('install preserves an existing same-identity customized unit and never rewr
   writeFileSync(path, customized, { mode: 0o644 })
   chmodSync(path, 0o644)
   const systemctl = fakeManager({ finalPath: path, unitPath: unitDir, loaded: true })
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  const result = await installProfileHostUnit(
+    installTarget(fx),
+    () => { throw new Error('reused unit must not invoke freshInputs') },
+    { unitDir: () => unitDir, systemctl: systemctl.run },
+  )
   assert.equal(result.created, false)
   assert.equal(result.reloaded, false)
   assert.equal(readFileSync(path, 'utf8'), customized, 'user runtime directives must stay byte-for-byte intact')
@@ -777,7 +800,11 @@ test('install explicitly reloads an existing but not-loaded unit and verifies Fr
   const unitDir = testLifecycle(t).tempDir('m62b-install-notloaded-')
   const unit = writeUnit(fx, unitDir)
   const systemctl = fakeManager({ finalPath: unit.path, unitPath: unitDir, loaded: false })
-  const result = await installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
+  const result = await installProfileHostUnit(
+    installTarget(fx),
+    () => { throw new Error('reused not-loaded unit must not invoke freshInputs') },
+    { unitDir: () => unitDir, systemctl: systemctl.run },
+  )
   assert.equal(result.created, false)
   assert.equal(result.reloaded, true)
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
@@ -791,7 +818,7 @@ test('install refuses a foreign unit and a wrong DSH anchor without writing', LI
     nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
   }).replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'))
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), {
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), {
       unitDir: () => foreignDir,
       systemctl: fakeManager({ finalPath: foreign.path, unitPath: foreignDir }).run,
     }),
@@ -803,7 +830,7 @@ test('install refuses a foreign unit and a wrong DSH anchor without writing', LI
   const wrongAnchor = join(dirname(fx.anchor), 'wrong.json')
   writeFileSync(wrongAnchor, `${JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.1-rc.4' })}\n`, { mode: 0o644 })
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx, { dshAnchor: wrongAnchor }), {
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx, { dshAnchor: wrongAnchor }), {
       unitDir: () => wrongDir,
       systemctl: fakeManager({ finalPath: join(wrongDir, buildUnitName('pi-tui', fx.scope.scopeId)), unitPath: wrongDir }).run,
     }),
@@ -821,7 +848,7 @@ test('a reachable manager that never loads the fresh unit rolls the file back an
   // target directory: show keeps answering not-found.
   const neverLoaded = fakeManager({ finalPath, unitPath: unitDir, loaded: false, staysUnloaded: true })
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: neverLoaded.run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: neverLoaded.run }),
     error => isCode(error, 'HOST_MANAGER_START_FAILED'),
   )
   assert.equal(existsSync(finalPath), false, 'an unloadable fresh install must not leave a poisoned unit file')
@@ -863,7 +890,7 @@ test('a post-reload FragmentPath mismatch rolls the fresh file back after a real
     return exited(0)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run }),
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'),
   )
   assert.equal(reloaded, true, 'the install must actually reload before the adoption check')
@@ -902,7 +929,7 @@ test('an unresolvable loaded source other than a missing file stays refused', LI
     return exited(0)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run }),
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT') && /cannot be verified/u.test(String(error)),
   )
   assert.equal(reloads, 0, 'an unverifiable loaded source must not be reloaded')
@@ -925,7 +952,7 @@ test('a post-reload query failure rolls the fresh file back instead of leaving i
     return exited(0)
   }
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: run }),
     error => isCode(error, 'HOST_MANAGER_START_FAILED'),
   )
   assert.equal(reloaded, true, 'the reload must have been committed before the failed verification')
@@ -938,7 +965,7 @@ test('install reports a failed daemon-reload instead of claiming the unit is loa
   const finalPath = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
   const systemctl = fakeManager({ finalPath, unitPath: unitDir, reloadResult: exited(1, '', 'reload failed') })
   await assert.rejects(
-    installProfileHostUnit(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run }),
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl: systemctl.run }),
     error => isCode(error, 'HOST_MANAGER_START_FAILED'),
   )
   assert.equal(existsSync(finalPath), false, 'the failed fresh install must remove its unverified unit file')
@@ -1305,7 +1332,7 @@ test('a public start with requiredNativeTarget refuses a removed or replaced uni
   const systemctl = fakeManager({ finalPath: fx.unitPath, unitPath: fx.unitDir, loaded: true })
   await assert.rejects(
     () => startManagedHostCandidate(
-      { ...hostOptions(fx), hostStartPolicy: 'public', requiredNativeTarget: { kind: 'systemd', unit } },
+      { scope: fx.scope, dshAnchor: fx.anchor, profile: 'pi-tui', hostStartPolicy: 'public', requiredNativeTarget: { kind: 'systemd', unit } },
       { unitDir: () => fx.unitDir, systemctl: systemctl.run },
     ),
     error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'),

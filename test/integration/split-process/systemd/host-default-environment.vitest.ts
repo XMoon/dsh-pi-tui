@@ -268,7 +268,10 @@ test(TEST_TITLE, async () => {
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
       unit: 'none',
       'unit-state': 'not-found',
-      host: 'stopped',
+      'unit-file-state': 'not-found',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
     }, 'the closing PATH uninstall')
     expect(uninstalled.pid).toBeUndefined()
     expect(existsSync(unitPath), 'the closing uninstall did not remove the unit').toBe(false)
