@@ -28,6 +28,7 @@ import {
   computeBuildId,
   darwinHostProfileSeatDir,
   inspectInstalledProfileScope,
+  inspectProfileScope,
   LocalScopeError,
   LOCAL_PROTOCOL,
   materializeBuild,
@@ -252,6 +253,33 @@ test('one canonical profile yields one scope across DSH homes, symlinked spellin
       .update(`dsh-pi-tui/m4-b1\0${String(uid)}\0${canonicalProfile}`)
       .digest('hex')
     assert.notEqual(fromFirst.scopeId, unpublishedLegacyDomain, 'the retired internal scope domain must not be live')
+
+    // Compare against metadata-free inspectProfileScope under damaged package / runtime inputs:
+    // scope identity derives purely from dshHome + canonical profileRealpath.
+    const damagedRoot = testLifecycle(t).tempDir('dsh-m4-b1-damaged-meta-')
+    const damagedHome = join(damagedRoot, 'dsh-home')
+    const missingPackageRoot = join(damagedRoot, 'missing-package')
+    mkdirSync(damagedHome, { recursive: true, mode: 0o700 })
+    const metadataFree = inspectProfileScope({ dshHome: damagedHome, profileDir: link })
+    assert.equal(metadataFree.scopeId, fromFirst.scopeId)
+    assert.equal(metadataFree.profileRealpath, fromFirst.profileRealpath)
+    assert.equal(metadataFree.dir, join(realpathSync(damagedHome), 'run', 'dsh-pi-tui', fromFirst.scopeId))
+    assert.throws(
+      () => inspectInstalledProfileScope({
+        dshHome: damagedHome,
+        profileDir: link,
+        packageRoot: missingPackageRoot,
+        dshVersion: '0.2.1-rc.4',
+      }),
+      error => error instanceof LocalScopeError && /package manifest is unreadable/u.test(error.message),
+    )
+    assert.throws(
+      () => materializeBuild(
+        { ...metadataFree, bundleVersion: '0.5.4', dshVersion: '0.2.1-rc.4' },
+        missingPackageRoot,
+      ),
+      error => error instanceof LocalScopeError,
+    )
 
     const other = fixture(t)
     try {

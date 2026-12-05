@@ -1030,12 +1030,24 @@ test(TEST_TITLE, async () => {
       activeState: 'inactive',
       authenticatedHostReady: false,
     }, 'the stopped rollback managed unit')
+    // Closing uninstall runs after rolling back to the OLD build, which may
+    // report either pre-DAC-3 `stopped` or DAC-3 `unknown` for `host`.
     const uninstalled = readDaemon(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      manager: 'unmanaged',
       unit: 'none',
       unitState: 'not-found',
     }, 'the closing rollback uninstall')
+    assert.ok(uninstalled.host === 'stopped' || uninstalled.host === 'unknown',
+      `the closing rollback uninstall reported unexpected host=${uninstalled.host}`)
     assert.equal(uninstalled.pid, undefined, 'the closing uninstall published a Host PID')
+    const finalStatus = readDaemon(await scene.runProfileDaemon('status'), {
+      host: 'stopped',
+      manager: 'unmanaged',
+      unit: 'none',
+      unitState: 'not-found',
+      compatibility: 'none',
+    }, 'the final status after closing uninstall')
+    assert.equal(finalStatus.pid, undefined, 'the final stopped status published a Host PID')
     assert.equal(existsSync(unitPath), false, 'the closing uninstall did not remove the rollback unit')
     const removedSnapshot = await scene.verifyManagedService()
     assertObservation(removedSnapshot, {

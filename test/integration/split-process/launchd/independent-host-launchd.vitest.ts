@@ -159,12 +159,13 @@ test(TEST_TITLE, async () => {
 
     // ── uninstall removes only the plist; the independent Host keeps running ─
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'ready',
-      manager: 'process',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
     }, 'the uninstall beside the live independent Host')
-    expect(Number(uninstalled.pid)).toBe(firstHost.pid)
+    expect(uninstalled.pid).toBeUndefined()
     assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
@@ -174,6 +175,13 @@ test(TEST_TITLE, async () => {
       mainPid: null,
     })
     expect(kernelState(firstHost.pid, firstHost.birth), 'uninstall killed the independent Host').toBe('alive')
+    const afterUninstallStatus = requireStatusFields(await scene.runProfileDaemon('status'), {
+      host: 'ready',
+      manager: 'process',
+      unit: 'none',
+      'unit-state': 'not-found',
+    }, 'the status after removing only the plist beside a live independent Host')
+    expect(Number(afterUninstallStatus.pid)).toBe(firstHost.pid)
 
     // ── the explicit public daemon stop uses the real `removed` route ───────
     await cold.stopHost()
@@ -251,8 +259,9 @@ test(TEST_TITLE, async () => {
 
     // ── an ACTIVE uninstall ends the Host and removes only the definition ───
     const activeUninstall = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      host: 'unknown',
       manager: 'unmanaged',
+      compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
     }, 'the active managed uninstall')

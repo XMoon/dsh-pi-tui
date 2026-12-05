@@ -82,14 +82,20 @@ edits take effect. `compatibility` describes the
 authenticated Host's required local wire/runtime compatibility, not equality with
 the installed package bytes: `ready` reports `compatible`, `incompatible` reports
 `incompatible`, `stopped`/`starting` report `compatibility=none`, and
-`unresponsive`/`unknown` report `unknown`. `status`, `logs`, `stop` and the
-headless Web/ACP controls can still manage an authenticated running Host when the
-installed package's noncritical payload is damaged or pruned. A fresh definition
-validates only the actual Node/entry/official anchor and stable-entry mapping;
-unrelated `dist` files and retired build metadata are not admission requirements.
-An independent detached start/restart retains the strict actual-build preflight,
-performed before the first stop for restart. An installed managed definition
-executes your real command without a current-CLI package preflight.
+`unresponsive`/`unknown` report `unknown`. Non-start verbs (`logs`, `stop`,
+`uninstall`, existing-definition `install` reuse, `enable`/`disable`, and
+stopped `status`) and the headless Web/ACP controls do not require current
+package resolution or unused runtime version metadata when inspecting or
+managing an already-running or stopped target (live `status` reports
+`host=unknown`/`compatibility=unknown` nonzero if `dshVersion` is unavailable,
+while keeping provable `manager`/`pid`/`instance` identity). A fresh
+definition validates only the actual Node/entry/official anchor and stable-entry
+mapping; unrelated `dist` files and retired build metadata are not admission
+requirements. An independent detached `start`/`restart` retains the strict
+actual-build and `dist/local-host.mjs` entry preflight, performed before the
+first stop for `restart` and before creating any scope directory. An installed
+managed definition executes your real command without a current-CLI package
+preflight.
 
 When `start` reuses an authenticated compatible Host it prints exactly
 `profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
@@ -101,7 +107,10 @@ successful `install` prints exactly `profile=<sanitized name>` and
 it does not read or authenticate a Host or perform a post-install manager
 query; the native adapter verifies its own Task Scheduler registration result.
 A Windows `uninstall` prints `profile=<sanitized name>` and `task=none`,
-whether the exact task existed or was removed. Cold `start` and `restart` retain the full status
+whether the exact task existed or was removed. A POSIX `uninstall` prints
+`host=unknown`, `manager=unmanaged`, `compatibility=unknown`, `unit=none` and
+`unit-state=not-found` (`unit-file-state=not-found` on Linux), without reading
+the Host after removing the definition. Cold `start` and `restart` retain the full status
 block; `restart` also prints `previous=` and the interruption notice. Run
 `daemon status` when you need full diagnostics.
 

@@ -311,7 +311,9 @@ test(TEST_TITLE, async () => {
     await waitForKernelTerminal(customPid, customBirth, 'the edited-definition Host after stop')
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
     }, 'the edited-definition uninstall')

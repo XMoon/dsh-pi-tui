@@ -16,7 +16,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { inspectInstalledProfileScope, type LocalScopeIdentity } from '../../src/app/remote-process/local-scope.ts'
+import { inspectProfileScope, type ProfileScopeIdentity } from '../../src/app/remote-process/local-scope.ts'
 import {
   buildWindowsLoginActionArgument,
   buildWindowsLoginDescription,
@@ -36,7 +36,7 @@ const SID = 'S-1-5-21-2700234447-2327860756-1933734059-1009'
 interface Fixture {
   readonly root: string
   readonly profile: WindowsLoginProfile
-  readonly scope: LocalScopeIdentity
+  readonly scope: ProfileScopeIdentity
   readonly systemPowerShell: string
   readonly taskName: string
   readonly description: string
@@ -46,27 +46,21 @@ function fixture(t: TestContext): Fixture {
   const root = testLifecycle(t).tempDir('ds08-winlogin-')
   const home = join(root, 'dsh-home')
   const profileDir = join(root, 'profiles', 'pi-tui')
-  const packageRoot = join(root, 'package')
   const anchorDir = join(root, 'dsh')
   const systemPowerShell = join(root, 'powershell.exe')
   mkdirSync(home, { recursive: true, mode: 0o700 })
   mkdirSync(profileDir, { recursive: true, mode: 0o700 })
-  mkdirSync(packageRoot, { recursive: true, mode: 0o700 })
   mkdirSync(anchorDir, { recursive: true, mode: 0o700 })
   mkdirSync(join(anchorDir, 'lib'), { recursive: true, mode: 0o700 })
-  writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.8' }))
   writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: 'lib/bin.js' } }))
   writeFileSync(join(anchorDir, 'lib', 'bin.js'), 'process.exit(0)\n')
   writeFileSync(systemPowerShell, 'not a real PowerShell binary\n')
   const profile: WindowsLoginProfile = {
     name: 'pi-tui',
-    dir: profileDir,
-    home,
     installAnchor: join(anchorDir, 'package.json'),
-    packageRoot,
     dshVersion: DSH_VERSION,
   }
-  const scope = inspectInstalledProfileScope({ dshHome: home, profileDir, packageRoot, dshVersion: DSH_VERSION })
+  const scope = inspectProfileScope({ dshHome: home, profileDir })
   return {
     root,
     profile,
@@ -342,33 +336,33 @@ test('uninstall is idempotent for exact absence and deletes only an owned idle t
   const fx = fixture(t)
   {
     const fake = deps(fx, [exited({ kind: 'absent', hresult: '0x80070002' })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.deepEqual(result, { kind: 'absent' })
     assert.equal(decodePayload(fake.calls[0]).description, fx.description)
   }
   {
     const fake = deps(fx, [exited({ kind: 'absent', hresult: '0x80070005' })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'os-failure', 'a non-exact absence must not be treated as an idempotent uninstall')
   }
   {
     const fake = deps(fx, [exited({ kind: 'absent' })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'os-failure', 'a missing absence HRESULT must not be treated as success')
   }
   {
     const fake = deps(fx, [exited({ kind: 'deleted', identity: identity(fx) })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.deepEqual(result, { kind: 'deleted' })
   }
   {
     const fake = deps(fx, [exited({ kind: 'refused', identity: identity(fx, { principalSid: 'S-1-5-21-foreign' }) })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'refused')
   }
   for (const state of [0, 2, 4]) {
     const fake = deps(fx, [exited({ kind: 'busy', identity: identity(fx, { state }) })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.deepEqual(result.kind, 'busy')
     if (result.kind === 'busy') assert.equal(result.state, state)
   }
@@ -378,43 +372,43 @@ test('uninstall distinguishes a confirmed removal, a definite delete failure and
   const fx = fixture(t)
   {
     const fake = deps(fx, [exited({ kind: 'delete-error', hresult: '0x80070005', after: { present: false, hresult: '0x80070002' } })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.deepEqual(result, { kind: 'deleted' })
   }
   {
     const fake = deps(fx, [exited({ kind: 'delete-error', hresult: '0x80070005', after: { present: true, identity: identity(fx) } })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'os-failure')
   }
   {
     const fake = deps(fx, [exited({ kind: 'delete-error', hresult: '0x80070005', after: { present: true, identity: identity(fx, { state: 4 }) } })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
   }
   {
     const fake = deps(fx, [exited({ kind: 'uncertain', phase: 'post-delete' })])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
   }
   {
     const fake = deps(fx, [{ kind: 'output-overflow' }])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
   }
   {
     const fake = deps(fx, [{ kind: 'spawn-error', error: Object.assign(new Error('missing PowerShell'), { code: 'ENOENT' }) }])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'os-failure', 'a definite no-spawn must be an OS failure')
   }
   {
     const fake = deps(fx, [{ kind: 'timeout' }])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
     if (result.kind === 'uncertain') assert.match(result.reason, /native Task Scheduler/u)
   }
   {
     const fake = deps(fx, [{ kind: 'runner-error', error: new Error('unknown runner failure') }])
-    const result = await uninstallWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
+    const result = await uninstallWindowsLoginTask(fx.scope, withDeps(fx, fake))
     assert.equal(result.kind, 'uncertain')
     if (result.kind === 'uncertain') assert.match(result.reason, /native Task Scheduler/u)
   }

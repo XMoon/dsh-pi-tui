@@ -209,7 +209,14 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     await stopAndCheck(a, 'A repeated stop')
     const uninstall = await a.runIndependentDaemon('uninstall')
     expect(uninstall.exit).toEqual({ code: 0, signal: null })
-    expect(statusFields(uninstall.stdout)).toMatchObject({ unit: 'none' })
+    expect(statusFields(uninstall.stdout)).toMatchObject({
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
+      unit: 'none',
+      'unit-state': 'not-found',
+    })
+    expect(statusFields(uninstall.stdout).pid).toBeUndefined()
     expect(uninstall.scope.service, 'A uninstall installed a definition').toBe('absent')
 
     // B is untouched by every A control operation, observed through the

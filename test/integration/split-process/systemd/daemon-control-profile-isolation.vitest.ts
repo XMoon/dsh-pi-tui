@@ -143,7 +143,7 @@ test(TEST_TITLE, async () => {
 
     // ── A uninstall removes only A's unit; B stays untouched ───────────────
     const uninstalledA = requireStatusFields(await sceneA.runProfileDaemon('uninstall'), {
-      unit: 'none', 'unit-state': 'not-found', host: 'stopped',
+      unit: 'none', 'unit-state': 'not-found', 'unit-file-state': 'not-found', host: 'unknown', manager: 'unmanaged', compatibility: 'unknown',
     }, 'Profile A uninstall')
     expect(uninstalledA.pid).toBeUndefined()
     expect((await sceneA.verifyManagedService()).observation).toMatchObject({ state: 'removed', file: 'absent' })
@@ -163,7 +163,7 @@ test(TEST_TITLE, async () => {
     await waitForUnitState(environment, reservedB.reservation.unitName, facts => facts.activeState === 'inactive' && facts.mainPid === 0,
       'Profile B stopped unit', 60_000)
     const uninstalledB = requireStatusFields(await sceneB.runProfileDaemon('uninstall'), {
-      unit: 'none', 'unit-state': 'not-found', host: 'stopped',
+      unit: 'none', 'unit-state': 'not-found', 'unit-file-state': 'not-found', host: 'unknown', manager: 'unmanaged', compatibility: 'unknown',
     }, 'Profile B uninstall')
     expect(uninstalledB.pid).toBeUndefined()
     expect((await sceneB.verifyManagedService()).observation).toMatchObject({ state: 'removed', file: 'absent' })

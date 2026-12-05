@@ -186,7 +186,10 @@ test(TEST_TITLE, async () => {
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
       unit: 'none',
       'unit-state': 'not-found',
-      host: 'stopped',
+      'unit-file-state': 'not-found',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
     }, 'the linked-source uninstall')
     expect(uninstalled.pid).toBeUndefined()
     expect(kernelState(linkedPid, linkedBirth), 'uninstall did not terminate the linked Host').toBe('gone')

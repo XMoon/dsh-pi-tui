@@ -694,8 +694,14 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assertDaemon(await scene.runProfileDaemon('stop'), { host: 'stopped' },
       'the explicit stop before the rollback uninstall')
     await waitForPidGone(h1Pid!, 'managed Host H1 after the explicit stop')
-    const preRollbackUninstall = await scene.runProfileDaemon('uninstall')
-    assert.equal(preRollbackUninstall.exitCode, 0, `the pre-rollback NEW service uninstall failed: ${preRollbackUninstall.stderr.slice(-500)}`)
+    const preRollbackUninstall = assertDaemon(await scene.runProfileDaemon('uninstall'), {
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
+      unit: 'none',
+      unitState: 'not-found',
+    }, 'the pre-rollback NEW service uninstall')
+    assert.equal(preRollbackUninstall.pid, undefined, 'the pre-rollback uninstall published a Host PID')
     assert.equal(existsSync(plistPath), false, 'the pre-rollback uninstall did not remove the NEW plist')
     assertJobAbsent(label)
     const removed = await scene.verifyManagedService()
@@ -762,12 +768,16 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     // ── F. Official close and independent resource cleanup ───────────────────
     assertDaemon(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the closing managed stop')
     await waitForPidGone(h2Pid!, 'rollback managed Host H2 after the closing stop')
+    // Closing uninstall runs after rolling back to the OLD build, which may
+    // report either pre-DAC-3 `stopped` or DAC-3 `unknown` for `host`.
     const uninstalled = assertDaemon(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      manager: 'unmanaged',
       unit: 'none',
       unitState: 'not-found',
     }, 'the closing managed uninstall')
-    assert.equal(uninstalled.manager, 'unmanaged', 'the closing uninstall still reports a managed service')
+    assert.ok(uninstalled.host === 'stopped' || uninstalled.host === 'unknown',
+      `the closing uninstall reported unexpected host=${uninstalled.host}`)
+    assert.equal(uninstalled.pid, undefined, 'the closing uninstall published a Host PID')
     assert.equal(existsSync(plistPath), false, 'the closing uninstall did not remove the managed plist')
     assertJobAbsent(label)
     assertNoHost(scene, 'after the closing uninstall')
