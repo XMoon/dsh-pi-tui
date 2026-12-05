@@ -128,7 +128,6 @@ type SettingsCommandRunner = Pick<
   | 'displayPreset'
   | 'extensions'
   | 'mcpServers'
-  | 'focusEnabled'
   | 'forceContextMeasurementResult'
   | 'gitAttributionState'
   | 'isSessionScopeCurrent'
@@ -139,7 +138,6 @@ type SettingsCommandRunner = Pick<
   | 'sessionCwd'
   | 'sessionReader'
   | 'setDisplayPreset'
-  | 'setFocusMode'
   | 'setNotificationMethod'
   | 'setNotificationMode'
   | 'setTerminalProgressMode'
@@ -1609,22 +1607,10 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return result
   }
 
-  /** Read the canonical preset, with a narrow adapter for old command-only fakes. */
-  function displayPresetOf(runner: Pick<TuiCommandRunner, 'displayPreset' | 'focusEnabled'>): DisplayPreset {
-    return runner.displayPreset?.() ?? (runner.focusEnabled() ? 'focus' : 'full')
-  }
-
-  /** Apply through the canonical setter, retaining only the old test/extension seam. */
-  function applyDisplayPreset(runner: Pick<TuiCommandRunner, 'setDisplayPreset' | 'setFocusMode'>, preset: DisplayPreset): DisplayPresetApplyResult {
+  /** Apply through the canonical setter. */
+  function applyDisplayPreset(runner: Pick<TuiCommandRunner, 'setDisplayPreset'>, preset: DisplayPreset): DisplayPresetApplyResult {
     if (!isDisplayPresetAvailable(preset)) return { kind: 'unsupported', preset }
-    const setter = runner.setDisplayPreset
-    if (setter !== undefined) return setter(preset)
-    // The legacy seam can only express Focus vs non-Focus. Compact has no
-    // representation there, so it must FAIL rather than silently activate Full
-    // (Compact must never be a Full alias).
-    if (preset !== 'focus' && preset !== 'full') return { kind: 'unsupported', preset }
-    runner.setFocusMode(preset === 'focus')
-    return { kind: 'applied', preset }
+    return runner.setDisplayPreset(preset)
   }
 
   /** The EFFECTIVE key label for user-facing descriptions (plan §18): a
@@ -1797,7 +1783,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       available: isDisplayPresetAvailable(preset),
       current: preset === persistedPreset,
     })),
-    runtime: displayPresetOf(runner),
+    runtime: runner.displayPreset(),
     persisted: persistedFactOf(persistedPreset, readable),
   })
 
@@ -3716,7 +3702,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     const progressRaw = doc?.progressUpdates
     const responseRaw = doc?.responseStyle
     const persistedTheme = doc === undefined ? undefined : normalizePersistedTheme(themeRaw)
-    const runtimePreset = displayPresetOf(runner)
+    const runtimePreset = runner.displayPreset()
     const persistedPreset = doc?.displayPreset
     const thinking = app.isThinkingExpanded() ? 'expanded' : 'collapsed'
     // R1: the FIVE live runtime facts, read from the authority that really owns
@@ -4795,7 +4781,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           app.notify(text, 'info')
           return { kind: 'success', text }
         }
-        if (verb === '' || verb === 'status') return report(`Display: ${displayPresetOf(runner)}.`)
+        if (verb === '' || verb === 'status') return report(`Display: ${runner.displayPreset()}.`)
         if (verb === 'full' || verb === 'focus' || verb === 'compact') {
           const result = applyDisplayPreset(runner, verb)
           if (result.kind === 'unsupported') return { kind: 'error', text: `Display preset "${verb}" is not available in this build.` }
@@ -4814,7 +4800,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       input: { hint: '[on|off|toggle|status]' },
       handler: (invocation) => {
         const verb = invocation.rawInput.trim().split(/\s+/)[0]?.toLowerCase() ?? ''
-        const enabled = displayPresetOf(runner) === 'focus'
+        const enabled = runner.displayPreset() === 'focus'
         // The command feedback is a transient notify (the same pattern as
         // /reload): a sessionless local command writes no command/done card,
         // so the success text must be surfaced HERE or the toggle would be
@@ -4833,7 +4819,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           return report('Focus mode on.')
         }
         if (verb === 'off') {
-          if (displayPresetOf(runner) === 'full') return report('Focus mode is off.')
+          if (runner.displayPreset() === 'full') return report('Focus mode is off.')
           applyDisplayPreset(runner, 'full')
           return report('Focus mode off.')
         }

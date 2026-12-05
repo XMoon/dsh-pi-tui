@@ -110,7 +110,6 @@ function composeSurface(session: { readonly validateAutoWorkspace?: () => Promis
       transitionTo: async () => ({ ok: false, message: 'not exercised' }),
     },
     status: {
-      forceContextMeasurement: () => undefined,
       forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' }),
       sessionCwd: () => '/client',
       refresh: () => {},

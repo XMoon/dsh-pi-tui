@@ -227,8 +227,6 @@ function stubRunner(
       return { kind: 'applied', preset }
     },
     progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
-    focusEnabled: () => displayPreset === 'focus',
-    setFocusMode: (enabled) => { displayPreset = enabled ? 'focus' : 'full' },
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -359,30 +357,8 @@ test('/focus off maps a seeded Compact state to Full', async () => {
   assert.ok(definition?.handler !== undefined)
   const result = await (definition.handler as (invocation: { rawInput: string }) => Promise<{ kind: string; text?: string }> | { kind: string; text?: string })({ rawInput: 'off' })
   assert.deepEqual(result, { kind: 'success', text: 'Focus mode off.' })
-  assert.equal(runner.displayPreset?.(), 'full')
+  assert.equal(runner.displayPreset(), 'full')
   assert.deepEqual(displayWrites, ['full'])
-  app.stop()
-})
-
-test('/display compact fails closed on a legacy runner without the canonical setter', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  ctx.provide('skills', services.skills as never)
-  const focusModes: boolean[] = []
-  const stub = stubRunner(ctx, app, { agent: undefined })
-  const legacy: TuiCommandRunner = { ...stub, setFocusMode: (enabled) => { focusModes.push(enabled) } }
-  delete (legacy as { setDisplayPreset?: unknown }).setDisplayPreset
-  registerTuiCommandsWithDirectSeams(legacy)
-  const definition = services.defs.find(candidate => candidate.name === 'display')
-  assert.ok(definition?.handler !== undefined, '/display must be registered')
-  const result = await (definition.handler as (invocation: { rawInput: string }) => Promise<{ kind: string; text?: string }> | { kind: string; text?: string })({ rawInput: 'compact' })
-  assert.deepEqual(result, { kind: 'error', text: 'Display preset "compact" is not available in this build.' })
-  assert.deepEqual(focusModes, [], 'Compact must never fall back to setFocusMode(false), which would activate Full')
   app.stop()
 })
 

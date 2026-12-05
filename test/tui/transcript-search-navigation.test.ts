@@ -1006,7 +1006,7 @@ test('dismiss promotion: Focus root and fullscreen secondary card keep a searche
   assert.ok(message !== undefined, 'the tool result resolves to its tool card')
 
   const { vt, app } = startApp()
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   app.setTranscript(folder.messages(), folder.turnActivities())
   app.setTranscriptSearchTarget({ query: 'needle', match, message })

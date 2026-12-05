@@ -372,7 +372,7 @@ test('collapsed Focus hides the Workflow card; expanded Focus shows one Run disc
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   folder.apply([{ type: 'turn/start', seq: 0, time: 1_700_000_000_000, data: { turn: 0 } } as SessionEvent])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setTranscript([workflow({ members: [member(0, 'a', 'P', 'running')] })], folder.turnActivities())
   let view = await viewport(vt)
   assert.ok(!view.includes('Workflow audit'), `collapsed Focus must hide the workflow card:\n${view}`)
@@ -387,7 +387,7 @@ test('collapsed Focus hides the Workflow card; expanded Focus shows one Run disc
 test('Question permits Workflow run disclosure but keeps viewer actions inert', async () => {
   const { vt, app } = startApp()
   app.setFullscreen(true)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setTranscript([workflow({ members: [member(0, 'a', 'P', 'running')] })])
   app.expandFocusTurn(0)
   let view = await viewport(vt)
@@ -405,7 +405,7 @@ test('Question permits Workflow run disclosure but keeps viewer actions inert', 
 test('workflow card clicks never collapse the owning Focus turn', async () => {
   const { vt, app } = startApp()
   app.setFullscreen(true)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setTranscript([workflow({ members: [member(0, 'a', 'P', 'running')] })])
   app.expandFocusTurn(0)
   let view = await viewport(vt)
@@ -783,7 +783,7 @@ test('workflow cards stay host-owned under a message renderer registry (review P
 test('View-agent clicks inside an expanded Focus never collapse the owning turn (review P2)', async () => {
   const { vt, app } = startApp()
   app.setFullscreen(true)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setTranscript([workflow({ name: 'audit', members: [
     ...Array.from({ length: 5 }, (_, i) => member(i, `a${i}`, 'A', 'completed')),
     member(5, 'a5', 'A', 'running'),

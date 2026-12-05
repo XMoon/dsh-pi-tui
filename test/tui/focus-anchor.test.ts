@@ -134,7 +134,7 @@ test('expanding a collapsed SETTLED Thought preserves the viewport (plan 2026-08
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, longThoughtTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setWorking(true)
   show(app, folder)
   app.setFullscreen(true)
@@ -186,7 +186,7 @@ test('clicking an expanded SECONDARY body collapses only the secondary (plan §3
   startedApps.add(app)
   const folder = new TranscriptFolder()
   applyMixed(folder, longThoughtTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -234,7 +234,7 @@ test('clicking a NON-secondary process row collapses the owner Thought (plan §3
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   applyMixed(folder, longThoughtTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -268,7 +268,7 @@ test('root Collapse All clears the secondary expansions (plan §6/§37)', async 
   startedApps.add(app)
   const folder = new TranscriptFolder()
   applyMixed(folder, longThoughtTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -398,7 +398,7 @@ test('an attachment click inside an EXPANDED Thought toggles ONLY the attachment
     eventAt('assistant/chunk', { turn: 2, step: 0, chunk: { type: 'reasoning-delta', index: 0, text: 'inspecting…' } }, T0 + 2, 102),
     eventAt('tool/call', { turn: 2, step: 0, callId: ToolCallId('c2'), name: 'read', arguments: JSON.stringify({ path: 'src/x.ts' }) }, T0 + 3, 103),
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -483,7 +483,7 @@ test('clicking the USER message or the FINAL assistant inside an expanded Though
     }, T0 + 5, 205),
     eventAt('turn/end', { turn: 3, reason: { kind: 'completed' } }, T0 + 6, 206),
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -534,7 +534,7 @@ test('resize keeps the click map aligned: secondary closes first, then the root 
   startedApps.add(app)
   const folder = new TranscriptFolder()
   applyMixed(folder, longThoughtTurn(0))
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folder)
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -594,7 +594,7 @@ test('a press on a Thought cannot transfer across a session switch (mouse parity
     eventAt('assistant/chunk', { turn: 1, step: 0, chunk: { type: 'reasoning-delta', index: 0, text: 'beta thinking' } }, T0 + 2, 2),
     eventAt('tool/call', { turn: 1, step: 0, callId: ToolCallId('cb'), name: 'read', arguments: JSON.stringify({ path: 'b.ts' }) }, T0 + 3, 3),
   ])
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   show(app, folderA)
   app.setFullscreen(true)
   await vt.waitForRender()

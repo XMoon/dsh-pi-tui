@@ -196,7 +196,6 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
     subscribeSessionScopeInvalidation: () => () => {},
     listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
-    focusEnabled: () => app.displayPreset() === 'focus',
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged', preset }),
     refreshStatus: () => {},
     copyToClipboard: async () => true,

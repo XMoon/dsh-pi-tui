@@ -388,8 +388,7 @@ async function startHarness(options: {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
-    focusEnabled: () => false,
-    setFocusMode: () => {},
+    displayPreset: () => 'full' as const,
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -478,7 +477,6 @@ async function startHarness(options: {
       transitionTo: runnerBase.transitionTo,
     },
     status: {
-      forceContextMeasurement: () => undefined,
       forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
       sessionCwd: () => '/tmp',
       refresh: () => {},

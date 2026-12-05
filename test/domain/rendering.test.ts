@@ -2332,7 +2332,7 @@ test('viewport anchors distinguish duplicate messages and cloned Focus activitie
     }),
   ])
   app.setTranscript(focusMessages, focusActivities)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   await viewport(vt)
   const clonedActivity = { ...activity, tools: new Map(activity.tools) }
   const activityAnchor: TranscriptViewportAnchor = {
@@ -3370,7 +3370,7 @@ test('fullscreen cards and the Focus disclosure repaint across an icon style swi
     ],
     new Map([[0, activity]]),
   )
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   app.setFullscreen(true)
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')

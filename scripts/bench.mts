@@ -740,7 +740,7 @@ async function main(): Promise<void> {
   {
     const focusFixture = buildRenderFixture(renderTurns, true)
     const collapsed = withBenchApp(80, 24, app => {
-      app.setFocusMode(true)
+      app.setDisplayPreset('focus')
       projectRenderFixture(app, focusFixture)
       app.resetTranscriptPresentationDiagnosticsForTest()
       let frame = 1
@@ -755,7 +755,7 @@ async function main(): Promise<void> {
 
     const expandedFixture = buildRenderFixture(renderTurns, true)
     const expanded = withBenchApp(80, 24, app => {
-      app.setFocusMode(true)
+      app.setDisplayPreset('focus')
       projectRenderFixture(app, expandedFixture)
       app.toggleFocusTurn(expandedFixture.liveTurn)
       app.resetTranscriptPresentationDiagnosticsForTest()
@@ -785,7 +785,7 @@ async function main(): Promise<void> {
 
     const finalFixture = buildRenderFixture(renderTurns, true)
     const finalized = withBenchApp(80, 24, app => {
-      app.setFocusMode(true)
+      app.setDisplayPreset('focus')
       projectRenderFixture(app, finalFixture)
       app.resetTranscriptPresentationDiagnosticsForTest()
       finalizeLiveTurn(finalFixture)

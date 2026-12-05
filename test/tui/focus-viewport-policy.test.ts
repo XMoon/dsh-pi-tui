@@ -167,7 +167,7 @@ async function fullscreenFocusApp(
   const { vt, app } = startApp()
   const folder = new TranscriptFolder()
   for (const turn of turns) applyMixed(folder, turn.events)
-  app.setFocusMode(true)
+  app.setDisplayPreset('focus')
   if (turns.some(turn => turn.running)) app.setWorking(true)
   show(app, folder)
   app.setFullscreen(true)
