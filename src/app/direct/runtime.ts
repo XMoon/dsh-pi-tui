@@ -263,6 +263,13 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
   const owners = createDirectOwnerRegistry(deps.currentOwner)
 
   // Drain every parked owner for the exit retirement (Direct-only).
+  const borrowedAgentFor = (sessionId: string): Agent | undefined => {
+    const current = owners.currentDirectAttachment()
+    if (current?.session.id === sessionId) return current
+    const handle = parkedDirectOwners.get(sessionId)
+    return handle?.agent.session.id === sessionId ? handle.agent : undefined
+  }
+
   const takeAllParkedOwners = (): Array<{ agent: Agent; handle: AgentHandle }> => {
     const drained: Array<{ agent: Agent; handle: AgentHandle }> = []
     for (const [sessionId, handle] of parkedDirectOwners) {
@@ -295,6 +302,7 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
     compose: (presetId) => compose(presetId),
     agentFor,
     queueAgentFor,
+    borrowedAgentFor,
     shellCandidates: requestShellCandidates,
     liveResolvers,
     ...(deps.archiveEligibility === undefined ? {} : { archiveEligibility: deps.archiveEligibility }),

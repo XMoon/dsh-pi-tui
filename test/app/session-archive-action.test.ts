@@ -23,6 +23,10 @@ import {
   SESSION_PIN_BUSY_NOTICE,
   SESSION_PIN_STATE_UNKNOWN_NOTICE,
   SESSION_PIN_UNKNOWN_NOTICE,
+  SESSION_RENAMED_NOTICE,
+  SESSION_RENAME_BUSY_NOTICE,
+  SESSION_RENAME_UNKNOWN_NOTICE,
+  SESSION_RENAME_UNAVAILABLE_NOTICE,
   SESSION_PIN_UNAVAILABLE_NOTICE,
   SESSION_UNPINNED_NOTICE,
   SESSION_UNPIN_UNKNOWN_NOTICE,
@@ -30,6 +34,16 @@ import {
   SessionArchiveActionOwner,
 } from '../../src/app/command/session-archive-action.ts'
 import type { SessionArchiveMutationPort, SessionArchiveMutationResult } from '../../src/runtime/session-archive-mutation-port.ts'
+import type {
+  SelectedSessionTitleAdmission,
+  SelectedSessionTitleAuthority,
+  SelectedSessionTitleOutcome,
+  SelectedSessionTitlePort,
+} from '../../src/runtime/selected-session-title-port.ts'
+import type {
+  SessionRenameIntent,
+  SessionRenameTarget,
+} from '../../src/app/command/session-archive-action.ts'
 import { SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE } from '../../src/app/command/session-archive-action.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
@@ -128,6 +142,9 @@ function harness(options: {
   readonly unpin?: SessionArchiveMutationPort['unpin']
   readonly unresolved?: (sessionId: string) => boolean
   readonly current?: () => string | undefined
+  readonly selectedTitle?: SelectedSessionTitlePort
+  readonly admitCurrent?: (sessionId: string) => SelectedSessionTitleAdmission
+  readonly currentRename?: (intent: import('../../src/app/command/session-archive-action.ts').SessionRenameStoredIntent, title: string) => Promise<SelectedSessionTitleOutcome>
 } = {}): Harness {
   const facts = scriptedFacts()
   const controller = new AbortController()
@@ -174,6 +191,9 @@ function harness(options: {
     observation,
     hasUnresolvedContent: options.unresolved ?? (() => false),
     currentSessionId: options.current ?? (() => CURRENT),
+    ...(options.selectedTitle === undefined ? {} : { selectedTitle: options.selectedTitle }),
+    ...(options.admitCurrent === undefined ? {} : { admitCurrent: options.admitCurrent }),
+    ...(options.currentRename === undefined ? {} : { currentRename: options.currentRename }),
     diag,
   })
   const publish = async (archived: readonly string[], pinned: readonly string[] = []): Promise<void> => {
@@ -569,4 +589,151 @@ test('an absent mutation capability keeps pin unavailable instead of faking a re
     notice: SESSION_PIN_UNAVAILABLE_NOTICE,
   })
   assert.equal((await owner.unpin({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
+})
+
+
+test('rename routes the current target through the existing writer closure and a non-current target through one selected operation', async () => {
+  const calls: Array<{ readonly op: string; readonly sessionId: string; readonly title: string }> = []
+  const selectedTitle: SelectedSessionTitlePort = {
+    admitCurrent: () => ({ kind: 'editable', authority: { kind: 'current', sessionId: CURRENT } }),
+    admitNonCurrent: request => ({ kind: 'editable', authority: { kind: 'non-current', sessionId: request.sessionId } }),
+    renameCurrent: async (sessionId, title, authority) => {
+      calls.push({ op: 'current', sessionId, title })
+      assert.equal(authority.sessionId, sessionId)
+      return { kind: 'committed', title }
+    },
+    renameNonCurrent: async (request) => {
+      calls.push({ op: 'selected', sessionId: request.sessionId, title: request.title })
+      return { kind: 'committed', title: request.title, seq: 7 }
+    },
+  }
+  const h = harness({
+    selectedTitle,
+    admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
+    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
+  })
+  await h.publish([])
+  const revision = h.revision()
+  assert.equal(h.owner.renameAvailable, true)
+
+  const currentAdmission = h.owner.renameAdmission({ sessionId: CURRENT, viewRevision: revision })
+  assert.equal(currentAdmission.kind, 'editable')
+  if (currentAdmission.kind !== 'editable') assert.fail('current admission')
+  const current = await h.owner.rename(currentAdmission.intent, '  current title ', undefined)
+  assert.deepEqual(current, { kind: 'renamed', title: '  current title ', notice: SESSION_RENAMED_NOTICE })
+  const siblingAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision, formatStatus: 'current' })
+  assert.equal(siblingAdmission.kind, 'editable')
+  if (siblingAdmission.kind !== 'editable') assert.fail('sibling admission')
+  const sibling = await h.owner.rename(siblingAdmission.intent, 'sibling title', undefined)
+  assert.deepEqual(sibling, { kind: 'renamed', title: 'sibling title', notice: SESSION_RENAMED_NOTICE })
+  assert.deepEqual(calls, [
+    { op: 'current', sessionId: CURRENT, title: '  current title ' },
+    { op: 'selected', sessionId: TARGET, title: 'sibling title' },
+  ], 'the current closure and the non-current selected operation are distinct and dispatch once each')
+})
+
+test('rename refuses a migration-required or unknown non-current format before any acquisition', async () => {
+  let calls = 0
+  const selectedTitle: SelectedSessionTitlePort = {
+    admitCurrent: () => ({ kind: 'editable', authority: { kind: 'current', sessionId: CURRENT } }),
+    admitNonCurrent: () => ({ kind: 'unavailable', message: 'format unknown' }),
+    renameCurrent: async () => ({ kind: 'committed', title: 'x' }),
+    renameNonCurrent: async () => { calls += 1; return { kind: 'committed', title: 'x' } },
+  }
+  const h = harness({
+    selectedTitle,
+    admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
+    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
+  })
+  await h.publish([])
+  const revision = h.revision()
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision, formatStatus: 'migration-required' }),
+    { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision }),
+    { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
+  assert.equal(calls, 0, 'no selected operation is acquired for an unknown/migration-required format')
+})
+
+test('rename maps stale, busy, open-required, indeterminate and cleanup-issue outcomes truthfully', async () => {
+  let release!: (outcome: SelectedSessionTitleOutcome) => void
+  const selectedTitle: SelectedSessionTitlePort = {
+    admitCurrent: () => ({ kind: 'editable', authority: { kind: 'current', sessionId: CURRENT } }),
+    admitNonCurrent: request => ({ kind: 'editable', authority: { kind: 'non-current', sessionId: request.sessionId } }),
+    renameCurrent: async () => ({ kind: 'committed', title: 'x' }),
+    renameNonCurrent: async (request) => {
+      if (request.sessionId === 'kind-open') return { kind: 'open-required', message: 'Open this session before renaming (Direct mode)' }
+      if (request.sessionId === 'kind-indeterminate') return { kind: 'indeterminate', message: 'lost' }
+      if (request.sessionId === 'kind-cleanup') return { kind: 'committed-with-cleanup-issue', title: 'kept', seq: 2, message: 'release failed' }
+      return await new Promise<SelectedSessionTitleOutcome>(resolve => { release = resolve })
+    },
+  }
+  const h = harness({
+    selectedTitle,
+    admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
+    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
+  })
+  await h.publish([])
+  const revision = h.revision()
+  const staleAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision, formatStatus: 'current' })
+  assert.equal(staleAdmission.kind, 'editable')
+  if (staleAdmission.kind !== 'editable') assert.fail('stale admission')
+  await h.publish([])
+  assert.deepEqual(await h.owner.rename(staleAdmission.intent, 'stale', undefined), { kind: 'stale' })
+
+  const firstAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: h.revision(), formatStatus: 'current' })
+  const secondAdmission = h.owner.renameAdmission({ sessionId: TARGET, viewRevision: h.revision(), formatStatus: 'current' })
+  assert.equal(firstAdmission.kind, 'editable')
+  assert.equal(secondAdmission.kind, 'editable')
+  if (firstAdmission.kind !== 'editable' || secondAdmission.kind !== 'editable') assert.fail('busy admissions')
+  const first = h.owner.rename(firstAdmission.intent, 'one', undefined)
+  assert.deepEqual(await h.owner.rename(secondAdmission.intent, 'two', undefined),
+    { kind: 'busy', notice: SESSION_RENAME_BUSY_NOTICE })
+  release!({ kind: 'committed', title: 'one' })
+  assert.equal((await first).kind, 'renamed')
+
+  for (const [sessionId, expected] of [
+    ['kind-open', { kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' }],
+    ['kind-indeterminate', { kind: 'indeterminate', notice: SESSION_RENAME_UNKNOWN_NOTICE }],
+    ['kind-cleanup', { kind: 'committed-with-cleanup-issue', title: 'kept', notice: 'Session renamed · cleanup issue' }],
+  ] as const) {
+    const admission = h.owner.renameAdmission({ sessionId, viewRevision: h.revision(), formatStatus: 'current' })
+    assert.equal(admission.kind, 'editable')
+    if (admission.kind !== 'editable') assert.fail(`${sessionId} admission`)
+    assert.deepEqual(await h.owner.rename(admission.intent, 'outcome', undefined), expected)
+  }
+})
+
+test('rename keeps the selected capability unavailable when the composition installs none', async () => {
+  const h = harness()
+  await h.publish([])
+  assert.equal(h.owner.renameAvailable, false)
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: TARGET, viewRevision: h.revision(), formatStatus: 'current' }),
+    { kind: 'unavailable', notice: SESSION_RENAME_UNAVAILABLE_NOTICE })
+})
+
+test('rename admission distinguishes current, parked/editable, cold and migration-required before the editor', async () => {
+  const selectedTitle: SelectedSessionTitlePort = {
+    admitCurrent: sessionId => ({ kind: 'editable', authority: { kind: 'current', sessionId } }),
+    admitNonCurrent: request => request.sessionId === 'parked'
+      ? { kind: 'editable', authority: { kind: 'non-current', sessionId: request.sessionId } }
+      : { kind: 'open-required', message: 'Open this session before renaming (Direct mode)' },
+    renameCurrent: async () => ({ kind: 'committed', title: 'x' }),
+    renameNonCurrent: async () => ({ kind: 'committed', title: 'x' }),
+  }
+  const h = harness({
+    selectedTitle,
+    admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
+    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
+  })
+  await h.publish([])
+  const revision = h.revision()
+  assert.equal(h.owner.renameAdmission({ sessionId: CURRENT, viewRevision: revision }).kind, 'editable')
+  assert.equal(h.owner.renameAdmission({ sessionId: 'parked', viewRevision: revision, formatStatus: 'current' }).kind, 'editable')
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision, formatStatus: 'current' }),
+    { kind: 'open-required', notice: 'Open this session before renaming (Direct mode)' })
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision, formatStatus: 'migration-required' }),
+    { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision }),
+    { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
+  assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision - 1, formatStatus: 'current' }), { kind: 'stale' })
 })

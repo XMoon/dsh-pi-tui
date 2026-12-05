@@ -15,6 +15,7 @@ import type { SubagentPort } from './subagent-port.ts'
 import type { SessionReader } from './session-reader-port.ts'
 import type { PendingInputReader } from './pending-input-reader-port.ts'
 import type { SessionWriter } from './session-writer-port.ts'
+import type { SelectedSessionTitlePort } from './selected-session-title-port.ts'
 import type { SessionLifecycle } from './session-lifecycle-port.ts'
 import type { InteractionPort } from './interaction-port.ts'
 import type { Catalog } from './catalog-port.ts'
@@ -59,6 +60,8 @@ export interface Backend {
   readonly pendingInputReader: PendingInputReader
   /** The session WRITE domain port (D2.1 contract convergence). */
   readonly sessionWriter: SessionWriter
+  /** SB-4B: the narrow selected-Session title capability. */
+  readonly selectedSessionTitle?: SelectedSessionTitlePort
   /** The session LIFECYCLE domain port (D2.1 semantic open). */
   readonly sessionLifecycle: SessionLifecycle
   /** The interaction domain port (M1.6). */
@@ -175,6 +178,7 @@ export function createDirectBackend(
   mcpServers: McpServerPort,
   cuaAccess: CuaAccessPort,
   sessionArchiveMutation: SessionArchiveMutationPort,
+  selectedSessionTitle?: SelectedSessionTitlePort,
 ): Backend {
   return {
     kind: 'direct',
@@ -183,6 +187,7 @@ export function createDirectBackend(
     sessionReader,
     pendingInputReader,
     sessionWriter,
+    ...(selectedSessionTitle === undefined ? {} : { selectedSessionTitle }),
     sessionLifecycle,
     interaction,
     catalog,

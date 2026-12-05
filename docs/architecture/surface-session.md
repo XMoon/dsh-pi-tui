@@ -449,6 +449,37 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   offer neither, archive removes a pin and unarchive never restores it. The
   plain `p` shortcut commits the same painted verb only while the Actions page
   owns input; Browse/Search editor text keeps `p` as text.
+  **Selected Rename is the last Session mutation verb and edits the exact
+  painted Session title.** The current Session reuses the existing `withWriter(scope)`
+  title admission. A non-current Direct target is supported only by borrowing
+  the exact Agent already owned by this application (the current or a parked
+  owner); cold Direct targets are refused with `Open this session before
+  renaming (Direct mode)` and are never implicitly opened, resumed or
+  migrated. Remote non-current targets use exactly one official
+  `tuiOperation` reference (`retain`/`ready`/exact opened binding/`rename`/
+  `release`); `ready` alone is not open success. Archived, known
+  migration-required, unknown-format, subagent and stale targets dispatch
+  nothing. Admission mints ONE opaque original intent: Save must present that
+  same intent, never a re-resolved target, and the exact current scope, parked
+  Agent/Session, Remote binding/generation, active read panel and original
+  target/context are re-proved at dispatch and again after any busy
+  repaint/`ready` wait. A same-id replacement, lost/changed target, revoked
+  panel, changed format/archive or other genuine identity/ownership change is
+  stale and writes nothing. The editor opens only from the selected exact
+  Inspector cut's own raw title cell (a real value or a proved null);
+  list/cache/predecessor labels are display hints and never edit authority.
+  An unknown/loading title is a truthful unavailable notice, never an
+  apparently authoritative empty buffer, and a late read never rewrites user
+  input. Save does not perform a title-value compare-and-swap: the accepted
+  command writes the user's title under the proven target/ownership, and the
+  authoritative readback, not the old title value, owns the visible result.
+  Save/Cancel never rewrites the main draft or optimistically rewrites the
+  roster; the Host normalizes the accepted title, an empty local title is
+  refused, and a post-dispatch cancellation/transport loss is reported as
+  indeterminate (never retried or rolled back). A settled title write
+  requests the ONE read owner's authoritative refresh, which reconciles the
+  row/title and Search metadata through the existing generation; it never
+  creates a second roster, title store or search index.
   `F4` opens the same-lease Archived-sessions view (Hide/Show/Only) and a
   selection applies immediately with no Host write. Archive first performs a
   normal write; only the Host's typed active refusal offers the explicit

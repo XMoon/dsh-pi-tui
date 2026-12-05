@@ -366,6 +366,8 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         // PR3: the optional Host browse read crosses only when this request
         // really carries it; a missing capability stays missing.
         ...(request.onListDirectory === undefined ? {} : { onListDirectory: request.onListDirectory }),
+        ...(request.onRenameSession === undefined ? {} : { onRenameSession: request.onRenameSession }),
+        ...(request.onRenameAdmission === undefined ? {} : { onRenameAdmission: request.onRenameAdmission }),
         // SB-3: the ONE archive action owner and the Client-root view filter
         // cross ONLY when this composition really installed them. The panel
         // paints no action whose owner could not settle it.
@@ -495,6 +497,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           runner.sessionArchiveAction!.pin({ sessionId, viewRevision }),
         onUnpinSession: (sessionId: string, viewRevision: number) =>
           runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
+        ...(!runner.sessionArchiveAction!.renameAvailable ? {} : {
+          onRenameSession: (target, rawTitle, liveAdmission, signal) =>
+            runner.sessionArchiveAction!.rename(target, rawTitle, liveAdmission, signal),
+          onRenameAdmission: target => runner.sessionArchiveAction!.renameAdmission(target),
+        }),
       }),
       onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
       sessionBrowserStatus: runner.sessionBrowserStatus,

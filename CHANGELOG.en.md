@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Selected Rename in the Session Browser:** choose Rename in a Session's Actions to edit and save that exact Session's title. The current Session reuses the existing writer admission; a cold Direct Session is told to Open first and is never implicitly opened; archived, migration-required, unknown-format and stale targets write nothing. A failed save is never retried automatically, and an unknown outcome is reported truthfully.
+
 ### Security
 
 - Fixed a WebSocket transport dependency vulnerability that could cause denial of service through process memory exhaustion (CVE-2026-140009).

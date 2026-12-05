@@ -19,6 +19,7 @@ import type {
   SessionWorkspaceFactsPort,
 } from '../../src/runtime/session-workspace-facts-port.ts'
 import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
+import { SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE } from '../../src/app/command/session-archive-action.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 
@@ -96,6 +97,8 @@ function ownerFor(
     readonly isCurrent?: () => boolean
     readonly onResumeIntent?: (intent: SessionBrowserResumeIntent, scope: SessionScope, settle: (outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void) => void
     readonly sessionWorkspaceFacts?: SessionWorkspaceFactsPort
+    readonly onRenameSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameSession']
+    readonly onRenameAdmission?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameAdmission']
   } = {},
 ) {
   const diag = DIAG()
@@ -107,6 +110,8 @@ function ownerFor(
     sessionId: () => 'session-current',
     ...(options.onResumeIntent === undefined ? {} : { onResumeIntent: options.onResumeIntent }),
     ...(options.sessionWorkspaceFacts === undefined ? {} : { sessionWorkspaceFacts: options.sessionWorkspaceFacts }),
+    ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
+    ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
   })
   return { owner, diag }
 }
@@ -1024,6 +1029,51 @@ function inspectorFactsOf(probe: InspectorProbe): SessionWorkspaceFactsPort {
   }
 }
 
+function exactTitleFacts(
+  readTitle: () => string | null,
+  /** Test-local capture of the REAL source invalidation callback, so a
+   *  controlled title source can report its own change exactly like the
+   *  production exact source does on a Host title event. */
+  captureInvalidate?: (invalidate: (reason: import('../../src/runtime/session-workspace-facts-port.ts').InspectorInvalidation) => void) => void,
+): SessionWorkspaceFactsPort {
+  return {
+    readActivity: async () => [],
+    observeActivity: () => inertActivityObservation(),
+    followWorkspaces: () => ({
+      isCurrent: () => true,
+      dispose: () => {},
+      [Symbol.asyncIterator]: async function* (): AsyncGenerator<never> {
+        await new Promise<void>(() => {})
+      },
+    }),
+    openInspector: (sessionId, onInvalidate) => {
+      captureInvalidate?.(onInvalidate)
+      return {
+      read: async () => {
+        const title = readTitle()
+        return {
+          kind: 'ready',
+          data: {
+            sessionId,
+            asOfSeq: 0,
+            titleKnown: true,
+            ...(title === null ? {} : { title }),
+          },
+        }
+      },
+      dispose: () => {},
+      }
+    },
+  }
+}
+
+async function selectExact(probe: PresentationProbe, sessionId: string): Promise<void> {
+  probe.requests[0]!.onInspectorSelection?.({ sessionId, origin: 'browse' })
+  await waitUntil('the exact Inspector title is ready', () =>
+    probe.latest()?.inspector?.state === 'ready'
+    && probe.latest()?.inspector?.sessionId === sessionId)
+}
+
 function inspectorData(sessionId: string, turns: number, asOfSeq = turns): SessionInspectorData {
   return {
     sessionId,
@@ -1382,4 +1432,266 @@ test('INS-O8 a typed direct resume that closes the panel starts no Inspector rea
   await waitUntil('the direct-match close', () => presentation.closed[0] === true)
   await delay(INS_DEBOUNCE_MS + 50)
   assert.equal(probe.states.length, 0, 'a typed direct resume that retires the panel never starts a read')
+})
+
+test('a settled selected rename requests ONE coalesced trailing authoritative refresh that re-reconciles Search metadata', async (t) => {
+  let listCalls = 0
+  const second = deferred<SessionSummary[]>()
+  const third = deferred<SessionSummary[]>()
+  let searchCalls = 0
+  const read = reader({
+    list: async () => {
+      listCalls += 1
+      if (listCalls === 2) return second.promise
+      if (listCalls === 3) return third.promise
+      return [
+        row('session-other', { title: 'sibling' }),
+        row('session-sibling', { title: 'sibling docs' }),
+        row('session-current', { title: 'old title' }),
+      ]
+    },
+    projectionBatch: async rows => new Map(rows.map(entry => [entry.id, {
+      ...(entry.title === undefined ? {} : { title: entry.title }),
+    }])),
+    // ONE authoritative Host content page for the query: the selected target
+    // has an independent content hit, in a known order with a known hasMore.
+    search: async () => {
+      searchCalls += 1
+      return {
+        items: [{ sessionId: 'session-other', snippet: 'sibling excerpt' }],
+        hasMore: true,
+      }
+    },
+  })
+  const probe = new PresentationProbe()
+  // The authoritative exact Inspector title follows the real title source.
+  let exactTitle: string | null = 'sibling'
+  let renameCalls = 0
+  let invalidateExact: ((reason: import('../../src/runtime/session-workspace-facts-port.ts').InspectorInvalidation) => void) | undefined
+  const { owner, diag } = ownerFor(probe, read, {
+    sessionWorkspaceFacts: exactTitleFacts(() => exactTitle, invalidate => { invalidateExact = invalidate }),
+    onRenameAdmission: () => ({
+      kind: 'editable',
+      intent: { kind: 'selected-session-rename-intent' },
+    }),
+    onRenameSession: async (_intent, rawTitle) => {
+      renameCalls += 1
+      exactTitle = rawTitle
+      // The exact source reports its own same-id change, as the production
+      // source does when the Host commits the title event.
+      invalidateExact?.('changed')
+      return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'sibling' })
+  await waitUntil('the first roster and its merged Search page are accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-sibling') === true
+    && probe.latest()?.searchState === 'ready'
+    && probe.latest()?.searchResults.length === 2)
+  assert.equal(listCalls, 1)
+  const sourcesOf = () => (probe.latest()?.searchResults ?? []).map(result => [result.row.id, result.source] as const)
+  // The settled (ready, not refreshing) exact Inspector title of the selected id.
+  const settledInspectorTitle = (sessionId: string): string | null | undefined => {
+    const inspector = probe.latest()?.inspector
+    if (inspector?.state !== 'ready' || inspector.sessionId !== sessionId || inspector.refreshing) return undefined
+    return inspector.data.titleKnown === true ? inspector.data.title ?? null : undefined
+  }
+  // Before the write: the selected row is Both (metadata + independent content),
+  // the sibling is a metadata-only hit; content rank and hasMore are the Host's.
+  assert.deepEqual(sourcesOf(), [['session-other', 'Both'], ['session-sibling', 'Metadata']])
+  assert.equal(probe.latest()?.hasMore, true)
+  const contentOrder = (probe.latest()?.searchResults ?? []).filter(result => result.snippet !== undefined)
+    .map(result => [result.row.id, result.snippet])
+  const searchesAtStart = searchCalls
+
+  await selectExact(probe, 'session-other')
+  assert.equal(settledInspectorTitle('session-other'), 'sibling', 'the selected Inspector cut shows the pre-write authoritative title')
+  // A refresh is already in flight when the title settlement arrives.
+  owner.refresh()
+  await waitUntil('the in-flight refresh starts', () => listCalls === 2)
+  const admission = probe.requests[0]!.onRenameAdmission!(
+    { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
+  )
+  assert.equal(admission.kind, 'editable')
+  if (admission.kind !== 'editable') assert.fail('read-owner rename admission')
+  const outcome = await probe.requests[0]!.onRenameSession!(admission.intent, 'new title')
+  assert.deepEqual(outcome, { kind: 'renamed', title: 'new title', notice: 'Session renamed' })
+  assert.equal(renameCalls, 1)
+  assert.equal(probe.latest()?.query, 'sibling', 'the write never touches the Search query')
+  // The in-flight OLD list settles with the OLD title: it must not be read as
+  // the post-write authority, and the one trailing refresh still runs.
+  second.resolve([
+    row('session-other', { title: 'sibling' }),
+    row('session-sibling', { title: 'sibling docs' }),
+    row('session-current', { title: 'old title' }),
+  ])
+  await waitUntil('the coalesced trailing refresh starts', () => listCalls === 3)
+  // The authoritative post-write list: the renamed row no longer matches the
+  // query by title, while a different row now does.
+  third.resolve([
+    row('session-other', { title: 'new title' }),
+    row('session-sibling', { title: 'sibling docs' }),
+    row('session-current', { title: 'old title' }),
+    row('session-newly-named', { title: 'sibling again' }),
+  ])
+  await waitUntil('the authoritative new title reaches the open snapshot', () =>
+    probe.latest()?.rows.find(entry => entry.id === 'session-other')?.title === 'new title')
+  assert.equal(listCalls, 3, 'exactly one trailing refresh; no parallel second read')
+  // Search metadata is re-reconciled through the SAME accepted Host content
+  // page: the obsolete metadata-only hit for the renamed row is gone (it keeps
+  // only its real content hit, downgraded Both -> Content), the surviving
+  // metadata hit stays, and a newly matching title appears.
+  assert.deepEqual(sourcesOf(), [
+    ['session-sibling', 'Metadata'],
+    ['session-newly-named', 'Metadata'],
+    ['session-other', 'Content'],
+  ])
+  assert.deepEqual(
+    (probe.latest()?.searchResults ?? []).filter(result => result.snippet !== undefined)
+      .map(result => [result.row.id, result.snippet]),
+    contentOrder,
+    'the real Host content rank and excerpt are preserved exactly')
+  assert.equal(probe.latest()?.hasMore, true, 'hasMore stays the Host fact')
+  assert.equal(probe.latest()?.query, 'sibling')
+  // The new accepted roster revision runs the existing roster-change path,
+  // which re-reads the SAME Host content page once; there is no extra search
+  // beyond that single existing path (no second observer, poll or retry).
+  assert.equal(searchCalls, searchesAtStart + 1, 'exactly the existing roster-revision content re-read; no additional search')
+  // The selected Inspector re-reads the same id and shows the NEW authoritative
+  // title; the old cut never overrides it.
+  await waitUntil('the selected Inspector shows the new authoritative title', () =>
+    settledInspectorTitle('session-other') === 'new title')
+  assert.equal(probe.latest()?.rows.find(entry => entry.id === 'session-current')?.title, 'old title',
+    'the unrelated Session keeps its own title')
+})
+
+test('a refused rename does not schedule a roster refresh', async (t) => {
+  let listCalls = 0
+  const read = reader({
+    list: async () => {
+      listCalls += 1
+      return [row('session-other', { title: 'other' })]
+    },
+  })
+  const probe = new PresentationProbe()
+  const { owner, diag } = ownerFor(probe, read, {
+    sessionWorkspaceFacts: exactTitleFacts(() => 'other'),
+    onRenameAdmission: () => ({
+      kind: 'editable',
+      intent: { kind: 'selected-session-rename-intent' },
+    }),
+    onRenameSession: async () => ({ kind: 'refused', notice: 'Not renamed · invalid' }),
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
+  assert.equal(listCalls, 1)
+  await selectExact(probe, 'session-other')
+  const admission = probe.requests[0]!.onRenameAdmission!(
+    { sessionId: 'session-other', viewRevision: 1, formatStatus: 'current' },
+  )
+  assert.equal(admission.kind, 'editable')
+  if (admission.kind !== 'editable') assert.fail('read-owner rename admission')
+  const outcome = await probe.requests[0]!.onRenameSession!(admission.intent, 'bad')
+  assert.equal(outcome.kind, 'refused')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(listCalls, 1, 'a proven pre-write refusal never triggers a roster read')
+})
+
+test('Rename admission refuses an unknown title and never creates an editable witness', async (t) => {
+  let admissionCalls = 0
+  let renameCalls = 0
+  const read = reader({
+    list: async () => [row('session-unknown-title')],
+    projectionBatch: async () => new Map(),
+  })
+  const probe = new PresentationProbe()
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => {
+      admissionCalls += 1
+      return { kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }
+    },
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the unknown-title row is listed', () => probe.latest()?.rows.some(entry => entry.id === 'session-unknown-title') === true)
+  const admission = probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-unknown-title', viewRevision: 1, formatStatus: 'current',
+  })
+  assert.deepEqual(admission, { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE })
+  assert.equal(admissionCalls, 1, 'the backend admission was consulted before the title gate')
+  assert.equal(renameCalls, 0)
+})
+
+test('a display-only title fallback is visible but never becomes an editable title witness', async (t) => {
+  const read = reader({
+    list: async () => [row('session-display-title', { title: 'cached display title' })],
+    projectionBatch: async () => new Map(),
+  })
+  const probe = new PresentationProbe()
+  let renameCalls = 0
+  const { owner, diag } = ownerFor(probe, read, {
+    onRenameAdmission: () => ({ kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }),
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the display fallback is painted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-display-title' && entry.title === 'cached display title') === true)
+  assert.deepEqual(probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-display-title', viewRevision: 1, formatStatus: 'current',
+  }), { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE },
+  'a non-authoritative label is not an edit admission')
+  assert.equal(renameCalls, 0)
+})
+
+test('Rename uses a proved empty exact title and a removed target makes the original intent stale', async (t) => {
+  let rows = [row('session-empty')]
+  let renameCalls = 0
+  const read = reader({
+    list: async () => rows,
+    projectionBatch: async entries => new Map(entries.map(entry => [entry.id, {
+      ...(entry.title === undefined ? {} : { title: entry.title }),
+    }])),
+  })
+  const probe = new PresentationProbe()
+  let exactTitle: string | null = null
+  const { owner, diag } = ownerFor(probe, read, {
+    sessionWorkspaceFacts: exactTitleFacts(() => exactTitle),
+    onRenameAdmission: () => ({ kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }),
+    onRenameSession: async () => {
+      renameCalls += 1
+      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
+    },
+  })
+  t.after(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the empty-title row is accepted', () =>
+    probe.latest()?.rows.some(entry => entry.id === 'session-empty') === true)
+  await selectExact(probe, 'session-empty')
+  const admission = probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
+  })
+  assert.equal(admission.kind, 'editable')
+  if (admission.kind !== 'editable') assert.fail('empty title admission')
+  assert.deepEqual(admission.title, { kind: 'empty' })
+
+  const fresh = probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-empty', viewRevision: 1, formatStatus: 'current',
+  })
+  assert.equal(fresh.kind, 'editable')
+  if (fresh.kind !== 'editable') assert.fail('fresh title admission')
+  rows = []
+  owner.refresh()
+  await waitUntil('the target leaves the roster', () => (probe.latest()?.rows.length ?? 0) === 0)
+  assert.deepEqual(await probe.requests[0]!.onRenameSession!(fresh.intent, 'new'), { kind: 'stale' })
+  assert.equal(renameCalls, 0, 'a removed target never reaches the title write')
 })

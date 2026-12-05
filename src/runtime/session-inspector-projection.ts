@@ -94,6 +94,10 @@ export interface SessionInspectorData {
   readonly model?: SessionStatusProjection['model']
   readonly preset?: string
   readonly title?: string
+  /** True only when the exact cut carries its own official `title` cell; a
+   *  known empty title has no `title` text but `titleKnown: true`. Absent means
+   *  unproved, never empty. */
+  readonly titleKnown?: boolean
   /** The official `workingDirectory` projection; never the immutable header cwd. */
   readonly effectiveCwd?: string
   readonly goal?: SessionStatusProjection['goal']
@@ -230,6 +234,8 @@ export function detachSessionInspector(
   // The reading/identity fields keep the ONE existing detached status mapping;
   // this mapper only selects them (the `piTuiPerformance`/usage/context/header
   // cwd projections are NOT inherited from that path).
+  const titleKnown = Object.prototype.hasOwnProperty.call(values, 'title')
+    && (values.title === null || typeof values.title === 'string')
   const status = detachedSessionStatus(sessionId, {
     modelSelection: values.modelSelection,
     agentPreset: values.agentPreset,
@@ -253,6 +259,7 @@ export function detachSessionInspector(
     ...(status.model === undefined ? {} : { model: status.model }),
     ...(status.preset === undefined ? {} : { preset: status.preset }),
     ...(status.title === undefined ? {} : { title: status.title }),
+    ...(titleKnown ? { titleKnown: true } : {}),
     ...(effectiveCwd === undefined ? {} : { effectiveCwd }),
     ...(status.goal === undefined ? {} : { goal: status.goal }),
     ...(todos === undefined ? {} : { todos }),

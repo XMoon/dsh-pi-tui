@@ -22,6 +22,7 @@ import { RemoteCuaAccessPort, type RemoteCuaAccessNamespace } from '../../runtim
 import { RemoteSessionArchive } from '../../runtime/remote/session-archive-remote.ts'
 import { RemoteSessionMarkdown } from '../../runtime/remote/session-markdown-remote.ts'
 import { createRemoteBackend } from '../../runtime/remote/backend-remote.ts'
+import { RemoteSelectedSessionTitle } from '../../runtime/remote/selected-session-title-remote.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
 import { createRemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
 import { RemoteHostUserShellPort } from '../../runtime/remote/host-user-shell-remote.ts'
@@ -151,6 +152,11 @@ export async function createRemoteBackendRuntime(
     // authenticated raw-upload route. A test-injected prompt serializer must
     // not cost the command path its staging capability.
     const uploader = createRemoteFileReceiptUploader(options.fetch)
+    const selectedSessionTitle = new RemoteSelectedSessionTitle({
+      sessions: options.runtime.sessions as never,
+      generation: options.runtime.connection.generation,
+      archiveEligibility: options.archiveEligibility ?? (() => 'unknown'),
+    })
     const semantics = createRemoteM3ASemantics(remoteM3ARuntimeSourceOf(options.runtime), {
       // The production serializer is the DEFAULT (M3-4 PR3): it consumes the
       // application PreparedPrompt and reads recalled durable images through
@@ -211,6 +217,7 @@ export async function createRemoteBackendRuntime(
     }
     return {
       backend: createRemoteBackend({
+        selectedSessionTitle,
         ...semantics,
         config,
         ...(options.delivery === undefined ? {} : {

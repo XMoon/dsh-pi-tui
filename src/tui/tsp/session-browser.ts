@@ -1,6 +1,6 @@
 /** The internal native TSP Session Browser: read-only panel state and admission. */
 import { View, span, ui, type Key, type Node, type ScrollTo, type TspEvent } from '@stencil-hq/tern'
-import type { PickerAction, PickerGroup, PickerItem, PickerProps } from '@stencil-hq/tern'
+import type { InputProps, PickerAction, PickerGroup, PickerItem, PickerProps } from '@stencil-hq/tern'
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
@@ -16,7 +16,14 @@ import {
 import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
   type SessionArchiveActionOutcome,
+  type SessionRenameActionOutcome,
+  type SessionRenameIntent,
+  type SessionRenameTarget,
 } from '../../app/command/session-archive-action.ts'
+import type {
+  SessionBrowserRenameAdmission,
+  SessionBrowserRenameTitle,
+} from '../../app/command/session-browser-presentation.ts'
 import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
@@ -38,7 +45,7 @@ import { SESSION_WORKSPACE_CHORDS, matchesKeyId } from '../keybindings/hints.ts'
 
 const DETAILS_BODY_KEY_PREFIX = 'session-browser-details-body-'
 
-type BrowserPage = 'browse' | 'details' | 'actions' | 'view' | 'confirm'
+type BrowserPage = 'browse' | 'details' | 'actions' | 'view' | 'confirm' | 'rename'
 type BrowserZone = 'list' | 'footer'
 
 /** The SB-3-only archive view filter, in display order. */
@@ -68,7 +75,7 @@ type FooterBase =
 
 /** The same-layer Actions menu items. Only navigation/read-only items may be
  *  opened by a row activation; every operation needs the explicit `Select`. */
-type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
+type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'use-directory' | 'new-session' | 'view' | 'add-directory'
 const NAVIGATION_MENU_ITEMS: ReadonlySet<ActionMenuItem> = new Set<ActionMenuItem>(['details', 'view', 'add-directory'])
 
 /** The exact painted row an Actions page was opened for. `viewRevision` is the
@@ -80,6 +87,8 @@ interface SessionMenuTarget {
   readonly title?: string
   readonly archive: SessionBrowserArchiveFact
   readonly pin: SessionWorkspacePin
+  readonly formatStatus?: 'current' | 'migration-required'
+  readonly origin?: 'list' | 'search-results'
   readonly folderWorkspaceId?: string
   readonly viewRevision: number
 }
@@ -132,6 +141,9 @@ type BrowserIntent =
   | { readonly kind: 'menu-activate'; readonly index: number }
   | { readonly kind: 'menu-commit'; readonly index: number }
   | { readonly kind: 'menu-back' }
+  | { readonly kind: 'rename-edit'; readonly title: string; readonly cursor: number }
+  | { readonly kind: 'rename-save' }
+  | { readonly kind: 'rename-cancel' }
   | { readonly kind: 'view-apply'; readonly filter: SessionBrowserArchiveFilter }
   | { readonly kind: 'confirm-focus'; readonly index: 0 | 1 }
   | { readonly kind: 'confirm-cancel' }
@@ -165,6 +177,11 @@ interface SessionBrowserPanel {
   /** The footer Unarchive dispatch latch: the exact Session whose mutation is
    *  in flight. A second gesture for that Session is a second mutation. */
   unarchivePending: string | undefined
+  /** SB-4B: the raw selected title buffer of the same-layer editor. */
+  renameTitle: string
+  renameCursor: number
+  renameSubmitting: boolean
+  renameIntent: SessionRenameIntent | undefined
   actionsPage: ActionsPage | undefined
   viewPage: ViewPage | undefined
   confirmPage: ConfirmPage | undefined
@@ -196,32 +213,42 @@ function graphemeBounds(text: string): number[] {
   return [...graphemeSegmenter.segment(text)].map((segment) => segment.index).concat(text.length)
 }
 
-function editQuery(panel: SessionBrowserPanel, key: Key): { readonly query: string; readonly cursor: number } | undefined {
+function editBuffer(text: string, cursor: number, key: Key): { readonly text: string; readonly cursor: number } | undefined {
   if (key.ctrl === true || key.alt === true || key.meta === true) return undefined
-  const bounds = graphemeBounds(panel.query)
+  const bounds = graphemeBounds(text)
   if (key.name === 'backspace') {
-    const start = bounds.filter((index) => index < panel.cursor).at(-1) ?? 0
-    return { query: panel.query.slice(0, start) + panel.query.slice(panel.cursor), cursor: start }
+    const start = bounds.filter((index) => index < cursor).at(-1) ?? 0
+    return { text: text.slice(0, start) + text.slice(cursor), cursor: start }
   }
   if (key.name === 'delete') {
-    const end = bounds.find((index) => index > panel.cursor) ?? panel.query.length
-    return { query: panel.query.slice(0, panel.cursor) + panel.query.slice(end), cursor: panel.cursor }
+    const end = bounds.find((index) => index > cursor) ?? text.length
+    return { text: text.slice(0, cursor) + text.slice(end), cursor }
   }
   if (key.name === 'left') {
-    return { query: panel.query, cursor: bounds.filter((index) => index < panel.cursor).at(-1) ?? 0 }
+    return { text, cursor: bounds.filter((index) => index < cursor).at(-1) ?? 0 }
   }
   if (key.name === 'right') {
-    return { query: panel.query, cursor: bounds.find((index) => index > panel.cursor) ?? panel.query.length }
+    return { text, cursor: bounds.find((index) => index > cursor) ?? text.length }
   }
-  if (key.name === 'home') return { query: panel.query, cursor: 0 }
-  if (key.name === 'end') return { query: panel.query, cursor: panel.query.length }
+  if (key.name === 'home') return { text, cursor: 0 }
+  if (key.name === 'end') return { text, cursor: text.length }
   if (key.text === undefined) return undefined
-  const prefix = panel.query.slice(0, panel.cursor) + key.text
-  const rawCursor = panel.cursor + key.text.length
+  const prefix = text.slice(0, cursor) + key.text
+  const rawCursor = cursor + key.text.length
   return {
-    query: prefix + panel.query.slice(panel.cursor),
+    text: prefix + text.slice(cursor),
     cursor: graphemeBounds(prefix).find((index) => index >= rawCursor) ?? prefix.length,
   }
+}
+
+function editQuery(panel: SessionBrowserPanel, key: Key): { readonly query: string; readonly cursor: number } | undefined {
+  const edited = editBuffer(panel.query, panel.cursor, key)
+  return edited === undefined ? undefined : { query: edited.text, cursor: edited.cursor }
+}
+
+function editRename(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
+  const edited = editBuffer(panel.renameTitle, panel.renameCursor, key)
+  return edited === undefined ? undefined : { kind: 'rename-edit', title: edited.text, cursor: edited.cursor }
 }
 
 function queryMode(panel: SessionBrowserPanel): boolean {
@@ -513,6 +540,8 @@ interface FooterAction {
 }
 
 function footerActions(panel: SessionBrowserPanel): FooterAction[] {
+  // The Rename editor paints no footer: its Save/Cancel are the field's own
+  // attached buttons (see `renameLayer`).
   if (panel.page === 'actions' || panel.page === 'view') {
     return [
       { base: 'back', id: actionId(panel, 'back'), label: footerLabel(panel, 'back') },
@@ -575,7 +604,8 @@ function captureMenuTarget(panel: SessionBrowserPanel): SessionMenuTarget {
   return {
     archive: row?.archive ?? 'current',
     pin: row === undefined ? 'unknown' : pinFactOf(panel, row),
-    ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row) }),
+    ...(row?.formatStatus === undefined ? {} : { formatStatus: row.formatStatus }),
+    ...(row === undefined ? {} : { sessionId: row.id, title: titleIdentity(row), origin: queryMode(panel) ? 'search-results' : 'list' }),
     ...(folderId === undefined ? {} : { folderWorkspaceId: folderId }),
     viewRevision: panel.snapshot.workspace?.revision ?? 0,
   }
@@ -599,6 +629,12 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
       // painted. An unknown fact offers neither.
       if (target.pin === 'unpinned' && panel.request.onPinSession !== undefined) items.push('pin')
       else if (target.pin === 'pinned' && panel.request.onUnpinSession !== undefined) items.push('unpin')
+      if (panel.request.onRenameSession !== undefined
+        && panel.request.onRenameAdmission !== undefined
+        && (target.formatStatus === 'current'
+          || (target.formatStatus === undefined && target.sessionId === panel.request.subject.currentSessionId))) {
+        items.push('rename')
+      }
     }
   } else if (target.folderWorkspaceId !== undefined) {
     // The applicable Folder secondary: the legal action that is NOT the ONE
@@ -625,6 +661,7 @@ function actionMenuItemLabel(item: ActionMenuItem): string {
     case 'unarchive': return 'Unarchive'
     case 'pin': return 'Pin session [P]'
     case 'unpin': return 'Unpin session [P]'
+    case 'rename': return 'Rename session [R]'
     case 'use-directory': return 'Use directory'
     case 'new-session': return 'New session'
     case 'view': return `View Options [${SESSION_WORKSPACE_CHORDS.view.label}]`
@@ -634,6 +671,15 @@ function actionMenuItemLabel(item: ActionMenuItem): string {
 
 function actionMenuItemId(item: ActionMenuItem): string {
   return `action:${item}`
+}
+
+function renameOutcomeNotice(outcome: SessionRenameActionOutcome): string {
+  if (outcome.kind === 'stale') return 'Rename unavailable — view changed'
+  return outcome.notice
+}
+
+function renameOutcomeIsError(outcome: SessionRenameActionOutcome): boolean {
+  return outcome.kind !== 'renamed' && outcome.kind !== 'committed-with-cleanup-issue'
 }
 
 function archiveActivitySummary(activity: readonly SessionArchiveActivity[]): string {
@@ -826,6 +872,24 @@ function normalize(panel: SessionBrowserPanel): void {
       panel.pageVisit += 1
       panel.selected = undefined
       panel.selectedItem = undefined
+    }
+  }
+  if (panel.page === 'rename' && !panel.renameSubmitting) {
+    const target = panel.actionsPage?.target
+    const revision = panel.snapshot.workspace?.revision ?? 0
+    const survives = target?.sessionId !== undefined
+      && visibleRows(panel).some(row => row.id === target.sessionId)
+      && (panel.snapshot.workspace === undefined || !panel.snapshot.workspace.baselineProven
+        || revision === target.viewRevision)
+    if (!survives) {
+      panel.page = 'browse'
+      panel.actionsPage = undefined
+      panel.viewPage = undefined
+      panel.confirmPage = undefined
+      panel.renameIntent = undefined
+      panel.zone = 'list'
+      panel.footerFocus = 'close'
+      panel.pageVisit += 1
     }
   }
   if (panel.page === 'details') {
@@ -1164,9 +1228,72 @@ function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   )
 }
 
-/** The same-layer Actions picker: the exact painted Session/Folder subject,
- *  every applicable SB-3 action, and the explicit `Select` footer. `select`
- *  only highlights; `Select`/the row activation of a read-only item opens. */
+/** The same-layer Rename editor: ONE native single-line field on the Browser
+ *  layer (no second Picker, overlay or preview). The field is the ONLY raw
+ *  title buffer; `Save`/`Cancel` are its own attached buttons and carry the
+ *  page's revision token so an action from an earlier visit can never commit. */
+function renameLayer(panel: SessionBrowserPanel): Node {
+  const page = panel.actionsPage
+  if (page === undefined || page.target.sessionId === undefined) {
+    return ui.col({ key: `session-browser-rename-empty-${panel.serial}-${panel.pageVisit}` })
+  }
+  const target = page.target
+  const targetSessionId = target.sessionId as string
+  const submitting = panel.renameSubmitting
+  const props: InputProps & { readonly key: string } = {
+    key: `session-browser-rename-${panel.serial}-${panel.pageVisit}`,
+    variant: 'field',
+    text: panel.renameTitle,
+    cursor: panel.renameCursor,
+    placeholder: 'Session title',
+    clear: !submitting && panel.renameTitle !== '',
+    buttons: [
+      { act: `rename-cancel#${panel.revision}`, text: 'Cancel', variant: 'quiet', keys: ['esc'], disabled: submitting },
+      {
+        act: `rename-save#${panel.revision}`,
+        text: 'Save',
+        variant: 'primary',
+        keys: ['⏎'],
+        busy: submitting,
+        disabled: submitting || panel.renameTitle.trim() === '',
+      },
+    ],
+  }
+  // The Browser is an INLINE surface region: the client paints `layer` over the
+  // live transcript on the same rows. A bare field is transparent, so the
+  // chat's lines would show through its label and hint. The SAME non-modal
+  // overlay card the Actions picker already gets gives the editor an opaque
+  // surface; `modal:false` keeps the layer's existing seat semantics (no
+  // modal-first takeover, Back/Close ladders unchanged).
+  return ui.col(
+    { key: `session-browser-rename-layer-${panel.serial}-${panel.pageVisit}` },
+    ui.overlay(
+      {
+        key: `session-browser-rename-card-${panel.serial}-${panel.pageVisit}`,
+        modal: false,
+        anchor: 'center',
+        size: 'md',
+        head: 'Rename session',
+        meta: `Target: ${sanitizeTerminalText(shortSessionId(targetSessionId))}`,
+      },
+      ui.field(
+        {
+          key: `session-browser-rename-field-${panel.serial}-${panel.pageVisit}`,
+          label: 'Session title',
+          // Stacked: the label sits above and the field keeps the full card
+          // width (the `row` variant squeezes the control into a narrow column
+          // beside the label, hiding a long title behind the attached buttons).
+          variant: 'stacked',
+          hint: submitting
+            ? 'Saving title…'
+            : 'The Host normalizes the accepted title. Save replaces the Session title; Cancel leaves it unchanged.',
+        },
+        ui.input(props),
+      ),
+    ),
+  )
+}
+
 function actionsLayer(panel: SessionBrowserPanel): Node {
   const page = panel.actionsPage
   if (page === undefined) return ui.col({ key: `session-browser-actions-empty-${panel.serial}` })
@@ -1193,7 +1320,9 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
             ? 'Pin this Session ahead of its ordinary Workspace order. Its history and activity are unchanged.'
             : item === 'unpin'
               ? 'Return this Session to its ordinary Workspace order. The Session itself is unchanged.'
-              : item === 'view'
+              : item === 'rename'
+                ? 'Edit the exact Session title. The Host normalizes the accepted title.'
+                : item === 'view'
             ? 'Archived sessions Hide / Show / Only. Applies locally and returns to Browse.'
             : item === 'add-directory'
               ? 'Open the Host absolute-path directory chooser.'
@@ -1409,6 +1538,7 @@ function layer(
     case 'details': return detailReader(panel, bind, nativeKv)
     case 'actions': return actionsLayer(panel)
     case 'view': return viewLayer(panel)
+    case 'rename': return renameLayer(panel)
     case 'confirm': return confirmLayer(panel)
     case 'browse': return pickerLayer(panel, nativeKv)
   }
@@ -1483,6 +1613,10 @@ export class TspSessionBrowser {
       directoryCursor: request.initialDirectoryPath?.length ?? 0,
       directorySubmitting: false,
       unarchivePending: undefined,
+      renameTitle: '',
+      renameCursor: 0,
+      renameSubmitting: false,
+      renameIntent: undefined,
       actionsPage: undefined,
       viewPage: undefined,
       confirmPage: undefined,
@@ -1649,6 +1783,110 @@ export class TspSessionBrowser {
     panel.zone = 'list'
     panel.footerFocus = 'close'
     this.change(panel)
+  }
+
+  /** Open the same-layer raw title editor for the exact Actions target. */
+  private openRename(panel: SessionBrowserPanel, page: ActionsPage, admission: { readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }): void {
+    if (panel.page !== 'actions' || panel.actionsPage !== page || page.busy) return
+    const target = page.target
+    if (target.sessionId === undefined || panel.request.onRenameSession === undefined) return
+    const row = selectedSessionRow(panel)
+    if (row === undefined || row.id !== target.sessionId) return
+    panel.renameIntent = admission.intent
+    panel.renameTitle = admission.title.kind === 'known' ? admission.title.value : ''
+    panel.renameCursor = panel.renameTitle.length
+    panel.renameSubmitting = false
+    panel.page = 'rename'
+    panel.pageVisit += 1
+    // No footer exists on this page, so no footer focus is initialized; the
+    // zone stays `list` so Enter/Esc/edit keys always reach the editor.
+    panel.zone = 'list'
+    this.change(panel)
+  }
+
+  private closeRename(panel: SessionBrowserPanel, backToActions: boolean): void {
+    if (panel.renameSubmitting) return
+    if (backToActions && panel.actionsPage !== undefined) {
+      panel.page = 'actions'
+      panel.pageVisit += 1
+      panel.zone = 'list'
+      panel.footerFocus = 'back'
+    } else {
+      panel.page = 'browse'
+      panel.actionsPage = undefined
+      panel.viewPage = undefined
+      panel.confirmPage = undefined
+      panel.zone = 'list'
+      panel.footerFocus = 'close'
+    }
+    panel.renameIntent = undefined
+    this.change(panel)
+  }
+
+  private saveRename(panel: SessionBrowserPanel): void {
+    const page = panel.actionsPage
+    const target = page?.target
+    const run = panel.request.onRenameSession
+    const intent = panel.renameIntent
+    if (panel.page !== 'rename' || page === undefined || target?.sessionId === undefined
+      || intent === undefined || run === undefined || panel.renameSubmitting) return
+    const rawTitle = panel.renameTitle
+    if (rawTitle.trim() === '') {
+      this.notify('Session title must contain visible characters', 'error')
+      return
+    }
+    const selected = selectedSessionRow(panel)
+    if (selected === undefined || selected.id !== target.sessionId) {
+      this.closeRename(panel, false)
+      this.notify('Rename unavailable — view changed', 'error')
+      return
+    }
+    panel.renameSubmitting = true
+    this.change(panel)
+    // Reentrant final seat: a repaint may have retired the page/target or
+    // replaced this editor. The ORIGINAL intent is never retargeted.
+    const liveSeat = (): boolean => this.current() === panel
+      && panel.page === 'rename' && panel.actionsPage === page
+      && panel.renameIntent === intent && selectedSessionRow(panel)?.id === target.sessionId
+      && this.canInteract()
+    if (!liveSeat()) {
+      panel.renameSubmitting = false
+      panel.renameIntent = undefined
+      this.closeRename(panel, false)
+      this.notify('Rename unavailable — view changed', 'error')
+      return
+    }
+    let pending: Promise<SessionRenameActionOutcome>
+    try {
+      pending = run(intent, rawTitle, liveSeat)
+    } catch (error) {
+      panel.renameSubmitting = false
+      this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+      this.change(panel)
+      return
+    }
+    pending.then(
+      (outcome) => {
+        if (this.current() !== panel) return
+        panel.renameSubmitting = false
+        if (panel.page !== 'rename' || panel.actionsPage !== page) {
+          this.notify(renameOutcomeNotice(outcome), renameOutcomeIsError(outcome) ? 'error' : 'info')
+          return
+        }
+        if (outcome.kind === 'refused' || outcome.kind === 'busy') {
+          this.notify(outcome.notice, 'error')
+          this.change(panel)
+          return
+        }
+        this.finishMenuPage(panel, renameOutcomeNotice(outcome), renameOutcomeIsError(outcome) ? 'error' : 'info')
+      },
+      (error: unknown) => {
+        if (this.current() !== panel) return
+        panel.renameSubmitting = false
+        this.notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
+        this.change(panel)
+      },
+    )
   }
 
   private openConfirm(panel: SessionBrowserPanel, page: ActionsPage, activity: readonly SessionArchiveActivity[]): void {
@@ -1956,6 +2194,25 @@ export class TspSessionBrowser {
       case 'unpin':
         this.runPinItem(panel, page, item)
         return
+      case 'rename': {
+        const admission = panel.request.onRenameAdmission?.({
+          sessionId: page.target.sessionId!,
+          viewRevision: page.target.viewRevision,
+          ...(page.target.formatStatus === undefined ? {} : { formatStatus: page.target.formatStatus }),
+          ...(page.target.origin === undefined ? {} : { origin: page.target.origin }),
+        })
+        if (admission === undefined) return
+        if (admission.kind === 'editable') {
+          this.openRename(panel, page, admission)
+          return
+        }
+        this.finishMenuPage(
+          panel,
+          admission.kind === 'stale' ? 'Rename unavailable — view changed' : admission.notice,
+          admission.kind === 'open-required' ? 'info' : 'error',
+        )
+        return
+      }
       case 'view':
         this.openView(panel)
         return
@@ -2127,6 +2384,18 @@ export class TspSessionBrowser {
       case 'menu-back':
         this.closeMenuPage(panel)
         return
+      case 'rename-edit':
+        if (panel.page !== 'rename' || panel.renameSubmitting) return
+        panel.renameTitle = intent.title
+        panel.renameCursor = intent.cursor
+        this.change(panel)
+        return
+      case 'rename-save':
+        this.saveRename(panel)
+        return
+      case 'rename-cancel':
+        if (panel.page === 'rename' && !panel.renameSubmitting) this.closeRename(panel, true)
+        return
       case 'view-apply':
         this.applyViewFilter(panel, intent.filter)
         return
@@ -2146,7 +2415,7 @@ export class TspSessionBrowser {
       default:
         break
     }
-    if (panel.page === 'details') {
+  if (panel.page === 'details') {
       if (intent.kind === 'back') {
         panel.page = 'browse'
         panel.zone = 'list'
@@ -2342,6 +2611,14 @@ export class TspSessionBrowser {
     // SB-4A: the ONE local unmodified `p` shortcut inside the Actions page
     // only. It commits the SAME explicit sink as `Select`/Enter and exists only
     // while the exact page paints the applicable pin/unpin item.
+    if (panel.page === 'actions' && key.name === 'r' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
+      const actions = panel.actionsPage
+      if (actions !== undefined) {
+        const index = actions.items.findIndex(item => item === 'rename')
+        if (index >= 0) return { kind: 'menu-commit', index }
+      }
+      return undefined
+    }
     if (panel.page === 'actions' && key.name === 'p' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
       const actions = panel.actionsPage
       if (actions !== undefined) {
@@ -2372,7 +2649,21 @@ export class TspSessionBrowser {
     return undefined
   }
 
+  /** The Rename editor has NO footer: its Save/Cancel are the native field's
+   *  attached buttons, so the input itself is the one edit seat. Tab/Shift+Tab
+   *  are left to the client's own native focus behaviour (never a route into a
+   *  nonexistent application footer); Enter saves and Esc cancels from every
+   *  key, and every other key edits the same raw buffer. */
+  private renameKeyIntent(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
+    if (panel.renameSubmitting) return undefined
+    if (key.name === 'escape') return { kind: 'rename-cancel' }
+    if (key.name === 'tab') return undefined
+    if (key.name === 'enter' || key.name === 'return') return { kind: 'rename-save' }
+    return editRename(panel, key)
+  }
+
   private keyIntent(panel: SessionBrowserPanel, key: Key): BrowserIntent | undefined {
+    if (panel.page === 'rename') return this.renameKeyIntent(panel, key)
     if (panel.page === 'actions' || panel.page === 'view') return this.menuKeyIntent(panel, key)
     if (panel.page === 'confirm') return this.confirmKeyIntent(panel, key)
     if (panel.directoryEntry) {
@@ -2499,6 +2790,22 @@ export class TspSessionBrowser {
 
   private eventIntent(panel: SessionBrowserPanel, event: TspEvent, target: EventTarget): BrowserIntent | undefined {
     if (panel.directorySubmitting) return undefined
+    if (panel.page === 'rename') {
+      if (panel.renameSubmitting) return undefined
+      if (event.ev === 'edit' && target.kind === 'picker') {
+        const title = panel.renameTitle.slice(0, event.from) + event.text + panel.renameTitle.slice(event.to)
+        return { kind: 'rename-edit', title, cursor: event.cursor }
+      }
+      if (event.ev === 'action') {
+        // The field's own clear affordance empties the same raw buffer; it is
+        // an edit, never a write.
+        if (event.act === 'clear' && target.kind === 'picker') return { kind: 'rename-edit', title: '', cursor: 0 }
+        const match = /^(rename-save|rename-cancel)#(\d+)$/u.exec(event.act ?? '')
+        if (match === null || Number(match[2]) !== panel.revision) return undefined
+        return match[1] === 'rename-save' ? { kind: 'rename-save' } : { kind: 'rename-cancel' }
+      }
+      return undefined
+    }
     if (panel.page === 'confirm') {
       if (event.ev !== 'action') return undefined
       if (target.kind === 'confirm-cancel' && event.act === CONFIRM_CANCEL_ACTION) {
@@ -2591,6 +2898,7 @@ export class TspSessionBrowser {
     const revision = panel.revision
     const node = layer(panel, (intent) => () => this.act(panel, revision, intent), this.nativeKv)
     const pickerKey = `session-browser-picker-${panel.serial}`
+    const renameKey = `session-browser-rename-${panel.serial}-${panel.pageVisit}`
     const menuKey = `session-browser-menu-${panel.serial}-${panel.pageVisit}`
     const backKey = `session-browser-back-${panel.serial}-${panel.readerEpoch}`
     const confirmCancelKey = `session-browser-confirm-cancel-${panel.serial}-${panel.pageVisit}`
@@ -2599,7 +2907,7 @@ export class TspSessionBrowser {
       const visit = (candidate: typeof root): void => {
         if (candidate === undefined) return
         const key = candidate.props['key']
-        const kind: TargetKind = key === pickerKey ? 'picker'
+        const kind: TargetKind = key === pickerKey || key === renameKey ? 'picker'
           : key === menuKey ? 'menu'
             : key === backKey ? 'back'
               : key === confirmCancelKey ? 'confirm-cancel'

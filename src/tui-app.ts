@@ -2236,6 +2236,9 @@ export interface SessionWorkspaceOpenOptions {
   /** SB-4A: pin/unpin the exact painted Session through the ONE root owner. */
   readonly onPinSession?: SessionWorkspacePanelHost['onPinSession']
   readonly onUnpinSession?: SessionWorkspacePanelHost['onUnpinSession']
+  /** SB-4B: the ONE selected Rename owner behind the same-lease editor. */
+  readonly onRenameSession?: SessionWorkspacePanelHost['onRenameSession']
+  readonly onRenameAdmission?: SessionWorkspacePanelHost['onRenameAdmission']
   /** SB-3: copy the complete canonical Session id through the shared policy. */
   readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
   /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
@@ -29545,6 +29548,23 @@ export class TuiApp {
             return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
           }
           return options.onUnpinSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onRenameSession === undefined ? {} : {
+        onRenameSession: (target, rawTitle, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Rename unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat())
+            && !this.disposed && this.workspaceLease === record
+          if (!live()) return Promise.resolve({ kind: 'stale' } as const)
+          return options.onRenameSession!(target, rawTitle, live)
+        },
+      }),
+      ...(options.onRenameAdmission === undefined ? {} : {
+        onRenameAdmission: (target) => {
+          if (this.disposed || this.workspaceLease !== record) return { kind: 'unavailable', notice: 'Rename unavailable' } as const
+          return options.onRenameAdmission!(target)
         },
       }),
       ...(options.onCopySessionId === undefined ? {} : {

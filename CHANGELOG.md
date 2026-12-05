@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Session Browser 选中重命名**：在 Session Browser 的 Actions 中选择 Rename，可直接编辑已绘制 Session 的标题并保存。当前 Session 复用既有写入路径；Direct 冷 Session 会提示先显式 Open，不会隐式打开；归档、迁移、格式未知或已失效的目标不会被写入。保存失败不会自动重试，结果未知时明确提示。
+
 ### 安全
 
 - 修复 WebSocket 传输依赖中可能导致进程内存耗尽的拒绝服务漏洞（CVE-2026-140009）。

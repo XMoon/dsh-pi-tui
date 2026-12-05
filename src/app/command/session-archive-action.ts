@@ -23,6 +23,13 @@ import type {
   SessionPinMutationResult,
 } from '../../runtime/session-archive-mutation-port.ts'
 import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+import type {
+  SelectedSessionTitleAdmission,
+  SelectedSessionTitleAuthority,
+  SelectedSessionTitleFormat,
+  SelectedSessionTitleOutcome,
+  SelectedSessionTitlePort,
+} from '../../runtime/selected-session-title-port.ts'
 
 /** The exact painted row a gesture addressed. `viewRevision` is the
  *  observation revision that painted it; a newer accepted view makes the
@@ -31,6 +38,54 @@ export interface SessionArchiveTarget {
   readonly sessionId: string
   readonly viewRevision: number
 }
+
+/** The exact painted row a Rename gesture addressed. */
+export interface SessionRenameTarget extends SessionArchiveTarget {
+  readonly formatStatus?: SelectedSessionTitleFormat
+  /** The painted surface the target came from; the read owner uses it to bind
+   *  the original roster/Search row, never to route the write. */
+  readonly origin?: 'list' | 'search-results'
+}
+
+/** One immutable, opaque original edit intent presented to the UI. It is a
+ *  unique token only: no Host Agent/binding or mutable target field crosses
+ *  the TUI boundary. The owner keeps the actual target/current/authority
+ *  witness in its WeakMap keyed by this object. */
+export interface SessionRenameIntent {
+  readonly kind: 'selected-session-rename-intent'
+}
+
+/** The owner-private witness behind one intent token. It stays in the app/
+ *  runtime layer and is handed only to the composition's current-writer
+ *  closure or the backend adapter. */
+export interface SessionRenameStoredIntent {
+  readonly target: SessionRenameTarget
+  readonly current: boolean
+  readonly authority: SelectedSessionTitleAuthority
+}
+
+/** A presenter/read-owner's live proof of the ORIGINAL edit gesture. It is
+ *  local to this composition, never crosses into a Host or wire contract. */
+export type SessionRenameLiveAdmission = () => boolean
+
+/** The pre-editor admission of one selected Rename gesture. */
+export type SessionRenameAdmissionOutcome =
+  | { readonly kind: 'editable'; readonly intent: SessionRenameIntent }
+  | { readonly kind: 'open-required'; readonly notice: string }
+  | { readonly kind: 'stale' }
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  | { readonly kind: 'busy'; readonly notice: string }
+
+/** The terminal answer of one selected Rename gesture. */
+export type SessionRenameActionOutcome =
+  | { readonly kind: 'renamed'; readonly title: string; readonly notice: string }
+  | { readonly kind: 'open-required'; readonly notice: string }
+  | { readonly kind: 'stale' }
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  | { readonly kind: 'refused'; readonly notice: string }
+  | { readonly kind: 'indeterminate'; readonly notice: string }
+  | { readonly kind: 'committed-with-cleanup-issue'; readonly title: string; readonly notice: string }
+  | { readonly kind: 'busy'; readonly notice: string }
 
 /** The terminal answer of one archive/unarchive gesture. */
 export type SessionArchiveActionOutcome =
@@ -82,6 +137,13 @@ export const SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE = 'Archived · resolve draft'
 export const SESSION_PIN_STATE_UNKNOWN_NOTICE = 'Workspace state unavailable'
 export const SESSION_PIN_BUSY_NOTICE = 'Session action already in progress'
 export const SESSION_PIN_UNAVAILABLE_NOTICE = 'Pin unavailable'
+export const SESSION_RENAMED_NOTICE = 'Session renamed'
+export const SESSION_RENAME_BUSY_NOTICE = 'Session action already in progress'
+export const SESSION_RENAME_UNAVAILABLE_NOTICE = 'Rename unavailable'
+export const SESSION_RENAME_UNKNOWN_NOTICE = 'Rename outcome unknown — do not retry automatically'
+export const SESSION_RENAME_MIGRATION_NOTICE = 'Rename unavailable — open this session to complete migration'
+export const SESSION_RENAMED_CLEANUP_NOTICE = 'Session renamed · cleanup issue'
+export const SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE = 'Title unavailable — wait for Session details'
 
 /** The narrow dependencies of the action owner (no Browser/TUI coupling). */
 export interface SessionArchiveActionDeps {
@@ -95,6 +157,18 @@ export interface SessionArchiveActionDeps {
    *  pending queue recall. Read synchronously at dispatch. */
   readonly hasUnresolvedContent: (sessionId: string) => boolean
   readonly currentSessionId: () => string | undefined
+  /** SB-4B: the narrow non-current acquisition/write capability. */
+  readonly selectedTitle?: SelectedSessionTitlePort
+  /** SB-4B: read-only CURRENT admission; the composition combines the
+   *  backend witness with the exact live Session scope. */
+  readonly admitCurrent?: (sessionId: string) => SelectedSessionTitleAdmission
+  /** SB-4B: the CURRENT owner's write closure. It enters the existing
+   *  `withWriter(scope)` admission and re-proves the ORIGINAL intent. */
+  readonly currentRename?: (
+    intent: SessionRenameStoredIntent,
+    title: string,
+    liveAdmission?: SessionRenameLiveAdmission,
+  ) => Promise<SelectedSessionTitleOutcome>
   readonly diag: Diag
 }
 
@@ -107,6 +181,9 @@ export class SessionArchiveActionOwner {
    *  real settlement/rejection, so a legal follow-up after settlement still
    *  dispatches. */
   private readonly inFlight = new Set<string>()
+  /** The actual original witness behind each opaque UI token. Weak keys mean
+   *  a closed editor's token leaves no retained authority. */
+  private readonly intents = new WeakMap<SessionRenameIntent, SessionRenameStoredIntent>()
 
   constructor(deps: SessionArchiveActionDeps) {
     this.deps = deps
@@ -176,6 +253,146 @@ export class SessionArchiveActionOwner {
   /** Unpin one painted Session the accepted view proved pinned. */
   async unpin(target: SessionArchiveTarget): Promise<SessionArchiveActionOutcome> {
     return this.pinVerb(target, 'unpin')
+  }
+
+  /**
+   * Pre-editor admission of the exact painted target. It performs no title
+   * write or acquisition; the preceding renderer calls it before opening an
+   * editor so a Direct cold target shows the Open-required notice instead of a
+   * false writable editor. Save re-proves everything again.
+   */
+  /** Whether this composition has the ONE selected-title owner. A missing
+   *  capability must paint no writable Rename entry at all. */
+  get renameAvailable(): boolean {
+    return this.deps.selectedTitle !== undefined
+      && this.deps.currentRename !== undefined
+      && this.deps.admitCurrent !== undefined
+  }
+
+  renameAdmission(target: SessionRenameTarget): SessionRenameAdmissionOutcome {
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_RENAME_BUSY_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    const archive = this.deps.observation.archiveState(target.sessionId)
+    if (archive === 'unknown') return { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE }
+    if (archive === 'archived') return { kind: 'stale' }
+    if (target.formatStatus === 'migration-required') {
+      return { kind: 'unavailable', notice: SESSION_RENAME_MIGRATION_NOTICE }
+    }
+    const isCurrent = this.deps.currentSessionId() === target.sessionId
+    if (isCurrent) {
+      const admit = this.deps.admitCurrent
+      const currentRename = this.deps.currentRename
+      const selected = this.deps.selectedTitle
+      if (admit === undefined || currentRename === undefined || selected === undefined) {
+        return { kind: 'unavailable', notice: SESSION_RENAME_UNAVAILABLE_NOTICE }
+      }
+      const admission = admit(target.sessionId)
+      if (admission.kind !== 'editable') {
+        return { kind: 'unavailable', notice: `${SESSION_RENAME_UNAVAILABLE_NOTICE} — ${admission.message}` }
+      }
+      return this.admittedIntent({ target, current: true, authority: admission.authority })
+    }
+    if (target.formatStatus === undefined) {
+      return { kind: 'unavailable', notice: SESSION_RENAME_MIGRATION_NOTICE }
+    }
+    const selected = this.deps.selectedTitle
+    if (selected === undefined) return { kind: 'unavailable', notice: SESSION_RENAME_UNAVAILABLE_NOTICE }
+    const admission = selected.admitNonCurrent({
+      sessionId: target.sessionId,
+      formatStatus: target.formatStatus,
+    })
+    if (admission.kind === 'editable') {
+      return this.admittedIntent({ target, current: false, authority: admission.authority })
+    }
+    return admission.kind === 'open-required'
+      ? { kind: 'open-required', notice: admission.message }
+      : { kind: 'unavailable', notice: `${SESSION_RENAME_UNAVAILABLE_NOTICE} — ${admission.message}` }
+  }
+
+  /**
+   * Rename the exact painted target. The caller has already captured the
+   * target row and its accepted view revision; this method is the ONE write
+   * admission shared by every renderer. Current and non-current owners use
+   * their one supported mutate path; nothing is retried.
+   */
+  private admittedIntent(witness: SessionRenameStoredIntent): SessionRenameAdmissionOutcome {
+    const intent: SessionRenameIntent = { kind: 'selected-session-rename-intent' }
+    this.intents.set(intent, witness)
+    return { kind: 'editable', intent }
+  }
+
+  async rename(
+    intent: SessionRenameIntent,
+    rawTitle: string,
+    liveAdmission?: SessionRenameLiveAdmission,
+    signal?: AbortSignal,
+  ): Promise<SessionRenameActionOutcome> {
+    const witness = this.intents.get(intent)
+    if (witness === undefined) return { kind: 'stale' }
+    const target = witness.target
+    if (this.busy(target)) return { kind: 'busy', notice: SESSION_RENAME_BUSY_NOTICE }
+    if (this.stale(target)) return { kind: 'stale' }
+    const archive = this.deps.observation.archiveState(target.sessionId)
+    if (archive === 'unknown') return { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE }
+    if (archive === 'archived') return { kind: 'stale' }
+    if (target.formatStatus === 'migration-required') {
+      return { kind: 'unavailable', notice: SESSION_RENAME_MIGRATION_NOTICE }
+    }
+    // The current/non-current route was decided at admission. A scope switch
+    // must never re-route an already opened editor to a different authority.
+    if (witness.current !== (this.deps.currentSessionId() === target.sessionId)) return { kind: 'stale' }
+    const selected = this.deps.selectedTitle
+    const currentRename = this.deps.currentRename
+    if (selected === undefined || currentRename === undefined) {
+      return { kind: 'unavailable', notice: SESSION_RENAME_UNAVAILABLE_NOTICE }
+    }
+    if (!witness.current && target.formatStatus === undefined) {
+      return { kind: 'unavailable', notice: SESSION_RENAME_MIGRATION_NOTICE }
+    }
+    // Re-check the live original gesture immediately before entering the one
+    // write admission. The backend repeats this check at its actual sink cut.
+    if (liveAdmission !== undefined && !liveAdmission()) return { kind: 'stale' }
+    this.inFlight.add(target.sessionId)
+    try {
+      const outcome = witness.current
+        ? await currentRename(witness, rawTitle, liveAdmission)
+        : await selected.renameNonCurrent({
+          sessionId: target.sessionId,
+          title: rawTitle,
+          ...(target.formatStatus === undefined ? {} : { formatStatus: target.formatStatus }),
+          ...(liveAdmission === undefined ? {} : { canDispatch: liveAdmission }),
+          ...(signal === undefined ? {} : { signal }),
+        }, witness.authority)
+      return this.settleRename(outcome)
+    } finally {
+      this.inFlight.delete(target.sessionId)
+    }
+  }
+
+  private settleRename(outcome: SelectedSessionTitleOutcome): SessionRenameActionOutcome {
+    if (outcome.cleanupIssue !== undefined) {
+      this.deps.diag.warn('selected session title cleanup issue', { error: outcome.cleanupIssue })
+    }
+    switch (outcome.kind) {
+      case 'committed':
+        return { kind: 'renamed', title: outcome.title, notice: SESSION_RENAMED_NOTICE }
+      case 'open-required':
+        return { kind: 'open-required', notice: outcome.message }
+      case 'stale':
+        return { kind: 'stale' }
+      case 'busy':
+        return { kind: 'busy', notice: SESSION_RENAME_BUSY_NOTICE }
+      case 'refused':
+        this.deps.diag.warn('selected session title refused', { code: outcome.code, error: outcome.message })
+        return { kind: 'refused', notice: `Not renamed · ${outcome.message}` }
+      case 'unavailable':
+        return { kind: 'unavailable', notice: `${SESSION_RENAME_UNAVAILABLE_NOTICE} — ${outcome.message}` }
+      case 'indeterminate':
+        this.deps.diag.warn('selected session title outcome unknown', { error: outcome.message })
+        return { kind: 'indeterminate', notice: SESSION_RENAME_UNKNOWN_NOTICE }
+      case 'committed-with-cleanup-issue':
+        return { kind: 'committed-with-cleanup-issue', title: outcome.title, notice: SESSION_RENAMED_CLEANUP_NOTICE }
+    }
   }
 
   private async pinVerb(

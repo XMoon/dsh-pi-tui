@@ -25,6 +25,7 @@ import type { SubagentPort } from '../subagent-port.ts'
 import type { SessionReader } from '../session-reader-port.ts'
 import type { PendingInputReader } from '../pending-input-reader-port.ts'
 import type { SessionWriter } from '../session-writer-port.ts'
+import type { SelectedSessionTitlePort } from '../selected-session-title-port.ts'
 import type { SessionLifecycle } from '../session-lifecycle-port.ts'
 import type { InteractionPort } from '../interaction-port.ts'
 import type { Catalog } from '../catalog-port.ts'
@@ -59,6 +60,8 @@ export interface RemoteBackendParts {
   readonly sessionReader: SessionReader
   readonly pendingInputReader: PendingInputReader
   readonly sessionWriter: SessionWriter
+  /** SB-4B: the narrow selected-Session title capability. */
+  readonly selectedSessionTitle?: SelectedSessionTitlePort
   readonly sessionLifecycle: SessionLifecycle
   readonly interaction: InteractionPort
   readonly catalog: Catalog

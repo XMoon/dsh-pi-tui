@@ -19,6 +19,8 @@ import {
   type SessionBrowserListState,
   type SessionBrowserPanelHandle,
   type SessionBrowserReadSnapshot,
+  type SessionBrowserRenameAdmission,
+  type SessionBrowserRenameTitle,
   type SessionBrowserResumeIntent,
   type SessionBrowserRow,
   type SessionBrowserSearchResult,
@@ -43,6 +45,12 @@ import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../
 import type { SessionScope } from '../session/scope.ts'
 import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
 import type { SessionBrowserViewOwner } from './session-browser-view-owner.ts'
+import {
+  SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE,
+  type SessionRenameActionOutcome,
+  type SessionRenameIntent,
+  type SessionRenameTarget,
+} from './session-archive-action.ts'
 
 const FIRST_PROJECTION_BATCH = 20
 const PROJECTION_BATCH_SIZE = 50
@@ -105,6 +113,9 @@ interface ActiveRead {
   refreshTimer: ReturnType<typeof setTimeout> | undefined
   /** Whether a roster refresh read is in flight (never two in parallel). */
   refreshing: boolean
+  /** ONE coalesced trailing authoritative read requested by a settled title
+   *  write while a refresh was in flight. */
+  postMutationRefreshPending: boolean
   projectionError: string | undefined
   query: string
   userQueryChanged: boolean
@@ -241,6 +252,20 @@ export interface SessionBrowserReadOwnerOptions {
   /** SB-4A: the SAME root action owner's pin/unpin verbs, forwarded verbatim. */
   readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
   readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<import('./session-archive-action.ts').SessionArchiveActionOutcome>
+  /** SB-4B: the ONE selected Rename owner. The read owner binds the original
+   *  panel/corpus/title witness before forwarding the SAME intent and
+   *  schedules the coalesced post-write refresh; it never dispatches. */
+  readonly onRenameSession?: (
+    intent: SessionRenameIntent,
+    rawTitle: string,
+    liveAdmission?: import('./session-archive-action.ts').SessionRenameLiveAdmission,
+    signal?: AbortSignal,
+  ) => Promise<SessionRenameActionOutcome>
+  /** The pre-editor backend admission. The read owner adds the accepted
+   *  title/roster/Search witness around its editable outcome. */
+  readonly onRenameAdmission?: (
+    target: SessionRenameTarget,
+  ) => import('./session-archive-action.ts').SessionRenameAdmissionOutcome
   /** SB-3: the ONE shared Client clipboard policy, forwarded verbatim. */
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
@@ -259,10 +284,22 @@ export interface SessionBrowserReadOwnerOptions {
   ) => void
 }
 
+interface RenameReadWitness {
+  readonly panel: ActiveRead
+  readonly target: SessionRenameTarget
+  readonly listRevision: number
+  readonly query: string
+  readonly formatStatus: SessionRenameTarget['formatStatus']
+  readonly archive: SessionBrowserRow['archive']
+}
+
 /** Build one read owner. It owns every list, projection and search generation for its panel. */
 export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOptions): SessionBrowserReadOwner {
   let active: ActiveRead | undefined
   let disposed = false
+  /** Original edit intents of this owner. Weak keys mean a closed editor and
+   *  its intent leave no retained authority; no token/epoch registry. */
+  const renameWitnesses = new WeakMap<SessionRenameIntent, RenameReadWitness>()
   /** The ONE physical selected-Session Inspector read of this owner. It is
    *  released only when the actual promise settles, so a retire/reopen never
    *  treats an aborted-but-pending read as free capacity. */
@@ -314,6 +351,42 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       answerEligibility: panel.answerEligibility,
       ...(panel.workspaceError === undefined ? {} : { error: panel.workspaceError }),
     }
+  }
+
+  const renameRowOf = (panel: ActiveRead, target: SessionRenameTarget): SessionBrowserRow | undefined => {
+    const search = panel.searchResults.find(result => result.row.id === target.sessionId)?.row
+    const roster = panel.rows.find(row => row.id === target.sessionId)
+    if (target.origin === 'search-results') return search
+    if (target.origin === 'list') return roster
+    return roster ?? search
+  }
+
+
+  /** The selected EXACT cut is the only edit-authority source. A list row,
+   *  cache, predecessor hint or Inspector display label is not enough: the one
+   *  existing Inspector source must have proved its own title cell for this
+   *  exact Session. */
+  const exactRenameTitleOf = (panel: ActiveRead, target: SessionRenameTarget): SessionBrowserRenameTitle | undefined => {
+    if (panel.inspectorId !== target.sessionId) return undefined
+    const snapshot = panel.inspectorSnapshot
+    if (snapshot === undefined || snapshot.sessionId !== target.sessionId || snapshot.state !== 'ready') return undefined
+    // A refreshing cut is an older exact value after a real source change; it
+    // is not current edit authority until the one trailing read commits.
+    if (snapshot.refreshing) return undefined
+    if (snapshot.data.titleKnown !== true) return undefined
+    return snapshot.data.title === undefined
+      ? { kind: 'empty' }
+      : { kind: 'known', value: snapshot.data.title }
+  }
+
+  /** The live origin of one admitted editor: the SAME panel/target row and the
+   *  same accepted title/format/archive. This is synchronous and is re-run at
+   *  every final dispatch cut; it is never a new target lookup. */
+  const renameReadLive = (panel: ActiveRead, witness: RenameReadWitness): boolean => {
+    if (witness.panel !== panel || !isActive(panel)) return false
+    const row = renameRowOf(panel, witness.target)
+    if (row === undefined || row.id !== witness.target.sessionId) return false
+    return row.formatStatus === witness.formatStatus && row.archive === witness.archive
   }
 
   const snapshotOf = (panel: ActiveRead): SessionBrowserReadSnapshot => ({
@@ -1089,6 +1162,24 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     }, options.autoRefreshMs)
   }
 
+  /** Request ONE authoritative read after a dispatched title write. If the
+   *  ordinary refresh is in flight, remember ONE trailing intent; the current
+   *  read's completion starts it (never a second parallel read). */
+  const requestPostMutationRefresh = (panel: ActiveRead): void => {
+    if (!isActive(panel)) return
+    if (panel.refreshing || panel.listState === 'loading') {
+      panel.postMutationRefreshPending = true
+      return
+    }
+    startRefresh(panel)
+  }
+
+  const flushPostMutationRefresh = (panel: ActiveRead): void => {
+    if (!isActive(panel) || !panel.postMutationRefreshPending) return
+    panel.postMutationRefreshPending = false
+    if (!panel.refreshing && panel.listState !== 'loading') startRefresh(panel)
+  }
+
   /** ONE explicit background roster refresh through the SAME reader/owner
    *  (the pull cadence and the explicit `refresh()` request). It never re-runs
    *  the direct match, never resolves a settlement, never rewrites the user's
@@ -1110,6 +1201,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           panel.refreshError = 'session persistence unavailable'
           publish(panel)
           scheduleRefresh(panel)
+          flushPostMutationRefresh(panel)
           return
         }
         const { changed, metadataChanged } = acceptRoster(panel, listed as readonly SessionBrowserRow[])
@@ -1129,6 +1221,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           startProjectionBatch(panel, 0, FIRST_PROJECTION_BATCH)
         }
         scheduleRefresh(panel)
+        flushPostMutationRefresh(panel)
       },
       onError: (error) => {
         panel.refreshing = false
@@ -1136,6 +1229,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         panel.refreshError = safeErrorMessage(error)
         publish(panel)
         scheduleRefresh(panel)
+        flushPostMutationRefresh(panel)
       },
     })
   }
@@ -1467,6 +1561,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         refreshError: undefined,
         refreshTimer: undefined,
         refreshing: false,
+        postMutationRefreshPending: false,
         projectionError: undefined,
         query: '',
         userQueryChanged: false,
@@ -1527,6 +1622,59 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(options.onConfirmArchiveStop === undefined ? {} : { onConfirmArchiveStop: options.onConfirmArchiveStop }),
           ...(options.onUnarchiveSession === undefined ? {} : { onUnarchiveSession: options.onUnarchiveSession }),
           ...(options.onPinSession === undefined ? {} : { onPinSession: options.onPinSession }),
+          ...(options.onRenameAdmission === undefined ? {} : {
+            onRenameAdmission: (target: SessionRenameTarget): SessionBrowserRenameAdmission => {
+              if (!isActive(panel)) return { kind: 'stale' }
+              const admission = options.onRenameAdmission!(target)
+              if (admission.kind !== 'editable') return admission
+              const row = renameRowOf(panel, target)
+              if (row === undefined) return { kind: 'stale' }
+              const title = exactRenameTitleOf(panel, target)
+              if (title === undefined) {
+                return { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE }
+              }
+              renameWitnesses.set(admission.intent, {
+                panel,
+                target,
+                listRevision: panel.listRevision,
+                query: panel.query,
+                formatStatus: row.formatStatus,
+                archive: row.archive,
+              })
+              return { kind: 'editable', intent: admission.intent, title }
+            },
+          }),
+          ...(options.onRenameSession === undefined ? {} : {
+            onRenameSession: async (
+              intent: SessionRenameIntent,
+              rawTitle: string,
+              liveSeat?: () => boolean,
+            ): Promise<SessionRenameActionOutcome> => {
+              const witness = renameWitnesses.get(intent)
+              if (witness === undefined || !isActive(panel)) return { kind: 'stale' }
+              // The immediate pre-await guard also proves the original roster/
+              // query generation. The LATER live predicate below deliberately
+              // follows the exact target row/title, not an unrelated coalesced
+              // title refresh that happened while the official ready was open.
+              if (panel.listRevision !== witness.listRevision || panel.query !== witness.query) return { kind: 'stale' }
+              if (!renameReadLive(panel, witness)) return { kind: 'stale' }
+              const liveAdmission = (): boolean =>
+                (liveSeat === undefined || liveSeat()) && renameReadLive(panel, witness)
+              if (!liveAdmission()) return { kind: 'stale' }
+              const outcome = await options.onRenameSession!(
+                intent,
+                rawTitle,
+                liveAdmission,
+                panel.controller.signal,
+              )
+              if (outcome.kind === 'renamed'
+                || outcome.kind === 'indeterminate'
+                || outcome.kind === 'committed-with-cleanup-issue') {
+                requestPostMutationRefresh(panel)
+              }
+              return outcome
+            },
+          }),
           ...(options.onUnpinSession === undefined ? {} : { onUnpinSession: options.onUnpinSession }),
           ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
           ...(options.sessionBrowserView === undefined
