@@ -150,7 +150,7 @@ export type ProcessHostScenario =
   | 'acp-scoped-mcp-b1'
   | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
 
-export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read' | 'backend-stale-event'
+export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'backend-stale-event'
 
 export type QualificationAcpControl =
   | {
@@ -195,7 +195,6 @@ export type ProcessReadAuthorityRequest =
       readonly interruption?: 'caller' | 'carrier'
     }
   | { readonly op: 'answer-continued'; readonly sessionId: string; readonly callId: string }
-  | { readonly op: 'settings-stale-cas'; readonly namespace: 'web' | 'web-deepseek-api' }
   | { readonly op: 'settings-negative-writes' }
   | {
       readonly op: 'history-search'
@@ -470,7 +469,6 @@ export interface SplitProcessClient {
   releaseHmrHold(): void
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
-  readonly presetRosterFailMarkerPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   /** Send SIGKILL only to the exact live business PID of a business-kill Client. */
   killBusiness(): Promise<{ pid: number; birth: string; signal: 'SIGKILL' }>
@@ -803,7 +801,7 @@ export interface StartProcessClientOptions {
   recoverFromHostId?: string
   attachRecoveredHostId?: string
   /** One fixed Client-extension fixture journey derived by the Supervisor. */
-  extensionFixture?: 'config-probe' | 'loader' | 'import-fault' | 'apply-fault'
+  extensionFixture?: 'config-probe' | 'loader'
   /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Pane. */
   herdr?: true
 }
@@ -1621,7 +1619,6 @@ class ProcessClient implements SplitProcessClient {
   readonly catalogLogPath: string | null
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
-  readonly presetRosterFailMarkerPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   readonly #scene: ProcessScene
   #closed = false
@@ -1644,9 +1641,6 @@ class ProcessClient implements SplitProcessClient {
     this.serializeBarrierPath = payload.serializeBarrierPath === null || payload.serializeBarrierPath === undefined
       ? null
       : String(payload.serializeBarrierPath)
-    this.presetRosterFailMarkerPath = payload.presetRosterFailMarkerPath === null || payload.presetRosterFailMarkerPath === undefined
-      ? null
-      : String(payload.presetRosterFailMarkerPath)
     this.terminalKind = (payload.terminal ?? 'normal') as ProcessClient['terminalKind']
   }
 

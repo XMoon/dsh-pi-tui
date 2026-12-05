@@ -297,7 +297,7 @@ const PROCESS_CLIENT_TERMINAL_MODES = new Set([
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
-const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'preset-roster-read', 'backend-stale-event'])
+const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'backend-stale-event'])
 const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
@@ -10518,8 +10518,7 @@ async function handleStartProcessClient(message) {
   const attachRecoveredHostId = message.attachRecoveredHostId
   const extensionFixture = message.extensionFixture
   if (extensionFixture !== undefined
-    && extensionFixture !== 'config-probe' && extensionFixture !== 'loader'
-    && extensionFixture !== 'import-fault' && extensionFixture !== 'apply-fault') {
+    && extensionFixture !== 'config-probe' && extensionFixture !== 'loader') {
     throw codedInputError('INPUT_EXTENSION_FIXTURE_KIND',
       `START_PROCESS_CLIENT: unknown extension fixture ${JSON.stringify(extensionFixture)}`)
   }
@@ -10714,9 +10713,6 @@ async function handleStartProcessClient(message) {
     if (settingsFault === 'model-default-ack-loss' && (host.scenario !== 'model-defaults' || message.sessionId !== undefined)) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT model-default-ack-loss requires a sessionless Client on the model-defaults Host')
     }
-    if (settingsFault === 'preset-roster-read' && (host.scenario !== undefined || message.sessionId !== undefined)) {
-      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT preset-roster-read requires a sessionless Client on an ordinary Host')
-    }
     if (settingsFault === 'backend-stale-event'
       && (host.daemonUiControl !== true || host.scenario !== undefined || message.sessionId !== undefined)) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT backend-stale-event requires a sessionless Client on the daemonUiControl ordinary Host')
@@ -10786,11 +10782,6 @@ async function handleStartProcessClient(message) {
   // A migrated `skills-catalog` Host's ordinary Clients get their OWN private
   // diagnostics sink: the `catalog applied` line is a same-Client sync fact.
   const catalogLogPath = host?.scenario === 'skills-catalog' ? join(clientDir, 'catalog.log') : undefined
-  const presetRosterFaultDir = settingsFault === 'preset-roster-read' ? join(scratch, 'preset-roster-fault') : undefined
-  if (presetRosterFaultDir !== undefined) {
-    mkdirSync(presetRosterFaultDir, { recursive: true, mode: 0o700 })
-  }
-  const presetRosterFailMarkerPath = presetRosterFaultDir === undefined ? undefined : join(presetRosterFaultDir, 'fail')
   const readAuthorityKind = readAuthorityProof
     ? (PROCESS_HISTORY_SCENARIOS.has(host?.scenario) ? 'history-search-proof' : 'read-authority-proof')
     : undefined
@@ -10817,7 +10808,7 @@ async function handleStartProcessClient(message) {
       { mode: 0o700, flag: 'wx' },
     )
   }
-  for (const barrier of [holdBarrier, startupBarrier, serializeBarrierPath, workspaceIntentPath, presetRosterFailMarkerPath]) {
+  for (const barrier of [holdBarrier, startupBarrier, serializeBarrierPath, workspaceIntentPath]) {
     if (barrier !== undefined && existsSync(barrier)) {
       throw new Error(`START_PROCESS_CLIENT: the Supervisor-allocated barrier already exists: ${barrier}`)
     }
@@ -10843,7 +10834,6 @@ async function handleStartProcessClient(message) {
     hmr,
     dropPromptAck,
     settingsFault,
-    presetRosterFailMarkerPath,
     terminalMode,
     startupStop,
     startupBarrier,
@@ -10972,7 +10962,6 @@ async function handleStartProcessClient(message) {
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
     ...(settingsFault === 'model-default-ack-loss' ? { SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK: '1' } : {}),
     ...(settingsFault === 'backend-stale-event' ? { SPLIT_PROCESS_CLIENT_SUPPRESS_SETTINGS_EVENT: '1' } : {}),
-    ...(presetRosterFaultDir === undefined ? {} : { SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER: presetRosterFaultDir }),
     ...(startupStop === 'domain' || startupStop === 'surface'
       ? { SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: `${startupStop}@${String(startupBarrier)}` }
       : {}),
@@ -10999,9 +10988,6 @@ async function handleStartProcessClient(message) {
           }),
         }
       : {}),
-    ...(extensionFixture === 'import-fault' || extensionFixture === 'apply-fault'
-      ? { R8_EXTENSION_CLIENT_FAULT: extensionFixture === 'import-fault' ? 'a-import' : 'a-apply' }
-      : {}),
     ...(clientCompletionBin === undefined
       ? {}
       : {
@@ -11014,7 +11000,6 @@ async function handleStartProcessClient(message) {
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
   if (settingsFault !== 'model-default-ack-loss') delete env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK
   if (settingsFault !== 'backend-stale-event') delete env.SPLIT_PROCESS_CLIENT_SUPPRESS_SETTINGS_EVENT
-  if (presetRosterFaultDir === undefined) delete env.SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER
   let opened
   try {
     if (handle.owner !== undefined) {
@@ -11307,7 +11292,6 @@ async function handleStartProcessClient(message) {
     hmr: handle.hmr ?? null,
     dropPromptAck: handle.dropPromptAck === true,
     settingsFault: handle.settingsFault ?? null,
-    presetRosterFailMarkerPath: handle.presetRosterFailMarkerPath ?? null,
     terminal: handle.terminalMode,
     startupStop: handle.startupStop ?? null,
     expectedFailure: handle.expectedFailure ?? null,
@@ -11481,7 +11465,6 @@ const READ_AUTHORITY_TERMINALS = {
   workspaces: ['workspaces-ended', 'workspaces-failed', 'failed'],
   'directory-browse': ['directory-browse', 'directory-browse-rejected', 'failed'],
   'answer-continued': ['continued-answer', 'failed'],
-  'settings-stale-cas': ['settings-stale-cas', 'failed'],
   'settings-negative-writes': ['settings-negative-writes', 'failed'],
 }
 const HISTORY_READ_AUTHORITY_TERMINALS = {
@@ -11658,7 +11641,6 @@ function handleProcessClientReadAuthority(message) {
     workspaces: ['op', 'window'],
     'directory-browse': ['op', 'target', 'interruption'],
     'answer-continued': ['op', 'sessionId', 'callId'],
-    'settings-stale-cas': ['op', 'namespace'],
     'settings-negative-writes': ['op'],
   }
   const unexpected = Object.keys(request).filter(key => !allowedFields[op].includes(key))
@@ -11725,11 +11707,6 @@ function handleProcessClientReadAuthority(message) {
       ...(browsePath === undefined ? {} : { path: browsePath }),
       ...(abort === undefined ? {} : { abort }),
     }
-  } else if (op === 'settings-stale-cas') {
-    if (request.namespace !== 'web' && request.namespace !== 'web-deepseek-api') {
-      throw new Error('INPUT_UNQUALIFIED: settings-stale-cas namespace must be web or web-deepseek-api')
-    }
-    payload = { op, namespace: request.namespace }
   } else if (op === 'settings-negative-writes') {
     payload = { op }
   } else {

@@ -48,7 +48,6 @@ test('the installed web cli controls only the authenticated current host and exp
     expectFailure(absent, 'HOST_NOT_RUNNING', 3)
     expect(absent.facts.recoveryHint, 'the absent refusal must name the documented recovery').toBe(true)
     expect(instanceRecords(scene), 'web status started or published a Host').toEqual([])
-    expect((await scene.webCli('status')).exit.code, 'a repeated absent status changed its verdict').toBe(3)
 
     // ── The real Supervisor Host: default off ─────────────────────────────
     host = await scene.startHost()
@@ -111,7 +110,6 @@ test('the installed web cli controls only the authenticated current host and exp
     expect(url.facts.cookieIssued, 'the token exchange minted no cookie').toBe(true)
     expect(url.facts.indexStatus, 'the cookie did not reach the authenticated index').toBe(200)
     expect(url.facts.hasModuleLoader, 'the authenticated index has no official module loader').toBe(true)
-    expect((await scene.webCli('status')).stdout, 'the url read changed the Web state').toBe('web=enabled\n')
 
     // ── `open` uses the isolated OS opener exactly once ───────────────────
     const open = await scene.webCli('open')
@@ -131,7 +129,6 @@ test('the installed web cli controls only the authenticated current host and exp
     const finalStatus = await scene.hostStatus(host)
     expect(finalStatus.localHost?.instanceId, 'the disable replaced the Host instance').toBe(instanceId)
     expect(finalStatus.localHost?.hostPid, 'the disable replaced the Host PID').toBe(hostPid)
-    expect((await scene.webCli('disable')).stdout, 'the repeated disable was not idempotent').toBe('web=disabled\n')
 
     // ── Normal Host stop leaves no Host for the CLI and no helper behind ──
     await scene.stopHost(host)

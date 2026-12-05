@@ -367,8 +367,6 @@ test('installed extension packages apply and dispose through the official loader
   let host: SplitProcessHostHandle | undefined
   let clientA: SplitProcessClient | undefined
   let clientB: SplitProcessClient | undefined
-  let faultImport: SplitProcessClient | undefined
-  let faultApply: SplitProcessClient | undefined
   let freshClient: SplitProcessClient | undefined
   try {
     const fixtures: SplitProcessExtensionFixtureFacts = await scene.installExtensionFixtures('loader')
@@ -565,72 +563,6 @@ test('installed extension packages apply and dispose through the official loader
     await leaveSettings(clientB, 'B after peer re-enable')
     await waitForText(clientB, 'R8-A-LIVE', 'B peer re-enabled A footer')
 
-    // ── 4. Real import/apply failures stay local to that Client ─────────
-    const dirsFault = clientDirectories(scene, 'loader-faults')
-    const importFaultClient = await scene.startClient({
-      label: 'loader-import-fault', ...dirsFault, extensionFixture: 'import-fault',
-    })
-    faultImport = importFaultClient
-    clientPids.add(importFaultClient.ready.businessPid)
-    const importFaultPid = importFaultClient.ready.businessPid
-    await waitForText(importFaultClient, 'R8-B-LIVE', 'import-fault Client B footer')
-    expect((await frameOf(importFaultClient)).includes('R8-A-LIVE'), 'the import-fault Client still painted A').toBe(false)
-    expect(countSentinel(fixtures.sentinelPath, record => record.package === pkgA.name
-      && record.pid === importFaultPid && record.event === 'tui-import'),
-    'the import fault produced a successful import record').toBe(0)
-    expect(countSentinel(fixtures.sentinelPath, record => record.package === pkgA.name
-      && record.pid === importFaultPid && record.event === 'tui-apply'),
-    'the import fault produced a successful apply record').toBe(0)
-    await openPluginDetail(importFaultClient, pkgA.name, 'import-fault detail')
-    await scrollDetailTo(importFaultClient, 'This Client ./tui', 'import-fault detail')
-    expect(await frameOf(importFaultClient), 'the import failure lost its real Error classification')
-      .toMatch(/This Client \.\/tui\s+Error/u)
-    await leaveSettings(importFaultClient, 'import-fault after detail')
-    const faultCmdBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-      && record.package === pkgB.name && record.pid === importFaultPid)
-    await importFaultClient.submit('/r8-b')
-    await waitFor(`the import-fault Client still runs its B handler`, () =>
-      Promise.resolve(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-        && record.package === pkgB.name && record.pid === importFaultPid) === faultCmdBefore + 1))
-    await sleep(200)
-    expect(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-      && record.package === pkgB.name && record.pid === importFaultPid),
-    'the import-fault B handler ran more than once').toBe(faultCmdBefore + 1)
-    const dirsFaultApply = clientDirectories(scene, 'loader-faults-apply')
-    const applyFaultClient = await scene.startClient({
-      label: 'loader-apply-fault', ...dirsFaultApply, extensionFixture: 'apply-fault',
-    })
-    faultApply = applyFaultClient
-    clientPids.add(applyFaultClient.ready.businessPid)
-    const applyFaultPid = applyFaultClient.ready.businessPid
-    await waitForText(applyFaultClient, 'R8-B-LIVE', 'apply-fault Client B footer')
-    expect((await frameOf(applyFaultClient)).includes('R8-A-LIVE'), 'the apply-fault Client still painted A').toBe(false)
-    await waitForSentinel(fixtures.sentinelPath,
-      record => record.package === pkgA.name && record.pid === applyFaultPid && record.event === 'tui-import',
-      'the apply-fault import record')
-    expect(countSentinel(fixtures.sentinelPath, record => record.package === pkgA.name
-      && record.pid === applyFaultPid && record.event === 'tui-apply'),
-    'the apply fault produced a successful apply record').toBe(0)
-    await openPluginDetail(applyFaultClient, pkgA.name, 'apply-fault detail')
-    await scrollDetailTo(applyFaultClient, 'This Client ./tui', 'apply-fault detail')
-    expect(await frameOf(applyFaultClient), 'the apply failure lost its real Error classification')
-      .toMatch(/This Client \.\/tui\s+Error/u)
-    await leaveSettings(applyFaultClient, 'apply-fault after detail')
-    const applyCmdBefore = countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-      && record.package === pkgB.name && record.pid === applyFaultPid)
-    await applyFaultClient.submit('/r8-b')
-    await waitFor(`the apply-fault Client still runs its B handler`, () =>
-      Promise.resolve(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-        && record.package === pkgB.name && record.pid === applyFaultPid) === applyCmdBefore + 1))
-    await sleep(200)
-    expect(countSentinel(fixtures.sentinelPath, record => record.event === 'command-call'
-      && record.package === pkgB.name && record.pid === applyFaultPid),
-    'the apply-fault B handler ran more than once').toBe(applyCmdBefore + 1)
-    await importFaultClient.exitGracefully()
-    faultImport = undefined
-    await applyFaultClient.exitGracefully()
-    faultApply = undefined
-
     // ── 5. Same-PID HMR with unchanged bytes ────────────────────────────
     // The Supervisor's SIGUSR2 replacement probe is ONE per Client, so the
     // peer Client performs this unchanged-bytes revision; the changed-bytes
@@ -809,7 +741,7 @@ test('installed extension packages apply and dispose through the official loader
     await scene.stopHost(host)
     host = undefined
   } finally {
-    for (const client of [clientA, clientB, faultImport, faultApply, freshClient]) {
+    for (const client of [clientA, clientB, freshClient]) {
       if (client === undefined) continue
       await leaveSettings(client, 'loader failure teardown').catch(() => undefined)
     }

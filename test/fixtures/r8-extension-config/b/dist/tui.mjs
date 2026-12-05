@@ -9,21 +9,18 @@
 import { appendFileSync } from 'node:fs'
 
 const sentinel = process.env.R8_EXTENSION_CONFIG_SENTINEL
-const fault = process.env.R8_EXTENSION_CLIENT_FAULT
 
 function record(event, extra = {}) {
   if (sentinel === undefined || sentinel === '') return
   appendFileSync(sentinel, `${JSON.stringify({ event, package: '@r8-pr1-fixture/b', pid: process.pid, ...extra })}\n`)
 }
 
-if (fault === 'b-import') throw new Error('r8-extension-client-b-import-fault')
 record('tui-import')
 
 export const name = 'r8-pr1-fixture-b-tui'
 export const inject = ['piTuiExtensions']
 
 export function apply(ctx, config) {
-  if (fault === 'b-apply') throw new Error('r8-extension-client-b-apply-fault')
   void config
   record('tui-apply', { config: JSON.stringify(config ?? null) })
   ctx.effect(() => () => record('tui-dispose'))

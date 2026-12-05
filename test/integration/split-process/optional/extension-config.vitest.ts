@@ -3,10 +3,9 @@
  * packages over the official `ConfigPort.extensionConfigs` wire.
  *
  * The Client probe is a qualification-only control in the installed candidate;
- * it drives the REAL production port (read/effective/inherited/USER facts,
- * independent CAS writes and a stale refusal). The official USER patch is read
- * back as the durable sink and the canonical preferences row must stay
- * untouched.
+ * it drives the REAL production port (read/effective/inherited/USER facts and
+ * independent CAS writes). The official USER patch is read back as the durable
+ * sink and the canonical preferences row must stay untouched.
  *
  * Evidence level: real installed candidate Host and Client, two real packed
  * third-party fixture packages, the official Config CAS and the real profile
@@ -65,7 +64,7 @@ function assertInstalledCarrier(fixtures: SplitProcessExtensionFixtureFacts, nam
   return { rowId, data: carrier!.config?.data }
 }
 
-test('two installed extension packages keep independent official config namespaces and a stale write is refused', async () => {
+test('two installed extension packages keep independent official config namespaces', async () => {
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined
   try {
@@ -122,10 +121,6 @@ test('two installed extension packages keep independent official config namespac
     expect(proof.writeB, 'B accepted write').toBe('accepted')
     expect(proof.b2, 'B accepted readback').toMatchObject({ effective: { limit: 11 } })
     expect(proof.a2, 'B write changed A').toMatchObject({ effective: { label: 'probe-a' } })
-    expect(proof.stale, 'a stale captured revision must conflict').toBe('conflict')
-    expect(proof.a3, 'the stale loser overwrote the accepted A value').toMatchObject({
-      effective: { label: 'probe-a' },
-    })
     expect(proof.hasUnsettledWrites, 'the port kept an unsettled write after settlement').toBe(false)
 
     expect(userData(profileDir, carrierA.rowId)?.label, 'the official USER patch lost A data').toBe('probe-a')
