@@ -804,12 +804,11 @@ export class DirectSessionLifecycle implements SessionLifecycle {
    *  read failure propagates as a pre-dispatch failure instead of continuing. */
   private async selectedForkPreflight(sourceSessionId: string): Promise<ForkResult | undefined> {
     if (this.selectedFork.liveSessionOf(sourceSessionId) !== undefined) return undefined
-    let stat: DirectSessionFormatStat
-    try {
-      stat = await this.selectedFork.formatStat(sourceSessionId)
-    } catch (error) {
-      return selectedForkUnavailable(`the source Session format could not be read: ${safeErrorMessage(error)}`)
-    }
+    // A real persistence read failure is a pre-dispatch FAILURE, not a
+    // capability absence: it propagates to the existing lifecycle failure
+    // observation instead of being hidden as a generic `unavailable`. Only the
+    // typed absent-capability result maps to unavailable.
+    const stat: DirectSessionFormatStat = await this.selectedFork.formatStat(sourceSessionId)
     if (stat.kind === 'unavailable') {
       return selectedForkUnavailable('the source Session format could not be read')
     }

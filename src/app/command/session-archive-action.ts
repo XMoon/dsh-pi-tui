@@ -339,6 +339,11 @@ export class SessionArchiveActionOwner {
       case 'published-with-error': {
         // The child is real: the id is always reported. The code separates the
         // existing workspace-attach partial from the selected-only title phase.
+        this.deps.diag.warn('selected fork published with error', {
+          sessionId: outcome.sessionId,
+          code: outcome.error.code,
+          error: outcome.error.message,
+        })
         const titlePhase = outcome.error.code !== 'session/workspace-attach-failed'
         return {
           kind: 'published-with-error',

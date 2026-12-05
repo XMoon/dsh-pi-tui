@@ -3383,3 +3383,15 @@ test('exit waits for a pending selected fork before it retires the current and p
   await retiring
   assert.deepEqual(parked, [directOwner], 'the settled child is still parked exactly once')
 })
+
+test('a selected fork pre-dispatch throw is not reclassified as an indeterminate Host outcome', async () => {
+  const h = harness()
+  const failure = new Error('persistence stat failed')
+  h.setForkHook(() => { throw failure })
+  await assert.rejects(
+    h.runtime.forkSelectedSession('session-source', () => true),
+    error => error === failure,
+    'the real pre-dispatch failure reaches the caller unchanged',
+  )
+  assert.equal(h.calls.fromHandle, 0, 'a failed pre-dispatch park path has no owner to map')
+})

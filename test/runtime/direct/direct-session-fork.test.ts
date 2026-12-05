@@ -955,3 +955,30 @@ test('an ordinary fork request never reads the selected preflight, taken corpus 
   assert.equal(takenCalls, 0)
   assert.equal(renameCalls, 0)
 })
+
+test('a selected fork propagates an actual cold format-stat failure before observation or create', async () => {
+  const failure = new Error('persistence stat failed')
+  let observes = 0
+  let creates = 0
+  const { lifecycle } = directLifecycle(observation(), {
+    services: {
+      sessionQuery: {
+        observeSession: async () => { observes += 1; return selectedSource() },
+      },
+    },
+    create: () => {
+      creates += 1
+      return { agent: { session: { id: 'session-unexpected' } }, dispose: async () => {} }
+    },
+    selectedFork: selectedForkDeps({
+      formatStat: async () => { throw failure },
+    }),
+  })
+  await assert.rejects(
+    lifecycle.fork({ sourceSessionId: 'session-source', selected: { canDispatch: () => true } }),
+    error => error === failure,
+    'the original persistence failure is not reclassified as a capability/unavailable',
+  )
+  assert.equal(observes, 0, 'a failed format read performs no observation')
+  assert.equal(creates, 0, 'a failed format read dispatches no child create')
+})

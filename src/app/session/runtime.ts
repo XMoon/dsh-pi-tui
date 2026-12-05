@@ -479,8 +479,9 @@ export interface SessionRuntime {
    *  selected lifecycle once, parks a published Direct child exactly once and
    *  never adopts, pins the source, clears drafts or touches navigation.
    *  `canDispatch` is the caller's exact view/seat/row admission and is
-   *  re-read at the real Host create/fork invocation. Known settlements never
-   *  throw. */
+   *  re-read at the real Host create/fork invocation. Known semantic
+   *  settlements are projected; a real pre-dispatch or internal failure
+   *  propagates through the existing lifecycle failure observation. */
   forkSelectedSession(
     sourceSessionId: string,
     canDispatch: () => boolean,
