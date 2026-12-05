@@ -237,6 +237,12 @@ export interface StartProcessHostOptions {
   shellCompletionLocality?: true
   holdTool?: true
   holdChild?: true
+  /** Opt-in only: one real official keyless Approval producer on approval-allow. */
+  keylessApproval?: true
+  /** Opt-in only: the official timed Question preset without a fixed deadline. */
+  officialKeyedQuestion?: true
+  /** Opt-in only: the real seeded child approval/history producer. */
+  interactionChildFork?: true
   questionEligibility?: true
   timedQuestion?: true
   cancelAgent?: true
@@ -2250,6 +2256,9 @@ class ProcessScene implements SplitProcessScene {
       ...(options.shellCompletionLocality === undefined ? {} : { shellCompletionLocality: options.shellCompletionLocality }),
       ...(options.holdTool === undefined ? {} : { holdTool: options.holdTool }),
       ...(options.holdChild === undefined ? {} : { holdChild: options.holdChild }),
+      ...(options.keylessApproval === undefined ? {} : { keylessApproval: options.keylessApproval }),
+      ...(options.officialKeyedQuestion === undefined ? {} : { officialKeyedQuestion: options.officialKeyedQuestion }),
+      ...(options.interactionChildFork === undefined ? {} : { interactionChildFork: options.interactionChildFork }),
       ...(options.questionEligibility === undefined ? {} : { questionEligibility: options.questionEligibility }),
       ...(options.timedQuestion === undefined ? {} : { timedQuestion: options.timedQuestion }),
       ...(options.cancelAgent === undefined ? {} : { cancelAgent: options.cancelAgent }),

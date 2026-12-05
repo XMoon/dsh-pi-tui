@@ -2624,6 +2624,43 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'child') {
+      // G2-1 permanent real producer: one seeded delegated child whose first
+      // own turn asks one official keyed Approval. The parent only creates the
+      // real fork; the child is held so the test can choose the exact policy.
+      if (phaseText.includes('interaction-child-seed')) {
+        yield* this.textAnswer(`interaction-child-seed-answer ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-fork') && !this.toolIssued.has(`interaction-child-fork:${sessionId}`)) {
+        this.toolIssued.add(`interaction-child-fork:${sessionId}`)
+        this.toolIssued.add(sessionId)
+        yield* this.toolCall('subagent_fork', `interaction-child-fork-${sessionId}`, {
+          description: 'G2-1 exact child approval',
+          prompt: `interaction-child-approval ${token}`,
+        })
+        return
+      }
+      if (phaseText.includes('interaction-child-fork') && afterTool === true) {
+        yield* this.textAnswer(`interaction-child-fork-complete ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-approval')) {
+        if (afterTool !== true) {
+          this.toolIssued.add(sessionId)
+          if (process.env.C1_HOLD_CHILD !== undefined && process.env.C1_HOLD_CHILD !== '') {
+            this.record('interaction-child-held', { sessionId, phaseText })
+            await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
+            this.record('interaction-child-released', { sessionId })
+          }
+          yield* this.toolCall('interaction_approval_probe', `interaction-child-approval-${sessionId}`, {
+            marker: `interaction-child:${sessionId}`,
+            withCallId: true,
+          })
+          return
+        }
+        yield* this.textAnswer(`interaction-child-approval-answer ${token}`)
+        return
+      }
       const resourceImage = /native-resource-child-image:([^:\s]+):end/u.exec(userText)
       if (userText.includes('c1-child-task')) {
         if (resourceImage !== null) {
@@ -2817,6 +2854,18 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'approval-allow' || this.scenario === 'approval-reject') {
+      if (process.env.C1_INTERACTION_KEYLESS_APPROVAL === '1'
+        && phaseText.includes('interaction-keyless-approval')
+        && !this.toolIssued.has(`interaction-keyless-approval:${sessionId}`)) {
+        this.toolIssued.add(`interaction-keyless-approval:${sessionId}`)
+        // Claim the scenario's single scripted tool step so the ordinary
+        // approval-allow bash branch cannot run in the same Turn.
+        this.toolIssued.add(sessionId)
+        yield* this.toolCall('interaction_approval_probe', `interaction-approval-${sessionId}`, {
+          marker: `interaction-keyless:${sessionId}`,
+        })
+        return
+      }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
         const marker = join(this.root, `${this.scenario}.marker`)
@@ -3414,6 +3463,14 @@ export async function apply(ctx) {
             feedbackText: event.type === 'feedback/record' && typeof event.data?.text === 'string' ? event.data.text : undefined,
           })),
         })
+        return
+      }
+      if (action.action === 'interaction-child-ask') {
+        if (agent === undefined) throw new Error('m4-c1-host-work: interaction-child-ask requires the exact live child Agent')
+        const approval = ctx.reflect.get('approval')
+        if (approval === undefined) throw new Error('m4-c1-host-work: interaction-child-ask requires the official approval service')
+        approval.setPolicy(agent, 'ask')
+        record('interaction-child-ask', { requestId: action.requestId, sessionId: action.sessionId, policy: 'ask' })
         return
       }
       if (agent === undefined) {
@@ -4988,6 +5045,49 @@ export async function apply(ctx) {
         return { kind: 'success', text: 'command completed after cancellation' }
       },
     }))
+  }
+
+  if ((scenario === 'approval-allow' && process.env.C1_INTERACTION_KEYLESS_APPROVAL === '1')
+    || (scenario === 'child' && process.env.C1_INTERACTION_CHILD === '1')) {
+    // G2-1 test-only real producer: one official Approval request. The keyless
+    // case omits the optional callId; the exact child case attaches the real
+    // tool-call id. The service owns policy/audit/waterfall.
+    ctx.effect(() => ctx.tools.register(defineTool({
+      name: 'interaction_approval_probe',
+      description: 'G2-1 harmless official approval producer.',
+      parameters: {
+        marker: { type: 'string', required: true, description: 'Opaque test marker.' },
+        withCallId: { type: 'boolean', description: 'Attach the real tool-call id.' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args, exec) {
+        const approval = ctx.reflect.get('approval')
+        if (approval === undefined) throw new Error('m4-c1-host-work: interaction approval probe requires the official approval service')
+        const withCallId = args?.withCallId === true
+        const outcome = await approval.request({
+          agent: exec.agent,
+          toolName: 'interaction_approval_probe',
+          reason: withCallId
+            ? 'G2-1 exact child approval with the real tool-call id.'
+            : 'G2-1 keyless approval without an optional callId.',
+          ...(withCallId ? { callId: exec.callId } : {}),
+          signal: exec.signal,
+        })
+        record('interaction-approval-outcome', {
+          sessionId: String(exec.agent.id),
+          toolCallId: String(exec.callId),
+          withCallId,
+          outcome,
+        })
+        if (outcome === 'allowed-once') {
+          writeFileSync(join(root, 'interaction-approval.marker'), 'approved\n', { mode: 0o600 })
+        }
+        return `interaction-approval-${outcome}`
+      },
+    })), 'interaction-approval-probe')
   }
 
   if (scenario === 'foreground-tool') {
