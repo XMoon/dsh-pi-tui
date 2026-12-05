@@ -9486,7 +9486,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
     process.env.HOME = scene.installation.base.env.HOME
     process.env.DSH_HOME = scene.installation.dshHome
     process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
-    await loadNativeEntryForTest(scene)
+    const nativeEntry = await loadNativeEntryForTest(scene)
 
     // One live keyless Question attributed to the first exact handle. Closing
     // that handle withdraws only its local attempt; the same invocation is
@@ -9495,6 +9495,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
       const host = await scene.startHost({ scenario: 'question' })
       const wireStart = wireResults.length
       let client: NativeClient | undefined
+      let qMux: NativeMuxControl | undefined
       globalThis.fetch = async (input, init) => {
         if (methodOf(init) === '$events/result' && typeof init?.body === 'string') {
           try {
@@ -9506,6 +9507,9 @@ test('preserves official interactions across session handle withdrawal', { timeo
         return await originalFetch(input, init)
       }
       try {
+        qMux = await installNativeMuxControl(nativeEntry, defined(host.ready.localHost.origin, 'keyless withdrawal Host origin'), {
+          observeEndpoints: ['$events'],
+        })
         const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
         const gates: Array<ReturnType<typeof Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>>> = []
         client = await attach(scene, host, { onQuestion: async request => {
@@ -9544,8 +9548,14 @@ test('preserves official interactions across session handle withdrawal', { timeo
         expect(result.data?.message?.isError).not.toBe(true)
         const keylessWire = wireResults.slice(wireStart)
         expect(keylessWire.filter(result => result.outcome === 'result')).toHaveLength(1)
-        expect(String(keylessWire[0]?.eventId ?? '')).not.toBe('')
-        expect(String(keylessWire[0]?.clientId ?? '')).not.toBe('')
+        const ready = defined(await waitFor('keyless withdrawal $events ready', () => qMux!.rows().find(row =>
+          row.value?.type === 'ready'), value => value !== undefined), 'keyless withdrawal $events ready')
+        const waterfall = defined(await waitFor('keyless withdrawal $events waterfall', () => qMux!.rows().find(row =>
+          row.value?.type === 'waterfall' && row.value.event === 'user-questions/request'), value => value !== undefined),
+        'keyless withdrawal $events waterfall')
+        expect(keylessWire[0]?.clientId, 'keyless result belongs to the ready client').toBe(ready.value.clientId)
+        expect(keylessWire[0]?.eventId, 'keyless result belongs to the official waterfall').toBe(waterfall.value.eventId)
+        expect(waterfall.value.agentId, 'the waterfall belongs to the exact Session').toBe(sessionId)
         expect(wireResults.filter(result => result.outcome === 'rejected'), 'the late withdrawn answer must not reject the invocation').toHaveLength(0)
         await waitFor('Question pending after successor answer', () => ok(client!.status(), 'Question final status').pendingInteractions,
           pending => pending === 0)
@@ -9554,6 +9564,7 @@ test('preserves official interactions across session handle withdrawal', { timeo
         client = undefined
         await scene.stopHost(host)
       } finally {
+        qMux?.dispose()
         await client?.close()
         await scene.stopHost(host).catch(() => undefined)
       }
@@ -9943,6 +9954,94 @@ test('preserves pending interactions across native root startup and replacement'
     await firstClient.close()
     firstClient = undefined
 
+    // Pending startup interruption: a real pending waterfall exists while the
+    // held session/list response blocks attach. Terminate the exact old control
+    // carrier; attach fails; an unclaimed fresh attach delegates the original
+    // request to the existing independent TUI peer.
+    {
+      const interruptionLabel = 'g2-pending-startup-interruption'
+      tui = await scene.startClient({ label: interruptionLabel, ...clientDirectories(scene, interruptionLabel) })
+      const interruptionSessionId = await openTuiSession(scene, tui, 'g2 startup-interruption')
+      await submitTuiPrompt(scene, tui, interruptionSessionId,
+        'interaction startup-interruption acp-question-blocking', 'g2 startup-interruption prompt')
+      const interruptionQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        event => event.kind === 'question-request' && event.sessionId === interruptionSessionId,
+        'g2 startup-interruption Host question-request')
+      const interruptionCallId = String(interruptionQuestion.callId)
+      await waitForTuiText(tui, '[1] Proceed', 'g2 startup-interruption Question painted')
+      const currentFetch = globalThis.fetch
+      const wireBeforeInterruption = wireResults.length
+      let interruptionListArrived = false
+      let releaseInterruptionList: (() => void) | undefined
+      const interruptionGate = new Promise<void>(resolve => { releaseInterruptionList = () => resolve() })
+      globalThis.fetch = async (input, init) => {
+        if (methodOf(init) === 'session/list') {
+          const response = await currentFetch(input, init)
+          interruptionListArrived = true
+          await interruptionGate
+          return response
+        }
+        return await currentFetch(input, init)
+      }
+      const interruptionAbort = new AbortController()
+      let pendingAttach: Promise<{ readonly kind: 'ok'; readonly value: NativeClient }
+        | { readonly kind: 'error'; readonly error: unknown }> | undefined
+      let fresh: NativeClient | undefined
+      let freshHandle: NativeSession | undefined
+      try {
+        const beforeSockets = new Set(mux!.opens().map(open => open.socket))
+        pendingAttach = attach(scene, host, { signal: interruptionAbort.signal }).then(
+          value => ({ kind: 'ok' as const, value }),
+          error => ({ kind: 'error' as const, error }),
+        )
+        await waitFor('interruption real session/list response held', () => interruptionListArrived, value => value === true, 20_000)
+        const oldControl = defined(await waitFor('interruption old control stream', () => mux!.opens().find(open =>
+          open.endpoint === '$events' && !beforeSockets.has(open.socket)), value => value !== undefined),
+        'interruption old control stream')
+        mux!.terminate(oldControl.socket)
+        interruptionAbort.abort(new Error('startup interruption'))
+        releaseInterruptionList?.()
+        const outcome = await settleWithin(defined(pendingAttach, 'interruption pending attach'),
+          'interruption attach failure', 30_000)
+        expect(outcome.kind, 'the interrupted startup attach must fail').toBe('error')
+        expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+          event.kind === 'question-settled' && event.sessionId === interruptionSessionId),
+        'the interrupted old attach must not settle the Host').toBe(false)
+        expect(wireResults.slice(wireBeforeInterruption).some(result =>
+          result.outcome === 'result' || result.outcome === 'rejected'),
+        'the interrupted old attach must not emit a fake result').toBe(false)
+
+        // Fresh attach deliberately has no callback: the official next() owner
+        // must delegate to the existing independent TUI peer.
+        fresh = await attach(scene, host)
+        freshHandle = ok(await fresh.openSession(interruptionSessionId), 'interruption fresh exact Session handle')
+        await tui.type('1')
+        await waitForTuiText(tui, 'Review your answer before submit', 'interruption answer review')
+        await tui.press('Enter')
+        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+          event => event.kind === 'question-settled' && event.sessionId === interruptionSessionId,
+          'interruption TUI Host settlement')
+        expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+        expect(ok(await fresh.status(), 'interruption fresh status').pendingInteractions).toBe(0)
+        await waitForTuiTextGone(tui, '[1] Proceed', 'interruption question modal closed')
+        await exitTuiForTest(tui, 'g2 startup-interruption peer')
+        tui = undefined
+      } finally {
+        releaseInterruptionList?.()
+        globalThis.fetch = currentFetch
+        try {
+          interruptionAbort.abort(new Error('startup interruption cleanup'))
+          if (pendingAttach !== undefined) {
+            const settled = await settleWithin(pendingAttach, 'interruption pending attach cleanup', 30_000)
+            if (settled.kind === 'ok') await settled.value.close()
+          }
+        } finally {
+          await freshHandle?.close()
+          await fresh?.close()
+        }
+      }
+    }
+
     // A new pending Question is created while the previous Native root is
     // gone. A fresh root must answer the same original invocation; no handle
     // from the old root may survive.
@@ -10043,6 +10142,10 @@ test('preserves pending interactions across native root startup and replacement'
         const thirdCallback = defined(await waitFor('peer-winner Native callback', () => thirdCallbacks.find(callback =>
           callback.callId === thirdCallId), value => value !== undefined), 'peer-winner Native callback')
         expect(thirdCallbacks).toHaveLength(1)
+        await thirdHandle.close()
+        thirdHandle = undefined
+        await waitFor('peer-winner no-successor pending one', () => ok(thirdClient.status(), 'peer-winner no-successor status').pendingInteractions,
+          pending => pending === 1)
         await tui.type('1')
         await waitForTuiText(tui, 'Review your answer before submit', 'peer-winner answer review')
         await tui.press('Enter')
