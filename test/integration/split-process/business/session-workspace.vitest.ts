@@ -1140,15 +1140,23 @@ test('an archived sibling stays archived and read-only after a real Host restart
       'restart B first-prompt title settled')
 
     await openWorkspace(clientA, 'A opens the Workspace to archive the sibling')
-    await focusSearchResult(clientA, sessionX, 'A selects the sibling')
+    const searchRowTitle = await focusSearchResult(clientA, sessionX, 'A selects the sibling')
     const archivedCut = durableEvents(scene, sessionX)
     await clientA.press('F3')
     await waitFrame(clientA, 'Session Actions', 'A Actions page')
     await clientA.press('Down')
     await clientA.press('Enter')
     await waitFrame(clientA, 'Session archived', 'the Host durably archived the sibling')
-    const hiddenAfterArchive = await clientA.text()
-    expect(hiddenAfterArchive, 'the archived row stayed painted under Hide').not.toContain('Archived ·')
+    // Hide must exclude the EXACT title-first target row, not merely its
+    // archived marker. The settled no-result line proves the post-archive
+    // search refresh landed, so a loading frame cannot pass this negative.
+    const hiddenAfterArchive = await waitFramePredicate(clientA, frame => {
+      const selected = frame.split('\n').find(line => line.startsWith('> '))
+      return frame.includes(`Search: ${sessionX}`)
+        && (frame.includes('No metadata matches') || frame.includes('No matching sessions'))
+        && (selected === undefined || !selected.includes(searchRowTitle))
+        && !frame.includes('Archived ·')
+    }, 'the archived target row is absent under Hide', 60_000)
     expect(hiddenAfterArchive, 'the archived row still offers Unarchive under Hide').not.toContain('Unarchive [Enter]')
 
     // Warm unarchive: the real Only view offers Unarchive (never Open), the
@@ -1222,6 +1230,8 @@ test('an archived sibling stays archived and read-only after a real Host restart
       'the fresh Client reads the restored membership', 60_000)
     const hidden = await clientC.text()
     expect(sessionRow(hidden, sessionX), 'the archived sibling is still hidden under Hide').toBeUndefined()
+    expect(titledSessionRow(hidden, 'restart B seed'),
+      'the archived target title row is visible under Hide').toBeUndefined()
     expect(hidden, 'the archived row is visible under Hide').not.toContain('Archived ·')
     await clientC.press('F4')
     await waitFrame(clientC, 'View Options', 'the fresh Client opens View')

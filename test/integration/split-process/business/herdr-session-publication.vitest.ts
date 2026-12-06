@@ -329,11 +329,15 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     expect((await client.waitForSurfaceStatus(LIVE_ON(sessionB), 'herdr publication current owner')).openSessionId)
       .toBe(sessionB)
 
-    // Normal exit: exactly one fresh ordered release and no Session afterwards.
-    const releasesBeforeExit = releaseCount(pane.invocations())
+    // Normal exit: the primary Pane still holds the ONLY release counted from
+    // the sibling-exit cut, then adds exactly one own release. Reusing the
+    // original cut prevents a delayed extra release from being folded into the
+    // baseline.
+    expect(releaseCount(pane.invocations()), 'the primary Pane took another release before its own exit')
+      .toBe(paneReleasesBeforePeerExit)
     await clearComposer(client, { label: 'herdr publication before exit' })
     await client.exitGracefully()
-    await pane.waitFor(invocations => releaseCount(invocations) === releasesBeforeExit + 1,
+    await pane.waitFor(invocations => releaseCount(invocations) === paneReleasesBeforePeerExit + 1,
       'herdr publication own exit release', 60_000)
     {
       const kinds = herdrCommandKinds(pane.invocations())
