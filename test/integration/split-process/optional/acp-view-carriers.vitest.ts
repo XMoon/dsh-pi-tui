@@ -668,8 +668,9 @@ test('the public stdio bridge serves shared Views, cancellation and an orderly r
     // ── Closing only A's View leaves the TUI writing the same Session. ───────
     expect(await view.request(acp.methods.agent.session.close, { sessionId: sessionA }),
       'the public View close is the standard empty object').toEqual({})
-    // ── The same public connection creates Session B in another Workspace,
-    //    and a real TUI mounts that exact id. ───────────────────────────────
+    // ── The same public connection creates Session B in another Workspace;
+    //    the real TUI mount of an ACP-created Session is owned by the raw
+    //    multi-View case in this file. ───────────────────────────────────────
     const workspaceB = makeProjectRoot(join(scene.workDir, 'stdio-workspace-b'))
     const createdB = await view.request(acp.methods.agent.session.new, { cwd: workspaceB, mcpServers: [] })
     const sessionB = String(createdB.sessionId)

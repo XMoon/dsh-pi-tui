@@ -2540,7 +2540,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(deliveredDeltaSeqs.length,
           'the released real journal must reach the observer as observed append deltas').toBeGreaterThan(0)
         expect(new Set(deliveredDeltaSeqs).size).toBe(deliveredDeltaSeqs.length)
-        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const durableHeldUser = defined(durableEvents(scene, sessionId).find(event =>
           event.type === 'user/message' && (event as { readonly seq?: unknown }).seq === heldUserSeq),
         'held prompt durable user identity')
@@ -2550,6 +2549,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(cancelledEnd.data?.reason?.kind, 'the status-only cancel reached the real user-aborted terminal')
           .toBe('aborted')
         await waitForTurnEnd(scene, sessionId, cancelledTurn, 'observed cancelled turn')
+        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const durableSeqsAfterRelease = durableEvents(scene, sessionId)
           .filter(event => typeof event.seq === 'number').map(seqOf)
         for (const seq of deliveredDeltaSeqs) {
