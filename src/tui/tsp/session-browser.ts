@@ -113,6 +113,11 @@ interface ActionsPage {
    *  (the crossed Folder + the official anchor). A gesture commits the painted
    *  decision; the shared dispatch cut re-proves it. */
   moveDecisions: Partial<Record<WorkspaceMoveDirection, { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string }>>
+  /** The follow-only wait of the ONE Move this page owns (its official write
+   *  is ACKed, its accepted order has not landed). It lives and dies with THIS
+   *  page: retiring the page ends the wait, so a new page never inherits it and
+   *  an old follow never touches a new page. */
+  follow: { readonly abandon: () => void } | undefined
 }
 
 interface ViewPage {
@@ -211,13 +216,9 @@ interface SessionBrowserPanel {
   confirmPage: ConfirmPage | undefined
   /** SB-5: the official Move write is ACKed but its follow has not landed. The
    *  menu is not busy (Back/Close is legal); a second Move waits until the real
-   *  observation presents the order. `abandonFolderFollow` ends that wait when
-   *  the page retires, without touching the settled write. */
   /** SB-5: the Remove-registration confirmation; never concurrent with the
    *  Session stop-and-archive page. */
   folderConfirmPage: FolderConfirmPage | undefined
-  folderFollowPending: boolean
-  abandonFolderFollow: (() => void) | undefined
   readonly expandedWorkspaces: Map<string, boolean>
   readonly historyLimits: Map<string, number>}
 
@@ -668,6 +669,19 @@ function folderMoveOffered(panel: SessionBrowserPanel, target: SessionMenuTarget
     && panel.request.workspaceMoveAnchor?.({ workspaceId: target.folderWorkspaceId, viewRevision: target.viewRevision }, direction) !== undefined
 }
 
+function sameDecisions(a: ActionsPage['moveDecisions'], b: ActionsPage['moveDecisions']): boolean {
+  return (['up', 'down'] as const).every((direction) => {
+    const left = a[direction]
+    const right = b[direction]
+    return left === right || (left !== undefined && right !== undefined
+      && left.beforeWorkspaceId === right.beforeWorkspaceId && left.crossesWorkspaceId === right.crossesWorkspaceId)
+  })
+}
+
+function sameItems(a: readonly ActionMenuItem[], b: readonly ActionMenuItem[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index])
+}
+
 /** The painted Move decisions of one Folder page: read from the SAME accepted
  *  order the items were derived from, at the moment the page is derived. */
 function captureMoveDecisions(panel: SessionBrowserPanel, target: SessionMenuTarget): ActionsPage['moveDecisions'] {
@@ -952,6 +966,15 @@ function stalePinPage(panel: SessionBrowserPanel, page: ActionsPage): boolean {
   return pinFactOf(panel, row) !== page.target.pin || (row.archive ?? 'current') !== page.target.archive
 }
 
+/** Retire the open Actions page. The follow-only wait it may own ends with it
+ *  (the dispatched official write keeps its result). EVERY path that clears an
+ *  Actions page goes through here, including the automatic retirement in
+ *  `normalize`: a retired page can never leave its wait behind for a new page. */
+function retireActionsPage(panel: SessionBrowserPanel): void {
+  panel.actionsPage?.follow?.abandon()
+  panel.actionsPage = undefined
+}
+
 function normalize(panel: SessionBrowserPanel): void {
   // SB-5: a Folder page is a snapshot of the accepted root revision; a newer
   // accepted view (or a lost proof) retires it to Browse. A pending request
@@ -959,7 +982,7 @@ function normalize(panel: SessionBrowserPanel): void {
   const folderPage = panel.actionsPage
   if (panel.page === 'actions' && folderPage !== undefined && folderPage.target.folderWorkspaceId !== undefined
     && !folderPage.busy && !folderMenuViewCurrent(panel, folderPage)) {
-    panel.actionsPage = undefined
+    retireActionsPage(panel)
     panel.viewPage = undefined
     panel.folderConfirmPage = undefined
     panel.page = 'browse'
@@ -972,7 +995,7 @@ function normalize(panel: SessionBrowserPanel): void {
     // is retired only when its Folder really left the accepted corpus.
     if (!folderConfirmPageBusy(panel) && !folderTargetVisible(panel, panel.folderConfirmPage.workspaceId)) {
       panel.folderConfirmPage = undefined
-      panel.actionsPage = undefined
+      retireActionsPage(panel)
       panel.page = 'browse'
       panel.zone = 'list'
       panel.footerFocus = 'close'
@@ -985,7 +1008,7 @@ function normalize(panel: SessionBrowserPanel): void {
   // page until settlement.
   const actions = panel.actionsPage
   if (panel.page === 'actions' && actions !== undefined && stalePinPage(panel, actions)) {
-    panel.actionsPage = undefined
+    retireActionsPage(panel)
     panel.viewPage = undefined
     panel.confirmPage = undefined
     panel.page = 'browse'
@@ -1008,7 +1031,7 @@ function normalize(panel: SessionBrowserPanel): void {
     // (no Stop can be repainted/committed without its exact parent); it never
     // auto-retargets another row whose Details/actions were not captured. An
     // already-dispatched operation keeps its own settlement.
-    panel.actionsPage = undefined
+    retireActionsPage(panel)
     panel.viewPage = undefined
     if (panel.page === 'actions') {
       panel.page = 'browse'
@@ -1035,7 +1058,7 @@ function normalize(panel: SessionBrowserPanel): void {
           || revision === target.viewRevision)
     if (!survives) {
       panel.page = 'browse'
-      panel.actionsPage = undefined
+      retireActionsPage(panel)
       panel.viewPage = undefined
       panel.confirmPage = undefined
       panel.folderConfirmPage = undefined
@@ -1465,15 +1488,14 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
       ? 'No Session target'
       : `${sanitizeTerminalText(folder.title)} · ${sanitizeTerminalText(folder.path)}`
     : `${sanitizeTerminalText(target.title ?? shortSessionId(target.sessionId))} · ${sanitizeTerminalText(target.sessionId)}`
-  // The raw Host order line names the registry position; the promotion note is
-  // added only when the painted Current/Next position really differs.
-  const orderAnchor = folder === undefined ? undefined : (
-    panel.request.workspaceMoveAnchor?.(folderTargetOf(target), 'up')
-    ?? panel.request.workspaceMoveAnchor?.(folderTargetOf(target), 'down')
-  )
-  const orderLine = orderAnchor === undefined
+  // The raw Host order line names the registry position from the SAME accepted
+  // order the page's decisions were derived from; it exists for an edge Folder
+  // and for a single registration (1 / 1). The promotion note is added only
+  // when the painted Current/Next position really differs.
+  const position = folder === undefined ? undefined : panel.request.workspaceOrderPosition?.(folderTargetOf(target))
+  const orderLine = position === undefined
     ? undefined
-    : `Host order: ${orderAnchor.hostPosition} / ${orderAnchor.hostCount}${target.folderPromoted === true && orderAnchor.hostPosition !== 1 ? ' · Current/Next shown first' : ''}`
+    : `Host order: ${position.hostPosition} / ${position.hostCount}${target.folderPromoted === true && position.hostPosition !== 1 ? ' · Current/Next shown first' : ''}`
   const rows: PickerItem[] = page.items.map((item) => {
     const detail = item === 'copy'
       ? sanitizeTerminalText(target.sessionId ?? '')
@@ -1839,8 +1861,6 @@ export class TspSessionBrowser {
       viewPage: undefined,
       confirmPage: undefined,
       folderConfirmPage: undefined,
-      folderFollowPending: false,
-      abandonFolderFollow: undefined,
       query: '',
       cursor: 0,
       queryEdited: false,
@@ -1876,6 +1896,19 @@ export class TspSessionBrowser {
         }
         panel.snapshot = snapshot
         normalize(panel)
+        // An EXTERNAL accepted order re-projects the open Folder menu from the
+        // SAME order its position line reads, so the painted verbs and the
+        // decisions a new gesture commits are one fact. A page still waiting
+        // for its own Move's follow keeps the menu the user chose: the arriving
+        // snapshot may be unrelated, and it must neither fake that settlement
+        // nor offer a next Move against an order that has not landed.
+        const open = panel.actionsPage
+        if (panel.page === 'actions' && open !== undefined && open.target.folderWorkspaceId !== undefined
+          && !open.busy && open.follow === undefined) {
+          const decisions = captureMoveDecisions(panel, open.target)
+          const items = actionMenuItems(panel, open.target)
+          if (!sameDecisions(decisions, open.moveDecisions) || !sameItems(items, open.items)) this.refreshFolderMenu(panel)
+        }
         this.change(panel)
       },
       close: () => this.close(panel, false),
@@ -1890,8 +1923,7 @@ export class TspSessionBrowser {
     panel.selected = undefined
     // A follow-only Move wait belongs to this panel: releasing it ends the
     // wait (the dispatched official write stays as ACKed).
-    this.abandonFolderFollow(panel)
-    panel.actionsPage = undefined
+    retireActionsPage(panel)
     panel.viewPage = undefined
     panel.confirmPage = undefined
     if (this.panel === panel) {
@@ -1976,7 +2008,7 @@ export class TspSessionBrowser {
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) return
-    panel.actionsPage = { target, items, index: 0, busy: false, pending: undefined, moveDecisions: captureMoveDecisions(panel, target) }
+    panel.actionsPage = { target, items, index: 0, busy: false, pending: undefined, moveDecisions: captureMoveDecisions(panel, target), follow: undefined }
     panel.page = 'actions'
     panel.pageVisit += 1
     panel.zone = 'list'
@@ -2002,9 +2034,8 @@ export class TspSessionBrowser {
     // follow-only wait (the Move ACK already proved the write) is not a
     // mutation: leaving simply ends the wait.
     if (panel.actionsPage?.busy === true) return
-    this.abandonFolderFollow(panel)
     panel.page = 'browse'
-    panel.actionsPage = undefined
+    retireActionsPage(panel)
     panel.viewPage = undefined
     panel.confirmPage = undefined
     panel.folderConfirmPage = undefined
@@ -2015,10 +2046,13 @@ export class TspSessionBrowser {
 
   /** End a pending follow-only wait when its Folder page retires. The
    *  dispatched official write stays exactly as ACKed. */
-  private abandonFolderFollow(panel: SessionBrowserPanel): void {
-    panel.abandonFolderFollow?.()
-    panel.abandonFolderFollow = undefined
-    panel.folderFollowPending = false
+  /** Retire the open Actions page. The follow-only wait it may own ends with
+   *  it (the dispatched official write keeps its result). EVERY path that
+   *  clears a Folder page goes through here, including the automatic retirement
+   *  in `normalize`. */
+  private retireActionsPage(panel: SessionBrowserPanel): void {
+    panel.actionsPage?.follow?.abandon()
+    retireActionsPage(panel)
   }
 
   /** Open the same-layer raw title editor for the exact Actions target. */
@@ -2067,7 +2101,7 @@ export class TspSessionBrowser {
       panel.footerFocus = 'back'
     } else {
       panel.page = 'browse'
-      panel.actionsPage = undefined
+      retireActionsPage(panel)
       panel.viewPage = undefined
       panel.confirmPage = undefined
       panel.folderConfirmPage = undefined
@@ -2257,9 +2291,8 @@ export class TspSessionBrowser {
   /** Finish an Actions-page operation: return to Browse and report the ONE
    *  operation result. The page state is committed BEFORE any notice sink. */
   private finishMenuPage(panel: SessionBrowserPanel, notice: string | undefined, kind: 'info' | 'error' = 'info'): void {
-    this.abandonFolderFollow(panel)
     panel.page = 'browse'
-    panel.actionsPage = undefined
+    retireActionsPage(panel)
     panel.viewPage = undefined
     panel.confirmPage = undefined
     panel.folderConfirmPage = undefined
@@ -2635,7 +2668,7 @@ export class TspSessionBrowser {
   private runFolderMove(panel: SessionBrowserPanel, page: ActionsPage, direction: WorkspaceMoveDirection): void {
     const target = page.target
     const run = panel.request.onMoveWorkspace
-    if (page.busy || panel.folderFollowPending || target.folderWorkspaceId === undefined || run === undefined) return
+    if (page.busy || page.follow !== undefined || target.folderWorkspaceId === undefined || run === undefined) return
     if (!folderMoveOffered(panel, target, direction)) return
     const expectedAnchor = page.moveDecisions[direction]
     if (expectedAnchor === undefined) return
@@ -2693,12 +2726,10 @@ export class TspSessionBrowser {
       // re-derived only when its real follow lands.
       page.busy = false
       page.pending = undefined
-      panel.folderFollowPending = true
-      panel.abandonFolderFollow = outcome.abandon
+      page.follow = { abandon: outcome.abandon ?? (() => {}) }
       outcome.followed.then(() => {
         if (this.current() !== panel || panel.actionsPage !== page) return
-        panel.folderFollowPending = false
-        panel.abandonFolderFollow = undefined
+        page.follow = undefined
         this.refreshFolderMenu(panel)
       })
       this.notify(folderOutcomeNotice(outcome, 'Move'), 'info')
@@ -2728,14 +2759,14 @@ export class TspSessionBrowser {
     const folder = workspace?.facts.find(fact => fact.workspaceId === workspaceId)
     if (workspace === undefined || !workspace.baselineProven || folder === undefined
       || !folderTargetVisible(panel, workspaceId)) {
-      this.abandonFolderFollow(panel)
+      if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
       this.finishMenuPage(panel, 'Workspace moved')
       return
     }
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) {
-      this.abandonFolderFollow(panel)
+      if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
       this.finishMenuPage(panel, 'Workspace moved')
       return
     }

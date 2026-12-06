@@ -455,6 +455,19 @@ export class SessionArchiveActionOwner {
     return this.workspaceActionsAvailable && this.deps.workspaceNextIntent !== undefined
   }
 
+  /** The raw Host position of a registered Folder in the CURRENT accepted
+   *  order (1-based). Unlike the move anchor it exists for an edge Folder and
+   *  for a single registration (1 / 1), and it is undefined only when the view
+   *  is not ready or the Folder is not registered. */
+  workspaceOrderPosition(target: WorkspaceFolderTarget): { readonly hostPosition: number; readonly hostCount: number } | undefined {
+    const view = this.deps.observation.snapshot()
+    if (view.state !== 'ready') return undefined
+    const order = view.items.map(item => item.workspaceId)
+    const index = order.indexOf(target.workspaceId)
+    if (index < 0) return undefined
+    return { hostPosition: index + 1, hostCount: order.length }
+  }
+
   /** The ONE raw-order anchor of a Folder move. `up` lands the Folder before
    *  its predecessor; `down` lands it before the Folder AFTER its successor
    *  (before the successor itself would be its original position), and at the

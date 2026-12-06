@@ -401,6 +401,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
               target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
               direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
             ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
+            workspaceOrderPosition: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            ) => runner.sessionArchiveAction!.workspaceOrderPosition(target),
           }),
           ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
             onRemoveWorkspace: (
@@ -549,6 +552,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
             direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
           ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
+          workspaceOrderPosition: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+          ) => runner.sessionArchiveAction!.workspaceOrderPosition(target),
         }),
         ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
           onRemoveWorkspace: (

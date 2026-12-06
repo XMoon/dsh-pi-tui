@@ -2248,6 +2248,7 @@ export interface SessionWorkspaceOpenOptions {
   readonly onMoveWorkspace?: SessionWorkspacePanelHost['onMoveWorkspace']
   readonly onRemoveWorkspace?: SessionWorkspacePanelHost['onRemoveWorkspace']
   readonly workspaceMoveAnchor?: SessionWorkspacePanelHost['workspaceMoveAnchor']
+  readonly workspaceOrderPosition?: SessionWorkspacePanelHost['workspaceOrderPosition']
   /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
   readonly onSetArchiveFilter?: SessionWorkspacePanelHost['onSetArchiveFilter']
   /** The physical lease's ONE close notification (user Esc, blocking-owner
@@ -29613,6 +29614,7 @@ export class TuiApp {
         },
       }),
       ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
+      ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
       ...(options.onSetArchiveFilter === undefined ? {} : {
         onSetArchiveFilter: (filter) => {
           if (this.disposed || this.workspaceLease !== record) return

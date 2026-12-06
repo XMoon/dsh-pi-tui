@@ -299,6 +299,7 @@ export interface SessionBrowserReadOwnerOptions {
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
   ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
+  readonly workspaceOrderPosition?: (target: WorkspaceFolderTarget) => { readonly hostPosition: number; readonly hostCount: number } | undefined
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
    *  fullscreen Workspace does not paint a stale Session list. TSP leaves it
    *  undefined and keeps its historical single read. */
@@ -1766,6 +1767,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
             },
           }),
           ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
+          ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
           ...(options.sessionBrowserView === undefined
             ? {}
             : { onSetArchiveFilter: (filter: SessionBrowserArchiveFilter) => options.sessionBrowserView!.setFilter(filter) }),

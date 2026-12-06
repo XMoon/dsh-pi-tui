@@ -251,7 +251,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
     | 'onPinSession' | 'onUnpinSession' | 'onRenameSession' | 'onRenameAdmission'
     | 'onForkSession' | 'archiveCurrentSupported'
-    | 'onRenameWorkspace' | 'onMoveWorkspace' | 'onRemoveWorkspace' | 'workspaceMoveAnchor'
+    | 'onRenameWorkspace' | 'onMoveWorkspace' | 'onRemoveWorkspace' | 'workspaceMoveAnchor' | 'workspaceOrderPosition'
   > = {},
   currentSessionId: string | null = 'session-current',
   nextCreateWorkspaceId?: string,
@@ -1909,7 +1909,7 @@ test('a pane without input+field offers no Folder Rename verb either, while Move
     onRenameWorkspace: async (target, rawTitle) => { folderRenames.push(`${target.workspaceId}:${rawTitle}`); return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' } },
     onMoveWorkspace: async () => ({ kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }),
     onRemoveWorkspace: async (target) => ({ kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }),
-    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(['ws-folder-a', 'ws-folder-b', 'ws-folder-c'])(target, direction),
+    ...folderProbes(['ws-folder-a', 'ws-folder-b', 'ws-folder-c']),
   })
   const { pane } = m
   await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
@@ -4003,8 +4003,17 @@ test('a TSP Fork rejection after its page is retired does not notify the success
 
 /** The shared owner's raw-order anchor rule, reproduced ONLY as this harness's
  *  `workspaceMoveAnchor` probe over the case's live order. */
+/** Both raw-order probes of the real owner, derived from ONE order. */
+function folderProbes(order: readonly string[]) {
+  const anchor = folderAnchorProbe(order)
+  return {
+    workspaceMoveAnchor: anchor,
+    workspaceOrderPosition: (target: { readonly workspaceId: string }) => anchor.position(target),
+  }
+}
+
 function folderAnchorProbe(order: readonly string[]) {
-  return (target: { readonly workspaceId: string }, direction: 'up' | 'down') => {
+  const probe = (target: { readonly workspaceId: string }, direction: 'up' | 'down') => {
     const index = order.indexOf(target.workspaceId)
     if (index < 0) return undefined
     if (direction === 'up') {
@@ -4014,6 +4023,11 @@ function folderAnchorProbe(order: readonly string[]) {
     if (index === order.length - 1) return undefined
     return { beforeWorkspaceId: order[index + 2], crossesWorkspaceId: order[index + 1]!, hostPosition: index + 1, hostCount: order.length }
   }
+  probe.position = (target: { readonly workspaceId: string }) => {
+    const index = order.indexOf(target.workspaceId)
+    return index < 0 ? undefined : { hostPosition: index + 1, hostCount: order.length }
+  }
+  return probe
 }
 
 const confirmRemoveNode = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
@@ -4047,6 +4061,8 @@ test('a Folder owns a native Actions page: select only highlights, activate neve
       return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle.trim(), notice: 'Workspace renamed' }
     },
     workspaceMoveAnchor: () => undefined,
+    // A single registration states its real 1 / 1 position with no Move.
+    workspaceOrderPosition: () => ({ hostPosition: 1, hostCount: 1 }),
   })
   const { pane } = m
   await waitUntil('the Archive Folder is listed', () => items(pane).some((item) => item.id === ARCHIVE_FOLDER))
@@ -4139,6 +4155,7 @@ test('a Folder Move keeps the SAME menu and re-derives the legal directions from
       return { kind: 'moved', workspaceIds: [...order], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
     },
     workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(order).position(target),
   })
   const { pane } = m
   await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
@@ -4231,6 +4248,7 @@ test('a Folder Move whose ACK lands before its follow: a second Move waits, the 
       }
     },
     workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(order).position(target),
   })
   const { pane } = m
   await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
@@ -4263,11 +4281,86 @@ test('a Folder Move whose ACK lands before its follow: a second Move waits, the 
   await chooseMenuItem(pane, 'Move down [D]')
   await waitUntil('the next Move reached the shared owner', () => moves.length === 2)
   assert.deepEqual(moves[1], 'ws-folder-b:down', 'the second Move dispatched on the same page after the follow')
-  // Back is legal during the second follow-only wait and ends it without
-  // touching the ACKed write; the late follow never revives the retired page.
+  // The second wait is still pending when the proof is LOST: the automatic
+  // retirement (normalize) must end that wait together with its page, so the
+  // owner's observer is released and the recovered Browser starts clean.
+  source.push({ type: 'invalidated', reason: 'reconnecting' })
+  await waitUntil('the lost proof retires the Folder page to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.equal(abandoned, 1, 'the automatic retirement released the pending follow-only wait')
+  // The root recovers with the REAL order; the SAME Browser opens a fresh
+  // Actions page and its explicit Move is legitimate (no stale pending wait).
+  published = [...order]
+  // (The Folder facts source forwards every non-baseline frame; a complete
+  // `replace` carries the recovered membership the same way.)
+  source.push({ type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [
+    { workspaceId: 'ws-folder-b', path: '/srv/b', title: 'Beta', sessionIds: [] },
+    { workspaceId: 'ws-folder-a', path: '/srv/a', title: 'Alpha', sessionIds: [] },
+    { workspaceId: 'ws-folder-c', path: '/srv/c', title: 'Gamma', sessionIds: [] },
+  ] })
+  await waitUntil('the recovered Browse lists the Folders again', () =>
+    items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the Folder is selected again', () => props(pane).selected === 'workspace:ws-folder-b')
+  // A settled frame is required so the footer's Actions entry addresses the
+  // page the user really sees (the revision-tokened footer contract).
+  let last = -1
+  let stable = 0
+  await waitUntil('the recovered frames settle', () => { stable = pane.frameCount() === last ? stable + 1 : 0; last = pane.frameCount(); return stable >= 2 })
+  await openActions(pane)
+  await waitUntil('the fresh page states the real recovered position', () =>
+    String(props(pane).title) === 'Folder Actions' && String(props(pane).subtitle).includes('Host order: 1 / 3'))
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the Move on the FRESH page reached the shared owner', () => moves.length === 3)
+  assert.deepEqual(moves[2], 'ws-folder-b:down', 'the fresh page is not blocked by the retired page\'s wait')
+  // Back is legal during this follow-only wait and ends it without touching the
+  // ACKed write; the late follow never revives the retired page.
   sendPickerAction(pane, 'back', BROWSER)
   await waitUntil('Back returns to Browse', () => String(props(pane).title) === 'Sessions')
-  assert.equal(abandoned, 1, 'leaving the page ended exactly the pending follow-only wait')
+  assert.equal(abandoned, 2, 'leaving the fresh page ended exactly its own pending wait')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an external accepted order re-projects the open Folder Actions page: the real position, the legal verbs and the fresh gesture\'s decision', async (t) => {
+  const moves: string[] = []
+  // The Host order and the order the root PUBLISHED differ until a frame lands.
+  let order: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  let published: readonly string[] = [...order]
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onMoveWorkspace: async (target, direction) => {
+      const before = target.expectedAnchor?.beforeWorkspaceId ?? 'end'
+      const crosses = target.expectedAnchor?.crossesWorkspaceId ?? '?'
+      moves.push(`${target.workspaceId}:${direction}:before=${before}:crosses=${crosses}`)
+      // The real owner admission: the painted relation must still hold.
+      const now = folderAnchorProbe(published)(target, direction)
+      if (now === undefined || now.beforeWorkspaceId !== before || now.crossesWorkspaceId !== crosses) return { kind: 'stale' }
+      return { kind: 'moved', workspaceIds: [...published], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(published)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(published).position(target),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await waitUntil('the page states the real second position with both directions', () =>
+    String(props(pane).subtitle).includes('Host order: 2 / 3')
+    && items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  // An EXTERNAL accepted order puts B first: the SAME open page is re-projected
+  // from that order — the real position, the verb that is still legal, and the
+  // decision a fresh gesture commits (never the ones cached at open).
+  published = ['ws-folder-b', 'ws-folder-a', 'ws-folder-c']
+  source.push({ type: 'order', workspaceIds: [...published] })
+  await waitUntil('the open page re-projects to the real first position', () =>
+    String(props(pane).subtitle).includes('Host order: 1 / 3')
+    && !items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  // The fresh gesture carries the re-projected decision (crossing Alpha).
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the fresh gesture reached the shared owner', () => moves.length === 1)
+  // [B, A, C]: Move down crosses A and inserts before C (the Folder after A).
+  assert.deepEqual(moves, ['ws-folder-b:down:before=ws-folder-c:crosses=ws-folder-a'],
+    'the gesture on the re-projected page committed the re-projected decision')
   assert.equal(m.fatals.length, 0)
 })
 
@@ -4280,6 +4373,8 @@ test('an action token from a retired Folder page visit is inert', async (t) => {
       return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
     },
     workspaceMoveAnchor: () => undefined,
+    // A single registration states its real 1 / 1 position with no Move.
+    workspaceOrderPosition: () => ({ hostPosition: 1, hostCount: 1 }),
   })
   const { pane } = m
   await waitUntil('the Archive Folder is listed', () => items(pane).some((item) => item.id === ARCHIVE_FOLDER))

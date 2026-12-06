@@ -396,6 +396,8 @@ export interface SessionBrowserPanelRequest {
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
   ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
+  /** The raw Host position of a Folder (1-based) even when no move is legal. */
+  readonly workspaceOrderPosition?: (target: WorkspaceFolderTarget) => { readonly hostPosition: number; readonly hostCount: number } | undefined
   /** SB-3: the ONE Client-local archive-filter write. Absent = this composition
    *  has no filter owner, so F4/the View page is not painted. */
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void

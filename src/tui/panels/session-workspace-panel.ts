@@ -233,6 +233,10 @@ export interface SessionWorkspacePanelHost {
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
     direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
   ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
+  /** The raw Host position of a Folder (1-based) even when no move is legal. */
+  readonly workspaceOrderPosition?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+  ) => { readonly hostPosition: number; readonly hostCount: number } | undefined
 }
 
 export interface SessionWorkspacePanelOptions {
@@ -422,8 +426,6 @@ interface FolderActionsPage {
   title: string
   path: string
   viewRevision: number
-  hostPosition: number
-  hostCount: number
   /** The raw Host order the page last captured (for the promotion note). */
   promoted: boolean
   index: number
@@ -2501,22 +2503,12 @@ export class SessionWorkspacePanel implements Component {
       title: target.title,
       path: target.path,
       viewRevision: target.viewRevision,
-      hostPosition: 0,
-      hostCount: 0,
       promoted: target.promoted,
       index: 0,
       busy: false,
       pending: undefined,
       followPending: false,
       abandonFollow: undefined,
-    }
-    // Either direction's probe names the raw position; an edge simply offers
-    // no Move for the direction that has no legal anchor.
-    const anchor = this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), 'up')
-      ?? this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), 'down')
-    if (anchor !== undefined) {
-      page.hostPosition = anchor.hostPosition
-      page.hostCount = anchor.hostCount
     }
     if (this.folderActionItems(page).length === 0) return
     this.folderActionsPage = page
@@ -2554,8 +2546,13 @@ export class SessionWorkspacePanel implements Component {
   private folderActionItems(page: FolderActionsPage): readonly FolderActionItem[] {
     const items: FolderActionItem[] = []
     if (this.host.onRenameWorkspace !== undefined) items.push('rename')
-    if (this.folderMoveOffered(page, 'up')) items.push('move-up')
-    if (this.folderMoveOffered(page, 'down')) items.push('move-down')
+    // While THIS page still waits for its own Move's follow, the real order has
+    // not landed: no next Move is offered until it does (never a row that
+    // could only be refused).
+    if (!page.followPending) {
+      if (this.folderMoveOffered(page, 'up')) items.push('move-up')
+      if (this.folderMoveOffered(page, 'down')) items.push('move-down')
+    }
     if (this.host.onRemoveWorkspace !== undefined) items.push('remove')
     return items
   }
@@ -2569,12 +2566,16 @@ export class SessionWorkspacePanel implements Component {
     }
   }
 
-  /** The raw Host order line of the Folder menu. The visual-promotion note is
-   *  painted only when the painted position really differs from Host order. */
+  /** The raw Host order line of the Folder menu, read at PAINT time from the
+   *  SAME accepted order the painted Move decisions were derived from (never a
+   *  position cached when the page opened). It exists for an edge Folder and for
+   *  a single registration (1 / 1); the promotion note is painted only when the
+   *  painted Current/Next position really differs. */
   private folderOrderLine(page: FolderActionsPage): string | undefined {
-    if (page.hostCount === 0) return undefined
-    const order = `Host order: ${page.hostPosition} / ${page.hostCount}`
-    return page.promoted && page.hostPosition !== 1 ? `${order} · Current/Next shown first` : order
+    const position = this.host.workspaceOrderPosition?.(this.folderTargetOf(page))
+    if (position === undefined) return undefined
+    const order = `Host order: ${position.hostPosition} / ${position.hostCount}`
+    return page.promoted && position.hostPosition !== 1 ? `${order} · Current/Next shown first` : order
   }
 
   /** Whether a non-busy Folder page was retired by the accepted root view. */
@@ -2795,10 +2796,6 @@ export class SessionWorkspacePanel implements Component {
     page.title = fact.title
     page.path = fact.path
     page.promoted = selected.current || selected.next
-    const anchor = this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), 'up')
-      ?? this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), 'down')
-    page.hostPosition = anchor?.hostPosition ?? 0
-    page.hostCount = anchor?.hostCount ?? 0
     page.index = Math.min(page.index, Math.max(0, this.folderActionItems(page).length - 1))
     this.host.requestRender()
   }
