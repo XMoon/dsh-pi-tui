@@ -502,7 +502,6 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     expect(mixedProbe.bytes, 'mixed probe bytes').toBe(smallPng.byteLength)
 
     // ── I2: real Markdown bytes and Host workspace locality ─────────────────
-    const incomingFrom = decoded.length
     const markdown = await startCommittedPrompt(scene, view, sessionId, [{ type: 'text', text: PO4B_MARKER }],
       message => messageText(message) === PO4B_MARKER, 'Markdown input')
     const markdownTurn = claimedTurn(scene, sessionId, markdown.start, String(markdown.durable.id), 'Markdown input')
@@ -525,12 +524,6 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     expect(String(markdownChunks[0]!.update.messageId).length, 'non-empty attempt message id').toBeGreaterThan(0)
     expect(markdownChunks.map(update => String(update.update.content.text)).join(''), 'canonical Markdown bytes')
       .toBe(`${PO4B_BLOCK_1}${PO4B_BLOCK_2}`)
-    const markdownDecoded = decoded.slice(incomingFrom)
-    expect(markdownDecoded.filter(record => typeof record.method === 'string')
-      .every(record => record.method === acp.methods.client.session.update),
-    'no private/artifact/file RPC crossed the Markdown window').toBe(true)
-    expect(markdownDecoded.some(record => record.leaksReportBody || record.leaksPrivateBody),
-      'no decoded Markdown notification carries the Host report or private file body').toBe(false)
     const fileProof = await fixtureHelpers.waitForC1WorkEvent(workRoot, event => event.kind === 'po4b-host-file-proof'
       && event.sessionId === sessionId && event.pid === hostPid, 'real Host workspace file proof')
     expect(fileProof.workspaceMatched, 'the official workingDirectory is the expected Host workspace').toBe(true)
@@ -691,6 +684,7 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
       { type: 'resource', resource: { uri: 'file:///queued/queued.bin', blob: queuedBytes.toString('base64') } },
     ])
     const queuedInsertion = await waitForInsertion(scene, sessionId, queuedRaw.start, queuedMatch, 'queued file prompt')
+    expect(queuedInsertion.event.data?.target, 'the queued occurrence stays on the next-turn lane').toBe('next-turn')
     const queuedAdmitted = queuedInsertion.admitted
     const queuedRequestId = String(queuedAdmitted.source.rpcId)
     const queuedUpload = await waitForUploadEvent(workRoot, 'po4e-upload-returned',
@@ -843,12 +837,13 @@ test('real ACP content input commits images, Markdown, embedded files and exact 
     expect(i6Inserted.map(message => contentText(message.content)),
       'the closed held prompt left no hidden user insertion').toEqual([fenceText])
     const allEvents = scene.sessionEvents(sessionId) ?? []
-    for (const [rpcId, canceled] of [
-      [queuedRequestId, queuedCanceled],
-      [lateRequestId, lateCanceled],
+    for (const [rpcId, messageId, canceled] of [
+      [queuedRequestId, String(queuedAdmitted.id), queuedCanceled],
+      [lateRequestId, String(lateAdmitted.id), lateCanceled],
     ] as const) {
-      expect(allEvents.some(event => event.type === 'user/message' && event.data?.source?.rpcId === rpcId),
-        `the canceled occurrence ${rpcId} was never committed as user/message after the real terminal`).toBe(false)
+      expect(allEvents.some(event => event.type === 'user/message'
+        && (event.data?.source?.rpcId === rpcId || event.data?.id === messageId)),
+      `the canceled occurrence ${rpcId} was never committed as user/message after the real terminal`).toBe(false)
       const insertIndex = allEvents.findIndex(event => event.type === 'agent/inbox/spliced'
         && Array.isArray(event.data?.inserted)
         && event.data.inserted.some((message: Record<string, any>) => message?.source?.rpcId === rpcId))

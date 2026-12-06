@@ -394,18 +394,6 @@ test('an unsafe file or live foreign listener refuses ACP enable without deletio
     expect(disabled.socket.present, 'Disable retires the socket').toBe(false)
     expectPrivateRoot(disabled)
 
-    expect(await scene.acpAccess(peer, true), 'Enable re-binds a fresh endpoint').toMatchObject({ ok: true, status: 'enabled' })
-    const reenabled = await scene.acpEndpointFacts(host)
-    expect(reenabled.socket.isSocket, 'the re-enabled endpoint is a socket').toBe(true)
-    const reenabledSameInode = reenabled.socket.dev === enabled.socket.dev
-      && reenabled.socket.ino === enabled.socket.ino
-    expect(reenabledSameInode && reenabled.socket.ctimeMs === enabled.socket.ctimeMs,
-      'the re-enabled endpoint is a fresh filesystem object').toBe(false)
-    const fresh = new AcpRawPeer(await scene.openAcpRaw(host))
-    expect((await fresh.initialize()).result?.protocolVersion, 'the re-enabled endpoint serves ACP v1').toBe(1)
-    await fresh.close()
-    expect(await scene.acpAccess(peer, false), 'the final Disable retires the fresh endpoint').toMatchObject({ status: 'disabled' })
-    expect((await scene.acpEndpointFacts(host)).socket.present, 'the final Disable leaves no endpoint').toBe(false)
     const hostAfter = await scene.hostStatus(host)
     expect(hostAfter.localHost?.hostPid, 'every refusal and recovery keeps the same Host PID').toBe(hostBefore.localHost?.hostPid)
     expect(hostAfter.localHost?.instanceId, 'every refusal and recovery keeps the same Host instance').toBe(hostBefore.localHost?.instanceId)

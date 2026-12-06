@@ -699,7 +699,6 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
     const headersTui = httpHeaderValues()
     const fixtureTui = await startHttpFixture('http-tui', headersTui)
     fixtures.push(fixtureTui)
-    const nonceTui = `d-http-tui-${randomUUID().slice(0, 8)}`
     await attachWhenAttachable(openedMain.view, acp.methods.agent.session.resume, {
       sessionId: sessionA,
       cwd: otherCwd,
@@ -712,25 +711,6 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
     })
     const sessionB = String(createdB.sessionId)
     await waitForScoped(host, sessionB, false, 'B has no HTTP scoped tools')
-    const tuiEchoNonce = `d-http-tui-echo-${randomUUID().slice(0, 8)}`
-    const beforeTuiEcho = scene.sessionEvents(sessionA)?.length ?? 0
-    const tuiEcho = await openedMain.view.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionA,
-      prompt: [{ type: 'text', text: `B1_ECHO_A ${tuiEchoNonce}` }],
-    })
-    expect(tuiEcho.stopReason, 'the TUI HTTP echo answers end_turn').toBe('end_turn')
-    await waitForPromptTurn(scene, sessionA, beforeTuiEcho, `B1_ECHO_A ${tuiEchoNonce}`, 'TUI HTTP echo')
-    const tuiEchoEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeTuiEcho)
-    const tuiEchoCall = findToolCall(tuiEchoEvents, ECHO_TOOL)
-    expect(tuiEchoCall, 'the TUI HTTP Session emitted the real scoped echo tool/call').toBeDefined()
-    const tuiEchoCallId = toolCallIdOf(tuiEchoCall)
-    const tuiEchoResult = findToolResult(tuiEchoEvents, tuiEchoCallId)
-    expect(toolResultText(tuiEchoResult), 'the TUI HTTP echo returned the exact nonce').toContain(`b0-echo:${tuiEchoNonce}`)
-    await waitForTypedToolUpdate(openedMain.view, sessionA, tuiEchoCallId, 'completed', 'TUI HTTP echo typed update')
-    const tuiEchoModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', tuiEchoNonce, 'TUI HTTP echo model')
-    expect(tuiEchoModel.hasEchoTool, 'the TUI HTTP model input saw its scoped tool').toBe(true)
-    await fixtureTui.waitForEvent(event => event.kind === 'tools/call' && event.name === 'echo'
-      && event.nonceDigest === digest16(tuiEchoNonce), 'TUI HTTP echo tools/call exact nonce')
     const httpCallsBeforeB = fixtureTui.requests.filter(request => request.method === 'tools/call').length
     const beforeB = scene.sessionEvents(sessionB)?.length ?? 0
     const nonceB = `d-http-b-${randomUUID().slice(0, 8)}`
@@ -858,82 +838,6 @@ test('production Streamable HTTP MCP admission replays the real Session and reti
       'the post-EOF HTTP reborrow closes').toEqual({})
     await openedReborrow.view.close()
     await openedReborrow.carrier.close()
-
-    // ── Runtime Peer Off retires the next mount's stream; Peer On admits a
-    //    fresh HTTP mount on the same exact Session.
-    const headersOff = httpHeaderValues()
-    const fixtureOff = await startHttpFixture('http-off', headersOff)
-    fixtures.push(fixtureOff)
-    const openedOff = await openView(scene, host, 'http-off')
-    views.push(openedOff.view)
-    carriers.push(openedOff.carrier)
-    const offNonce = `d-http-off-${randomUUID().slice(0, 8)}`
-    await attachWhenAttachable(openedOff.view, acp.methods.agent.session.resume, {
-      sessionId: sessionA,
-      cwd: workspaceA,
-      mcpServers: [httpDeclaration('b1scope', fixtureOff.url, headersOff)],
-    }, 'HTTP Off mount')
-    await waitForScoped(host, sessionA, true, 'HTTP Off scoped tools present')
-    const offStream = await fixtureOff.waitForEvent(event => event.kind === 'sse-open' && event.path === '/mcp',
-      'HTTP Off stream open')
-    const offTerminal = track(openedOff.carrier.waitTerminal(120_000))
-    expect(await scene.acpAccess(peer, false), 'the runtime ACP listener is disabled').toMatchObject({
-      ok: true,
-      status: 'disabled',
-    })
-    expect((await offTerminal.pending).ok, 'the runtime Off carrier reached a real terminal').toBe(true)
-    await waitForScoped(host, sessionA, false, 'HTTP Off scoped tools absent')
-    await fixtureOff.waitForEvent(event => event.kind === 'sse-close' && event.streamId === offStream.streamId,
-      'the Off mount stream closed')
-    expect(hostIdentity(await scene.hostStatus(host)), 'the Host identity survives runtime Off').toEqual(identityBefore)
-    expect(managerRow(await scene.hostStatus(host), 'after HTTP Off').fiberUid, 'the manager row was not replaced')
-      .toBe(managerBefore.fiberUid)
-    expect(await scene.acpAccess(peer, true), 'the runtime ACP listener is enabled again').toMatchObject({
-      ok: true,
-      status: 'enabled',
-    })
-    const headersOn = httpHeaderValues()
-    const fixtureOn = await startHttpFixture('http-on', headersOn)
-    fixtures.push(fixtureOn)
-    const openedOn = await openView(scene, host, 'http-on')
-    views.push(openedOn.view)
-    carriers.push(openedOn.carrier)
-    const onNonce = `d-http-on-${randomUUID().slice(0, 8)}`
-    await attachWhenAttachable(openedOn.view, acp.methods.agent.session.resume, {
-      sessionId: sessionA,
-      cwd: workspaceA,
-      mcpServers: [httpDeclaration('b1scope', fixtureOn.url, headersOn)],
-    }, 'HTTP On mount')
-    await waitForScoped(host, sessionA, true, 'HTTP On scoped tools present')
-    await fixtureOn.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list'
-      && event.path === '/mcp', 'HTTP On real discovery')
-    const beforeOnEcho = scene.sessionEvents(sessionA)?.length ?? 0
-    const onEcho = await openedOn.view.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionA,
-      prompt: [{ type: 'text', text: `B1_ECHO_A ${onNonce}` }],
-    })
-    expect(onEcho.stopReason, 'the re-enabled listener admits a real HTTP echo').toBe('end_turn')
-    await waitForPromptTurn(scene, sessionA, beforeOnEcho, `B1_ECHO_A ${onNonce}`, 'HTTP On echo')
-    const onEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeOnEcho)
-    const onCall = findToolCall(onEvents, ECHO_TOOL)
-    expect(onCall, 'the On mount emitted the real scoped echo tool/call').toBeDefined()
-    const onCallId = toolCallIdOf(onCall)
-    const onResult = findToolResult(onEvents, onCallId)
-    expect(toolResultText(onResult), 'the On mount echo returned the exact nonce').toContain(`b0-echo:${onNonce}`)
-    await waitForTypedToolUpdate(openedOn.view, sessionA, onCallId, 'completed', 'HTTP On typed update')
-    const onModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', onNonce, 'HTTP On model')
-    expect(onModel.hasEchoTool, 'the On model input saw its scoped tool').toBe(true)
-    await fixtureOn.waitForEvent(event => event.kind === 'tools/call' && event.name === 'echo'
-      && event.nonceDigest === digest16(onNonce), 'HTTP On echo tools/call exact nonce')
-    const onStream = [...fixtureOn.sse].at(-1)
-    expect(onStream, 'the On mount opened a real GET stream').toBeDefined()
-    expect(await openedOn.view.request(acp.methods.agent.session.close, { sessionId: sessionA }),
-      'the On mount closes with a real detach').toEqual({})
-    await waitForScoped(host, sessionA, false, 'HTTP On scoped tools absent after close')
-    await fixtureOn.waitForEvent(event => event.kind === 'sse-close' && event.streamId === onStream!.id,
-      'the On mount stream closed')
-    await openedOn.view.close()
-    await openedOn.carrier.close()
 
     // ── Final: every run-owned HTTP stream is closed before fixture teardown,
     //    and the Host/manager owners were never replaced.

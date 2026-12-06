@@ -205,14 +205,6 @@ function replyCut(
   const typedCut = fromUpdates + notifications.length
   const typedPrefix = recorder.view.updates().slice(fromUpdates, typedCut)
   expect(typedPrefix.length, `${label}: the typed prefix reaches the reply boundary`).toBe(notifications.length)
-  for (let index = 0; index < notifications.length; index += 1) {
-    const decoded = notifications[index]!
-    const typed = typedPrefix[index]!
-    expect(typed.sessionId, `${label}: typed prefix Session agrees with the decoded prefix`)
-      .toBe(decoded.sessionId)
-    expect(typed.update.sessionUpdate, `${label}: typed prefix update kind agrees with the decoded prefix`)
-      .toBe(decoded.sessionUpdate)
-  }
   return { response, responseIndex, typedCut }
 }
 

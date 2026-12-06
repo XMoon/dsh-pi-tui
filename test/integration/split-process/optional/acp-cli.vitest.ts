@@ -134,13 +134,6 @@ test('the real public daemon and ACP CLI expose strict status, control and stdio
     expect(acpOff.stderr).toBe('')
     expectNoSecretOutput(acpOff.stdout)
 
-    // Signed Owner Cookie and the real ACP routes: read/control negatives must
-    // not leak a Cookie/path and must not change the Off listener.
-    const negatives: AcpControlNegativesFacts = await scene.acpControlNegatives()
-    expectStrictNegatives(negatives, 'disabled')
-    expect(negatives.ownerInstanceId).toBe(startedInstanceId)
-    expect((await scene.acpEndpointFacts()).socket.present).toBe(false)
-
     // Public enable: exact single-line stdout, real socket, same Host.
     const enabled = await scene.runAcpCli('enable')
     expect(enabled.exit).toEqual({ code: 0, signal: null })

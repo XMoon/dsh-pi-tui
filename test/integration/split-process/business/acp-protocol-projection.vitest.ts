@@ -498,25 +498,12 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       event => event.type === 'compaction/start', 'baseline durable compaction')
     expect(eventData(baselineCompaction).compactionId, 'the baseline owns a real compaction source').toBeTruthy()
     const baselineLive = baseline.view.updates(baselineSession).map(entry => entry.update)
-    const baselineLoadCut = baseline.view.updates().length
-    const baselineLoaded = await baseline.view.request(acp.methods.agent.session.load, {
-      sessionId: baselineSession,
-      cwd: workspace,
-      mcpServers: [],
-    })
-    expect(baselineLoaded !== null && typeof baselineLoaded === 'object', 'the baseline repeat load answers').toBe(true)
-    const baselineLoadUpdates = baseline.view.updates().slice(baselineLoadCut)
-      .filter(entry => entry.sessionId === baselineSession)
-      .map(entry => entry.update)
-    const baselineAllKinds = [...baselineLive, ...baselineLoadUpdates].map(update => String(update.sessionUpdate))
+    const baselineAllKinds = baselineLive.map(update => String(update.sessionUpdate))
     expect(baselineAllKinds.includes('plan'), 'the baseline receives the legacy plan').toBe(true)
     expect(baselineAllKinds.includes('plan_removed'), 'the baseline never receives plan_removed').toBe(false)
     for (const forbidden of SUPPLEMENTAL_KINDS) {
       expect(baselineAllKinds.includes(forbidden), `the baseline never receives ${forbidden}`).toBe(false)
     }
-    expect(baselineLoadUpdates.some(update => update.sessionUpdate === 'plan'
-      && Array.isArray(update.entries)), 'the baseline load replays a complete legacy plan').toBe(true)
-
     // ── Warm list: P plus one normally closed root C, child hidden.
     const controlConn = await openView(scene, host, 'projection-control')
     views.push(controlConn.view)
@@ -528,6 +515,11 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
     expect(await controlConn.view.request(acp.methods.agent.session.close, { sessionId: sessionC }),
       'the isolated control Session detaches normally').toEqual({})
     await scene.waitForHostSessionHeader(sessionC, 'the closed control root durable header')
+    // The freshly created Agent writes its baseline policy facts after the
+    // header; settle that authoritative cut before asserting the roster read is
+    // non-writing.
+    await scene.waitForSessionEvent(sessionC, 0,
+      event => event.type === 'approval/policy', 'the closed control root baseline policy')
     const pCutBeforeList = scene.sessionEvents(sessionP)?.length ?? 0
     const cCutBeforeList = scene.sessionEvents(sessionC)?.length ?? 0
     const firstPage = await capable.view.request(acp.methods.agent.session.list, {})
@@ -691,6 +683,8 @@ test('official session facts project on the stable v1 wire and survive a cold Ho
       'the fresh baseline load replays the real tool pair').toBe(true)
     expect(baselinePKindList.includes('plan') && !baselinePKindList.includes('plan_update'),
       'the fresh baseline load carries only the legacy plan').toBe(true)
+    expect(baselinePHistory.some(update => update.sessionUpdate === 'plan' && Array.isArray(update.entries)),
+      'the later baseline load replays a complete legacy plan').toBe(true)
     for (const forbidden of SUPPLEMENTAL_KINDS) {
       expect(baselinePKindList.includes(forbidden), `the fresh baseline load carries no ${forbidden}`).toBe(false)
     }
