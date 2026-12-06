@@ -4338,12 +4338,12 @@ export class SessionWorkspacePanel implements Component {
     // does not imply a Browse order, so it keeps the historical count/filter.
     const groupMode = this.effectiveGroupMode()
     const sortMode = this.effectiveSortMode()
-    // The saved grouping is only a rendered fact once the official baseline
-    // proves membership; an unavailable baseline paints the honest flat
-    // fallback and never claims the saved Tree/Flat view.
-    const groupLabel = this.searchMode || groupMode === 'workspace' || !this.workspaces.proven
+    // An explicit Flat is a real user choice at every proof state; a Tree claim
+    // needs the official membership the tree nests. An unavailable baseline
+    // paints the honest flat fallback and never claims the saved Tree view.
+    const groupLabel = this.searchMode || groupMode === 'workspace'
       ? undefined
-      : groupMode === 'tree' ? 'Tree' : 'Flat'
+      : groupMode === 'flat' ? 'Flat' : this.workspaces.proven ? 'Tree' : undefined
     const sortLabel = this.searchMode || sortMode === 'activity' ? undefined : 'Updated'
     const modeParts = [groupLabel, sortLabel, filterLabel].filter((part): part is string => part !== undefined)
     const baseCount = ` · ${this.visibleSessionCount()}`

@@ -725,7 +725,9 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
     }
     if (panel.request.onRemoveWorkspace !== undefined) items.push('remove-workspace')
   }
-  if (panel.request.onSetViewOption !== undefined) items.push('view')
+  // The Sessionless chooser is a picker over registered Workspaces: it forces
+  // the Workspace projection and may never rewrite the saved Browse Group.
+  if (panel.request.onSetViewOption !== undefined && panel.request.initialDirectoryChooser !== true) items.push('view')
   if (panel.request.onAddDirectory !== undefined) items.push('add-directory')
   return items
 }
@@ -1234,7 +1236,9 @@ function pickerSubtitle(panel: SessionBrowserPanel): string {
   const groupMode = effectiveGroupMode(panel)
   const sortMode = effectiveSortMode(panel)
   const proven = panel.snapshot.workspace?.baselineProven === true
-  const groupPart = groupMode === 'workspace' || !proven ? '' : groupMode === 'tree' ? ' · Tree' : ' · Flat'
+  // An explicit Flat is a real user choice at every proof state; a Tree claim
+  // needs the official membership the tree nests.
+  const groupPart = groupMode === 'flat' ? ' · Flat' : groupMode === 'tree' && proven ? ' · Tree' : ''
   const sortPart = sortMode === 'activity' ? '' : ' · Updated'
   return `All workspaces${groupPart}${sortPart}${filterPart} · ${current}`
 }
@@ -2016,6 +2020,7 @@ export class TspSessionBrowser {
 
   private openView(panel: SessionBrowserPanel): void {
     if (this.current() !== panel) return
+    if (panel.request.initialDirectoryChooser === true) return
     if (panel.request.onSetViewOption === undefined) return
     panel.viewPage = { index: 0 }
     panel.page = 'view'
@@ -3424,7 +3429,9 @@ export class TspSessionBrowser {
       return { kind: 'open-actions' }
     }
     if (panel.zone === 'list' && matchesKeyId(key, SESSION_WORKSPACE_CHORDS.view.keys[0])) {
-      return panel.request.onSetViewOption === undefined ? undefined : { kind: 'open-view' }
+      return panel.request.onSetViewOption === undefined || panel.request.initialDirectoryChooser === true
+        ? undefined
+        : { kind: 'open-view' }
     }
     if (key.name === 'escape') {
       if (panel.query !== '') return { kind: 'query', query: '', cursor: 0 }

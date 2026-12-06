@@ -9656,6 +9656,11 @@ test('an unavailable Workspace baseline paints the honest flat fallback and rest
   let view = h.view()
   assert.ok(!view.includes(' · Tree'), `an unavailable baseline never claims the saved Tree view:\n${view}`)
   assert.ok(view.includes('Root session') && view.includes('Child session'), `the flat fallback stays usable:\n${view}`)
+  h.handle.setSnapshot({ ...savedTree, groupMode: 'flat' })
+  await h.paint()
+  view = h.view()
+  assert.ok(view.includes(' · Flat'), `an explicit Flat keeps its identity without a proven baseline:\n${view}`)
+  assert.ok(!view.includes(' · Tree'), 'the unavailable baseline never claims Tree')
   h.handle.setSnapshot(snapshot({
     rows,
     groupMode: 'tree',

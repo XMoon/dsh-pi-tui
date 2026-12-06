@@ -107,10 +107,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   a POSIX backslash stays a path character), so an unregistered intermediate
   path never creates a synthetic Folder. Flat lists the shared eligible corpus
   once in global order with no Folder, quota or watermark; an explicit Flat is
-  distinct from the honest unavailability fallback. Current/Next and their real
-  ancestor chain are promoted per sibling list and default-open, but an
-  ancestor expanded only for a descendant never spends its own ordinary
-  history quota.
+  distinct from the honest unavailability fallback. The Sessionless chooser
+  always presents Workspace grouping and never writes the saved Group.
+  Current/Next and their real ancestor chain are promoted per sibling list and
+  default-open, but an ancestor expanded only for a descendant never spends its
+  own ordinary history quota.
 - **PiTUI fills spare list rows with ordinary history until the viewport or the
   real roster is exhausted.** In the ORDINARY Browse list the panel raises the
   watermark of ALREADY EXPANDED groups by ONE ordinary row per step while this

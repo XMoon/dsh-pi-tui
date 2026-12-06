@@ -579,6 +579,7 @@ test('sessionless TSP Browse prioritizes the Host-confirmed next-create Workspac
   assert.equal(m.resumeIntents.length, 0, 'showing a next-create Workspace does not activate any Session')
 })
 test('Welcome chooser lists official folders and Add directory retains rejected paths before returning on success', async (t) => {
+  const view = new SessionBrowserViewOwner()
   const submittedPaths: string[] = []
   const settlements: Array<(outcome: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void> = []
   let selectedWorkspace: { readonly id: string; readonly path: string } | undefined
@@ -600,11 +601,18 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
   }, { sessionBrowser: true }, workspaceFacts, {
     onAddDirectory: (path, settle) => { submittedPaths.push(path); settlements.push(settle) },
     onUseDirectory: (id, path) => { selectedWorkspace = { id, path } },
+    sessionBrowserView: view,
   }, null)
   const { pane } = m
   assert.equal(m.presentedDirectoryEntry(), true, 'ReadOwner passes Welcome chooser mode to the same TSP presentation')
   await waitUntil('Welcome chooser presents a real official Workspace Folder', () => items(pane).some(item => item.id === 'workspace:ws-existing'))
   assert.equal(props(pane).title, 'Sessions', 'the chooser starts at the common Browser folder list')
+  // F4 and the Actions View item are inert in the Sessionless chooser: the
+  // chooser forces Workspace rendering and may never rewrite the saved Group.
+  pane.key('\x1bOS')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(props(pane).title, 'Sessions', 'F4 never opens View Options in the chooser')
+  assert.equal(view.groupMode(), 'workspace', 'an attempted chooser View gesture mutates no preference')
   sendSelect(pane, 'workspace:ws-existing', picker(pane)!.id)
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.ok(pickerActionByBase(pane, 'use-directory', BROWSER), `selected=${String(props(pane).selected)}; actions=${JSON.stringify(props(pane).actions)}; items=${JSON.stringify(items(pane).map(item => item.id))}`)
@@ -615,6 +623,8 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
   // The compact footer keeps ONE primary; Add directory is a same-layer Actions
   // item that must reach the SAME real path chooser.
   await openActions(pane)
+  assert.ok(!items(pane).some(item => item.id === 'view'),
+    'the chooser Actions page offers no View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('Add directory uses the same Picker path query', () => props(pane).title === 'Add directory')
   pane.key('/client/proposed')
@@ -930,6 +940,8 @@ test('a failed first-submit chooser opens the same TSP Browser prefilled in Host
   await waitUntil('Escape in path mode cancels only the path entry', () => picker(pane) !== undefined && props(pane).title === 'Sessions')
   // Add directory is a same-layer Actions item in the compact design.
   await openActions(pane)
+  assert.ok(!items(pane).some(item => item.id === 'view'),
+    'the chooser Actions page offers no View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('the path editor reopens for the same Browser', () => props(pane).title === 'Add directory')
   assert.equal(props(pane).query, '', 'a cancelled path entry starts empty')
@@ -1534,6 +1546,27 @@ test('no Workspace baseline renders a flat fallback; official baseline has a ded
   assert.equal(order(pane).length, items(pane).length)
   assert.ok(order(pane).every(entry => typeof entry === 'string'))
   assert.ok(items(pane).every(entry => !String(entry.id).startsWith('workspace:')))
+})
+
+test('an explicit Flat keeps its identity without a baseline while a saved Tree fallback is never claimed', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setGroupMode('flat')
+  const m = await mounted(t, reader({ list: async () => [row('session-a')] }), false, 'ready', {},
+    { sessionBrowser: true }, undefined, {
+      onAddDirectory: () => {},
+      sessionBrowserView: view,
+    }, null)
+  const { pane } = m
+  await waitUntil('the listed Session is present in the unproven fallback',
+    () => props(pane).layout === 'tree' && items(pane).some(item => item.id === 'session:session-a'))
+  assert.match(String(props(pane).subtitle), /Flat/u,
+    'an explicit Flat stays named through the honest unproven-baseline fallback')
+  view.setGroupMode('tree')
+  await waitUntil('the saved Tree preference is accepted', () => view.groupMode() === 'tree')
+  await waitUntil('the unproven baseline never claims Tree', () =>
+    props(pane).layout === 'tree' && !String(props(pane).subtitle).includes('Tree'))
+  assert.ok(items(pane).every(item => item.depth === 0), 'the fallback rows keep their flat fallback shape')
+  assert.equal(m.fatals.length, 0)
 })
 
 test('Details preserves search state, scrolls its own body, and emits read-only Resume intents', async (t) => {
@@ -2585,6 +2618,8 @@ test('F3/F4 open the same-layer pages only from the root list and are inert else
 
   // The inline directory path editor owns its keys.
   await openActions(pane)
+  assert.ok(!items(pane).some(item => item.id === 'view'),
+    'the chooser Actions page offers no View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('the path editor is open', () => props(pane).title === 'Add directory')
   pane.key('\x1bOR')
