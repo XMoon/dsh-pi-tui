@@ -378,10 +378,15 @@ refuses a FIFO/socket stdin and `node-pty` is not a dependency of this
 repository.
 
 To exercise the driver without touching an operator's tmux server (its
-sessions and GLOBAL options such as `mouse`), point `TMUX_TMPDIR` at a private
-directory first: tmux then starts and addresses its own server there, and the
-driver's tmux calls reach that server unchanged. `test/tmux/mouse-client.test.mjs`
-does exactly this.
+sessions and GLOBAL options such as `mouse`), give it `--socket <name>`: every
+tmux call it makes — including its python client's — then goes to
+`tmux -L <name>`, an isolated server of its own. The name is a socket NAME, not
+a path: tmux keeps it in its platform-default directory, so a caller never picks
+a directory and never overflows the OS's unix-socket path limit (a long
+worktree-rooted `TMUX_TMPDIR` does). A per-run random name keeps concurrent runs
+apart, and `tmux -L <name> display -p '#{socket_path}'` is how a caller finds the
+socket to remove, since `kill-server` can leave the file behind.
+`test/tmux/mouse-client.test.mjs` uses exactly this.
 
 Every sequence this driver sends is **control-injected**. It proves the
 application's pointer route (decode → hit region → admission → sink); it is

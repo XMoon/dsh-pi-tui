@@ -52,6 +52,12 @@
  * `--cols`/`--rows` size the CLIENT (the pane plus one row for tmux's status
  * line). They are accepted for every verb, including `attach`.
  *
+ * `--socket NAME` works on an ISOLATED server: every tmux call this driver
+ * makes (including its python client's) goes to `tmux -L NAME` instead of the
+ * default server. The NAME names a socket, not a path — tmux keeps it in its
+ * own platform-default directory — so a caller gets a private server without
+ * choosing (or overflowing) a socket path.
+ *
  * Preconditions (the caller owns them):
  *   - tmux mouse forwarding is on: `tmux set -g mouse on`
  *   - the program in the target pane enabled a mouse mode (SGR `?1006h` with
@@ -70,7 +76,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 
-const USAGE = 'usage: mouse-client.mjs <attach|click|press|release> <session> [x y] [--cols N] [--rows N]'
+const USAGE = 'usage: mouse-client.mjs <attach|click|press|release> <session> [x y] [--cols N] [--rows N] [--socket NAME]'
 
 function parseArgs(argv) {
   const [verb, session, ...rest] = argv
@@ -78,6 +84,7 @@ function parseArgs(argv) {
   if (!['attach', 'click', 'press', 'release'].includes(verb)) throw new Error(USAGE)
   let cols = 100
   let rows = 30
+  let socket
   let cell
   const remaining = [...rest]
   // Options are consumed by NAME for every verb, so `attach --cols 100` never
@@ -88,6 +95,8 @@ function parseArgs(argv) {
       cols = Number(remaining.shift())
     } else if (head === '--rows') {
       rows = Number(remaining.shift())
+    } else if (head === '--socket') {
+      socket = remaining.shift()
     } else if (cell === undefined && verb !== 'attach') {
       cell = { x: Number(head), y: Number(remaining.shift()) }
     } else {
@@ -95,12 +104,14 @@ function parseArgs(argv) {
     }
   }
   if (!Number.isInteger(cols) || cols < 20 || !Number.isInteger(rows) || rows < 5) throw new Error(USAGE)
+  // A socket NAME is a tmux (-L) identifier, never a path.
+  if (socket !== undefined && (socket === '' || socket.includes('/'))) throw new Error(USAGE)
   if (verb !== 'attach') {
     if (cell === undefined || !Number.isInteger(cell.x) || !Number.isInteger(cell.y) || cell.x < 1 || cell.y < 1) {
       throw new Error(USAGE)
     }
   }
-  return { verb, session, cell, cols, rows }
+  return { verb, session, cell, cols, rows, socket }
 }
 
 /** The ONE pty owner, kept as a single python program (no helper files, no
@@ -122,11 +133,13 @@ function parseArgs(argv) {
  *  within the start window; 4 = the transport ended early. */
 const PTY_CLIENT = String.raw`
 import errno, os, pty, select, subprocess, sys, time, fcntl, termios, struct
-session, cols, rows = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+session, cols, rows, socket = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+# The isolated server's socket NAME (tmux -L), or [] for the default server.
+server = ['-L', socket] if socket else []
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
 client = subprocess.Popen(
-    ['tmux', 'attach-session', '-t', session],
+    ['tmux'] + server + ['attach-session', '-t', session],
     stdin=slave, stdout=slave, stderr=slave,
     env=dict(os.environ, TERM='xterm-256color'), start_new_session=True)
 os.close(slave)
@@ -149,7 +162,7 @@ def finish(reason):
 # START: bounded and observable.
 deadline = time.time() + 8
 while True:
-    listing = subprocess.run(['tmux', 'list-clients', '-F', '#{client_pid}', '-t', session],
+    listing = subprocess.run(['tmux'] + server + ['list-clients', '-F', '#{client_pid}', '-t', session],
                              capture_output=True, text=True).stdout
     if str(client.pid) in listing.split():
         break
@@ -195,7 +208,7 @@ while True:
     if not stdin_open:
         # EOF: the transport must still be intact, which is a fact about the
         # SESSION (the thing that carries input to the pane), not a guess.
-        alive = subprocess.run(['tmux', 'has-session', '-t', session], capture_output=True)
+        alive = subprocess.run(['tmux'] + server + ['has-session', '-t', session], capture_output=True)
         if alive.returncode != 0:
             finish('the tmux session ended before the input was fully forwarded')
         finish(None)
@@ -215,13 +228,14 @@ function main() {
     process.exitCode = 1
     return
   }
-  const { verb, session, cell, cols, rows } = args
+  const { verb, session, cell, cols, rows, socket } = args
   if (spawnSync('python3', ['-c', 'import pty, termios'], { stdio: 'ignore' }).status !== 0) {
     process.stderr.write('mouse-client: python3 with the pty/termios modules is required (no npm pty dependency is used)\n')
     process.exitCode = 1
     return
   }
-  if (spawnSync('tmux', ['has-session', `-t=${session}`], { stdio: 'ignore' }).status !== 0) {
+  const server = socket === undefined ? [] : ['-L', socket]
+  if (spawnSync('tmux', [...server, 'has-session', `-t=${session}`], { stdio: 'ignore' }).status !== 0) {
     process.stderr.write(`mouse-client: no tmux session named "${session}"\n`)
     process.exitCode = 1
     return
@@ -229,7 +243,7 @@ function main() {
   // The python owner is the ONLY supervisor: it bounds the start, watches the
   // established stream and settles its own client on every ending. This side
   // only feeds input once the owner reported `ready` and propagates its exit.
-  const child = spawn('python3', ['-c', PTY_CLIENT, session, String(cols), String(rows)], {
+  const child = spawn('python3', ['-c', PTY_CLIENT, session, String(cols), String(rows), socket ?? ''], {
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   let ready = false

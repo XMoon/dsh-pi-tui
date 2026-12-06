@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { rmSync } from 'node:fs'
 import test from 'node:test'
 
 const DRIVER = new URL('../../scripts/tmux/mouse-client.mjs', import.meta.url).pathname
@@ -30,25 +30,32 @@ function driver(args, options = {}) {
   return spawnSync(process.execPath, [DRIVER, ...args], { encoding: 'utf8', timeout: 30_000, ...options })
 }
 
-/** A private tmux server owned by ONE test: its OWN socket directory (a
- *  lifecycle-managed test temp dir) and server process. The private directory
- *  is selected ONLY through `TMUX_TMPDIR` (the standard tmux environment), so
- *  the driver's own tmux calls and its python client reach that server
- *  unchanged, and the caller's server, sessions and global options are never
- *  read or changed. The directory is removed by the test lifecycle. */
-function privateServer(t) {
-  const dir = testLifecycle(t).tempDir('mouse-client-')
-  const env = { ...process.env, TMUX_TMPDIR: dir }
+/** A private tmux server owned by ONE test, addressed by its own socket NAME
+ *  (`tmux -L NAME`). The name selects tmux's own socket namespace, so tmux
+ *  keeps the socket in ITS platform-default directory: the test never names a
+ *  path (a worktree path can overflow the OS's unix-socket limit), never
+ *  touches the caller's server/sessions/global options, and gets a unique
+ *  server per run. `kill()` removes it. */
+function privateServer() {
+  const socket = `mclient-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+  const env = { ...process.env }
   delete env.TMUX
-  const tmux = (args) => spawnSync('tmux', args, { encoding: 'utf8', env })
+  delete env.TMUX_TMPDIR
+  const tmux = (args) => spawnSync('tmux', ['-L', socket, ...args], { encoding: 'utf8', env })
   // A tmux SERVER exists only once something created a session: start it with a
   // detached keeper, so a later GLOBAL option can be set on the live server
   // (on tmux 3.5 `set -g` before any session fails).
   const keeper = `keeper-${Math.random().toString(36).slice(2, 8)}`
   const started = tmux(['new-session', '-d', '-s', keeper, '-x', '20', '-y', '5', 'cat'])
   assert.equal(started.status, 0, `the private tmux server starts: ${started.stderr}`)
+  // The socket path is tmux's OWN answer, not a directory this test knows:
+  // `kill-server` can leave the socket file behind, so it is removed by the
+  // path tmux reports while the server is alive.
+  const socketPath = tmux(['display', '-p', '#{socket_path}']).stdout.trim()
+  assert.notEqual(socketPath, '', 'tmux reports its own socket path')
   return {
     env,
+    socket,
     tmux,
     /** A GLOBAL option on THIS private server; its failure is never silent. */
     setGlobal: (name, value) => {
@@ -56,12 +63,15 @@ function privateServer(t) {
       assert.equal(run.status, 0, `tmux set -g ${name} ${value}: ${run.stderr}`)
     },
     pane: (session) => tmux(['capture-pane', '-t', session, '-p']).stdout,
-    kill: () => tmux(['kill-server']),
+    kill: () => {
+      tmux(['kill-server'])
+      rmSync(socketPath, { force: true })
+    },
   }
 }
 
 function driverOn(server, args, options = {}) {
-  return driver(args, { ...options, env: server.env })
+  return driver([...args, '--socket', server.socket], { ...options, env: server.env })
 }
 
 /** One pane program on a byte-logging reader: `modes` is the mouse-enable
@@ -79,9 +89,9 @@ test('the driver refuses a malformed invocation with its usage line and status 1
   }
 })
 
-test('options are consumed by name for every verb: attach keeps --cols/--rows in either order, and a coordinate never eats an option value', async (t) => {
+test('options are consumed by name for every verb: attach keeps --cols/--rows in either order, and a coordinate never eats an option value', async () => {
   if (!REAL_TMUX) return
-  const server = privateServer(t)
+  const server = privateServer()
   const session = 'opts'
   try {
     server.setGlobal('mouse', 'on')
@@ -89,7 +99,7 @@ test('options are consumed by name for every verb: attach keeps --cols/--rows in
     server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
     for (const optionArgs of [['--cols', '70', '--rows', '15'], ['--rows', '15', '--cols', '70']]) {
       // `--rows` FIRST is the ordering that used to swallow the option values.
-      const attach = spawn(process.execPath, [DRIVER, 'attach', session, ...optionArgs], { stdio: ['pipe', 'ignore', 'pipe'], env: server.env })
+      const attach = spawn(process.execPath, [DRIVER, 'attach', session, ...optionArgs, '--socket', server.socket], { stdio: ['pipe', 'ignore', 'pipe'], env: server.env })
       const exited = new Promise((resolve) => attach.on('exit', resolve))
       // The REAL client geometry, read from tmux while THIS driver's client is attached.
       await waitFor(`the client of ${optionArgs.join(' ')} is attached at 70x15`, () =>
@@ -102,9 +112,9 @@ test('options are consumed by name for every verb: attach keeps --cols/--rows in
   }
 })
 
-test('the driver refuses a session that does not exist instead of creating one', (t) => {
+test('the driver refuses a session that does not exist instead of creating one', () => {
   if (!TMUX) return
-  const server = privateServer(t)
+  const server = privateServer()
   try {
     server.tmux(['new-session', '-d', '-s', 'present', 'cat -v'])
     const run = driverOn(server, ['click', 'sb-no-such-tmux-session', '3', '3'])
@@ -115,8 +125,8 @@ test('the driver refuses a session that does not exist instead of creating one',
   }
 })
 
-test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR sequence, and a plain pane receives nothing', { skip: SKIP_REAL }, (t) => {
-  const server = privateServer(t)
+test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR sequence, and a plain pane receives nothing', { skip: SKIP_REAL }, () => {
+  const server = privateServer()
   const session = 'roundtrip'
   try {
     server.setGlobal('mouse', 'on')
@@ -142,8 +152,8 @@ test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR se
   }
 })
 
-test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a long session outlives the start deadline, and a non-default geometry is real', { skip: SKIP_REAL }, async (t) => {
-  const server = privateServer(t)
+test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a long session outlives the start deadline, and a non-default geometry is real', { skip: SKIP_REAL }, async () => {
+  const server = privateServer()
   const session = 'stream'
   try {
     server.setGlobal('mouse', 'on')
@@ -152,7 +162,7 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
     server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
     server.tmux(['resize-window', '-t', session, '-x', '70', '-y', '14'])
     // The client is 70x15: the pinned 70x14 pane plus the status line.
-    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15'], {
+    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15', '--socket', server.socket], {
       stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
     })
     let stderr = ''
@@ -184,13 +194,13 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
   }
 })
 
-test('the driver fails honestly when the session dies while its stream is still open', { skip: SKIP_REAL }, async (t) => {
-  const server = privateServer(t)
+test('the driver fails honestly when the session dies while its stream is still open', { skip: SKIP_REAL }, async () => {
+  const server = privateServer()
   const session = 'dying'
   try {
     server.setGlobal('mouse', 'on')
     server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
-    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15'], {
+    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15', '--socket', server.socket], {
       stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
     })
     let stderr = ''
