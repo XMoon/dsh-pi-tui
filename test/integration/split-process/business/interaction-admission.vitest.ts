@@ -33,10 +33,6 @@ function clientDirectories(scene: SplitProcessScene, label: string): { home: str
   return { home, cwd }
 }
 
-function shortSessionId(id: string): string {
-  return id.replace(/^session[-_]/i, '').slice(0, 8)
-}
-
 /** Supervisor admission: client labels must be lowercase path-safe components. */
 function clientLabel(label: string): string {
   return label.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/(^-+|-+$)/gu, '')
@@ -81,6 +77,23 @@ async function waitFrameGone(client: SplitProcessClient, text: string, label: st
     if (!(await client.text()).includes(text)) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: ${JSON.stringify(text)} remained painted; frame=${JSON.stringify((await client.text()).slice(-2000))}`)
+    }
+    await sleep(25)
+  }
+}
+
+async function waitFramePredicate(
+  client: SplitProcessClient,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await client.text()
+    if (predicate(frame)) return frame
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: no matching painted frame; frame=${JSON.stringify(frame.slice(-2000))}`)
     }
     await sleep(25)
   }
@@ -255,16 +268,25 @@ async function enterNavigationHold(client: SplitProcessClient, modalText: string
 async function searchAndCommit(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
   await client.press('/')
   await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
+  // Re-entering search preserves the previous query. Clear it through the real
+  // editor before typing the new full id.
+  await client.press('Ctrl+U')
+  await waitFrameGone(client, sessionId, `${label}: previous search query cleared`, 30_000)
   await client.type(sessionId)
   // The panel's two-step contract: the FIRST Enter only moves focus from the
   // search editor to the first result row; no resume intent is emitted yet.
   await client.press('Enter')
-  await waitFrame(client, `> ${shortSessionId(sessionId)}`, `${label}: result row focused`, 60_000)
+  await waitFramePredicate(client, value => {
+    const selected = value.split('\n').find(line => line.startsWith('> '))
+    return selected !== undefined && value.includes(`Search: ${sessionId}`)
+      && (value.includes('Open [Enter]') || value.includes('Return [Enter]'))
+  }, `${label}: result row focused`, 60_000)
   // The SECOND Enter resumes the painted result row once and commits the
   // Session. Never repeat it on a guess, and never inject a resume directly.
   await client.press('Enter')
   await client.waitForSurfaceStatus(
-    record => record.sessionOpen === true && record.openSessionId === sessionId,
+    record => record.sessionOpen === true && record.openSessionId === sessionId
+      && record.transport === 'connected' && record.surfaceMounted === true,
     `${label}: selected Session committed`,
   )
 }
@@ -272,12 +294,14 @@ async function searchAndCommit(client: SplitProcessClient, sessionId: string, la
 async function startSharedQuestion(
   scene: SplitProcessScene,
   label: string,
+  options: { seedSearchTarget?: true } = {},
 ): Promise<{
   host: SplitProcessHostHandle
   clientA: SplitProcessClient
   clientB: SplitProcessClient
   sessionX: string
   sessionY: string
+  ySeedEvents: SessionEvent[]
   callId: string
 }> {
   const host = await scene.startHost({ scenario: 'question' })
@@ -285,9 +309,41 @@ async function startSharedQuestion(
   const bLabel = clientLabel(`${label}-b`)
   const clientA = await scene.startClient({ label: aLabel, ...clientDirectories(scene, aLabel) })
   const sessionY = await openEmptySession(scene, clientA, `${label}: A empty Session`)
+  let ySeedEvents: SessionEvent[] = []
+  if (options.seedSearchTarget === true) {
+    // Qualification-only seed: one real authored Turn makes Y a nonblank row
+    // that the real title-first Search can find, without consuming the one
+    // scripted Question of the scenario.
+    const seedCut = await submitAuthoredPrompt(scene, clientA, sessionY, `${label} c1-nonblank-seed`,
+      `${label}: Y search seed`)
+    await scene.waitForSessionEvent(sessionY, seedCut,
+      event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
+      `${label}: Y nonblank seed answer`)
+    await scene.waitForSessionEvent(sessionY, seedCut, event => event.type === 'turn/end',
+      `${label}: Y nonblank seed Turn end`)
+    await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'session/title',
+      `${label}: Y first-prompt title settled`)
+    ySeedEvents = durableEvents(scene, sessionY)
+  }
   const clientB = await scene.startClient({ label: bLabel, ...clientDirectories(scene, bLabel) })
   const sessionX = await openEmptySession(scene, clientB, `${label}: B own Session`)
-  const cut = await submitAuthoredPrompt(scene, clientB, sessionX, `${label} question seed`, label)
+  let triggerClient = clientB
+  if (options.seedSearchTarget === true) {
+    // The navigation case needs both real Clients on ONE active binding before
+    // the trigger; B's initial attach-by-sessionId wiring stays with its own
+    // public resume/attach owners.
+    await resumeSession(clientA, sessionX, `${label}: A enters the pending Session before the trigger`)
+    for (const [attachedClient, attachedLabel] of [[clientA, 'A'], [clientB, 'B']] as const) {
+      const attached = await attachedClient.waitForSurfaceStatus(
+        record => record.sessionOpen === true && record.openSessionId === sessionX
+          && record.transport === 'connected' && record.surfaceMounted === true,
+        `${label}: ${attachedLabel} attached to the pending Session before the trigger`,
+      )
+      expect(attached.openSessionId).toBe(sessionX)
+    }
+    triggerClient = clientA
+  }
+  const cut = await submitAuthoredPrompt(scene, triggerClient, sessionX, `${label} question seed`, label)
   const call = await scene.waitForSessionEvent(sessionX, cut,
     event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
     `${label}: question tool/call`)
@@ -296,24 +352,30 @@ async function startSharedQuestion(
   await waitForWork(host, event => event.kind === 'question-request' && event.sessionId === sessionX,
     `${label}: pending Host Question`)
   await waitFrame(clientB, '[1] Proceed', `${label}: B paints the pending Question`)
-  await resumeSession(clientA, sessionX, `${label}: A enters the pending Session`)
+  if (options.seedSearchTarget !== true) {
+    await resumeSession(clientA, sessionX, `${label}: A enters the pending Session`)
+  }
   await waitFrame(clientA, '[1] Proceed', `${label}: A is offered the same Question`)
+  expect(clientB.closed, `${label}: B exited before the shared Question settled`).toBe(false)
   expect(durableEvents(scene, sessionX).filter(event =>
     event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId),
   `${label}: the pending Question already has a result`).toHaveLength(0)
-  return { host, clientA, clientB, sessionX, sessionY, callId }
+  return { host, clientA, clientB, sessionX, sessionY, ySeedEvents, callId }
 }
 
 async function startSharedApproval(
   scene: SplitProcessScene,
   label: string,
-  options: { cancelAgent?: true } = {},
+  options: { cancelAgent?: true; seedSearchTarget?: true } = {},
 ): Promise<{
   host: SplitProcessHostHandle
   clientA: SplitProcessClient
   clientB: SplitProcessClient
   sessionX: string
   sessionY: string
+  ySeedEvents: SessionEvent[]
+  seedRequestId: string
+  seedToolCallId: string
   requestId: string
   toolCallId: string
 }> {
@@ -325,6 +387,48 @@ async function startSharedApproval(
   const bLabel = clientLabel(`${label}-b`)
   const clientA = await scene.startClient({ label: aLabel, ...clientDirectories(scene, aLabel) })
   const sessionY = await openEmptySession(scene, clientA, `${label}: A empty Session`)
+  let ySeedEvents: SessionEvent[] = []
+  let seedRequestId = ''
+  let seedToolCallId = ''
+  if (options.seedSearchTarget === true) {
+    // Qualification-only seed: one real rejected Approval makes Y nonblank and
+    // proves the fixture really ran its own Y request, so the rejection can
+    // never be mistaken for X's later decision.
+    const seedWorkIndex = workEvents(host).length
+    const seedCut = await submitAuthoredPrompt(scene, clientA, sessionY, `${label} approval seed`,
+      `${label}: Y approval seed`)
+    const seedAsked = await scene.waitForSessionEvent(sessionY, seedCut,
+      event => event.type === 'approval/asked', `${label}: Y approval/asked`)
+    seedRequestId = String(seedAsked.data?.id)
+    expect(seedRequestId, `${label}: Y approval request identity`).not.toBe('')
+    const seedRequest = await waitForWork(host,
+      event => event.kind === 'approval-request' && event.sessionId === sessionY,
+      `${label}: Y pending Host Approval`)
+    seedToolCallId = String(seedRequest.callId)
+    expect(seedToolCallId, `${label}: Y approval call identity`).not.toBe('')
+    await waitFrame(clientA, '[n] Reject', `${label}: Y reject affordance`)
+    const seedDecisionBoundary = durableEvents(scene, sessionY).length
+    await clientA.press('n')
+    const seedDecided = await scene.waitForSessionEvent(sessionY, seedDecisionBoundary,
+      event => event.type === 'approval/decided' && String(event.data?.id) === seedRequestId,
+      `${label}: Y exact rejected decision`)
+    expect(seedDecided.data?.outcome, `${label}: Y approval outcome`).toBe('rejected')
+    await waitForWorkAfter(host, seedWorkIndex,
+      event => event.kind === 'approval-settled' && String(event.callId) === seedToolCallId
+        && event.outcome === 'rejected',
+      `${label}: Y Host Approval settlement`)
+    const seedResult = await scene.waitForSessionEvent(sessionY, seedDecisionBoundary,
+      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === seedToolCallId,
+      `${label}: Y Approval tool result`)
+    expect(seedResult.data?.message?.isError, `${label}: the rejected Y command did not fail`).toBe(true)
+    await scene.waitForSessionEvent(sessionY, seedDecisionBoundary,
+      event => event.type === 'turn/end', `${label}: Y Approval Turn end`)
+    expect(existsSync(join(host.workloadRoot!, 'approval-allow.marker')),
+      `${label}: the rejected Y approval ran the allow command`).toBe(false)
+    await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'session/title',
+      `${label}: Y first-prompt title settled`)
+    ySeedEvents = durableEvents(scene, sessionY)
+  }
   const clientB = await scene.startClient({ label: bLabel, ...clientDirectories(scene, bLabel) })
   const sessionX = await openEmptySession(scene, clientB, `${label}: B own Session`)
   const cut = await submitAuthoredPrompt(scene, clientB, sessionX, `${label} approval seed`, label)
@@ -339,7 +443,10 @@ async function startSharedApproval(
   await waitFrame(clientB, '[y] Allow once', `${label}: B paints the pending Approval`)
   await resumeSession(clientA, sessionX, `${label}: A enters the pending Session`)
   await waitFrame(clientA, '[y] Allow once', `${label}: A is offered the same Approval`)
-  return { host, clientA, clientB, sessionX, sessionY, requestId, toolCallId }
+  return {
+    host, clientA, clientB, sessionX, sessionY, ySeedEvents,
+    seedRequestId, seedToolCallId, requestId, toolCallId,
+  }
 }
 
 async function waitForWork(
@@ -436,157 +543,27 @@ async function answerApproval(
 
 // Crosswalk: admitting a Question that arrives while another Session is
 // selected is owned by `session-workspace.vitest.ts` ("keeps Session Workspace
-// read-only through activity refresh until a Session is opened"), which carries
-// the complete pre-arrival hold / selection / no-answer control. Not duplicated
-// here; ordinary first-winner and late-editor-key proof stays with its own owner.
-
-test('settles one ordinary shared Question and leaves the loser late key in its editor', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  try {
-    const host = await scene.startHost({ scenario: 'question' })
-    const hostBefore = await hostIdentity(scene, host)
-    const aLabel = clientLabel('ordinary-question-a')
-    const bLabel = clientLabel('ordinary-question-b')
-    const clientA = await scene.startClient({ label: aLabel, ...clientDirectories(scene, aLabel) })
-    const sessionX = await openEmptySession(scene, clientA, 'ordinary Question A')
-    const clientB = await scene.startClient({
-      label: bLabel, ...clientDirectories(scene, bLabel), sessionId: sessionX,
-    })
-    for (const [client, label] of [[clientA, 'A'], [clientB, 'B']] as const) {
-      const attached = await client.waitForSurfaceStatus(
-        record => record.sessionOpen === true && record.openSessionId === sessionX
-          && record.transport === 'connected' && record.surfaceMounted === true,
-        `ordinary Question ${label}: attached before the trigger`,
-      )
-      expect(attached.openSessionId).toBe(sessionX)
-    }
-
-    const triggerPrompt = 'ordinary shared question seed'
-    const eventIndex = await submitAuthoredPrompt(scene, clientA, sessionX, triggerPrompt, 'ordinary Question trigger')
-    const call = await scene.waitForSessionEvent(sessionX, eventIndex,
-      event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
-      'ordinary Question: real Host tool/call')
-    const callId = call.data?.callId
-    expect(callId, 'ordinary Question: callId identity').toBeTypeOf('string')
-    expect(callId, 'ordinary Question: callId is empty').not.toBe('')
-    const workIndex = workEvents(host).length
-    await waitForWork(host, event => event.kind === 'question-request' && event.sessionId === sessionX,
-      'ordinary Question: pending Host request')
-    for (const [client, label] of [[clientA, 'A'], [clientB, 'B']] as const) {
-      const frame = await waitFrame(client, 'Continue the C1 test?', `ordinary Question ${label}: modal offer`)
-      expect(frame).toContain('[1] Proceed')
-    }
-    expect(durableEvents(scene, sessionX).slice(eventIndex).some(event =>
-      event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId),
-    'ordinary Question: pending call already has a result').toBe(false)
-
-    await answerQuestion(scene, host, clientA, sessionX, callId as string, workIndex, eventIndex,
-      'ordinary Question answer')
-    await scene.waitForSessionEvent(sessionX, eventIndex,
-      event => event.type === 'assistant/message' && Array.isArray(event.data?.message?.content)
-        && event.data.message.content.some((part: Record<string, any>) =>
-          typeof part?.text === 'string' && part.text.includes('question answered')),
-      'ordinary Question: durable answer from the real workload')
-    await waitFrame(clientA, 'question answered', 'ordinary Question: A reads the settled answer')
-    await waitFrame(clientB, 'question answered', 'ordinary Question: B reads the settled answer')
-    await waitFrameGone(clientB, '[1] Proceed', 'ordinary Question: loser modal withdrawn')
-    await waitForEmptyComposer(clientB, 'ordinary Question: loser composer positive control')
-    const settledB = await clientB.waitForSurfaceStatus(
-      record => record.sessionOpen === true && record.openSessionId === sessionX
-        && record.transport === 'connected' && record.surfaceMounted === true,
-      'ordinary Question: loser remains mounted after settlement',
-    )
-    expect(settledB.openSessionId).toBe(sessionX)
-
-    const lateBoundary = durableEvents(scene, sessionX).length
-    await clientB.type('2')
-    await clientB.type('-late-editor')
-    await waitForComposerDraft(clientB, '2-late-editor', 'ordinary Question: late option stayed in the editor')
-    await clientB.press('Ctrl+E', 'Ctrl+U')
-    await waitForEmptyComposer(clientB, 'ordinary Question: late editor text cleared')
-    await expectHostIdentityKept(scene, host, hostBefore, 'ordinary Question before B exit')
-    await exitClientNormally(clientB, 'ordinary Question B')
-    expect((await clientA.state()).exited, 'ordinary Question: A exited with B').toBe(false)
-    const attachedA = await clientA.waitForSurfaceStatus(
-      record => record.sessionOpen === true && record.openSessionId === sessionX
-        && record.transport === 'connected' && record.surfaceMounted === true,
-      'ordinary Question: A remains attached after B exit',
-    )
-    expect(attachedA.openSessionId).toBe(sessionX)
-    await expectHostIdentityKept(scene, host, hostBefore, 'ordinary Question after B exit')
-
-    const followUpPrompt = 'ordinary shared question follow-up'
-    const followUpBoundary = await submitAuthoredPrompt(scene, clientA, sessionX, followUpPrompt,
-      'ordinary Question follow-up')
-    const followUp = await scene.waitForSessionEvent(sessionX, followUpBoundary,
-      event => event.type === 'user/message' && event.data?.source?.kind === 'user'
-        && Array.isArray(event.data?.content)
-        && event.data.content.some((part: Record<string, any>) => part?.text === followUpPrompt),
-      'ordinary Question: durable human follow-up')
-    const followUpSeq = followUp.seq
-    expect(followUpSeq, 'ordinary Question: follow-up sequence').toBeTypeOf('number')
-    const turnStart = durableEvents(scene, sessionX)
-      .filter(event => event.type === 'turn/start' && typeof event.seq === 'number' && event.seq < followUpSeq!)
-      .at(-1)
-    expect(turnStart, 'ordinary Question: follow-up turn/start').toBeDefined()
-    const followUpTurn = turnStart!.data?.turn
-    expect(followUpTurn, 'ordinary Question: follow-up turn identity').toBeTypeOf('number')
-    await scene.waitForSessionEvent(sessionX, followUpBoundary,
-      event => event.type === 'turn/end' && event.data?.turn === followUpTurn
-        && event.data?.reason?.kind === 'completed',
-      'ordinary Question: follow-up completed turn/end')
-    await scene.waitForSessionEvent(sessionX, followUpBoundary,
-      event => event.type === 'assistant/message' && event.data?.turn === followUpTurn
-        && Array.isArray(event.data?.message?.content)
-        && event.data.message.content.some((part: Record<string, any>) =>
-          typeof part?.text === 'string' && part.text.includes('question answered')),
-      'ordinary Question: fresh answer in the follow-up Turn')
-    await expectHostIdentityKept(scene, host, hostBefore, 'ordinary Question after follow-up')
-
-    const finalEvents = durableEvents(scene, sessionX)
-    expect(finalEvents.filter(event => event.type === 'tool/call' && event.data?.name === 'ask_user_question'),
-      'ordinary Question: more than one tool/call').toHaveLength(1)
-    expect(finalEvents.filter(event =>
-      event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId),
-    'ordinary Question: more than one exact result').toHaveLength(1)
-    expect(finalEvents.slice(lateBoundary).some(event => event.type === 'tool/call' || event.type === 'tool/result'),
-      'ordinary Question: late key produced tool activity').toBe(false)
-    expect(workEvents(host).filter(event => event.kind === 'question-settled' && event.sessionId === sessionX),
-      'ordinary Question: more than one settlement').toHaveLength(1)
-    for (const prompt of [triggerPrompt, followUpPrompt]) {
-      expect(finalEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user'
-        && Array.isArray(event.data?.content)
-        && event.data.content.some((part: Record<string, any>) => part?.text === prompt)),
-      `ordinary Question: durable occurrence for ${prompt}`).toHaveLength(1)
-    }
-    expect(finalEvents.some(event => event.type === 'user/message'
-      && Array.isArray(event.data?.content)
-      && event.data.content.some((part: Record<string, any>) => part?.text === '2-late-editor')),
-    'ordinary Question: late editor text became durable input').toBe(false)
-    await exitClientNormally(clientA, 'ordinary Question A')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'ordinary shared Question')
-  }
-})
+// read-only through activity refresh until a Session is opened"). The ordinary
+// first-winner/loser and late-editor-key proof is carried by the real
+// navigation re-offer survivor below, on the SAME pending call's lifecycle.
 
 test('reoffers the same Question after navigating away without answering', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   try {
-    const { host, clientA, clientB, sessionX, sessionY, callId } =
-      await startSharedQuestion(scene, 'question navigation reoffer')
+    const {
+      host, clientA, clientB, sessionX, sessionY, ySeedEvents, callId,
+    } = await startSharedQuestion(scene, 'question navigation reoffer', { seedSearchTarget: true })
     const workIndex = workEvents(host).length
     const eventIndex = durableEvents(scene, sessionX).length
+    const hostBefore = await hostIdentity(scene, host)
 
     await enterNavigationHold(clientA, '[1] Proceed', 'A leaves the pending Question')
-    await searchAndCommit(clientA, sessionY, 'A commits the empty Session')
+    await searchAndCommit(clientA, sessionY, 'A commits the nonblank target Session')
     await waitFrameGone(clientA, '[1] Proceed', 'A committed Session paints no held Question')
-    expect(lastSurfaceStatus(clientA)?.openSessionId, 'A did not commit the empty Session').toBe(sessionY)
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'A did not commit the nonblank target Session').toBe(sessionY)
+    expect(durableEvents(scene, sessionY), 'navigating to the target Session changed its durable log')
+      .toEqual(ySeedEvents)
     expectNoQuestionSettlement(scene, host, sessionX, workIndex, eventIndex, callId,
       'navigating away from the Question')
 
@@ -597,31 +574,99 @@ test('reoffers the same Question after navigating away without answering', async
     await waitForEmptyComposer(clientA, 'stale answer key cleared')
     expect(workEvents(host).slice(workIndex).some(event =>
       event.kind === 'question-request' && event.sessionId === sessionY),
-    'the stale key started a Question on the empty Session').toBe(false)
+    'the stale key started a Question on the target Session').toBe(false)
     expectNoQuestionSettlement(scene, host, sessionX, workIndex, eventIndex, callId,
       'stale answer key while another Session is current')
 
-    // Return to X first: only its answerable seat admits Alt+W. Leaving the
-    // re-offered presentation again then proves withdrawal before the same
-    // live request is genuinely answered.
-    await resumeSession(clientA, sessionX, 'A re-enters the pending Session before withdrawal')
-    await waitFrame(clientA, '[1] Proceed', 'the same Question is re-offered before withdrawal')
-    await enterNavigationHold(clientA, '[1] Proceed', 'A leaves the re-offered Question')
-    await searchAndCommit(clientA, sessionY, 'A navigates away again before answering')
-    await waitFrameGone(clientA, '[1] Proceed', 'the re-offered Question was withdrawn again')
-    await resumeSession(clientA, sessionX, 'A re-enters the pending Session after withdrawal')
+    await resumeSession(clientA, sessionX, 'A re-enters the pending Session')
     await waitFrame(clientA, '[1] Proceed', 'the same Question is re-offered')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'A did not re-enter the pending Session').toBe(sessionX)
     expectNoQuestionSettlement(scene, host, sessionX, workIndex, eventIndex, callId,
       'navigation before answering')
 
-    const hostBefore = await hostIdentity(scene, host)
     await answerQuestion(scene, host, clientA, sessionX, callId, workIndex, eventIndex,
       'navigation reoffer answer')
+    await waitFrame(clientA, 'question answered', 'A reads the settled answer')
+    await waitFrame(clientB, 'question answered', 'B reads the settled answer')
     await waitFrameGone(clientB, '[1] Proceed', 'the other Client lost the one delivery')
-    await expectHostIdentityKept(scene, host, hostBefore, 'Question navigation reoffer')
-    await exitClientNormally(clientB, 'reoffer B')
-    await exitClientNormally(clientA, 'reoffer A')
+    await waitForEmptyComposer(clientB, 'the peer composer is an empty positive control')
+    const settledB = await clientB.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === sessionX
+        && record.transport === 'connected' && record.surfaceMounted === true,
+      'the peer remains mounted on the settled Session',
+    )
+    expect(settledB.openSessionId).toBe(sessionX)
+
+    // The ordinary loser/continuation responsibilities move onto this SAME real
+    // pending call after its one Host settlement.
+    const lateBoundary = durableEvents(scene, sessionX).length
+    await clientB.type('2')
+    await clientB.type('-late-editor')
+    await waitForComposerDraft(clientB, '2-late-editor', 'late option stayed in the peer editor')
+    await clientB.press('Ctrl+E', 'Ctrl+U')
+    await waitForEmptyComposer(clientB, 'late editor text cleared')
+    await expectHostIdentityKept(scene, host, hostBefore, 'before the peer exit')
+    await exitClientNormally(clientB, 'question peer')
+    expect((await clientA.state()).exited, 'A exited with B').toBe(false)
+    const attachedA = await clientA.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === sessionX
+        && record.transport === 'connected' && record.surfaceMounted === true,
+      'A remains attached after the peer exit',
+    )
+    expect(attachedA.openSessionId).toBe(sessionX)
+    await expectHostIdentityKept(scene, host, hostBefore, 'after the peer exit')
+
+    const followUpPrompt = 'ordinary shared question follow-up'
+    const followUpBoundary = await submitAuthoredPrompt(scene, clientA, sessionX, followUpPrompt,
+      'question follow-up')
+    const followUp = await scene.waitForSessionEvent(sessionX, followUpBoundary,
+      event => event.type === 'user/message' && event.data?.source?.kind === 'user'
+        && Array.isArray(event.data?.content)
+        && event.data.content.some((part: Record<string, any>) => part?.text === followUpPrompt),
+      'durable human follow-up')
+    const followUpSeq = followUp.seq
+    expect(followUpSeq, 'follow-up sequence').toBeTypeOf('number')
+    const turnStart = durableEvents(scene, sessionX)
+      .filter(event => event.type === 'turn/start' && typeof event.seq === 'number' && event.seq < followUpSeq!)
+      .at(-1)
+    expect(turnStart, 'follow-up turn/start').toBeDefined()
+    const followUpTurn = turnStart!.data?.turn
+    expect(followUpTurn, 'follow-up turn identity').toBeTypeOf('number')
+    await scene.waitForSessionEvent(sessionX, followUpBoundary,
+      event => event.type === 'turn/end' && event.data?.turn === followUpTurn
+        && event.data?.reason?.kind === 'completed',
+      'follow-up completed turn/end')
+    await scene.waitForSessionEvent(sessionX, followUpBoundary,
+      event => event.type === 'assistant/message' && event.data?.turn === followUpTurn
+        && Array.isArray(event.data?.message?.content)
+        && event.data.message.content.some((part: Record<string, any>) =>
+          typeof part?.text === 'string' && part.text.includes('question answered')),
+      'fresh answer in the follow-up Turn')
+    await expectHostIdentityKept(scene, host, hostBefore, 'after follow-up')
+
+    const finalEvents = durableEvents(scene, sessionX)
+    expect(finalEvents.filter(event => event.type === 'tool/call' && event.data?.name === 'ask_user_question'),
+      'more than one Question tool/call').toHaveLength(1)
+    expect(finalEvents.filter(event =>
+      event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId),
+    'more than one exact Question result').toHaveLength(1)
+    expect(finalEvents.slice(lateBoundary).some(event => event.type === 'tool/call' || event.type === 'tool/result'),
+      'late key produced tool activity').toBe(false)
+    expect(workEvents(host).filter(event => event.kind === 'question-settled' && event.sessionId === sessionX),
+      'more than one Question settlement').toHaveLength(1)
+    for (const prompt of ['question navigation reoffer question seed', followUpPrompt]) {
+      expect(finalEvents.filter(event => event.type === 'user/message' && event.data?.source?.kind === 'user'
+        && Array.isArray(event.data?.content)
+        && event.data.content.some((part: Record<string, any>) => part?.text === prompt)),
+      `durable occurrence for ${prompt}`).toHaveLength(1)
+    }
+    expect(finalEvents.some(event => event.type === 'user/message'
+      && Array.isArray(event.data?.content)
+      && event.data.content.some((part: Record<string, any>) => part?.text === '2-late-editor')),
+    'late editor text became durable input').toBe(false)
+    expect(durableEvents(scene, sessionY), 'the Question lifecycle changed the seed Session').toEqual(ySeedEvents)
+
+    await exitClientNormally(clientA, 'question navigation A')
     await scene.stopHost(host)
   } catch (error) {
     primary = error
@@ -635,15 +680,18 @@ test('reoffers the same Approval after navigating away without deciding it', asy
   const scene = await createSplitProcessScene()
   let primary: unknown
   try {
-    const { host, clientA, clientB, sessionX, sessionY, requestId, toolCallId } =
-      await startSharedApproval(scene, 'approval navigation reoffer')
+    const {
+      host, clientA, clientB, sessionX, sessionY, ySeedEvents,
+      seedRequestId, seedToolCallId, requestId, toolCallId,
+    } = await startSharedApproval(scene, 'approval navigation reoffer', { seedSearchTarget: true })
     const workIndex = workEvents(host).length
     const eventIndex = durableEvents(scene, sessionX).length
-    const yEventsBeforeNavigation = durableEvents(scene, sessionY)
     const marker = join(host.workloadRoot!, 'approval-allow.marker')
+    expect(requestId, 'X reused the Y seed request identity').not.toBe(seedRequestId)
+    expect(toolCallId, 'X reused the Y seed tool identity').not.toBe(seedToolCallId)
 
     await enterNavigationHold(clientA, '[y] Allow once', 'A leaves the pending Approval')
-    await searchAndCommit(clientA, sessionY, 'A commits the empty Session')
+    await searchAndCommit(clientA, sessionY, 'A commits the nonblank target Session')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'A did not commit the empty Session').toBe(sessionY)
     await waitFrameGone(clientA, '[y] Allow once', 'A committed Session paints no held Approval')
     expect(durableEvents(scene, sessionX).slice(eventIndex).some(event =>
@@ -653,7 +701,7 @@ test('reoffers the same Approval after navigating away without deciding it', asy
       event.type === 'tool/result' && String(event.data?.message?.toolCallId) === toolCallId),
     'navigating away produced an Approval result').toBe(false)
     expect(existsSync(marker), 'the approved command ran before the human decision').toBe(false)
-    expect(durableEvents(scene, sessionY), 'navigating to Y changed its durable log').toEqual(yEventsBeforeNavigation)
+    expect(durableEvents(scene, sessionY), 'the Approval lifecycle changed the seed Session').toEqual(ySeedEvents)
 
     await resumeSession(clientA, sessionX, 'A re-enters the pending Session')
     await waitFrame(clientA, '[y] Allow once', 'the same Approval is re-offered')

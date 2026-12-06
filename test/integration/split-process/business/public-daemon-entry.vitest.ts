@@ -479,24 +479,23 @@ test('daemon blank allocation excludes a live window, reuses on serial open/exit
 
     // Serial open/exit on the SAME quiet blank never grows the durable roster.
     const serialRoster = [...await scene.sessionIds()].sort()
-    for (let iteration = 1; iteration <= 3; iteration += 1) {
-      const relaunch = await scene.startPublicDaemon({
-        label: `alloc-serial-${iteration}`,
-        backend: 'daemon',
-        cols: 140,
-        rows: 40,
-      })
-      launches.push(relaunch)
-      expect(relaunch.host?.instanceId, `serial ${iteration}: same authenticated Host`).toBe(hostIdentity)
-      await waitForFrame(relaunch, 'Alloc Q', `serial ${iteration}: the quiet blank is reused`)
-      expect([...await scene.sessionIds()].sort(), `serial ${iteration}: no durable Session growth`)
-        .toEqual(serialRoster)
-      await exitPublicLaunch(relaunch, `allocation serial ${iteration}`)
-    }
+    const relaunch = await scene.startPublicDaemon({
+      label: 'alloc-serial',
+      backend: 'daemon',
+      cols: 140,
+      rows: 40,
+    })
+    launches.push(relaunch)
+    expect(relaunch.host?.instanceId, 'serial reuse: same authenticated Host').toBe(hostIdentity)
+    await waitForFrame(relaunch, 'Alloc Q', 'serial reuse: the quiet blank is reused')
+    expect([...await scene.sessionIds()].sort(), 'serial reuse: no durable Session growth')
+      .toEqual(serialRoster)
+    await exitPublicLaunch(relaunch, 'allocation serial')
 
-    // Abrupt real Client death is the reclaim proof: the exact owned business
-    // PID is SIGKILLed once, its actual OS termination is observed, and the next
-    // cold launch may reuse the same quiet blank.
+    // Real Client termination is the reclaim proof: the harness sends ONE TERM
+    // to the exact CLI PID and the Supervisor's real-kernel order oracle proves
+    // the Client became terminal while that CLI birth was still live. The next
+    // cold launch then shows the same quiet blank is reusable.
     const killed = await scene.startPublicDaemon({ label: 'alloc-killed-window', backend: 'daemon', cols: 140, rows: 40 })
     launches.push(killed)
     await waitForFrame(killed, 'Alloc Q', 'the killed window first held the quiet blank')

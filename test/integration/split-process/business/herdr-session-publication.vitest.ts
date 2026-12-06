@@ -216,6 +216,9 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
       expect(herdrSessionReportsAfter(lossInvocations, lossReleaseSeq!),
         'the loss window published a Session after the release').toHaveLength(0)
       expect(existsSync(holdPath(host)), 'the carrier hold released the held Turns').toBe(false)
+      expect((scene.sessionEvents(sessionB) ?? []).some(event =>
+        event.type === 'turn/end' && event.data?.turn === b.turn),
+      'the carrier hold settled the held Turn').toBe(false)
     } finally {
       await scene.releaseHerdrHostCarrierGap(host)
     }
@@ -257,6 +260,42 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     }
     expect(existsSync(holdPath(host)), 'the requalification released the held Turns').toBe(false)
 
+    // A second real Pane on the SAME held Session starts from the Host's
+    // opening running truth; the first Pane must stay working.
+    const peer = await scene.startClient({
+      label: 'herdr-publication-peer',
+      ...clientDirectories(scene, 'herdr-publication-peer'),
+      sessionId: sessionB,
+      herdr: true,
+    })
+    expect(peer.herdr, 'the peer Pane has no controlled Herdr fixture').not.toBeNull()
+    const peerPane = observeHerdrPane(peer.herdr!)
+    expect(peer.ready.openSessionId, 'the peer Pane attached another Session').toBe(sessionB)
+    expect(peer.ready.hostPid, 'the peer Pane attached another Host').toBe(hostPid)
+    expect(peer.ready.instanceId, 'the peer Pane attached another Host instance').toBe(hostInstanceId)
+    expect(peer.ready.businessPid, 'the two Panes share one business PID').not.toBe(client.ready.businessPid)
+    await peerPane.waitForStates(['working'], 'herdr publication peer opening working')
+    await pane.waitFor(invocations => herdrPaneStates(invocations).at(-1) === 'working',
+      'herdr publication first Pane still working after the peer opened')
+    expect(existsSync(holdPath(host)), 'the peer opening released the held Turns').toBe(false)
+
+    // The peer exit withdraws ONLY its own Pane: the Host work and the original
+    // Pane stay working while the Turns are still held.
+    const paneReleasesBeforePeerExit = releaseCount(pane.invocations())
+    const peerReleasesBeforeExit = releaseCount(peerPane.invocations())
+    await clearComposer(peer, { label: 'herdr publication peer before exit' })
+    await peer.exitGracefully()
+    await peerPane.waitFor(invocations => releaseCount(invocations) === peerReleasesBeforeExit + 1,
+      'herdr publication peer own exit release', 60_000)
+    expect(releaseCount(pane.invocations()), 'the peer exit withdrew the original Pane')
+      .toBe(paneReleasesBeforePeerExit)
+    await pane.waitFor(invocations => herdrPaneStates(invocations).at(-1) === 'working',
+      'herdr publication first Pane still working after the peer exit')
+    expect(existsSync(holdPath(host)), 'the peer exit released the held Turns').toBe(false)
+    expect((scene.sessionEvents(sessionB) ?? []).some(event =>
+      event.type === 'turn/end' && event.data?.turn === b.turn),
+    'the peer exit settled the held Turn').toBe(false)
+
     // Release the one barrier: BOTH real Turns complete; the current Session B
     // reports idle; no prompt is replayed and no Turn is cancelled.
     await pane.waitFor(invocations => herdrPaneStates(invocations).at(-1) === 'working',
@@ -290,11 +329,15 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     expect((await client.waitForSurfaceStatus(LIVE_ON(sessionB), 'herdr publication current owner')).openSessionId)
       .toBe(sessionB)
 
-    // Normal exit: exactly one fresh ordered release and no Session afterwards.
-    const releasesBeforeExit = releaseCount(pane.invocations())
+    // Normal exit: the primary Pane still holds the ONLY release counted from
+    // the sibling-exit cut, then adds exactly one own release. Reusing the
+    // original cut prevents a delayed extra release from being folded into the
+    // baseline.
+    expect(releaseCount(pane.invocations()), 'the primary Pane took another release before its own exit')
+      .toBe(paneReleasesBeforePeerExit)
     await clearComposer(client, { label: 'herdr publication before exit' })
     await client.exitGracefully()
-    await pane.waitFor(invocations => releaseCount(invocations) === releasesBeforeExit + 1,
+    await pane.waitFor(invocations => releaseCount(invocations) === paneReleasesBeforePeerExit + 1,
       'herdr publication own exit release', 60_000)
     {
       const kinds = herdrCommandKinds(pane.invocations())
@@ -312,6 +355,7 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
       for (const report of reports.slice(firstB)) assertDaemonResume(report, sessionB)
     }
     pane.assertOwnership({ paneId: client.herdr!.paneId, ppid: client.ready.businessPid })
+    peerPane.assertOwnership({ paneId: peer.herdr!.paneId, ppid: peer.ready.businessPid })
     hostObserver.assertEmpty('the Split Host during the publication journey')
     const hostAfter = await scene.hostStatus(host)
     expect(hostAfter.localHost?.hostPid, 'the Host PID changed').toBe(hostPid)
