@@ -107,7 +107,11 @@ interface ActionsPage {
   /** The verb list this page was last projected with (commit admission and
    *  index bookkeeping); the VIEW always re-derives from the current facts. */
   items: readonly ActionMenuItem[]
-  index: number
+  /** The verb the user selected — its IDENTITY. The SDK highlight index is
+   *  derived from it on every frame, and a commit re-proves that this very verb
+   *  is still offered by the current projection: an external accepted order can
+   *  never remap the selection onto the verb that took its row. */
+  selected: ActionMenuItem | undefined
   busy: boolean
   /** The ONE verb whose real request is in flight (busy presentation only). */
   pending: ActionMenuItem | undefined
@@ -1541,7 +1545,7 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
       ...(item === 'copy' || item === 'details' ? { badges: [{ text: 'read-only', tone: 'muted' as const }] } : {}),
     }
   })
-  const selected = page.items[page.index]
+  const selected = page.selected
   const actions = footerActions(panel).map((action): PickerAction => ({
     id: action.id,
     label: action.base === focusedFooter(panel) && panel.zone === 'footer' ? `${action.label} [Enter]` : action.label,
@@ -2010,7 +2014,7 @@ export class TspSessionBrowser {
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) return
-    panel.actionsPage = { target, items, index: 0, busy: false, pending: undefined, moveDecisions: captureMoveDecisions(panel, target), follow: undefined }
+    panel.actionsPage = { target, items, selected: items[0], busy: false, pending: undefined, moveDecisions: captureMoveDecisions(panel, target), follow: undefined }
     panel.page = 'actions'
     panel.pageVisit += 1
     panel.zone = 'list'
@@ -2786,7 +2790,7 @@ export class TspSessionBrowser {
     page.target = target
     page.items = items
     page.moveDecisions = captureMoveDecisions(panel, target)
-    page.index = Math.min(page.index, items.length - 1)
+    if (page.selected !== undefined && !items.includes(page.selected)) page.selected = undefined
     this.change(panel)
   }
 
@@ -2815,10 +2819,15 @@ export class TspSessionBrowser {
   private commitMenuItem(panel: SessionBrowserPanel, index: number, navigation: boolean): void {
     const page = panel.actionsPage
     if (panel.page !== 'actions' || page === undefined || page.busy) return
-    const item = page.items[Math.min(index, page.items.length - 1)]
-    if (item === undefined) return
+    // `index` is the SDK's own address of a row in the frame the event came
+    // from; a row that no longer exists in the CURRENT projection commits
+    // nothing (never the verb that took its place). `-1` names the selected
+    // identity (the footer Select / Enter), which may have been withdrawn.
+    const addressed = index < 0 ? page.selected : page.items[Math.min(index, page.items.length - 1)]
+    if (addressed === undefined) return
+    const item = addressed
     if (navigation && !NAVIGATION_MENU_ITEMS.has(item)) return
-    page.index = Math.min(index, page.items.length - 1)
+    page.selected = item
     switch (item) {
       case 'details': {
         if (page.target.sessionId === undefined) return
@@ -2911,10 +2920,6 @@ export class TspSessionBrowser {
     panel.request.onNewSession?.(workspaceId)
   }
 
-  private menuIndex(panel: SessionBrowserPanel): number {
-    return panel.actionsPage?.index ?? 0
-  }
-
   private menuItemIndex(panel: SessionBrowserPanel, item: string): number {
     const items = panel.actionsPage?.items ?? []
     return items.findIndex(candidate => actionMenuItemId(candidate) === item)
@@ -2938,7 +2943,7 @@ export class TspSessionBrowser {
           if (filter !== undefined) this.applyViewFilter(panel, filter)
           return
         }
-        this.commitMenuItem(panel, this.menuIndex(panel), false)
+        this.commitMenuItem(panel, -1, false)
         return
       }
       return
@@ -3012,6 +3017,11 @@ export class TspSessionBrowser {
         this.openView(panel)
         return
       case 'menu-highlight': {
+        if (panel.page === 'actions' && panel.actionsPage !== undefined) {
+          panel.actionsPage.selected = panel.actionsPage.items[Math.max(0, Math.min(intent.index, panel.actionsPage.items.length - 1))]
+          this.change(panel)
+          return
+        }
         if (panel.page === 'view') {
           if (panel.viewPage !== undefined) {
             panel.viewPage.index = Math.min(Math.max(0, intent.index), ARCHIVE_FILTERS.length - 1)
@@ -3021,7 +3031,7 @@ export class TspSessionBrowser {
         }
         const page = panel.actionsPage
         if (panel.page !== 'actions' || page === undefined) return
-        page.index = Math.min(Math.max(0, intent.index), page.items.length - 1)
+        page.selected = page.items[Math.min(Math.max(0, intent.index), page.items.length - 1)]
         this.change(panel)
         return
       }
@@ -3279,7 +3289,7 @@ export class TspSessionBrowser {
       : panel.actionsPage?.items.length ?? 0
     const at = panel.page === 'view'
       ? panel.viewPage?.index ?? 0
-      : panel.actionsPage?.index ?? 0
+      : panel.actionsPage === undefined || panel.actionsPage.selected === undefined ? 0 : Math.max(0, panel.actionsPage.items.indexOf(panel.actionsPage.selected))
     // SB-4A: the ONE local unmodified `p` shortcut inside the Actions page
     // only. It commits the SAME explicit sink as `Select`/Enter and exists only
     // while the exact page paints the applicable pin/unpin item.
@@ -3538,9 +3548,11 @@ export class TspSessionBrowser {
         const match = /^(back|select)#(\d+)$/u.exec(event.act ?? '')
         if (match === null || Number(match[2]) !== panel.revision) return undefined
         if (match[1] === 'back') return { kind: 'menu-back' }
+        // The footer Select names the SELECTED identity of the Actions page
+        // (never a row address: an external reorder can move rows under it).
         return panel.page === 'view'
           ? { kind: 'menu-commit', index: panel.viewPage?.index ?? 0 }
-          : { kind: 'menu-commit', index: this.menuIndex(panel) }
+          : { kind: 'menu-commit', index: -1 }
       }
       return undefined
     }

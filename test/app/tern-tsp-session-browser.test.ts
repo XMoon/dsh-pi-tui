@@ -4413,6 +4413,45 @@ test('a Folder Actions page states success only for its OWN Move outcome: the AC
   assert.equal(m.fatals.length, 0)
 })
 
+test('a natively selected Move whose verb the next frame no longer offers commits nothing — the highlight is never remapped onto the verb that took its row', async (t) => {
+  const moves: string[] = []
+  let published: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      return { kind: 'moved', workspaceIds: [...published], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(published)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(published).position(target),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  // The user natively selects Move UP: the highlight is that verb.
+  sendSelect(pane, 'action:move-up', picker(pane)!.id)
+  await waitUntil('Move up is the natively highlighted row', () => props(pane).selected === 'action:move-up')
+  // An EXTERNAL accepted order puts B first: the SAME page re-projects — Move
+  // up is gone and Move down now sits at Move up's old row.
+  published = ['ws-folder-b', 'ws-folder-a', 'ws-folder-c']
+  source.push({ type: 'order', workspaceIds: [...published] })
+  await waitUntil('the page re-projects with Move up gone', () =>
+    String(props(pane).subtitle).includes('Host order: 1 / 3') && !items(pane).some((item) => item.id === 'action:move-up'))
+  assert.notEqual(props(pane).selected, 'action:move-down', 'the withdrawn selection is NOT remapped onto Move down')
+  // The footer Select commits the SELECTED verb — withdrawn — so nothing is
+  // dispatched (never the opposite move that took the row).
+  sendPickerAction(pane, 'select', BROWSER)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, [], 'the stale selection committed nothing')
+  // A fresh explicit gesture on the re-projected page is legitimate.
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the fresh gesture reached the shared owner', () => moves.length === 1)
+  assert.deepEqual(moves, ['ws-folder-b:down'], 'the fresh gesture commits the verb it names')
+  assert.equal(m.fatals.length, 0)
+})
+
 test('an action token from a retired Folder page visit is inert', async (t) => {
   const renames: string[] = []
   const source = pinWorkspaceFacts()
