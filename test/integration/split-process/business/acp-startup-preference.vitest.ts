@@ -1,13 +1,17 @@
 /**
- * Split-process business anchor: the persisted ACP next-start preference.
+ * Split-process business anchor: the persisted ACP next-start preference and
+ * the real page's runtime control.
  *
  * The REAL `/acp` page writes `pi-tui-acp-preferences.autoStart` through the
- * official revision-checked settings writer. The runtime host stays disabled
- * and the SAME Host remains alive; the NEXT cold Host applies the preference
- * independently. The initial state and profile-isolation owner cover default Off.
+ * official revision-checked settings writer. The first generation's runtime
+ * host stays disabled and the SAME Host remains alive; the NEXT cold Host
+ * applies the preference independently. On that cold On generation the same
+ * page controls the live listener through its risk-confirmed Disable, Cancel
+ * and Enable actions while the Peer keeps its own route. The initial state and
+ * profile-isolation owner cover default Off.
  */
 
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -125,15 +129,25 @@ test('the page writes the next-start preference without touching the live listen
     peer = (await sceneA.startQualificationClients({ mode: 'peer-acp' }))[0]!
     const endpointA = endpointPath(sceneA)
     const hostBefore = await sceneA.hostStatus(hostA)
+    const sessionsBefore = new Set(await sceneA.sessionIds())
     expect(await sceneA.acpAutoStart(peer), 'the default preference starts Off').toMatchObject({
       ok: true,
       autoStart: false,
       userOverridden: false,
     })
 
+    // Opening the typed /acp deep link paints the page but binds no socket and
+    // writes no preference.
+    expect(existsSync(endpointA), 'a default-Off Host has no endpoint').toBe(false)
     await client.submit('/acp')
     await waitForFrame(client, frame => frame.includes('Settings · Host · ACP access'), 'the /acp page mounts')
     await waitForFrame(client, frame => /Listener\s+Disabled/u.test(frame), 'the runtime listener is disabled')
+    expect(existsSync(endpointA), 'opening /acp binds no socket').toBe(false)
+    expect(await sceneA.acpAutoStart(peer), 'opening /acp writes no preference').toMatchObject({
+      ok: true,
+      autoStart: false,
+      userOverridden: false,
+    })
 
     // Write On through the real page; the save keeps the SAME Host and
     // dispatches zero runtime writes.
@@ -153,6 +167,7 @@ test('the page writes the next-start preference without touching the live listen
 
     // Cold A applies On: the listener binds before Ready and serves.
     const coldA: SplitProcessHostHandle = await sceneA.startHost()
+    const coldHostBefore = await sceneA.hostStatus(coldA)
     await waitForPresent(endpointA, 'the cold On preference binds the endpoint')
     const coldRaw = new AcpRawPeer(await sceneA.openAcpRaw(coldA))
     expect((await coldRaw.initialize()).result?.protocolVersion, 'the cold On endpoint serves ACP v1').toBe(1)
@@ -192,14 +207,34 @@ test('the page writes the next-start preference without touching the live listen
     await waitForFrame(coldClient, frame => /Start automatically\s+On\b/u.test(frame), 'cold page paints the persisted On')
     const held = new AcpRawPeer(await sceneA.openAcpRaw(coldA))
     expect((await held.initialize()).result?.protocolVersion, 'the cold page Host holds a real ACP peer').toBe(1)
+    const enabledInfo = lstatSync(endpointA)
+    expect(enabledInfo.isSocket(), 'the enabled endpoint is a socket').toBe(true)
+    expect(enabledInfo.mode & 0o777, 'the enabled endpoint is 0600').toBe(0o600)
+
+    // Stage Disable → the risk copy → Escape Cancel keeps the SAME live socket
+    // inode and the held peer answerable; no write is dispatched.
     await selectRow(coldClient, 'Disable ACP')
     await coldClient.press('Enter')
     await waitForFrame(coldClient, frame => /Confirm \[Enter\]/u.test(frame) && /disconnect/iu.test(frame),
+      'cold page Disable confirmation')
+    await coldClient.press('Escape')
+    await waitForFrame(coldClient, frame => /Listener\s+Enabled/u.test(frame), 'cold page Cancel returns to enabled')
+    const cancelledInfo = lstatSync(endpointA)
+    expect(cancelledInfo.dev, 'Cancel keeps the same socket device').toBe(enabledInfo.dev)
+    expect(cancelledInfo.ino, 'Cancel keeps the same live socket inode').toBe(enabledInfo.ino)
+    expect((await held.initialize()).error, 'the held cold peer still answers after Cancel').toBeDefined()
+    expect(await sceneA.acpAccess(coldPeerHandle), 'the Peer still reads enabled after Cancel').toMatchObject({ status: 'enabled' })
+
+    // Stage again and confirm: the real socket retires and the held peer closes.
+    await selectRow(coldClient, 'Disable ACP')
+    await coldClient.press('Enter')
+    await waitForFrame(coldClient, frame => /Confirm \[Enter\]/u.test(frame),
       'cold page Disable confirmation')
     await coldClient.press('Enter')
     await waitForGone(endpointA, 'the cold page Disable retires the endpoint')
     expect((await held.waitTerminal(60_000)).kind, 'the held cold peer observes the socket close').toBe('socket-close')
     await waitForFrame(coldClient, frame => /Listener\s+Disabled/u.test(frame), 'cold page paints Disabled')
+    expect(await sceneA.acpAccess(coldPeerHandle), 'the Peer reads the confirmed disabled state').toMatchObject({ status: 'disabled' })
     await selectRow(coldClient, 'Enable ACP')
     await coldClient.press('Enter')
     await waitForFrame(coldClient, frame => /Listener\s+Enabled/u.test(frame), 'cold page re-enables the listener')
@@ -211,6 +246,7 @@ test('the page writes the next-start preference without touching the live listen
       autoStart: true,
       userOverridden: true,
     })
+    expect(await sceneA.acpAccess(coldPeerHandle), 'the page Enable restored the live listener').toMatchObject({ status: 'enabled' })
 
     // ── A selected Off save persists Off but leaves the SAME live listener
     // enabled; leaving and re-entering the page re-reads the fresh projection.
@@ -236,6 +272,9 @@ test('the page writes the next-start preference without touching the live listen
     await waitForFrame(coldClient, frame => frame.includes('Settings · Host · ACP access'), 'cold ACP page re-entry')
     await waitForFrame(coldClient, frame => /Listener\s+Enabled/u.test(frame), 'fresh page reads Enabled')
     await waitForFrame(coldClient, frame => /Start automatically\s+Off\b/u.test(frame), 'fresh page reads the persisted Off')
+    const coldHostAfter = await sceneA.hostStatus(coldA)
+    expect(coldHostAfter.localHost?.hostPid, 'the page controls keep the same Host PID').toBe(coldHostBefore.localHost?.hostPid)
+    expect(coldHostAfter.localHost?.instanceId, 'the page controls keep the same Host instance').toBe(coldHostBefore.localHost?.instanceId)
     await leaveSettings(coldClient)
     await coldClient.exitGracefully()
     coldClient = undefined
@@ -247,6 +286,8 @@ test('the page writes the next-start preference without touching the live listen
     const coldOff = await sceneA.startHost()
     expect((await sceneA.acpEndpointFacts(coldOff)).socket.present, 'the cold Off Host binds no endpoint').toBe(false)
     await sceneA.stopHost(coldOff)
+    const sessionsAfter = new Set(await sceneA.sessionIds())
+    expect([...sessionsAfter].filter(id => !sessionsBefore.has(id)), 'the preference and runtime pages create no Session').toEqual([])
 
     // The initial state and profile-isolation owner already prove default Off;
     // no second redundant Scene is installed here.

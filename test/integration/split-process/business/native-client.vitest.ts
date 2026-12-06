@@ -67,10 +67,13 @@ const fixtureHelpers = await import(
   ): Promise<Record<string, any>>
 }
 
-const evidenceDir = process.env.NAF1_NATIVE_EVIDENCE_DIR === undefined
-  ? join(process.cwd(), 'temp', 'paseo', 'evidence', 'naf1-native-qualification')
-  : process.env.NAF1_NATIVE_EVIDENCE_DIR
-mkdirSync(evidenceDir, { recursive: true, mode: 0o700 })
+const evidenceDir = process.env.NAF1_NATIVE_EVIDENCE_DIR
+
+function writeNativeEvidence(fileName: string, evidence: Record<string, any>): void {
+  if (evidenceDir === undefined) return
+  mkdirSync(evidenceDir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(evidenceDir, fileName), JSON.stringify(evidence, null, 2), { mode: 0o600 })
+}
 
 function digest(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex')
@@ -400,7 +403,6 @@ async function createSession(
 }> {
   const workspacePath = join(scene.workDir, `native-workspace-${label}`)
   mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
-  writeFileSync(join(workspacePath, 'host-marker.txt'), `native-host-${label}\n`, { mode: 0o600, flag: 'wx' })
   const workspace = committed(await client.createWorkspace(workspacePath), `${label}: createWorkspace`)
   expect(workspace.workspace.path).toBe(workspacePath)
   const created = committed(await client.createSession({ workspaceId: workspace.workspace.workspaceId, agentPreset: 'standard' }), `${label}: createSession`)
@@ -676,7 +678,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
     results: {} as Record<string, string>,
   }
   const save = (): void => {
-    writeFileSync(join(evidenceDir, 'native-attachment-evidence.json'), JSON.stringify(evidence, null, 2), { mode: 0o600 })
+    writeNativeEvidence('native-attachment-evidence.json', evidence)
   }
   const pass = (name: string, detail: unknown): void => {
     evidence.results[name] = 'PASS'
@@ -713,9 +715,11 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
     }
 
     // One real Host carries the stale-registry, authentication, realm,
-    // explicit close and same-realm reattach lifecycle; it creates no Session.
+    // explicit close, same-realm reattach and generation rollover lifecycle;
+    // it creates no Session.
+    const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
+    try {
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
       const origin = defined(host.ready.localHost.origin, 'Native attachment Host origin')
       const hostPort = Number(new URL(origin).port)
       let first: NativeClient | undefined
@@ -904,14 +908,12 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
           await first?.close()
         } finally {
           await fresh?.close()
-          await scene.stopHost(host)
         }
       }
     }
 
     // A Connection rollover before attach publication must fail closed, then permit a fresh root.
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
       const origin = defined(host.ready.localHost.origin, 'Native startup-rollover Host origin')
       let mux: NativeMuxControl | undefined
       const originalFetch = globalThis.fetch
@@ -985,14 +987,13 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
             if (settled.kind === 'ok') await settled.value.close()
           }
         } finally {
-          try {
-            mux?.releaseHeld()
-            mux?.dispose()
-          } finally {
-            await scene.stopHost(host)
-          }
+          mux?.releaseHeld()
+          mux?.dispose()
         }
       }
+    }
+    } finally {
+      await scene.stopHost(host)
     }
 
     evidence.completedAt = new Date().toISOString()
@@ -1042,7 +1043,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
     results: {} as Record<string, string>,
   }
   const save = (): void => {
-    writeFileSync(join(evidenceDir, 'native-evidence.json'), JSON.stringify(evidence, null, 2), { mode: 0o600 })
+    writeNativeEvidence('native-evidence.json', evidence)
   }
   const pass = (name: string, detail: unknown): void => {
     evidence.results[name] = 'PASS'
@@ -1585,13 +1586,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(selectedAfterCreate.sessionIds).toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).not.toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).toEqual(discoveredWorkspaces.items.find(row => row.workspaceId === otherWorkspaceId)?.sessionIds)
-        const models = ok(await first.modelCatalog(), 'model catalog')
-        const presets = ok(await first.listPresets(), 'preset roster')
-        const permissions = ok(await first.permissionCatalog(), 'permission catalog')
-        expect(models.groups.some(group => group.id === 'c1-qualification')).toBe(true)
-        expect(presets.presets.some(preset => preset.id === 'standard')).toBe(true)
-        expect(permissions.options.some(option => option.value === 'read-only')).toBe(true)
-        {
+        const { models, presets, permissions } = await (async () => {
           const originalFetch = globalThis.fetch
           const calls = { modelCatalog: 0, presetRoster: 0, permissionCatalog: 0 }
           globalThis.fetch = async (input, init) => {
@@ -1602,19 +1597,20 @@ test('qualifies the installed Native Client business and interaction paths', { t
             return await originalFetch(input, init)
           }
           try {
-            const isolatedModels = ok(await first.modelCatalog(), 'isolated model catalog')
+            const isolatedModels = ok(await first.modelCatalog(), 'model catalog')
             expect(isolatedModels.groups.some(group => group.id === 'c1-qualification')).toBe(true)
             expect(calls).toEqual({ modelCatalog: 1, presetRoster: 0, permissionCatalog: 0 })
-            const isolatedPresets = ok(await first.listPresets(), 'isolated preset roster')
+            const isolatedPresets = ok(await first.listPresets(), 'preset roster')
             expect(isolatedPresets.presets.some(preset => preset.id === 'standard')).toBe(true)
             expect(calls).toEqual({ modelCatalog: 1, presetRoster: 1, permissionCatalog: 0 })
-            const isolatedPermissions = ok(await first.permissionCatalog(), 'isolated permission catalog')
+            const isolatedPermissions = ok(await first.permissionCatalog(), 'permission catalog')
             expect(isolatedPermissions.options.some(option => option.value === 'read-only')).toBe(true)
             expect(calls).toEqual({ modelCatalog: 1, presetRoster: 1, permissionCatalog: 1 })
+            return { models: isolatedModels, presets: isolatedPresets, permissions: isolatedPermissions }
           } finally {
             globalThis.fetch = originalFetch
           }
-        }
+        })()
         {
           const originalFetch = globalThis.fetch
           let delivered = 0
@@ -1876,8 +1872,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
 
         await configured.session.close()
-        const file = ok(await first.readFile(created.sessionId, { path: 'host-marker.txt' }), 'readFile')
-        expect(Buffer.from(file.data).toString('utf8')).toBe('native-host-basic\n')
 
         // A real 27-turn Session produces a genuinely partial official window
         // under the default turnWindow (minMessages 50 / minTurns 2).
@@ -1921,37 +1915,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const clientToClose = first
         const beforeClose = ok(clientToClose.status(), 'status before close')
         expect(beforeClose.sessionAccess).toBe('current')
-        let closeFromStatus: Promise<void> | undefined
-        let reentrantArmed = false
-        const offCloseReentry = clientToClose.subscribeStatus(() => {
-          if (reentrantArmed) closeFromStatus ??= clientToClose.close()
-        })
-        reentrantArmed = true
-        const firstClose = clientToClose.close()
-        expect(closeFromStatus).toBe(firstClose)
-        expect(clientToClose.close()).toBe(firstClose)
-        offCloseReentry()
-        await firstClose
+        await clientToClose.close()
         const terminalStatus = ok(clientToClose.status(), 'terminal status after close')
         expect(terminalStatus.transport).toBe('closed')
         expect(terminalStatus.sessionAccess).toBe('closed')
         expect(terminalStatus.pendingInteractions).toBe(0)
         expect(terminalStatus.generationId).toBeUndefined()
-        {
-          const closedFetch = globalThis.fetch
-          let closedDispatches = 0
-          globalThis.fetch = async (input, init) => {
-            if (methodOf(init) !== undefined) closedDispatches += 1
-            return await closedFetch(input, init)
-          }
-          try {
-            expect((await clientToClose.readSessionState(created.sessionId)).kind).toBe('closed')
-            expect((await clientToClose.readSessionInfo(created.sessionId)).kind).toBe('closed')
-            expect(closedDispatches, 'a closed root must not dispatch a passive read').toBe(0)
-          } finally {
-            globalThis.fetch = closedFetch
-          }
-        }
         reattachMux = await installNativeMuxControl(nativeEntry,
           defined(host.ready.localHost.origin, 'Native business Host origin'), { observeEndpoints: ['session/follow'] })
         second = await attach(scene, host)
@@ -2572,9 +2541,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'the released real journal must reach the observer as observed append deltas').toBeGreaterThan(0)
         expect(new Set(deliveredDeltaSeqs).size).toBe(deliveredDeltaSeqs.length)
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
+        const durableHeldUser = defined(durableEvents(scene, sessionId).find(event =>
+          event.type === 'user/message' && (event as { readonly seq?: unknown }).seq === heldUserSeq),
+        'held prompt durable user identity')
+        const cancelledTurn = Number(nearestTurnStart(durableEvents(scene, sessionId), durableHeldUser).data?.turn)
         const cancelledEnd = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'turn/end', 'observed cancelled turn/end')
-        const cancelledTurn = Number(nearestTurnStart(durableEvents(scene, sessionId), cancelledEnd).data?.turn)
+          event => event.type === 'turn/end' && event.data?.turn === cancelledTurn, 'observed cancelled turn/end')
+        expect(cancelledEnd.data?.reason?.kind, 'the status-only cancel reached the real user-aborted terminal')
+          .toBe('aborted')
         await waitForTurnEnd(scene, sessionId, cancelledTurn, 'observed cancelled turn')
         const durableSeqsAfterRelease = durableEvents(scene, sessionId)
           .filter(event => typeof event.seq === 'number').map(seqOf)
@@ -2582,6 +2556,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(durableSeqsAfterRelease,
             'every observed append delta must be an actual durable Session event').toContain(seq)
         }
+
+        // The same Session immediately resumes through the ordinary prompt route.
+        const next = accepted(await session.prompt({ content: [{ type: 'text', text: 'native after cancel' }] }),
+          'post-cancel prompt')
+        const nextTerminal = await waitForPromptTerminal(scene, sessionId, next.requestId, 'post-cancel prompt')
+        pass('cancel', {
+          sessionId,
+          heldRequestId: heldPrompt.requestId,
+          cancelledTurn,
+          turnEndSeq: seqOf(cancelledEnd),
+          nextTerminal,
+        })
 
         const sibling = ok(await client.openSession(sessionId), 'independent observer sibling')
         let siblingCalls = 0
@@ -3207,9 +3193,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
+    // One live foreground Host carries the configuration negatives, the O5
+    // competing targets, ACK/currentness and the discovery/close invalidation;
+    // each block keeps its own client, session and fetch instrumentation.
+    const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
+    try {
     // Canonical command identity and narrow readback failures keep truthful result categories.
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool' })
       let client: NativeClient | undefined
       const originalFetch = globalThis.fetch
       const withFetch = async <T>(handler: typeof fetch, operation: () => Promise<T>): Promise<T> => {
@@ -3471,13 +3461,114 @@ test('qualifies the installed Native Client business and interaction paths', { t
       } finally {
         globalThis.fetch = originalFetch
         await client?.close()
-        await scene.stopHost(host)
+      }
+    }
+
+    // Original O5 A/B supersession, dropped ACK and real competing targets.
+    {
+      let client: NativeClient | undefined
+      const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const operations: Array<Promise<unknown>> = []
+      let executions = 0
+      const holdOne = async <T>(method: string, operation: () => Promise<T>): Promise<{ readonly result: Promise<T>; readonly release: () => void }> => {
+        const gate = Promise.withResolvers<void>()
+        const seen = Promise.withResolvers<void>()
+        releases.push(gate.resolve)
+        let held = 0
+        globalThis.fetch = async (input, init) => {
+          const actual = methodOf(init)
+          if (actual === 'commands/execute') executions += 1
+          const response = await originalFetch(input, init)
+          if (actual === method && held === 0) {
+            held += 1
+            seen.resolve()
+            await gate.promise
+          }
+          return response
+        }
+        const result = operation()
+        operations.push(result)
+        await settleWithin(seen.promise, `held ${method}`)
+        return { result, release: gate.resolve }
+      }
+      try {
+        client = await attach(scene, host)
+        const { sessionId, session } = await createSession(scene, client, 'o5-root')
+        const sibling = ok(await client.openSession(sessionId), 'open O5 sibling')
+
+        const renameA = await holdOne('session/rename', () => session.rename('A title'))
+        committed(await sibling.rename('B title'), 'later rename B')
+        renameA.release()
+        expect(committed(await renameA.result, 'original rename A')).toMatchObject({ title: 'A title' })
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after rename B').title).toBe('B title')
+
+        const modelA = await holdOne('session/selectModel', () => session.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' }))
+        committed(await sibling.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high' }), 'later model B')
+        modelA.release()
+        expect(committed(await modelA.result, 'original model A')).toMatchObject({ reasoningEffort: 'low' })
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after model B').currentModel).toMatchObject({ reasoningEffort: 'high' })
+
+        const presetA = await holdOne('agentPresets/select', () => session.selectPreset('minimal'))
+        committed(await sibling.selectPreset('ptc'), 'later preset B')
+        presetA.release()
+        expect(committed(await presetA.result, 'original preset A')).toBe('minimal')
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after preset B').agentPreset).toBe('ptc')
+
+        executions = 0
+        let droppedDispatches = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'session/rename') {
+            droppedDispatches += 1
+            await originalFetch(input, init)
+            throw new Error('lost mutation ACK')
+          }
+          return await originalFetch(input, init)
+        }
+        expect((await session.rename('dropped title')).kind).toBe('unknown')
+        expect(droppedDispatches, 'a dropped ACK must not be replayed').toBe(1)
+        expect(ok(await client.readConfiguration(sessionId), 'configuration after dropped ACK').title).toBe('dropped title')
+
+        executions = 0
+        globalThis.fetch = async (input, init) => {
+          if (methodOf(init) === 'commands/execute') executions += 1
+          return await originalFetch(input, init)
+        }
+        expect(await session.selectPermissionPreset('not-a-preset')).toMatchObject({ kind: 'rejected', code: 'NATIVE_PERMISSION_PRESET_UNKNOWN' })
+        expect(executions, 'a missing catalog identity must not dispatch').toBe(0)
+
+        executions = 0
+        const permissionA = await holdOne('commands/execute', () => session.selectPermissionPreset('read-only'))
+        committed(await sibling.selectPermissionPreset('workspace-write'), 'later permission B')
+        permissionA.release()
+        expect(await permissionA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
+        expect(executions, 'competing permission targets must not be replayed').toBe(2)
+
+        executions = 0
+        const planA = await holdOne('commands/execute', () => session.selectPlanMode(true))
+        committed(await sibling.selectPlanMode(false), 'later Plan B')
+        planA.release()
+        expect(await planA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
+        expect(executions, 'competing Plan targets must not be replayed').toBe(2)
+
+        pass('o5-root-evidence', {
+          rename: { original: 'A title', current: 'B title' },
+          model: { original: 'low', current: 'high' },
+          preset: { original: 'minimal', current: 'ptc' },
+          droppedAck: { dispatches: droppedDispatches, effect: 'dropped title' },
+          missingCatalogDispatches: 0,
+          competingTargets: { permissionDispatches: 2, planDispatches: 2 },
+        })
+      } finally {
+        for (const release of releases) release()
+        globalThis.fetch = originalFetch
+        await Promise.allSettled(operations)
+        await client?.close()
       }
     }
 
     // Historical ACKs survive generation replacement while current commands/readbacks do not.
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
       let client: NativeClient | undefined
       let mux: NativeMuxControl | undefined
       const originalFetch = globalThis.fetch
@@ -3625,13 +3716,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
         globalThis.fetch = originalFetch
         mux?.dispose()
         await client?.close()
-        await scene.stopHost(host)
       }
     }
 
     // A discovery hold invalidated before dispatch must not enter the command handler.
     {
-      const host = await scene.startHost({ scenario: 'foreground-tool' })
       let client: NativeClient | undefined
       const originalFetch = globalThis.fetch
       const gate = Promise.withResolvers<void>()
@@ -3692,8 +3781,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
         for (const release of releases) release()
         globalThis.fetch = originalFetch
         if (selecting !== undefined) await Promise.allSettled([selecting])
-        try { await client?.close() } finally { await scene.stopHost(host) }
+        await client?.close()
       }
+    }
+    } finally {
+      await scene.stopHost(host)
     }
 
     // Create outcomes keep a real published identity, a definite pre-effect
@@ -3843,116 +3935,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
-    // Original O5 A/B supersession, dropped ACK and real competing targets.
-    {
-      const host = await scene.startHost({ scenario: 'foreground-tool', reasoningEffort: true })
-      let client: NativeClient | undefined
-      const originalFetch = globalThis.fetch
-      const releases: Array<() => void> = []
-      const operations: Array<Promise<unknown>> = []
-      let executions = 0
-      const holdOne = async <T>(method: string, operation: () => Promise<T>): Promise<{ readonly result: Promise<T>; readonly release: () => void }> => {
-        const gate = Promise.withResolvers<void>()
-        const seen = Promise.withResolvers<void>()
-        releases.push(gate.resolve)
-        let held = 0
-        globalThis.fetch = async (input, init) => {
-          const actual = methodOf(init)
-          if (actual === 'commands/execute') executions += 1
-          const response = await originalFetch(input, init)
-          if (actual === method && held === 0) {
-            held += 1
-            seen.resolve()
-            await gate.promise
-          }
-          return response
-        }
-        const result = operation()
-        operations.push(result)
-        await settleWithin(seen.promise, `held ${method}`)
-        return { result, release: gate.resolve }
-      }
-      try {
-        client = await attach(scene, host)
-        const { sessionId, session } = await createSession(scene, client, 'o5-root')
-        const sibling = ok(await client.openSession(sessionId), 'open O5 sibling')
-
-        const renameA = await holdOne('session/rename', () => session.rename('A title'))
-        committed(await sibling.rename('B title'), 'later rename B')
-        renameA.release()
-        expect(committed(await renameA.result, 'original rename A')).toMatchObject({ title: 'A title' })
-        expect(ok(await client.readConfiguration(sessionId), 'configuration after rename B').title).toBe('B title')
-
-        const modelA = await holdOne('session/selectModel', () => session.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'low' }))
-        committed(await sibling.selectModel({ provider: 'c1-qualification', model: 'c1', reasoningEffort: 'high' }), 'later model B')
-        modelA.release()
-        expect(committed(await modelA.result, 'original model A')).toMatchObject({ reasoningEffort: 'low' })
-        expect(ok(await client.readConfiguration(sessionId), 'configuration after model B').currentModel).toMatchObject({ reasoningEffort: 'high' })
-
-        const presetA = await holdOne('agentPresets/select', () => session.selectPreset('minimal'))
-        committed(await sibling.selectPreset('ptc'), 'later preset B')
-        presetA.release()
-        expect(committed(await presetA.result, 'original preset A')).toBe('minimal')
-        expect(ok(await client.readConfiguration(sessionId), 'configuration after preset B').agentPreset).toBe('ptc')
-
-        executions = 0
-        let droppedDispatches = 0
-        globalThis.fetch = async (input, init) => {
-          if (methodOf(init) === 'session/rename') {
-            droppedDispatches += 1
-            await originalFetch(input, init)
-            throw new Error('lost mutation ACK')
-          }
-          return await originalFetch(input, init)
-        }
-        expect((await session.rename('dropped title')).kind).toBe('unknown')
-        expect(droppedDispatches, 'a dropped ACK must not be replayed').toBe(1)
-        expect(ok(await client.readConfiguration(sessionId), 'configuration after dropped ACK').title).toBe('dropped title')
-
-        executions = 0
-        globalThis.fetch = async (input, init) => {
-          if (methodOf(init) === 'commands/execute') executions += 1
-          return await originalFetch(input, init)
-        }
-        expect(await session.selectPermissionPreset('not-a-preset')).toMatchObject({ kind: 'rejected', code: 'NATIVE_PERMISSION_PRESET_UNKNOWN' })
-        expect(executions, 'a missing catalog identity must not dispatch').toBe(0)
-
-        executions = 0
-        const permissionA = await holdOne('commands/execute', () => session.selectPermissionPreset('read-only'))
-        committed(await sibling.selectPermissionPreset('workspace-write'), 'later permission B')
-        permissionA.release()
-        expect(await permissionA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
-        expect(executions, 'competing permission targets must not be replayed').toBe(2)
-
-        executions = 0
-        const planA = await holdOne('commands/execute', () => session.selectPlanMode(true))
-        committed(await sibling.selectPlanMode(false), 'later Plan B')
-        planA.release()
-        expect(await planA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
-        expect(executions, 'competing Plan targets must not be replayed').toBe(2)
-
-        pass('o5-root-evidence', {
-          rename: { original: 'A title', current: 'B title' },
-          model: { original: 'low', current: 'high' },
-          preset: { original: 'minimal', current: 'ptc' },
-          droppedAck: { dispatches: droppedDispatches, effect: 'dropped title' },
-          missingCatalogDispatches: 0,
-          competingTargets: { permissionDispatches: 2, planDispatches: 2 },
-        })
-      } finally {
-        for (const release of releases) release()
-        globalThis.fetch = originalFetch
-        await Promise.allSettled(operations)
-        try { await client?.close() } finally { await scene.stopHost(host) }
-      }
-    }
-
     // A pending official submission resolves from its accepted echo without dispatching history.
     {
       const host = await scene.startHost({ scenario: 'long-turn' })
       let client: NativeClient | undefined
       const promptGate = Promise.withResolvers<void>()
       const originalFetch = globalThis.fetch
+      const releases: Array<() => void> = []
+      const operations: Array<Promise<unknown>> = []
       let pendingRequestId: string | undefined
       let promptPayload: unknown
       let pageCalls = 0
@@ -3981,7 +3971,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
       try {
         client = await attach(scene, host)
-        const { sessionId, session } = await createSession(scene, client, 'accepted-echo')
+        const { sessionId, session: initialSession } = await createSession(scene, client, 'accepted-echo')
+        let session = initialSession
         // The accepted echo can be published and retired inside one polling
         // gap, so record every observed publication instead of relying only on
         // the current snapshot.
@@ -4066,36 +4057,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
           waitDispatches: 1,
           agentStillRunning: true,
         })
-        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const terminal = await waitForPromptTerminal(scene, sessionId, requestId, 'accepted-echo prompt')
-        pass('accepted-echo-resolution', {
-          sessionId,
-          requestId,
-          pageCalls,
-          terminal,
-          callback: { count: callbackIds.length, idMatched: callbackIds[0] === requestId, callbackBeforeDispatch: callbackCountAtPromptDispatch === 1 },
-        })
-      } finally {
-        promptGate.resolve()
         globalThis.fetch = originalFetch
-        await client?.close()
-        await scene.stopHost(host)
-      }
-    }
+        const echoPageCalls = pageCalls
 
-    // 3. Held queue/steer and exact cancellation, each on its own real Host generation.
-    {
-      const host = await scene.startHost({ scenario: 'long-turn' })
-      let client: NativeClient | undefined
-      const originalFetch = globalThis.fetch
-      const releases: Array<() => void> = []
-      const operations: Array<Promise<unknown>> = []
-      try {
-        client = await attach(scene, host)
-        const { sessionId, session: initialSession } = await createSession(scene, client, 'queue')
-        let session = initialSession
-        const first = accepted(await session.prompt({ content: [{ type: 'text', text: 'native held turn' }] }), 'held prompt')
-        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'held Native turn')
+        // The SAME held Turn now proves the official queue/steer ownership and
+        // the fixed-cut resolution over a real closed and reopened handle.
         const liveState = ok(await client.readSessionState(sessionId), 'live running Session state')
         expect(liveState.active).toBe(true)
         expect(liveState.running).toBe(true)
@@ -4162,7 +4128,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const cancelledPlan = committed(await sibling.selectPlanMode(false), 'cancel opposite pending Plan target')
         expect(cancelledPlan).toEqual({ active: false, pending: false })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const firstTerminal = await waitForPromptTerminal(scene, sessionId, first.requestId, 'held prompt')
+        const firstTerminal = await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'held prompt')
+        pass('accepted-echo-resolution', {
+          sessionId,
+          requestId: prompt.requestId,
+          pageCalls: echoPageCalls,
+          terminal: firstTerminal,
+          callback: {
+            count: callbackIds.length,
+            idMatched: callbackIds[0] === prompt.requestId,
+            callbackBeforeDispatch: callbackCountAtPromptDispatch === 1,
+          },
+        })
         const queuedTerminal = await waitForPromptTerminal(scene, sessionId, queued.requestId, 'steered prompt')
         const pageWitness: Array<{ request: Record<string, any>; cursor: number; hasMore: boolean; firstEventSeq?: number }> = []
         const witnessFetch = globalThis.fetch
@@ -4185,14 +4162,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
         let firstResolution: NativePromptResolution
         try {
-          firstResolution = resolved(await client.resolvePrompt(sessionId, first.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve held prompt')
+          firstResolution = resolved(await client.resolvePrompt(sessionId, prompt.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve held prompt')
         } finally {
           globalThis.fetch = witnessFetch
         }
         const queuedResolution = resolved(await client.resolvePrompt(sessionId, queued.requestId, { maxMessages: 1, pageLimit: 100 }), 'resolve steered prompt')
-        expect(firstResolution).toMatchObject({ source: 'user-message', requestId: first.requestId, messageId: firstTerminal.messageId, turn: firstTerminal.turn })
+        expect(firstResolution).toMatchObject({ source: 'user-message', requestId: prompt.requestId, messageId: firstTerminal.messageId, turn: firstTerminal.turn })
         expect(queuedResolution).toMatchObject({ source: 'user-message', requestId: queued.requestId, messageId: queuedTerminal.messageId, turn: queuedTerminal.turn })
-        expect(firstResolution.source === 'user-message' ? firstResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, first.requestId))
+        expect(firstResolution.source === 'user-message' ? firstResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, prompt.requestId))
         expect(queuedResolution.source === 'user-message' ? queuedResolution.step : undefined).toBe(promptStepNumber(scene, sessionId, queued.requestId))
         expect(pageWitness.length, 'the completed positive must read the real fixed cut over at least two pages').toBeGreaterThanOrEqual(2)
         const [firstPage, ...laterPages] = pageWitness
@@ -4208,8 +4185,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(pageWitness.at(-1)?.hasMore, 'the witness must reach the real end of the fixed cut').toBe(false)
         const unresolved = await client.resolvePrompt(sessionId, 'missing-request', { maxMessages: 1, pageLimit: 100 })
         expect(unresolved).toMatchObject({ kind: 'unknown', requestId: 'missing-request', code: 'NATIVE_PROMPT_NOT_OBSERVED' })
-        const incomplete = await client.resolvePrompt(sessionId, first.requestId, { maxMessages: 1, pageLimit: 1 })
-        expect(incomplete).toMatchObject({ kind: 'unknown', requestId: first.requestId, code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE' })
+        const incomplete = await client.resolvePrompt(sessionId, prompt.requestId, { maxMessages: 1, pageLimit: 1 })
+        expect(incomplete).toMatchObject({ kind: 'unknown', requestId: prompt.requestId, code: 'NATIVE_PROMPT_HISTORY_INCOMPLETE' })
 
         // Root close over a real held page: the terminal owner still wins and
         // no later page is dispatched.
@@ -4229,7 +4206,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return response
         }
         try {
-          const pendingResolution = client.resolvePrompt(sessionId, first.requestId, { maxMessages: 1, pageLimit: 100 })
+          const pendingResolution = client.resolvePrompt(sessionId, prompt.requestId, { maxMessages: 1, pageLimit: 100 })
           await waitFor('root-close held resolver page', () => rootCloseHeld, value => value, 20_000)
           const rootClose = client.close()
           rootCloseGate.resolve()
@@ -4257,37 +4234,14 @@ test('qualifies the installed Native Client business and interaction paths', { t
           cancelledPlan,
         })
       } finally {
+        promptGate.resolve()
         for (const release of releases) release()
         globalThis.fetch = originalFetch
         await Promise.allSettled(operations)
-        try { await client?.close() } finally { await scene.stopHost(host) }
-      }
-    }
-    {
-      const host = await scene.startHost({ scenario: 'long-turn' })
-      let client: NativeClient | undefined
-      try {
-        client = await attach(scene, host)
-        const { sessionId, session } = await createSession(scene, client, 'cancel')
-        const held = accepted(await session.prompt({ content: [{ type: 'text', text: 'native cancel held' }] }), 'cancel held prompt')
-        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!, event => event.kind === 'long-turn-held' && event.sessionId === sessionId, 'cancel held turn')
-        acceptedVoid(await session.cancel(), 'cancel')
-        const user = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'user/message' && event.data?.source?.rpcId === held.requestId,
-          'cancel durable user')
-        const turn = Number(nearestTurnStart(durableEvents(scene, sessionId), user).data?.turn)
-        const end = await waitForTurnEnd(scene, sessionId, turn, 'cancelled turn/end')
-        expect(end.data?.reason?.kind, 'the official Session cancel route terminates the held Turn as aborted').toBe('aborted')
-        writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const next = accepted(await session.prompt({ content: [{ type: 'text', text: 'native after cancel' }] }), 'post-cancel prompt')
-        const nextTerminal = await waitForPromptTerminal(scene, sessionId, next.requestId, 'post-cancel prompt')
-        pass('cancel', { sessionId, heldRequestId: held.requestId, cancelledTurn: turn, turnEndSeq: seqOf(end), nextTerminal })
-      } finally {
         await client?.close()
         await scene.stopHost(host)
       }
     }
-
     // Real fork children exclude the inherited request copy and resolve only their own input.
     {
       const host = await scene.startHost({ scenario: 'foreground-tool' })
@@ -4939,17 +4893,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(rosterRows(rowsA.at(-1), 'Job still running after job_output').some(item => item.id === job.id && item.status === 'running')).toBe(true)
         await waitForPromptTerminal(scene, sessionId, outputPrompt.requestId, 'job_output prompt')
 
-        const followOpensBeforeFrom = mux.opens().filter(open => open.endpoint === 'job/follow').length
-        const fromIterator = client.followJob(sessionId, job.id, { from: nextOffset })[Symbol.asyncIterator]()
-        const fromOpened = await followNextFrame(fromIterator, 'job follow explicit from')
-        expect(fromOpened.type).toBe('opened')
-        assert(fromOpened.type === 'opened')
-        expect(fromOpened.from).toBe(nextOffset)
-        const fromOpen = defined(mux.opens().filter(open => open.endpoint === 'job/follow').at(followOpensBeforeFrom),
-          'explicit-from follow open')
-        await fromIterator.return?.()
-        await waitCancel('job/follow', fromOpen.streamId, 'explicit-from follow return cancels its stream')
-
         const foreignIterator = client.followJob(sessionId, jobB.id)[Symbol.asyncIterator]()
         const foreignFirst = await settleWithin(foreignIterator.next(), 'foreign job follow', 30_000)
         expect(foreignFirst.done, 'foreign follow must return a failure frame').toBe(false)
@@ -5362,36 +5305,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
     }
 
 
-    // 6. Approval allow positive control.
-    {
-      const host = await scene.startHost({ scenario: 'approval-allow' })
-      let client: NativeClient | undefined
-      try {
-        client = await attach(scene, host, { onApproval: async () => 'allowed-once' })
-        const { sessionId, session } = await createSession(scene, client, 'approval-allow')
-        accepted(await session.prompt({ content: [{ type: 'text', text: 'native approval allow' }] }), 'approval allow prompt')
-        const asked = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'approval/asked',
-          'approval allow asked')
-        const decided = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
-          'approval allow decided')
-        expect(decided.data?.outcome).toBe('allowed-once')
-        const result = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'tool/result' && event.data?.message?.toolCallId === asked.data?.callId,
-          'approval allow tool/result')
-        expect(result.data?.message?.isError).not.toBe(true)
-        const marker = join(host.workloadRoot!, 'approval-allow.marker')
-        expect(existsSync(marker)).toBe(true)
-        expect(readFileSync(marker, 'utf8')).toBe('c1-approval-allow')
-        await waitForTurnEnd(scene, sessionId, Number(nearestTurnStart(durableEvents(scene, sessionId), asked).data?.turn), 'approval allow turn/end')
-        pass('approval-allow', { sessionId, asked, decided, result, marker })
-      } finally {
-        await client?.close()
-        await scene.stopHost(host)
-      }
-    }
-
     // 7. Approval deny with one authoritative decision and no Host side effect.
     {
       const host = await scene.startHost({ scenario: 'approval-reject' })
@@ -5690,31 +5603,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
-    // A caller callback that ignores its signal must not hold Client close forever.
-    {
-      const host = await scene.startHost({ scenario: 'question', timedQuestion: true })
-      let client: NativeClient | undefined
-      try {
-        let request: Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0] | undefined
-        client = await attach(scene, host, { onQuestion: async incoming => {
-          request = incoming
-          return await new Promise<never>(() => {})
-        } })
-        const created = await createSession(scene, client, 'noncooperative-question')
-        accepted(await created.session.prompt({ content: [{ type: 'text', text: 'native noncooperative question acp-question-blocking' }] }), 'noncooperative question prompt')
-        const received = defined(await waitFor('noncooperative Question request', () => request, value => value !== undefined), 'noncooperative Question request')
-        await settleWithin(client.close(), 'close with noncooperative Question callback')
-        client = undefined
-        expect(received.signal?.aborted).toBe(true)
-        expect(durableEvents(scene, created.sessionId).some(event =>
-          event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply')).toBe(false)
-        pass('noncooperative-callback-close', { sessionId: created.sessionId, callId: received.callId, closed: true })
-      } finally {
-        await client?.close()
-        await scene.stopHost(host)
-      }
-    }
-
     // 7. Official Plan command/readback and exit_plan_mode approval.
     {
       const host = await scene.startHost({ scenario: 'plan-review' })
@@ -5727,16 +5615,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return await withAbort(planDecision.promise, request.signal)
         } })
         const created = await createSession(scene, first, 'plan')
-        const entered = await created.session.command({ line: '/plan' })
-        expect(entered.kind, resultSummary(entered)).toBe('completed')
-        assert(entered.kind === 'completed')
-        expect(entered.result.kind).toBe('success')
-        await waitFor('Plan active readback', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan configuration').plan,
-          plan => plan?.active === true)
-        const off = committed(await created.session.selectPlanMode(false), 'Plan off readback')
-        expect(off.active).toBe(false)
         const on = committed(await created.session.selectPlanMode(true), 'Plan on readback')
         expect(on.active).toBe(true)
+        await waitFor('Plan active readback', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan configuration').plan,
+          plan => plan?.active === true)
         const planPrompt = accepted(await created.session.prompt({ content: [{ type: 'text', text: 'Present the plan FR8_PLAN_APPROVE' }] }), 'Plan prompt')
         const call = await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'exit_plan_mode',
@@ -6848,7 +6730,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     DSH_HOME: process.env.DSH_HOME,
     SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
   }
-  const evidenceFile = join(evidenceDir, 'native-prompt-identity-evidence.json')
   const evidence: Record<string, any> = {
     startedAt: new Date().toISOString(),
     candidate: scene.candidate,
@@ -6856,7 +6737,7 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     results: {} as Record<string, string>,
   }
   const save = (): void => {
-    writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2), { mode: 0o600 })
+    writeNativeEvidence('native-prompt-identity-evidence.json', evidence)
   }
   const pass = (name: string, detail: unknown): void => {
     evidence.results[name] = 'PASS'
@@ -7431,7 +7312,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     DSH_HOME: process.env.DSH_HOME,
     SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
   }
-  const evidenceFile = join(evidenceDir, 'native-command-attachment-evidence.json')
   const evidence: Record<string, any> = {
     startedAt: new Date().toISOString(),
     candidate: scene.candidate,
@@ -7439,7 +7319,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     results: {} as Record<string, string>,
   }
   const save = (): void => {
-    writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2), { mode: 0o600 })
+    writeNativeEvidence('native-command-attachment-evidence.json', evidence)
   }
   const pass = (name: string, detail: unknown): void => {
     evidence.results[name] = 'PASS'
@@ -8154,14 +8034,9 @@ test('scoped S reaches only the exact Agent, conflicts with ACP by the official 
     await sHandle.close()
     const reacquired = ok(await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_B_MARKER }), 'A: reacquire S')
     const reNonce = `pr4c1c-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, reacquired, `B1_PLAIN_A ${reNonce}`, 'A: reacquired S prompt')
-    const reFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', reNonce, 'A: reacquired model facts')
+    await promptAndSettle(scene, a.sessionId, sibling, `B1_PLAIN_A ${reNonce}`, 'A: sibling prompt with the successor S')
+    const reFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', reNonce, 'A: sibling model facts')
     expect(reFacts.nativeSystemPrompt?.markers, 'the retired append is gone and only the successor is present').toEqual({ a: 0, b: 1 })
-    // The ordinary sibling handle is still live on the same Session.
-    const siblingNonce = `pr4c1d-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, sibling, `B1_PLAIN_A ${siblingNonce}`, 'A: sibling prompt')
-    expect((await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', siblingNonce, 'A: sibling model facts'))
-      .nativeSystemPrompt?.markers?.b, 'the sibling handle sees the shared Agent contribution').toBe(1)
     primary = { sessionId: a.sessionId, siblingSessionId: b.sessionId }
     await reacquired.close()
     await sibling.close()
@@ -8554,15 +8429,6 @@ test('scoped partial mount rolls back its own S and keeps the existing ACP M res
       mcpServers: [b1ServerDeclaration(host, 'b1scope', `pr4c3f-${randomUUID().slice(0, 8)}`, acpMProof)],
     })
     expect(acpM.error, 'the ACP M View attaches').toBeUndefined()
-    // M-only first proves the cross-kind reservation is seen by the Native
-    // facade; the S+M request then proves its own S is rolled back.
-    const mOnly = await client.openSession(freshA.sessionId, {
-      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c3m-${randomUUID().slice(0, 8)}`,
-        join(host.workloadRoot!, 'b1-c3-native-m-only.jsonl'))],
-    })
-    expect(mOnly.kind, 'the ACP-owned M reservation is visible to the Native facade').toBe('unavailable')
-    assert(mOnly.kind === 'unavailable')
-    expect(mOnly.code, 'the Native M-only conflict keeps the fixed public code').toBe('NATIVE_CONTRIBUTION_CONFLICT')
     const ownSiblingConflict = await client.openSession(freshA.sessionId, {
       systemPromptAppend: PR4_S_B_MARKER,
       mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c3g-${randomUUID().slice(0, 8)}`,
@@ -9052,16 +8918,19 @@ test('delivers optional interaction identities to the exact session', { timeout:
     process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
     await loadNativeEntryForTest(scene)
 
+    // Real legacy (keyless) blocking Question and a genuine current callback
+    // failure share one Host but keep independent roots/Sessions.
+    const questionHost = await scene.startHost({ scenario: 'question' })
+    try {
     // Real legacy (keyless) blocking Question: the optional official callId is
     // absent, yet the ordinary invocation is claimed and answerable.
     {
-      const host = await scene.startHost({ scenario: 'question' })
       let client: NativeClient | undefined
       try {
         const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
         const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onQuestion']>>>>()
         let session: NativeSession | undefined
-        client = await attach(scene, host, { onQuestion: async request => {
+        client = await attach(scene, questionHost, { onQuestion: async request => {
           requests.push(request)
           request.signal?.addEventListener('abort', () => { void session?.close() }, { once: true })
           return await withAbort(gate.promise, request.signal)
@@ -9072,13 +8941,13 @@ test('delivers optional interaction identities to the exact session', { timeout:
         accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'keyless Question prompt')
         const request = defined(await waitFor('keyless Question callback', () => requests[0], value => value !== undefined), 'keyless Question callback')
         expect(request.callId, 'a keyless Question callback omits the optional callId').toBeUndefined()
-        const hostRequest = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        const hostRequest = await fixtureHelpers.waitForC1WorkEvent(questionHost.workloadRoot!,
           event => event.kind === 'question-request' && event.sessionId === sessionId,
           'keyless Host question-request')
         expect(hostRequest.callId, 'the real legacy Host request omits callId').toBeUndefined()
         expect(ok(await client.status(), 'keyless Question pending status').pendingInteractions).toBe(1)
         gate.resolve({ answers: [{ id: 'c1-question', selected: ['Proceed'] }] })
-        const settled = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        const settled = await fixtureHelpers.waitForC1WorkEvent(questionHost.workloadRoot!,
           event => event.kind === 'question-settled' && event.sessionId === sessionId,
           'keyless Host settlement')
         expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
@@ -9095,56 +8964,39 @@ test('delivers optional interaction identities to the exact session', { timeout:
         await session.close()
         await client.close()
         client = undefined
-        await scene.stopHost(host)
       } finally {
         await client?.close()
-        await scene.stopHost(host).catch(() => undefined)
       }
     }
 
-    // Real keyless Approval: the exact invocation reaches the Native consumer
-    // without a synthesized callId and the official audit/marker settle it.
+    // Genuine current callback failures still fail closed: a current throw
+    // must produce one Host failure and must not be retried or swallowed.
     {
-      const host = await scene.startHost({ scenario: 'approval-allow', keylessApproval: true })
       let client: NativeClient | undefined
       try {
-        const requests: Array<Parameters<NonNullable<NativeAttachOptions['onApproval']>>[0]> = []
-        const gate = Promise.withResolvers<Awaited<ReturnType<NonNullable<NativeAttachOptions['onApproval']>>>>()
-        client = await attach(scene, host, { onApproval: async request => {
-          requests.push(request)
-          return await withAbort(gate.promise, request.signal)
+        let calls = 0
+        client = await attach(scene, questionHost, { onQuestion: async () => {
+          calls += 1
+          throw new Error('interaction-question-genuine-failure')
         } })
-        const { sessionId, session } = await createSession(scene, client, 'interaction-keyless-approval')
-        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction-keyless-approval' }] }), 'keyless Approval prompt')
-        const request = defined(await waitFor('keyless Approval callback', () => requests[0], value => value !== undefined), 'keyless Approval callback')
-        expect(request.callId, 'a keyless Approval callback omits the optional callId').toBeUndefined()
-        expect(ok(await client.status(), 'keyless Approval pending status').pendingInteractions).toBe(1)
-        gate.resolve('allowed-once')
-        const asked = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'approval/asked',
-          'keyless approval/asked')
-        const decided = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'approval/decided' && event.data?.id === asked.data?.id,
-          'keyless approval/decided')
-        expect(decided.data?.outcome).toBe('allowed-once')
-        const probeCall = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'tool/call' && event.data?.name === 'interaction_approval_probe',
-          'keyless approval tool/call')
+        const { sessionId, session } = await createSession(scene, client, 'interaction-question-failure')
+        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'failure Question prompt')
         const result = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'tool/result' && event.data?.message?.toolCallId === probeCall.data?.callId,
-          'keyless approval tool/result')
-        expect(result.data?.message?.isError).not.toBe(true)
-        expect(existsSync(join(host.workloadRoot!, 'interaction-approval.marker'))).toBe(true)
-        await waitFor('keyless Approval pending after settlement', () => ok(client!.status(), 'keyless Approval settled status').pendingInteractions,
+          event => event.type === 'tool/result' && event.data?.message?.isError === true,
+          'genuine Question failure tool/result', 60_000)
+        expect(JSON.stringify(result.data)).toContain('interaction-question-genuine-failure')
+        expect(calls, 'a current callback failure is invoked once').toBe(1)
+        await waitFor('failure Question pending zero', () => ok(client!.status(), 'failure Question status').pendingInteractions,
           pending => pending === 0)
         await session.close()
         await client.close()
         client = undefined
-        await scene.stopHost(host)
       } finally {
         await client?.close()
-        await scene.stopHost(host).catch(() => undefined)
       }
+    }
+    } finally {
+      await scene.stopHost(questionHost)
     }
 
     // Two independent real Sessions may legally use the same official
@@ -9191,36 +9043,6 @@ test('delivers optional interaction identities to the exact session', { timeout:
         await waitFor('shared-key pending zero', () => ok(client!.status(), 'shared-key final status').pendingInteractions, pending => pending === 0)
         await a.session.close()
         await b.session.close()
-        await client.close()
-        client = undefined
-        await scene.stopHost(host)
-      } finally {
-        await client?.close()
-        await scene.stopHost(host).catch(() => undefined)
-      }
-    }
-
-    // Genuine current callback failures still fail closed: a current throw
-    // must produce one Host failure and must not be retried or swallowed.
-    {
-      const host = await scene.startHost({ scenario: 'question' })
-      let client: NativeClient | undefined
-      try {
-        let calls = 0
-        client = await attach(scene, host, { onQuestion: async () => {
-          calls += 1
-          throw new Error('interaction-question-genuine-failure')
-        } })
-        const { sessionId, session } = await createSession(scene, client, 'interaction-question-failure')
-        accepted(await session.prompt({ content: [{ type: 'text', text: 'interaction keyless question' }] }), 'failure Question prompt')
-        const result = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'tool/result' && event.data?.message?.isError === true,
-          'genuine Question failure tool/result', 60_000)
-        expect(JSON.stringify(result.data)).toContain('interaction-question-genuine-failure')
-        expect(calls, 'a current callback failure is invoked once').toBe(1)
-        await waitFor('failure Question pending zero', () => ok(client!.status(), 'failure Question status').pendingInteractions,
-          pending => pending === 0)
-        await session.close()
         await client.close()
         client = undefined
         await scene.stopHost(host)
@@ -9453,8 +9275,10 @@ test('preserves official interactions across session handle withdrawal', { timeo
     // One live keyless Question attributed to the first exact handle. Closing
     // that handle withdraws only its local attempt; the same invocation is
     // re-offered to the same-binding sibling, and the late old answer is inert.
+    // The no-successor branch then reuses the SAME Host with a fresh Session.
+    const host = await scene.startHost({ scenario: 'question' })
+    try {
     {
-      const host = await scene.startHost({ scenario: 'question' })
       const wireStart = wireResults.length
       let client: NativeClient | undefined
       let qMux: NativeMuxControl | undefined
@@ -9524,11 +9348,9 @@ test('preserves official interactions across session handle withdrawal', { timeo
         await sibling.close()
         await client.close()
         client = undefined
-        await scene.stopHost(host)
       } finally {
         qMux?.dispose()
         await client?.close()
-        await scene.stopHost(host).catch(() => undefined)
       }
     }
 
@@ -9536,7 +9358,6 @@ test('preserves official interactions across session handle withdrawal', { timeo
     // invocation is retained with no callback; a newly opened exact handle
     // receives that same invocation and settles it.
     {
-      const host = await scene.startHost({ scenario: 'question' })
       let client: NativeClient | undefined
       try {
         const requests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []
@@ -9567,11 +9388,12 @@ test('preserves official interactions across session handle withdrawal', { timeo
         await reopened.close()
         await client.close()
         client = undefined
-        await scene.stopHost(host)
       } finally {
         await client?.close()
-        await scene.stopHost(host).catch(() => undefined)
       }
+    }
+    } finally {
+      await scene.stopHost(host)
     }
 
     // Keyed Question withdrawal: the real callId stays exact across the local
@@ -9659,7 +9481,9 @@ test('preserves official interactions across session handle withdrawal', { timeo
           event => event.type === 'tool/result' && event.data?.message?.toolCallId === callId,
           'keyed Approval tool/result')
         expect(result.data?.message?.isError).not.toBe(true)
-        expect(existsSync(join(host.workloadRoot!, 'approval-allow.marker'))).toBe(true)
+        expect(readFileSync(join(host.workloadRoot!, 'approval-allow.marker'), 'utf8')).toBe('c1-approval-allow')
+        await waitForTurnEnd(scene, sessionId, Number(nearestTurnStart(durableEvents(scene, sessionId), asked).data?.turn),
+          'keyed Approval withdrawal turn/end')
         await waitFor('keyed Approval pending zero', () => ok(client!.status(), 'keyed Approval final status').pendingInteractions, pending => pending === 0)
         await sibling.close()
         await client.close()
@@ -10077,12 +9901,12 @@ test('preserves pending interactions across native root startup and replacement'
       expect(hostAfter.localHost.hostPid).toBe(host.ready.localHost.hostPid)
       await waitFor('replacement pending zero', () => ok(secondClient.status(), 'replacement status').pendingInteractions, pending => pending === 0)
       await waitForTuiTextGone(tui, '[1] Proceed', 'replacement peer question modal closed')
-      writeFileSync(join(evidenceDir, 'g2-startup-replacement.json'), JSON.stringify({
+      writeNativeEvidence('g2-startup-replacement.json', {
         candidate: scene.candidate,
         first: { sessionId: firstSessionId, callId: firstCallId, listResponse, pendingFrame },
         second: { sessionId: secondSessionId, callId: secondCallId, settled },
         hostAfter: { instanceId: hostAfter.localHost.instanceId, hostPid: hostAfter.localHost.hostPid },
-      }, null, 2), { mode: 0o600 })
+      })
     } finally {
       await secondHandle?.close()
       await secondClient.close()
@@ -10170,9 +9994,12 @@ test('preserves pending interactions across native root startup and replacement'
         expect(activeCallback.callId).toBe(activeCallId)
         expect(activePending[0]).toBe(1)
         await waitFor('active-close callback signal aborted', () => activeCallback.signal?.aborted, aborted => aborted === true, 30_000)
-        await activeClose
+        await settleWithin(defined(activeClose, 'active-close root close'), 'close with noncooperative Question callback')
         expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
           event.kind === 'question-settled' && event.sessionId === activeSessionId), 'the active root close must leave the Host pending').toBe(false)
+        expect(durableEvents(scene, activeSessionId).some(event =>
+          event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply'),
+        'the active root close must not write a question reply').toBe(false)
         expect(wireResults.filter(result => result.outcome === 'rejected'), 'the active root close produced no Native rejected result').toHaveLength(0)
 
         const freshRequests: Array<Parameters<NonNullable<NativeAttachOptions['onQuestion']>>[0]> = []

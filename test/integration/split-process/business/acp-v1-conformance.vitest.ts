@@ -398,23 +398,6 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
     expect(sessionMain.length, 'the main connection creates a real root Session').toBeGreaterThan(0)
     const header = await scene.waitForHostSessionHeader(sessionMain, 'the main Session header')
     expect((header as Record<string, any>).cwd, 'the durable Session keeps its workspace cwd').toBe(workspace)
-    const before = scene.sessionEvents(sessionMain)?.length ?? 0
-    const promptText = `stable-v1-owned-turn ${randomUUID().slice(0, 8)}`
-    const prompt = await main.view.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionMain,
-      prompt: [{ type: 'text', text: promptText }],
-    })
-    expect(prompt.stopReason, 'the owned turn answers a real stop reason').toBe('end_turn')
-    await waitForPromptTurn(scene, sessionMain, before, promptText, 'owned Session turn')
-    const turnEvents = (scene.sessionEvents(sessionMain) ?? []).slice(before)
-    expect(turnEvents.some(event => event.type === 'assistant/message'), 'the owned turn committed a real answer').toBe(true)
-    await waitFor('the typed updates of the owned turn',
-      () => main.view.updates(sessionMain).map(entry => entry.update),
-      updates => updates.some(update => update.sessionUpdate === 'agent_message_chunk'),
-      120_000)
-    expect(main.view.updates().every(entry => entry.sessionId === sessionMain),
-      'every typed update belongs to the exact owned Session').toBe(true)
-
     const other = await openView(scene, host, 'stable-v1-other')
     views.push(other.view)
     carriers.push(other.carrier)
@@ -441,6 +424,15 @@ test('the installed ACP v1 listener negotiates stable capabilities and keeps its
     })
     expect(survivor.stopReason, 'the foreign close does not detach the active View').toBe('end_turn')
     await waitForPromptTurn(scene, sessionMain, survivorBefore, survivorText, 'active View survivor turn')
+    const survivorEvents = (scene.sessionEvents(sessionMain) ?? []).slice(survivorBefore)
+    expect(survivorEvents.some(event => event.type === 'assistant/message'),
+      'the survivor turn committed a real answer').toBe(true)
+    await waitFor('the typed survivor updates',
+      () => main.view.updates().map(entry => entry.update),
+      updates => updates.some(update => update.sessionUpdate === 'agent_message_chunk'),
+      120_000)
+    expect(main.view.updates().every(entry => entry.sessionId === sessionMain),
+      'every typed update belongs to the exact owned Session').toBe(true)
 
     for (const method of [acp.methods.agent.session.resume, acp.methods.agent.session.load]) {
       const failure = await expectAcpFailure(

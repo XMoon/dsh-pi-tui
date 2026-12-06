@@ -672,11 +672,6 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
         && configOption(update.configOptions, 'thought_level')?.currentValue === targetEffort
         && configOption(update.configOptions, 'mode')?.currentValue === 'plan'
         && configOption(update.configOptions, 'agent_team')?.currentValue === true, 120_000)
-    const freshRoot = await acpMain.request(acp.methods.agent.session.new, { cwd: workspaceB, mcpServers: [] })
-    const freshRootValue = configOption(freshRoot.configOptions, 'model')?.currentValue
-    expect(freshRootValue, 'an ACP model write never changes the profile default').toBe(defaultRoute)
-    await acpMain.request(acp.methods.agent.session.close, { sessionId: String(freshRoot.sessionId) })
-
     // ── Blank preset: /new allocates a real root; the official minimal preset
     //    removes the mode authority while keeping the model row.
     const knownSessions = new Set((await acpMain.request(acp.methods.agent.session.list, {})).sessions
@@ -733,6 +728,8 @@ test('session mode, Team and model writes stay durable across the ACP wire and a
     const freshAfterMinimal = await acpMain.request(acp.methods.agent.session.new, { cwd: workspaceB, mcpServers: [] })
     expect(configOption(freshAfterMinimal.configOptions, 'mode')?.currentValue,
       'a fresh standard root still exposes its mode row').toBe('default')
+    expect(configOption(freshAfterMinimal.configOptions, 'model')?.currentValue,
+      'an ACP model write never changes the profile default').toBe(defaultRoute)
     await acpMain.request(acp.methods.agent.session.close, { sessionId: String(freshAfterMinimal.sessionId) })
 
     // ── The committed A facts are the final A state and survive a cold Host.

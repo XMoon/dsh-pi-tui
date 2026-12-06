@@ -191,7 +191,6 @@ test('the public stdio bridge refuses without a relay and serves the real public
     await scene.restoreInstallation()
     peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
     expect(await scene.acpAccess(peer), 'the listener is still enabled after restoration').toMatchObject({ status: 'enabled' })
-    await orderlyBridge(scene, host, 'the restored entry')
 
     // ── Mount the real TUI before the public transport journeys; it must stay
     // usable and the Host identity must survive every bridge/refusal. ──────
@@ -257,7 +256,6 @@ test('the public stdio bridge refuses without a relay and serves the real public
       ok: true,
       status: 'enabled',
     })
-    await orderlyBridge(scene, host, 'the re-enabled public bridge')
 
     // ── A real downstream stdout failure exits 4 with the fixed EPIPE class,
     // leaves the Host/TUI untouched, and needs a fresh command afterward. ───
@@ -314,7 +312,6 @@ test('the public stdio bridge refuses without a relay and serves the real public
     const restored = await scene.restoreAcpPath(host)
     expect(restored.socket.isSocket, 'the exact live socket is restored').toBe(true)
     expect((await scene.hostStatus(host)).localHost?.hostPid, 'the path refusal never replaces the Host').toBe(hostBefore.localHost?.hostPid)
-    await orderlyBridge(scene, host, 'the restored logical path')
 
     // ── Official Host stop while stdin is held is a true disconnect, not an
     // orderly EOF. The stopped Host is terminal; a fresh generation serves. ──

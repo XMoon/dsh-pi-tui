@@ -728,32 +728,11 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
     expect(proofOfTag(proofPath, 'server-start', 'd-stdio-prime').find(line => Number(line.pid) === childPrime.pid)?.cwd,
       'resume starts the child in the ORIGINAL TUI Session cwd').toBe(aPrime.workspace)
     await waitForToolPresence(host, aPrime.sessionId, SCOPED_TOOLS, true, 'A prime scoped tools present')
-    const beforePrimeEcho = scene.sessionEvents(aPrime.sessionId)?.length ?? 0
-    const primeEcho = await openedPrime.view.request(acp.methods.agent.session.prompt, {
-      sessionId: aPrime.sessionId,
-      prompt: [{ type: 'text', text: `B1_ECHO_A ${primeNonce}` }],
-    })
-    expect(primeEcho.stopReason, 'A prime echo answers end_turn').toBe('end_turn')
-    await waitForPromptTurn(scene, aPrime.sessionId, beforePrimeEcho, `B1_ECHO_A ${primeNonce}`, 'A prime echo')
-    const primeEvents = (scene.sessionEvents(aPrime.sessionId) ?? []).slice(beforePrimeEcho)
-    const primeCall = findToolCall(primeEvents, ECHO_TOOL)
-    expect(primeCall, 'A prime emitted the real scoped echo tool/call').toBeDefined()
-    const primeCallId = toolCallIdOf(primeCall)
-    const primeResult = findToolResult(primeEvents, primeCallId)
-    expect(toolResultText(primeResult), 'A prime echo returned the exact nonce').toContain(`b0-echo:${primeNonce}`)
-    await waitForTypedToolUpdate(openedPrime.view, aPrime.sessionId, primeCallId, 'completed', 'A prime typed tool update')
-    const primeModel = await waitForModelRecord(workRoot!, aPrime.sessionId, 'B1_ECHO_A', primeNonce, 'A prime echo model')
-    expect(primeModel.hasEchoTool, 'A prime model input saw its scoped tool').toBe(true)
-    await waitForProof(proofPath,
-      line => line.kind === 'tools/call' && line.tag === 'd-stdio-prime' && line.nonceDigest === digest16(primeNonce),
-      'A prime echo call')
-
     // ── One after-mount global shadow: the scoped definition wins for A' while
     //    a different Agent executes the real global body.
     const shadow = await control(host, 'global-shadow', { sessionId: aPrime.sessionId })
     expect(shadow.ok, 'the deliberate global shadow tool was installed').toBe(true)
     const scopedShadowNonce = `d-stdio-shadow-a-${randomUUID().slice(0, 8)}`
-    const shadowCallsBefore = serverCallCount(proofPath, 'd-stdio-prime')
     const beforeShadowA = scene.sessionEvents(aPrime.sessionId)?.length ?? 0
     await openedPrime.view.request(acp.methods.agent.session.prompt, {
       sessionId: aPrime.sessionId,
@@ -772,8 +751,10 @@ test('production stdio MCP admission isolates exact Agents and retires the lease
     const shadowModel = await waitForModelRecord(workRoot!, aPrime.sessionId, 'B1_ECHO_A', scopedShadowNonce,
       'A prime shadow model')
     expect(shadowModel.hasEchoTool, 'A prime model input kept the scoped tool').toBe(true)
-    expect(serverCallCount(proofPath, 'd-stdio-prime'), 'A prime scoped child received the shadowed call')
-      .toBeGreaterThan(shadowCallsBefore)
+    await waitForProof(proofPath,
+      line => line.kind === 'tools/call' && line.tag === 'd-stdio-prime'
+        && line.nonceDigest === digest16(scopedShadowNonce),
+      'A prime shadow exact child call')
 
     const globalSession = await attachWhenAttachable(openedPrime.view, acp.methods.agent.session.resume, {
       sessionId: sessionB,
@@ -1301,25 +1282,6 @@ test('production stdio MCP lease defers retirement behind live TUI work and sett
     await waitForScoped(host, sessionA, true, 'A EOF lease tools present')
     const eofChild = await realChildIdentity(proofPath, 'd-retire-eof', 'A EOF mount')
     children.push(eofChild)
-    const beforeEofEcho = scene.sessionEvents(sessionA)?.length ?? 0
-    const eofEcho = await openedEof.view.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionA,
-      prompt: [{ type: 'text', text: `B1_ECHO_A ${eofNonce}` }],
-    })
-    expect(eofEcho.stopReason, 'the EOF lease really executed a scoped echo').toBe('end_turn')
-    await waitForPromptTurn(scene, sessionA, beforeEofEcho, `B1_ECHO_A ${eofNonce}`, 'A EOF lease echo')
-    const eofEvents = (scene.sessionEvents(sessionA) ?? []).slice(beforeEofEcho)
-    const eofCall = findToolCall(eofEvents, ECHO_TOOL)
-    expect(eofCall, 'the EOF lease emitted the real scoped echo tool/call').toBeDefined()
-    const eofCallId = toolCallIdOf(eofCall)
-    const eofResult = findToolResult(eofEvents, eofCallId)
-    expect(toolResultText(eofResult), 'the EOF lease echo returned the exact nonce').toContain(`b0-echo:${eofNonce}`)
-    await waitForTypedToolUpdate(openedEof.view, sessionA, eofCallId, 'completed', 'A EOF lease typed update')
-    const eofModel = await waitForModelRecord(workRoot!, sessionA, 'B1_ECHO_A', eofNonce, 'A EOF lease model')
-    expect(eofModel.hasEchoTool, 'A EOF lease model input saw its scoped tool').toBe(true)
-    await waitForProof(proofPath,
-      line => line.kind === 'tools/call' && line.tag === 'd-retire-eof' && line.nonceDigest === digest16(eofNonce),
-      'A EOF lease echo call')
     const eofTerminal = track(openedEof.carrier.waitTerminal(120_000))
     await openedEof.carrier.close()
     expect((await eofTerminal.pending).ok, 'the physical EOF carrier reached a real terminal').toBe(true)

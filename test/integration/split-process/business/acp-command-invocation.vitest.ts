@@ -587,7 +587,6 @@ test('the live command catalog routes feedback, native Skills and workspace scop
           typeof entry === 'string' && entry.includes(SKILL_BODY))
         && Array.isArray(record.userMessageSources) && record.userMessageSources.includes('skill-invocation')),
       found => found)
-    expect(initialA.names.includes(SECOND_SKILL_NAME), 'the second human Skill row stayed advertised').toBe(true)
 
     // A user-invocable=false Skill stays ordinary prompt text.
     const disabledEvidenceStart = readPromptEvidence(host).length

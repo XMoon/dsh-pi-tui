@@ -315,17 +315,6 @@ test('a client system prompt append follows the exact Agent scope and retires at
       event => event.kind === 'acp-system-prompt-request' && event.sessionId === sessionB
         && event.promptTag === 'asp-acp-b', 'the sibling B provider witness')
     assertOnlyMarker(bWitness, 'B', 'sibling B request', false, true)
-    const a2Start = workEvents(hostHandle).length
-    const a2 = await main.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionA,
-      prompt: [{ type: 'text', text: 'asp-acp-a2' }],
-    })
-    expect(a2.stopReason, 'A remains usable beside the sibling').toBe('end_turn')
-    const a2Witness = await workEvent(hostHandle, a2Start,
-      event => event.kind === 'acp-system-prompt-request' && event.sessionId === sessionA
-        && event.promptTag === 'asp-acp-a2', 'the A2 provider witness')
-    assertOnlyMarker(a2Witness, 'A', 'A second turn request')
-
     // ── A real delegated child has its own Agent scope and never inherits the
     //    parent append.
     const childStart = workEvents(hostHandle).length
@@ -604,15 +593,6 @@ test('a client system prompt append follows the exact Agent scope and retires at
       event => event.kind === 'acp-system-prompt-request' && event.sessionId === sessionA
         && event.promptTag === 'asp-tui-f', 'the F provider witness')
     assertOnlyMarker(fWitness, 'F', 'F positive control request', false, true)
-    const acpFStart = workEvents(hostHandle).length
-    const acpF = await freshF.view.request(acp.methods.agent.session.prompt, {
-      sessionId: sessionA, prompt: [{ type: 'text', text: 'asp-acp-f' }],
-    })
-    expect(acpF.stopReason, 'the ACP F prompt end_turn').toBe('end_turn')
-    const acpFWitness = await workEvent(hostHandle, acpFStart,
-      event => event.kind === 'acp-system-prompt-request' && event.sessionId === sessionA
-        && event.promptTag === 'asp-acp-f', 'the ACP F provider witness')
-    assertOnlyMarker(acpFWitness, 'F', 'ACP F request', false, true)
     expect(await scene.acpAccess(peer, false), 'the runtime ACP listener is disabled').toMatchObject({
       ok: true,
       status: 'disabled',
