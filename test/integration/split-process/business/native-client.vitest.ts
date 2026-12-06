@@ -689,6 +689,33 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
     // it creates no Session.
     const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
     try {
+    // A standalone consumer has no DSH launcher argv or private Split anchor.
+    // Reuse this real Host; the subsequent parent attach also proves it survived.
+    const externalEnv = { ...process.env }
+    delete externalEnv.SPLIT_PROCESS_DSH_ANCHOR
+    const external = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+      import assert from 'node:assert/strict'
+      import { attachNativeClient } from ${JSON.stringify(pathToFileURL(nativeEntry).href)}
+      const client = await attachNativeClient({
+        dshAnchor: ${JSON.stringify(scene.installation.anchor)},
+        profile: 'pi-tui',
+        expectedScopeId: ${JSON.stringify(scene.scope.scopeId)},
+        expectedInstanceId: ${JSON.stringify(host.ready.localHost.instanceId)},
+      })
+      try {
+        const status = client.status()
+        assert.equal(status.kind, 'ok')
+        assert.equal(status.value.transport, 'connected')
+        assert.equal(status.value.identity.hostPid, ${JSON.stringify(host.ready.localHost.hostPid)})
+        assert.equal(status.value.identity.instanceId, ${JSON.stringify(host.ready.localHost.instanceId)})
+        assert.equal((await client.listSessions()).kind, 'ok')
+        assert.equal(process.env.SPLIT_PROCESS_DSH_ANCHOR, undefined)
+      } finally {
+        await client.close()
+      }
+    `], { cwd: scene.workDir, env: externalEnv, encoding: 'utf8', timeout: 60_000 })
+    expect(external.error, external.stderr).toBeUndefined()
+    expect({ code: external.status, signal: external.signal }, external.stderr).toEqual({ code: 0, signal: null })
     {
       const origin = defined(host.ready.localHost.origin, 'Native attachment Host origin')
       const hostPort = Number(new URL(origin).port)

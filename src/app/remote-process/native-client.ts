@@ -58,6 +58,7 @@ import { observeSettled, runDetached, runOwned } from '../../runtime/process/tas
 import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../../runtime/write-outcome.ts'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import { createDiag, type Diag } from '../../runtime/process/diagnostics.ts'
+import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import {
   assertClientHostCompatible,
   assertRecordedHostKernelIdentityCurrent,
@@ -4976,6 +4977,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
   options.signal?.throwIfAborted()
   validateNodeAndPlatform()
   const dshAnchor = validateDshAnchor(options.dshAnchor)
+  const readKernel = (pid: number) => readKernelProcess(pid, dshAnchor)
   const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
   const profile = requireNonEmpty(options.profile, 'profile')
   validateProfileName(profile)
@@ -5065,13 +5067,13 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     }
     const record = readLocalRecord(scope)
     if (record === undefined) throw nativeError('NATIVE_CLIENT_HOST_UNAVAILABLE', 'the target Host is not running')
-    if (inspectHostProcess(record) !== 'alive') throw nativeError('NATIVE_CLIENT_HOST_STALE', 'the target Host process is not alive')
+    if (inspectHostProcess(record, undefined, readKernel) !== 'alive') throw nativeError('NATIVE_CLIENT_HOST_STALE', 'the target Host process is not alive')
     if (options.expectedInstanceId !== undefined && record.instanceId !== options.expectedInstanceId) {
       throw nativeError('NATIVE_CLIENT_INSTANCE_MISMATCH', 'the target Host instance does not match expectedInstanceId')
     }
     assertClientHostCompatible(record, scope)
-    const host = await authenticateLocalHost(record, scope, options.signal)
-    assertRecordedHostKernelIdentityCurrent(host.identity)
+    const host = await authenticateLocalHost(record, scope, options.signal, readKernel)
+    assertRecordedHostKernelIdentityCurrent(host.identity, readKernel)
     options.signal?.throwIfAborted()
 
     const loadedProfile = hostModules.loadProfileDirectory('native-client', profileDir, dshAnchor)

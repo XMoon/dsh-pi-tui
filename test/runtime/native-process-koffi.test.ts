@@ -214,6 +214,31 @@ test('the real Darwin bridge reads through the fixture anchor, never a polluted 
   assert.ok(existsSync(cleanMarker), 'the fixture Koffi wrapper must still be the loaded module under pollution')
 })
 
+test('explicit Darwin installation anchors reject unavailable Koffi and recover within the same process', { skip: DARWIN_ONLY, timeout: 60_000 }, t => {
+  const available = fixture(t, { wrapped: true })
+  const unavailable = fixture(t, { koffi: false })
+  const identity = pathToFileURL(join(ROOT, 'src', 'runtime', 'native-process', 'identity.ts')).href
+  const script = `
+    import assert from 'node:assert/strict'
+    import { existsSync } from 'node:fs'
+    import { readKernelProcess } from ${JSON.stringify(identity)}
+    const ambient = readKernelProcess(process.pid)
+    assert.equal(ambient.kind, 'alive', 'the ambient installation must read the live process')
+    assert.ok(existsSync(${JSON.stringify(available.marker)}), 'the ambient installation must load its own Koffi')
+    assert.deepEqual(readKernelProcess(process.pid, ${JSON.stringify(unavailable.anchor)}),
+      { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }, 'the explicit installation cannot borrow the ambient Koffi')
+    assert.equal(readKernelProcess(process.pid, ${JSON.stringify(available.anchor)}).kind,
+      'alive', 'the available explicit installation must not inherit the previous failure')
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: { ...process.env, SPLIT_PROCESS_DSH_ANCHOR: available.anchor, NODE_PATH: '' },
+  })
+  assert.equal(result.status, 0, result.stderr)
+})
+
 test('a Direct launcher entry wins over an inherited Split anchor', { skip: DARWIN_ONLY, timeout: 60_000 }, t => {
   const inherited = fixture(t, { wrapped: true })
   const direct = fixture(t, { wrapped: true })

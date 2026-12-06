@@ -962,12 +962,13 @@ export async function authenticateLocalHost(
   record: LocalInstanceRecord,
   scope: Pick<ProfileScopeIdentity, 'dir'>,
   signal?: AbortSignal,
+  readKernel: (pid: number) => KernelObservation = readKernelProcess,
 ): Promise<VerifiedLocalHost> {
   const launch = readLaunchMaterial(scope, record)
   const cookie = await connectForCookie(record, launch, signal)
   const identity = await readAuthenticatedIdentity(record, cookie, signal)
   signal?.throwIfAborted()
-  assertRecordedHostKernelIdentityCurrent(identity)
+  assertRecordedHostKernelIdentityCurrent(identity, readKernel)
   return { record, cookie, identity }
 }
 

@@ -18,6 +18,7 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import { LocalScopeError } from './local-scope.ts'
 import {
   assertRecordedHostKernelIdentityCurrent,
@@ -723,7 +724,7 @@ function waitForFirstGeneration(
  * generation is ready. A Host replacement between authentication and
  * `connected` is terminal; no operation is replayed.
  */
-function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalInstanceRecord): void {
+function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalInstanceRecord, dshAnchor: string): void {
   const current = readLocalRecord(scope)
   if (current === undefined) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local transport: the Host registry disappeared before connected')
@@ -731,7 +732,7 @@ function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalI
   if (!sameLocalInstanceRecord(current, expected)) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local transport: the Host identity changed before connected')
   }
-  assertRecordedHostKernelIdentityCurrent(expected)
+  assertRecordedHostKernelIdentityCurrent(expected, pid => readKernelProcess(pid, dshAnchor))
 }
 
 /**
@@ -1043,7 +1044,7 @@ export async function installLocalTransport(
             startupLifetime.abort()
           }
           if (fatalError !== undefined) throw fatalError
-          assertIdentityStillCurrent(scope, host.identity)
+          assertIdentityStillCurrent(scope, host.identity, dshAnchor)
           if (fatalError !== undefined) throw fatalError
           live = true
           return handle
