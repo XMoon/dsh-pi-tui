@@ -6117,7 +6117,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     readonly rawArgs?: string
   }
   const wireCalls: ObservedWireCall[] = []
-  const fetchTraces: string[] = []
   const promptCallbackCounts = new Map<number, number>()
   const callbackTrackers = new Map<string, string[]>()
   let wireOrder = 0
@@ -6136,7 +6135,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
   globalThis.fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://localhost')
     const method = methodOf(init)
-    if (fetchTraces.length < 120) fetchTraces.push(`${url.pathname}:${method ?? '-'}:${typeof init?.body}:${typeof init?.body === 'string' ? init.body.slice(0, 120) : ''}`)
     if (method === 'session/prompt' || method === 'subagents/prompt'
       || method === 'subagents/interruptByUser' || method === 'session/cancel'
       || method === 'commands/execute') {
