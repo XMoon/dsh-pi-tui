@@ -1118,9 +1118,7 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   // a selectable/action target, and switching back restores the real Folder.
   pane.key('\x1bOS')
   await waitUntil('View Options opens from the hidden-current Folder', () => props(pane).title === 'View Options')
-  console.error('DEBUG before choose', props(pane).title, props(pane).selected, JSON.stringify(footerBases(pane)), JSON.stringify(footerActions(pane)))
   await chooseMenuItem(pane, 'Flat')
-  console.error('DEBUG quiet', props(pane).title, props(pane).selected, view.groupMode(), JSON.stringify(footerBases(pane)), JSON.stringify(items(pane).map(item => item.id)))
   await waitUntil('Flat removes every Folder item', () => view.groupMode() === 'flat'
     && !items(pane).some(item => String(item.id).startsWith('workspace:')))
   assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
