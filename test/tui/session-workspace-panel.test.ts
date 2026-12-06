@@ -9095,6 +9095,53 @@ test('an external accepted order repaints a Folder menu at its real position wit
 })
 
 
+test('a selected Move whose verb the next frame no longer offers commits nothing — the selection is never remapped onto the verb that took its place', async () => {
+  const moves: string[] = []
+  const four = [
+    ...FOLDER_FACTS,
+    { workspaceId: 'ws-d', path: '/host/d', title: 'Delta', sessionIds: [] as string[] },
+  ]
+  let order: readonly string[] = ['ws-a', 'ws-b', 'ws-c', 'ws-d']
+  const h = harness({
+    columns: 100, rows: 30,
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      return { kind: 'moved', workspaceIds: [...order], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(order).position(target),
+  })
+  const paint = (ids: readonly string[]): void => {
+    order = [...ids]
+    h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: { ...folderSnapshot(3), facts: ids.map(id => four.find(folder => folder.workspaceId === id)!) } }))
+  }
+  paint(['ws-a', 'ws-b', 'ws-c', 'ws-d'])
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  // The user selects Move UP (the second row) by pointer: it highlights.
+  const upRow = lineIndexOf(panelFrame(h), 'Move up [U]')
+  await clickCell(h, 3, upRow)
+  assert.ok(/^> Move up/m.test(h.view()), 'Move up is the selected verb')
+  // An EXTERNAL accepted order puts B first: the SAME page repaints with Move
+  // up GONE and Move down now at the row Move up used to occupy.
+  paint(['ws-b', 'ws-c', 'ws-a', 'ws-d'])
+  await h.paint()
+  assert.ok(!h.view().includes('Move up [U]') && h.view().includes('Move down [D]'), 'the repainted menu offers only Move down')
+  assert.ok(!/^> Move/m.test(h.view()), 'the verb the user selected is no longer offered, so nothing is highlighted')
+  // Enter commits the SELECTED verb — which is gone — never "whatever now sits
+  // at the old position" (that would be the OPPOSITE move).
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(moves, [], 'the stale selection committed nothing: it was not remapped onto Move down')
+  // A fresh explicit gesture on the repainted menu is legitimate.
+  h.vt.sendInput('d')
+  await h.paint()
+  assert.deepEqual(moves, ['ws-b:down'], 'the fresh gesture commits the verb it names')
+  h.dispose()
+})
+
 test('a short frame never offers an unpainted Folder action through the bar Select', async () => {
   const moves: string[] = []
   const h = harness({

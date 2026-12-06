@@ -427,8 +427,10 @@ interface FolderActionsPage {
   path: string
   viewRevision: number
   /** The raw Host order the page last captured (for the promotion note). */
-  promoted: boolean
-  index: number
+  /** The verb the user selected — its IDENTITY, not a list position. A commit
+   *  re-proves that this very verb is still offered by the CURRENT projection;
+   *  an external reorder can never remap the selection onto another verb. */
+  selected: FolderActionItem | undefined
   busy: boolean
   /** The ONE verb whose real request is in flight (busy presentation only). */
   pending: FolderActionItem | undefined
@@ -2503,14 +2505,15 @@ export class SessionWorkspacePanel implements Component {
       title: target.title,
       path: target.path,
       viewRevision: target.viewRevision,
-      promoted: target.promoted,
-      index: 0,
+      selected: undefined,
       busy: false,
       pending: undefined,
       followPending: false,
       abandonFollow: undefined,
     }
-    if (this.folderActionItems(page).length === 0) return
+    // The page opens on its FIRST currently offered verb (by identity).
+    page.selected = this.folderActionItems(page)[0]
+    if (page.selected === undefined) return
     this.folderActionsPage = page
     this.actionsPage = undefined
     this.confirmPage = undefined
@@ -2568,14 +2571,18 @@ export class SessionWorkspacePanel implements Component {
 
   /** The raw Host order line of the Folder menu, read at PAINT time from the
    *  SAME accepted order the painted Move decisions were derived from (never a
-   *  position cached when the page opened). It exists for an edge Folder and for
-   *  a single registration (1 / 1); the promotion note is painted only when the
-   *  painted Current/Next position really differs. */
+   *  position or promotion cached when the page opened). It exists for an edge
+   *  Folder and for a single registration (1 / 1); the promotion note is painted
+   *  only when the CURRENT Current/Next promotion really differs from Host order. */
   private folderOrderLine(page: FolderActionsPage): string | undefined {
     const position = this.host.workspaceOrderPosition?.(this.folderTargetOf(page))
     if (position === undefined) return undefined
     const order = `Host order: ${position.hostPosition} / ${position.hostCount}`
-    return page.promoted && position.hostPosition !== 1 ? `${order} · Current/Next shown first` : order
+    // The promotion is a fact of the Folder's OWN current tree row, read at
+    // paint time (never cached when the page opened).
+    const row = this.treeRows().find((candidate) => candidate.kind === 'folder' && candidate.workspaceId === page.workspaceId)
+    const promoted = row?.kind === 'folder' && (row.current || row.next)
+    return promoted && position.hostPosition !== 1 ? `${order} · Current/Next shown first` : order
   }
 
   /** Whether a non-busy Folder page was retired by the accepted root view. */
@@ -2608,25 +2615,21 @@ export class SessionWorkspacePanel implements Component {
     if (page === undefined || page.busy) return
     const items = this.folderActionItems(page)
     if (items.length === 0) return
-    if (matchesKey(data, Key.up)) {
-      page.index = (page.index - 1 + items.length) % items.length
-      return this.host.requestRender()
+    const at = page.selected === undefined ? -1 : items.indexOf(page.selected)
+    const moveTo = (next: number): void => {
+      page.selected = items[(next + items.length) % items.length]!
+      this.host.requestRender()
     }
-    if (matchesKey(data, Key.down)) {
-      page.index = (page.index + 1) % items.length
-      return this.host.requestRender()
-    }
-    if (matchesKey(data, Key.home)) {
-      page.index = 0
-      return this.host.requestRender()
-    }
-    if (matchesKey(data, Key.end)) {
-      page.index = items.length - 1
-      return this.host.requestRender()
-    }
+    if (matchesKey(data, Key.up)) return moveTo(at < 0 ? items.length - 1 : at - 1)
+    if (matchesKey(data, Key.down)) return moveTo(at < 0 ? 0 : at + 1)
+    if (matchesKey(data, Key.home)) return moveTo(0)
+    if (matchesKey(data, Key.end)) return moveTo(items.length - 1)
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-      const item = items[Math.min(page.index, items.length - 1)]
-      if (item !== undefined && this.lastPaintedFolderActionItems.includes(item)) this.runFolderActionItem(item)
+      // The commit is the SELECTED verb itself, re-proved against the current
+      // projection and the painted frame — never "whatever now sits at the old
+      // position".
+      const item = page.selected
+      if (item !== undefined && items.includes(item) && this.lastPaintedFolderActionItems.includes(item)) this.runFolderActionItem(item)
       return
     }
     const shortcut: FolderActionItem | undefined = data === 'r' ? 'rename'
@@ -2635,9 +2638,8 @@ export class SessionWorkspacePanel implements Component {
           : data === 'x' ? 'remove'
             : undefined
     if (shortcut === undefined) return
-    const index = items.indexOf(shortcut)
-    if (index < 0 || !this.lastPaintedFolderActionItems.includes(shortcut)) return
-    page.index = index
+    if (!items.includes(shortcut) || !this.lastPaintedFolderActionItems.includes(shortcut)) return
+    page.selected = shortcut
     this.runFolderActionItem(shortcut)
   }
 
@@ -2795,8 +2797,8 @@ export class SessionWorkspacePanel implements Component {
     }
     page.title = fact.title
     page.path = fact.path
-    page.promoted = selected.current || selected.next
-    page.index = Math.min(page.index, Math.max(0, this.folderActionItems(page).length - 1))
+    // The selected verb survives only if the CURRENT projection still offers it.
+    if (page.selected !== undefined && !this.folderActionItems(page).includes(page.selected)) page.selected = undefined
     this.host.requestRender()
   }
 
@@ -3956,9 +3958,9 @@ export class SessionWorkspacePanel implements Component {
               const folderPage = this.folderActionsPage
               if (folderPage !== undefined) {
                 if (folderPage.busy) return
-                const folderItems = this.folderActionItems(folderPage)
-                const folderItem = folderItems[Math.min(folderPage.index, folderItems.length - 1)]
-                if (folderItem !== undefined && this.lastPaintedFolderActionItems.includes(folderItem)) this.runFolderActionItem(folderItem)
+                const folderItem = folderPage.selected
+                if (folderItem !== undefined && this.folderActionItems(folderPage).includes(folderItem)
+                  && this.lastPaintedFolderActionItems.includes(folderItem)) this.runFolderActionItem(folderItem)
                 return
               }
               const page = this.actionsPage
@@ -4014,9 +4016,9 @@ export class SessionWorkspacePanel implements Component {
               : undefined) as FolderActionItem | undefined
             if (folderItem === undefined || !this.folderActionItems(folderPage).includes(folderItem)
               || !this.lastPaintedFolderActionItems.includes(folderItem)) return
-            // A row click only moves the highlight: the explicit Select/Enter
-            // (or a painted menu shortcut) is the ONE commit route.
-            folderPage.index = this.folderActionItems(folderPage).indexOf(folderItem)
+            // A row click only selects that verb's identity: the explicit
+            // Select/Enter (or a painted menu shortcut) is the ONE commit route.
+            folderPage.selected = folderItem
             this.host.requestRender()
             return
           }
@@ -5496,7 +5498,7 @@ export class SessionWorkspacePanel implements Component {
     const paintedMoves: typeof this.paintedFolderMoves = {}
     for (const [index, item] of items.entries()) {
       if (lines.length >= budget) break
-      lines.push(this.pageRowLine(this.folderActionItemLabel(page, item), index === page.index, width))
+      lines.push(this.pageRowLine(this.folderActionItemLabel(page, item), item === page.selected, width))
       regions.push({ kind: 'page-row', id: `folder:${item}`, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
       painted.push(item)
       if (item === 'move-up' || item === 'move-down') {

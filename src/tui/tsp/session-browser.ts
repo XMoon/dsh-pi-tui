@@ -104,6 +104,8 @@ interface SessionMenuTarget {
 
 interface ActionsPage {
   target: SessionMenuTarget
+  /** The verb list this page was last projected with (commit admission and
+   *  index bookkeeping); the VIEW always re-derives from the current facts. */
   items: readonly ActionMenuItem[]
   index: number
   busy: boolean
@@ -739,8 +741,14 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
     }
     // SB-5: the registered-Folder verbs of this official Workspace.
     if (panel.request.onRenameWorkspace !== undefined) items.push('rename-workspace')
-    if (folderMoveOffered(panel, target, 'up')) items.push('move-up')
-    if (folderMoveOffered(panel, target, 'down')) items.push('move-down')
+    // While the OPEN page still waits for its own Move's follow, the real order
+    // has not landed: no next Move is offered until it does.
+    const awaitingOwnFollow = panel.page === 'actions' && panel.actionsPage?.follow !== undefined
+      && panel.actionsPage.target.folderWorkspaceId === target.folderWorkspaceId
+    if (!awaitingOwnFollow) {
+      if (folderMoveOffered(panel, target, 'up')) items.push('move-up')
+      if (folderMoveOffered(panel, target, 'down')) items.push('move-down')
+    }
     if (panel.request.onRemoveWorkspace !== undefined) items.push('remove-workspace')
   }
   if (panel.request.onSetArchiveFilter !== undefined) items.push('view')
@@ -1496,7 +1504,7 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
   const orderLine = position === undefined
     ? undefined
     : `Host order: ${position.hostPosition} / ${position.hostCount}${target.folderPromoted === true && position.hostPosition !== 1 ? ' · Current/Next shown first' : ''}`
-  const rows: PickerItem[] = page.items.map((item) => {
+  const rows: PickerItem[] = actionMenuItems(panel, target).map((item) => {
     const detail = item === 'copy'
       ? sanitizeTerminalText(target.sessionId ?? '')
       : item === 'archive'
@@ -1902,13 +1910,7 @@ export class TspSessionBrowser {
         // for its own Move's follow keeps the menu the user chose: the arriving
         // snapshot may be unrelated, and it must neither fake that settlement
         // nor offer a next Move against an order that has not landed.
-        const open = panel.actionsPage
-        if (panel.page === 'actions' && open !== undefined && open.target.folderWorkspaceId !== undefined
-          && !open.busy && open.follow === undefined) {
-          const decisions = captureMoveDecisions(panel, open.target)
-          const items = actionMenuItems(panel, open.target)
-          if (!sameDecisions(decisions, open.moveDecisions) || !sameItems(items, open.items)) this.refreshFolderMenu(panel)
-        }
+        this.reprojectOpenFolderMenu(panel)
         this.change(panel)
       },
       close: () => this.close(panel, false),
@@ -2046,15 +2048,6 @@ export class TspSessionBrowser {
 
   /** End a pending follow-only wait when its Folder page retires. The
    *  dispatched official write stays exactly as ACKed. */
-  /** Retire the open Actions page. The follow-only wait it may own ends with
-   *  it (the dispatched official write keeps its result). EVERY path that
-   *  clears a Folder page goes through here, including the automatic retirement
-   *  in `normalize`. */
-  private retireActionsPage(panel: SessionBrowserPanel): void {
-    panel.actionsPage?.follow?.abandon()
-    retireActionsPage(panel)
-  }
-
   /** Open the same-layer raw title editor for the exact Actions target. */
   private openRename(panel: SessionBrowserPanel, page: ActionsPage, admission: { readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }): void {
     if (panel.page !== 'actions' || panel.actionsPage !== page || page.busy) return
@@ -2099,6 +2092,7 @@ export class TspSessionBrowser {
       panel.pageVisit += 1
       panel.zone = 'list'
       panel.footerFocus = 'back'
+      this.reprojectOpenFolderMenu(panel)
     } else {
       panel.page = 'browse'
       retireActionsPage(panel)
@@ -2267,6 +2261,7 @@ export class TspSessionBrowser {
         panel.page = 'actions'
         panel.zone = 'list'
         panel.footerFocus = 'back'
+        this.reprojectOpenFolderMenu(panel)
       } else {
         panel.page = 'browse'
         panel.zone = 'list'
@@ -2714,8 +2709,9 @@ export class TspSessionBrowser {
     }
     if (outcome.kind === 'moved') {
       if (outcome.settled) {
-        // The accepted view already presents the ACK order: re-derive once
-        // and wait for nothing.
+        // The accepted view already presents the ACK order: state the real
+        // outcome ONCE and re-project; nothing further is waited for.
+        this.notify(folderOutcomeNotice(outcome, 'Move'), 'info')
         this.refreshFolderMenu(panel)
         return
       }
@@ -2746,6 +2742,21 @@ export class TspSessionBrowser {
     this.finishMenuPage(panel, folderOutcomeNotice(outcome, 'Move'), 'error')
   }
 
+  /** Re-project the open Folder Actions page whenever it is shown again (an
+   *  accepted snapshot, or a return from the Rename/Confirm sub-page): the
+   *  position, the legal verbs and the decisions are the CURRENT order's facts.
+   *  A page still waiting for its own Move's follow keeps the menu the user
+   *  chose — an unrelated update must neither fake that settlement nor offer a
+   *  next Move against an order that has not landed. */
+  private reprojectOpenFolderMenu(panel: SessionBrowserPanel): void {
+    const open = panel.actionsPage
+    if (panel.page !== 'actions' || open === undefined || open.target.folderWorkspaceId === undefined
+      || open.busy || open.follow !== undefined) return
+    const decisions = captureMoveDecisions(panel, open.target)
+    const items = actionMenuItems(panel, open.target)
+    if (!sameDecisions(decisions, open.moveDecisions) || !sameItems(items, open.items)) this.refreshFolderMenu(panel)
+  }
+
   /** Re-derive the SAME open Folder menu in place from the real accepted view
    *  (position, verbs and legal directions). The page OBJECT is kept: the one
    *  Move operation that owns this visit compares its identity when its follow
@@ -2760,14 +2771,14 @@ export class TspSessionBrowser {
     if (workspace === undefined || !workspace.baselineProven || folder === undefined
       || !folderTargetVisible(panel, workspaceId)) {
       if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
-      this.finishMenuPage(panel, 'Workspace moved')
+      this.finishMenuPage(panel, 'Workspace unavailable')
       return
     }
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) {
       if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
-      this.finishMenuPage(panel, 'Workspace moved')
+      this.finishMenuPage(panel, 'Workspace unavailable')
       return
     }
     page.busy = false
@@ -2776,7 +2787,6 @@ export class TspSessionBrowser {
     page.items = items
     page.moveDecisions = captureMoveDecisions(panel, target)
     page.index = Math.min(page.index, items.length - 1)
-    this.notify('Workspace moved', 'info')
     this.change(panel)
   }
 

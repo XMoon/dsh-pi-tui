@@ -4261,14 +4261,15 @@ test('a Folder Move whose ACK lands before its follow: a second Move waits, the 
   await waitUntil('the follow-only wait keeps the same painted menu and a working Back', () =>
     String(props(pane).title) === 'Folder Actions' && footerLabels(pane).some((label) => label.startsWith('Back')))
   assert.ok(!footerLabels(pane).some((label) => label.includes('Moving')), 'no busy label while only the follow is pending')
-  // A second Move during the wait is refused (no re-dispatch).
-  const itemsNow = items(pane).map((item) => String(item.id))
-  assert.ok(itemsNow.includes('action:move-up'))
-  sendSelect(pane, 'action:move-up', picker(pane)!.id)
-  await waitUntil('Move up is highlighted', () => props(pane).selected === 'action:move-up')
+  // While the follow is pending the page offers NO next Move (the real order
+  // has not landed): there is no Move row to choose, so a second Move cannot
+  // even be addressed, and nothing is re-dispatched.
+  await waitUntil('no Move row is offered while the follow is pending', () =>
+    !items(pane).some((item) => String(item.id).startsWith('action:move-')))
+  assert.ok(items(pane).some((item) => String(item.id) === 'action:rename-workspace'), 'the editor-free verbs stay reachable')
   sendPickerAction(pane, 'select', BROWSER)
   await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.deepEqual(moves, ['ws-folder-b:up'], 'the follow-only wait refused a second dispatch')
+  assert.deepEqual(moves, ['ws-folder-b:up'], 'the follow-only wait allowed no second dispatch')
   // The REAL accepted order arrives through the official seam: the SAME page
   // (same object) re-derives its position and the wait ends.
   published = [...order]
@@ -4350,17 +4351,65 @@ test('an external accepted order re-projects the open Folder Actions page: the r
   // An EXTERNAL accepted order puts B first: the SAME open page is re-projected
   // from that order — the real position, the verb that is still legal, and the
   // decision a fresh gesture commits (never the ones cached at open).
+  const noticesBefore = (sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length
   published = ['ws-folder-b', 'ws-folder-a', 'ws-folder-c']
   source.push({ type: 'order', workspaceIds: [...published] })
   await waitUntil('the open page re-projects to the real first position', () =>
     String(props(pane).subtitle).includes('Host order: 1 / 3')
     && !items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  assert.equal((sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length, noticesBefore,
+    'an external accepted order with NO local write repaints the page and states no success')
   // The fresh gesture carries the re-projected decision (crossing Alpha).
   await chooseMenuItem(pane, 'Move down [D]')
   await waitUntil('the fresh gesture reached the shared owner', () => moves.length === 1)
   // [B, A, C]: Move down crosses A and inserts before C (the Folder after A).
   assert.deepEqual(moves, ['ws-folder-b:down:before=ws-folder-c:crosses=ws-folder-a'],
     'the gesture on the re-projected page committed the re-projected decision')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Folder Actions page states success only for its OWN Move outcome: the ACK states once, no next Move is offered until the follow lands, and the follow only re-projects', async (t) => {
+  // Every notification is observed through the shared Dock the user actually sees.
+  const dockNotices = (pane: TspPane): number => (sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length
+  const moves: string[] = []
+  let releaseFollow!: () => void
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
+      // The official write lands in the Host, but the ACK comes BEFORE the root
+      // publishes the new order (the follow is still pending).
+      return { kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: false, followed, notice: 'Workspace moved' }
+    },
+    ...folderProbes(['ws-folder-a', 'ws-folder-b', 'ws-folder-c']),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await waitUntil('the page offers both directions before any write', () =>
+    items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  const baseline = dockNotices(pane)
+  assert.equal(baseline, 0, 'nothing has stated success before any local write')
+  // The ONE local Move: its ACK states success exactly once and, while its
+  // follow is still pending, the page offers NO next Move.
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  await waitUntil('the ACK stated the outcome once', () => dockNotices(pane) === baseline + 1)
+  await waitUntil('no next Move is offered while the follow is pending', () =>
+    !items(pane).some((item) => item.label === 'Move up [U]') && !items(pane).some((item) => item.label === 'Move down [D]'))
+  // A second gesture during the wait is refused.
+  sendPickerAction(pane, 'select', BROWSER)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, ['ws-folder-b:up'], 'no second Move was dispatched while the follow was pending')
+  // The REAL follow lands: the page re-projects and offers the legal verbs
+  // again — and states nothing more (the ACK already did).
+  releaseFollow()
+  await waitUntil('the arrived follow re-projects the page with its legal verbs', () =>
+    items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  assert.equal(dockNotices(pane), baseline + 1, 'the follow only updated the projection: it did not state success again')
   assert.equal(m.fatals.length, 0)
 })
 
