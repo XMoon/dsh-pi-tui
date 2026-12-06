@@ -1015,33 +1015,12 @@ async function startSurfaceLocalClient(
         config: revision.application.selected.backend.config,
       })
       composition.onQualification?.({ op: 'startup-stage', stage: 'client-extensions-ready', revision: revision.id })
-      // Qualification-only: drive the official PM disable/re-enable path on
-      // the REAL Client revision and record the owner's observations.
-      if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_PROBE === '1') {
-        const { runClientExtensionLoaderProbe } = await import('./client-extension-loader-probe.ts')
-        composition.onQualification?.(await runClientExtensionLoaderProbe({
-          pluginManager: revision.application.selected.backend.pluginManager,
-          ui: revision.ui,
-          pluginPackages: composition.clientExtensions.pluginPackages,
-          parentURL: composition.clientExtensions.parentURL,
-        }))
-      }
     }
     // Qualification-only: exercise the per-package extension-config port on
     // THIS revision's production application. Production never sets the env.
     if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PROBE === '1') {
       const { runExtensionConfigProbe } = await import('./extension-config-probe.ts')
       composition.onQualification?.(await runExtensionConfigProbe(revision.application.selected.backend.config))
-    }
-    // Qualification-only: exercise the persisted extension-setting writer on
-    // THIS revision's production ConfigPort with a second real Client. Production
-    // never sets the env.
-    if (process.env.SPLIT_PROCESS_CLIENT_PERSISTED_SETTING_PROBE === '1') {
-      const { runPersistedSettingProbe } = await import('./persisted-setting-probe.ts')
-      composition.onQualification?.(await runPersistedSettingProbe(
-        revision.application.selected.backend.config,
-        () => revision.ui?.clientExtensionObservation() ?? [],
-      ))
     }
     signal?.throwIfAborted()
     // T59 qualification input: force the NEW revision's UI mount to fail after
@@ -1130,18 +1109,6 @@ async function startSurfaceLocalClient(
       ])
     } finally {
       abortReady.cancel()
-    }
-    // Qualification-only: drive the REAL notification seam after the surface
-    // is physically ready. Production never sets this env.
-    if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_NOTICE_PROBE === '1'
-      && composition.clientExtensions !== undefined) {
-      const { runClientExtensionReloadNoticeProbe } = await import('./client-extension-loader-probe.ts')
-      composition.onQualification?.(await runClientExtensionReloadNoticeProbe({
-        pluginManager: revision.application.selected.backend.pluginManager,
-        ui: revision.ui,
-        pluginPackages: composition.clientExtensions.pluginPackages,
-        parentURL: composition.clientExtensions.parentURL,
-      }))
     }
     composition.onQualification?.({ op: 'startup-stage', stage: 'surface-ready', revision: revision.id })
     revision.surfaceMounted = true
