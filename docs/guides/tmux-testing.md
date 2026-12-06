@@ -360,11 +360,26 @@ node scripts/tmux/mouse-client.mjs attach my-session --cols 100 --rows 31 < /tmp
 Keep the pane geometry stable across the attach, or every click lands on a
 frame the pointer never saw: pin the window (`tmux set-option -t my-session
 window-size manual`, then `resize-window`) and size the client as the pane
-**plus one row for the status line** (`--rows` = pane rows + 1). Attach this
-driver before any other client — the first attached client owns the pane size.
-The driver needs only the system `python3` (its `pty`/`termios` modules); it
-adds no npm dependency, because BSD `script(1)` refuses a FIFO/socket stdin
-and `node-pty` is not a dependency of this repository.
+**plus one row for the status line** (`--rows` = pane rows + 1). `--cols` and
+`--rows` are options of every verb, `attach` included. Attach this driver
+before any other client — the first attached client owns the pane size.
+
+The driver's **start** is time-bounded (it waits until tmux lists its own
+client as attached) and then the session lives until stdin closes, however
+long that takes. A zero exit proves exactly that the client attached and every
+byte was written to its pty master — not that the pane's program received or
+acted on it; confirm that through the pane's own authoritative sink. A client
+that exits before the input is fully forwarded is reported with a non-zero
+exit, never swallowed. The driver needs only the system `python3` (its
+`pty`/`termios` modules); it adds no npm dependency, because BSD `script(1)`
+refuses a FIFO/socket stdin and `node-pty` is not a dependency of this
+repository.
+
+To exercise the driver without touching an operator's tmux server (its
+sessions and GLOBAL options such as `mouse`), point `TMUX_TMPDIR` at a private
+directory first: tmux then starts and addresses its own server there, and the
+driver's tmux calls reach that server unchanged. `test/tmux/mouse-client.test.mjs`
+does exactly this.
 
 Every sequence this driver sends is **control-injected**. It proves the
 application's pointer route (decode → hit region → admission → sink); it is

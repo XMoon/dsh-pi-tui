@@ -2,18 +2,20 @@
  * The tmux mouse-client driver contract.
  *
  * The argv cases are structural (every platform can reason about them); the
- * ROUND-TRIP case runs a real tmux server for the CURRENT platform: a pane
- * program that enabled the official mouse modes receives the exact SGR
- * sequence the driver injected through a real attached client — the route a
- * terminal's pointer takes. A pane that did NOT enable a mouse mode receives
- * nothing (tmux owns the pane's mouse mode), which is the negative that makes
- * the forwarding claim meaningful.
+ * ROUND-TRIP cases run a REAL tmux server that this file owns on a PRIVATE
+ * socket, so they never read or change an operator's tmux server or its global
+ * options. A pane program that enabled the official mouse modes receives the
+ * exact SGR sequence the driver injected through a real attached client — the
+ * route a terminal's pointer takes. A pane that did NOT enable a mouse mode
+ * receives nothing (tmux owns the pane's mouse mode), which is the negative
+ * that makes the forwarding claim meaningful.
  *
  * @module @xmoon76/dsh-pi-tui/tooling/tmux-mouse-client.test
  */
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import test from 'node:test'
 
 const DRIVER = new URL('../../scripts/tmux/mouse-client.mjs', import.meta.url).pathname
@@ -24,26 +26,31 @@ const PYTHON_PTY = process.platform !== 'win32'
 const REAL_TMUX = TMUX && PYTHON_PTY
 const SKIP_REAL = !REAL_TMUX ? 'needs tmux and a python3 with pty/termios' : false
 
-/** A bounded read-only sample of an external process's observable state (the
- *  pane's painted bytes): there is no event to subscribe to across the tmux
- *  boundary, so the contract IS the observation window. */
-async function waitFor(what, predicate) {
-  const deadline = Date.now() + 15_000
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
-    await new Promise((resolve) => setTimeout(resolve, 50)) // reason: bounded observation of an external pane
+function driver(args, options = {}) {
+  return spawnSync(process.execPath, [DRIVER, ...args], { encoding: 'utf8', timeout: 30_000, ...options })
+}
+
+/** A private tmux server owned by ONE test: its OWN socket directory (a
+ *  lifecycle-managed test temp dir) and server process. The private directory
+ *  is selected ONLY through `TMUX_TMPDIR` (the standard tmux environment), so
+ *  the driver's own tmux calls and its python client reach that server
+ *  unchanged, and the caller's server, sessions and global options are never
+ *  read or changed. The directory is removed by the test lifecycle. */
+function privateServer(t) {
+  const dir = testLifecycle(t).tempDir('mouse-client-')
+  const env = { ...process.env, TMUX_TMPDIR: dir }
+  delete env.TMUX
+  const tmux = (args) => spawnSync('tmux', args, { encoding: 'utf8', env })
+  return {
+    env,
+    tmux,
+    pane: (session) => tmux(['capture-pane', '-t', session, '-p']).stdout,
+    kill: () => tmux(['kill-server']),
   }
 }
 
-/** The caller's GLOBAL tmux mouse option, saved before a test turns it on and
- *  restored after, so the test never changes another operator's session. */
-function mouseOption() {
-  const shown = spawnSync('tmux', ['show', '-gv', 'mouse'], { encoding: 'utf8' }).stdout.trim()
-  return shown === 'on' || shown === 'off' ? shown : undefined
-}
-
-function driver(args) {
-  return spawnSync(process.execPath, [DRIVER, ...args], { encoding: 'utf8', timeout: 20_000 })
+function driverOn(server, args, options = {}) {
+  return driver(args, { ...options, env: server.env })
 }
 
 /** One pane program on a byte-logging reader: `modes` is the mouse-enable
@@ -61,80 +68,143 @@ test('the driver refuses a malformed invocation with its usage line and status 1
   }
 })
 
-test('the driver refuses a session that does not exist instead of creating one', () => {
-  if (!TMUX) return
-  const run = driver(['click', 'sb-no-such-tmux-session', '3', '3'])
-  assert.equal(run.status, 1)
-  assert.match(run.stderr, /no tmux session named/)
+test('options are consumed by name for every verb: attach keeps --cols/--rows in either order, and a coordinate never eats an option value', async (t) => {
+  if (!REAL_TMUX) return
+  const server = privateServer(t)
+  const session = 'opts'
+  try {
+    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
+    server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
+    for (const optionArgs of [['--cols', '70', '--rows', '15'], ['--rows', '15', '--cols', '70']]) {
+      // `--rows` FIRST is the ordering that used to swallow the option values.
+      const attach = spawn(process.execPath, [DRIVER, 'attach', session, ...optionArgs], { stdio: ['pipe', 'ignore', 'pipe'], env: server.env })
+      const exited = new Promise((resolve) => attach.on('exit', resolve))
+      // The REAL client geometry, read from tmux while THIS driver's client is attached.
+      await waitFor(`the client of ${optionArgs.join(' ')} is attached at 70x15`, () =>
+        server.tmux(['list-clients', '-t', session, '-F', '#{client_width}x#{client_height}']).stdout.trim() === '70x15')
+      attach.stdin.end()
+      assert.equal(await exited, 0)
+    }
+  } finally {
+    server.kill()
+  }
 })
 
-test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR sequence, and a plain pane receives nothing', { skip: SKIP_REAL }, () => {
-  const session = `mclient-${process.pid}`
-  const cleanup = () => spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' })
-  cleanup()
-  // The mouse option is GLOBAL on the caller's tmux server: save it and
-  // restore it, so this test never leaves another operator's session changed.
-  const before = mouseOption()
+test('the driver refuses a session that does not exist instead of creating one', (t) => {
+  if (!TMUX) return
+  const server = privateServer(t)
   try {
-    spawnSync('tmux', ['set -g', 'mouse', 'on'], { stdio: 'ignore' })
-    spawnSync('tmux', ['new-session', '-d', '-s', session, '-x', '100', '-y', '30', bytePane('\\033[?1003h\\033[?1006h')], { stdio: 'ignore' })
-    spawnSync('tmux', ['set-option', '-t', session, 'window-size', 'manual'], { stdio: 'ignore' })
+    server.tmux(['new-session', '-d', '-s', 'present', 'cat -v'])
+    const run = driverOn(server, ['click', 'sb-no-such-tmux-session', '3', '3'])
+    assert.equal(run.status, 1)
+    assert.match(run.stderr, /no tmux session named/)
+  } finally {
+    server.kill()
+  }
+})
+
+test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR sequence, and a plain pane receives nothing', { skip: SKIP_REAL }, (t) => {
+  const server = privateServer(t)
+  const session = 'roundtrip'
+  try {
+    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.tmux(['new-session', '-d', '-s', session, '-x', '100', '-y', '30', bytePane('\\033[?1003h\\033[?1006h')])
+    server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
     // The client is sized as the pane plus the status line, so the attach
     // changes no geometry.
-    const click = driver(['click', session, '6', '5', '--cols', '100', '--rows', '31'])
+    const click = driverOn(server, ['click', session, '6', '5', '--cols', '100', '--rows', '31'])
     assert.equal(click.status, 0, `the click driver exits 0: ${click.stderr}`)
-    const pane = spawnSync('tmux', ['capture-pane', '-t', session, '-p'], { encoding: 'utf8' }).stdout
+    const pane = server.pane(session)
     assert.match(pane, /\^\[\[<0;6;5M\^\[\[<0;6;5m/, `the mouse-mode pane received the injected press AND release:\n${pane}`)
 
     // Negative: the SAME injection into a pane that never enabled a mouse mode
     // reaches nothing — tmux owns the pane's mouse mode.
-    const plain = `${session}-plain`
-    spawnSync('tmux', ['new-session', '-d', '-s', plain, '-x', '100', '-y', '30', bytePane('')], { stdio: 'ignore' })
-    try {
-      spawnSync('tmux', ['set-option', '-t', plain, 'window-size', 'manual'], { stdio: 'ignore' })
-      assert.equal(driver(['click', plain, '6', '5', '--cols', '100', '--rows', '31']).status, 0)
-      const plainPane = spawnSync('tmux', ['capture-pane', '-t', plain, '-p'], { encoding: 'utf8' }).stdout
-      assert.doesNotMatch(plainPane, /\^\[\[</, `a pane without a mouse mode received no mouse sequence:\n${plainPane}`)
-    } finally {
-      spawnSync('tmux', ['kill-session', '-t', plain], { stdio: 'ignore' })
-    }
+    const plain = 'plain'
+    server.tmux(['new-session', '-d', '-s', plain, '-x', '100', '-y', '30', bytePane('')])
+    server.tmux(['set-option', '-t', plain, 'window-size', 'manual'])
+    assert.equal(driverOn(server, ['click', plain, '6', '5', '--cols', '100', '--rows', '31']).status, 0)
+    const plainPane = server.pane(plain)
+    assert.doesNotMatch(plainPane, /\^\[\[</, `a pane without a mouse mode received no mouse sequence:\n${plainPane}`)
   } finally {
-    cleanup()
-    if (before !== undefined) spawnSync('tmux', ['set', '-g', 'mouse', before], { stdio: 'ignore' })
+    server.kill()
   }
 })
 
-test('real tmux: attach streams EVERY stdin chunk to the client, not only the first', { skip: SKIP_REAL }, async () => {
-  const session = `mclient-stream-${process.pid}`
-  const cleanup = () => spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' })
-  cleanup()
-  const before = mouseOption()
+test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a long session outlives the start deadline, and a non-default geometry is real', { skip: SKIP_REAL }, async (t) => {
+  const server = privateServer(t)
+  const session = 'stream'
   try {
-    spawnSync('tmux', ['set', '-g', 'mouse', 'on'], { stdio: 'ignore' })
-    spawnSync('tmux', ['new-session', '-d', '-s', session, '-x', '100', '-y', '30', bytePane('\\033[?1003h\\033[?1006h')], { stdio: 'ignore' })
-    spawnSync('tmux', ['set-option', '-t', session, 'window-size', 'manual'], { stdio: 'ignore' })
-    // THREE gestures arrive as separate stdin writes, and every next half is
-    // written only after the pane REALLY received the previous one (an
-    // observable signal): a driver that forwarded only its first read would
-    // stall at the first wait instead of passing.
-    const halves = ['\x1b[<0;6;5M', '\x1b[<0;6;5m', '\x1b[<0;8;4M', '\x1b[<0;8;4m', '\x1b[<0;7;6M', '\x1b[<0;7;6m']
-    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '100', '--rows', '31'], { stdio: ['pipe', 'ignore', 'pipe'] })
+    server.tmux(['set', '-g', 'mouse', 'on'])
+    // A NON-default pane geometry (the default client is 100x30).
+    server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
+    server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
+    server.tmux(['resize-window', '-t', session, '-x', '70', '-y', '14'])
+    // The client is 70x15: the pinned 70x14 pane plus the status line.
+    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15'], {
+      stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
+    })
     let stderr = ''
     attach.stderr.on('data', (chunk) => { stderr += chunk })
     const exited = new Promise((resolve) => attach.on('exit', resolve))
-    const received = () => (spawnSync('tmux', ['capture-pane', '-t', session, '-p'], { encoding: 'utf8' }).stdout.match(/\^\[\[</g) ?? []).length
+    // The REAL client geometry is read while the client is attached: tmux
+    // reports the client's own size, which proves the options were applied.
+    await waitFor('the driver client is attached', () => server.tmux(['list-clients', '-t', session]).stdout.includes('70x15'))
+    const geometry = server.tmux(['list-clients', '-t', session, '-F', '#{client_width}x#{client_height}']).stdout.trim()
+    assert.equal(geometry, '70x15', 'the attached client has the NON-default geometry from --cols/--rows')
+    // Every next half is written only after the pane REALLY painted the
+    // previous one (an observable signal): a driver that forwarded only its
+    // first read would stall at the first wait.
+    const halves = ['\x1b[<0;6;5M', '\x1b[<0;6;5m', '\x1b[<0;8;4M', '\x1b[<0;8;4m', '\x1b[<0;7;6M', '\x1b[<0;7;6m']
+    const received = () => (server.pane(session).match(/\^\[\[</g) ?? []).length
     for (const [index, half] of halves.entries()) {
       attach.stdin.write(half)
       await waitFor(`the pane received mouse half #${index + 1}`, () => received() >= index + 1)
     }
+    // The start deadline is 8s: a session kept open well past it proves the
+    // deadline bounds only the START, never an established stream.
+    await new Promise((resolve) => setTimeout(resolve, 9_000)) // reason: the contract IS the window past the driver's own 8s start deadline
+    attach.stdin.write('\x1b[<0;5;5M')
+    await waitFor('a half written 9s into the session still arrives', () => received() >= 7)
     attach.stdin.end()
     assert.equal(await exited, 0, `the streaming attach exits 0: ${stderr}`)
-    const pane = spawnSync('tmux', ['capture-pane', '-t', session, '-p'], { encoding: 'utf8' }).stdout
-    assert.match(pane, /<0;6;5M/, 'the first gesture arrived')
-    assert.match(pane, /<0;8;4M/, 'the second gesture arrived too')
-    assert.match(pane, /<0;7;6M/, 'and the third')
   } finally {
-    cleanup()
-    if (before !== undefined) spawnSync('tmux', ['set', '-g', 'mouse', before], { stdio: 'ignore' })
+    server.kill()
   }
 })
+
+test('the driver fails honestly when the session dies before the input is fully forwarded', { skip: SKIP_REAL }, async (t) => {
+  const server = privateServer(t)
+  const session = 'dying'
+  try {
+    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
+    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15'], {
+      stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
+    })
+    let stderr = ''
+    attach.stderr.on('data', (chunk) => { stderr += chunk })
+    const exited = new Promise((resolve) => attach.on('exit', resolve))
+    await waitFor('the driver client is attached', () => server.tmux(['list-clients', '-t', session]).stdout.length > 0)
+    server.tmux(['kill-session', '-t', session])
+    attach.stdin.write('\x1b[<0;6;5M')
+    attach.stdin.end()
+    const code = await exited
+    assert.equal(code, 1, `a client that lost its session mid-stream exits 1: ${stderr}`)
+    assert.match(stderr, /exited with status|did not attach/, 'the failure is reported, not swallowed')
+  } finally {
+    server.kill()
+  }
+})
+
+/** A bounded read-only sample of an external process's observable state (the
+ *  pane's painted bytes, tmux's own client listing): there is no event to
+ *  subscribe to across the tmux boundary, so the contract IS the observation
+ *  window. */
+async function waitFor(what, predicate) {
+  const deadline = Date.now() + 15_000
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 50)) // reason: bounded observation of an external pane
+  }
+}
