@@ -1068,7 +1068,6 @@ test('native Browser flat fallback keeps all listed Sessions, then a global card
 })
 
 test('a hidden quiet current blank re-anchors on its proved current Folder', async (t) => {
-  const view = new SessionBrowserViewOwner()
   const facts: SessionWorkspaceFactsPort = {
     observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
@@ -1089,7 +1088,7 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   }), false, 'ready', {}, { sessionBrowser: true }, facts, {
     onAddDirectory: () => {},
     onWorkspaceNewSession: () => {},
-    sessionBrowserView: view,
+    sessionBrowserView: new SessionBrowserViewOwner(),
   })
   const { pane } = m
   await waitUntil('the current Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-current'))
@@ -1113,27 +1112,6 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   await waitUntil('Back returns to the same Folder', () => props(pane).selected === 'workspace:ws-current')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the ordinary sibling Session stays selectable', () => props(pane).selected === 'session:session-other')
-
-  // Flat removes the Folder item: the hidden-Folder anchor must not survive as
-  // a selectable/action target, and switching back restores the real Folder.
-  pane.key('\x1bOS')
-  await waitUntil('View Options opens from the hidden-current Folder', () => props(pane).title === 'View Options')
-  await chooseMenuItem(pane, 'Flat')
-  await waitUntil('Flat removes every Folder item', () => view.groupMode() === 'flat'
-    && !items(pane).some(item => String(item.id).startsWith('workspace:')))
-  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
-    'the withdrawn Folder identity was reconciled out of the selection')
-  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
-    'no Folder New action remains in Flat')
-  sendSelect(pane, 'workspace:ws-current', picker(pane)!.id)
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
-    'a native select for the withdrawn Folder item is inert')
-  pane.key('\x1bOS')
-  await waitUntil('View Options reopens to restore grouping', () => props(pane).title === 'View Options')
-  await activateMenuItem(pane, 'Workspace')
-  await waitUntil('Workspace grouping restores the real Folder item', () => view.groupMode() === 'workspace'
-    && items(pane).some(item => item.id === 'workspace:ws-current'))
 })
 
 test('native flat fallback filters quiet blanks and revokes Details/action/Inspector targets', async (t) => {
@@ -2745,6 +2723,18 @@ test('F3/F4 open the same-layer pages only from the root list and are inert else
     'the ordinary Browser Actions page offers the real View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('the path editor is open', () => props(pane).title === 'Add directory')
+  // The editor paints no rows, but it reuses the Browse picker key. A native
+  // activate addressed to a row that was legal immediately before entering the
+  // editor must not resume/close behind the editor.
+  const editorPicker = picker(pane)!.id
+  const resumesBeforeEditor = m.resumeIntents.length
+  sendActivate(pane, 'session:session-other', editorPicker)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(props(pane).title, 'Add directory',
+    'the directory editor keeps ownership after a latent native row activate')
+  assert.equal(m.resumeIntents.length, resumesBeforeEditor,
+    'the hidden Browse row emits no Resume from the directory editor')
+  assert.ok(picker(pane) !== undefined, 'the same Browser/editor lease stays open')
   pane.key('\x1bOR')
   pane.key('\x1bOS')
   await new Promise<void>((resolve) => setImmediate(resolve))

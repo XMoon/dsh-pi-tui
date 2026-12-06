@@ -3548,6 +3548,10 @@ export class TspSessionBrowser {
 
   private eventIntent(panel: SessionBrowserPanel, event: TspEvent, target: EventTarget): BrowserIntent | undefined {
     if (panel.directorySubmitting) return undefined
+    // The inline Add-directory seat paints no picker rows; a native row event
+    // addressed to the same picker key is latent Browse input and must not
+    // select/resume/toggle the retained projection behind the editor.
+    if (panel.directoryEntry && (event.ev === 'select' || event.ev === 'activate' || event.ev === 'toggle')) return undefined
     if (panel.page === 'rename') {
       if (panel.renameSubmitting) return undefined
       if (event.ev === 'edit' && target.kind === 'picker') {

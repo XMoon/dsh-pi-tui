@@ -219,7 +219,10 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   const resumeIntents: string[] = []
   const calls = { list: 0, search: 0 }
   let holdSearch = false
-  let releaseSearch: ((page: { readonly items: readonly []; readonly hasMore: false }) => void) | undefined
+  let releaseSearch: ((page: {
+    readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+    readonly hasMore: boolean
+  }) => void) | undefined
   const owner = createSessionBrowserReadOwner({
     reader: {
       list: async () => {
@@ -326,13 +329,17 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   assert.equal(calls.search, searchesBeforeDisplay + 1, 'a Group/Sort change never restarts the pending Search')
   assert.equal(snapshots.at(-1)?.archiveFilter, 'show', 'the archive filter is untouched by Group/Sort mutation')
   assert.equal(snapshots.at(-1)?.query, 'needle', 'the active query survives a Group/Sort change')
-  releaseSearch!({ items: [], hasMore: false })
+  releaseSearch!({ items: [{ sessionId: OTHER, snippet: 'needle excerpt' }], hasMore: true })
   await waitUntil(
     () => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.query === 'needle',
     'the original Search page settles',
   )
   assert.equal(calls.search, searchesBeforeDisplay + 1, 'the original Search generation is the only one')
   assert.equal(snapshots.at(-1)?.groupMode, 'tree', 'the settled page keeps the accepted display mode')
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet, result.source]), [
+    [OTHER, 'needle excerpt', 'Content'],
+  ], 'the nonempty result page keeps its order, row and snippet')
+  assert.equal(snapshots.at(-1)?.hasMore, true, 'the original hasMore is retained')
   holdSearch = false
 
   // A same-root reopen borrows the SAME owner values; a new root is the only
