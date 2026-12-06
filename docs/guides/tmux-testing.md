@@ -366,11 +366,13 @@ before any other client — the first attached client owns the pane size.
 
 The driver's **start** is time-bounded (it waits until tmux lists its own
 client as attached) and then the session lives until stdin closes, however
-long that takes. A zero exit proves exactly that the client attached and every
-byte was written to its pty master — not that the pane's program received or
-acted on it; confirm that through the pane's own authoritative sink. A client
-that exits before the input is fully forwarded is reported with a non-zero
-exit, never swallowed. The driver needs only the system `python3` (its
+long that takes: the owner watches stdin, its own client and the pty output
+together, drains the client's screen output, and notices a client or session
+that dies even while stdin stays open. A zero exit proves exactly that the
+client attached and every byte was written to its pty master — not that the
+pane's program received or acted on it; confirm that through the pane's own
+authoritative sink. A transport that ends before the input is fully forwarded
+is reported with a non-zero exit and its reason, never swallowed. The driver needs only the system `python3` (its
 `pty`/`termios` modules); it adds no npm dependency, because BSD `script(1)`
 refuses a FIFO/socket stdin and `node-pty` is not a dependency of this
 repository.

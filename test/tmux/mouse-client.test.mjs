@@ -41,9 +41,20 @@ function privateServer(t) {
   const env = { ...process.env, TMUX_TMPDIR: dir }
   delete env.TMUX
   const tmux = (args) => spawnSync('tmux', args, { encoding: 'utf8', env })
+  // A tmux SERVER exists only once something created a session: start it with a
+  // detached keeper, so a later GLOBAL option can be set on the live server
+  // (on tmux 3.5 `set -g` before any session fails).
+  const keeper = `keeper-${Math.random().toString(36).slice(2, 8)}`
+  const started = tmux(['new-session', '-d', '-s', keeper, '-x', '20', '-y', '5', 'cat'])
+  assert.equal(started.status, 0, `the private tmux server starts: ${started.stderr}`)
   return {
     env,
     tmux,
+    /** A GLOBAL option on THIS private server; its failure is never silent. */
+    setGlobal: (name, value) => {
+      const run = tmux(['set', '-g', name, value])
+      assert.equal(run.status, 0, `tmux set -g ${name} ${value}: ${run.stderr}`)
+    },
     pane: (session) => tmux(['capture-pane', '-t', session, '-p']).stdout,
     kill: () => tmux(['kill-server']),
   }
@@ -73,7 +84,7 @@ test('options are consumed by name for every verb: attach keeps --cols/--rows in
   const server = privateServer(t)
   const session = 'opts'
   try {
-    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.setGlobal('mouse', 'on')
     server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
     server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
     for (const optionArgs of [['--cols', '70', '--rows', '15'], ['--rows', '15', '--cols', '70']]) {
@@ -108,7 +119,7 @@ test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR se
   const server = privateServer(t)
   const session = 'roundtrip'
   try {
-    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.setGlobal('mouse', 'on')
     server.tmux(['new-session', '-d', '-s', session, '-x', '100', '-y', '30', bytePane('\\033[?1003h\\033[?1006h')])
     server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
     // The client is sized as the pane plus the status line, so the attach
@@ -135,7 +146,7 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
   const server = privateServer(t)
   const session = 'stream'
   try {
-    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.setGlobal('mouse', 'on')
     // A NON-default pane geometry (the default client is 100x30).
     server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
     server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
@@ -173,25 +184,32 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
   }
 })
 
-test('the driver fails honestly when the session dies before the input is fully forwarded', { skip: SKIP_REAL }, async (t) => {
+test('the driver fails honestly when the session dies while its stream is still open', { skip: SKIP_REAL }, async (t) => {
   const server = privateServer(t)
   const session = 'dying'
   try {
-    server.tmux(['set', '-g', 'mouse', 'on'])
+    server.setGlobal('mouse', 'on')
     server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
     const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15'], {
       stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
     })
     let stderr = ''
+    attach.stderr.setEncoding('utf8')
     attach.stderr.on('data', (chunk) => { stderr += chunk })
-    const exited = new Promise((resolve) => attach.on('exit', resolve))
-    await waitFor('the driver client is attached', () => server.tmux(['list-clients', '-t', session]).stdout.length > 0)
-    server.tmux(['kill-session', '-t', session])
+    // The diagnosis and the exit status are read after the child's stdio has
+    // fully closed ('close', never a race with 'exit').
+    const closed = new Promise((resolve) => attach.on('close', (code) => resolve(code)))
+    // POSITIVE FIRST: one real mouse half reaches the pane, which proves THIS
+    // driver's stream is established and forwarding (not merely that some
+    // client appears in tmux's listing).
     attach.stdin.write('\x1b[<0;6;5M')
-    attach.stdin.end()
-    const code = await exited
-    assert.equal(code, 1, `a client that lost its session mid-stream exits 1: ${stderr}`)
-    assert.match(stderr, /exited with status|did not attach/, 'the failure is reported, not swallowed')
+    await waitFor('the stream really forwards: the pane received the first half', () => server.pane(session).includes('^[[<0;6;5M'))
+    // The session dies while the stream stays OPEN: no further input is ever
+    // written, so only an owner that watches its own client can notice.
+    server.tmux(['kill-session', '-t', session])
+    const code = await closed
+    assert.notEqual(code, 0, `a stream whose session died settles non-zero (code ${code}): ${stderr}`)
+    assert.match(stderr, /mouse-client: .*(exited|ended|did not attach)/, `the failure carries its actual diagnosis: ${JSON.stringify(stderr)}`)
   } finally {
     server.kill()
   }

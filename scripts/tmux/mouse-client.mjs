@@ -71,7 +71,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 
 const USAGE = 'usage: mouse-client.mjs <attach|click|press|release> <session> [x y] [--cols N] [--rows N]'
-const ATTACH_TIMEOUT_MS = 8_000
 
 function parseArgs(argv) {
   const [verb, session, ...rest] = argv
@@ -104,45 +103,103 @@ function parseArgs(argv) {
   return { verb, session, cell, cols, rows }
 }
 
-/** The pty client. Kept as ONE python program: no helper files, no npm deps.
- *  It reports `ready` on stdout once tmux lists THIS process as an attached
- *  client (an observable fact, not a delay), forwards stdin to the pty master
- *  until EOF, and exits non-zero on any write failure. */
+/** The ONE pty owner, kept as a single python program (no helper files, no
+ *  npm deps). It owns the real `tmux attach-session` client end to end:
+ *
+ *  - START is bounded and observable: it reports `ready` only once tmux lists
+ *    THIS client as attached, or exits with a stated reason.
+ *  - The ESTABLISHED stream watches stdin, the client process AND the pty
+ *    output at the same time (one select loop): input is forwarded, the
+ *    client's screen output is drained so a long session never blocks, and a
+ *    client/session that dies is noticed while stdin stays open — not only on
+ *    the next user write.
+ *  - EVERY ending (stdin EOF, client exit, failed write, start timeout) goes
+ *    through the same settlement: this driver's own client is terminated and
+ *    reaped, the master fd is closed, and a transport that ended before the
+ *    input was fully forwarded exits non-zero with a reason.
+ *
+ *  Exit codes: 0 = attached and fully forwarded until EOF; 3 = not attached
+ *  within the start window; 4 = the transport ended early. */
 const PTY_CLIENT = String.raw`
-import os, pty, sys, time, subprocess, fcntl, termios, struct
+import errno, os, pty, select, subprocess, sys, time, fcntl, termios, struct
 session, cols, rows = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
-env = dict(os.environ, TERM='xterm-256color')
-client = subprocess.Popen(['tmux', 'attach-session', '-t', session], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
+client = subprocess.Popen(
+    ['tmux', 'attach-session', '-t', session],
+    stdin=slave, stdout=slave, stderr=slave,
+    env=dict(os.environ, TERM='xterm-256color'), start_new_session=True)
 os.close(slave)
+
+def finish(reason):
+    # The ONE settlement: reap this driver's own client, close the master, report.
+    if client.poll() is None:
+        client.terminate()
+        try:
+            client.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait()
+    os.close(master)
+    if reason is not None:
+        sys.stderr.write('mouse-client: %s\n' % reason)
+        sys.exit(4)
+    sys.exit(0)
+
+# START: bounded and observable.
 deadline = time.time() + 8
 while True:
-    listing = subprocess.run(['tmux', 'list-clients', '-F', '#{client_pid}', '-t', session], capture_output=True, text=True).stdout
+    listing = subprocess.run(['tmux', 'list-clients', '-F', '#{client_pid}', '-t', session],
+                             capture_output=True, text=True).stdout
     if str(client.pid) in listing.split():
         break
-    if client.poll() is not None or time.time() > deadline:
-        sys.exit(3)
+    if client.poll() is not None:
+        finish('the tmux client exited (status %s) before it attached' % client.returncode)
+    if time.time() > deadline:
+        finish('the client did not attach within 8s')
     time.sleep(0.05)
 sys.stdout.write('ready\n')
 sys.stdout.flush()
-try:
-    while True:
-        data = sys.stdin.buffer.read1(4096)
-        if not data: break
-        os.write(master, data)
-        # A client that lost its session (or exited for any other reason) can no
-        # longer carry input: report it instead of writing into a dead pty.
-        if client.poll() is not None:
-            sys.stderr.write('mouse-client: the tmux client exited before the input was fully forwarded\n')
-            sys.exit(4)
-except OSError as error:
-    sys.stderr.write('mouse-client: pty write failed: %s\n' % error)
-    client.terminate()
-    sys.exit(4)
-client.terminate()
-`
 
+# ESTABLISHED: stdin, the client and the pty output, watched together.
+stdin_fd = sys.stdin.fileno()
+stdin_open = True
+os.set_blocking(stdin_fd, False)
+while True:
+    watched = ([stdin_fd] if stdin_open else []) + [master]
+    ready, _, _ = select.select(watched, [], [], 0.2)
+    if master in ready:
+        # Drain the client's screen output: an attached client paints, and an
+        # undrained pty would block it on a long session.
+        try:
+            os.read(master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                finish('pty read failed: %s' % error)
+    if stdin_fd in ready:
+        try:
+            data = os.read(stdin_fd, 4096)
+        except BlockingIOError:
+            data = b''
+        except OSError as error:
+            finish('stdin read failed: %s' % error)
+        if data:
+            try:
+                os.write(master, data)
+            except OSError as error:
+                finish('pty write failed: %s' % error)
+        else:
+            stdin_open = False
+    if client.poll() is not None:
+        finish('the tmux client exited (status %s) before the input was fully forwarded' % client.returncode)
+    if not stdin_open:
+        # EOF: the transport must still be intact, which is a fact about the
+        # SESSION (the thing that carries input to the pane), not a guess.
+        alive = subprocess.run(['tmux', 'has-session', '-t', session], capture_output=True)
+        if alive.returncode != 0:
+            finish('the tmux session ended before the input was fully forwarded')
+        finish(None)
+`
 /** The single SGR sequence of one mouse half (button 0 = the primary button). */
 function sgr(kind, x, y) {
   const release = kind === 'release' ? 'm' : 'M'
@@ -169,23 +226,18 @@ function main() {
     process.exitCode = 1
     return
   }
+  // The python owner is the ONLY supervisor: it bounds the start, watches the
+  // established stream and settles its own client on every ending. This side
+  // only feeds input once the owner reported `ready` and propagates its exit.
   const child = spawn('python3', ['-c', PTY_CLIENT, session, String(cols), String(rows)], {
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   let ready = false
   let stdout = ''
-  // The START is time-bounded: the client must become observable as attached.
-  // Once it is, the session lives until stdin closes (or the client exits).
-  const startup = setTimeout(() => {
-    process.stderr.write(`mouse-client: the client did not attach within ${ATTACH_TIMEOUT_MS}ms\n`)
-    child.kill()
-    process.exitCode = 1
-  }, ATTACH_TIMEOUT_MS)
   child.stdout.on('data', (chunk) => {
     stdout += chunk
     if (!ready && stdout.includes('ready\n')) {
       ready = true
-      clearTimeout(startup)
       if (verb === 'attach') {
         process.stdin.pipe(child.stdin)
       } else if (verb === 'click') {
@@ -200,21 +252,13 @@ function main() {
       }
     }
   })
-  child.on('exit', (code) => {
-    clearTimeout(startup)
-    if (!ready) {
-      if (code !== 0) process.exitCode = 1
-      return
-    }
-    if (code !== 0) {
-      process.stderr.write(`mouse-client: the client exited with status ${code} before the input was fully forwarded\n`)
-      process.exitCode = 1
-    }
-  })
   child.on('error', (error) => {
-    clearTimeout(startup)
     process.stderr.write(`mouse-client: ${error.message}\n`)
     process.exitCode = 1
+  })
+  child.on('close', (code) => {
+    // 'close' (not 'exit'): the owner's stdio has fully flushed.
+    if (code !== 0) process.exitCode = 1
   })
 }
 
