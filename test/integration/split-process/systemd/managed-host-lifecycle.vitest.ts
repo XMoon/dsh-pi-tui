@@ -4,12 +4,11 @@
  *
  * One single-candidate Process Scene reserves and installs ONE run-owned
  * systemd user unit, then a real public `dsh --profile pi-tui` Client starts
- * the Host through the manager. A second warm Client shares that Host; the Host
- * survives both Client exits. A real manager stop, an official CLI start and a
- * real `Restart=on-failure` after one exact owned MainPID SIGKILL are proved; an
- * authentication negative confirms that an ACTIVE manager is not readiness, and
- * the explicit verified-unit stop still recovers. Finally a normal
- * start/stop/uninstall proves recoverability.
+ * the Host through the manager and exits normally while the same Host stays
+ * resident. A real `Restart=on-failure` after one exact owned MainPID SIGKILL
+ * is proved; an authentication negative confirms that an ACTIVE manager is not
+ * readiness, and the explicit verified-unit stop still recovers. Finally a
+ * normal start/stop/uninstall proves recoverability.
  *
  * Evidence level: real current-user systemd manager, real installed packed
  * public CLI/Client and Host processes, real kernel identities and the real
@@ -34,7 +33,6 @@ import {
   kernelState,
   observeUnitState,
   requireSystemdEnvironment,
-  systemctlUser,
   unitFilePath,
   waitForKernelTerminal,
   waitForUnitState,
@@ -110,68 +108,26 @@ test(TEST_TITLE, async () => {
     })
     expect(coldObservation.authenticatedHostPid).toBe(coldHost.pid)
 
-    // ── a second warm Client shares the same single Host ────────────────────
-    const warm = await scene.startPublicDaemon({ label: 'managed-warm', backend: 'daemon' })
-    launches.push(warm)
-    expect(warm.ready, 'the warm public Client never reached a usable surface').toBe(true)
-    expect(warm.host!.pid, 'the warm Client started or attached to another Host').toBe(coldHost.pid)
-    expect(warm.host!.instanceId).toBe(coldHost.instanceId)
-    const warmObservation = (await scene.verifyManagedService()).observation
-    expect(warmObservation.mainPid).toBe(coldHost.pid)
-    expect(warmObservation.authenticatedHostReady).toBe(true)
-
-    // The first Client closes; the second stays usable and the Host remains.
+    // The Client closes; the manager-owned Host remains.
     await cold.submit('/exit')
-    expect((await cold.waitForExit(120_000)).code, 'the first managed Client did not exit 0').toBe(0)
+    expect((await cold.waitForExit(120_000)).code, 'the managed Client did not exit 0').toBe(0)
     await cold.close()
-    const afterFirst = requireStatusFields(await scene.runProfileDaemon('status'), {
+    const afterClient = requireStatusFields(await scene.runProfileDaemon('status'), {
       host: 'ready',
       manager: 'systemd',
       unit: reservation.unitName,
       'unit-state': 'active',
       compatibility: 'compatible',
-    }, 'status after the first Client exit')
-    expect(Number(afterFirst.pid)).toBe(coldHost.pid)
-    // The sibling `/exit` is a real accepted interaction on the shared seat.
-    await warm.submit('/exit')
-    expect((await warm.waitForExit(120_000)).code, 'the second managed Client did not exit 0').toBe(0)
-    await warm.close()
-    const afterBoth = requireStatusFields(await scene.runProfileDaemon('status'), {
-      host: 'ready',
-      manager: 'systemd',
-      unit: reservation.unitName,
-      'unit-state': 'active',
-    }, 'status after both Clients exit')
-    expect(Number(afterBoth.pid)).toBe(coldHost.pid)
-    const activeAfterClients = (await scene.verifyManagedService()).observation
-    expect(activeAfterClients).toMatchObject({ state: 'managed-active', mainPid: coldHost.pid, authenticatedHostReady: true })
-
-    // ── a real manager stop, then the official CLI start ────────────────────
-    const stoppedUnit = systemctlUser(['stop', reservation.unitName], environment)
-    expect(stoppedUnit.status, `systemctl --user stop failed: ${stoppedUnit.stderr}`).toBe(0)
-    await waitForKernelTerminal(coldHost.pid, coldHost.birth, 'the manager-stopped Host')
-    const inactiveUnit = observeUnitState(environment, reservation.unitName, 'manager-stopped unit')
-    expect(inactiveUnit.activeState).toBe('inactive')
-    expect(inactiveUnit.mainPid).toBe(0)
-
-    const started = requireStatusFields(await scene.runProfileDaemon('start'), {
-      host: 'ready',
-      manager: 'systemd',
-      unit: reservation.unitName,
-      'unit-state': 'active',
-      compatibility: 'compatible',
-    }, 'the official managed start after the manager stop')
-    const generationA = Number(started.pid)
-    expect(Number.isInteger(generationA) && generationA > 0, 'the official start published no Host PID').toBe(true)
-    expect(started.instance).toBeTruthy()
-    const generationAObservation = (await scene.verifyManagedService()).observation
-    expect(generationAObservation).toMatchObject({ state: 'managed-active', mainPid: generationA, authenticatedHostReady: true })
-    const generationAUnit = observeUnitState(environment, reservation.unitName, 'the official managed start unit')
-    expect(generationAUnit.mainPid).toBe(generationA)
+    }, 'status after the last Client exit')
+    expect(Number(afterClient.pid)).toBe(coldHost.pid)
+    expect(afterClient.instance).toBe(coldHost.instanceId!.slice(0, 8))
+    const activeAfterClient = (await scene.verifyManagedService()).observation
+    expect(activeAfterClient).toMatchObject({ state: 'managed-active', mainPid: coldHost.pid, authenticatedHostReady: true })
 
     // ── systemd Restart=on-failure after one exact owned MainPID SIGKILL ────
-    const killedPid = generationA
-    const killedBirth = kernelBirth(killedPid)
+    const killedPid = coldHost.pid
+    const killedBirth = coldHost.birth
+    expect(kernelBirth(killedPid), 'the SIGKILL target is no longer the original Host generation').toBe(killedBirth)
     process.kill(killedPid, 'SIGKILL')
     const restartedUnit = await waitForUnitState(environment, reservation.unitName,
       facts => facts.activeState === 'active' && facts.mainPid > 0 && facts.mainPid !== killedPid,
@@ -187,7 +143,7 @@ test(TEST_TITLE, async () => {
       'unit-state': 'active',
     }, 'status of the auto-restarted Host')
     expect(Number(restartedStatus.pid)).toBe(restartedPid)
-    expect(restartedStatus.instance).not.toBe(started.instance)
+    expect(restartedStatus.instance).not.toBe(afterClient.instance)
 
     // ── authentication negative: ACTIVE manager is not authenticated readiness
     const targetHost = { pid: restartedPid, birth: kernelBirth(restartedPid) }

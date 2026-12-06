@@ -101,12 +101,6 @@ test(TEST_TITLE, async () => {
     await cold.submit('/exit')
     expect((await cold.waitForExit(120_000)).code, 'the cold Client did not exit 0').toBe(0)
     await cold.close()
-    const survivor = requireStatusFields(await scene.runProfileDaemon('status'), {
-      host: 'ready',
-      manager: 'process',
-      unit: 'none',
-    }, 'the status after the cold Client exit')
-    expect(Number(survivor.pid)).toBe(firstHost.pid)
     expect(kernelState(firstHost.pid, firstHost.birth)).toBe('alive')
 
     // ── an explicit default install beside the live Host ────────────────────

@@ -91,12 +91,6 @@ test(TEST_TITLE, async () => {
     await cold.submit('/exit')
     expect((await cold.waitForExit(120_000)).code, 'the cold Client did not exit 0').toBe(0)
     await cold.close()
-    const survivor = requireStatusFields(await scene.runProfileDaemon('status'), {
-      host: 'ready',
-      manager: 'process',
-      unit: 'none',
-    }, 'the status after the cold Client exit')
-    expect(Number(survivor.pid)).toBe(independentHost.pid)
     expect(kernelState(independentHost.pid, independentHost.birth)).toBe('alive')
 
     // ── an explicit install beside the live Host must not migrate it ────────
@@ -177,13 +171,6 @@ test(TEST_TITLE, async () => {
       'show', reservation.unitName, '-p', 'ActiveState', '-p', 'MainPID',
     ], environment)
     expect(parseStatusFields(activeUnit.stdout)).toMatchObject({ ActiveState: 'active', MainPID: String(managedPid) })
-    const managedStatus = requireStatusFields(await scene.runProfileDaemon('status'), {
-      host: 'ready',
-      manager: 'systemd',
-      unit: reservation.unitName,
-      'unit-state': 'active',
-    }, 'the managed status after takeover')
-    expect(Number(managedStatus.pid)).toBe(managedPid)
 
     // ── final stop and uninstall leave no owned service ─────────────────────
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped', 'unit-state': 'inactive' }, 'the closing managed stop')

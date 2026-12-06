@@ -95,14 +95,12 @@ test('local/2 compatibility keeps ordinary Native business and classifies the ol
   let newHost: OpaqueHostHandle | undefined
   try {
     setSceneEnvironment(scene)
-    const oldSide = await scene.installOldSideBySide()
     const newSide = await scene.installNewSideBySide()
-    assert.equal(oldSide.buildId, scene.initialOldProfile.buildId, 'the old side is the installed old build')
-    assert.notEqual(oldSide.buildId, newSide.buildId, 'the pair carries two real builds')
+    assert.notEqual(scene.initialOldProfile.buildId, newSide.buildId, 'the pair carries two real builds')
     const newModule = await importNative(newSide.packageRoot)
 
     oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
-    assert.equal(oldHost.buildId, oldSide.buildId, 'the old Host is the old side build')
+    assert.equal(oldHost.buildId, scene.initialOldProfile.buildId, 'the old Host is the installed old build')
 
     // The new final Client against the OLD Host still gets ordinary open, but
     // the new opt-in routes are absent. Only the genuine pre-invocation answer
