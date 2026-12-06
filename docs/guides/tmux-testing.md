@@ -79,7 +79,9 @@ this is only the reusable real-terminal verification procedure.
    actions as applicable. Distinguish clickable segments from pure keyboard
    hints, disabled actions and clipped/unpainted text. Do **not** assume every
    `Enter`/`Esc` hint has a mouse hit target.
-2. Using the terminal's mouse (with tmux mouse forwarding enabled when needed),
+2. Using the terminal's mouse (with tmux mouse forwarding enabled when needed;
+   without a physical mouse, drive the same route with
+   [`scripts/tmux/mouse-client.mjs`](#pointer-input-through-a-real-tmux-client)),
    complete one intended pointer-supported primary task **without pressing
    keyboard Enter to commit**. Where the surface has a pointer back/cancel
    affordance, exercise its actual state-dependent escape/cancel ladder by
@@ -319,7 +321,80 @@ Manual acceptance under tmux:
 - `scripts/tmux/tui-demo.sh` — full theme demo (dark → light COLORFGBG
   detection → UI switch → persisted-theme restart → settings restore), tested
   by `test/tmux/tui-demo.test.mjs`.
+- `scripts/tmux/mouse-client.mjs` — a real attached tmux client that carries
+  CONTROL-INJECTED SGR pointer input to a pane (see
+  [Pointer input through a real tmux client](#pointer-input-through-a-real-tmux-client)).
 
+## Pointer input through a real tmux client
+
+A tmux pane's mouse belongs to tmux: it forwards mouse events to the pane's
+program only when BOTH are true —
+
+1. tmux mouse forwarding is on (`tmux set -g mouse on`), and
+2. the program in the pane enabled an official mouse mode (`?1006h` together
+   with `?1000h`/`?1002h`/`?1003h`), and
+3. the event arrives through an **attached client**.
+
+Bytes written straight to the pane's stdin never take that route. tmux's own
+key parser consumes or re-encodes them, and the application receives them as
+keyboard text: `send-keys -H` merges `ESC [` into an Alt-key, `paste-buffer`
+and a pty-slave write reach the process but are typed into whatever text field
+has focus, and DCS passthrough is not delivered. Do not spend a probe on those
+paths again.
+
+`scripts/tmux/mouse-client.mjs` creates the real route. It attaches a client on
+a real pty and writes the SGR sequences to that client's pty master, so tmux
+decodes and forwards them exactly as it would a terminal's pointer:
+
+```bash
+tmux set -g mouse on
+# A one-shot click at the 1-based client cell (6, 5):
+node scripts/tmux/mouse-client.mjs click my-session 6 5 --cols 100 --rows 31
+# One half of a gesture, for stale/resize negatives:
+node scripts/tmux/mouse-client.mjs press   my-session 6 5 --cols 100 --rows 31
+node scripts/tmux/mouse-client.mjs release my-session 6 9 --cols 100 --rows 31
+# Or stream a whole sequence from this process's stdin (use a regular FILE as stdin):
+node scripts/tmux/mouse-client.mjs attach my-session --cols 100 --rows 31 < /tmp/gesture.bin
+```
+
+Keep the pane geometry stable across the attach, or every click lands on a
+frame the pointer never saw: pin the window (`tmux set-option -t my-session
+window-size manual`, then `resize-window`) and size the client as the pane
+**plus one row for the status line** (`--rows` = pane rows + 1). `--cols` and
+`--rows` are options of every verb, `attach` included. Attach this driver
+before any other client — the first attached client owns the pane size.
+
+The driver's **start** is time-bounded (it waits until tmux lists its own
+client as attached) and then the session lives until stdin closes, however
+long that takes: the owner watches stdin, its own client and the pty output
+together, drains the client's screen output, and notices a client or session
+that dies even while stdin stays open. A zero exit proves exactly that the
+client attached and every byte was written to its pty master — not that the
+pane's program received or acted on it; confirm that through the pane's own
+authoritative sink. A transport that ends before the input is fully forwarded
+is reported with a non-zero exit and its reason, never swallowed. The driver needs only the system `python3` (its
+`pty`/`termios` modules); it adds no npm dependency, because BSD `script(1)`
+refuses a FIFO/socket stdin and `node-pty` is not a dependency of this
+repository.
+
+To exercise the driver without touching an operator's tmux server (its
+sessions and GLOBAL options such as `mouse`), give it `--socket <name>`: every
+tmux call it makes — including its python client's — then goes to
+`tmux -L <name>`, an isolated server of its own. The name is a socket NAME, not
+a path: tmux keeps it in its platform-default directory, so a caller never picks
+a directory and never overflows the OS's unix-socket path limit (a long
+worktree-rooted `TMUX_TMPDIR` does). A per-run random name keeps concurrent runs
+apart, and `tmux -L <name> display -p '#{socket_path}'` is how a caller finds the
+socket to remove, since `kill-server` can leave the file behind.
+`test/tmux/mouse-client.test.mjs` uses exactly this.
+
+Every sequence this driver sends is **control-injected**. It proves the
+application's pointer route (decode → hit region → admission → sink); it is
+NOT a physical OS mouse, and a tmux `capture-pane` proves painted output, not a
+click by itself. Confirm each pointer commit through its authoritative sink
+(a Host readback, a persisted registry, a real write), state the provenance in
+the evidence, and record a physical-mouse check as `NOT_VERIFIED` unless one
+actually ran.
 
 ## Focus replay harness
 

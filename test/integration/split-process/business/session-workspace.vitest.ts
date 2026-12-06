@@ -1,5 +1,5 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
@@ -1409,5 +1409,225 @@ test('forks a completed non-current Session with an official titled collision an
     throw error
   } finally {
     await disposeScene(scene, primary, 'selected Fork')
+  }
+})
+
+test('manages registered workspaces without stopping or deleting their sessions', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    let host = await scene.startHost({ scenario: 'question' })
+    // Two Clients with their OWN private directories: A owns the live current
+    // Session in its registration; B owns a non-empty Session in the
+    // registration A will rename, move and finally remove.
+    const dirsA = { home: join(scene.workDir, 'clients', 'workspace-manage-a', 'home'), cwd: join(scene.workDir, 'ws-a') }
+    const dirsB = { home: join(scene.workDir, 'clients', 'workspace-manage-b', 'home'), cwd: join(scene.workDir, 'ws-b') }
+    for (const dir of [dirsA.home, dirsA.cwd, dirsB.home, dirsB.cwd]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const clientA = await scene.startClient({ label: 'workspace-manage-a', ...dirsA })
+    const sessionA = await openEmptySession(scene, clientA, 'manage A own Session')
+    await makeSessionNonblank(scene, clientA, sessionA, 'manage A seed')
+    const clientB = await scene.startClient({ label: 'workspace-manage-b', ...dirsB })
+    const sessionB = await openEmptySession(scene, clientB, 'manage B Session')
+    await makeSessionNonblank(scene, clientB, sessionB, 'manage B seed')
+    const hostBefore = await hostIdentity(scene, host)
+    const durableABefore = durableEvents(scene, sessionA)
+    const inventoryBefore = new Set(await scene.sessionIds())
+    // B holds a REAL pending Question while A manages its registration: the
+    // removal must neither settle nor stop that work.
+    const questionCallId = await triggerQuestion(scene, host, clientB, sessionB, 'manage B held question', 'B held question')
+    // The held Question's own durable events (tool/call, …) precede this cut:
+    // the Remove must add nothing to B's log while the Question stays pending.
+    const durableBAtRemove = durableEvents(scene, sessionB).length
+    const sentinel = join(dirsB.cwd, 'sb-5-sentinel.txt')
+    writeFileSync(sentinel, 'kept')
+    // A third, empty registration is the SURVIVING Folder whose rename and
+    // move must persist across the restart (B's own registration is removed).
+    const survivorDir = join(scene.workDir, 'ws-survivor')
+    mkdirSync(survivorDir, { recursive: true, mode: 0o700 })
+    const survivor = await scene.workspaceCreate(survivorDir)
+    void survivor
+
+    await openWorkspace(clientA, 'A opens the Workspace to manage registrations')
+    await waitFramePredicate(clientA, frame => frame.includes('ws-survivor') && frame.includes('ws-b'),
+      'A lists the surviving and the B-owned registrations', 60_000)
+
+    const focusFolder = async (client: SplitProcessClient, title: string, label: string): Promise<void> => {
+      for (let step = 0; step < 8; step += 1) {
+        const frame = await client.text()
+        const selected = frame.split('\n').find(line => line.startsWith('> '))
+        if (selected !== undefined && selected.includes(title)) return
+        await client.press('Tab')
+        await sleep(120)
+      }
+      throw new Error(`${label}: the ${title} Folder was never selected; frame=${JSON.stringify((await client.text()).slice(0, 2000))}`)
+    }
+    const openFolderActions = async (client: SplitProcessClient, title: string, label: string): Promise<void> => {
+      await focusFolder(client, title, label)
+      await client.press('F3')
+      await waitFramePredicate(client, frame => frame.includes('Workspace Actions') && frame.includes('Rename workspace [R]'),
+        `${label}: Folder Actions page`, 30_000)
+    }
+    const backToBrowse = async (client: SplitProcessClient, label: string): Promise<void> => {
+      await client.press('Escape')
+      await waitFramePredicate(client, frame => frame.includes('Sessions ·') && !frame.includes('Workspace Actions'),
+        `${label}: back on Browse`, 30_000)
+    }
+
+    // RENAME + MOVE the SURVIVING registration: both must read back after the
+    // restart through the official registry and a fresh Client's Browse.
+    await openFolderActions(clientA, 'ws-survivor', 'A rename survivor')
+    await clientA.press('r')
+    await waitFramePredicate(clientA, frame => frame.includes('Rename workspace') && frame.includes('Title: ws-survivor'),
+      'A rename editor prefilled with the raw title', 30_000)
+    await clientA.type(' renamed')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Workspace renamed', 'A rename ACK', 60_000)
+    await waitFramePredicate(clientA, frame => frame.includes('Sessions ·') && frame.includes('ws-survivor renamed'),
+      'A paints the renamed surviving Folder', 60_000)
+    // A freshly registered Folder lands FIRST in the official order, so the only
+    // legal step is down.
+    await openFolderActions(clientA, 'ws-survivor renamed', 'A move survivor')
+    await waitFramePredicate(clientA, frame => frame.includes('Host order: 1 / 3') && frame.includes('Move down [D]') && !frame.includes('Move up [U]'),
+      'A states the raw first position with only Move down', 30_000)
+    // Move down TWICE so the surviving pair's relative order REALLY differs
+    // from the pre-move one: [survivor, ws-b, ws-a] -> [ws-b, ws-a, survivor].
+    // After ws-b's removal the durable order is [ws-a, survivor], which a
+    // dropped move could never produce.
+    for (const step of ['first', 'second']) {
+      await clientA.press('d')
+      await waitFrame(clientA, 'Workspace moved', `A move ACK (${step})`, 60_000)
+      await waitFramePredicate(clientA, frame => frame.includes('Workspace Actions') && frame.includes('Host order:'),
+        `A keeps the Folder menu after the ${step} move`, 60_000)
+      if (step === 'first') {
+        await waitFramePredicate(clientA, frame => frame.includes('Host order: 2 / 3') && frame.includes('Move down [D]'),
+          'A states the second position after the first move', 30_000)
+      }
+    }
+    await waitFramePredicate(clientA, frame => frame.includes('Host order: 3 / 3') && !frame.includes('Move down [D]'),
+      'A states the last position with no further Move down', 30_000)
+    // The real Host order read back from the official registry file, not the
+    // Current/Next promotion: [ws-b, ws-a, survivor].
+    const registry = JSON.parse(readFileSync(join(scene.installation.dshHome, 'storages', 'workspace.json'), 'utf8')) as {
+      global: { workspaceIds: string[] }
+      tables: { workspaces: Record<string, { path: string }> }
+    }
+    const hostOrderPaths = registry.global.workspaceIds.map(id => basename(registry.tables.workspaces[id]!.path))
+    expect(hostOrderPaths.slice(0, 3), 'the two moves reached the official registry order').toEqual(['ws-b', 'ws-a', 'ws-survivor'])
+    await backToBrowse(clientA, 'A leaves the moved Folder menu')
+    await waitFramePredicate(clientA, frame => {
+      const lines = frame.split('\n')
+      // The Folder's OWN tree row carries the disclosure glyph; the Add-directory
+      // row may echo the next-create path tail without being the Folder.
+      const survivorAt = lines.findIndex(line => line.includes('▸ ws-survivor renamed') || line.includes('▾ ws-survivor renamed'))
+      const aAt = lines.findIndex(line => line.includes('▸ ws-a') || line.includes('▾ ws-a'))
+      return aAt >= 0 && survivorAt > aAt
+    }, 'A repaints the surviving Folder behind ws-a after the second move', 60_000)
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'rename/move switched A').toBe(sessionA)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'rename/move switched B').toBe(sessionB)
+
+    // REMOVE B's own registration: Cancel first proves the registry is intact,
+    // then the explicit Remove deletes only the registration while B's held
+    // Question, Session, directory and sentinel all stay.
+    await openFolderActions(clientA, 'ws-b', 'A remove B registration')
+    await clientA.press('x')
+    await waitFramePredicate(clientA, frame => frame.includes('Remove workspace?') && frame.includes('ws-b')
+      && frame.includes('Removes the registration, not files or sessions.') && frame.includes('Does not stop running tasks.'),
+      'A paints the exact Remove risk for the B-owned registration', 30_000)
+    await clientA.press('Enter')
+    await waitFramePredicate(clientA, frame => frame.includes('Workspace Actions') && !frame.includes('Remove workspace?'),
+      'A default Cancel returns to the Folder menu', 30_000)
+    expect(await scene.sessionIds().then(ids => new Set(ids)), 'Cancel removed a Session').toEqual(inventoryBefore)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'Cancel switched B').toBe(sessionB)
+    await clientA.press('x')
+    await waitFramePredicate(clientA, frame => frame.includes('Remove workspace?'), 'A reopens the Remove confirmation', 30_000)
+    await clientA.press('Down')
+    await clientA.press('Enter')
+    await waitFrame(clientA, 'Workspace registration removed', 'A remove ACK', 60_000)
+    await waitFramePredicate(clientA, frame => frame.includes('Sessions ·') && !frame.includes('▸ ws-b') && !frame.includes('▾ ws-b'),
+      'A no longer lists the removed B registration', 60_000)
+    expect(existsSync(dirsB.cwd) && existsSync(sentinel), 'the removed registration left its directory and sentinel in place').toBe(true)
+    expect(durableEvents(scene, sessionB).length, 'remove touched the B Session log while its Question stayed pending').toBe(durableBAtRemove)
+    expect(durableEvents(scene, sessionA).length, 'remove touched the A Session log').toBe(durableABefore.length)
+    expect(new Set(await scene.sessionIds()), 'remove created or deleted a Session').toEqual(inventoryBefore)
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'remove switched A').toBe(sessionA)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'remove stopped or switched B').toBe(sessionB)
+    await expectHostIdentityKept(scene, host, hostBefore, 'Folder management')
+
+    // B's held Question is still answerable and settles normally: nothing was
+    // stopped by the registration removal.
+    const workIndex = workEvents(host).length
+    await answerQuestion(scene, host, clientB, sessionB, questionCallId, workIndex, durableBAtRemove, 'B after removal')
+    await makeSessionNonblank(scene, clientB, sessionB, 'manage B after folder removal')
+    await waitFramePredicate(clientA, frame => frame.includes('ws-b') === false || frame.includes('Unassigned'),
+      'A re-projects the surviving B Session under Unassigned', 60_000)
+
+    // A REAL restart with a fresh Client: the removed registration is not
+    // recreated from its directory, the surviving rename and move persist, and
+    // B's Session is still listed and can actually be opened.
+    for (let step = 0; step < 3 && (await clientA.text()).includes('Sessions ·'); step += 1) {
+      await clientA.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientA, 'Sessions ·', 'A closes the Workspace before the restart')
+    await exitClientNormally(clientA, 'workspace manage A')
+    await exitClientNormally(clientB, 'workspace manage B')
+    await scene.stopHost(host)
+    host = await scene.startHost({ scenario: 'question' })
+    const dirsC = { home: join(scene.workDir, 'clients', 'workspace-manage-c', 'home'), cwd: join(scene.workDir, 'ws-c') }
+    for (const dir of [dirsC.home, dirsC.cwd]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const clientC = await scene.startClient({ label: 'workspace-manage-c', ...dirsC })
+    const sessionC = await openEmptySession(scene, clientC, 'manage C fresh Client Session')
+    await openWorkspace(clientC, 'C opens the Workspace after the restart')
+    await waitFramePredicate(clientC, frame => frame.includes('▸ ws-survivor renamed') || frame.includes('▾ ws-survivor renamed'),
+      'C reads the durable renamed surviving registration', 60_000)
+    const frameC = await clientC.text()
+    expect(frameC.includes('▸ ws-b') || frameC.includes('▾ ws-b') || frameC.includes('ws-b ·'), 'the removed B registration was recreated from its directory').toBe(false)
+    expect(frameC.includes('Unassigned'), 'the B Session is re-projected under Unassigned').toBe(true)
+    const linesC = frameC.split('\n')
+    const survivorAt = linesC.findIndex(line => line.includes('ws-survivor renamed'))
+    // A's registration is the non-current Folder: it paints as its own collapsed
+    // Folder row (its Session title is not painted until expanded).
+    const aAt = linesC.findIndex(line => line.includes('▸ ws-a') || line.includes('▾ ws-a'))
+    expect(survivorAt, 'the surviving registration is listed').toBeGreaterThanOrEqual(0)
+    expect(aAt, 'the A registration is listed').toBeGreaterThanOrEqual(0)
+    // Two Move-downs put the survivor BEHIND ws-a in the official order; after
+    // ws-b's removal the durable order is [ws-a, survivor] with C's own fresh
+    // registration in front (the Current Folder also paints first). A dropped
+    // move would have left the survivor in front, so this is distinguishable.
+    expect(survivorAt, 'the moved surviving registration follows the A registration after the restart').toBeGreaterThan(aAt)
+    expect(existsSync(sentinel), 'the sentinel survived the restart').toBe(true)
+    // Expand Unassigned and actually OPEN B's Session through the guarded
+    // Resume route: the real row is still openable after its Folder was removed.
+    const unassignedRow = linesC.findIndex(line => line.includes('Unassigned'))
+    for (let step = 0; step < 10 && unassignedRow >= 0; step += 1) {
+      const text = await clientC.text()
+      const selected = text.split('\n').find(line => line.startsWith('> '))
+      if (selected?.includes('Unassigned')) break
+      await clientC.press('Tab')
+      await sleep(120)
+    }
+    await clientC.press('Enter')
+    // A unique title paints title-first without the short id; B's real cwd tail
+    // is the authoritative anchor for its row under Unassigned.
+    await waitFramePredicate(clientC, frame => frame.includes('Unassigned') && frame.includes('/ws-b'),
+      'C expands Unassigned and lists the B Session', 60_000)
+    await focusSearchResult(clientC, sessionB, 'C selects the B Session to open')
+    await clientC.press('Enter')
+    const opened = await clientC.waitForSurfaceStatus(
+      record => record.sessionOpen === true && record.openSessionId === sessionB,
+      'C actually opened the B Session after the restart', 60_000)
+    expect(opened.openSessionId, 'the B Session is really openable').toBe(sessionB)
+    for (let step = 0; step < 3 && (await clientC.text()).includes('Sessions ·'); step += 1) {
+      await clientC.press('Escape')
+      await sleep(250)
+    }
+    await waitFrameGone(clientC, 'Sessions ·', 'C closes the Workspace before exit')
+    await exitClientNormally(clientC, 'workspace manage C')
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace management')
   }
 })

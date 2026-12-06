@@ -1,6 +1,6 @@
 /** A persisted main Session from the real Direct Reader reaches the production TSP Browser. */
 import assert from 'node:assert/strict'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import test from 'node:test'
 import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -24,7 +24,7 @@ import type { SessionScope } from '../../src/app/session/scope.ts'
 import { createDirectTspFixture, DIRECT_TSP_MODEL, DIRECT_TSP_PROVIDER, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
 import { waitForEditableComposer, type ComposerProbeState } from '../support/tsp-composer-readiness.ts'
 import { unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
-import { layerNodes, pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
+import { layerNodes, pickerNode, pickerProps, sf, sendActivate, sendPickerAction, sendSelect, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 
 const BROWSER = 'session-browser-'
 const props = (pane: TspPane): Record<string, unknown> => pickerProps(pane, BROWSER)
@@ -1112,4 +1112,205 @@ test('REAL_DIRECT_HEADLESS: production Actions Fork publishes one exact child th
     await fixture.settle()
   }
   assert.equal(childDisposals, 1, 'the teardown retires the committed child owner exactly once')
+})
+
+test('REAL_DIRECT_HEADLESS: production Folder Actions rename, move and remove registered Workspaces through the official Controller without touching their Sessions', async (t) => {
+  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
+  const life = testLifecycle(t)
+  const fixture = await createDirectTspFixture(life, { sessionBrowser: true, mountWorkspaceController: true })
+  const { pane } = fixture
+  const registry = fixture.ctx.get('workspaceRegistry') as unknown as {
+    list(): readonly { readonly id: string; readonly path: string; readonly title: string; readonly sessionIds: readonly string[] }[]
+    create(path: string): Promise<{ readonly id: string }>
+    resolveByPath(path: string): Promise<{ readonly id: string } | undefined>
+  }
+  const persistence = fixture.ctx.get('sessionPersistence') as unknown as {
+    list(): Promise<readonly { readonly header: { readonly id: string } }[]>
+  }
+  const agents = fixture.ctx.get('agents') as unknown as { list(): readonly AgentInfo[] }
+  const commands = fixture.ctx.get('commands') as unknown as {
+    execute(agent: unknown, line: string, attachments: readonly unknown[], signal?: AbortSignal): Promise<unknown>
+  }
+  type AgentInfo = { readonly session: { readonly id: string } }
+  const sessionIds = async (): Promise<string[]> => (await persistence.list()).map(entry => entry.header.id)
+  const listRow = (sessionId: string): Record<string, unknown> | undefined =>
+    (props(pane).items as Array<Record<string, unknown>>).find(item => item.id === `session:${sessionId}`)
+  const folderRow = (workspaceId: string): Record<string, unknown> | undefined =>
+    (props(pane).items as Array<Record<string, unknown>>).find(item => item.id === `workspace:${workspaceId}`)
+  const paneFolderIds = (): string[] => ((props(pane).items ?? []) as Array<{ id?: string }>)
+    .filter(item => item.id?.startsWith('workspace:')).map(item => item.id!.slice('workspace:'.length))
+  /** Wait for the asynchronously delivered pane frames to settle so the next
+   *  event addresses the revision-tokened footer the user really sees. */
+  const settleFrames = async (): Promise<void> => {
+    let last = -1
+    let stable = 0
+    await waitFor('the Browser frames have settled', () => {
+      stable = pane.frameCount() === last ? stable + 1 : 0
+      last = pane.frameCount()
+      return stable >= 2
+    })
+  }
+  const selectFolder = async (workspaceId: string): Promise<void> => {
+    await settleFrames()
+    sendSelect(pane, `workspace:${workspaceId}`, pickerNode(pane, BROWSER)!.id)
+    await waitFor(`the ${workspaceId} Folder is selected`, () => props(pane).selected === `workspace:${workspaceId}`)
+  }
+  const openFolderActions = async (workspaceId: string): Promise<void> => {
+    await selectFolder(workspaceId)
+    await settleFrames()
+    pane.key('\x1bOR')
+    await waitFor(`the Folder Actions page for ${workspaceId} opens`, () => props(pane).title === 'Folder Actions')
+    await settleFrames()
+  }
+  const choose = async (id: string): Promise<void> => {
+    const entry = (props(pane).items as Array<{ id?: string }>).find(item => item.id === id)
+    assert.ok(entry, `no ${id} action in ${JSON.stringify((props(pane).items as Array<{ id?: string }>).map(item => item.id))}`)
+    sendSelect(pane, id, pickerNode(pane, BROWSER)!.id)
+    await waitFor(`the ${id} item is highlighted`, () => props(pane).selected === id)
+    await settleFrames()
+    sendPickerAction(pane, 'select', BROWSER)
+  }
+  const backToBrowse = async (): Promise<void> => {
+    pane.key('\x1b')
+    await waitFor('the Browser is back on Browse', () => props(pane).title === 'Sessions')
+  }
+
+  try {
+    await waitForInputDelivery(pane)
+    // B is the FIRST real non-empty Session and becomes NON-CURRENT once /new
+    // publishes A; A is the live current owner and holds a real unsent draft.
+    await submitCommand(pane, 'seed the non-current session B')
+    await waitFor('the B seed turn completes', () => fixture.modelCalls() === 1)
+    await waitForAsync('the B Session is durable', async () => (await sessionIds()).length === 1)
+    const [sessionB] = await sessionIds()
+    assert.ok(sessionB)
+    await submitCommand(pane, '/new')
+    await waitForAsync('the fresh Session A is durable', async () => (await sessionIds()).length === 2)
+    const sessionA = (await sessionIds()).find(id => id !== sessionB)!
+    assert.ok(sessionA)
+    await waitFor('A alone owns the live Agent', () =>
+      agents.list().length === 1 && agents.list()[0]!.session.id === sessionA)
+    // The old owner is retired and the fresh subject is published, but the
+    // composer still fences hydration: a key typed inside that window is
+    // dropped, not replayed. Prove the live editor accepts one probe byte and
+    // erases it before the first business line.
+    await waitForEditableComposer(pane, () => composerState(pane))
+    await submitCommand(pane, 'seed the current session A')
+    await waitFor('the A seed turn completes', () => fixture.modelCalls() === 2)
+    const agentsBefore = agents.list().map(agent => agent.session.id)
+    assert.deepEqual(agentsBefore, [sessionA], 'A is the single live current owner; B is parked/persisted')
+    const agentAIdentity = agents.list()[0]
+    assert.ok(agentAIdentity, 'the real current Agent object is observable')
+    // A real unsent draft on the current composer must survive every Folder verb.
+    const draft = 'unsent draft that must survive folder management'
+    pane.input.type(draft)
+    await waitFor('the composer retains the real draft', () => composerText(pane)?.includes(draft) === true)
+    const sessionFolder = registry.list().find(workspace => workspace.sessionIds.includes(sessionB))
+    assert.ok(sessionFolder, 'the Folder owning the non-current B is registered')
+    assert.ok(sessionFolder.sessionIds.includes(sessionA), 'A shares the same official Folder (one Direct cwd)')
+    const gammaDir = join(fixture.workRoot, 'gamma')
+    mkdirSync(gammaDir, { recursive: true })
+    await registry.create(gammaDir)
+    const sentinel = join(fixture.workRoot, 'sb-5-sentinel.txt')
+    writeFileSync(sentinel, 'kept')
+    const orderBefore = registry.list().map(workspace => workspace.id)
+    assert.equal(orderBefore.length, 2, 'two official Folders exist before the moves')
+
+    // The real unsent draft is retained: the registered /sessions command route
+    // deliberately does not touch the composer.
+    await commands.execute(agentAIdentity, '/sessions', [], new AbortController().signal)
+    await waitFor('the production /sessions Browser opens with the draft retained', () => pickerNode(pane, BROWSER) !== undefined)
+    await waitFor('both Folders are listed', () => paneFolderIds().length === 2)
+    await waitFor('the current Session row is listed', () => listRow(sessionA) !== undefined)
+    const gammaId = paneFolderIds().find(id => id !== sessionFolder.id)!
+    assert.ok(gammaId, 'the surviving sibling Folder is listed')
+    const gammaTitleBefore = registry.list().find(workspace => workspace.id === gammaId)?.title
+
+    // RENAME the registered Folder that OWNS the non-current B through the real
+    // Controller: the raw title reaches the official registry, the root follow
+    // repaints the Folder label, and the Folder's OWN path and membership
+    // (both Sessions) stay exactly as they were.
+    await openFolderActions(sessionFolder.id)
+    await choose('action:rename-workspace')
+    await waitFor('the Folder Rename editor is painted', () =>
+      layerNodes(pane, BROWSER).some(node => node.k === 'input' && node.id.includes('session-browser-rename-')))
+    pane.input.type(' Renamed')
+    pane.key('\r')
+    const expectedTitle = `${sessionFolder.title ?? ''} Renamed`
+    await waitForAsync('the Controller commits the renamed title on the occupied Folder', async () =>
+      registry.list().find(workspace => workspace.id === sessionFolder.id)?.title === expectedTitle)
+    await waitFor('the accepted root follow repaints the renamed Folder', () => {
+      const row = folderRow(sessionFolder.id)
+      return JSON.stringify(row ?? {}).includes('Renamed')
+    })
+    const renamedFolder = registry.list().find(workspace => workspace.id === sessionFolder.id)!
+    assert.equal(renamedFolder.path, sessionFolder.path, 'rename keeps the occupied Folder path')
+    assert.deepEqual(renamedFolder.sessionIds, sessionFolder.sessionIds, 'rename keeps BOTH Sessions (the non-current B included) in the Folder')
+    assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA], 'rename acquired or stopped no Agent')
+    assert.equal(registry.list().map(workspace => workspace.id).indexOf(gammaId), 0, 'rename changes no order')
+
+    // MOVE the surviving sibling down through the real Controller: the raw
+    // registry order changes and the Browse repaint follows it.
+    const indexBeforeMove = registry.list().map(workspace => workspace.id).indexOf(gammaId)
+    assert.equal(indexBeforeMove, 0, 'the sibling is the first Host Folder before the move')
+    await openFolderActions(gammaId)
+    assert.ok(String(props(pane).subtitle).includes('Host order: 1 / 2'), `the menu states the raw Host position: ${String(props(pane).subtitle)}`)
+    await choose('action:move-down')
+    await waitForAsync('the Controller commits the moved order', async () =>
+      registry.list().map(workspace => workspace.id).indexOf(gammaId) === 1)
+    // The settled Move keeps the SAME menu open (repeat-move contract); the
+    // Browse repaint is observed after Back.
+    await waitFor('the settled Move keeps the Folder menu with the re-derived order', () =>
+      props(pane).title === 'Folder Actions' && String(props(pane).subtitle).includes('Host order: 2 / 2'))
+    await backToBrowse()
+    await waitFor('the Browser repaints the sibling after the Session Folder', () => {
+      const order = paneFolderIds()
+      return order.indexOf(gammaId) >= 0 && order.indexOf(sessionFolder.id) < order.indexOf(gammaId)
+    })
+    assert.equal(registry.list().length, 2, 'move keeps every registration')
+    assert.equal(registry.list().find(workspace => workspace.id === gammaId)?.title, gammaTitleBefore,
+      'move changes no title')
+    assert.equal(registry.list().find(workspace => workspace.id === sessionFolder.id)?.title, expectedTitle,
+      'the occupied Folder keeps its new title through the sibling move')
+    assert.deepEqual(registry.list().find(workspace => workspace.id === sessionFolder.id)?.sessionIds,
+      sessionFolder.sessionIds, 'move keeps the membership')
+
+    // REMOVE the Folder that owns the NON-CURRENT B: Cancel first proves the
+    // registry is intact, then the explicit Remove deletes only the
+    // registration while the directory, both persisted Sessions and the
+    // untouched sibling stay; the current Agent and its real draft are unchanged.
+    await openFolderActions(sessionFolder.id)
+    await choose('action:remove-workspace')
+    await waitFor('the Remove confirmation is painted', () =>
+      layerNodes(pane, BROWSER).some(node => node.k === 'button' && node.id.includes('session-browser-confirm-cancel-')))
+    const cancelNode = layerNodes(pane, BROWSER).find(node => node.k === 'button' && node.id.includes('session-browser-confirm-cancel-'))!
+    pane.event({ ev: 'action', sf: sf(pane), id: cancelNode.id, act: 'session-browser-confirm-cancel' })
+    await waitFor('Cancel returns to the Folder Actions page', () => props(pane).title === 'Folder Actions')
+    assert.equal(registry.list().length, 2, 'Cancel changed no registration')
+    await choose('action:remove-workspace')
+    await waitFor('the Remove confirmation is painted again', () =>
+      layerNodes(pane, BROWSER).some(node => node.k === 'button' && node.id.includes('session-browser-confirm-remove-')))
+    const removeNode = layerNodes(pane, BROWSER).find(node => node.k === 'button' && node.id.includes('session-browser-confirm-remove-'))!
+    pane.event({ ev: 'action', sf: sf(pane), id: removeNode.id, act: 'session-browser-confirm-remove' })
+    await waitForAsync('the Controller deletes the registration', async () =>
+      registry.list().every(workspace => workspace.id !== sessionFolder.id))
+    await waitFor('the Browser no longer lists the removed Folder', () => !paneFolderIds().includes(sessionFolder.id))
+    assert.ok(existsSync(sessionFolder.path), 'the removed registration left its directory in place')
+    assert.deepEqual((await sessionIds()).sort(), [sessionA, sessionB].sort(), 'both real Sessions are still persisted')
+    assert.deepEqual(registry.list().map(workspace => workspace.id), [gammaId], 'only the sibling registration remains')
+    assert.ok(existsSync(sentinel), 'the sentinel file is untouched')
+    assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA],
+      'no Folder verb acquired, stopped or replaced the current Agent')
+    assert.equal(agents.list()[0], agentAIdentity, 'the SAME real Agent object still owns the current Session')
+    await waitForInputDelivery(pane)
+    assert.ok(composerText(pane)?.includes(draft) === true, 'the real unsent draft survived every Folder verb')
+    assert.equal(fixture.modelCalls(), 2, 'the Folder verbs dispatched no model work')
+    // The surviving Sessions re-project under the synthetic Unassigned group.
+    await waitFor('the Sessions re-project under the synthetic Unassigned Folder', () =>
+      paneFolderIds().includes('unassigned'))
+    assert.ok(!paneFolderIds().includes(sessionFolder.id), 'the removed registration is not recreated from its directory')
+  } finally {
+    // reason: the bounded teardown window owned by the real Direct fixture
+    await fixture.settle()
+  }
 })

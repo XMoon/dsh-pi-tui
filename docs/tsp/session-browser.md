@@ -312,6 +312,29 @@ production default; TSP keeps the experimental opt-in described in
   are preserved, the child is never auto-opened, and the returned
   publication/partial semantics are owned by
   [surface-session.md](../architecture/surface-session.md).
+- **Registered Folder Actions are the same-layer native page.** `F3` (or the
+  footer `Actions`) on a painted official Folder opens `Folder Actions` with the
+  raw `Host order: n / m` in the subtitle (plus `Current/Next shown first` when
+  the promotion paints it elsewhere) and `Rename workspace [R]`, `Move up [U]` /
+  `Move down [D]` (each only while a legal raw-order anchor exists) and
+  `Remove workspace [X]` for the verbs this composition installed. `select` and
+  native `activate` only highlight; the explicit `Select`, Enter or the
+  page-local plain key commits the SAME shared admission as PiTUI. Rename opens
+  the same non-modal same-layer field prefilled with the raw official title
+  (its own `Cancel`/`Save` buttons; Enter/Esc equivalent) and returns to Browse
+  on success, keeping the edit on a real refusal. A settled Move keeps this
+  menu and re-derives both directions from the real accepted order; while its
+  follow has not landed the menu is NOT busy (the ACK already proved the
+  write): `Back` stays legal and ends the wait, and a second Move waits. A
+  Folder write in flight withholds `Back` and paints only its working label.
+  Remove opens the same-layer modal danger card with the exact title/path and
+  both risk lines in the body (never only the preview), `Cancel` carrying the
+  initial Enter; the real `Remove` button is the ONE commit. The Folder Rename
+  opens the SAME native field as the Session Rename, so the one composition
+  capability gate withholds BOTH Rename verbs on a pane that negotiated
+  neither `input` nor `field` while the editor-free Move/Remove stay. The
+  target, anchor and next-create revocation semantics are owned by
+  [surface-session.md](../architecture/surface-session.md).
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,
   selection and expansion. A non-default filter is named in the subtitle; a

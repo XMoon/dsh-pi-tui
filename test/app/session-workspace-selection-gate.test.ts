@@ -113,6 +113,7 @@ function bind(input: {
   readonly sampled?: SampledSurface
   readonly resolve?: (intent: { readonly kind: string; readonly path?: string }) => Promise<ResolvedWorkspaceSelection>
   readonly awaitPendingDefaultWrite?: () => Promise<void>
+  readonly lifecycleSignal?: AbortSignal
 }): {
   readonly runtime: ReturnType<typeof bindSessionRuntime>
   readonly owner: ReturnType<typeof createWorkspaceNextIntentOwner>
@@ -135,7 +136,7 @@ function bind(input: {
     lifecycle: host.lifecycle,
     workspaceNextIntent: owner,
     ...(input.autoWorkspaceRevalidate === undefined ? {} : { autoWorkspaceRevalidate: input.autoWorkspaceRevalidate }),
-    lifecycleSignal: new AbortController().signal,
+    lifecycleSignal: input.lifecycleSignal ?? new AbortController().signal,
     surface: sampled.surface,
     isScopeCurrent: () => true,
     archiveEligibility: () => 'current',
@@ -408,4 +409,87 @@ test('a late revoked AUTO proof during the first-create consumption gate superse
   assert.deepEqual(host.resolves, [{ kind: 'host-path', path: '/client/cwd' }],
     'no second Host path resolution after the superseded proof')
   assert.deepEqual(host.creates, [], 'no Session create after the superseded proof')
+})
+
+// ── SB-5: a really removed Workspace during the first-create path verification ──
+
+test('a Workspace removed while the Remote first activation resolves its path supersedes without a create', async () => {
+  let entered!: () => void
+  const enteredResolve = new Promise<void>(resolve => { entered = resolve })
+  let release!: (value: ResolvedWorkspaceSelection) => void
+  const held = new Promise<ResolvedWorkspaceSelection>(resolve => { release = resolve })
+  const host = lifecycle({
+    resolve: async () => {
+      entered()
+      return await held
+    },
+  })
+  ;(host.lifecycle as unknown as { captureWorkspaceNewConversation: unknown }).captureWorkspaceNewConversation =
+    () => ({ isCurrent: () => true })
+  const { runtime, owner } = bind({ launchCwd: '/client/cwd', provenance: 'auto', autoWorkspaceRevalidate: async () => true, host })
+  // The activation path mints its verification token BEFORE the Host resolve
+  // await, so a removal landing inside that window is observed by the owner.
+  const attempt = runtime.activateFirstSession('use')
+  await enteredResolve
+  owner.revokeRemovedWorkspace('workspace-removed')
+  release({ workspaceId: 'workspace-removed', path: '/host/cwd' })
+  const settled = await attempt.promise
+  assert.equal(settled.kind, 'superseded', 'the removed Workspace supersedes the activation')
+  assert.deepEqual(host.creates, [], 'no Session is created for a removed registration')
+  // The unregistered launch-path proposal is a different authority: the removal
+  // of an id it never knew does not clear it, and the late verified id is
+  // never adopted as the create target.
+  assert.deepEqual(owner.capture()?.intent, { kind: 'host-path', path: '/client/cwd' })
+  assert.equal(owner.snapshot().workspaceId, undefined)
+  assert.notEqual(owner.snapshot().status, 'verifying', 'the abandoned verification does not stay live')
+})
+
+test('a superseded or aborted first-activation resolve terminates the verification it minted', async () => {
+  let entered!: () => void
+  const enteredResolve = new Promise<void>(resolve => { entered = resolve })
+  let release!: (error: unknown) => void
+  const held = new Promise<never>((_resolve, reject) => { release = reject })
+  const host = lifecycle()
+  ;(host.lifecycle as unknown as { captureWorkspaceNewConversation: unknown }).captureWorkspaceNewConversation =
+    () => ({ isCurrent: () => true })
+  const { runtime, owner } = bind({
+    launchCwd: '/client/cwd',
+    provenance: 'auto',
+    autoWorkspaceRevalidate: async () => true,
+    host: { ...host, lifecycle: { ...host.lifecycle, resolveWorkspace: async () => { entered(); return await held } } as unknown as SessionLifecycle },
+  })
+  // Superseded: a newer explicit selection replaces the attempt while the
+  // resolve is still pending; the resolve then rejects as superseded.
+  const first = runtime.activateFirstSession('use')
+  await enteredResolve
+  owner.setResolvedWorkspace('workspace-manual', '/host/manual')
+  release(new WorkspaceSelectionError('superseded', 'replaced'))
+  assert.equal((await first.promise).kind, 'superseded')
+  assert.equal(owner.snapshot().status, 'confirmed', 'the newer manual selection is intact')
+  assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-manual' })
+
+  // Aborted: the lifecycle signal aborts mid-resolve (a non-superseded error);
+  // the abandoned attempt still leaves no live verification behind.
+  const second = lifecycle()
+  ;(second.lifecycle as unknown as { captureWorkspaceNewConversation: unknown }).captureWorkspaceNewConversation =
+    () => ({ isCurrent: () => true })
+  let enteredAgain!: () => void
+  const enteredAgainResolve = new Promise<void>(resolve => { enteredAgain = resolve })
+  let rejectAgain!: (error: unknown) => void
+  const heldAgain = new Promise<never>((_resolve, reject) => { rejectAgain = reject })
+  const abort = new AbortController()
+  const aborted = bind({
+    launchCwd: '/client/cwd',
+    provenance: 'auto',
+    autoWorkspaceRevalidate: async () => true,
+    host: { ...second, lifecycle: { ...second.lifecycle, resolveWorkspace: async () => { enteredAgain(); return await heldAgain } } as unknown as SessionLifecycle },
+    lifecycleSignal: abort.signal,
+  })
+  const attempt = aborted.runtime.activateFirstSession('use')
+  await enteredAgainResolve
+  abort.abort()
+  rejectAgain(new Error('the lifecycle aborted during the resolve'))
+  assert.equal((await attempt.promise).kind, 'superseded')
+  assert.notEqual(aborted.owner.snapshot().status, 'verifying', 'an aborted attempt leaves no live verification')
+  assert.deepEqual(aborted.owner.capture()?.intent, { kind: 'host-path', path: '/client/cwd' }, 'the unregistered proposal is untouched')
 })

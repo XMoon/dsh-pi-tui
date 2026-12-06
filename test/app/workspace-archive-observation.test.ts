@@ -14,6 +14,8 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
+import { bindWorkspaceRemovalToNextIntent } from '../../src/app/session/workspace-removal-next-intent.ts'
+import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type {
   SessionWorkspaceFact,
@@ -460,6 +462,243 @@ test('a queued frame from a replaced generation never restores ready or rewrites
   await changed
   assert.equal(observation.snapshot().state, 'ready')
   assert.equal(observation.archiveState('s1'), 'current')
+})
+
+// ── SB-5: accepted frames reach consumers; only a real remove is a deletion ──
+
+test('a subscriber receives the exact accepted frame, and an invalidation delivers the frame it proved lost', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const seen: Array<string | undefined> = []
+  observation.subscribe(frame => { seen.push(frame?.type) })
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  const ordered = nextChange()
+  facts.handles[0]!.push({ type: 'order', workspaceIds: ['ws-a'] })
+  await ordered
+  const removed = nextChange()
+  facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-a' })
+  await removed
+  // A synchronous generation replacement publishes `unknown` with NO frame:
+  // nothing was accepted, so no consumer may read it as a deletion.
+  const unknown = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await unknown
+  assert.equal(seen.at(-1), undefined, 'the generation replacement delivers no frame')
+  // The recovering stream then delivers its real invalidation frame; THAT
+  // notification carries the frame it proved lost.
+  const invalidated = nextChange()
+  facts.handles[0]!.push({ type: 'invalidated', reason: 'reconnecting' })
+  await invalidated
+  assert.equal(seen.at(-1), 'invalidated', 'the invalidation frame is delivered as the accepted fact')
+  assert.ok(seen.includes('baseline') && seen.includes('order') && seen.includes('remove'))
+})
+
+test('a subscriber never receives a frame whose transport generation was replaced', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const seen: Array<string | undefined> = []
+  observation.subscribe(frame => { seen.push(frame?.type) })
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  // A stale frame produced by the OLD generation arrives after a replacement.
+  facts.generation = { id: 'gen-2' }
+  facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-a', transportGeneration: { id: 'gen-1' } })
+  await tick()
+  assert.equal(seen.includes('remove'), false, 'a stale-generation remove is never delivered as a deletion')
+})
+
+test('a committed remove revokes the confirmed next-create selection through the production subscription callback', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' })
+
+  const removed = nextChange()
+  facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-a' })
+  await removed
+  assert.equal(intent.capture(), undefined, 'the real remove frame revoked the create authority')
+  assert.equal(intent.snapshot().status, 'unselected')
+})
+
+test('a replace or order that omits the Folder is NOT a deletion (a pending delete may roll its order back)', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE, OTHER]))
+  await changed
+
+  // Direct publishes the singleton (order without B, pendingMutation) BEFORE
+  // the table deletion; a failed table write rolls the order back. The
+  // consumer must not read that transient absence as a removal.
+  const replaced = nextChange()
+  facts.handles[0]!.push({ type: 'replace', items: [OTHER], archivedSessionIds: [], pinnedSessionIds: [] })
+  await replaced
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'a replace omission keeps the selection')
+  const ordered = nextChange()
+  facts.handles[0]!.push({ type: 'order', workspaceIds: ['ws-b'] })
+  await ordered
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'an order omission keeps the selection')
+  const restored = nextChange()
+  facts.handles[0]!.push({ type: 'replace', items: [OTHER, WORKSPACE], archivedSessionIds: [], pinnedSessionIds: [] })
+  await restored
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'the rolled-back order still finds the selection intact')
+})
+
+test('a carrier loss revokes nothing; the next complete baseline revokes only the selection it had proved', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  // The selection is made while the root is still UNKNOWN: there is no old
+  // proof, so a later baseline that lacks it guesses nothing.
+  intent.setResolvedWorkspace('ws-unproven', '/u')
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-unproven' },
+    'a baseline that never proved the id is not an absence proof either')
+
+  // Now the root proves B and B is the confirmed selection.
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  const lost = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await lost
+  assert.equal(observation.snapshot().state, 'unknown')
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'a lost carrier is never a deletion')
+  // A NEWER selection made during the outage is not the proved one.
+  intent.setResolvedWorkspace('ws-c', '/c')
+  const reconnected = nextChange()
+  facts.handles.at(-1)!.push(baseline([OTHER]))
+  await reconnected
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-c' },
+    'the baseline revokes only the exact proved id/revision, never a newer selection')
+})
+
+test('a complete baseline after a loss revokes the proved selection it no longer lists', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  // An EXTERNAL Client deletes an unrelated Folder first: B stays listed, and
+  // that unrelated remove must not throw away the proof that B is listed —
+  // the loss below removes B before its own remove frame can arrive.
+  const unrelated = nextChange()
+  facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-unrelated' })
+  await unrelated
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' },
+    'an unrelated remove is no deletion of the selected Folder')
+  // The REAL reconnect sequence delivers TWO loss notifications: the
+  // synchronous generation replacement (no frame) and then the recovering
+  // stream's own `invalidated` frame. The proof taken at the first must
+  // survive the second.
+  const lost = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await lost
+  assert.equal(observation.snapshot().state, 'unknown')
+  const invalidated = nextChange()
+  facts.handles.at(-1)!.push({ type: 'invalidated', reason: 'reconnecting' })
+  await invalidated
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' },
+    'neither loss notification is a deletion')
+  const reconnected = nextChange()
+  facts.handles.at(-1)!.push(baseline([OTHER]))
+  await reconnected
+  assert.equal(intent.capture(), undefined, 'the proved B is really gone from the new complete baseline')
+  assert.equal(intent.snapshot().status, 'unselected')
+  assert.equal(intent.snapshot().error, undefined, 'a revoked create authority is not reported as a Host rejection')
+})
+
+test('a Verify ACK whose membership has not landed is no proof: a later baseline lacking it guesses nothing', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  // C is confirmed through a Verify ACK while the root still shows the OLD
+  // membership (C's upsert has not landed). The ready view never proved C.
+  intent.setResolvedWorkspace('ws-c', '/c')
+  const lost = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await lost
+  const invalidated = nextChange()
+  facts.handles.at(-1)!.push({ type: 'invalidated', reason: 'reconnecting' })
+  await invalidated
+  const reconnected = nextChange()
+  facts.handles.at(-1)!.push(baseline([OTHER]))
+  await reconnected
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-c' },
+    'a selection the root never listed is not revoked by a baseline that merely lacks it')
+  assert.equal(intent.snapshot().status, 'confirmed')
+})
+
+test('a same-generation omission keeps the proof, so an externally deleted selection is revoked after a loss', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  // Another Client deletes B: the official singleton publishes `replace`
+  // WITHOUT B before the table row goes. The omission itself is no proof —
+  // it may still roll back — but it must not erase the proof that B WAS listed.
+  const omitted = nextChange()
+  facts.handles[0]!.push({ type: 'replace', items: [OTHER], archivedSessionIds: [], pinnedSessionIds: [] })
+  await omitted
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'an omission is not a deletion')
+  const lost = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await lost
+  const reconnected = nextChange()
+  facts.handles.at(-1)!.push(baseline([OTHER]))
+  await reconnected
+  assert.equal(intent.capture(), undefined, 'the complete baseline after the loss consumed the proof that B was really listed')
+  assert.equal(intent.snapshot().status, 'unselected')
+})
+
+test('disposing the consumer detaches it: later removals no longer reach the intent', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  dispose()
+  const removed = nextChange()
+  facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-a' })
+  await removed
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'a disposed consumer is inert')
 })
 
 const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })

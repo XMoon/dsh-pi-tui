@@ -31,9 +31,19 @@ import {
   SESSION_UNPINNED_NOTICE,
   SESSION_UNPIN_UNKNOWN_NOTICE,
   SESSION_UNARCHIVED_NOTICE,
+  WORKSPACE_ACTION_BUSY_NOTICE,
+  WORKSPACE_ACTION_UNAVAILABLE_NOTICE,
+  WORKSPACE_ACTION_UNKNOWN_NOTICE,
+  WORKSPACE_REMOVED_NOTICE,
+  WORKSPACE_RENAMED_NOTICE,
   SessionArchiveActionOwner,
 } from '../../src/app/command/session-archive-action.ts'
-import type { SessionArchiveMutationPort, SessionArchiveMutationResult } from '../../src/runtime/session-archive-mutation-port.ts'
+import type {
+  SessionArchiveMutationPort,
+  SessionArchiveMutationResult,
+  WorkspaceMutationResult,
+} from '../../src/runtime/session-archive-mutation-port.ts'
+import type { WorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import type {
   SelectedSessionTitleAdmission,
   SelectedSessionTitleAuthority,
@@ -48,6 +58,7 @@ import { SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE } from '../../src/app/command/ses
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type {
+  SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
   WorkspaceFactsFrame,
   WorkspaceFactsHandle,
@@ -134,10 +145,15 @@ interface Harness {
   readonly pinCalls: Array<{ readonly op: 'pin' | 'unpin'; readonly sessionId: string }>
   readonly revision: () => number
   readonly publish: (archive: readonly string[], pinned?: readonly string[]) => Promise<void>
+  readonly pushFrame: (frame: WorkspaceFactsFrame) => Promise<void>
 }
 
 function harness(options: {
-  readonly mutation?: Omit<SessionArchiveMutationPort, 'pin' | 'unpin'>
+  /** The archive verbs each case scripts. The Folder verbs are not under
+   *  test here and stay refused unless a case installs `beginClientWrite`. */
+  readonly mutation?: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'>
+  /** SB-5: the registered-Folder verbs a case scripts. */
+  readonly folderMutation?: Partial<Pick<SessionArchiveMutationPort, 'renameWorkspace' | 'removeWorkspace' | 'moveWorkspace'>>
   readonly pin?: SessionArchiveMutationPort['pin']
   readonly unpin?: SessionArchiveMutationPort['unpin']
   readonly unresolved?: (sessionId: string) => boolean
@@ -145,6 +161,9 @@ function harness(options: {
   readonly selectedTitle?: SelectedSessionTitlePort
   readonly admitCurrent?: (sessionId: string) => SelectedSessionTitleAdmission
   readonly currentRename?: (intent: import('../../src/app/command/session-archive-action.ts').SessionRenameStoredIntent, title: string) => Promise<SelectedSessionTitleOutcome>
+  readonly workspaceNextIntent?: Pick<WorkspaceNextIntentOwner, 'revokeRemovedWorkspace'>
+  readonly beginClientWrite?: () => () => void
+  readonly publishItems?: readonly SessionWorkspaceFact[]
 } = {}): Harness {
   const facts = scriptedFacts()
   const controller = new AbortController()
@@ -164,7 +183,7 @@ function harness(options: {
   })
   const calls: Harness['calls'] = []
   const pinCalls: Harness['pinCalls'] = []
-  const base: Omit<SessionArchiveMutationPort, 'pin' | 'unpin'> = options.mutation ?? {
+  const base: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'> = options.mutation ?? {
     archiveCurrentSupported: true,
     archive: async (sessionId, archiveOptions) => {
       calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
@@ -175,6 +194,8 @@ function harness(options: {
       return { kind: 'unarchived' }
     },
   }
+  const folderRefused = async (): Promise<WorkspaceMutationResult> =>
+    ({ kind: 'refused', code: 'workspace/not-found', message: 'the Folder verbs are not under test' })
   const mutation: SessionArchiveMutationPort = {
     ...base,
     pin: options.pin ?? (async (sessionId) => {
@@ -185,6 +206,9 @@ function harness(options: {
       pinCalls.push({ op: 'unpin', sessionId })
       return { kind: 'unpinned' }
     }),
+    renameWorkspace: options.folderMutation?.renameWorkspace ?? folderRefused,
+    removeWorkspace: options.folderMutation?.removeWorkspace ?? folderRefused,
+    moveWorkspace: options.folderMutation?.moveWorkspace ?? folderRefused,
   }
   const owner = new SessionArchiveActionOwner({
     mutation,
@@ -194,16 +218,28 @@ function harness(options: {
     ...(options.selectedTitle === undefined ? {} : { selectedTitle: options.selectedTitle }),
     ...(options.admitCurrent === undefined ? {} : { admitCurrent: options.admitCurrent }),
     ...(options.currentRename === undefined ? {} : { currentRename: options.currentRename }),
+    ...(options.workspaceNextIntent === undefined ? {} : { workspaceNextIntent: options.workspaceNextIntent }),
+    ...(options.beginClientWrite === undefined ? {} : { beginClientWrite: options.beginClientWrite }),
     diag,
   })
+  const defaultItems: readonly SessionWorkspaceFact[] = [
+    { workspaceId: 'ws-a', path: '/ws', title: 'A', sessionIds: [TARGET, CURRENT] },
+  ]
   const publish = async (archived: readonly string[], pinned: readonly string[] = []): Promise<void> => {
     const changed = new Promise<void>(resolve => { pending.push(resolve) })
     facts.handle().push({
       type: 'baseline',
-      items: [{ workspaceId: 'ws-a', path: '/ws', title: 'A', sessionIds: [TARGET, CURRENT] }],
+      items: options.publishItems ?? defaultItems,
       archivedSessionIds: archived,
       pinnedSessionIds: pinned,
     })
+    await changed
+  }
+  /** Push ONE real official frame through the root observation and wait for
+   *  its accepted publication (the Move witness subscribes to these). */
+  const pushFrame = async (frame: WorkspaceFactsFrame): Promise<void> => {
+    const changed = new Promise<void>(resolve => { pending.push(resolve) })
+    facts.handle().push(frame)
     await changed
   }
   return {
@@ -213,6 +249,7 @@ function harness(options: {
     pinCalls,
     revision: () => observation.revision(),
     publish,
+    pushFrame,
   }
 }
 
@@ -242,7 +279,7 @@ test('a non-current target keeps its archive right even when the current Session
 
 test('Direct refuses the actual current archive and stop; a sibling still archives and Unarchive stays free', async () => {
   const calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }> = []
-  const directMutation: Omit<SessionArchiveMutationPort, 'pin' | 'unpin'> = {
+  const directMutation: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'> = {
     archiveCurrentSupported: false,
     archive: async (sessionId, archiveOptions): Promise<SessionArchiveMutationResult> => {
       calls.push({ op: 'archive', sessionId, stopActivity: archiveOptions?.stopActivity === true })
@@ -736,4 +773,354 @@ test('rename admission distinguishes current, parked/editable, cold and migratio
   assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision }),
     { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
   assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision - 1, formatStatus: 'current' }), { kind: 'stale' })
+})
+
+// ── SB-5: registered-Workspace rename / remove / move ─────────────────────
+
+/** Three official Folders in raw Host order A, B, C. The Current/Next
+ *  promotion a renderer applies never enters these raw-order cases. */
+const FOLDERS: readonly SessionWorkspaceFact[] = [
+  { workspaceId: 'ws-a', path: '/a', title: 'A', sessionIds: [] },
+  { workspaceId: 'ws-b', path: '/b', title: 'B', sessionIds: [TARGET] },
+  { workspaceId: 'ws-c', path: '/c', title: 'C', sessionIds: [CURRENT] },
+]
+
+interface FolderHarness {
+  readonly h: Harness
+  readonly moves: Array<{ readonly workspaceId: string; readonly beforeWorkspaceId: string | undefined }>
+  readonly removes: string[]
+  readonly renames: Array<{ readonly workspaceId: string; readonly title: string }>
+  readonly revoked: string[]
+  /** The reload-gate counter the composition's `beginClientWrite` drives. */
+  readonly unsettled: () => number
+}
+
+function folderHarness(options: {
+  readonly move?: SessionArchiveMutationPort['moveWorkspace']
+  readonly remove?: SessionArchiveMutationPort['removeWorkspace']
+  readonly rename?: SessionArchiveMutationPort['renameWorkspace']
+  readonly withNextIntent?: boolean
+} = {}): FolderHarness {
+  const moves: FolderHarness['moves'] = []
+  const removes: string[] = []
+  const renames: FolderHarness['renames'] = []
+  const revoked: string[] = []
+  let unsettled = 0
+  const h = harness({
+    publishItems: FOLDERS,
+    beginClientWrite: () => { unsettled += 1; return () => { unsettled -= 1 } },
+    ...(options.withNextIntent === false ? {} : {
+      workspaceNextIntent: { revokeRemovedWorkspace: id => { revoked.push(id) } },
+    }),
+    folderMutation: {
+      moveWorkspace: options.move ?? (async (workspaceId, beforeWorkspaceId) => {
+        moves.push({ workspaceId, beforeWorkspaceId })
+        const order = FOLDERS.map(folder => folder.workspaceId).filter(id => id !== workspaceId)
+        const at = beforeWorkspaceId === undefined ? order.length : order.indexOf(beforeWorkspaceId)
+        return { kind: 'moved', workspaceIds: [...order.slice(0, at), workspaceId, ...order.slice(at)] }
+      }),
+      removeWorkspace: options.remove ?? (async (workspaceId) => {
+        removes.push(workspaceId)
+        return { kind: 'removed', workspaceId }
+      }),
+      renameWorkspace: options.rename ?? (async (workspaceId, title) => {
+        renames.push({ workspaceId, title })
+        return { kind: 'renamed', workspaceId, title }
+      }),
+    },
+  })
+  return { h, moves, removes, renames, revoked, unsettled: () => unsettled }
+}
+
+const folderTarget = (h: Harness, workspaceId: string) => ({ workspaceId, viewRevision: h.revision() })
+
+test('a Folder move derives its anchor from the raw Host order, not from a visual row index', async () => {
+  const f = folderHarness()
+  await f.h.publish([])
+  const { owner } = f.h
+  assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-b'), 'up'),
+    { beforeWorkspaceId: 'ws-a', crossesWorkspaceId: 'ws-a', hostPosition: 2, hostCount: 3 }, 'up lands before (and crosses) the predecessor')
+  assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-b'), 'down'),
+    { beforeWorkspaceId: undefined, crossesWorkspaceId: 'ws-c', hostPosition: 2, hostCount: 3 }, 'down from the middle crosses its successor; at the end the anchor is omitted (append)')
+  assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-a'), 'down'),
+    { beforeWorkspaceId: 'ws-c', crossesWorkspaceId: 'ws-b', hostPosition: 1, hostCount: 3 }, 'down crosses the successor and inserts before the Folder AFTER it, never before the successor itself')
+  assert.equal(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-a'), 'up'), undefined, 'the first Folder has no legal up anchor')
+  assert.equal(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-c'), 'down'), undefined, 'the last Folder has no legal down anchor')
+
+  const moved = await owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'down')
+  assert.equal(moved.kind, 'moved')
+  assert.deepEqual(f.moves, [{ workspaceId: 'ws-a', beforeWorkspaceId: 'ws-c' }])
+  const edge = await owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'up')
+  assert.deepEqual(edge, { kind: 'stale' }, 'an edge dispatches nothing')
+  assert.equal(f.moves.length, 1)
+})
+
+test('a Folder move whose ACK order the follow already presented is settled at once', async () => {
+  let release!: (result: WorkspaceMutationResult) => void
+  const f = folderHarness({
+    move: async (workspaceId, beforeWorkspaceId) => {
+      f.moves.push({ workspaceId, beforeWorkspaceId })
+      return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
+    },
+  })
+  await f.h.publish([])
+  const { owner } = f.h
+  // The official follow lands BEFORE the ACK: the real new order is accepted
+  // while the dispatch is still pending, then the ACK arrives.
+  const moving = owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'down')
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
+  release({ kind: 'moved', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
+  const outcome = await moving
+  assert.equal(outcome.kind, 'moved')
+  if (outcome.kind !== 'moved') assert.fail('moved')
+  assert.equal(outcome.settled, true, 'the acknowledged order was really accepted during the gesture')
+  assert.deepEqual(outcome.workspaceIds, ['ws-b', 'ws-a', 'ws-c'])
+  assert.equal(await outcome.followed, 'order-observed')
+  assert.equal(f.unsettled(), 0)
+})
+
+test('a Folder move whose follow lands AFTER the ACK stays a real success and settles only on the real order', async () => {
+  const f = folderHarness()
+  await f.h.publish([])
+  const { owner } = f.h
+  const outcome = await owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'down')
+  if (outcome.kind !== 'moved') assert.fail('moved')
+  assert.equal(outcome.settled, false, 'the follow has not landed yet; the ACK is still a real success')
+  assert.equal(f.moves.length, 1, 'nothing is replayed while waiting')
+  let followed = false
+  void outcome.followed.then(() => { followed = true })
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  assert.equal(followed, false, 'an unrelated archive frame is not the order')
+  await f.h.pushFrame({ type: 'archived', archivedSessionIds: [TARGET] })
+  assert.equal(followed, false)
+  // An external reorder that does NOT match the ACK is a newer real order: it
+  // ends the wait without ever claiming the ACK order was presented.
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-c', 'ws-a', 'ws-b'] })
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  assert.equal(followed, false, 'a different real order does not prove the acknowledged one')
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
+  assert.equal(await outcome.followed, 'order-observed')
+})
+
+test('a Folder move whose target disappears or whose proof is lost while waiting settles truthfully', async () => {
+  const gone = folderHarness()
+  await gone.h.publish([])
+  const goneOutcome = await gone.h.owner.moveWorkspace(folderTarget(gone.h, 'ws-a'), 'down')
+  if (goneOutcome.kind !== 'moved') assert.fail('moved')
+  await gone.h.pushFrame({ type: 'remove', workspaceId: 'ws-a' })
+  assert.equal(await goneOutcome.followed, 'target-gone')
+
+  const lost = folderHarness()
+  await lost.h.publish([])
+  const lostOutcome = await lost.h.owner.moveWorkspace(folderTarget(lost.h, 'ws-a'), 'down')
+  if (lostOutcome.kind !== 'moved') assert.fail('moved')
+  lost.h.observation.dispose()
+  // A disposed observation publishes nothing further; the pending wait must not
+  // resolve into a fabricated success. (The page keeps its real ACK result.)
+  let settled = false
+  void lostOutcome.followed.then(() => { settled = true })
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  assert.equal(settled, false)
+})
+
+test('an unrelated root revision change never stales a Folder gesture; a missing Folder or a changed painted Move relation does', async () => {
+  const f = folderHarness()
+  await f.h.publish([])
+  const painted = f.h.revision()
+  // Another Session's archive bumps the root revision without touching any
+  // Folder: the user's Rename/Remove/Move stay legitimate (the root revision
+  // is only the renderer's late-event token, never the business authority).
+  await f.h.publish(['session-archived-somewhere'])
+  assert.notEqual(f.h.revision(), painted)
+  assert.ok(f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: painted }, 'up') !== undefined,
+    'the raw-order anchor probe reads the current accepted order, not the painted revision')
+  const renamed = await f.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: painted }, 'x')
+  assert.equal(renamed.kind, 'renamed', 'the edit is not dropped by an unrelated archive')
+  const moved = await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: painted }, 'down')
+  assert.equal(moved.kind, 'moved')
+  assert.deepEqual(f.moves, [{ workspaceId: 'ws-b', beforeWorkspaceId: undefined }])
+
+  // A Move committed against a neighbour relation an external reorder already
+  // changed is refused instead of being silently re-anchored: B's "up" anchor
+  // was A, an external reorder put C in front of B.
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-a', 'ws-c', 'ws-b'] })
+  const staleAnchor = await f.h.owner.moveWorkspace(
+    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-a', crossesWorkspaceId: 'ws-a' } }, 'up')
+  assert.deepEqual(staleAnchor, { kind: 'stale' }, 'the real neighbour (ws-c) is no longer the committed anchor (ws-a)')
+  assert.equal(f.moves.length, 1, 'nothing was dispatched for the changed relation')
+  // With the CURRENT neighbour committed, the same move is legitimate.
+  const legit = await f.h.owner.moveWorkspace(
+    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-c', crossesWorkspaceId: 'ws-c' } }, 'up')
+  assert.equal(legit.kind, 'moved')
+  assert.deepEqual(f.moves.at(-1), { workspaceId: 'ws-b', beforeWorkspaceId: 'ws-c' })
+  // [A,B,C,D]: B's painted "down" crosses C and anchors before D. An external
+  // insert [A,B,X,D] keeps before=D but the crossed neighbour is now X: the
+  // painted decision is no longer the real relation, so the move is refused
+  // even though the insertBefore anchor alone still matches.
+  await f.h.pushFrame({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+    ...FOLDERS, { workspaceId: 'ws-d', path: '/d', title: 'D', sessionIds: [] },
+  ] })
+  const paintedDown = f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: f.h.revision() }, 'down')!
+  assert.deepEqual({ before: paintedDown.beforeWorkspaceId, crosses: paintedDown.crossesWorkspaceId }, { before: 'ws-d', crosses: 'ws-c' })
+  await f.h.pushFrame({ type: 'upsert', workspace: { workspaceId: 'ws-x', path: '/x', title: 'X', sessionIds: [] } })
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-a', 'ws-b', 'ws-x', 'ws-d', 'ws-c'] })
+  const movedX = await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-d', crossesWorkspaceId: 'ws-c' } }, 'down')
+  assert.deepEqual(movedX, { kind: 'stale' }, 'the same anchor with a different crossed neighbour is a different decision')
+  assert.equal(f.moves.length, 2, 'nothing was dispatched for the changed relation')
+  // The newly painted decision (crossing X) is legitimate.
+  const fresh = f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: f.h.revision() }, 'down')!
+  const legitX = await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: fresh.beforeWorkspaceId, crossesWorkspaceId: fresh.crossesWorkspaceId } }, 'down')
+  assert.equal(legitX.kind, 'moved')
+  assert.deepEqual(f.moves.at(-1), { workspaceId: 'ws-b', beforeWorkspaceId: 'ws-d' })
+
+  // A really missing Folder or an unknown root proves nothing.
+  assert.deepEqual(await f.h.owner.renameWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'x'), { kind: 'stale' })
+  assert.deepEqual(await f.h.owner.removeWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }), { kind: 'stale' })
+  assert.deepEqual(await f.h.owner.moveWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'up'), { kind: 'stale' })
+  assert.equal(f.renames.length, 1, 'only the legitimate rename dispatched')
+  assert.equal(f.moves.length, 3, 'only the legitimately anchored moves dispatched')
+
+  const unknown = folderHarness()
+  assert.deepEqual(await unknown.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'x'), { kind: 'stale' },
+    'an unknown root view proves no registered Folder')
+  assert.deepEqual(unknown.renames, [])
+})
+
+test('a Rename reports the official title and keeps a real name conflict as a refusal', async () => {
+  const conflict = new Error('name in use')
+  Object.assign(conflict, { isDSHRemoteError: true, code: 'workspace/name-conflict' })
+  const f = folderHarness({
+    rename: async (workspaceId, title) => {
+      if (title === 'A') return { kind: 'refused', code: 'workspace/name-conflict', message: 'name in use' }
+      return { kind: 'renamed', workspaceId, title: title.trim() }
+    },
+  })
+  await f.h.publish([])
+  const refused = await f.h.owner.renameWorkspace(folderTarget(f.h, 'ws-b'), 'A')
+  assert.deepEqual(refused, { kind: 'refused', notice: 'Not renamed · name in use' })
+  const renamed = await f.h.owner.renameWorkspace(folderTarget(f.h, 'ws-b'), '  B2  ')
+  assert.deepEqual(renamed, { kind: 'renamed', workspaceId: 'ws-b', title: 'B2', notice: WORKSPACE_RENAMED_NOTICE })
+})
+
+test('a proved delete ACK revokes the exact next-create selection; an unknown outcome never claims a deletion', async () => {
+  const removes: string[] = []
+  let release!: (result: WorkspaceMutationResult) => void
+  const f = folderHarness({
+    remove: async (workspaceId) => {
+      removes.push(workspaceId)
+      return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
+    },
+  })
+  await f.h.publish([])
+  const removing = f.h.owner.removeWorkspace(folderTarget(f.h, 'ws-b'))
+  assert.deepEqual(f.revoked, [], 'nothing is revoked before the real ACK')
+  release({ kind: 'indeterminate', message: 'transport lost' })
+  assert.deepEqual(await removing, { kind: 'indeterminate', notice: WORKSPACE_ACTION_UNKNOWN_NOTICE })
+  assert.deepEqual(f.revoked, [], 'a lost ACK is never a deletion')
+  assert.deepEqual(removes, ['ws-b'], 'the dispatched call is not replayed')
+
+  const acked = folderHarness()
+  await acked.h.publish([])
+  assert.deepEqual(await acked.h.owner.removeWorkspace(folderTarget(acked.h, 'ws-b')), {
+    kind: 'removed', workspaceId: 'ws-b', notice: WORKSPACE_REMOVED_NOTICE,
+  })
+  assert.deepEqual(acked.revoked, ['ws-b'], 'the proved delete revokes the exact id')
+  assert.equal(acked.removes.length, 1, 'nothing is replayed')
+})
+
+test('the Folder verbs are unavailable without the Controller or the write seam, and Remove also needs the revocation seam', async () => {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  observation.start()
+  cleanups.push(() => { controller.abort(); observation.dispose(); diag.dispose() })
+  const bare = new SessionArchiveActionOwner({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async () => ({ kind: 'archived', stopRequested: false }),
+      unarchive: async () => ({ kind: 'unarchived' }),
+      pin: async () => ({ kind: 'pinned' }),
+      unpin: async () => ({ kind: 'unpinned' }),
+      renameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'x', title: 'x' }),
+      removeWorkspace: async (id) => ({ kind: 'removed', workspaceId: id }),
+      moveWorkspace: async () => ({ kind: 'moved', workspaceIds: [] }),
+    },
+    observation,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => CURRENT,
+    diag,
+  })
+  assert.equal(bare.workspaceActionsAvailable, false)
+  assert.equal(bare.workspaceRemoveAvailable, false)
+  assert.deepEqual(await bare.renameWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'x'), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
+  assert.deepEqual(await bare.moveWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'up'), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
+  assert.deepEqual(await bare.removeWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
+  // With the write seam but without the revocation seam, Rename/Move work and
+  // Remove stays unavailable (a deleted next-create target must not survive).
+  const noRevoke = new SessionArchiveActionOwner({
+    mutation: {
+      archiveCurrentSupported: true,
+      archive: async () => ({ kind: 'archived', stopRequested: false }),
+      unarchive: async () => ({ kind: 'unarchived' }),
+      pin: async () => ({ kind: 'pinned' }),
+      unpin: async () => ({ kind: 'unpinned' }),
+      renameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'x', title: 'x' }),
+      removeWorkspace: async (id) => ({ kind: 'removed', workspaceId: id }),
+      moveWorkspace: async () => ({ kind: 'moved', workspaceIds: [] }),
+    },
+    observation,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => CURRENT,
+    beginClientWrite: () => () => {},
+    diag,
+  })
+  assert.equal(noRevoke.workspaceActionsAvailable, true)
+  assert.equal(noRevoke.workspaceRemoveAvailable, false)
+  assert.deepEqual(await noRevoke.removeWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
+})
+
+test('one dispatched Folder write holds the reload gate until its official settlement and never while waiting for the follow', async () => {
+  let releaseMove!: (result: WorkspaceMutationResult) => void
+  const f = folderHarness({
+    move: async () => await new Promise<WorkspaceMutationResult>(resolve => { releaseMove = resolve }),
+  })
+  await f.h.publish([])
+  assert.equal(f.unsettled(), 0, 'reads and a painted menu hold no write')
+  const moving = f.h.owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'down')
+  assert.equal(f.unsettled(), 1, 'the dispatched write blocks reload')
+  releaseMove({ kind: 'moved', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
+  const outcome = await moving
+  if (outcome.kind !== 'moved') assert.fail('moved')
+  assert.equal(f.unsettled(), 0, 'the official settlement releases the gate even though the follow has not landed')
+  assert.equal(outcome.settled, false)
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
+  assert.equal(await outcome.followed, 'order-observed')
+
+  const refused = folderHarness({ rename: async () => ({ kind: 'refused', code: 'gateway/bad-request', message: 'blank' }) })
+  await refused.h.publish([])
+  assert.equal((await refused.h.owner.renameWorkspace(folderTarget(refused.h, 'ws-b'), ' ')).kind, 'refused')
+  assert.equal(refused.unsettled(), 0, 'a refusal releases the gate too')
+})
+
+test('one Folder write in flight refuses a second entry for the same Folder and shares no latch with a Session id', async () => {
+  let release!: (result: WorkspaceMutationResult) => void
+  const f = folderHarness({
+    rename: async (id, title) => {
+      f.renames.push({ workspaceId: id, title })
+      return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
+    },
+  })
+  await f.h.publish([])
+  const target = folderTarget(f.h, 'ws-b')
+  const first = f.h.owner.renameWorkspace(target, 'one')
+  assert.deepEqual(await f.h.owner.renameWorkspace(target, 'two'), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.deepEqual(await f.h.owner.removeWorkspace(target), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.deepEqual(await f.h.owner.moveWorkspace(target, 'up'), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.equal(f.renames.length, 1, 'only the first entry dispatched')
+  release({ kind: 'renamed', workspaceId: 'ws-b', title: 'one' })
+  assert.equal((await first).kind, 'renamed')
+  // A Session whose id string equals the Folder id never shares the latch.
+  const session = await f.h.owner.pin({ sessionId: 'ws-b', viewRevision: f.h.revision() })
+  assert.equal(session.kind, 'pinned')
 })

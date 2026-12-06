@@ -60,6 +60,9 @@ import {
   type SessionRenameActionOutcome,
   type SessionRenameIntent,
   type SessionRenameTarget,
+  type WorkspaceActionOutcome,
+  type WorkspaceFolderTarget,
+  type WorkspaceMoveDirection,
 } from '../../app/command/session-archive-action.ts'
 import type {
   SessionBrowserRenameAdmission,
@@ -206,6 +209,34 @@ export interface SessionWorkspacePanelHost {
   /** SB-3: the ONE Client-local archive-filter write. Absent = this
    *  composition has no filter owner, so F4/the View page is not painted. */
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
+  /** SB-5: the registered-Folder verbs of ONE painted official Workspace. The
+   *  target is a Host Workspace id; the shared owner owns the business
+   *  admission (the Folder is still in the accepted ready view) and re-checks
+   *  the renderer's `liveAdmission` seat proof right before the real call. */
+  readonly onRenameWorkspace?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    rawTitle: string,
+    liveAdmission?: () => boolean,
+  ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
+  readonly onMoveWorkspace?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+    liveAdmission?: () => boolean,
+  ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
+  readonly onRemoveWorkspace?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    liveAdmission?: () => boolean,
+  ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
+  /** The shared owner's raw-order anchor probe. An undefined result paints no
+   *  executable Move for that direction. */
+  readonly workspaceMoveAnchor?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+  ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
+  /** The raw Host position of a Folder (1-based) even when no move is legal. */
+  readonly workspaceOrderPosition?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+  ) => { readonly hostPosition: number; readonly hostCount: number } | undefined
 }
 
 export interface SessionWorkspacePanelOptions {
@@ -357,20 +388,74 @@ interface SessionConfirmPage {
   busy: boolean
 }
 
-/** The same-lease selected-Session title editor. It owns ONE raw title buffer
- *  and the exact painted target/revision/format it opened for; Save re-enters
- *  the action owner's admission and never writes optimistically. */
-interface SessionRenamePage {
-  readonly sessionId: string
-  readonly returnFocus: 'list' | 'search-results'
-  readonly viewRevision: number
-  readonly formatStatus: 'current' | 'migration-required' | undefined
-  /** The ORIGINAL backend/read authority admitted for this editor. */
-  readonly intent: SessionRenameIntent
-}
+/** The ONE same-lease title editor. It owns ONE raw title buffer (the shared
+ *  `renameInput`) and the exact painted target it opened for; Save re-enters
+ *  the action owner's admission and never writes optimistically. The `kind`
+ *  tag selects the verb (a selected Session, or a registered Folder whose
+ *  target is a Host Workspace id, never a Session id); both share the same
+ *  Input, cursor, painted-input/Save admission and Back/Cancel lifecycle. */
+type SessionRenamePage =
+  | {
+    readonly kind: 'session'
+    readonly sessionId: string
+    readonly returnFocus: 'list' | 'search-results'
+    readonly viewRevision: number
+    readonly formatStatus: 'current' | 'migration-required' | undefined
+    /** The ORIGINAL backend/read authority admitted for this editor. */
+    readonly intent: SessionRenameIntent
+  }
+  | {
+    readonly kind: 'folder'
+    readonly workspaceId: string
+    readonly title: string
+    readonly viewRevision: number
+  }
 
 /** One actions-page item. The letters are the menu-local bare shortcuts. */
 type SessionActionItem = 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'fork'
+
+/** SB-5: the same-lease Actions page of ONE painted official Folder. The
+ *  target is a Host Workspace id (never a Session id); the raw Host order
+ *  position is captured with it and the Current/Next visual promotion never
+ *  enters. A successful Move keeps THIS menu and re-derives the legal
+ *  directions from the real accepted order. */
+interface FolderActionsPage {
+  /** Mutated in place ONLY by a settled Move re-deriving the SAME menu from
+   *  the real accepted order; the target id itself never changes. */
+  workspaceId: string
+  title: string
+  path: string
+  viewRevision: number
+  /** The raw Host order the page last captured (for the promotion note). */
+  /** The verb the user selected — its IDENTITY, not a list position. A commit
+   *  re-proves that this very verb is still offered by the CURRENT projection;
+   *  an external reorder can never remap the selection onto another verb. */
+  selected: FolderActionItem | undefined
+  busy: boolean
+  /** The ONE verb whose real request is in flight (busy presentation only). */
+  pending: FolderActionItem | undefined
+  /** SB-5: the official Move write is ACKed but its follow has not landed.
+   *  The page is not busy (Back/Close is legal); a second Move waits until the
+   *  real observation presents the order. `abandonFollow` ends that wait when
+   *  the page retires, without touching the settled write. */
+  followPending: boolean
+  abandonFollow: (() => void) | undefined
+}
+
+/** One Folder actions-page item. `u`/`d` are the menu-local move shortcuts. */
+type FolderActionItem = 'rename' | 'move-up' | 'move-down' | 'remove'
+
+/** SB-5: the explicit Remove-registration danger confirmation. Cancel is the
+ *  initial choice; Remove is selectable only while the exact target and BOTH
+ *  risk lines are readable in the frame. */
+interface FolderConfirmPage {
+  readonly workspaceId: string
+  readonly title: string
+  readonly path: string
+  readonly viewRevision: number
+  index: number
+  busy: boolean
+}
 
 const ARCHIVE_FILTER_OPTIONS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
 const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
@@ -660,6 +745,8 @@ type SessionBarAction =
   | 'confirm-select'
   | 'rename-save'
   | 'rename-cancel'
+  | 'folder-move-up'
+  | 'folder-move-down'
 
 /** A wheel-only viewport row. It carries no id/action and is never a click
  *  target; the panel routes it to the EXISTING selection or scroll method of
@@ -785,6 +872,14 @@ export class SessionWorkspacePanel implements Component {
    *  raw durable title; rendering is display-sanitized without rewriting it. */
   private readonly renameInput = new Input({ prompt: 'Title: ' })
   private renamePage: SessionRenamePage | undefined
+  /** The ONE tagged title editor narrowed to its Folder variant (never a
+   *  second page or state). */
+  private folderRenamePage(): Extract<SessionRenamePage, { kind: 'folder' }> | undefined {
+    return this.renamePage?.kind === 'folder' ? this.renamePage : undefined
+  }
+  private sessionRenamePage(): Extract<SessionRenamePage, { kind: 'session' }> | undefined {
+    return this.renamePage?.kind === 'session' ? this.renamePage : undefined
+  }
   private renameSubmitting = false
   private renameInputPainted = false
   /** Whether the last frame really painted the readable Save segment. A
@@ -829,6 +924,17 @@ export class SessionWorkspacePanel implements Component {
   private inspectorPage: SessionInspectorPage | undefined
   /** SB-3: the ONE same-lease Actions page of ONE painted Session row. */
   private actionsPage: SessionActionsPage | undefined
+  /** SB-5: the same-lease Folder Actions/rename/confirm pages. Exactly one
+   *  Session or Folder page stack owns the `actions`/`rename`/`confirm`
+   *  seat at a time; a Folder page never carries a Session id. */
+  private folderActionsPage: FolderActionsPage | undefined
+  private folderConfirmPage: FolderConfirmPage | undefined
+  private lastPaintedFolderActionItems: readonly FolderActionItem[] = []
+  /** The Move decision each painted row carried when the frame was drawn (the
+   *  crossed Folder + the official anchor): a gesture commits THE PAINTED
+   *  decision, and the shared dispatch cut re-proves it. */
+  private paintedFolderMoves: Partial<Record<'move-up' | 'move-down', { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string }>> = {}
+  private lastPaintedFolderConfirmRemove = false
   /** SB-3: the ONE Archived-sessions view page. */
   private viewPage: SessionViewPage | undefined
   /** SB-3: the explicit Stop-and-Archive confirmation. */
@@ -916,6 +1022,7 @@ export class SessionWorkspacePanel implements Component {
       return listed ? { sessionId: page.sessionId, origin: page.origin } : undefined
     }
     if (this.focus === 'actions') {
+      if (this.folderActionsPage !== undefined) return undefined
       const page = this.actionsPage
       if (page === undefined || page.busy || this.lastPaintedActionItems.length === 0) return undefined
       if (!this.actionTargetAdmitted(page.sessionId, page.returnFocus)) return undefined
@@ -929,7 +1036,7 @@ export class SessionWorkspacePanel implements Component {
       }
     }
     if (this.focus === 'rename') {
-      const page = this.renamePage
+      const page = this.sessionRenamePage()
       if (page === undefined || !this.actionTargetAdmitted(page.sessionId, page.returnFocus)) return undefined
       const workspace = this.snapshot.workspace
       if (workspace !== undefined && workspace.baselineProven && workspace.revision !== page.viewRevision) return undefined
@@ -1119,6 +1226,7 @@ export class SessionWorkspacePanel implements Component {
     reader?.controller.abort()
     this.pressed = undefined
     this.closeDirectoryChooser(false)
+    this.retireFolderActions()
   }
 
   // ── Pure view ────────────────────────────────────────────────────────────
@@ -1349,7 +1457,26 @@ export class SessionWorkspacePanel implements Component {
   private ensureSelection(): void {
     const view = this.view()
     const resultIds = this.snapshot.searchResults.map(result => result.row.id)
-    const renamePage = this.renamePage
+    // SB-5: a Folder page is a snapshot of the accepted root revision. Once a
+    // newer accepted view (or a lost proof) retires it, the page returns to
+    // Browse; the typed selection survives and a pending request keeps its page
+    // until its own settlement.
+    const folderActions = this.folderActionsPage
+    if (this.focus === 'actions' && folderActions !== undefined && folderActions.busy !== true
+      && this.folderPageStale(folderActions)) {
+      this.retireFolderActions()
+      this.folderConfirmPage = undefined
+      this.focus = 'list'
+    }
+    const folderRename = this.folderRenamePage()
+    if (folderRename !== undefined && !this.renameSubmitting && this.folderPageStale(folderRename)) {
+      this.renamePage = undefined
+      this.renameSubmitting = false
+      this.retireFolderActions()
+      this.focus = 'list'
+      this.statusMessage = 'Rename unavailable — view changed'
+    }
+    const renamePage = this.sessionRenamePage()
     if (renamePage !== undefined && !this.renameSubmitting
       && (!this.actionTargetAdmitted(renamePage.sessionId, renamePage.returnFocus)
         || (this.snapshot.workspace !== undefined
@@ -1470,7 +1597,8 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     if (this.focus === 'actions') {
-      this.handleActionsInput(data)
+      if (this.folderActionsPage !== undefined) this.handleFolderActionsInput(data)
+      else this.handleActionsInput(data)
       return
     }
     if (this.focus === 'view') {
@@ -1478,14 +1606,16 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     if (this.focus === 'confirm') {
-      this.handleConfirmInput(data)
+      if (this.folderConfirmPage !== undefined) this.handleFolderConfirmInput(data)
+      else this.handleConfirmInput(data)
       return
     }
     // F3/F4 are root list/result chords: the search editor, Reader, Inspector
     // and inline path editor keep their own keyboard and never cross seats.
     if (this.focus === 'list' || this.focus === 'search-results') {
       if (matchesKey(data, SESSION_WORKSPACE_CHORDS.actions.keys[0])) {
-        this.openActions()
+        if (this.selectedBrowseRow()?.kind === 'folder' && this.focus === 'list') this.openFolderActions()
+        else this.openActions()
         return
       }
       if (matchesKey(data, SESSION_WORKSPACE_CHORDS.view.keys[0])) {
@@ -1515,12 +1645,20 @@ export class SessionWorkspacePanel implements Component {
 
   private handleEscape(): void {
     if (this.focus === 'confirm') {
-      // An already dispatched stop/archive cannot be cancelled by leaving the
-      // page; its ONE result still settles the notice.
+      // An already dispatched stop/archive/removal cannot be cancelled by
+      // leaving the page; its ONE result still settles the notice.
+      if (this.folderConfirmPage !== undefined) {
+        if (this.folderConfirmPage.busy !== true) this.closeFolderConfirm()
+        return
+      }
       if (this.confirmPage?.busy !== true) this.closeConfirm()
       return
     }
     if (this.focus === 'actions') {
+      if (this.folderActionsPage !== undefined) {
+        if (this.folderActionsPage.busy !== true) this.closeFolderActions()
+        return
+      }
       if (this.actionsPage?.busy !== true) this.closeActions()
       return
     }
@@ -2071,6 +2209,7 @@ export class SessionWorkspacePanel implements Component {
   private openRename(page: SessionActionsPage, admission: { readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }): void {
     if (this.host.onRenameSession === undefined || page.busy) return
     this.renamePage = {
+      kind: 'session',
       sessionId: page.sessionId,
       returnFocus: page.returnFocus,
       viewRevision: page.viewRevision,
@@ -2087,11 +2226,26 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
+  /** Retire the open Folder Actions page. A pending follow-only Move wait
+   *  belongs to this page: leaving ends it without touching the ACKed write. */
+  private retireFolderActions(): void {
+    this.folderActionsPage?.abandonFollow?.()
+    this.folderActionsPage = undefined
+  }
+
   /** Leave the editor. `keepActions` returns to the Actions page; otherwise
    *  the whole page stack returns to the captured list/result seat. */
+  /** Leave the shared editor. A Session page returns to its Actions page or
+   *  its captured list/result seat; a Folder page returns to the Folder
+   *  Actions page or the Browse list. Both clear the ONE tagged page and its
+   *  painted-input/Save admission. */
   private closeRename(keepActions: boolean): void {
     const page = this.renamePage
     if (page === undefined) return
+    if (page.kind === 'folder') {
+      this.closeFolderRename(keepActions)
+      return
+    }
     this.renamePage = undefined
     this.renameSubmitting = false
     this.renameInputPainted = false
@@ -2107,14 +2261,16 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private handleRenameInput(data: string): void {
-    const page = this.renamePage
-    if (page === undefined || this.renameSubmitting) return
+    if (this.renamePage === undefined || this.renameSubmitting) return
+    // Esc/Enter follow the ONE page's tag: the shared editor closes/saves
+    // through the same route for a Session or a Folder target.
     if (matchesKey(data, Key.escape)) {
       this.closeRename(true)
       return
     }
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-      this.saveRename()
+      if (this.renamePage.kind === 'folder') this.saveFolderRename()
+      else this.saveRename()
       return
     }
     this.renameInput.focused = true
@@ -2123,7 +2279,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private saveRename(): void {
-    const page = this.renamePage
+    const page = this.sessionRenamePage()
     const rename = this.host.onRenameSession
     if (page === undefined || rename === undefined || this.renameSubmitting) return
     if (!this.renameInputPainted || !this.renameSavePainted) return
@@ -2306,6 +2462,543 @@ export class SessionWorkspacePanel implements Component {
     this.actionsPage = undefined
     this.focus = page.returnFocus
     this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+    this.host.requestRender()
+  }
+
+  // ── SB-5: same-lease Folder Actions / rename / Remove confirmation ──────
+
+  /** The painted official Folder this gesture may manage. Only a registered
+   *  row the LAST frame really painted is admitted; synthetic groups, the
+   *  Search results and an unknown baseline expose no registration write. */
+  private selectedFolderTarget(): {
+    readonly workspaceId: string
+    readonly title: string
+    readonly path: string
+    readonly viewRevision: number
+    readonly promoted: boolean
+  } | undefined {
+    // Browse AND the sessionless chooser expose a painted official Folder's
+    // management; the chooser keeps its own Enter/Use/expand primary untouched.
+    if (this.focus !== 'list' || this.searchMode || this.directoryEntryActive) return undefined
+    if (this.snapshot.resumePending || this.newSessionPending !== undefined) return undefined
+    const row = this.selectedBrowseRow()
+    if (row === undefined || row.kind !== 'folder') return undefined
+    if (!this.lastPaintedTreeIds.includes(row.id)) return undefined
+    const fact = this.workspaces.byId.get(row.workspaceId)
+    if (fact === undefined || !this.workspaces.proven) return undefined
+    const treeRow = this.treeRowsCache.find(candidate => candidate.id === row.id)
+    return {
+      workspaceId: fact.workspaceId,
+      title: fact.title,
+      path: fact.path,
+      viewRevision: this.snapshot.workspace?.revision ?? 0,
+      promoted: treeRow?.kind === 'folder' && (treeRow.current || treeRow.next),
+    }
+  }
+
+  /** F3 on a painted official Folder: open its same-lease Actions page. */
+  private openFolderActions(): void {
+    const target = this.selectedFolderTarget()
+    if (target === undefined) return
+    const page: FolderActionsPage = {
+      workspaceId: target.workspaceId,
+      title: target.title,
+      path: target.path,
+      viewRevision: target.viewRevision,
+      selected: undefined,
+      busy: false,
+      pending: undefined,
+      followPending: false,
+      abandonFollow: undefined,
+    }
+    // The page opens on its FIRST currently offered verb (by identity).
+    page.selected = this.folderActionItems(page)[0]
+    if (page.selected === undefined) return
+    this.folderActionsPage = page
+    this.actionsPage = undefined
+    this.confirmPage = undefined
+    this.focus = 'actions'
+    this.host.requestRender()
+  }
+
+  private folderTargetOf(page: FolderActionsPage | Extract<SessionRenamePage, { kind: 'folder' }> | FolderConfirmPage): WorkspaceFolderTarget {
+    return { workspaceId: page.workspaceId, viewRevision: page.viewRevision }
+  }
+
+  /** Whether the captured Folder page still addresses a registered row of the
+   *  CURRENT accepted ready view. The root revision is deliberately NOT the
+   *  business authority here: an unrelated Session archive/pin or another
+   *  Folder's upsert bumps it without invalidating this target. A late event
+   *  from one of this panel's own retired pages is refused by the page/seat
+   *  identity instead (`folderActionsPage !== page`). */
+  private folderPageCurrent(page: { readonly workspaceId: string }): boolean {
+    if (this.disposed) return false
+    const workspace = this.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven) return false
+    return this.workspaces.proven && this.workspaces.byId.has(page.workspaceId)
+  }
+
+  private folderMoveOffered(page: FolderActionsPage, direction: WorkspaceMoveDirection): boolean {
+    return this.host.onMoveWorkspace !== undefined
+      && this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), direction) !== undefined
+  }
+
+  /** The Folder Actions menu. Rename and Remove need their owners; each Move
+   *  direction is painted only while the real accepted order offers a legal
+   *  anchor (an edge has no executable Move). */
+  private folderActionItems(page: FolderActionsPage): readonly FolderActionItem[] {
+    const items: FolderActionItem[] = []
+    if (this.host.onRenameWorkspace !== undefined) items.push('rename')
+    // While THIS page still waits for its own Move's follow, the real order has
+    // not landed: no next Move is offered until it does (never a row that
+    // could only be refused).
+    if (!page.followPending) {
+      if (this.folderMoveOffered(page, 'up')) items.push('move-up')
+      if (this.folderMoveOffered(page, 'down')) items.push('move-down')
+    }
+    if (this.host.onRemoveWorkspace !== undefined) items.push('remove')
+    return items
+  }
+
+  private folderActionItemLabel(page: FolderActionsPage, item: FolderActionItem): string {
+    switch (item) {
+      case 'rename': return 'Rename workspace [R]'
+      case 'move-up': return 'Move up [U]'
+      case 'move-down': return 'Move down [D]'
+      case 'remove': return 'Remove workspace [X]'
+    }
+  }
+
+  /** The raw Host order line of the Folder menu, read at PAINT time from the
+   *  SAME accepted order the painted Move decisions were derived from (never a
+   *  position or promotion cached when the page opened). It exists for an edge
+   *  Folder and for a single registration (1 / 1); the promotion note is painted
+   *  only when the CURRENT Current/Next promotion really differs from Host order. */
+  private folderOrderLine(page: FolderActionsPage): string | undefined {
+    const position = this.host.workspaceOrderPosition?.(this.folderTargetOf(page))
+    if (position === undefined) return undefined
+    const order = `Host order: ${position.hostPosition} / ${position.hostCount}`
+    // The promotion is a fact of the Folder's OWN current tree row, read at
+    // paint time (never cached when the page opened).
+    const row = this.treeRows().find((candidate) => candidate.kind === 'folder' && candidate.workspaceId === page.workspaceId)
+    const promoted = row?.kind === 'folder' && (row.current || row.next)
+    return promoted && position.hostPosition !== 1 ? `${order} · Current/Next shown first` : order
+  }
+
+  /** Whether a non-busy Folder page was retired by the accepted root view. */
+  private folderPageStale(page: { readonly workspaceId: string }): boolean {
+    return !this.folderPageCurrent(page)
+  }
+
+  /** The synchronous page/seat proof a dispatched Folder write re-proves after
+   *  its busy repaint; the shared owner adds the root/target/anchor facts. */
+  private folderLiveAdmission(page: { readonly workspaceId: string; readonly viewRevision: number }): () => boolean {
+    return (): boolean => {
+      if (this.disposed || this.focus !== 'actions' || this.folderActionsPage !== page) return false
+      return this.folderPageCurrent(page) && this.actionTargetAdmittedFolder(page.workspaceId)
+    }
+  }
+
+  private actionTargetAdmittedFolder(workspaceId: string): boolean {
+    // The typed Browse selection must still name that Folder: the page was
+    // opened from its really painted row, and the accepted-view revision is
+    // re-proved separately by `folderPageCurrent` (an Actions page paints no
+    // tree rows of its own).
+    const row = this.selectedBrowseRow()
+    return row !== undefined && row.kind === 'folder' && row.workspaceId === workspaceId
+  }
+
+  /** Keyboard of the Folder Actions page: Up/Down only move the highlight;
+   *  bare r/u/d/x commit only the item this frame really painted. */
+  private handleFolderActionsInput(data: string): void {
+    const page = this.folderActionsPage
+    if (page === undefined || page.busy) return
+    const items = this.folderActionItems(page)
+    if (items.length === 0) return
+    const at = page.selected === undefined ? -1 : items.indexOf(page.selected)
+    const moveTo = (next: number): void => {
+      page.selected = items[(next + items.length) % items.length]!
+      this.host.requestRender()
+    }
+    if (matchesKey(data, Key.up)) return moveTo(at < 0 ? items.length - 1 : at - 1)
+    if (matchesKey(data, Key.down)) return moveTo(at < 0 ? 0 : at + 1)
+    if (matchesKey(data, Key.home)) return moveTo(0)
+    if (matchesKey(data, Key.end)) return moveTo(items.length - 1)
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      // The commit is the SELECTED verb itself, re-proved against the current
+      // projection and the painted frame — never "whatever now sits at the old
+      // position".
+      const item = page.selected
+      if (item !== undefined && items.includes(item) && this.lastPaintedFolderActionItems.includes(item)) this.runFolderActionItem(item)
+      return
+    }
+    const shortcut: FolderActionItem | undefined = data === 'r' ? 'rename'
+      : data === 'u' ? 'move-up'
+        : data === 'd' ? 'move-down'
+          : data === 'x' ? 'remove'
+            : undefined
+    if (shortcut === undefined) return
+    if (!items.includes(shortcut) || !this.lastPaintedFolderActionItems.includes(shortcut)) return
+    page.selected = shortcut
+    this.runFolderActionItem(shortcut)
+  }
+
+  private runFolderActionItem(item: FolderActionItem): void {
+    const page = this.folderActionsPage
+    if (page === undefined || page.busy) return
+    if (!this.folderActionItems(page).includes(item)) return
+    if (!this.actionTargetAdmittedFolder(page.workspaceId)) {
+      this.closeFolderActions()
+      this.statusMessage = 'Workspace action unavailable — view changed'
+      this.host.requestRender()
+      return
+    }
+    switch (item) {
+      case 'rename':
+        if (this.host.onRenameWorkspace === undefined) return
+        this.renamePage = { kind: 'folder', workspaceId: page.workspaceId, title: page.title, viewRevision: page.viewRevision }
+        this.renameInput.setValue(page.title)
+        this.renameInput.focused = true
+        this.renameSubmitting = false
+        this.renameInputPainted = false
+        this.renameSavePainted = false
+        this.statusMessage = undefined
+        this.focus = 'rename'
+        this.host.requestRender()
+        return
+      case 'remove':
+        this.folderConfirmPage = {
+          workspaceId: page.workspaceId,
+          title: page.title,
+          path: page.path,
+          viewRevision: page.viewRevision,
+          index: 0,
+          busy: false,
+        }
+        this.focus = 'confirm'
+        this.host.requestRender()
+        return
+      case 'move-up':
+      case 'move-down':
+        this.runFolderMove(item === 'move-up' ? 'up' : 'down')
+    }
+  }
+
+  /** ONE registry-order move. The anchor is derived by the shared owner from
+   *  the SAME captured revision; success keeps this menu and re-derives the
+   *  legal directions from the real accepted order (never the old anchor). */
+  private runFolderMove(direction: WorkspaceMoveDirection): void {
+    const page = this.folderActionsPage
+    const run = this.host.onMoveWorkspace
+    if (page === undefined || run === undefined || page.busy || page.followPending) return
+    if (!this.folderMoveOffered(page, direction)) return
+    // The anchor the user is committing against; the shared owner refuses the
+    // move if an external reorder already changed this neighbour relation.
+    const expectedAnchor = this.paintedFolderMoves[direction === 'up' ? 'move-up' : 'move-down']
+    if (expectedAnchor === undefined) return
+    page.busy = true
+    page.pending = direction === 'up' ? 'move-up' : 'move-down'
+    this.host.requestRender()
+    if (!this.folderLiveAdmission(page)()) {
+      page.busy = false
+      page.pending = undefined
+      this.closeFolderActions()
+      this.statusMessage = 'Move unavailable — view changed'
+      this.host.requestRender()
+      return
+    }
+    let pending: Promise<WorkspaceActionOutcome>
+    try {
+      pending = run({ ...this.folderTargetOf(page), expectedAnchor }, direction, this.folderLiveAdmission(page))
+    } catch (error) {
+      this.failFolderPage(safeErrorMessage(error))
+      return
+    }
+    pending.then(outcome => this.settleFolderMove(page, outcome), error => this.failFolderPage(safeErrorMessage(error)))
+  }
+
+  /** The ONE settled Move. A stale page reports the real result without
+   *  touching its successor; a page whose follow has not landed yet is no
+   *  longer busy (the official write is ACKed) and only waits for the real
+   *  observation to present the order — Back/Close stays legal meanwhile and
+   *  a second Move is refused until the wait ends. */
+  private settleFolderMove(page: FolderActionsPage, outcome: WorkspaceActionOutcome): void {
+    if (this.disposed) {
+      // The write settled AFTER the panel was disposed: its follow observer
+      // must not outlive the surface (the official write keeps its result).
+      if (outcome.kind === 'moved') outcome.abandon?.()
+      return
+    }
+    if (this.folderActionsPage !== page) {
+      if (outcome.kind === 'moved') outcome.abandon?.()
+      this.statusMessage = this.folderOutcomeStatus(outcome, 'Move')
+      this.host.requestRender()
+      return
+    }
+    switch (outcome.kind) {
+      case 'moved':
+        this.statusMessage = outcome.notice
+        if (outcome.settled) {
+          this.refreshFolderActionsAfterMove()
+          return
+        }
+        // Follow-only wait: the ACK proved the write; leaving the page ends
+        // the wait without touching that settled write.
+        page.busy = false
+        page.pending = undefined
+        page.followPending = true
+        page.abandonFollow = outcome.abandon
+        outcome.followed.then(() => {
+          if (this.disposed || this.folderActionsPage !== page) return
+          this.refreshFolderActionsAfterMove()
+        })
+        this.host.requestRender()
+        return
+      case 'refused':
+      case 'busy':
+        page.busy = false
+        page.pending = undefined
+        this.statusMessage = outcome.notice
+        this.host.requestRender()
+        return
+      case 'indeterminate':
+        page.busy = false
+        page.pending = undefined
+        this.statusMessage = outcome.notice
+        this.closeFolderActions()
+        this.host.requestRender()
+        return
+      default:
+        page.busy = false
+        page.pending = undefined
+        this.statusMessage = this.folderOutcomeStatus(outcome, 'Move')
+        this.closeFolderActions()
+        this.host.requestRender()
+    }
+  }
+
+  /** After a settled Move the SAME menu stays open against the real accepted
+   *  view: the raw position, the promotion note and both legal directions are
+   *  re-derived from the current snapshot; a page whose target left the view is
+   *  retired. (The Browse selection is unchanged; only the list-focus guard of
+   *  `selectedFolderTarget` does not apply while this page owns the seat.) */
+  private refreshFolderActionsAfterMove(): void {
+    const page = this.folderActionsPage
+    if (page === undefined) return
+    page.busy = false
+    page.pending = undefined
+    page.followPending = false
+    page.abandonFollow = undefined
+    const selected = this.selectedBrowseRow()
+    const fact = this.workspaces.byId.get(page.workspaceId)
+    if (selected === undefined || selected.kind !== 'folder' || selected.workspaceId !== page.workspaceId || fact === undefined) {
+      this.closeFolderActions()
+      return
+    }
+    page.title = fact.title
+    page.path = fact.path
+    // The selected verb survives only if the CURRENT projection still offers it.
+    if (page.selected !== undefined && !this.folderActionItems(page).includes(page.selected)) page.selected = undefined
+    this.host.requestRender()
+  }
+
+  private folderOutcomeStatus(outcome: WorkspaceActionOutcome, verb: 'Rename' | 'Move' | 'Remove'): string {
+    if (outcome.kind === 'stale') return `${verb} unavailable — view changed`
+    return outcome.notice
+  }
+
+  /** Leaving the Folder pages ends a follow-only wait (the official write
+   *  stays as ACKed); a busy mutation is never closed through this path. */
+  private closeFolderActions(): void {
+    this.retireFolderActions()
+    this.renamePage = undefined
+    this.folderConfirmPage = undefined
+    if (this.focus === 'actions' || this.focus === 'rename' || this.focus === 'confirm') this.focus = 'list'
+    this.host.requestRender()
+  }
+
+  private failFolderPage(message: string): void {
+    if (this.disposed) return
+    const page = this.folderActionsPage
+    if (page === undefined) return
+    page.busy = false
+    page.pending = undefined
+    this.statusMessage = sanitizedPhysicalLine(message)
+    this.closeFolderActions()
+  }
+
+  private closeFolderRename(keepActions: boolean): void {
+    const page = this.folderRenamePage()
+    if (page === undefined) return
+    this.renamePage = undefined
+    this.renameSubmitting = false
+    this.renameInputPainted = false
+    this.renameSavePainted = false
+    if (keepActions && this.folderActionsPage !== undefined) {
+      this.focus = 'actions'
+    } else {
+      this.retireFolderActions()
+      this.folderConfirmPage = undefined
+      this.focus = 'list'
+    }
+    this.host.requestRender()
+  }
+
+  private saveFolderRename(): void {
+    const page = this.folderRenamePage()
+    const rename = this.host.onRenameWorkspace
+    if (page === undefined || rename === undefined || this.renameSubmitting) return
+    if (!this.renameInputPainted || !this.renameSavePainted) return
+    const rawTitle = this.renameInput.getValue()
+    // A blank value is only an operability guard; the Host owns the official
+    // trim/uniqueness decision and its real refusal keeps the edit intact.
+    if (rawTitle.trim() === '') {
+      this.statusMessage = 'Workspace title must contain visible characters'
+      this.host.requestRender()
+      return
+    }
+    if (!this.folderPageCurrent(page) || !this.actionTargetAdmittedFolder(page.workspaceId)) {
+      this.closeFolderRename(false)
+      this.statusMessage = 'Rename unavailable — view changed'
+      return
+    }
+    this.renameSubmitting = true
+    this.statusMessage = undefined
+    this.host.requestRender()
+    const liveSeat = (): boolean => !this.disposed && this.folderRenamePage() === page
+      && this.focus === 'rename' && this.folderPageCurrent(page)
+      && this.actionTargetAdmittedFolder(page.workspaceId)
+    if (!liveSeat()) {
+      this.renameSubmitting = false
+      this.statusMessage = 'Rename unavailable — view changed'
+      this.host.requestRender()
+      return
+    }
+    let pending: Promise<WorkspaceActionOutcome>
+    try {
+      pending = rename(this.folderTargetOf(page), rawTitle, liveSeat)
+    } catch (error) {
+      this.renameSubmitting = false
+      this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+      this.host.requestRender()
+      return
+    }
+    pending.then(outcome => this.settleFolderRename(page, outcome), error => {
+      if (this.disposed) return
+      this.renameSubmitting = false
+      this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+      this.host.requestRender()
+    })
+  }
+
+  private settleFolderRename(page: Extract<SessionRenamePage, { kind: 'folder' }>, outcome: WorkspaceActionOutcome): void {
+    if (this.disposed) return
+    this.renameSubmitting = false
+    if (this.folderRenamePage() !== page) {
+      this.statusMessage = this.folderOutcomeStatus(outcome, 'Rename')
+      this.host.requestRender()
+      return
+    }
+    switch (outcome.kind) {
+      case 'renamed':
+        this.statusMessage = outcome.notice
+        this.closeFolderRename(false)
+        return
+      case 'refused':
+      case 'busy':
+        // A real refusal (e.g. a name conflict) keeps the user's edit intact.
+        this.statusMessage = outcome.notice
+        this.host.requestRender()
+        return
+      case 'stale':
+        this.statusMessage = 'Rename unavailable — view changed'
+        this.closeFolderRename(false)
+        return
+      default:
+        this.statusMessage = outcome.notice
+        this.closeFolderRename(false)
+    }
+  }
+
+  /** Keyboard of the Remove confirmation. The dangerous row is selectable only
+   *  while this frame really painted it; Up/Down toggle, Enter commits. */
+  private handleFolderConfirmInput(data: string): void {
+    const page = this.folderConfirmPage
+    if (page === undefined || page.busy) return
+    if (matchesKey(data, Key.up) || matchesKey(data, Key.down)
+      || matchesKey(data, Key.left) || matchesKey(data, Key.right)
+      || matchesKey(data, Key.tab)) {
+      page.index = page.index === 0 && this.lastPaintedFolderConfirmRemove ? 1 : 0
+      return this.host.requestRender()
+    }
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) this.runFolderConfirmSelection()
+  }
+
+  private closeFolderConfirm(): void {
+    const page = this.folderConfirmPage
+    if (page === undefined) return
+    this.folderConfirmPage = undefined
+    this.focus = this.folderActionsPage === undefined ? 'list' : 'actions'
+    if (this.folderActionsPage !== undefined && this.folderPageStale(this.folderActionsPage)) this.closeFolderActions()
+    this.host.requestRender()
+  }
+
+  private runFolderConfirmSelection(): void {
+    const page = this.folderConfirmPage
+    if (page === undefined || page.busy) return
+    if (page.index === 0) {
+      this.closeFolderConfirm()
+      return
+    }
+    const run = this.host.onRemoveWorkspace
+    if (run === undefined) return
+    // A commit row the current frame did not paint is not a decision target.
+    if (!this.lastPaintedFolderConfirmRemove) return
+    if (!this.folderPageCurrent(page) || !this.actionTargetAdmittedFolder(page.workspaceId)) {
+      this.folderConfirmPage = undefined
+      this.retireFolderActions()
+      this.focus = 'list'
+      this.statusMessage = 'Remove unavailable — view changed'
+      this.host.requestRender()
+      return
+    }
+    page.busy = true
+    this.host.requestRender()
+    const liveSeat = (): boolean => !this.disposed && this.folderConfirmPage === page
+      && this.focus === 'confirm' && this.folderPageCurrent(page)
+      && this.actionTargetAdmittedFolder(page.workspaceId)
+    let pending: Promise<WorkspaceActionOutcome>
+    try {
+      pending = run(this.folderTargetOf(page), liveSeat)
+    } catch (error) {
+      this.failFolderConfirm(safeErrorMessage(error))
+      return
+    }
+    pending.then(outcome => {
+      if (this.disposed) return
+      if (this.folderConfirmPage !== page) {
+        this.statusMessage = this.folderOutcomeStatus(outcome, 'Remove')
+        this.host.requestRender()
+        return
+      }
+      page.busy = false
+      this.folderConfirmPage = undefined
+      this.retireFolderActions()
+      this.focus = 'list'
+      this.statusMessage = this.folderOutcomeStatus(outcome, 'Remove')
+      this.host.requestRender()
+    }, error => this.failFolderConfirm(safeErrorMessage(error)))
+  }
+
+  private failFolderConfirm(message: string): void {
+    if (this.disposed) return
+    const page = this.folderConfirmPage
+    if (page === undefined) return
+    page.busy = false
+    this.folderConfirmPage = undefined
+    this.retireFolderActions()
+    this.focus = 'list'
+    this.statusMessage = sanitizedPhysicalLine(message)
     this.host.requestRender()
   }
 
@@ -3237,7 +3930,11 @@ export class SessionWorkspacePanel implements Component {
           case 'cancel': return this.closeDirectoryChooser()
           case 'activate-row': return this.activateSelectedBrowseRow()
           case 'actions':
-            if (region.id === this.currentBarTargetId()) this.openActions()
+            if (region.id === this.currentBarTargetId()) {
+              const row = this.selectedBrowseRow()
+              if (row?.kind === 'folder' && this.focus === 'list') this.openFolderActions()
+              else this.openActions()
+            }
             return
           case 'unarchive': {
             const selectedSessionId = this.focus === 'search-results'
@@ -3248,13 +3945,24 @@ export class SessionWorkspacePanel implements Component {
           }
           case 'view': return this.openView()
           case 'rename-save':
-            if (this.focus === 'rename') this.saveRename()
+            if (this.focus === 'rename') {
+              if (this.renamePage?.kind === 'folder') this.saveFolderRename()
+              else this.saveRename()
+            }
             return
           case 'rename-cancel':
             if (this.focus === 'rename') this.closeRename(true)
             return
           case 'page-select': {
             if (this.focus === 'actions') {
+              const folderPage = this.folderActionsPage
+              if (folderPage !== undefined) {
+                if (folderPage.busy) return
+                const folderItem = folderPage.selected
+                if (folderItem !== undefined && this.folderActionItems(folderPage).includes(folderItem)
+                  && this.lastPaintedFolderActionItems.includes(folderItem)) this.runFolderActionItem(folderItem)
+                return
+              }
               const page = this.actionsPage
               if (page === undefined || page.busy) return
               const items = this.actionItems(page)
@@ -3270,22 +3978,50 @@ export class SessionWorkspacePanel implements Component {
               }
               return
             }
-            if (this.focus === 'confirm') this.runConfirmSelection()
+            if (this.focus === 'confirm') {
+              if (this.folderConfirmPage !== undefined) this.runFolderConfirmSelection()
+              else this.runConfirmSelection()
+            }
             return
           }
           case 'page-back':
-            if (this.focus === 'actions') this.closeActions()
-            else if (this.focus === 'view') this.closeView()
-            else if (this.focus === 'confirm') this.closeConfirm()
+            if (this.focus === 'actions') {
+              if (this.folderActionsPage !== undefined) this.closeFolderActions()
+              else this.closeActions()
+            } else if (this.focus === 'view') this.closeView()
+            else if (this.focus === 'confirm') {
+              if (this.folderConfirmPage !== undefined) this.closeFolderConfirm()
+              else this.closeConfirm()
+            }
             return
-          case 'confirm-cancel': return this.closeConfirm()
-          case 'confirm-select': return this.runConfirmSelection()
+          case 'confirm-cancel':
+            if (this.folderConfirmPage !== undefined) this.closeFolderConfirm()
+            else this.closeConfirm()
+            return
+          case 'confirm-select':
+            if (this.folderConfirmPage !== undefined) this.runFolderConfirmSelection()
+            else this.runConfirmSelection()
+            return
         }
         return
       }
       case 'page-row': {
         if (region.id === undefined) return
         if (this.focus === 'actions') {
+          const folderPage = this.folderActionsPage
+          if (folderPage !== undefined) {
+            if (folderPage.busy) return
+            const folderItem = (region.id.startsWith('folder:')
+              ? region.id.slice('folder:'.length)
+              : undefined) as FolderActionItem | undefined
+            if (folderItem === undefined || !this.folderActionItems(folderPage).includes(folderItem)
+              || !this.lastPaintedFolderActionItems.includes(folderItem)) return
+            // A row click only selects that verb's identity: the explicit
+            // Select/Enter (or a painted menu shortcut) is the ONE commit route.
+            folderPage.selected = folderItem
+            this.host.requestRender()
+            return
+          }
           const page = this.actionsPage
           if (page === undefined || page.busy) return
           const item = this.actionItems(page).find(candidate => candidate === region.id) as SessionActionItem | undefined
@@ -3303,6 +4039,20 @@ export class SessionWorkspacePanel implements Component {
           return
         }
         if (this.focus === 'confirm') {
+          const folderConfirm = this.folderConfirmPage
+          if (folderConfirm !== undefined) {
+            if (folderConfirm.busy) return
+            if (region.id === 'folder-cancel') {
+              folderConfirm.index = 0
+              this.closeFolderConfirm()
+              return
+            }
+            if (region.id === 'folder-remove' && this.lastPaintedFolderConfirmRemove) {
+              folderConfirm.index = 1
+              this.runFolderConfirmSelection()
+            }
+            return
+          }
           const page = this.confirmPage
           if (page === undefined || page.busy) return
           if (region.id === 'cancel') {
@@ -3386,6 +4136,8 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedTreeIds = []
     this.lastPaintedResultIds = []
     this.lastPaintedActionItems = []
+    this.lastPaintedFolderActionItems = []
+    this.lastPaintedFolderConfirmRemove = false
     this.lastPaintedFilterOptions = []
     this.lastPaintedConfirmCancel = false
     this.lastPaintedConfirmStop = false
@@ -3485,6 +4237,19 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderHeader(width: number): { readonly line: string; readonly regions: readonly HitRegion[] } {
+    if (this.focus === 'actions' && this.folderActionsPage !== undefined) {
+      const identity = ` · ${sanitizedPhysicalLine(this.folderActionsPage.title)}`
+      return { line: fit(`${color.textStrong('Workspace Actions')}${color.textMuted(identity)}`, width), regions: [] }
+    }
+    if (this.focus === 'confirm' && this.folderConfirmPage !== undefined) {
+      const identity = ` · ${sanitizedPhysicalLine(this.folderConfirmPage.title)}`
+      return { line: fit(`${color.textStrong('Remove workspace?')}${color.textMuted(identity)}`, width), regions: [] }
+    }
+    const folderRename = this.folderRenamePage()
+    if (this.focus === 'rename' && folderRename !== undefined) {
+      const identity = ` · ${sanitizedPhysicalLine(folderRename.title)}`
+      return { line: fit(`${color.textStrong('Rename workspace')}${color.textMuted(identity)}`, width), regions: [] }
+    }
     if (this.focus === 'actions' || this.focus === 'confirm') {
       const page = this.focus === 'actions' ? this.actionsPage : this.confirmPage
       // An empty body already withholds the page's own commit rows; the header
@@ -3497,7 +4262,7 @@ export class SessionWorkspacePanel implements Component {
       return { line: fit(`${color.textStrong('View Options')}${color.textMuted(' · Archived sessions')}`, width), regions: [] }
     }
     if (this.focus === 'rename') {
-      const page = this.renamePage
+      const page = this.sessionRenamePage()
       const identity = page === undefined ? '' : ` · ${sanitizedPhysicalLine(shortSessionId(page.sessionId))}`
       return { line: fit(`${color.textStrong('Rename session')}${color.textMuted(identity)}`, width), regions: [] }
     }
@@ -3599,8 +4364,7 @@ export class SessionWorkspacePanel implements Component {
     if (this.focus === 'actions') return this.renderActionsPage(width, budget)
     if (this.focus === 'view') return this.renderViewPage(width, budget)
     if (this.focus === 'confirm') return this.renderConfirmPage(width, budget)
-    if (this.focus === 'rename') return this.renderRenamePage(width, budget)
-    // The inline Host directory editor owns the keyboard and its status/error
+    if (this.focus === 'rename') return this.renderRenamePage(width, budget)    // The inline Host directory editor owns the keyboard and its status/error
     // lines: it keeps the FULL body width instead of being squeezed into the
     // list column. It is a transient editor, not the two-column Browse reading.
     if (this.directoryEntryActive) return this.renderSingleColumn(width, budget)
@@ -4565,6 +5329,8 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderActionsPage(width: number, budget: number): PaneRender {
+    const folder = this.folderActionsPage
+    if (folder !== undefined) return this.renderFolderActionsPage(folder, width, budget)
     const page = this.actionsPage
     if (page === undefined || budget <= 0) return { lines: [], regions: [] }
     const lines: string[] = []
@@ -4630,15 +5396,15 @@ export class SessionWorkspacePanel implements Component {
     const lines: string[] = []
     const regions: HitRegion[] = []
     this.paintRenameInput(width, lines, regions)
-    if (this.renameSubmitting && lines.length < budget) {
-      lines.push(fit(color.textDim('Saving title…'), width))
-    }
+    const busyText = page.kind === 'folder' ? 'Renaming workspace…' : 'Saving title…'
+    const hint = page.kind === 'folder'
+      ? 'Only the title changes; the path, Sessions and current Session stay.'
+      : 'The Host normalizes the accepted title.'
+    if (this.renameSubmitting && lines.length < budget) lines.push(fit(color.textDim(busyText), width))
     if (!this.renameSubmitting && this.statusMessage !== undefined && lines.length < budget) {
       lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
     }
-    if (!this.renameSubmitting && lines.length < budget) {
-      lines.push(fit(color.textMuted('The Host normalizes the accepted title.'), width))
-    }
+    if (!this.renameSubmitting && lines.length < budget) lines.push(fit(color.textMuted(hint), width))
     return { lines: lines.slice(0, budget), regions }
   }
 
@@ -4663,6 +5429,8 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderConfirmPage(width: number, budget: number): PaneRender {
+    const folder = this.folderConfirmPage
+    if (folder !== undefined) return this.renderFolderConfirmPage(folder, width, budget)
     const page = this.confirmPage
     if (page === undefined || budget <= 0) return { lines: [], regions: [] }
     const lines: string[] = []
@@ -4706,6 +5474,82 @@ export class SessionWorkspacePanel implements Component {
       lines.push(this.pageRowLine('Stop & Archive', page.index === 1, width))
       regions.push({ kind: 'page-row', id: 'stop', xStart: 0, xEnd: Math.max(0, width - 1), line: stopIndex })
       this.lastPaintedConfirmStop = true
+    }
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  /** SB-5: the Folder Actions menu in the same lease body. The raw Host order
+   *  line is optional chrome; the action rows are granted first. */
+  private renderFolderActionsPage(page: FolderActionsPage, width: number, budget: number): PaneRender {
+    if (budget <= 0) return { lines: [], regions: [] }
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    const identity = `${page.title} · ${page.path}`
+    if (budget >= 3) lines.push(fit(color.textDim(sanitizedPhysicalLine(identity)), width))
+    if (page.busy) {
+      lines.push(fit(color.textDim(page.pending === 'move-up' ? 'Moving up…'
+        : page.pending === 'move-down' ? 'Moving down…' : 'Working…'), width))
+      return { lines: lines.slice(0, budget), regions }
+    }
+    const order = this.folderOrderLine(page)
+    if (order !== undefined && lines.length < budget) lines.push(fit(color.textMuted(order), width))
+    const items = this.folderActionItems(page)
+    const painted: FolderActionItem[] = []
+    const paintedMoves: typeof this.paintedFolderMoves = {}
+    for (const [index, item] of items.entries()) {
+      if (lines.length >= budget) break
+      lines.push(this.pageRowLine(this.folderActionItemLabel(page, item), item === page.selected, width))
+      regions.push({ kind: 'page-row', id: `folder:${item}`, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
+      painted.push(item)
+      if (item === 'move-up' || item === 'move-down') {
+        const anchor = this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), item === 'move-up' ? 'up' : 'down')
+        if (anchor !== undefined) paintedMoves[item] = { beforeWorkspaceId: anchor.beforeWorkspaceId, crossesWorkspaceId: anchor.crossesWorkspaceId }
+      }
+    }
+    this.lastPaintedFolderActionItems = painted
+    this.paintedFolderMoves = paintedMoves
+    if (this.statusMessage !== undefined && lines.length < budget) {
+      lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
+    }
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  /** SB-5: the Remove-registration confirmation. The exact target and BOTH
+   *  risk lines are the mandatory readable body; the Remove row exists only
+   *  when the whole decision fits, so a short frame never paints a dangerous
+   *  commit it could not explain. */
+  private renderFolderConfirmPage(page: FolderConfirmPage, width: number, budget: number): PaneRender {
+    if (budget <= 0) return { lines: [], regions: [] }
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    if (page.busy) {
+      if (budget >= 2) lines.push(fit(color.textDim(sanitizedPhysicalLine(page.title)), width))
+      lines.push(fit(color.textDim('Removing registration…'), width))
+      return { lines: lines.slice(0, budget), regions }
+    }
+    const identity = `${page.title} · ${page.path}`
+    const riskOne = 'Removes the registration, not files or sessions.'
+    const riskTwo = 'Does not stop running tasks.'
+    const body: Array<{ readonly text: string; readonly strong: boolean }> = [
+      ...wrapTextWithAnsi(sanitizedPhysicalLine(identity), width).map(text => ({ text, strong: true })),
+      ...wrapTextWithAnsi(riskOne, width).map(text => ({ text, strong: false })),
+      ...wrapTextWithAnsi(riskTwo, width).map(text => ({ text, strong: false })),
+    ]
+    const decisionReadable = body.length + 2 <= budget
+    const bodyCount = Math.min(body.length, Math.max(0, budget - 1))
+    for (const line of body.slice(0, bodyCount)) {
+      lines.push(fit(line.strong ? color.text(line.text) : color.textDim(line.text), width))
+    }
+    const cancelIndex = lines.length
+    if (cancelIndex < budget) {
+      lines.push(this.pageRowLine('Cancel', page.index === 0, width))
+      regions.push({ kind: 'page-row', id: 'folder-cancel', xStart: 0, xEnd: Math.max(0, width - 1), line: cancelIndex })
+    }
+    const removeIndex = lines.length
+    if (decisionReadable && removeIndex < budget) {
+      lines.push(this.pageRowLine('Remove', page.index === 1, width))
+      regions.push({ kind: 'page-row', id: 'folder-remove', xStart: 0, xEnd: Math.max(0, width - 1), line: removeIndex })
+      this.lastPaintedFolderConfirmRemove = true
     }
     return { lines: lines.slice(0, budget), regions }
   }
@@ -5215,6 +6059,19 @@ export class SessionWorkspacePanel implements Component {
 
   private actionBarSegments(): SessionBarSegment[] {
     if (this.focus === 'actions' || this.focus === 'view') {
+      const folderPage = this.focus === 'actions' ? this.folderActionsPage : undefined
+      if (folderPage !== undefined) {
+        if (folderPage.busy) {
+          return [{ text: folderPage.pending === 'move-up' ? 'Moving up…'
+            : folderPage.pending === 'move-down' ? 'Moving down…' : 'Working…', priority: 9, short: 'Working' }]
+        }
+        const segments: SessionBarSegment[] = []
+        if (this.lastPaintedFolderActionItems.length > 0) {
+          segments.push({ text: 'Select [Enter]', priority: 7, short: 'Select', action: 'page-select', ink: 'primary' })
+        }
+        segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'page-back', ink: 'secondary' })
+        return segments
+      }
       const page = this.focus === 'actions' ? this.actionsPage : this.viewPage
       if (page === undefined) return []
       const busy = this.focus === 'actions' && this.actionsPage?.busy === true
@@ -5234,7 +6091,11 @@ export class SessionWorkspacePanel implements Component {
     if (this.focus === 'rename') {
       const page = this.renamePage
       if (page === undefined) return []
-      if (this.renameSubmitting) return [{ text: 'Saving title…', priority: 9, short: 'Saving' }]
+      // ONE editor bar for both tags: Save exists only when the input really
+      // painted; only the busy label names the verb.
+      if (this.renameSubmitting) {
+        return [{ text: page.kind === 'folder' ? 'Renaming workspace…' : 'Saving title…', priority: 9, short: 'Saving' }]
+      }
       const segments: SessionBarSegment[] = []
       if (this.renameInputPainted) {
         segments.push({ text: 'Save [Enter]', priority: 7, short: 'Save', action: 'rename-save', ink: 'primary' })
@@ -5243,6 +6104,16 @@ export class SessionWorkspacePanel implements Component {
       return segments
     }
     if (this.focus === 'confirm') {
+      const folderConfirm = this.folderConfirmPage
+      if (folderConfirm !== undefined) {
+        if (folderConfirm.busy) return [{ text: 'Removing registration…', priority: 9, short: 'Working' }]
+        const segments: SessionBarSegment[] = []
+        if (this.lastPaintedFolderConfirmRemove) {
+          segments.push({ text: 'Select [Enter]', priority: 7, short: 'Select', action: 'confirm-select', ink: 'primary' })
+        }
+        segments.push({ text: 'Cancel [Esc]', priority: 9, short: 'Cancel', action: 'confirm-cancel', ink: 'secondary' })
+        return segments
+      }
       const page = this.confirmPage
       if (page === undefined) return []
       if (page.busy) return [{ text: 'Requesting stop and archive…', priority: 9, short: 'Working' }]
@@ -5394,6 +6265,13 @@ export class SessionWorkspacePanel implements Component {
       } else if (selected.kind === 'folder') {
         const enter = this.enterAction(selected)
         segments.push({ text: enter.text, priority: 7, short: enter.short, action: 'activate-row', ink: 'primary', targetId: selected.id })
+        // SB-5: a painted official Folder offers its Actions entry only while
+        // this composition really installed a registration verb.
+        if (this.workspaces.proven && this.workspaces.byId.has(selected.workspaceId)
+          && (this.host.onRenameWorkspace !== undefined || this.host.onMoveWorkspace !== undefined
+            || this.host.onRemoveWorkspace !== undefined)) {
+          segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId: selected.id })
+        }
       } else {
         // New / Add / More: the painted ROOT ROW already runs that explicit
         // action, so the bar keeps only its historical keyboard hint (key-first

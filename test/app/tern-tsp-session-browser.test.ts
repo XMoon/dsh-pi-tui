@@ -251,6 +251,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
     | 'onPinSession' | 'onUnpinSession' | 'onRenameSession' | 'onRenameAdmission'
     | 'onForkSession' | 'archiveCurrentSupported'
+    | 'onRenameWorkspace' | 'onMoveWorkspace' | 'onRemoveWorkspace' | 'workspaceMoveAnchor' | 'workspaceOrderPosition'
   > = {},
   currentSessionId: string | null = 'session-current',
   nextCreateWorkspaceId?: string,
@@ -1895,6 +1896,37 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   await waitUntil('Back returns to Browse', () => picker(pane) !== undefined && details(pane) === undefined)
 })
 
+test('a pane without input+field offers no Folder Rename verb either, while Move and Remove stay', async (t) => {
+  // The registered-Folder Rename opens the SAME native `field`+`input`
+  // editor as the Session Rename: the ONE composition-boundary capability
+  // omission withholds both verbs, and never the editor-free Move/Remove.
+  const folderRenames: string[] = []
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, {
+    kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'picker', 'row', 'overlay', 'text', 'button'],
+    features: ['flow', 'styles', 'scroll'],
+  }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => { folderRenames.push(`${target.workspaceId}:${rawTitle}`); return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' } },
+    onMoveWorkspace: async () => ({ kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }),
+    onRemoveWorkspace: async (target) => ({ kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }),
+    ...folderProbes(['ws-folder-a', 'ws-folder-b', 'ws-folder-c']),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  const labels = items(pane).map((item) => String(item.label))
+  assert.equal(labels.includes('Rename workspace [R]'), false,
+    `a pane without input+field offers no Folder Rename verb: ${JSON.stringify(labels)}`)
+  assert.ok(labels.includes('Move up [U]') && labels.includes('Move down [D]') && labels.includes('Remove workspace [X]'),
+    `the editor-free Folder verbs stay: ${JSON.stringify(labels)}`)
+  assert.equal(layerNodes(pane, BROWSER).some((node) => node.k === 'field' || node.k === 'input'), false,
+    'no unsupported editor node reaches a pane that cannot draw it')
+  assert.deepEqual(folderRenames, [], 'no Folder Rename write is dispatched')
+  assert.equal(m.fatals.length, 0)
+})
+
 test('native Session: a KV re-render and a resize never remount the Reader body', async (t) => {
   // The Reader's scroll target is the body node the frame REALLY drew, addressed by
   // the id the SDK assigned it. The grid keys identify a GROUP within one reading, so
@@ -2322,6 +2354,8 @@ function archiveWorkspaceFacts(pinnedSessionIds: readonly string[] = []): Sessio
 function pinWorkspaceFacts(initialPinned: readonly string[] = []): {
   readonly facts: SessionWorkspaceFactsPort
   publishPinned(pinned: readonly string[]): void
+  /** Publish any later official frame through the SAME seam. */
+  push(frame: WorkspaceFactsFrame): void
   dispose(): void
 } {
   const queue: WorkspaceFactsFrame[] = []
@@ -2379,19 +2413,20 @@ function pinWorkspaceFacts(initialPinned: readonly string[] = []): {
       }
     },
   }
+  const push = (frame: WorkspaceFactsFrame): void => {
+    if (disposed) return
+    const resolve = resolveNext
+    if (resolve !== undefined) {
+      resolveNext = undefined
+      resolve({ done: false, value: frame })
+      return
+    }
+    queue.push(frame)
+  }
   return {
     facts,
-    publishPinned: (pinned) => {
-      if (disposed) return
-      const frame: WorkspaceFactsFrame = { type: 'pinned', pinnedSessionIds: pinned }
-      const resolve = resolveNext
-      if (resolve !== undefined) {
-        resolveNext = undefined
-        resolve({ done: false, value: frame })
-        return
-      }
-      queue.push(frame)
-    },
+    publishPinned: (pinned) => push({ type: 'pinned', pinnedSessionIds: pinned }),
+    push,
     dispose: end,
   }
 }
@@ -2527,12 +2562,14 @@ test('F3/F4 open the same-layer pages only from the root list and are inert else
   pane.key('\x1b')
   await waitUntil('Esc returns from View', () => props(pane).title === 'Sessions')
 
-  // Illegal F3 target: a Folder has no Session row.
+  // SB-5: an official registered Folder owns its own same-layer Actions page
+  // (the Folder verbs plus its secondary); it is never a Session Actions page.
   sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
   await waitUntil('the Folder is selected', () => props(pane).selected === `workspace:${ARCHIVE_WORKSPACE}`)
   pane.key('\x1bOR')
-  await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.equal(props(pane).title, 'Sessions', 'F3 on a Folder dispatches no Actions page')
+  await waitUntil('exact F3 opens the Folder Actions page', () => props(pane).title === 'Folder Actions')
+  pane.key('\x1b')
+  await waitUntil('Esc returns to Browse', () => props(pane).title === 'Sessions')
 
   // Details owns its own keyboard.
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
@@ -3959,5 +3996,525 @@ test('a TSP Fork rejection after its page is retired does not notify the success
   assert.ok(!dock.includes('Fork unavailable'),
     'the old rejection is not misreported as a new stale attempt')
   assert.equal(pane.frameCount(), frames, 'the old Fork rejection does not repaint the successor')
+  assert.equal(m.fatals.length, 0)
+})
+
+// ── SB-5: the native Folder Actions page, Rename, Remove and repeat Move ────
+
+/** The shared owner's raw-order anchor rule, reproduced ONLY as this harness's
+ *  `workspaceMoveAnchor` probe over the case's live order. */
+/** Both raw-order probes of the real owner, derived from ONE order. */
+function folderProbes(order: readonly string[]) {
+  const anchor = folderAnchorProbe(order)
+  return {
+    workspaceMoveAnchor: anchor,
+    workspaceOrderPosition: (target: { readonly workspaceId: string }) => anchor.position(target),
+  }
+}
+
+function folderAnchorProbe(order: readonly string[]) {
+  const probe = (target: { readonly workspaceId: string }, direction: 'up' | 'down') => {
+    const index = order.indexOf(target.workspaceId)
+    if (index < 0) return undefined
+    if (direction === 'up') {
+      if (index === 0) return undefined
+      return { beforeWorkspaceId: order[index - 1]!, crossesWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
+    }
+    if (index === order.length - 1) return undefined
+    return { beforeWorkspaceId: order[index + 2], crossesWorkspaceId: order[index + 1]!, hostPosition: index + 1, hostCount: order.length }
+  }
+  probe.position = (target: { readonly workspaceId: string }) => {
+    const index = order.indexOf(target.workspaceId)
+    return index < 0 ? undefined : { hostPosition: index + 1, hostCount: order.length }
+  }
+  return probe
+}
+
+const confirmRemoveNode = (pane: TspPane): WireNode | undefined => layerNodes(pane, BROWSER)
+  .find((node) => node.k === 'button' && node.id.includes('session-browser-confirm-remove-'))
+const ARCHIVE_FOLDER = 'workspace:ws-archive-test'
+
+async function openFolderActions(pane: TspPane): Promise<void> {
+  sendSelect(pane, ARCHIVE_FOLDER, picker(pane)!.id)
+  await waitUntil('the Archive Folder is selected', () => props(pane).selected === ARCHIVE_FOLDER)
+  // The pane's frames land asynchronously and the read owner may publish one
+  // more frame after the selection (inspector/roster). Acting on a frame whose
+  // footer token is older than the live revision would be refused, so wait for
+  // the stream to settle on two consecutive identical samples.
+  let last = ''
+  let stable = 0
+  await waitUntil('the selection frames have settled', () => {
+    const sample = `${pane.frameCount()}:${String(pickerActionByBase(pane, 'actions', BROWSER)?.id ?? '')}`
+    stable = sample === last && sample !== ':' ? stable + 1 : 0
+    last = sample
+    return stable >= 2
+  }, 5_000)
+  await openActions(pane)
+}
+
+test('a Folder owns a native Actions page: select only highlights, activate never writes, the explicit Select opens the Rename editor', async (t) => {
+  const renames: Array<{ readonly workspaceId: string; readonly title: string }> = []
+  const source = pinWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push({ workspaceId: target.workspaceId, title: rawTitle })
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle.trim(), notice: 'Workspace renamed' }
+    },
+    workspaceMoveAnchor: () => undefined,
+    // A single registration states its real 1 / 1 position with no Move.
+    workspaceOrderPosition: () => ({ hostPosition: 1, hostCount: 1 }),
+  })
+  const { pane } = m
+  await waitUntil('the Archive Folder is listed', () => items(pane).some((item) => item.id === ARCHIVE_FOLDER))
+  await openFolderActions(pane)
+  assert.equal(String(props(pane).title), 'Folder Actions', 'an official Folder owns a Folder Actions page, never a Session one')
+  const labels = items(pane).map((item) => String(item.label))
+  assert.ok(labels.includes('Rename workspace [R]'), `the installed Rename verb is painted: ${JSON.stringify(labels)}`)
+  assert.ok(!labels.includes('Remove workspace [X]') && !labels.includes('Move up [U]'),
+    'a composition without the Remove owner paints no Remove, and an edge Folder paints no Move')
+  // Pointer-style select only highlights; activate is navigation-only.
+  sendSelect(pane, 'action:rename-workspace', picker(pane)!.id)
+  await waitUntil('Rename is highlighted', () => props(pane).selected === 'action:rename-workspace')
+  assert.equal(renameInput(pane), undefined, 'highlighting does not open the editor')
+  sendActivate(pane, 'action:rename-workspace', picker(pane)!.id)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(renameInput(pane), undefined, 'a native row activation never opens a mutation editor')
+  assert.deepEqual(renames, [], 'select/activate wrote nothing')
+  // The explicit native Select opens the same-layer editor with the RAW title.
+  sendPickerAction(pane, 'select', BROWSER)
+  await waitUntil('the Folder Rename editor is painted', () => renameInput(pane) !== undefined)
+  assert.equal(renameValue(pane), 'Pin', 'the raw official title is prefilled')
+  const attached = renameInput(pane)!.p.buttons as Array<{ act: string; text: string }>
+  assert.deepEqual(attached.map((button) => button.text), ['Cancel', 'Save'], 'the field carries its own Cancel/Save buttons')
+  sendRenameEdit(pane, 'Pin'.length, 'Pin'.length, ' Two')
+  await waitUntil('the native edit updates the same raw buffer', () => renameValue(pane) === 'Pin Two')
+  pane.key('\r')
+  await waitUntil('Enter commits through the same Save route', () => renameInput(pane) === undefined)
+  assert.deepEqual(renames, [{ workspaceId: 'ws-archive-test', title: 'Pin Two' }], 'the raw edited value reached the typed Folder target')
+  await waitUntil('a settled Rename returns to Browse', () => renameInput(pane) === undefined && confirmOverlay(pane) === undefined)
+  assert.equal(renames.length, 1, 'settling the Rename wrote exactly once')
+  // The settled Browse is live again: a fresh Folder Actions visit opens and
+  // Back returns without a second write.
+  await openFolderActions(pane)
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => confirmOverlay(pane) === undefined && items(pane).some((item) => item.id === ARCHIVE_FOLDER))
+  assert.equal(renames.length, 1, 'Back wrote nothing')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Folder Remove confirmation defaults to Cancel, shows both risks, and commits only through the explicit Remove button', async (t) => {
+  const removes: Array<{ readonly workspaceId: string; readonly revision: number }> = []
+  const source = pinWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRemoveWorkspace: async (target) => {
+      removes.push({ workspaceId: target.workspaceId, revision: target.viewRevision })
+      return { kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }
+    },
+  })
+  const { pane } = m
+  await waitUntil('the Archive Folder is listed', () => items(pane).some((item) => item.id === ARCHIVE_FOLDER))
+  await openFolderActions(pane)
+  await chooseMenuItem(pane, 'Remove workspace [X]')
+  await waitUntil('the Remove confirmation is painted', () => confirmOverlay(pane) !== undefined)
+  const body = confirmPageText(pane)
+  assert.ok(body.includes('Target: Pin · /srv/pin'), `the exact target is readable in the body:\n${body}`)
+  assert.ok(body.includes('Removes the registration, not files or sessions.') && body.includes('Does not stop running tasks.'),
+    'both risk lines are in the body, never only in a preview')
+  const cancel = confirmCancelNode(pane)
+  const remove = confirmRemoveNode(pane)
+  assert.ok(cancel && remove, 'both native buttons are painted')
+  assert.ok(String(cancel.p.text).includes('[Enter]') && !String(remove.p.text).includes('[Enter]'), 'Cancel carries the initial Enter')
+  pane.event({ ev: 'action', sf: sf(pane), id: cancel.id, act: 'session-browser-confirm-cancel' })
+  await waitUntil('Cancel returns to the Folder Actions page', () => confirmOverlay(pane) === undefined && String(props(pane).title) === 'Folder Actions')
+  assert.deepEqual(removes, [], 'Cancel dispatched nothing')
+  // The explicit Remove button is the ONE commit.
+  await chooseMenuItem(pane, 'Remove workspace [X]')
+  await waitUntil('the Remove confirmation is painted', () => confirmRemoveNode(pane) !== undefined)
+  pane.event({ ev: 'action', sf: sf(pane), id: confirmRemoveNode(pane)!.id, act: 'session-browser-confirm-remove' })
+  await waitUntil('the removal reached the shared owner', () => removes.length === 1)
+  assert.deepEqual(removes, [{ workspaceId: 'ws-archive-test', revision: 1 }], 'the typed Folder id and its painted revision are the target')
+  await waitUntil('the settled Remove returns to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Folder Move keeps the SAME menu and re-derives the legal directions from the real accepted order', async (t) => {
+  const moves: Array<{ readonly workspaceId: string; readonly direction: string; readonly revision: number }> = []
+  let order: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onMoveWorkspace: async (target, direction) => {
+      moves.push({ workspaceId: target.workspaceId, direction, revision: target.viewRevision })
+      const index = order.indexOf(target.workspaceId)
+      const without = order.filter((id) => id !== target.workspaceId)
+      const at = direction === 'up' ? without.indexOf(order[index - 1]!) : without.length
+      order = [...without.slice(0, at), target.workspaceId, ...without.slice(at)]
+      // The official follow REALLY lands as an `order` frame: asynchronous
+      // (after the owner's witness is listening) but BEFORE the ACK settles.
+      const published = [...order]
+      queueMicrotask(() => source.push({ type: 'order', workspaceIds: published }))
+      return { kind: 'moved', workspaceIds: [...order], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(order).position(target),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  assert.ok(String(props(pane).subtitle).includes('Host order: 2 / 3'), `the raw Host order is in the subtitle:\n${String(props(pane).subtitle)}`)
+  const before = items(pane).map((item) => String(item.label))
+  assert.ok(before.includes('Move up [U]') && before.includes('Move down [D]'), `the middle Folder offers both directions: ${JSON.stringify(before)}`)
+  // `activate` on a Move row is highlight-only: nothing is written.
+  sendActivate(pane, 'action:move-up', picker(pane)!.id)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, [], 'a native row activation never moves a Folder')
+  // Back/Close stays legal and writes nothing.
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.deepEqual(moves, [], 'Back wrote nothing')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  assert.deepEqual(moves, [{ workspaceId: 'ws-folder-b', direction: 'up', revision: 1 }])
+  await waitUntil('the SAME menu shows the re-derived order', () =>
+    String(props(pane).title) === 'Folder Actions' && String(props(pane).subtitle).includes('Host order: 1 / 3'))
+  const after = items(pane).map((item) => String(item.label))
+  assert.ok(!after.includes('Move up [U]') && after.includes('Move down [D]'), `the now-first Folder offers only Move down: ${JSON.stringify(after)}`)
+  assert.equal(m.fatals.length, 0)
+})
+
+/** The SB-5 read source: the official baseline of three Folders (the middle
+ *  one holds the roster) instead of the single-Folder baseline. */
+function folderWorkspaceFacts(): ReturnType<typeof pinWorkspaceFacts> {
+  const source = pinWorkspaceFacts()
+  const original = source.facts.followWorkspaces
+  const facts: SessionWorkspaceFactsPort = {
+    ...source.facts,
+    followWorkspaces: (signal) => {
+      const handle = original(signal)
+      return {
+        ...handle,
+        [Symbol.asyncIterator]: async function* () {
+          yield {
+            type: 'baseline' as const,
+            archivedSessionIds: [] as const,
+            pinnedSessionIds: [] as const,
+            items: [
+              { workspaceId: 'ws-folder-a', path: '/srv/a', title: 'Alpha', sessionIds: [] },
+              { workspaceId: 'ws-folder-b', path: '/srv/b', title: 'Beta', sessionIds: ['session-current', 'session-other'] },
+              { workspaceId: 'ws-folder-c', path: '/srv/c', title: 'Gamma', sessionIds: [] },
+            ],
+          }
+          // The source's own baseline is consumed and discarded; later pushed
+          // frames are forwarded through the same official seam.
+          for await (const frame of handle) {
+            if (frame.type === 'baseline') continue
+            yield frame
+          }
+        },
+      }
+    },
+  }
+  return { ...source, facts }
+}
+
+test('a Folder Move whose ACK lands before its follow: a second Move waits, the real order re-derives the SAME page, the next Move works, and Back ends a pending wait', async (t) => {
+  const moves: string[] = []
+  // EACH Move owns its own follow: the second one stays pending until Back.
+  const releases: Array<() => void> = []
+  let abandoned = 0
+  // The Host's real order (written at the ACK) and the order the root has
+  // PUBLISHED so far (the follow) differ until the follow lands: the anchor
+  // probe reads the published view, exactly like the real observation.
+  let order: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  let published: readonly string[] = [...order]
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => ({ kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }),
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      // The official write really lands in the Host order; its root publication
+      // arrives later (ACK before follow).
+      const moved = direction === 'up'
+        ? [order[1]!, order[0]!, order[2]!]
+        : [order[0]!, order[2]!, order[1]!]
+      order = moved
+      const followed = new Promise<'order-observed'>((resolve) => { releases.push(() => resolve('order-observed')) })
+      return {
+        kind: 'moved', workspaceIds: [...moved], settled: false, followed,
+        abandon: () => { abandoned += 1 },
+        notice: 'Workspace moved',
+      }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(order).position(target),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  // Follow-only: the menu stays, is NOT busy, and advertises a working Back.
+  await waitUntil('the follow-only wait keeps the same painted menu and a working Back', () =>
+    String(props(pane).title) === 'Folder Actions' && footerLabels(pane).some((label) => label.startsWith('Back')))
+  assert.ok(!footerLabels(pane).some((label) => label.includes('Moving')), 'no busy label while only the follow is pending')
+  // While the follow is pending the page offers NO next Move (the real order
+  // has not landed): there is no Move row to choose, so a second Move cannot
+  // even be addressed, and nothing is re-dispatched.
+  await waitUntil('no Move row is offered while the follow is pending', () =>
+    !items(pane).some((item) => String(item.id).startsWith('action:move-')))
+  assert.ok(items(pane).some((item) => String(item.id) === 'action:rename-workspace'), 'the editor-free verbs stay reachable')
+  sendPickerAction(pane, 'select', BROWSER)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, ['ws-folder-b:up'], 'the follow-only wait allowed no second dispatch')
+  // The REAL accepted order arrives through the official seam: the SAME page
+  // (same object) re-derives its position and the wait ends.
+  published = [...order]
+  source.push({ type: 'order', workspaceIds: [...order] })
+  releases[0]!()
+  await waitUntil('the arrived follow re-derives the same page from the real order', () =>
+    String(props(pane).title) === 'Folder Actions' && String(props(pane).subtitle).includes('Host order: 1 / 3'))
+  // The next explicit gesture on the re-derived page succeeds (Move down now
+  // crosses ws-folder-a).
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the next Move reached the shared owner', () => moves.length === 2)
+  assert.deepEqual(moves[1], 'ws-folder-b:down', 'the second Move dispatched on the same page after the follow')
+  // The second wait is still pending when the proof is LOST: the automatic
+  // retirement (normalize) must end that wait together with its page, so the
+  // owner's observer is released and the recovered Browser starts clean.
+  source.push({ type: 'invalidated', reason: 'reconnecting' })
+  await waitUntil('the lost proof retires the Folder page to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.equal(abandoned, 1, 'the automatic retirement released the pending follow-only wait')
+  // The root recovers with the REAL order; the SAME Browser opens a fresh
+  // Actions page and its explicit Move is legitimate (no stale pending wait).
+  published = [...order]
+  // (The Folder facts source forwards every non-baseline frame; a complete
+  // `replace` carries the recovered membership the same way.)
+  source.push({ type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [
+    { workspaceId: 'ws-folder-b', path: '/srv/b', title: 'Beta', sessionIds: [] },
+    { workspaceId: 'ws-folder-a', path: '/srv/a', title: 'Alpha', sessionIds: [] },
+    { workspaceId: 'ws-folder-c', path: '/srv/c', title: 'Gamma', sessionIds: [] },
+  ] })
+  await waitUntil('the recovered Browse lists the Folders again', () =>
+    items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the Folder is selected again', () => props(pane).selected === 'workspace:ws-folder-b')
+  // A settled frame is required so the footer's Actions entry addresses the
+  // page the user really sees (the revision-tokened footer contract).
+  let last = -1
+  let stable = 0
+  await waitUntil('the recovered frames settle', () => { stable = pane.frameCount() === last ? stable + 1 : 0; last = pane.frameCount(); return stable >= 2 })
+  await openActions(pane)
+  await waitUntil('the fresh page states the real recovered position', () =>
+    String(props(pane).title) === 'Folder Actions' && String(props(pane).subtitle).includes('Host order: 1 / 3'))
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the Move on the FRESH page reached the shared owner', () => moves.length === 3)
+  assert.deepEqual(moves[2], 'ws-folder-b:down', 'the fresh page is not blocked by the retired page\'s wait')
+  // Back is legal during this follow-only wait and ends it without touching the
+  // ACKed write; the late follow never revives the retired page.
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.equal(abandoned, 2, 'leaving the fresh page ended exactly its own pending wait')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an external accepted order re-projects the open Folder Actions page: the real position, the legal verbs and the fresh gesture\'s decision', async (t) => {
+  const moves: string[] = []
+  // The Host order and the order the root PUBLISHED differ until a frame lands.
+  let order: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  let published: readonly string[] = [...order]
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onMoveWorkspace: async (target, direction) => {
+      const before = target.expectedAnchor?.beforeWorkspaceId ?? 'end'
+      const crosses = target.expectedAnchor?.crossesWorkspaceId ?? '?'
+      moves.push(`${target.workspaceId}:${direction}:before=${before}:crosses=${crosses}`)
+      // The real owner admission: the painted relation must still hold.
+      const now = folderAnchorProbe(published)(target, direction)
+      if (now === undefined || now.beforeWorkspaceId !== before || now.crossesWorkspaceId !== crosses) return { kind: 'stale' }
+      return { kind: 'moved', workspaceIds: [...published], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(published)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(published).position(target),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await waitUntil('the page states the real second position with both directions', () =>
+    String(props(pane).subtitle).includes('Host order: 2 / 3')
+    && items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  // An EXTERNAL accepted order puts B first: the SAME open page is re-projected
+  // from that order — the real position, the verb that is still legal, and the
+  // decision a fresh gesture commits (never the ones cached at open).
+  const noticesBefore = (sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length
+  published = ['ws-folder-b', 'ws-folder-a', 'ws-folder-c']
+  source.push({ type: 'order', workspaceIds: [...published] })
+  await waitUntil('the open page re-projects to the real first position', () =>
+    String(props(pane).subtitle).includes('Host order: 1 / 3')
+    && !items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  assert.equal((sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length, noticesBefore,
+    'an external accepted order with NO local write repaints the page and states no success')
+  // The fresh gesture carries the re-projected decision (crossing Alpha).
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the fresh gesture reached the shared owner', () => moves.length === 1)
+  // [B, A, C]: Move down crosses A and inserts before C (the Folder after A).
+  assert.deepEqual(moves, ['ws-folder-b:down:before=ws-folder-c:crosses=ws-folder-a'],
+    'the gesture on the re-projected page committed the re-projected decision')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Folder Actions page states success only for its OWN Move outcome: the ACK states once, no next Move is offered until the follow lands, and the follow only re-projects', async (t) => {
+  // Every notification is observed through the shared Dock the user actually sees.
+  const dockNotices = (pane: TspPane): number => (sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length
+  const moves: string[] = []
+  const renames: string[] = []
+  let releaseFollow!: () => void
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    // The editor-free verbs of a real composition: with the Move verbs withdrawn
+    // for the wait, these are what the user can still see and navigate.
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push(`${target.workspaceId}:${rawTitle}`)
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
+    },
+    onRemoveWorkspace: async (target) => ({ kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }),
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
+      // The official write lands in the Host, but the ACK comes BEFORE the root
+      // publishes the new order (the follow is still pending).
+      return { kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: false, followed, notice: 'Workspace moved' }
+    },
+    ...folderProbes(['ws-folder-a', 'ws-folder-b', 'ws-folder-c']),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await waitUntil('the page offers both directions before any write', () =>
+    items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  const baseline = dockNotices(pane)
+  assert.equal(baseline, 0, 'nothing has stated success before any local write')
+  // The ONE local Move: its ACK states success exactly once and, while its
+  // follow is still pending, the page offers NO next Move.
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  await waitUntil('the ACK stated the outcome once', () => dockNotices(pane) === baseline + 1)
+  await waitUntil('no next Move is offered while the follow is pending', () =>
+    !items(pane).some((item) => item.label === 'Move up [U]') && !items(pane).some((item) => item.label === 'Move down [D]'))
+  // The frame, the highlight and the arrows are ONE projection: the wait shows
+  // exactly the editor-free verbs, and Down walks to the verb that is really
+  // painted next — never to a Move this wait withdrew.
+  assert.deepEqual(items(pane).map((item) => item.id), ['action:rename-workspace', 'action:remove-workspace'],
+    'the painted projection is exactly the verbs still on offer')
+  sendSelect(pane, 'action:rename-workspace', picker(pane)!.id)
+  await waitUntil('the painted Rename verb is highlighted', () => props(pane).selected === 'action:rename-workspace')
+  pane.key('\u001b[B')
+  await waitUntil('Down selects the NEXT PAINTED verb, not a withdrawn Move', () => props(pane).selected === 'action:remove-workspace')
+  pane.key('\u001b[A')
+  await waitUntil('Up returns to the painted Rename verb', () => props(pane).selected === 'action:rename-workspace')
+  // The explicit Select commits that same identity: the Rename editor opens and
+  // writes nothing until its Save.
+  sendPickerAction(pane, 'select', BROWSER)
+  await waitUntil('Select opens the editor of the verb it named', () => renameInput(pane) !== undefined)
+  assert.deepEqual(renames, [], 'opening the editor wrote nothing')
+  pane.key('\u001b')
+  await waitUntil('Esc cancels back to the same Folder page', () => renameInput(pane) === undefined && String(props(pane).title) === 'Folder Actions')
+  assert.deepEqual(renames, [], 'cancelling wrote nothing')
+  // A second Move during the wait has no row to address: the Move shortcut is
+  // inert (it names a verb the projection withdrew).
+  pane.key('u')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, ['ws-folder-b:up'], 'no second Move was dispatched while the follow was pending')
+  assert.equal(renameInput(pane), undefined, 'the inert Move shortcut did not divert into another verb')
+  // The REAL follow lands: the page re-projects and offers the legal verbs
+  // again — and states nothing more (the ACK already did).
+  releaseFollow()
+  await waitUntil('the arrived follow re-projects the page with its legal verbs', () =>
+    items(pane).some((item) => item.label === 'Move up [U]') && items(pane).some((item) => item.label === 'Move down [D]'))
+  assert.equal(dockNotices(pane), baseline + 1, 'the follow only updated the projection: it did not state success again')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a natively selected Move whose verb the next frame no longer offers commits nothing — the highlight is never remapped onto the verb that took its row', async (t) => {
+  const moves: string[] = []
+  let published: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  const source = folderWorkspaceFacts()
+  const renames: string[] = []
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => { renames.push(`${target.workspaceId}:${rawTitle}`); return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' } },
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      return { kind: 'moved', workspaceIds: [...published], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(published)(target, direction),
+    workspaceOrderPosition: (target) => folderAnchorProbe(published).position(target),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  // The user natively selects Move UP: the highlight is that verb.
+  sendSelect(pane, 'action:move-up', picker(pane)!.id)
+  await waitUntil('Move up is the natively highlighted row', () => props(pane).selected === 'action:move-up')
+  // An EXTERNAL accepted order puts B first: the SAME page re-projects — Move
+  // up is gone and Move down now sits at Move up's old row.
+  published = ['ws-folder-b', 'ws-folder-a', 'ws-folder-c']
+  source.push({ type: 'order', workspaceIds: [...published] })
+  await waitUntil('the page re-projects with Move up gone', () =>
+    String(props(pane).subtitle).includes('Host order: 1 / 3') && !items(pane).some((item) => item.id === 'action:move-up'))
+  assert.notEqual(props(pane).selected, 'action:move-down', 'the withdrawn selection is NOT remapped onto Move down')
+  // BOTH commit routes — the list's own Enter and the footer Select — commit the
+  // SELECTED verb, which was withdrawn: nothing is dispatched (never the
+  // opposite move that took the row, and never the first row either).
+  pane.key('\r')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, [], 'the list Enter committed nothing for a withdrawn selection')
+  sendPickerAction(pane, 'select', BROWSER)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, [], 'the footer Select committed nothing for a withdrawn selection')
+  assert.equal(renames.length, 0, 'the first row (rename) was not committed in its place')
+  // The arrows re-enter the list from "nowhere": Down selects the first verb.
+  pane.key('\u001b[B')
+  await waitUntil('Down re-enters the list at its first verb', () => props(pane).selected === 'action:rename-workspace')
+  // A fresh explicit gesture on the re-projected page is legitimate.
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the fresh gesture reached the shared owner', () => moves.length === 1)
+  assert.deepEqual(moves, ['ws-folder-b:down'], 'the fresh gesture commits the verb it names')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('an action token from a retired Folder page visit is inert', async (t) => {
+  const renames: string[] = []
+  const source = pinWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push(`${target.workspaceId}:${rawTitle}`)
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
+    },
+    workspaceMoveAnchor: () => undefined,
+    // A single registration states its real 1 / 1 position with no Move.
+    workspaceOrderPosition: () => ({ hostPosition: 1, hostCount: 1 }),
+  })
+  const { pane } = m
+  await waitUntil('the Archive Folder is listed', () => items(pane).some((item) => item.id === ARCHIVE_FOLDER))
+  await openFolderActions(pane)
+  const staleSelect = String(footerActions(pane).find((action) => String(action.id).startsWith('select'))?.id)
+  assert.match(staleSelect, /^select#\d+$/u)
+  sendPickerAction(pane, 'back', BROWSER)
+  await waitUntil('Back returns to Browse', () => String(props(pane).title) === 'Sessions')
+  await openActions(pane)
+  const frames = pane.frameCount()
+  pane.event({ ev: 'action', sf: sf(pane), id: picker(pane)!.id, act: staleSelect })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(pane.frameCount(), frames, 'an action token from the retired visit repaints nothing')
+  assert.deepEqual(renames, [], 'and dispatches nothing')
   assert.equal(m.fatals.length, 0)
 })

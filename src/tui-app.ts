@@ -2243,6 +2243,12 @@ export interface SessionWorkspaceOpenOptions {
   readonly onForkSession?: SessionWorkspacePanelHost['onForkSession']
   /** SB-3: copy the complete canonical Session id through the shared policy. */
   readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
+  /** SB-5: the registered-Folder verbs behind the same-lease Folder Actions. */
+  readonly onRenameWorkspace?: SessionWorkspacePanelHost['onRenameWorkspace']
+  readonly onMoveWorkspace?: SessionWorkspacePanelHost['onMoveWorkspace']
+  readonly onRemoveWorkspace?: SessionWorkspacePanelHost['onRemoveWorkspace']
+  readonly workspaceMoveAnchor?: SessionWorkspacePanelHost['workspaceMoveAnchor']
+  readonly workspaceOrderPosition?: SessionWorkspacePanelHost['workspaceOrderPosition']
   /** SB-3: apply the ONE Client-local archive filter (F4 View page). */
   readonly onSetArchiveFilter?: SessionWorkspacePanelHost['onSetArchiveFilter']
   /** The physical lease's ONE close notification (user Esc, blocking-owner
@@ -29580,6 +29586,35 @@ export class TuiApp {
           return options.onCopySessionId!(sessionId)
         },
       }),
+      ...(options.onRenameWorkspace === undefined ? {} : {
+        onRenameWorkspace: (target, rawTitle, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onRenameWorkspace!(target, rawTitle, live)
+        },
+      }),
+      ...(options.onMoveWorkspace === undefined ? {} : {
+        onMoveWorkspace: (target, direction, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onMoveWorkspace!(target, direction, live)
+        },
+      }),
+      ...(options.onRemoveWorkspace === undefined ? {} : {
+        onRemoveWorkspace: (target, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onRemoveWorkspace!(target, live)
+        },
+      }),
+      ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
+      ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
       ...(options.onSetArchiveFilter === undefined ? {} : {
         onSetArchiveFilter: (filter) => {
           if (this.disposed || this.workspaceLease !== record) return

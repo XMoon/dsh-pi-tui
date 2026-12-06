@@ -14,6 +14,7 @@ import test from 'node:test'
 import {
   DirectSessionArchiveMutation,
   type DirectWorkspaceArchiveRegistryLike,
+  type DirectWorkspaceControllerLike,
 } from '../../src/runtime/direct/session-archive-mutation-direct.ts'
 import { detachArchiveActivity } from '../../src/runtime/session-archive-mutation-port.ts'
 import {
@@ -144,6 +145,11 @@ function remoteNamespace(
         calls.push(`unpin:${request.sessionId}`)
         return await settlePin()
       },
+      // The registered-Workspace verbs have their own scripted namespace in
+      // the SB-5 cases below; the archive/pin cases never reach them.
+      rename: async () => ({ ok: false, error: { code: 'workspace/not-found', message: 'not scripted' } }),
+      delete: async () => ({ ok: false, error: { code: 'workspace/not-found', message: 'not scripted' } }),
+      insertBefore: async () => ({ ok: false, error: { code: 'workspace/not-found', message: 'not scripted' } }),
     },
   }
 }
@@ -303,4 +309,150 @@ test('Remote: a same-generation pin ACK, an archived rejection and an old-genera
   const absent = await new RemoteSessionArchiveMutation(missing.namespace, generation.source).unpin(sessionId)
   assert.equal(absent.kind, 'refused')
   assert.deepEqual(missing.calls, [], 'no pin call is dispatched without a current generation')
+})
+
+// ── SB-5: registered-Workspace rename / remove / move ─────────────────────
+
+const workspaceId = 'workspace-sb-5'
+
+/** The official Controller subset, scripted for the three Folder verbs. */
+function directController(overrides: Partial<DirectWorkspaceControllerLike> = {}): {
+  readonly controller: DirectWorkspaceControllerLike
+  readonly calls: string[]
+} {
+  const calls: string[] = []
+  const controller: DirectWorkspaceControllerLike = {
+    rename: async (request) => {
+      calls.push(`rename:${request.workspaceId}:${request.title}`)
+      return { workspace: { workspaceId: request.workspaceId, title: request.title.trim() } }
+    },
+    delete: async (request) => {
+      calls.push(`delete:${request.workspaceId}`)
+      return { deleted: true }
+    },
+    insertBefore: async (request) => {
+      calls.push(`move:${request.workspaceId}:${request.beforeWorkspaceId ?? 'append'}`)
+      return { workspaceIds: ['ws-b', request.workspaceId] }
+    },
+    ...overrides,
+  }
+  return { controller, calls }
+}
+
+function directWorkspaceContext(controller: DirectWorkspaceControllerLike | undefined): { get(name: string): unknown } {
+  return { get: name => (name === 'workspaceController' ? controller : undefined) }
+}
+
+/** The official `RemoteError` marker the Controller throws across realms. */
+function remoteError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { isDSHRemoteError: true as const, code, details: {} })
+}
+
+test('Direct: rename, remove and move call the ONE official Controller with the exact request shape', async () => {
+  const { controller, calls } = directController()
+  const port = new DirectSessionArchiveMutation(directWorkspaceContext(controller))
+  assert.deepEqual(await port.renameWorkspace(workspaceId, '  Renamed  '), {
+    kind: 'renamed', workspaceId, title: 'Renamed',
+  }, 'the official projection is detached; the Host trim is the returned title')
+  assert.deepEqual(await port.removeWorkspace(workspaceId), { kind: 'removed', workspaceId })
+  assert.deepEqual(await port.moveWorkspace(workspaceId), { kind: 'moved', workspaceIds: ['ws-b', workspaceId] })
+  assert.deepEqual(await port.moveWorkspace(workspaceId, 'ws-anchor'), { kind: 'moved', workspaceIds: ['ws-b', workspaceId] })
+  assert.deepEqual(calls, [
+    `rename:${workspaceId}:  Renamed  `,
+    `delete:${workspaceId}`,
+    `move:${workspaceId}:append`,
+    `move:${workspaceId}:ws-anchor`,
+  ], 'one caller gesture is one Controller call; the adapter never retries')
+})
+
+test('Direct: the Controller typed request refusals are proved; any other failure is indeterminate', async () => {
+  const conflict = directController({ rename: async () => { throw remoteError('workspace/name-conflict', 'name in use') } })
+  assert.deepEqual(await new DirectSessionArchiveMutation(directWorkspaceContext(conflict.controller)).renameWorkspace(workspaceId, 'dup'), {
+    kind: 'refused', code: 'workspace/name-conflict', message: 'name in use',
+  })
+  const blank = directController({ rename: async () => { throw remoteError('gateway/bad-request', 'non-blank title') } })
+  assert.equal((await new DirectSessionArchiveMutation(directWorkspaceContext(blank.controller)).renameWorkspace(workspaceId, ' ')).kind, 'refused')
+  const gone = directController({ delete: async () => { throw remoteError('workspace/not-found', 'gone') } })
+  assert.deepEqual(await new DirectSessionArchiveMutation(directWorkspaceContext(gone.controller)).removeWorkspace(workspaceId), {
+    kind: 'refused', code: 'workspace/not-found', message: 'gone',
+  })
+  // A storage fault after the Controller enqueued the write is not a refusal.
+  const faulted = directController({ delete: async () => { throw new Error('disk write failed') } })
+  assert.equal((await new DirectSessionArchiveMutation(directWorkspaceContext(faulted.controller)).removeWorkspace(workspaceId)).kind, 'indeterminate')
+  const missing = new DirectSessionArchiveMutation(directWorkspaceContext(undefined))
+  assert.equal((await missing.renameWorkspace(workspaceId, 'x')).kind, 'refused', 'no mounted Controller means no write')
+  assert.equal((await missing.removeWorkspace(workspaceId)).kind, 'refused')
+  assert.equal((await missing.moveWorkspace(workspaceId)).kind, 'refused')
+})
+
+function remoteWorkspaceNamespace(
+  reply: {
+    rename?: () => Promise<RemoteReadResult<{ readonly workspace: { readonly workspaceId: string; readonly title: string } }>>
+    delete?: () => Promise<RemoteReadResult<{ readonly deleted: true }>>
+    insertBefore?: () => Promise<RemoteReadResult<{ readonly workspaceIds: readonly string[] }>>
+  },
+): { readonly namespace: RemoteWorkspaceArchiveNamespaceLike; readonly calls: string[] } {
+  const calls: string[] = []
+  const archive = remoteNamespace(async () => ({ ok: true, value: { archivedSessionIds: [] } }))
+  return {
+    calls,
+    namespace: {
+      ...archive.namespace,
+      rename: async (request) => {
+        calls.push(`rename:${request.workspaceId}:${request.title}`)
+        return await (reply.rename ?? (async () => ({ ok: true as const, value: { workspace: { workspaceId: request.workspaceId, title: request.title } } })))()
+      },
+      delete: async (request) => {
+        calls.push(`delete:${request.workspaceId}`)
+        return await (reply.delete ?? (async () => ({ ok: true as const, value: { deleted: true as const } })))()
+      },
+      insertBefore: async (request) => {
+        calls.push(`move:${request.workspaceId}:${request.beforeWorkspaceId ?? 'append'}`)
+        return await (reply.insertBefore ?? (async () => ({ ok: true as const, value: { workspaceIds: ['ws-b', request.workspaceId] as readonly string[] } })))()
+      },
+    },
+  }
+}
+
+test('Remote: rename, remove and move go through the generated workspace namespace and keep the official refusals', async () => {
+  const generation = remoteGeneration()
+  const { namespace, calls } = remoteWorkspaceNamespace({})
+  const port = new RemoteSessionArchiveMutation(namespace, generation.source)
+  assert.deepEqual(await port.renameWorkspace(workspaceId, 'Renamed'), { kind: 'renamed', workspaceId, title: 'Renamed' })
+  assert.deepEqual(await port.removeWorkspace(workspaceId), { kind: 'removed', workspaceId })
+  assert.deepEqual(await port.moveWorkspace(workspaceId, 'ws-anchor'), { kind: 'moved', workspaceIds: ['ws-b', workspaceId] })
+  assert.deepEqual(calls, [`rename:${workspaceId}:Renamed`, `delete:${workspaceId}`, `move:${workspaceId}:ws-anchor`])
+
+  const refused = remoteWorkspaceNamespace({
+    rename: async () => ({ ok: false, error: { code: 'workspace/name-conflict', message: 'dup' } }),
+    delete: async () => ({ ok: false, error: { code: 'workspace/not-found', message: 'gone' } }),
+    insertBefore: async () => ({ ok: false, error: { code: 'gateway/internal', message: 'boom' } }),
+  })
+  const refusedPort = new RemoteSessionArchiveMutation(refused.namespace, generation.source)
+  assert.deepEqual(await refusedPort.renameWorkspace(workspaceId, 'dup'), { kind: 'refused', code: 'workspace/name-conflict', message: 'dup' })
+  assert.deepEqual(await refusedPort.removeWorkspace(workspaceId), { kind: 'refused', code: 'workspace/not-found', message: 'gone' })
+  assert.equal((await refusedPort.moveWorkspace(workspaceId)).kind, 'indeterminate', 'an unknown official fault is never a refusal')
+})
+
+test('Remote: a lost ACK or a replaced generation is indeterminate and never replayed', async () => {
+  const generation = remoteGeneration()
+  const lost = remoteWorkspaceNamespace({ delete: async () => { throw new Error('carrier closed') } })
+  const lostPort = new RemoteSessionArchiveMutation(lost.namespace, generation.source)
+  assert.equal((await lostPort.removeWorkspace(workspaceId)).kind, 'indeterminate')
+  assert.deepEqual(lost.calls, [`delete:${workspaceId}`], 'the adapter does not retry a dispatched call')
+
+  const raced = remoteWorkspaceNamespace({
+    rename: async () => {
+      generation.generation = { id: 'gen-2' }
+      return { ok: true, value: { workspace: { workspaceId, title: 'late' } } }
+    },
+  })
+  const racedOutcome = await new RemoteSessionArchiveMutation(raced.namespace, generation.source).renameWorkspace(workspaceId, 'late')
+  assert.equal(racedOutcome.kind, 'indeterminate', 'an old-carrier success is never this scope success')
+
+  generation.generation = undefined
+  const missing = remoteWorkspaceNamespace({})
+  const unavailable = await new RemoteSessionArchiveMutation(missing.namespace, generation.source).moveWorkspace(workspaceId)
+  assert.equal(unavailable.kind, 'refused')
+  assert.deepEqual(missing.calls, [], 'no call is dispatched without a current generation')
 })
