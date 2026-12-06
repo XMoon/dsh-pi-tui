@@ -1,6 +1,6 @@
 /**
  * P4-C §4.2: an installed LaunchAgent started through the PUBLIC daemon entry,
- * its real log sources, restart/stop and an ACTIVE uninstall (Process + real
+ * its real log sources, stop and an ACTIVE uninstall (Process + real
  * Platform + the necessary public surface).
  *
  * One single-candidate Process Scene reserves and installs ONE run-owned
