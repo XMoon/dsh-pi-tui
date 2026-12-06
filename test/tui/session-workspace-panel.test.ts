@@ -9610,7 +9610,7 @@ test('the eight-row View Options page windows all options on a short frame, keep
 })
 
 test('the Sessionless chooser forces Workspace grouping and never rewrites the saved Tree mode', async () => {
-  const h = harness({ columns: 100, rows: 24, initialDirectoryChooser: true })
+  const h = harness({ columns: 100, rows: 24, initialDirectoryChooser: true, onSetViewOption: () => {} })
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
     groupMode: 'tree',
@@ -9633,6 +9633,8 @@ test('the Sessionless chooser forces Workspace grouping and never rewrites the s
   const frame = panelFrame(h)
   const view = frame.join('\n')
   assert.ok(view.includes('Choose workspace'), `the chooser keeps its own identity:\n${view}`)
+  assert.ok(!view.includes('View [F4]'),
+    `the chooser paints no inert View entry even when a view owner exists:\n${view}`)
   assert.ok(!view.includes(' · Tree'),
     `the chooser never claims the saved Browse grouping:\n${view}`)
   const disclosureColumn = (line: string): number => line.search(/[▾▸]/u)

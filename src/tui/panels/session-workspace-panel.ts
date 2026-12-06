@@ -4356,7 +4356,10 @@ export class SessionWorkspacePanel implements Component {
     }
     // The header owns the View entry point and Search; both are real painted
     // targets only while this frame's root list owns the input.
-    const showView = this.host.onSetViewOption !== undefined
+    // The Sessionless chooser refuses the View page, so it must not paint its
+    // hint either: a painted entry that the same frame's route rejects is an
+    // inert affordance. The TSP chooser suppresses the same entry.
+    const showView = this.host.onSetViewOption !== undefined && !this.chooserMode()
       && (this.focus === 'list' || this.focus === 'search-results')
     const viewText = `View [${SESSION_WORKSPACE_CHORDS.view.label}]`
     const trailingText = showView ? `${viewText} · / Search` : '/ Search'
