@@ -675,19 +675,6 @@ function folderMoveOffered(panel: SessionBrowserPanel, target: SessionMenuTarget
     && panel.request.workspaceMoveAnchor?.({ workspaceId: target.folderWorkspaceId, viewRevision: target.viewRevision }, direction) !== undefined
 }
 
-function sameDecisions(a: ActionsPage['moveDecisions'], b: ActionsPage['moveDecisions']): boolean {
-  return (['up', 'down'] as const).every((direction) => {
-    const left = a[direction]
-    const right = b[direction]
-    return left === right || (left !== undefined && right !== undefined
-      && left.beforeWorkspaceId === right.beforeWorkspaceId && left.crossesWorkspaceId === right.crossesWorkspaceId)
-  })
-}
-
-function sameItems(a: readonly ActionMenuItem[], b: readonly ActionMenuItem[]): boolean {
-  return a.length === b.length && a.every((item, index) => item === b[index])
-}
-
 /** The painted Move decisions of one Folder page: read from the SAME accepted
  *  order the items were derived from, at the moment the page is derived. */
 function captureMoveDecisions(
@@ -2790,14 +2777,12 @@ export class TspSessionBrowser {
   private reprojectOpenFolderMenu(panel: SessionBrowserPanel): void {
     const open = panel.actionsPage
     if (panel.page !== 'actions' || open === undefined || open.busy) return
-    const items = open.items
-    const decisions = open.moveDecisions
     if (!this.projectFolderMenu(panel, open)) {
       if (open.follow !== undefined) { open.follow.abandon(); open.follow = undefined }
       this.finishMenuPage(panel, 'Workspace unavailable')
       return
     }
-    if (!sameItems(open.items, items) || !sameDecisions(open.moveDecisions, decisions)) this.change(panel)
+    this.change(panel)
   }
 
   /** The settlement cut's re-projection: the page's own Move outcome (or its
