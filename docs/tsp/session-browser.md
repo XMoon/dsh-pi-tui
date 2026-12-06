@@ -48,6 +48,15 @@ production default; TSP keeps the experimental opt-in described in
   are not Workspace identity or business targets. Folder item `open` reflects
   the per-open expansion state; a collapsed Folder contributes no child or
   Show more item at all, so a manual collapse also hides confirmed active rows.
+  The SAME shared projection applies the Client-local Group: Workspace (default)
+  keeps one Folder per registered Workspace, Tree nests a registered Workspace
+  under its nearest registered ancestor by Host path spelling/segment boundary
+  (`PickerItem.depth` is the actual level and an unregistered intermediate path
+  creates nothing), and Flat lists the eligible corpus once with `depth: 0` and
+  no Folder. The Client-local Sort is Activity (default) or Updated; the proven
+  pin MRU leads both, and Updated orders the remaining rows by official
+  updatedAt only. Both are in-memory for the Client root, never persisted or
+  sent to the Host.
 - The current Workspace starts expanded with eight ordinary rows; a
   non-current Workspace with confirmed Needs/Working/Completed unread starts expanded with those
   active rows and no ordinary history; an inactive non-current Workspace starts
@@ -57,9 +66,14 @@ production default; TSP keeps the experimental opt-in described in
   shared projection (see [surface-session.md](../architecture/surface-session.md))
   owns the exact order, watermark and quota rule. Explicit expansion of a
   non-current Workspace starts at five ordinary rows, and `Show more` adds five
-  more until exhausted. A sessionless, Host-confirmed next-create Workspace is
-  ordered first, labelled `Next`, and receives the same eight-row watermark
-  without ever becoming `Current`.
+  more until exhausted. Tree promotion and default expansion follow the REAL
+  ancestor chain: the Current/Next branch leads its own sibling list and opens
+  so its active/current/pinned descendant is visible, while an ancestor opened
+  only for that descendant spends none of its OWN ordinary history quota. A
+  sessionless, Host-confirmed next-create Workspace is ordered first, labelled
+  `Next`, and receives the same eight-row watermark without ever becoming
+  `Current`. The sessionless chooser always presents Workspace grouping and
+  never writes the saved Group.
 - A missing or failed Workspace baseline keeps the eligible listed roster usable
   as a flat fallback and states the single unavailable membership annotation; the
   same panel restores membership from the next fresh official baseline after a
@@ -335,11 +349,17 @@ production default; TSP keeps the experimental opt-in described in
   neither `input` nor `field` while the editor-free Move/Remove stay. The
   target, anchor and next-create revocation semantics are owned by
   [surface-session.md](../architecture/surface-session.md).
-- The same-layer View page applies Archived sessions Hide/Show/Only immediately
-  through the Client-root view owner and returns to the SAME Browse query,
-  selection and expansion. A non-default filter is named in the subtitle; a
-  proven-ready Only empty result states `No archived sessions`, while an unknown
-  or failed archive view never claims an empty archived set. `F3`/`F4` are exact
+- The same-layer View Options page paints eight typed rows in fixed order:
+  Group (Workspace/Tree/Flat), Sort (Activity/Updated) and Archived sessions
+  (Hide/Show/Only). Each group carries its ONE current value and the page keeps
+  one `selected` cursor; `select` only highlights, while the existing Activate
+  or explicit `Select`/Enter applies exactly the addressed field and returns to
+  the SAME Browse query, selection and expansion. There is no Save/Apply step
+  and no Host write. A non-default Group/Sort/Archive value is carried in the
+  existing subtitle (the client owns its layout); Search does not imply a Browse
+  grouping or order. A proven-ready Only
+  empty result states `No archived sessions`, while an unknown or failed archive
+  view never claims an empty archived set. `F3`/`F4` are exact
   unmodified local chords derived from `SESSION_WORKSPACE_CHORDS`; they are inert
   in the Details Reader, the directory path editor, a suspended modal and the
   page seats.

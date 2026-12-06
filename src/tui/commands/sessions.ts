@@ -413,9 +413,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           }),
         }),
         onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
-        ...(runner.sessionBrowserView === undefined ? {} : {
-          onSetArchiveFilter: (filter) => runner.sessionBrowserView!.setFilter(filter),
-        }),
+        ...(request.onSetViewOption === undefined ? {} : { onSetViewOption: request.onSetViewOption }),
         initialMode: intent?.searchRequested === true ? 'search' : 'browse',
         initialBrowseScope: intent?.scope === 'all' || subject.currentSessionId === undefined ? 'all' : 'current',
        initialDirectoryChooser: request.initialDirectoryChooser,

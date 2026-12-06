@@ -2,16 +2,23 @@
 import { View, span, ui, type Key, type Node, type ScrollTo, type TspEvent } from '@stencil-hq/tern'
 import type { InputProps, PickerAction, PickerGroup, PickerItem, PickerProps } from '@stencil-hq/tern'
 import {
+  SESSION_BROWSER_VIEW_OPTIONS,
   classifySessionBrowserRow,
+  currentSessionBrowserViewOptionIds,
+  sessionBrowserViewOptionLabel,
   type SessionBrowserAnswerEligibility,
   type SessionBrowserArchiveFact,
   type SessionBrowserArchiveFilter,
+  type SessionBrowserGroupMode,
   type SessionBrowserPanelHandle,
   type SessionBrowserPanelRequest,
   type SessionBrowserPresentation,
   type SessionBrowserReadSnapshot,
   type SessionBrowserRow,
   type SessionBrowserSearchResult,
+  type SessionBrowserSortMode,
+  type SessionBrowserViewOption,
+  type SessionBrowserViewOptionId,
 } from '../../app/command/session-browser-presentation.ts'
 import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
@@ -35,6 +42,7 @@ import { sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
 import {
   buildSessionWorkspaceView,
   visibleWorkspaceBrowserRows,
+  workspaceDefaultExpanded,
   workspaceRowStatusLabel,
   type SessionWorkspacePin,
   type SessionWorkspaceRowFact,
@@ -53,14 +61,12 @@ const DETAILS_BODY_KEY_PREFIX = 'session-browser-details-body-'
 type BrowserPage = 'browse' | 'details' | 'actions' | 'view' | 'confirm' | 'rename'
 type BrowserZone = 'list' | 'footer'
 
-/** The SB-3-only archive view filter, in display order. */
-const ARCHIVE_FILTERS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
-const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
-  hide: 'Hide',
-  show: 'Show',
-  only: 'Only',
-}
-/** The exact non-default filter name the Browse identity carries. */
+/** The fixed eight-row View Options page. The row order/labels are the SAME
+ *  shared table the PiTUI page consumes. */
+const VIEW_OPTION_COUNT = SESSION_BROWSER_VIEW_OPTIONS.length
+const VIEW_OPTION_INDEX = new Map(SESSION_BROWSER_VIEW_OPTIONS.map((option, index) => [option.id, index] as const))
+
+/** The exact non-default view name the Browse identity carries. */
 function archiveFilterLabel(filter: SessionBrowserArchiveFilter | undefined): string | undefined {
   return filter === 'only' ? 'Archived only' : filter === 'show' ? 'Archived shown' : undefined
 }
@@ -179,7 +185,6 @@ type BrowserIntent =
   | { readonly kind: 'rename-edit'; readonly title: string; readonly cursor: number }
   | { readonly kind: 'rename-save' }
   | { readonly kind: 'rename-cancel' }
-  | { readonly kind: 'view-apply'; readonly filter: SessionBrowserArchiveFilter }
   | { readonly kind: 'confirm-focus'; readonly index: 0 | 1 }
   | { readonly kind: 'confirm-cancel' }
   | { readonly kind: 'confirm-stop' }
@@ -295,12 +300,24 @@ function queryMode(panel: SessionBrowserPanel): boolean {
   return panel.snapshot.query !== ''
 }
 
+/** The Sessionless chooser always presents Workspace grouping; it never
+ *  overwrites the user's saved grouping. */
+function effectiveGroupMode(panel: SessionBrowserPanel): SessionBrowserGroupMode {
+  return panel.request.initialDirectoryChooser === true ? 'workspace' : panel.snapshot.groupMode ?? 'workspace'
+}
+
+function effectiveSortMode(panel: SessionBrowserPanel): SessionBrowserSortMode {
+  return panel.snapshot.sortMode ?? 'activity'
+}
+
 function workspaceModel(panel: SessionBrowserPanel) {
   const snapshot = panel.snapshot.workspace
   if (snapshot === undefined) return undefined
   return buildSessionWorkspaceView({
     rows: panel.snapshot.rows,
     archiveFilter: panel.snapshot.archiveFilter,
+    groupMode: effectiveGroupMode(panel),
+    sortMode: effectiveSortMode(panel),
     activity: snapshot.activity,
     answerEligibility: snapshot.answerEligibility,
     status: panel.snapshot.status?.rows,
@@ -334,18 +351,8 @@ function priorityWorkspaceId(panel: SessionBrowserPanel): string | undefined {
 }
 
 function defaultWorkspaceExpanded(panel: SessionBrowserPanel, workspaceId: string): boolean {
-  if (workspaceId === priorityWorkspaceId(panel)) return true
   const model = workspaceModel(panel)
-  if (model === undefined) return false
-  const group = model.groups.find(candidate => candidate.workspaceId === workspaceId)
-  if (group === undefined) return false
-  // SB-4A: a legal pinned row makes its Folder default-open exactly like the
-  // shared projection's own condition; explicit collapse still wins.
-  if (group.ids.some(id => model.rowsById.get(id)?.pin === 'pinned')) return true
-  return group.ids.some((id) => {
-    const priority = model.rowsById.get(id)?.priority
-    return priority === 'needs' || priority === 'working' || priority === 'unread'
-  })
+  return model === undefined ? false : workspaceDefaultExpanded(model, workspaceId)
 }
 
 function browseRows(panel: SessionBrowserPanel): readonly { readonly row: SessionBrowserRow; readonly depth: number }[] {
@@ -362,38 +369,8 @@ function browseRows(panel: SessionBrowserPanel): readonly { readonly row: Sessio
   }, panel.selected, panel.request.subject.currentSessionId)
   return visible.flatMap(item => item.kind !== 'session' ? [] : (() => {
     const row = panel.snapshot.rows.find(candidate => candidate.id === item.sessionId)
-    return row === undefined ? [] : [{ row, depth: 1 }]
+    return row === undefined ? [] : [{ row, depth: item.depth }]
   })())
-}
-
-function workspaceGroups(panel: SessionBrowserPanel): readonly {
-  readonly id: string
-  readonly workspaceId: string
-  readonly title: string
-  readonly path: string
-  readonly rows: readonly SessionBrowserRow[]
-  readonly needs: number
-  readonly working: number
-  readonly unread: number
-}[] {
-  const model = workspaceModel(panel)
-  if (model === undefined || !model.workspaceBaselineProven) return []
-  return model.groups.map(group => {
-    const rows = group.ids.flatMap(id => {
-      const row = panel.snapshot.rows.find(candidate => candidate.id === id)
-      return row === undefined ? [] : [row]
-    })
-    return {
-      id: `workspace:${group.workspaceId}`,
-      workspaceId: group.workspaceId,
-      title: group.title,
-      path: group.path,
-      rows,
-      needs: group.ids.filter(id => model.rowsById.get(id)?.priority === 'needs').length,
-      working: group.ids.filter(id => model.rowsById.get(id)?.priority === 'working').length,
-      unread: group.ids.filter(id => model.rowsById.get(id)?.priority === 'unread').length,
-    }
-  })
 }
 
 function visibleSearchResults(panel: SessionBrowserPanel): readonly SessionBrowserSearchResult[] {
@@ -748,7 +725,7 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
     }
     if (panel.request.onRemoveWorkspace !== undefined) items.push('remove-workspace')
   }
-  if (panel.request.onSetArchiveFilter !== undefined) items.push('view')
+  if (panel.request.onSetViewOption !== undefined) items.push('view')
   if (panel.request.onAddDirectory !== undefined) items.push('add-directory')
   return items
 }
@@ -1252,9 +1229,14 @@ function pickerSubtitle(panel: SessionBrowserPanel): string {
   const current = currentId === undefined ? 'No current session' : `Current ${sanitizeTerminalText(shortSessionId(currentId))}`
   const filter = archiveFilterLabel(panel.snapshot.archiveFilter)
   const filterPart = filter === undefined ? '' : ` · ${filter}`
-  return queryMode(panel)
-    ? `${panel.snapshot.searchResults.length} global matches${filterPart} · ${current}`
-    : `All workspaces${filterPart} · ${current}`
+  if (queryMode(panel)) return `${panel.snapshot.searchResults.length} global matches${filterPart} · ${current}`
+  // Search does not imply a Browse grouping/order, so only Browse names them.
+  const groupMode = effectiveGroupMode(panel)
+  const sortMode = effectiveSortMode(panel)
+  const proven = panel.snapshot.workspace?.baselineProven === true
+  const groupPart = groupMode === 'workspace' || !proven ? '' : groupMode === 'tree' ? ' · Tree' : ' · Flat'
+  const sortPart = sortMode === 'activity' ? '' : ' · Updated'
+  return `All workspaces${groupPart}${sortPart}${filterPart} · ${current}`
 }
 
 function workspaceItem(group: {
@@ -1270,6 +1252,7 @@ function workspaceItem(group: {
   readonly expanded: boolean
   readonly current?: boolean
   readonly next?: boolean
+  readonly depth: number
 }): PickerItem {
   const activity = (group.needs ?? 0) + (group.working ?? 0) + (group.unread ?? 0) > 0
     ? ` · ${group.needs ?? 0} Needs · ${group.working ?? 0} Working · ${group.unread ?? 0} Unread`
@@ -1279,17 +1262,17 @@ function workspaceItem(group: {
     label: `${group.current ? 'Current · ' : group.next ? 'Next · ' : ''}${sanitizeTerminalText(group.title)}`,
     detail: `${group.total ?? group.rows.length} sessions${activity} · ${sanitizeTerminalText(group.path)}`,
     title: sanitizeTerminalText(group.workspaceId),
-    depth: 0,
+    depth: group.depth,
     open: group.expanded,
   }
 }
-function showMoreItem(group: { readonly workspaceId: string; readonly remaining: number }): PickerItem {
+function showMoreItem(group: { readonly workspaceId: string; readonly remaining: number; readonly depth: number }): PickerItem {
   return {
     id: `more:${group.workspaceId}`,
     label: 'Show more sessions',
     detail: `${group.remaining} remaining`,
     title: `more:${group.workspaceId}`,
-    depth: 1,
+    depth: group.depth,
   }
 }
 
@@ -1311,18 +1294,16 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
     return session === undefined ? [] : [session]
   })
   const duplicates = duplicateTitleIds(projectedRows)
-  const officialWorkspaceIds = new Set(model.groups
-    .filter(group => group.kind === undefined && group.path !== '')
-    .map(group => group.workspaceId))
   return projected.flatMap((row): PickerItem[] => {
-    if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, unread: row.unread, expanded: row.expanded, current: row.current, next: row.next })]
-    if (row.kind === 'showMore') return [showMoreItem({ workspaceId: row.workspaceId, remaining: row.remaining })]
+    if (row.kind === 'folder') return [workspaceItem({ id: row.id, workspaceId: row.workspaceId, title: row.title, path: row.path, rows: [], total: row.total, needs: row.needs, working: row.working, unread: row.unread, expanded: row.expanded, current: row.current, next: row.next, depth: row.depth })]
+    if (row.kind === 'showMore') return [showMoreItem({ workspaceId: row.workspaceId, remaining: row.remaining, depth: row.depth })]
     if (row.kind === 'session') {
       const session = panel.snapshot.rows.find(candidate => candidate.id === row.sessionId)
-      // Synthetic unassigned/ambiguous groups are not official Workspaces: keep
-      // their real cwd source hint, exactly like flat fallback and Search.
-      const grouped = officialWorkspaceIds.has(row.workspaceId)
-      return session === undefined ? [] : [rowItem(session, 1, undefined, model.rowsById.get(row.sessionId), grouped, duplicates.has(row.sessionId))]
+      // Synthetic unassigned/ambiguous groups and Flat rows are not official
+      // Workspace children: keep their real cwd source hint, exactly like flat
+      // fallback and Search.
+      const grouped = model.groups.some(group => group.official && group.workspaceId === row.workspaceId)
+      return session === undefined ? [] : [rowItem(session, row.depth, undefined, model.rowsById.get(row.sessionId), grouped, duplicates.has(row.sessionId))]
     }
     return []
   })
@@ -1569,20 +1550,31 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
   return ui.col({ key: `session-browser-actions-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
 }
 
-/** The same-layer Archived-sessions view page. A selection applies immediately
- *  through the ONE Client-root view owner and returns to the SAME Browse view. */
+/** The same-layer View Options page: eight typed rows (Group, Sort, Archived)
+ *  from the ONE shared option table. `select` only highlights; the explicit
+ *  Activate/Select/Enter applies exactly the addressed row and returns to the
+ *  SAME Browse context. */
 function viewLayer(panel: SessionBrowserPanel): Node {
   const page = panel.viewPage
   if (page === undefined) return ui.col({ key: `session-browser-view-empty-${panel.serial}` })
-  const active = panel.snapshot.archiveFilter ?? 'hide'
-  const rows: PickerItem[] = ARCHIVE_FILTERS.map((filter) => ({
-    id: `filter:${filter}`,
-    label: ARCHIVE_FILTER_LABELS[filter],
-    detail: filter === 'hide'
-      ? 'Keep archived Sessions out of ordinary Browse and Search.'
-      : filter === 'show'
-        ? 'List archived and unarchived rows; archived rows stay read-only.'
-        : 'List only proven archived rows. A proven empty result states it.',
+  const rows: PickerItem[] = SESSION_BROWSER_VIEW_OPTIONS.map((option) => ({
+    id: option.id,
+    label: sessionBrowserViewOptionLabel(option),
+    detail: option.option.kind === 'group'
+      ? option.option.value === 'workspace'
+        ? 'One row per registered Workspace in Host order.'
+        : option.option.value === 'tree'
+          ? 'Nest registered Workspaces under their nearest registered ancestor.'
+          : 'List every eligible Session once, with no Folder row.'
+      : option.option.kind === 'sort'
+        ? option.option.value === 'activity'
+          ? 'Pinned MRU first, then Needs, Working, Completed unread and recent.'
+          : 'Pinned MRU first, then official updatedAt only.'
+        : option.option.value === 'hide'
+          ? 'Keep archived Sessions out of ordinary Browse and Search.'
+          : option.option.value === 'show'
+            ? 'List archived and unarchived rows; archived rows stay read-only.'
+            : 'List only proven archived rows. A proven empty result states it.',
   }))
   const actions = footerActions(panel).map((action): PickerAction => ({
     id: action.id,
@@ -1592,19 +1584,23 @@ function viewLayer(panel: SessionBrowserPanel): Node {
   const props: PickerProps & { readonly key: string } = {
     key: `session-browser-menu-${panel.serial}-${panel.pageVisit}`,
     title: 'View Options',
-    subtitle: 'Archived sessions · local filter',
+    subtitle: 'Group, Sort, Archived · applies locally',
     layout: 'rows',
     size: 'md',
     preview: 'none',
-    placeholder: 'Choose the archived-session view',
+    placeholder: 'Choose a view option',
     noun: 'options',
     focus: panel.zone === 'list' ? 'list' : undefined,
     state: 'ready',
     total: rows.length,
     items: rows,
     order: rows.map((item) => item.id),
-    selected: `filter:${ARCHIVE_FILTERS[page.index] ?? active}`,
-    current: [`filter:${active}`],
+    selected: SESSION_BROWSER_VIEW_OPTIONS[Math.min(Math.max(0, page.index), VIEW_OPTION_COUNT - 1)]!.id,
+    current: currentSessionBrowserViewOptionIds(
+      effectiveGroupMode(panel),
+      effectiveSortMode(panel),
+      panel.snapshot.archiveFilter ?? 'hide',
+    ),
     actions,
   }
   return ui.col({ key: `session-browser-view-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
@@ -2020,9 +2016,8 @@ export class TspSessionBrowser {
 
   private openView(panel: SessionBrowserPanel): void {
     if (this.current() !== panel) return
-    if (panel.request.onSetArchiveFilter === undefined) return
-    const active = panel.snapshot.archiveFilter ?? 'hide'
-    panel.viewPage = { index: Math.max(0, ARCHIVE_FILTERS.indexOf(active)) }
+    if (panel.request.onSetViewOption === undefined) return
+    panel.viewPage = { index: 0 }
     panel.page = 'view'
     panel.pageVisit += 1
     panel.zone = 'list'
@@ -2809,8 +2804,8 @@ export class TspSessionBrowser {
     this.finishMenuPage(panel, sanitizeTerminalText(safeErrorMessage(error)), 'error')
   }
 
-  private applyViewFilter(panel: SessionBrowserPanel, filter: SessionBrowserArchiveFilter): void {
-    const set = panel.request.onSetArchiveFilter
+  private applyViewOption(panel: SessionBrowserPanel, option: SessionBrowserViewOption): void {
+    const set = panel.request.onSetViewOption
     if (set === undefined) return
     // The page state is committed BEFORE the shared owner notifies subscribers.
     panel.page = 'browse'
@@ -2818,7 +2813,7 @@ export class TspSessionBrowser {
     panel.zone = 'list'
     panel.footerFocus = 'close'
     this.change(panel)
-    set(filter)
+    set(option)
   }
 
   /** One Actions-page item commit. `navigation` is true only for the read-only
@@ -2948,8 +2943,8 @@ export class TspSessionBrowser {
       }
       if (base === 'select') {
         if (panel.page === 'view' && panel.viewPage !== undefined) {
-          const filter = ARCHIVE_FILTERS[Math.min(panel.viewPage.index, ARCHIVE_FILTERS.length - 1)]
-          if (filter !== undefined) this.applyViewFilter(panel, filter)
+          const option = SESSION_BROWSER_VIEW_OPTIONS[Math.min(Math.max(0, panel.viewPage.index), VIEW_OPTION_COUNT - 1)]!
+          this.applyViewOption(panel, option.option)
           return
         }
         this.commitMenuItem(panel, -1, false)
@@ -3033,7 +3028,7 @@ export class TspSessionBrowser {
         }
         if (panel.page === 'view') {
           if (panel.viewPage !== undefined) {
-            panel.viewPage.index = Math.min(Math.max(0, intent.index), ARCHIVE_FILTERS.length - 1)
+            panel.viewPage.index = Math.min(Math.max(0, intent.index), VIEW_OPTION_COUNT - 1)
             this.change(panel)
           }
           return
@@ -3047,8 +3042,8 @@ export class TspSessionBrowser {
       case 'menu-activate':
         if (panel.page === 'view') {
           if (panel.viewPage !== undefined) {
-            const filter = ARCHIVE_FILTERS[Math.min(intent.index, ARCHIVE_FILTERS.length - 1)]
-            if (filter !== undefined) this.applyViewFilter(panel, filter)
+            const option = SESSION_BROWSER_VIEW_OPTIONS[Math.min(Math.max(0, intent.index), VIEW_OPTION_COUNT - 1)]!
+            this.applyViewOption(panel, option.option)
           }
           return
         }
@@ -3057,8 +3052,8 @@ export class TspSessionBrowser {
       case 'menu-commit':
         if (panel.page === 'view') {
           if (panel.viewPage !== undefined) {
-            const filter = ARCHIVE_FILTERS[Math.min(intent.index, ARCHIVE_FILTERS.length - 1)]
-            if (filter !== undefined) this.applyViewFilter(panel, filter)
+            const option = SESSION_BROWSER_VIEW_OPTIONS[Math.min(Math.max(0, intent.index), VIEW_OPTION_COUNT - 1)]!
+            this.applyViewOption(panel, option.option)
           }
           return
         }
@@ -3078,9 +3073,6 @@ export class TspSessionBrowser {
         return
       case 'rename-cancel':
         if (panel.page === 'rename' && !panel.renameSubmitting) this.closeRename(panel, true)
-        return
-      case 'view-apply':
-        this.applyViewFilter(panel, intent.filter)
         return
       case 'confirm-focus': {
         const folderConfirm = panel.folderConfirmPage
@@ -3294,7 +3286,7 @@ export class TspSessionBrowser {
       return undefined
     }
     const count = panel.page === 'view'
-      ? ARCHIVE_FILTERS.length
+      ? VIEW_OPTION_COUNT
       : panel.actionsPage?.items.length ?? 0
     // The Actions page's keyboard position is the SELECTED verb's own; a
     // selection the projection withdrew is "nowhere" (-1), never the first row.
@@ -3432,7 +3424,7 @@ export class TspSessionBrowser {
       return { kind: 'open-actions' }
     }
     if (panel.zone === 'list' && matchesKeyId(key, SESSION_WORKSPACE_CHORDS.view.keys[0])) {
-      return panel.request.onSetArchiveFilter === undefined ? undefined : { kind: 'open-view' }
+      return panel.request.onSetViewOption === undefined ? undefined : { kind: 'open-view' }
     }
     if (key.name === 'escape') {
       if (panel.query !== '') return { kind: 'query', query: '', cursor: 0 }
@@ -3548,7 +3540,7 @@ export class TspSessionBrowser {
       if (event.ev === 'select' || event.ev === 'activate') {
         if (target.kind !== 'menu' || event.item === undefined) return undefined
         const index = panel.page === 'view'
-          ? ARCHIVE_FILTERS.findIndex(filter => `filter:${filter}` === event.item)
+          ? VIEW_OPTION_INDEX.get(event.item as SessionBrowserViewOptionId) ?? -1
           : this.menuItemIndex(panel, event.item)
         if (index < 0) return undefined
         if (event.ev === 'select') return { kind: 'menu-highlight', index }

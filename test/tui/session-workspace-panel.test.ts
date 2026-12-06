@@ -106,7 +106,7 @@ function harness(options: {
    *  entry (the same API the registered /sessions command invokes). */
   readonly initialDraft?: string
   readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
-  readonly onSetArchiveFilter?: (filter: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserArchiveFilter) => void
+  readonly onSetViewOption?: (option: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserViewOption) => void
   /** SB-5: the registered-Folder verbs behind the same-lease Folder Actions. */
   readonly onRenameWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onRenameWorkspace']
   readonly onMoveWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onMoveWorkspace']
@@ -156,7 +156,7 @@ function harness(options: {
     ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
     ...(options.onForkSession === undefined ? {} : { onForkSession: options.onForkSession }),
     ...(options.onCopySessionId === undefined ? {} : { onCopySessionId: options.onCopySessionId }),
-    ...(options.onSetArchiveFilter === undefined ? {} : { onSetArchiveFilter: options.onSetArchiveFilter }),
+    ...(options.onSetViewOption === undefined ? {} : { onSetViewOption: options.onSetViewOption }),
     ...(options.onRenameWorkspace === undefined ? {} : { onRenameWorkspace: options.onRenameWorkspace }),
     ...(options.onMoveWorkspace === undefined ? {} : { onMoveWorkspace: options.onMoveWorkspace }),
     ...(options.onRemoveWorkspace === undefined ? {} : { onRemoveWorkspace: options.onRemoveWorkspace }),
@@ -7243,11 +7243,14 @@ test('an archived row Actions page offers Unarchive (never Archive) and dispatch
   h.dispose()
 })
 
-test('F4 applies the Archived-sessions filter immediately and returns to the same Browse view', async () => {
-  const filters: string[] = []
-  const h = harness({ onSetArchiveFilter: (filter) => { filters.push(filter) } })
+test('F4 applies ONE typed View option immediately and returns to the same Browse view', async () => {
+  const applied: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserViewOption[] = []
+  const h = harness({ onSetViewOption: (option) => { applied.push(option) } })
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    groupMode: 'workspace',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
     workspace: {
       revision: 2, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
       archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: true,
@@ -7259,24 +7262,40 @@ test('F4 applies the Archived-sessions filter immediately and returns to the sam
   assert.ok(header.includes('View [F4]'), `the header is the ONE View entry point:\n${h.view()}`)
   h.vt.sendInput('\x1bOS')
   await h.paint()
-  let page = h.view()
-  assert.ok(page.includes('View Options') && page.includes('Archived sessions'), `F4 opens the View page:\n${page}`)
-  assert.ok(page.includes('(*) Hide') && page.includes('( ) Show') && page.includes('( ) Only'),
-    'the current Client-local filter is visible')
+  const page = h.view()
+  assert.ok(page.includes('View Options'), `F4 opens the View Options page:\n${page}`)
+  for (const label of [
+    'Group · Workspace', 'Group · Tree', 'Group · Flat',
+    'Sort · Activity', 'Sort · Updated',
+    'Archived · Hide', 'Archived · Show', 'Archived · Only',
+  ]) {
+    assert.ok(page.includes(label), `the fixed eight-row table paints ${label}:\n${page}`)
+  }
+  assert.match(page, /^> Group · Workspace \[current\]/m, 'the first row is the cursor and the current grouping')
+  assert.match(page, /^ {2}Sort · Activity \[current\]/m, 'the current sort keeps its own current chip')
+  assert.match(page, /^ {2}Archived · Hide \[current\]/m, 'the current archive filter keeps its own current chip')
   h.vt.sendInput('\x1b')
   await h.paint()
   assert.ok(h.view().includes('Other session'), 'Esc returns without applying')
+  assert.deepEqual(applied, [], 'Esc is not an apply')
   await clickCell(h, header.indexOf('View [F4]') + 2, 0)
   assert.ok(h.view().includes('View Options'), `the painted header span opens the same View page:\n${h.view()}`)
   h.vt.sendInput('\x1b[B')
   await h.paint()
-  assert.ok(/^> +\( \) Show/m.test(h.view()), 'Down moves the View cursor')
+  assert.match(h.view(), /^> Group · Tree/m, 'Down moves the View cursor')
   h.vt.sendInput('\r')
   await h.paint()
-  assert.deepEqual(filters, ['show'], 'the filter is applied through the ONE view owner, with no Host write')
-  assert.ok(/^> .*Current session/m.test(h.view()), 'the View page returns to the same Browse selection')
+  assert.deepEqual(applied, [{ kind: 'group', value: 'tree' }],
+    'the ONE typed Group option is applied through the shared view owner, with no Host write')
+  assert.match(h.view(), /^> .*Current session/m, 'the View page returns to the same Browse selection')
+  // The synthetic snapshot did not change yet: the painted header is still the
+  // accepted Workspace view, never an optimistic claim.
+  assert.ok(!h.view().includes('Sessions · 2 · Tree'))
+
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session', archive: 'archived' })],
+    groupMode: 'tree',
+    sortMode: 'updated',
     archiveFilter: 'only',
     workspace: {
       revision: 2, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
@@ -7285,7 +7304,8 @@ test('F4 applies the Archived-sessions filter immediately and returns to the sam
     },
   }))
   await h.paint()
-  assert.ok(h.view().includes('Archived only'), 'a non-default filter is named in the header')
+  assert.ok(h.view().includes('Sessions · 1 · Tree · Updated · Archived only'),
+    `non-default Group/Sort/Archive are named in the ONE Browse context row:\n${h.view()}`)
   h.dispose()
 })
 
@@ -9362,5 +9382,304 @@ test('the sessionless chooser exposes Folder management on a painted official Fo
   await h.paint()
   assert.deepEqual(uses, ['ws-c'], 'Enter on the chooser Folder still uses that Workspace')
   assert.deepEqual(renames, [])
+  h.dispose()
+})
+
+// ── SB-6: Tree / Flat grouping and the eight-row View Options page ─────────
+
+test('Tree nests real registered Folders under their nearest ancestor and keeps the current chain open', async () => {
+  const created: string[] = []
+  const h = harness({
+    columns: 120,
+    rows: 40,
+    onNewSession: (workspaceId, settle) => {
+      created.push(workspaceId)
+      settle?.({ kind: 'not-committed' })
+    },
+  })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session' }),
+      row(THIRD, 1_000, { title: 'Deep session' }),
+    ],
+    groupMode: 'tree',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-root', path: '/ws/root', title: 'Root', sessionIds: [OTHER] },
+        { workspaceId: 'ws-child', path: '/ws/root/child', title: 'Child', sessionIds: [CURRENT] },
+        { workspaceId: 'ws-deep', path: '/ws/root/child/deep', title: 'Deep', sessionIds: [THIRD] },
+        { workspaceId: 'ws-sibling', path: '/ws/root/sibling', title: 'Sibling', sessionIds: [] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [OTHER, THIRD],
+      baselineProven: true,
+      activityRosterRevision: 1,
+      activity: [
+        fact(OTHER, { running: false, attention: 'none', attentionSourceState: 'known' }),
+        fact(CURRENT, { running: false, attention: 'none', attentionSourceState: 'known' }),
+        fact(THIRD, { running: false, attention: 'none', attentionSourceState: 'known' }),
+      ],
+      activityRevision: 1,
+      answerEligibility: [],
+    },
+  }))
+  await h.paint()
+  const frame = panelFrame(h)
+  const view = frame.join('\n')
+  assert.equal(frame[folderLineIndexOf(frame, 'Root')]!.indexOf('▾'), 2, `the root Folder owns depth 0:\n${view}`)
+  assert.equal(frame[folderLineIndexOf(frame, 'Child')]!.indexOf('▾'), 4, `the registered child owns depth 1:\n${view}`)
+  assert.equal(frame[folderLineIndexOf(frame, 'Deep')]!.indexOf('▾'), 6, `the registered grandchild owns depth 2:\n${view}`)
+  assert.equal(frame[folderLineIndexOf(frame, 'Sibling')]!.indexOf('▸'), 4, 'a registered sibling keeps its real level')
+  assert.ok(view.includes('+ New session'), 'a real nested Folder keeps its New action')
+  assert.ok(/^> +Current session \[current\]/m.test(view), 'the current Session row is selected at its real depth')
+  assert.ok(view.includes('Deep session'), 'a pinned descendant stays visible beyond its ordinary quota')
+
+  // A nested REAL Folder's New row dispatches its exact official Workspace id;
+  // an unregistered ancestor path never produced a Folder row to act on.
+  const childLine = folderLineIndexOf(frame, 'Child')
+  const nestedNewLine = frame.findIndex((line, index) => index > childLine && line.includes('+ New session'))
+  assert.ok(nestedNewLine > childLine, `the nested Folder paints its own New row:\n${view}`)
+  await clickCell(h, 8, nestedNewLine)
+  assert.deepEqual(created, ['ws-child'], 'the nested New action carries the exact official Workspace id')
+
+  await clickCell(h, 2, folderLineIndexOf(frame, 'Root'))
+  const collapsed = h.view()
+  for (const hidden of ['Child', 'Deep', 'Sibling', 'Current session', 'Deep session', 'Other session']) {
+    assert.ok(!collapsed.includes(hidden), `collapsing Root hides its whole subtree: ${hidden}\n${collapsed}`)
+  }
+  // A different cell of the SAME row is a fresh gesture: the terminal reserves
+  // a fast same-word double click for its own text selection.
+  await clickCell(h, 8, folderLineIndexOf(panelFrame(h), 'Root'))
+  assert.ok(h.view().includes('Child'), `the same Folder re-expands from its title area:\n${h.view()}`)
+
+  // Selecting the nested Child and pressing Left collapses it; a second Left
+  // returns to the REAL parent Folder, never to a synthetic path.
+  h.vt.sendInput('\x1b[H')
+  await h.paint()
+  for (let step = 0; step < 3; step += 1) {
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+  }
+  assert.match(h.view(), /^> +▾ Child/m, 'the cursor sits on the expanded nested Folder')
+  h.vt.sendInput('\x1b[D')
+  await h.paint()
+  assert.ok(!h.view().includes('Deep session'), 'the first Left collapses the expanded Child')
+  h.vt.sendInput('\x1b[D')
+  await h.paint()
+  assert.match(h.view(), /^> +[▾▸] Root/m, 'the second Left moves to the registered parent')
+  h.vt.sendInput('\x1b[C')
+  await h.paint()
+  assert.ok(/^> +\+ New session/m.test(h.view()), 'Right on an expanded Folder enters its first real child row')
+  h.dispose()
+})
+
+test('Flat renders every eligible Session once with no Folder, quota or watermark', async () => {
+  const h = harness({ columns: 100, rows: 24 })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session' }),
+      row(THIRD, 1_000, { title: 'Third session' }),
+    ],
+    groupMode: 'flat',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
+        { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [THIRD] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [OTHER],
+      baselineProven: true,
+      activityRosterRevision: 1,
+      activity: [
+        fact(CURRENT, { running: false, attention: 'none', attentionSourceState: 'known' }),
+        fact(OTHER, { running: false, attention: 'none', attentionSourceState: 'known' }),
+        fact(THIRD, { running: false, attention: 'none', attentionSourceState: 'known' }),
+      ],
+      activityRevision: 1,
+      answerEligibility: [],
+    },
+  }))
+  await h.paint()
+  const view = h.view()
+  const listLines = panelFrame(h)
+  assert.ok(view.includes('Sessions · 3 · Flat'), `the Browse context names the Flat grouping:\n${view}`)
+  assert.ok(!view.includes('▾ Alpha') && !view.includes('▸ Alpha'), 'no Folder row exists in Flat')
+  assert.ok(!view.includes('Show more sessions'), 'Flat has no per-Folder watermark')
+  for (const title of ['Other session', 'Current session', 'Third session']) {
+    listLineIndexOf(listLines, title)
+  }
+  assert.equal(listLines.filter(line => line.includes('▾') || line.includes('▸')).length, 0,
+    'Flat paints no registered Folder disclosure at all')
+  // The proven pin leads the whole corpus; the current row is still forced
+  // visible. A Flat title starts at the root identity column (no tree indent).
+  assert.equal(listLines[listLineIndexOf(listLines, 'Other session')]!.indexOf('Other session'), 2)
+  h.vt.sendInput('\x1b[H')
+  await h.paint()
+  assert.ok(/^> Other session/m.test(h.view()), 'Home selects the first globally ordered row')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(h.resumes, [OTHER], 'Flat Enter keeps the SAME guarded Resume admission')
+  assert.equal(h.closes, 0)
+  h.dispose()
+})
+
+test('a Group switch keeps a still-visible exact Session selection and never starts a read', async () => {
+  const rows = [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })]
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: [] as [],
+  }
+  const h = harness({ columns: 100, rows: 24 })
+  h.handle.setSnapshot({ ...snapshot({ rows, groupMode: 'workspace', workspace }), listRevision: 1 })
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> .*Other session/m.test(h.view()), 'the exact non-current Session is selected')
+  h.handle.setSnapshot({ ...snapshot({ rows, groupMode: 'flat', workspace }), listRevision: 1 })
+  await h.paint()
+  assert.ok(/^> .*Other session/m.test(h.view()), 'a visible exact Session selection survives the Group switch')
+  assert.deepEqual(h.resumes, [], 'a Group switch never resumes or reads a Session')
+  h.dispose()
+})
+
+test('the eight-row View Options page windows all options on a short frame, keeps Back reachable and scrolls by wheel', async () => {
+  const applied: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserViewOption[] = []
+  const h = harness({ columns: 80, rows: 8, onSetViewOption: (option) => { applied.push(option) } })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    groupMode: 'workspace',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1bOS')
+  await h.paint()
+  let frame = panelFrame(h)
+  assert.ok(frame[0]!.includes('View Options'), `the short page keeps its identity:\n${frame.join('\n')}`)
+  assert.ok(frame[frame.length - 1]!.includes('Back [Esc]'), 'the physical last row keeps Back reachable')
+  assert.match(h.view(), /^> Group · Workspace \[current\]/m, 'the initial cursor is the first row')
+  assert.ok(!h.view().includes('Archived · Only'), 'a short grant paints a real window, not an unpainted tail')
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  frame = panelFrame(h)
+  assert.match(h.view(), /^> Archived · Only(?: \[current\])?/m, 'End reaches the last option through the window')
+  assert.ok(frame[frame.length - 1]!.includes('Back [Esc]'), 'Back stays on the last physical row at the end too')
+  h.vt.sendInput('\x1b[H')
+  await h.paint()
+  const body = bodyTopRow(h)
+  await wheelCell(h, 5, body, 'down')
+  assert.match(h.view(), /^> Group · Tree/m, 'one wheel notch moves the View cursor exactly once')
+  await wheelCell(h, 5, body, 'up')
+  assert.match(h.view(), /^> Group · Workspace/m, 'the opposite wheel notch moves it back')
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(applied, [{ kind: 'archive', value: 'only' }], 'Enter commits only the painted last option')
+  assert.ok(h.view().includes('Other session'), 'the page returns to the SAME Browse view')
+  h.vt.sendInput('\x1bOS')
+  await h.paint()
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(h.view().includes('Other session'), 'Esc never applies a View option')
+  h.dispose()
+})
+
+test('the Sessionless chooser forces Workspace grouping and never rewrites the saved Tree mode', async () => {
+  const h = harness({ columns: 100, rows: 24, initialDirectoryChooser: true })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    groupMode: 'tree',
+    sortMode: 'updated',
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-root', path: '/ws/root', title: 'Root', sessionIds: [] },
+        { workspaceId: 'ws-child', path: '/ws/root/child', title: 'Child', sessionIds: [CURRENT, OTHER] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  const frame = panelFrame(h)
+  const view = frame.join('\n')
+  assert.ok(view.includes('Choose workspace'), `the chooser keeps its own identity:\n${view}`)
+  assert.ok(!view.includes(' · Tree'),
+    `the chooser never claims the saved Browse grouping:\n${view}`)
+  const disclosureColumn = (line: string): number => line.search(/[▾▸]/u)
+  assert.equal(disclosureColumn(frame[folderLineIndexOf(frame, 'Root')]!), 2, 'the root stays a root')
+  assert.equal(disclosureColumn(frame[folderLineIndexOf(frame, 'Child')]!), 2,
+    'the saved Tree mode never nests the chooser projection')
+  h.dispose()
+})
+
+test('an unavailable Workspace baseline paints the honest flat fallback and restores the saved Tree mode', async () => {
+  const rows = [row('root', 3_000, { title: 'Root session' }), row('child', 2_000, { title: 'Child session' })]
+  const savedTree = snapshot({
+    rows,
+    groupMode: 'tree',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
+  })
+  const h = harness({ columns: 100, rows: 24 })
+  h.handle.setSnapshot(savedTree)
+  await h.paint()
+  let view = h.view()
+  assert.ok(!view.includes(' · Tree'), `an unavailable baseline never claims the saved Tree view:\n${view}`)
+  assert.ok(view.includes('Root session') && view.includes('Child session'), `the flat fallback stays usable:\n${view}`)
+  h.handle.setSnapshot(snapshot({
+    rows,
+    groupMode: 'tree',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-root', path: '/ws/root', title: 'Root', sessionIds: ['root'] },
+        { workspaceId: 'ws-child', path: '/ws/root/child', title: 'Child', sessionIds: ['child'] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  view = h.view()
+  assert.ok(view.includes(' · Tree'), `a fresh official baseline restores the saved Tree view:\n${view}`)
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(panelFrame(h)[folderLineIndexOf(panelFrame(h), 'Child')]!.indexOf('▸'), 4,
+    'the restored Tree paints the real nested level once its parent is expanded')
   h.dispose()
 })

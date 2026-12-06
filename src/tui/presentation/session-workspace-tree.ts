@@ -7,9 +7,10 @@
  * visible in this frame?
  *
  * The shared `visibleWorkspaceBrowserRows` stays the authority for official
- * membership, expansion and the history watermark. Adding PiTUI-only nodes
- * there would change the meaning of the TSP Native Picker, which consumes the
- * same pure projection; this adapter therefore wraps it and never edits it.
+ * membership, grouping, expansion, depth and the history watermark. Adding
+ * PiTUI-only nodes there would change the meaning of the TSP Native Picker,
+ * which consumes the same pure projection; this adapter therefore wraps it and
+ * never edits it.
  *
  * Only a REAL official Workspace (`officialIds`) in browse mode may grow the
  * first-child `New session` row. Synthetic groups (`Unassigned`,
@@ -24,8 +25,8 @@ import type { WorkspaceBrowserRow } from './session-workspace-view.ts'
 /** One visible PiTUI Workspace tree row: a shared row or one action row. */
 export type PiTuiWorkspaceTreeRow =
   | WorkspaceBrowserRow
-  | { readonly kind: 'addDirectory'; readonly id: 'action:add-directory' }
-  | { readonly kind: 'newSession'; readonly id: string; readonly workspaceId: string; readonly current: boolean }
+  | { readonly kind: 'addDirectory'; readonly id: 'action:add-directory'; readonly depth: 0 }
+  | { readonly kind: 'newSession'; readonly id: string; readonly workspaceId: string; readonly current: boolean; readonly depth: number }
 
 /** The ONE root Add directory row id. */
 export const ADD_DIRECTORY_ROW_ID = 'action:add-directory' as const
@@ -51,7 +52,7 @@ export function projectPiTuiWorkspaceTree(
   input: PiTuiWorkspaceTreeInput,
 ): readonly PiTuiWorkspaceTreeRow[] {
   const rows: PiTuiWorkspaceTreeRow[] = []
-  if (input.canAddDirectory) rows.push({ kind: 'addDirectory', id: ADD_DIRECTORY_ROW_ID })
+  if (input.canAddDirectory) rows.push({ kind: 'addDirectory', id: ADD_DIRECTORY_ROW_ID, depth: 0 })
   for (const row of base) {
     rows.push(row)
     if (row.kind !== 'folder') continue
@@ -63,6 +64,7 @@ export function projectPiTuiWorkspaceTree(
       id: `action:new-session:${row.workspaceId}`,
       workspaceId: row.workspaceId,
       current: input.currentQuietBlankWorkspaceId === row.workspaceId,
+      depth: row.depth + 1,
     })
   }
   return rows

@@ -2914,11 +2914,21 @@ test('the only-known empty archived view states No archived sessions and never f
 
   pane.key('\x1bOS')
   await waitUntil('F4 opens the View page', () => props(pane).title === 'View Options')
-  assert.deepEqual(items(pane).map((item) => item.label), ['Hide', 'Show', 'Only'])
-  assert.deepEqual(props(pane).current, ['filter:hide'], 'the active filter is the client-native current badge')
+  assert.deepEqual(items(pane).map((item) => item.label), [
+    'Group · Workspace',
+    'Group · Tree',
+    'Group · Flat',
+    'Sort · Activity',
+    'Sort · Updated',
+    'Archived · Hide',
+    'Archived · Show',
+    'Archived · Only',
+  ], 'the fixed eight-row View Options table is painted in order')
+  assert.deepEqual(props(pane).current, ['group:workspace', 'sort:activity', 'archive:hide'],
+    'the three active values are the client-native current badges')
 
   // Show applies immediately and preserves query/selection.
-  await chooseMenuItem(pane, 'Show')
+  await chooseMenuItem(pane, 'Archived · Show')
   await waitUntil('Show applies through the shared view owner', () => view.filter() === 'show')
   await waitUntil('Show returns to the SAME Browse card', () => props(pane).layout === 'cards' && props(pane).query === 'needle')
   assert.equal(props(pane).selected, 'session:session-other', 'Show preserves the typed selection')
@@ -2927,7 +2937,7 @@ test('the only-known empty archived view states No archived sessions and never f
   // Only applies immediately too; a ready empty result states the truth.
   pane.key('\x1bOS')
   await waitUntil('F4 opens View again', () => props(pane).title === 'View Options')
-  await chooseMenuItem(pane, 'Only')
+  await chooseMenuItem(pane, 'Archived · Only')
   await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
   await waitUntil('Only returns to Browse', () => props(pane).layout === 'cards' && props(pane).query === 'needle')
   assert.match(String(props(pane).subtitle), /Archived only/u)
@@ -3004,7 +3014,7 @@ test('the only-known empty archived view states No archived sessions and never f
   // a proven empty archived corpus.
   pane.key('\x1bOS')
   await waitUntil('F4 opens View for Only', () => props(pane).title === 'View Options')
-  await chooseMenuItem(pane, 'Only')
+  await chooseMenuItem(pane, 'Archived · Only')
   await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
   m.publishSnapshot({
     listState: 'ready',
@@ -3091,6 +3101,105 @@ test('the only-known empty archived view states No archived sessions and never f
   await waitUntil('the unknown view publishes', () => props(pane).empty !== 'No archived sessions')
   assert.notEqual(props(pane).empty, 'No archived sessions',
     'an unknown archive view never fakes a no-archived-sessions result')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('View Options applies Group and Sort through the shared owner and Tree/Flat project the same corpus', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => inertActivityObservation(),
+    readActivity: async () => [],
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline' as const,
+          archivedSessionIds: [],
+          pinnedSessionIds: ['session-deep'],
+          items: [
+            { workspaceId: 'ws-root', path: '/srv/root', title: 'Root', sessionIds: ['session-root'] },
+            { workspaceId: 'ws-child', path: '/srv/root/child', title: 'Child', sessionIds: ['session-child'] },
+            { workspaceId: 'ws-deep', path: '/srv/root/child/deep', title: 'Deep', sessionIds: ['session-deep'] },
+            { workspaceId: 'ws-sibling', path: '/srv/root/sibling', title: 'Sibling', sessionIds: [] },
+          ],
+        }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const rows = [
+    row('session-root', { updatedAt: 300 }),
+    row('session-child', { updatedAt: 200 }),
+    row('session-deep', { updatedAt: 100 }),
+  ]
+  const m = await mounted(t, reader({
+    list: async () => rows,
+    projectionBatch: async (batch) => new Map(batch.map(entry => [entry.id, { title: `${entry.id} title` }])),
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, {
+    onAddDirectory: () => {},
+    sessionBrowserView: view,
+  }, 'session-child')
+  const { pane } = m
+  await waitUntil('the official Workspace browse is ready',
+    () => props(pane).layout === 'tree' && items(pane).some((item) => item.id === 'workspace:ws-root'))
+  assert.match(String(props(pane).subtitle), /All workspaces/u)
+
+  pane.key('\x1bOS')
+  await waitUntil('View Options opens with eight rows', () => props(pane).title === 'View Options')
+  assert.deepEqual(items(pane).map((item) => item.id), [
+    'group:workspace', 'group:tree', 'group:flat',
+    'sort:activity', 'sort:updated',
+    'archive:hide', 'archive:show', 'archive:only',
+  ])
+  assert.deepEqual(props(pane).current, ['group:workspace', 'sort:activity', 'archive:hide'])
+  await chooseMenuItem(pane, 'Group · Tree')
+  await waitUntil('Tree applies through the ONE view owner', () => view.groupMode() === 'tree')
+  await waitUntil('the Tree projection paints the nested registered Folders',
+    () => items(pane).some((item) => item.id === 'workspace:ws-child' && item.depth === 1))
+  const treeItems = new Map(items(pane).map((item) => [String(item.id), item]))
+  assert.deepEqual(
+    ['workspace:ws-root', 'workspace:ws-child', 'workspace:ws-deep', 'workspace:ws-sibling']
+      .map((id) => [id, treeItems.get(id)?.depth]),
+    [
+      ['workspace:ws-root', 0],
+      ['workspace:ws-child', 1],
+      ['workspace:ws-deep', 2],
+      ['workspace:ws-sibling', 1],
+    ],
+    'the client paints each real ancestor level',
+  )
+  assert.equal(treeItems.get('session:session-deep')?.depth, 3,
+    'a session child of the nested Folder keeps its actual depth')
+  assert.match(String(props(pane).subtitle), /Tree/u, 'the Browse subtitle names the non-default grouping')
+
+  pane.key('\x1bOS')
+  await waitUntil('View Options reopens', () => props(pane).title === 'View Options')
+  sendSelect(pane, 'sort:updated', picker(pane)!.id)
+  await waitUntil('the native select only highlights the Sort row',
+    () => props(pane).selected === 'sort:updated' && view.sortMode() === 'activity')
+  await activateMenuItem(pane, 'Sort · Updated')
+  await waitUntil('the native Activate applies exactly that one row through the shared owner',
+    () => view.sortMode() === 'updated')
+  await waitUntil('the Browse subtitle names the non-default order',
+    () => String(props(pane).subtitle).includes('Updated'))
+  pane.key('\x1bOS')
+  await waitUntil('View Options reopens after Sort', () => props(pane).title === 'View Options')
+  assert.deepEqual(props(pane).current, ['group:tree', 'sort:updated', 'archive:hide'],
+    'the three current values follow the same owner')
+
+  await chooseMenuItem(pane, 'Group · Flat')
+  await waitUntil('Flat applies through the ONE view owner', () => view.groupMode() === 'flat')
+  await waitUntil('Flat repaints the same corpus without Folders',
+    () => props(pane).layout === 'tree' && !items(pane).some((item) => String(item.id).startsWith('workspace:')))
+  assert.deepEqual(items(pane).map((item) => String(item.id)), [
+    'session:session-deep',
+    'session:session-root',
+    'session:session-child',
+  ], 'the proven pin leads the whole corpus, then the shared updatedAt order')
+  assert.ok(items(pane).every((item) => item.depth === 0), 'Flat rows are root rows, not tree children')
+  assert.match(String(props(pane).subtitle), /Flat · Updated/u)
   assert.equal(m.fatals.length, 0)
 })
 

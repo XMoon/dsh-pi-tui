@@ -27,6 +27,72 @@ export interface SessionBrowserWorkspaceMetadata {
  *  proven archived rows. It is presentation state, never a Host write. */
 export type SessionBrowserArchiveFilter = 'hide' | 'show' | 'only'
 
+/** SB-6: the Client-local grouping of the Browser. `workspace` is the default
+ *  one-row-per-Folder view; `tree` nests every really registered Workspace
+ *  under its nearest registered ancestor; `flat` lists the eligible corpus once
+ *  with no Folder row. It is presentation state, never a Host write. */
+export type SessionBrowserGroupMode = 'workspace' | 'tree' | 'flat'
+
+/** SB-6: the Client-local ordering. `activity` keeps the real Activity
+ *  priority then official updatedAt; `updated` orders by updatedAt only. The
+ *  official pin MRU always leads in both modes. */
+export type SessionBrowserSortMode = 'activity' | 'updated'
+
+/** SB-6: the typed identity of one View Options row. The SAME table feeds both
+ *  renderers, so neither one maintains a second label/order authority. */
+export type SessionBrowserViewOptionId =
+  | 'group:workspace'
+  | 'group:tree'
+  | 'group:flat'
+  | 'sort:activity'
+  | 'sort:updated'
+  | 'archive:hide'
+  | 'archive:show'
+  | 'archive:only'
+
+/** ONE typed single-field mutation the View Options page can apply. */
+export type SessionBrowserViewOption =
+  | { readonly kind: 'group'; readonly value: SessionBrowserGroupMode }
+  | { readonly kind: 'sort'; readonly value: SessionBrowserSortMode }
+  | { readonly kind: 'archive'; readonly value: SessionBrowserArchiveFilter }
+
+export interface SessionBrowserViewOptionDefinition {
+  readonly id: SessionBrowserViewOptionId
+  readonly section: 'Group' | 'Sort' | 'Archived'
+  readonly label: string
+  readonly option: SessionBrowserViewOption
+}
+
+/** The ONE fixed View Options table, in display order. */
+export const SESSION_BROWSER_VIEW_OPTIONS: readonly SessionBrowserViewOptionDefinition[] = [
+  { id: 'group:workspace', section: 'Group', label: 'Workspace', option: { kind: 'group', value: 'workspace' } },
+  { id: 'group:tree', section: 'Group', label: 'Tree', option: { kind: 'group', value: 'tree' } },
+  { id: 'group:flat', section: 'Group', label: 'Flat', option: { kind: 'group', value: 'flat' } },
+  { id: 'sort:activity', section: 'Sort', label: 'Activity', option: { kind: 'sort', value: 'activity' } },
+  { id: 'sort:updated', section: 'Sort', label: 'Updated', option: { kind: 'sort', value: 'updated' } },
+  { id: 'archive:hide', section: 'Archived', label: 'Hide', option: { kind: 'archive', value: 'hide' } },
+  { id: 'archive:show', section: 'Archived', label: 'Show', option: { kind: 'archive', value: 'show' } },
+  { id: 'archive:only', section: 'Archived', label: 'Only', option: { kind: 'archive', value: 'only' } },
+]
+
+/** The row label of one option (`Group · Workspace`). */
+export function sessionBrowserViewOptionLabel(option: SessionBrowserViewOptionDefinition): string {
+  return `${option.section} · ${option.label}`
+}
+
+/** The exact option ids the THREE current values select. */
+export function currentSessionBrowserViewOptionIds(
+  groupMode: SessionBrowserGroupMode,
+  sortMode: SessionBrowserSortMode,
+  archiveFilter: SessionBrowserArchiveFilter,
+): readonly SessionBrowserViewOptionId[] {
+  return [
+    SESSION_BROWSER_VIEW_OPTIONS.find(option => option.option.kind === 'group' && option.option.value === groupMode)!.id,
+    SESSION_BROWSER_VIEW_OPTIONS.find(option => option.option.kind === 'sort' && option.option.value === sortMode)!.id,
+    SESSION_BROWSER_VIEW_OPTIONS.find(option => option.option.kind === 'archive' && option.option.value === archiveFilter)!.id,
+  ]
+}
+
 /** One row's archive posture under the accepted Client-root view. `unknown`
  *  means the view cannot prove either state: it is never "unarchived". */
 export type SessionBrowserArchiveFact = 'current' | 'archived' | 'unknown'
@@ -266,6 +332,12 @@ export interface SessionBrowserReadSnapshot {
    *  state only; never a Host fact). Absent means the presentation has no
    *  archive filter owner and every row keeps its proven posture. */
   readonly archiveFilter?: SessionBrowserArchiveFilter
+  /** SB-6: the active Client-local grouping. Absent means this composition has
+   *  no view owner; the presentation keeps its historical Workspace mode. */
+  readonly groupMode?: SessionBrowserGroupMode
+  /** SB-6: the active Client-local ordering. Absent means no view owner and the
+   *  historical Activity order. */
+  readonly sortMode?: SessionBrowserSortMode
   readonly listError?: string
   readonly projectionError?: string
   readonly searchError?: string
@@ -398,9 +470,11 @@ export interface SessionBrowserPanelRequest {
   ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
   /** The raw Host position of a Folder (1-based) even when no move is legal. */
   readonly workspaceOrderPosition?: (target: WorkspaceFolderTarget) => { readonly hostPosition: number; readonly hostCount: number } | undefined
-  /** SB-3: the ONE Client-local archive-filter write. Absent = this composition
-   *  has no filter owner, so F4/the View page is not painted. */
-  readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
+  /** SB-3/SB-6: the ONE Client-local view-option write. Absent = this
+   *  composition has no view owner, so F4/the View page is not painted. One
+   *  call mutates exactly one field; the shared read owner decides whether the
+   *  change is an archive re-projection or a Group/Sort-only publication. */
+  readonly onSetViewOption?: (option: SessionBrowserViewOption) => void
   readonly onClose: () => void
 }
 

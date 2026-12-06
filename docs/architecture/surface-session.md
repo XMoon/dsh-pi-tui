@@ -63,8 +63,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   a proven registry-global pin set leads in official MRU order ahead of the
   ordinary priority order, without changing a row's real Activity classification;
   visible active priorities are then Needs, Working, Completed unread, then ordinary
-  history, each ordered by official `updatedAt` with the previous order as the
-  tie-break. Working is the parent's official running OR a proven direct local
+  history under the Activity sort, each ordered by official `updatedAt` with the
+  previous order as the tie-break; the Updated sort keeps the same proven pin MRU
+  and orders the remaining rows by `updatedAt` only. External Activity updates
+  may reorder Activity rows; under Updated they only change a row's real status
+  and visibility eligibility. Working is the parent's official running OR a proven direct local
   child running count; a positive count is shown whole and `0` is never painted
   as a fact. Only
   ordinary history is watermarked, and the watermark is RENDERER-LOCAL to one
@@ -88,6 +91,26 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   selects the first newly revealed ordinary history row. The operation
   disappears when history is exhausted. Folder, Session and Show more are
   separate typed targets, not PickerGroup headers.
+- **Group, Sort and the archive filter are ONE Client-local preference.** The
+  existing `SessionBrowserViewOwner` owns all three: Group is Workspace
+  (default), Tree or Flat; Sort is Activity (default) or Updated; the archive
+  filter keeps Hide (default), Show and Only. They live in memory for the Client
+  runtime root: closing/reopening the Browser, a Session switch or a surface
+  revision that keeps the root preserve them, while a new Client root starts at
+  the defaults. They never persist, never reach the Host and never add a Host
+  read; a Group/Sort change repaints the accepted cut without re-listing,
+  re-searching or changing the query generation, while an Archive change keeps
+  its existing re-projection/admission. Workspace keeps the existing
+  one-row-per-registered-Folder view. Tree nests only really registered
+  Workspaces under their nearest registered ancestor by Host path spelling and
+  segment boundary (case-sensitive; Windows drive/UNC separators are unified,
+  a POSIX backslash stays a path character), so an unregistered intermediate
+  path never creates a synthetic Folder. Flat lists the shared eligible corpus
+  once in global order with no Folder, quota or watermark; an explicit Flat is
+  distinct from the honest unavailability fallback. Current/Next and their real
+  ancestor chain are promoted per sibling list and default-open, but an
+  ancestor expanded only for a descendant never spends its own ordinary
+  history quota.
 - **PiTUI fills spare list rows with ordinary history until the viewport or the
   real roster is exhausted.** In the ORDINARY Browse list the panel raises the
   watermark of ALREADY EXPANDED groups by ONE ordinary row per step while this
@@ -433,7 +456,8 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   borrows the Client-root observation and never keeps a second archive set. Hide
   is the default filter; Show and Only present archived rows read-only and Only
   with a ready empty result paints `No archived sessions` (an unknown archive
-  view never claims empty). A non-default filter is named in the header. Every
+  view never claims empty). A non-default Group, Sort or archive filter is named
+  in the Browse header; Search never implies a Browse grouping or order. Every
   archived row carries the shared marker (`Archived · ` in the native label,
   the shared archived state in PiTUI rows) and stays readable, inspectable,
   copyable and searchable, but never Open/Resume/Return, Rename, Fork or prompt;
@@ -535,8 +559,13 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Rename editor is the SAME one-lease title editor as the selected-Session
   Rename (one Input, cursor, painted-Save admission and Back/Cancel ladder);
   only the verb, admission and hint differ.
-  `F4` opens the same-lease Archived-sessions view (Hide/Show/Only) and a
-  selection applies immediately with no Host write. Archive first performs a
+  `F4` opens the same-lease View Options page: Group (Workspace/Tree/Flat),
+  Sort (Activity/Updated) and Archived (Hide/Show/Only) as eight typed rows with
+  three current values and ONE cursor. A selection applies exactly that ONE
+  field immediately and returns to the same Browse/Search context; Back applies
+  nothing, and there is no Save/Apply step or Host write. A short body windows
+  the same eight-row page, keeps every option keyboard/wheel-reachable and keeps
+  a real Back. Archive first performs a
   normal write; only the Host's typed active refusal offers the explicit
   Stop-and-Archive page, which defaults to Cancel and shows the real activity,
   the queued-input risk and the retained history. A successful archive notice
@@ -693,8 +722,9 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   row while the groups and statuses repaint truthfully.
 
 Authority: `TuiApp.openSessionWorkspace` + `SessionWorkspacePanel`,
-`projectPiTuiWorkspaceTree` (the ONE PiTUI action-row adapter over the shared
-visible tree), `buildSessionWorkspaceView` (the ONE pure classifier),
+`SessionBrowserViewOwner`, `projectPiTuiWorkspaceTree` (the ONE PiTUI action-row
+adapter over the shared visible tree), `buildSessionWorkspaceView` (the ONE
+pure classifier),
 `SessionBrowserReadOwner`, `SessionWorkspaceFactsPort` and the Client-root
 forwarded-answer eligibility view; sink: the leased fullscreen screen.
 
