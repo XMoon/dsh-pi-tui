@@ -42,15 +42,21 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@xmoon76/pi-tui'
-import type {
-  SessionBrowserAnswerEligibility,
-  SessionBrowserArchiveFact,
-  SessionBrowserArchiveFilter,
-  SessionBrowserNewSessionSettlement,
-  SessionBrowserReadSnapshot,
-  SessionBrowserRow,
-  SessionBrowserSearchResult,
-  SessionInspectorSelection,
+import {
+  SESSION_BROWSER_VIEW_OPTIONS,
+  currentSessionBrowserViewOptionIds,
+  sessionBrowserViewOptionLabel,
+  type SessionBrowserAnswerEligibility,
+  type SessionBrowserArchiveFact,
+  type SessionBrowserGroupMode,
+  type SessionBrowserNewSessionSettlement,
+  type SessionBrowserReadSnapshot,
+  type SessionBrowserRow,
+  type SessionBrowserSearchResult,
+  type SessionBrowserSortMode,
+  type SessionBrowserViewOption,
+  type SessionBrowserViewOptionId,
+  type SessionInspectorSelection,
 } from '../../app/command/session-browser-presentation.ts'
 import {
   SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE,
@@ -92,6 +98,7 @@ import {
   currentWorkspaceOf,
   isOrdinaryRecentRow,
   visibleWorkspaceBrowserRows,
+  workspaceOwnDefaultExpanded,
   type SessionWorkspacePriority,
   type SessionWorkspaceGroupView,
   type SessionWorkspacePin,
@@ -206,9 +213,9 @@ export interface SessionWorkspacePanelHost {
     target: SessionForkTarget,
     liveAdmission?: () => boolean,
   ) => Promise<SessionForkActionOutcome>
-  /** SB-3: the ONE Client-local archive-filter write. Absent = this
-   *  composition has no filter owner, so F4/the View page is not painted. */
-  readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
+  /** SB-3/SB-6: the ONE Client-local view-option write. Absent = this
+   *  composition has no view owner, so F4/the View page is not painted. */
+  readonly onSetViewOption?: (option: SessionBrowserViewOption) => void
   /** SB-5: the registered-Folder verbs of ONE painted official Workspace. The
    *  target is a Host Workspace id; the shared owner owns the business
    *  admission (the Folder is still in the accepted ready view) and re-checks
@@ -287,9 +294,6 @@ const WIDE_TWO_FACT_MIN_COLUMNS = 120
  *  one real compact fact row. The split decision never depends on loading/error
  *  data. */
 const INSPECTOR_SPLIT_MIN_BUDGET = 6
-/** The two plain cells that make a Session a CHILD of its Folder row. `> ` stays
- *  in the fixed tree gutter, so the bullet and the identity move together. */
-const SESSION_TREE_INDENT = 2
 /** The title cells a Folder or tagged Session row keeps before a secondary fact
  *  or a right-aligned status/count group may take the rest of the row. */
 const MIN_TITLE_CELLS = 8
@@ -371,10 +375,13 @@ interface SessionActionsPage {
   pending: SessionActionItem | undefined
 }
 
-/** The SB-3-only View page: Archived sessions Hide/Show/Only. */
+/** The SB-6 View Options page: three section headings over their eight
+ *  candidate rows. `offset` is the physical window into that grouped page when
+ *  the body grant is too short; the cursor only ever rests on a candidate. */
 interface SessionViewPage {
   readonly returnFocus: 'list' | 'search-results'
   index: number
+  offset: number
 }
 
 /** The explicit Stop-and-Archive danger confirmation. It exists only after the
@@ -457,11 +464,13 @@ interface FolderConfirmPage {
   busy: boolean
 }
 
-const ARCHIVE_FILTER_OPTIONS: readonly SessionBrowserArchiveFilter[] = ['hide', 'show', 'only']
-const ARCHIVE_FILTER_LABELS: Readonly<Record<SessionBrowserArchiveFilter, string>> = {
-  hide: 'Hide',
-  show: 'Show',
-  only: 'Only',
+/** The shared View Options candidate table. The label/order/current authority
+ *  is the SAME table the TSP presenter consumes. */
+const VIEW_OPTION_COUNT = SESSION_BROWSER_VIEW_OPTIONS.length
+
+/** The option at one table index (the table is a fixed, exhaustive list). */
+function viewOptionAt(index: number): (typeof SESSION_BROWSER_VIEW_OPTIONS)[number] {
+  return SESSION_BROWSER_VIEW_OPTIONS[Math.min(Math.max(0, index), VIEW_OPTION_COUNT - 1)]!
 }
 
 /** Truncate one rendered line to the pane width and pad it with plain spaces. */
@@ -751,7 +760,7 @@ type SessionBarAction =
 /** A wheel-only viewport row. It carries no id/action and is never a click
  *  target; the panel routes it to the EXISTING selection or scroll method of
  *  its pane. */
-type WheelZoneKind = 'wheel-browse' | 'wheel-results' | 'wheel-reader' | 'wheel-inspector'
+type WheelZoneKind = 'wheel-browse' | 'wheel-results' | 'wheel-reader' | 'wheel-inspector' | 'wheel-view'
 
 /** One painted mouse target of the LAST frame. `xEnd` is inclusive and every
  *  range is the REAL painted cell range: a truncated/omitted target has none. */
@@ -778,7 +787,7 @@ interface HitRegion {
 
 /** Whether one painted region is a wheel-only viewport row (never a click). */
 function isWheelZone(kind: HitRegion['kind']): kind is WheelZoneKind {
-  return kind === 'wheel-browse' || kind === 'wheel-results' || kind === 'wheel-reader' || kind === 'wheel-inspector'
+  return kind === 'wheel-browse' || kind === 'wheel-results' || kind === 'wheel-reader' || kind === 'wheel-inspector' || kind === 'wheel-view'
 }
 
 /** One pane render: the painted lines plus the regions in pane coordinates. */
@@ -854,7 +863,7 @@ export class SessionWorkspacePanel implements Component {
   /** SB-3 page rows the LAST frame really painted: an Enter/click can never
    *  commit a row the current height did not paint. */
   private lastPaintedActionItems: readonly SessionActionItem[] = []
-  private lastPaintedFilterOptions: readonly SessionBrowserArchiveFilter[] = []
+  private lastPaintedViewOptions: readonly SessionBrowserViewOptionId[] = []
   private lastPaintedConfirmCancel = false
   private lastPaintedConfirmStop = false
   /** The visible-title collisions of THIS frame's real identity slots. Only a
@@ -1246,10 +1255,23 @@ export class SessionWorkspacePanel implements Component {
     return this.paintView ?? this.view()
   }
 
+  /** The Sessionless chooser always presents the Workspace projection; the
+   *  user's saved grouping is not overwritten and applies again to an ordinary
+   *  Browser open. */
+  private effectiveGroupMode(): SessionBrowserGroupMode {
+    return this.chooserMode() ? 'workspace' : this.snapshot.groupMode ?? 'workspace'
+  }
+
+  private effectiveSortMode(): SessionBrowserSortMode {
+    return this.snapshot.sortMode ?? 'activity'
+  }
+
   private view(priorIdOrder?: readonly string[]): SessionWorkspaceView {
     return buildSessionWorkspaceView({
       rows: this.snapshot.rows,
       archiveFilter: this.snapshot.archiveFilter,
+      groupMode: this.effectiveGroupMode(),
+      sortMode: this.effectiveSortMode(),
       activity: this.activity,
       status: this.status,
       answerEligibility: this.answerEligibility,
@@ -1265,8 +1287,11 @@ export class SessionWorkspacePanel implements Component {
     })
   }
 
+  /** The real eligible corpus count of the current mode. Flat has no Folder
+   *  groups, so summing group ids would paint 0; every mode's `listIds` is the
+   *  ONE eligible corpus and never double-counts. */
   private visibleSessionCount(view: SessionWorkspaceView = this.frameView()): number {
-    return view.groups.reduce((count, group) => count + group.ids.length, 0)
+    return view.listIds.length
   }
 
   /** The groups to paint: ALWAYS the live classification. An Activity update
@@ -1344,7 +1369,10 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private folderRowOf(row: PiTuiWorkspaceTreeRow): PiTuiWorkspaceTreeRow | undefined {
-    if (row.kind === 'folder') return row
+    if (row.kind === 'folder') {
+      if (row.parentWorkspaceId === undefined) return undefined
+      return this.treeRowsCache.find(candidate => candidate.kind === 'folder' && candidate.workspaceId === row.parentWorkspaceId)
+    }
     if (row.kind === 'addDirectory') return undefined
     return this.treeRowsCache.find(candidate => candidate.kind === 'folder' && candidate.workspaceId === row.workspaceId)
   }
@@ -3016,15 +3044,15 @@ export class SessionWorkspacePanel implements Component {
     }
   }
 
-  /** F4: open the Archived-sessions Hide/Show/Only page. */
+  /** F4: open the same-lease View Options page (Group/Sort/Archived). */
   private openView(): void {
-    if (this.host.onSetArchiveFilter === undefined) return
+    if (this.host.onSetViewOption === undefined) return
     if (this.chooserMode() || this.directoryEntryActive) return
     if (this.snapshot.resumePending || this.newSessionPending !== undefined) return
-    const current = this.snapshot.archiveFilter ?? 'hide'
     this.viewPage = {
       returnFocus: this.focus === 'search-results' ? 'search-results' : 'list',
-      index: Math.max(0, ARCHIVE_FILTER_OPTIONS.indexOf(current)),
+      index: 0,
+      offset: 0,
     }
     this.focus = 'view'
     this.host.requestRender()
@@ -3042,11 +3070,11 @@ export class SessionWorkspacePanel implements Component {
     const page = this.viewPage
     if (page === undefined) return
     if (matchesKey(data, Key.up)) {
-      page.index = (page.index - 1 + ARCHIVE_FILTER_OPTIONS.length) % ARCHIVE_FILTER_OPTIONS.length
+      page.index = (page.index - 1 + VIEW_OPTION_COUNT) % VIEW_OPTION_COUNT
       return this.host.requestRender()
     }
     if (matchesKey(data, Key.down)) {
-      page.index = (page.index + 1) % ARCHIVE_FILTER_OPTIONS.length
+      page.index = (page.index + 1) % VIEW_OPTION_COUNT
       return this.host.requestRender()
     }
     if (matchesKey(data, Key.home)) {
@@ -3054,23 +3082,33 @@ export class SessionWorkspacePanel implements Component {
       return this.host.requestRender()
     }
     if (matchesKey(data, Key.end)) {
-      page.index = ARCHIVE_FILTER_OPTIONS.length - 1
+      page.index = VIEW_OPTION_COUNT - 1
       return this.host.requestRender()
     }
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-      const filter = ARCHIVE_FILTER_OPTIONS[page.index]!
-      if (this.lastPaintedFilterOptions.includes(filter)) this.applyViewFilter(filter)
+      const option = viewOptionAt(page.index)
+      if (this.lastPaintedViewOptions.includes(option.id)) this.applyViewOption(option.option)
     }
   }
 
-  /** A View selection applies immediately to the SAME Browse view and returns
-   *  to it; there is no Save/Apply step and no Host write. */
-  private applyViewFilter(filter: SessionBrowserArchiveFilter): void {
+  /** ONE View selection applies immediately to the SAME Browse view and
+   *  returns to it; there is no Save/Apply step and no Host write. */
+  private applyViewOption(option: SessionBrowserViewOption): void {
     const page = this.viewPage
     if (page === undefined) return
+    // Commit the return BEFORE the owner can synchronously notify/render.
     this.viewPage = undefined
     this.focus = page.returnFocus
-    this.host.onSetArchiveFilter?.(filter)
+    this.host.onSetViewOption?.(option)
+    this.host.requestRender()
+  }
+
+  /** The View page's ONE keyboard/wheel position move. Keyboard wraps; the
+   *  wheel navigates within the real eight-candidate range. */
+  private moveViewSelection(delta: number): void {
+    const page = this.viewPage
+    if (page === undefined || delta === 0) return
+    page.index = Math.min(Math.max(0, page.index + delta), VIEW_OPTION_COUNT - 1)
     this.host.requestRender()
   }
 
@@ -3480,9 +3518,18 @@ export class SessionWorkspacePanel implements Component {
     }
     const rows = this.treeRows()
     const index = rows.findIndex(candidate => candidate.id === row.id)
-    const next = index < 0 ? undefined : rows[index + 1]
-    if (next === undefined || next.kind === 'folder') return
-    this.selectedBrowseRowId = next.id
+    if (index < 0) return
+    // The first real DIRECT child may itself be a nested Folder or the inline
+    // New action: Right only MOVES onto it; Enter is still its own verb. A
+    // following sibling is never a child, so an expanded empty Folder is inert.
+    const child = rows.slice(index + 1).find((candidate) => {
+      if (candidate.kind === 'addDirectory' || candidate.depth !== row.depth + 1) return false
+      return candidate.kind === 'folder'
+        ? candidate.parentWorkspaceId === row.workspaceId
+        : candidate.workspaceId === row.workspaceId
+    })
+    if (child === undefined) return
+    this.selectedBrowseRowId = child.id
     this.host.requestRender()
   }
 
@@ -3492,7 +3539,13 @@ export class SessionWorkspacePanel implements Component {
     if (row === undefined) return
     this.browseSelectionUserOwned = true
     if (row.kind === 'folder') {
-      if (row.expanded) this.toggleWorkspace(row.workspaceId)
+      if (row.expanded) {
+        this.toggleWorkspace(row.workspaceId)
+        return
+      }
+      if (row.parentWorkspaceId === undefined) return
+      const parent = this.treeRows().find(candidate => candidate.kind === 'folder' && candidate.workspaceId === row.parentWorkspaceId)
+      if (parent !== undefined) this.selectedBrowseRowId = parent.id
       return
     }
     if (row.kind === 'addDirectory') return
@@ -3869,6 +3922,13 @@ export class SessionWorkspacePanel implements Component {
         this.pressed = undefined
         if (this.focus === 'inspector' && this.inspectorPage !== undefined) this.scrollInspectorPage(delta)
         return consumed
+      case 'wheel-view':
+        // The grouped View page owns its own body navigation; the wheel moves
+        // the same cursor the keyboard uses, within the real row range.
+        if (this.focus !== 'view' || this.viewPage === undefined) return consumed
+        this.pressed = undefined
+        this.moveViewSelection(delta)
+        return consumed
     }
   }
 
@@ -3973,8 +4033,8 @@ export class SessionWorkspacePanel implements Component {
             if (this.focus === 'view') {
               const page = this.viewPage
               if (page !== undefined) {
-                const filter = ARCHIVE_FILTER_OPTIONS[page.index]!
-                if (this.lastPaintedFilterOptions.includes(filter)) this.applyViewFilter(filter)
+                const option = viewOptionAt(page.index)
+                if (this.lastPaintedViewOptions.includes(option.id)) this.applyViewOption(option.option)
               }
               return
             }
@@ -4031,11 +4091,15 @@ export class SessionWorkspacePanel implements Component {
           return
         }
         if (this.focus === 'view') {
-          const filter = ARCHIVE_FILTER_OPTIONS.find(candidate => candidate === region.id)
+          const option = SESSION_BROWSER_VIEW_OPTIONS.find(candidate => candidate.id === region.id)
           const page = this.viewPage
-          if (filter === undefined || page === undefined || !this.lastPaintedFilterOptions.includes(filter)) return
-          page.index = ARCHIVE_FILTER_OPTIONS.indexOf(filter)
-          this.applyViewFilter(filter)
+          const index = option === undefined ? -1 : SESSION_BROWSER_VIEW_OPTIONS.indexOf(option)
+          if (option === undefined || index < 0 || page === undefined
+            || !this.lastPaintedViewOptions.includes(option.id)) return
+          page.index = index
+          // PiTUI page rows commit on the real painted click; the shared owner
+          // applies exactly this one option and the page returns to Browse.
+          this.applyViewOption(option.option)
           return
         }
         if (this.focus === 'confirm') {
@@ -4138,7 +4202,7 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedActionItems = []
     this.lastPaintedFolderActionItems = []
     this.lastPaintedFolderConfirmRemove = false
-    this.lastPaintedFilterOptions = []
+    this.lastPaintedViewOptions = []
     this.lastPaintedConfirmCancel = false
     this.lastPaintedConfirmStop = false
     this.browseIdentityIds = new Set()
@@ -4259,7 +4323,7 @@ export class SessionWorkspacePanel implements Component {
       return { line: fit(`${color.textStrong(title)}${color.textMuted(identity)}`, width), regions: [] }
     }
     if (this.focus === 'view') {
-      return { line: fit(`${color.textStrong('View Options')}${color.textMuted(' · Archived sessions')}`, width), regions: [] }
+      return { line: fit(color.textStrong('View Options'), width), regions: [] }
     }
     if (this.focus === 'rename') {
       const page = this.sessionRenamePage()
@@ -4277,20 +4341,47 @@ export class SessionWorkspacePanel implements Component {
     const title = this.chooserMode() ? 'Choose workspace' : 'Sessions'
     const filter = this.snapshot.archiveFilter
     const filterLabel = filter === 'only' ? 'Archived only' : filter === 'show' ? 'Archived shown' : undefined
-    const count = ` · ${this.visibleSessionCount()}${filterLabel === undefined ? '' : ` · ${filterLabel}`}`
-    const left = `${color.textStrong(title)}${color.textMuted(count)}`
+    // A non-default Group/Sort is named in the SAME Browse context row. Search
+    // does not imply a Browse order, so it keeps the historical count/filter.
+    const groupMode = this.effectiveGroupMode()
+    const sortMode = this.effectiveSortMode()
+    // An explicit Flat is a real user choice at every proof state; a Tree claim
+    // needs the official membership the tree nests. An unavailable baseline
+    // paints the honest flat fallback and never claims the saved Tree view.
+    const groupLabel = this.searchMode || groupMode === 'workspace'
+      ? undefined
+      : groupMode === 'flat' ? 'Flat' : this.workspaces.proven ? 'Tree' : undefined
+    const sortLabel = this.searchMode || sortMode === 'activity' ? undefined : 'Updated'
+    const modeParts = [groupLabel, sortLabel, filterLabel].filter((part): part is string => part !== undefined)
+    const baseCount = ` · ${this.visibleSessionCount()}`
+    const baseLeft = `${color.textStrong(title)}${color.textMuted(baseCount)}`
+    const leftWithAllModes = `${baseLeft}${color.textMuted(modeParts.map(part => ` · ${part}`).join(''))}`
     if (this.directoryEntryActive || this.focus === 'reader') {
       // The inline path editor and the Reader each own the keyboard: no visible
       // or clickable / Search target may enter another presentation behind them.
-      return { line: fit(left, width), regions: [] }
+      return { line: fit(leftWithAllModes, width), regions: [] }
     }
     // The header owns the View entry point and Search; both are real painted
     // targets only while this frame's root list owns the input.
-    const showView = this.host.onSetArchiveFilter !== undefined
+    // The Sessionless chooser refuses the View page, so it must not paint its
+    // hint either: a painted entry that the same frame's route rejects is an
+    // inert affordance. The TSP chooser suppresses the same entry.
+    const showView = this.host.onSetViewOption !== undefined && !this.chooserMode()
       && (this.focus === 'list' || this.focus === 'search-results')
     const viewText = `View [${SESSION_WORKSPACE_CHORDS.view.label}]`
     const trailingText = showView ? `${viewText} · / Search` : '/ Search'
     const trailing = color.textMuted(trailingText)
+    // The header is ONE row: keep the complete count/status whole and drop a
+    // whole non-default mode part (Group, then Sort, then Archive) instead of
+    // slicing a word when the right-hand entry leaves too few cells.
+    let modeLabel = ''
+    for (const part of modeParts) {
+      const candidate = `${modeLabel} · ${part}`
+      if (visibleWidth(baseLeft) + visibleWidth(color.textMuted(candidate)) + 1 + visibleWidth(trailing) <= width) {
+        modeLabel = candidate
+      }
+    }
+    const left = `${baseLeft}${color.textMuted(modeLabel)}`
     const line = withTrailing(left, trailing, width)
     const regions: HitRegion[] = []
     if (width > visibleWidth(trailing)) {
@@ -4463,6 +4554,14 @@ export class SessionWorkspacePanel implements Component {
     const recentIds = new Map<string, readonly string[]>()
     for (const group of view.groups) {
       if (!expanded.has(group.workspaceId)) continue
+      // A Folder auto-expanded ONLY to reveal a descendant is not a place to
+      // spend unrelated ordinary history: its own quota stays zero. A Folder
+      // the user really expanded (or More'd) and one opened by its OWN
+      // Current/Next/active/pin proof remain eligible, exactly like the
+      // single-Folder view.
+      const userExpanded = this.workspaceHistoryLimit.has(group.workspaceId)
+        || this.workspaceExpanded.get(group.workspaceId) === true
+      if (!userExpanded && !workspaceOwnDefaultExpanded(view, group.workspaceId)) continue
       // Only an already drained watermark skips the roster filter; the real
       // ordinary recent count is the ONE growth ceiling, never a fixed
       // automatic cap. A known pin is always visible and never charges the
@@ -4550,7 +4649,8 @@ export class SessionWorkspacePanel implements Component {
     // workspace chooser, Search, Reader and the Host editor never move it, and the
     // wide layout already charged its global status lines against the pane
     // budget (so only the single column pays `chrome`).
-    if (!this.searchMode && !this.chooserMode() && this.focus === 'list' && !this.directoryEntryActive && !this.disposed && this.workspaces.proven) {
+    if (!this.searchMode && !this.chooserMode() && this.focus === 'list' && !this.directoryEntryActive && !this.disposed
+      && this.workspaces.proven && view.groupMode !== 'flat') {
       const listCapacity = Math.max(0, budget - (chrome ? this.renderStatusLines(width).length : 0))
       this.growWorkspaceHistory(view, listCapacity)
     }
@@ -4603,7 +4703,7 @@ export class SessionWorkspacePanel implements Component {
       const fact = view.rowsById.get(entry.sessionId)
       if (row === undefined || fact === undefined) return []
       const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
-      const prefix = this.browseRowLayout(row, fact, grouped, width, false, false).titlePrefix
+      const prefix = this.browseRowLayout(row, fact, grouped, width, false, false, entry.depth).titlePrefix
       return [{ id: entry.sessionId, prefix, title: row.title === undefined ? '' : sanitizedPhysicalLine(row.title) }]
     }))
     let painted = 0
@@ -4645,6 +4745,8 @@ export class SessionWorkspacePanel implements Component {
     }
     if (entry.kind === 'folder') {
       const disclosure = entry.expanded ? color.textDim('▾ ') : color.textDim('▸ ')
+      const treeIndent = '  '.repeat(Math.max(0, entry.depth))
+      const indentCells = visibleWidth(treeIndent)
       const label = sanitizedPhysicalLine(`${entry.title} · ${entry.total}`)
       const suffix = entry.current ? ' · Current' : entry.next ? ' · Next' : ''
       // Trustworthy Needs/Working counts are an independent right-hand fact
@@ -4661,7 +4763,7 @@ export class SessionWorkspacePanel implements Component {
         parts.map(part => part.paint(part.text)).join(color.textMuted(' · '))
       const bothCounts = paintCounts(countParts)
       const nonzeroCounts = paintCounts(countParts.filter(part => part.nonzero))
-      const available = Math.max(1, width - 4)
+      const available = Math.max(1, width - 4 - indentCells)
       const identity = `${label}${suffix}`
       // Show the zero-bearing pair only when the complete identity still fits;
       // otherwise a non-zero-only group wins before the label loses its tail.
@@ -4679,11 +4781,12 @@ export class SessionWorkspacePanel implements Component {
       const paintedLabel = truncateToWidth(label, labelBudget, '…', false)
       const paintedIdentity = `${selected ? color.textStrong(paintedLabel) : color.text(paintedLabel)}${suffixText}`
       lines.push(fit(
-        `${marker}${disclosure}${padColumn(paintedIdentity, identityBudget)}${counts === '' ? '' : `  ${counts}`}`,
+        `${marker}${treeIndent}${disclosure}${padColumn(paintedIdentity, identityBudget)}${counts === '' ? '' : `  ${counts}`}`,
         width,
       ))
       // The disclosure owns its two cells; a click on the label only selects.
-      if (width > 2) regions.push({ kind: 'folder-toggle', id: entry.workspaceId, xStart: 2, xEnd: Math.min(width - 1, 3), line })
+      const toggleStart = 2 + indentCells
+      if (width > toggleStart) regions.push({ kind: 'folder-toggle', id: entry.workspaceId, xStart: toggleStart, xEnd: Math.min(width - 1, toggleStart + 1), line })
       regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
       this.lastPaintedTreeIds.push(entry.id)
       return true
@@ -4692,7 +4795,7 @@ export class SessionWorkspacePanel implements Component {
       // A proved hidden quiet current blank moves its marker onto this EXISTING
       // action: `+ New session [current]`. The chip is atomic and the action's
       // real identity/press route is unchanged.
-      const prefix = `${marker}  ${color.textMuted('+ ')}`
+      const prefix = `${marker}${'  '.repeat(Math.max(0, entry.depth))}${color.textMuted('+ ')}`
       const chip = entry.current ? color.textMuted(` ${CURRENT_CHIP_TEXT}`) : ''
       const labelCells = Math.max(0, width - visibleWidth(prefix) - visibleWidth(chip))
       const label = selected ? color.textStrong('New session') : color.text('New session')
@@ -4703,7 +4806,7 @@ export class SessionWorkspacePanel implements Component {
     }
     if (entry.kind === 'showMore') {
       const label = `Show more sessions · ${entry.remaining} remaining`
-      lines.push(fit(`${marker}    ${selected ? color.textStrong(label) : color.textMuted(label)}`, width))
+      lines.push(fit(`${marker}${'  '.repeat(Math.max(0, entry.depth + 1))}${selected ? color.textStrong(label) : color.textMuted(label)}`, width))
       regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
       this.lastPaintedTreeIds.push(entry.id)
       return true
@@ -4712,7 +4815,7 @@ export class SessionWorkspacePanel implements Component {
     const fact = this.frameView().rowsById.get(entry.sessionId)
     if (row === undefined || fact === undefined) return false
     const grouped = this.rowGroupedUnderOfficialWorkspace(entry.workspaceId)
-    lines.push(this.browseRowLine(row, fact, grouped, selected, width))
+    lines.push(this.browseRowLine(row, fact, grouped, selected, width, entry.depth))
     regions.push({ kind: 'tree-row', id: entry.id, xStart: 0, xEnd: Math.max(0, width - 1), line })
     this.lastPaintedBrowseIds.push(entry.sessionId)
     this.lastPaintedTreeIds.push(entry.id)
@@ -5408,24 +5511,74 @@ export class SessionWorkspacePanel implements Component {
     return { lines: lines.slice(0, budget), regions }
   }
 
+  /** ONE same-lease View Options page: three non-selectable section headings
+   *  over their eight option rows. The cursor only visits option rows; each
+   *  group's current value owns the atomic `[current]` chip. A short grant
+   *  windows the SAME grouped page and only the rows this frame really painted
+   *  are click/wheel/Enter targets. */
   private renderViewPage(width: number, budget: number): PaneRender {
     const page = this.viewPage
     if (page === undefined || budget <= 0) return { lines: [], regions: [] }
     const lines: string[] = []
     const regions: HitRegion[] = []
-    const current = this.snapshot.archiveFilter ?? 'hide'
-    if (budget >= 5) lines.push(fit(color.textDim('Archived sessions'), width))
-    const painted: SessionBrowserArchiveFilter[] = []
-    for (const [index, filter] of ARCHIVE_FILTER_OPTIONS.entries()) {
-      if (lines.length >= budget) break
-      const marker = current === filter ? '(*)' : '( )'
-      const label = `${marker} ${ARCHIVE_FILTER_LABELS[filter]}`
-      lines.push(this.pageRowLine(label, index === page.index, width))
-      regions.push({ kind: 'page-row', id: filter, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
-      painted.push(filter)
+    const currentIds = currentSessionBrowserViewOptionIds(
+      this.effectiveGroupMode(),
+      this.effectiveSortMode(),
+      this.snapshot.archiveFilter ?? 'hide',
+    )
+    type ViewEntry =
+      | { readonly kind: 'heading'; readonly label: string }
+      | { readonly kind: 'option'; readonly index: number; readonly option: (typeof SESSION_BROWSER_VIEW_OPTIONS)[number]; readonly current: boolean }
+    const entries: ViewEntry[] = []
+    let section: string | undefined
+    for (const [index, option] of SESSION_BROWSER_VIEW_OPTIONS.entries()) {
+      if (option.section !== section) {
+        section = option.section
+        entries.push({ kind: 'heading', label: option.section })
+      }
+      entries.push({ kind: 'option', index, option, current: currentIds.includes(option.id) })
     }
-    this.lastPaintedFilterOptions = painted
+    const capacity = Math.max(1, budget)
+    const selectedLine = entries.findIndex(entry => entry.kind === 'option' && entry.index === page.index)
+    const maxOffset = Math.max(0, entries.length - capacity)
+    let offset = Math.min(Math.max(0, page.offset), maxOffset)
+    offset = rebaseOffset(offset, Math.max(0, selectedLine), entries.length, capacity)
+    // Keep the current group's heading visible when the grant can carry it with
+    // the selected row; a one-row grant necessarily shows the option alone.
+    if (capacity >= 2 && selectedLine >= 0) {
+      let headingLine = selectedLine
+      while (headingLine >= 0 && entries[headingLine]?.kind !== 'heading') headingLine -= 1
+      if (headingLine >= 0 && selectedLine - headingLine + 1 <= capacity && offset > headingLine) offset = headingLine
+    }
+    page.offset = offset
+    const painted: SessionBrowserViewOptionId[] = []
+    const end = Math.min(entries.length, offset + capacity)
+    for (let line = offset; line < end; line += 1) {
+      const entry = entries[line]!
+      if (entry.kind === 'heading') {
+        lines.push(fit(color.textMuted(entry.label), width))
+        continue
+      }
+      lines.push(this.viewOptionRowLine(entry.option.label, entry.index === page.index, entry.current, width))
+      regions.push({ kind: 'page-row', id: entry.option.id, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
+      painted.push(entry.option.id)
+    }
+    this.lastPaintedViewOptions = painted
+    // The grouped page body is the page's ONE wheel viewport; the action bar
+    // stays the physical last row and Back remains reachable on every height.
+    if (painted.length > 0) regions.push(...this.wheelZoneRegions('wheel-view', 0, lines.length, width))
     return { lines: lines.slice(0, budget), regions }
+  }
+
+  /** One candidate row: the shared `> ` + bold selection device and the atomic
+   *  `[current]` state chip. The chip yields whole before the readable label
+   *  would be squeezed below one cell; it is never sliced. */
+  private viewOptionRowLine(label: string, selected: boolean, current: boolean, width: number): string {
+    const prefix = selected ? color.primary('> ') : '  '
+    const chip = current && width - 2 >= 2 + CURRENT_CHIP_CELLS + 1 ? color.textMuted(`  ${CURRENT_CHIP_TEXT}`) : ''
+    const labelCells = Math.max(1, width - 2 - visibleWidth(chip))
+    const painted = truncateToWidth(label, labelCells, '…', false)
+    return fit(`${prefix}${selected ? color.textStrong(painted) : color.text(painted)}${chip}`, width)
   }
 
   private renderConfirmPage(width: number, budget: number): PaneRender {
@@ -5740,6 +5893,7 @@ export class SessionWorkspacePanel implements Component {
     width: number,
     showId: boolean,
     selected: boolean,
+    depth: number = 1,
   ): { readonly line: string; readonly titlePrefix: string } {
     const current = row.id === this.options.currentSessionId
     const pinned = fact.pin === 'pinned'
@@ -5747,10 +5901,11 @@ export class SessionWorkspacePanel implements Component {
     // SB-3: an archived row carries the explicit shared marker; it consumes
     // the row's own cells, never the status/current identity reservation.
     const archiveMark = row.archive === 'archived' ? color.textDim('Archived · ') : ''
+    const treeIndent = '  '.repeat(Math.max(0, depth))
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
     const title = row.title === undefined ? undefined : sanitizedPhysicalLine(row.title)
     const titled = title !== undefined && title.trim() !== ''
-    const contentWidth = Math.max(1, width - 2 - SESSION_TREE_INDENT - visibleWidth(archiveMark))
+    const contentWidth = Math.max(1, width - 2 - visibleWidth(treeIndent) - visibleWidth(archiveMark))
     const age = color.textMuted(formatSessionAge(row.updatedAt))
     const cwd = grouped ? undefined : color.textDim(workspaceKey(row.cwd))
     const baseIdentity = (titled ? visibleWidth(title) : visibleWidth(shortId))
@@ -5765,12 +5920,12 @@ export class SessionWorkspacePanel implements Component {
         const identityBudget = contentWidth - 2 - metaCells
         const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
         return {
-          line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${padColumn(identity, identityBudget)}  ${meta}`, width),
+          line: fit(`${marker}${treeIndent}${archiveMark}${padColumn(identity, identityBudget)}  ${meta}`, width),
           titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current, pinned),
         }
       }
       return {
-        line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned })}`, width),
+        line: fit(`${marker}${treeIndent}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned })}`, width),
         titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned),
       }
     }
@@ -5819,13 +5974,13 @@ export class SessionWorkspacePanel implements Component {
     const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current, pinned })
     const left = `${identity}${tail}`
     return {
-      line: fit(`${marker}${' '.repeat(SESSION_TREE_INDENT)}${archiveMark}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
+      line: fit(`${marker}${treeIndent}${archiveMark}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
       titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current, pinned),
     }
   }
 
-  private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, grouped: boolean, selected: boolean, width: number): string {
-    return this.browseRowLayout(row, fact, grouped, width, this.browseIdentityIds.has(row.id), selected).line
+  private browseRowLine(row: SessionBrowserRow, fact: SessionWorkspaceRowFact, grouped: boolean, selected: boolean, width: number, depth = 1): string {
+    return this.browseRowLayout(row, fact, grouped, width, this.browseIdentityIds.has(row.id), selected, depth).line
   }
 
   /** Compose ONE Search result row with the SAME title-first identity. The
@@ -6080,7 +6235,7 @@ export class SessionWorkspacePanel implements Component {
       }
       const rowsPainted = this.focus === 'actions'
         ? this.lastPaintedActionItems.length > 0
-        : this.lastPaintedFilterOptions.length > 0
+        : this.lastPaintedViewOptions.length > 0
       const segments: SessionBarSegment[] = []
       if (rowsPainted) {
         segments.push({ text: 'Select [Enter]', priority: 7, short: 'Select', action: 'page-select', ink: 'primary' })

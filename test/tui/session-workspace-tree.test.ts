@@ -30,15 +30,17 @@ function folder(workspaceId: string, expanded: boolean): WorkspaceBrowserRow {
     expanded,
     current: false,
     next: false,
+    official: true,
+    depth: 0,
   }
 }
 
 function session(workspaceId: string, sessionId: string): WorkspaceBrowserRow {
-  return { kind: 'session', id: `session:${sessionId}`, workspaceId, sessionId }
+  return { kind: 'session', id: `session:${sessionId}`, workspaceId, sessionId, depth: 1 }
 }
 
 function showMore(workspaceId: string): WorkspaceBrowserRow {
-  return { kind: 'showMore', id: `more:${workspaceId}`, workspaceId, remaining: 3 }
+  return { kind: 'showMore', id: `more:${workspaceId}`, workspaceId, remaining: 3, depth: 1 }
 }
 
 const official = (...ids: string[]): ReadonlySet<string> => new Set(ids)
@@ -57,6 +59,7 @@ test('an expanded official Folder grows its first-child New row and keeps every 
     id: 'action:new-session:ws-a',
     workspaceId: 'ws-a',
     current: false,
+    depth: 1,
   })
   // Every shared row keeps its own id and order; only PiTUI rows are added.
   const shared = rows.filter(row => row.kind === 'folder' || row.kind === 'session' || row.kind === 'showMore')

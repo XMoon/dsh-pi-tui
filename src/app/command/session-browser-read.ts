@@ -16,6 +16,7 @@ import {
   type SessionBrowserAnswerEligibility,
   type SessionBrowserArchiveFact,
   type SessionBrowserArchiveFilter,
+  type SessionBrowserGroupMode,
   type SessionBrowserListState,
   type SessionBrowserPanelHandle,
   type SessionBrowserReadSnapshot,
@@ -25,8 +26,10 @@ import {
   type SessionBrowserRow,
   type SessionBrowserSearchResult,
   type SessionBrowserSearchState,
+  type SessionBrowserSortMode,
   type SessionBrowserPresentation,
   type SessionBrowserSubject,
+  type SessionBrowserViewOption,
   type SessionBrowserWorkspaceSnapshot,
   type SessionInspectorSelection,
   type SessionInspectorSnapshot,
@@ -151,7 +154,10 @@ interface ActiveRead {
   workspaceArchiveUnsubscribe: (() => void) | undefined
   /** The active archive filter of this open (borrowed from the root view). */
   archiveFilter: SessionBrowserArchiveFilter
-  archiveFilterUnsubscribe: (() => void) | undefined
+  /** The active grouping/ordering of this open (borrowed from the same root view). */
+  groupMode: SessionBrowserGroupMode
+  sortMode: SessionBrowserSortMode
+  viewUnsubscribe: (() => void) | undefined
   /** The accepted roster's painted semantics: the ONE input of the roster
    *  delta, so an unchanged official list never bumps the revision or restarts
    *  projections/search. */
@@ -440,6 +446,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
     ...(workspaceSnapshotOf(panel) === undefined ? {} : { workspace: workspaceSnapshotOf(panel)! }),
     archiveFilter: panel.archiveFilter,
+    groupMode: panel.groupMode,
+    sortMode: panel.sortMode,
     ...(panel.listError === undefined ? {} : { listError: panel.listError }),
     ...(panel.projectionError === undefined ? {} : { projectionError: panel.projectionError }),
     ...(panel.searchError === undefined ? {} : { searchError: panel.searchError }),
@@ -802,9 +810,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const workspaceArchiveUnsubscribe = panel.workspaceArchiveUnsubscribe
     panel.workspaceArchiveUnsubscribe = undefined
     workspaceArchiveUnsubscribe?.()
-    const archiveFilterUnsubscribe = panel.archiveFilterUnsubscribe
-    panel.archiveFilterUnsubscribe = undefined
-    archiveFilterUnsubscribe?.()
+    const viewUnsubscribe = panel.viewUnsubscribe
+    panel.viewUnsubscribe = undefined
+    viewUnsubscribe?.()
     const unsubscribeEligibility = panel.eligibilitySubscription
     panel.eligibilitySubscription = undefined
     unsubscribeEligibility?.()
@@ -1309,15 +1317,32 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (panel.publicationDepth === 0) publish(panel)
   }
 
-  /** Borrow the ONE Client-root archive/membership observation: the accepted
-   *  snapshot paints the projection and every later accepted change repaints
-   *  it. The observation outlives this open; abort only unsubscribes. */
-  /** ONE archive-filter change: re-project the accepted roster, retire a
-   *  target or accepted search result the filter no longer admits, and
-   *  republish. Nothing is dispatched and no Host read starts. */
-  const applyArchiveFilter = (panel: ActiveRead): void => {
+  /** ONE Client-local view-option change. Group/Sort are pure display
+   *  derivations: the accepted rows/metadata/activity/workspace cut is already
+   *  sufficient, so they only republish the SAME snapshot with the new values
+   *  (no list/search/projection/Host read and no query-generation change). An
+   *  Archive change keeps its existing re-projection: the accepted search
+   *  results and the selected Inspector are re-validated under the new corpus.
+   */
+  const applyViewChange = (panel: ActiveRead): void => {
     if (!isActive(panel)) return
-    panel.archiveFilter = options.sessionBrowserView?.filter() ?? panel.archiveFilter
+    const view = options.sessionBrowserView
+    if (view === undefined) return
+    const nextGroup = view.groupMode()
+    const nextSort = view.sortMode()
+    const nextArchive = view.filter()
+    const archiveChanged = nextArchive !== panel.archiveFilter
+    const displayChanged = archiveChanged
+      || nextGroup !== panel.groupMode
+      || nextSort !== panel.sortMode
+    if (!displayChanged) return
+    panel.groupMode = nextGroup
+    panel.sortMode = nextSort
+    panel.archiveFilter = nextArchive
+    if (!archiveChanged) {
+      publish(panel)
+      return
+    }
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
     if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
     const inspectorId = panel.inspectorId
@@ -1581,7 +1606,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         workspaceError: undefined,
         workspaceArchiveUnsubscribe: undefined,
         archiveFilter: options.sessionBrowserView?.filter() ?? 'hide',
-        archiveFilterUnsubscribe: undefined,
+        groupMode: options.sessionBrowserView?.groupMode() ?? 'workspace',
+        sortMode: options.sessionBrowserView?.sortMode() ?? 'activity',
+        viewUnsubscribe: undefined,
         rosterSemantics: '',
         activityHandle: undefined,
         activityUnsubscribe: undefined,
@@ -1770,7 +1797,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
           ...(options.sessionBrowserView === undefined
             ? {}
-            : { onSetArchiveFilter: (filter: SessionBrowserArchiveFilter) => options.sessionBrowserView!.setFilter(filter) }),
+            : { onSetViewOption: (option: SessionBrowserViewOption) => options.sessionBrowserView!.setOption(option) }),
           onResumeIntent: (intent) => {
             if (intent.source === 'direct') return
             requestResume(panel, intent, [
@@ -1824,8 +1851,8 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       }
       startWorkspaceObservation(panel)
       if (options.sessionBrowserView !== undefined) {
-        panel.archiveFilterUnsubscribe = options.sessionBrowserView.subscribe(() => {
-          applyArchiveFilter(panel)
+        panel.viewUnsubscribe = options.sessionBrowserView.subscribe(() => {
+          applyViewChange(panel)
         })
       }
       // Subscribe before the first read so an eligibility change cannot land in

@@ -13,14 +13,24 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { SessionBrowserAnswerEligibility, SessionBrowserArchiveFilter, SessionBrowserRow } from '../../src/app/command/session-browser-presentation.ts'
+import type {
+  SessionBrowserAnswerEligibility,
+  SessionBrowserArchiveFilter,
+  SessionBrowserGroupMode,
+  SessionBrowserRow,
+  SessionBrowserSortMode,
+} from '../../src/app/command/session-browser-presentation.ts'
 import type { SessionActivityFact, SessionWorkspaceFact } from '../../src/runtime/session-workspace-facts-port.ts'
 import type { SessionBrowserStatusRow } from '../../src/runtime/session-browser-status.ts'
 import {
   buildSessionWorkspaceView,
   visibleWorkspaceBrowserRows,
   currentWorkspaceOf,
+  owningWorkspaceFolderPath,
+  workspaceDefaultExpanded,
+  workspaceFolderPath,
   workspaceMembershipOf,
+  workspaceOwnDefaultExpanded,
   type SessionWorkspaceScope,
 } from '../../src/tui/presentation/session-workspace-view.ts'
 
@@ -80,10 +90,14 @@ function view(input: {
   readonly currentSessionId?: string
   readonly priorIdOrder?: readonly string[]
   readonly archiveFilter?: SessionBrowserArchiveFilter
+  readonly groupMode?: SessionBrowserGroupMode
+  readonly sortMode?: SessionBrowserSortMode
 }) {
   return buildSessionWorkspaceView({
     rows: input.rows,
     archiveFilter: input.archiveFilter,
+    groupMode: input.groupMode,
+    sortMode: input.sortMode,
     activity: input.activity,
     answerEligibility: input.eligibility,
     status: input.status,
@@ -770,4 +784,268 @@ test('unknown, unproven and archived pin facts never fabricate a marker or reord
   const folder = visible[0]
   if (folder?.kind === 'folder') assert.equal(folder.expanded, false,
     'a hidden pinned blank does not default-expand its Folder')
+})
+
+test('Updated orders by official updatedAt only while the proven pin MRU still leads', () => {
+  const rows = [
+    row('needs-old', 1_000),
+    row('working-new', 4_000),
+    row('recent-mid', 3_000),
+    row('pinned-old', 500),
+    row('pinned-new', 900),
+    row('tie-a', 2_000),
+    row('tie-b', 2_000),
+  ]
+  const facts = [
+    question('needs-old'),
+    activity('working-new', { running: true, attention: 'none', attentionSourceState: 'known' }),
+    activity('pinned-old', { attention: 'none', attentionSourceState: 'known' }),
+    activity('pinned-new', { attention: 'none', attentionSourceState: 'known' }),
+  ]
+  const built = view({
+    rows,
+    activity: facts,
+    eligibility: [live('needs-old')],
+    workspaces: [workspace('ws-a', rows.map(entry => entry.id))],
+    proven: true,
+    pinnedSessionIds: ['pinned-old', 'pinned-new'],
+    sortMode: 'updated',
+  })
+  assert.deepEqual(built.groups[0]!.ids, [
+    'pinned-old',
+    'pinned-new',
+    'working-new',
+    'recent-mid',
+    'tie-a',
+    'tie-b',
+    'needs-old',
+  ], 'pin MRU leads, then pure updatedAt; priority never reorders')
+  assert.equal(built.rowsById.get('needs-old')!.priority, 'needs', 'the real Activity fact is unchanged')
+  assert.equal(built.rowsById.get('working-new')!.priority, 'working', 'the real Activity fact is unchanged')
+
+  const tied = view({
+    rows: [row('tie-a', 2_000), row('tie-b', 2_000)],
+    activity: [
+      activity('tie-a', { attention: 'none', attentionSourceState: 'known' }),
+      activity('tie-b', { attention: 'none', attentionSourceState: 'known' }),
+    ],
+    sortMode: 'updated',
+    priorIdOrder: ['tie-b', 'tie-a'],
+  })
+  assert.deepEqual(tied.listIds, ['tie-b', 'tie-a'], 'the previous order is the deterministic Updated tie-break')
+})
+
+test('the official nearest registered ancestor is the only tree parent', () => {
+  // POSIX, Windows drive/UNC separator unify, Host case sensitivity, the
+  // strict segment boundary and the POSIX backslash character are all real
+  // inputs of the same rule.
+  assert.equal(workspaceFolderPath('C:\\repo\\'), 'C:/repo')
+  assert.equal(workspaceFolderPath('\\\\server\\share\\'), '//server/share')
+  assert.equal(workspaceFolderPath('/repo/a/'), '/repo/a')
+  assert.equal(workspaceFolderPath('/repo/a\\b'), '/repo/a\\b')
+  assert.equal(owningWorkspaceFolderPath('/repo/a/b', ['/repo', '/repo/a', '/repo/a/b']), '/repo/a')
+  assert.equal(owningWorkspaceFolderPath('/repo/ab', ['/repo/a']), undefined, 'same prefix is not an ancestor')
+  assert.equal(owningWorkspaceFolderPath('/repo/a/b', ['/repo']), '/repo', 'the nearest registered ancestor wins')
+  assert.equal(owningWorkspaceFolderPath('C:\\repo\\sub', ['C:\\repo']), 'C:\\repo')
+  assert.equal(owningWorkspaceFolderPath('C:/repo/sub', ['c:/repo']), undefined, 'Host spelling stays case-sensitive')
+  assert.equal(owningWorkspaceFolderPath('C:/other', ['/repo']), undefined, 'different dialects never match')
+  assert.equal(owningWorkspaceFolderPath('\\\\server\\share\\sub', ['\\\\server\\share']), '\\\\server\\share')
+  assert.equal(owningWorkspaceFolderPath('/repo/a\\b', ['/repo/a']), undefined, 'a POSIX backslash is a path character')
+})
+
+test('Tree nests only registered descendants, keeps registry sibling order and preserves Current promotion', () => {
+  const rows = [
+    row('root-session', 7_000, { title: 'Root' }),
+    row('child-session', 6_000, { title: 'Child' }),
+    row('deep-session', 5_000, { title: 'Deep' }),
+    row('sibling-session', 4_000, { title: 'Sibling' }),
+    row('other-session', 3_000, { title: 'Other' }),
+  ]
+  const workspaces: SessionWorkspaceFact[] = [
+    { workspaceId: 'ws-x', path: '/repo/x', title: 'X', sessionIds: [] },
+    { workspaceId: 'ws-root', path: '/repo/root', title: 'Root', sessionIds: ['root-session'] },
+    { workspaceId: 'ws-child', path: '/repo/root/child', title: 'Child', sessionIds: ['child-session'] },
+    { workspaceId: 'ws-deep', path: '/repo/root/child/unregistered/deep', title: 'Deep', sessionIds: ['deep-session'] },
+    { workspaceId: 'ws-sibling', path: '/repo/root/child2', title: 'Sibling', sessionIds: ['sibling-session'] },
+    { workspaceId: 'ws-other', path: '/repo/other', title: 'Other', sessionIds: ['other-session'] },
+  ]
+  const built = view({
+    rows,
+    workspaces,
+    proven: true,
+    currentSessionId: 'deep-session',
+    groupMode: 'tree',
+  })
+  const expanded = new Map([
+    ['ws-root', true],
+    ['ws-child', true],
+    ['ws-deep', true],
+    ['ws-sibling', true],
+    ['ws-other', true],
+  ])
+  const historyLimit = new Map([
+    ['ws-root', 8],
+    ['ws-child', 8],
+    ['ws-sibling', 8],
+    ['ws-other', 8],
+  ])
+  const visible = visibleWorkspaceBrowserRows(built, { expanded, historyLimit }, undefined, 'deep-session')
+  const folders = visible.filter(entry => entry.kind === 'folder')
+  assert.deepEqual(folders.map(entry => [entry.workspaceId, entry.depth, entry.parentWorkspaceId]), [
+    ['ws-root', 0, undefined],
+    ['ws-child', 1, 'ws-root'],
+    ['ws-deep', 2, 'ws-child'],
+    ['ws-sibling', 1, 'ws-root'],
+    ['ws-x', 0, undefined],
+    ['ws-other', 0, undefined],
+  ], 'the current ancestor chain leads each sibling list; the unregistered intermediate adds no Folder')
+  assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => [entry.sessionId, entry.depth]), [
+    ['root-session', 1],
+    ['child-session', 2],
+    ['deep-session', 3],
+    ['sibling-session', 2],
+    ['other-session', 1],
+  ], 'each Folder paints its own rows before its nested child Folders in registry order')
+  assert.equal(workspaceDefaultExpanded(built, 'ws-root'), true, 'the Current ancestor chain defaults open')
+  assert.equal(workspaceDefaultExpanded(built, 'ws-child'), true)
+  assert.equal(workspaceDefaultExpanded(built, 'ws-deep'), true)
+  assert.equal(workspaceOwnDefaultExpanded(built, 'ws-root'), false,
+    'the root is expanded only for its descendant: its own ordinary quota stays zero')
+  assert.equal(workspaceDefaultExpanded(built, 'ws-sibling'), false)
+
+  const collapsed = visibleWorkspaceBrowserRows(built, {
+    expanded: new Map([['ws-root', false]]),
+    historyLimit: new Map(),
+  }, undefined, 'deep-session')
+  assert.deepEqual(collapsed.map(entry => entry.id), [
+    'workspace:ws-root',
+    'workspace:ws-x',
+    'workspace:ws-other',
+  ], 'the ancestor collapse hides the whole nested subtree')
+})
+
+test('Flat renders the eligible corpus once, with no Folder or quota', () => {
+  const rows = [row('old', 1_000), row('new', 5_000), row('middle', 3_000), row('pinned', 500)]
+  const built = view({
+    rows,
+    activity: [
+      question('old'),
+      activity('new', { running: true, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    eligibility: [live('old')],
+    workspaces: [
+      { workspaceId: 'ws-a', path: '/a', title: 'A', sessionIds: ['old', 'new'] },
+      { workspaceId: 'ws-b', path: '/b', title: 'B', sessionIds: ['middle', 'pinned'] },
+    ],
+    proven: true,
+    pinnedSessionIds: ['pinned'],
+    groupMode: 'flat',
+  })
+  const visible = visibleWorkspaceBrowserRows(built, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(visible.map(entry => entry.kind), ['session', 'session', 'session', 'session'])
+  assert.deepEqual(visible.map(entry => entry.kind === 'session' ? entry.sessionId : undefined), [
+    'pinned', 'old', 'new', 'middle',
+  ], 'the whole corpus is globally ordered exactly once; the proven pin leads')
+  assert.ok(visible.every(entry => entry.kind !== 'session' || entry.depth === 0), 'Flat rows carry no tree depth')
+  assert.equal(built.listIds.length, 4)
+  assert.equal(new Set(built.listIds).size, 4, 'no duplicate eligible row')
+
+  const updated = view({
+    rows,
+    workspaces: [
+      { workspaceId: 'ws-a', path: '/a', title: 'A', sessionIds: ['old', 'new'] },
+      { workspaceId: 'ws-b', path: '/b', title: 'B', sessionIds: ['middle', 'pinned'] },
+    ],
+    proven: true,
+    groupMode: 'flat',
+    sortMode: 'updated',
+  })
+  assert.deepEqual(updated.listIds, ['new', 'middle', 'old', 'pinned'], 'without a proven pin set the same updatedAt order applies')
+})
+
+test('synthetic groups stay at the Tree root and never become a registered Folder', () => {
+  const rows = [row('assigned', 3_000), row('ambiguous', 2_000), row('unassigned', 1_000)]
+  const built = view({
+    rows,
+    workspaces: [
+      { workspaceId: 'ws-a', path: '/a', title: 'A', sessionIds: ['assigned', 'ambiguous'] },
+      { workspaceId: 'ws-b', path: '/b', title: 'B', sessionIds: ['ambiguous'] },
+    ],
+    proven: true,
+    groupMode: 'tree',
+  })
+  const expanded = new Map([['ws-a', true], ['ws-b', true], ['ambiguous', true], ['unassigned', true]])
+  const historyLimit = new Map([['ws-a', 8], ['ws-b', 8], ['ambiguous', 8], ['unassigned', 8]])
+  const visible = visibleWorkspaceBrowserRows(built, { expanded, historyLimit })
+  assert.deepEqual(visible.filter(entry => entry.kind === 'folder').map(entry => [entry.workspaceId, entry.official, entry.depth]), [
+    ['ws-a', true, 0],
+    ['ws-b', true, 0],
+    ['ambiguous', false, 0],
+    ['unassigned', false, 0],
+  ])
+  assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => [entry.sessionId, entry.workspaceId, entry.depth]), [
+    ['assigned', 'ws-a', 1],
+    ['ambiguous', 'ambiguous', 1],
+    ['unassigned', 'unassigned', 1],
+  ])
+})
+
+test('duplicate registered paths stay distinct roots and do not merge their children', () => {
+  const rows = [row('a', 3_000), row('b', 2_000), row('child', 1_000)]
+  const built = view({
+    rows,
+    workspaces: [
+      { workspaceId: 'ws-a', path: '/dup', title: 'A', sessionIds: ['a'] },
+      { workspaceId: 'ws-b', path: '/dup', title: 'B', sessionIds: ['b'] },
+      { workspaceId: 'ws-c', path: '/dup/child', title: 'C', sessionIds: ['child'] },
+    ],
+    proven: true,
+    groupMode: 'tree',
+  })
+  const visible = visibleWorkspaceBrowserRows(built, {
+    expanded: new Map([['ws-a', true], ['ws-b', true], ['ws-c', true]]),
+    historyLimit: new Map([['ws-a', 8], ['ws-b', 8], ['ws-c', 8]]),
+  })
+  assert.deepEqual(visible.filter(entry => entry.kind === 'folder').map(entry => [entry.workspaceId, entry.depth, entry.parentWorkspaceId]), [
+    ['ws-a', 0, undefined],
+    ['ws-c', 1, 'ws-a'],
+    ['ws-b', 0, undefined],
+  ], 'the duplicate path is not merged and the child attaches to the first registered spelling only')
+  assert.deepEqual(visible.filter(entry => entry.kind === 'session').map(entry => [entry.sessionId, entry.depth]), [
+    ['a', 1],
+    ['child', 2],
+    ['b', 1],
+  ])
+})
+
+test('Updated is the one order in the unproven fallback and explicit Flat stays root-level', () => {
+  const rows = [
+    row('needs-old', 100),
+    row('recent-new', 500),
+    row('working-mid', 300),
+  ]
+  const facts = [
+    question('needs-old'),
+    activity('working-mid', { running: true, attention: 'none', attentionSourceState: 'known' }),
+    activity('recent-new', { attention: 'none', attentionSourceState: 'known' }),
+  ]
+  const updated = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false, sortMode: 'updated' })
+  assert.deepEqual(updated.listIds, ['recent-new', 'working-mid', 'needs-old'],
+    'Updated never falls back to Activity priority when membership is unproven')
+  const fallback = visibleWorkspaceBrowserRows(updated, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(fallback.map(entry => [entry.kind, entry.kind === 'session' ? entry.depth : undefined]), [
+    ['session', 1], ['session', 1], ['session', 1],
+  ], 'the non-Flat unproven fallback keeps its historical child indent')
+
+  const flat = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false, groupMode: 'flat', sortMode: 'updated' })
+  const flatRows = visibleWorkspaceBrowserRows(flat, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(flatRows.map(entry => [entry.kind, entry.kind === 'session' ? entry.sessionId : undefined, entry.depth]), [
+    ['session', 'recent-new', 0],
+    ['session', 'working-mid', 0],
+    ['session', 'needs-old', 0],
+  ], 'explicit Flat is root-level and keeps the shared Updated order without a baseline')
+
+  const activityOrder = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false })
+  assert.deepEqual(activityOrder.listIds, ['needs-old', 'working-mid', 'recent-new'],
+    'Activity keeps its historical unproven priority order')
 })
