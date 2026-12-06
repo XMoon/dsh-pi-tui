@@ -9135,6 +9135,12 @@ test('a selected Move whose verb the next frame no longer offers commits nothing
   h.vt.sendInput('\r')
   await h.paint()
   assert.deepEqual(moves, [], 'the stale selection committed nothing: it was not remapped onto Move down')
+  assert.ok(!h.view().includes('Title: Beta'), 'nor onto the first row (rename) in its place')
+  // The arrows re-enter the list from "nowhere": Down selects the first verb
+  // this harness offers (it installs only the Move verb).
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> Move down/m.test(h.view()), 'Down re-enters the repainted menu at its first verb')
   // A fresh explicit gesture on the repainted menu is legitimate.
   h.vt.sendInput('d')
   await h.paint()

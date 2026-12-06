@@ -4417,7 +4417,9 @@ test('a natively selected Move whose verb the next frame no longer offers commit
   const moves: string[] = []
   let published: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
   const source = folderWorkspaceFacts()
+  const renames: string[] = []
   const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => { renames.push(`${target.workspaceId}:${rawTitle}`); return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' } },
     onMoveWorkspace: async (target, direction) => {
       moves.push(`${target.workspaceId}:${direction}`)
       return { kind: 'moved', workspaceIds: [...published], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
@@ -4440,11 +4442,19 @@ test('a natively selected Move whose verb the next frame no longer offers commit
   await waitUntil('the page re-projects with Move up gone', () =>
     String(props(pane).subtitle).includes('Host order: 1 / 3') && !items(pane).some((item) => item.id === 'action:move-up'))
   assert.notEqual(props(pane).selected, 'action:move-down', 'the withdrawn selection is NOT remapped onto Move down')
-  // The footer Select commits the SELECTED verb — withdrawn — so nothing is
-  // dispatched (never the opposite move that took the row).
+  // BOTH commit routes — the list's own Enter and the footer Select — commit the
+  // SELECTED verb, which was withdrawn: nothing is dispatched (never the
+  // opposite move that took the row, and never the first row either).
+  pane.key('\r')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(moves, [], 'the list Enter committed nothing for a withdrawn selection')
   sendPickerAction(pane, 'select', BROWSER)
   await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.deepEqual(moves, [], 'the stale selection committed nothing')
+  assert.deepEqual(moves, [], 'the footer Select committed nothing for a withdrawn selection')
+  assert.equal(renames.length, 0, 'the first row (rename) was not committed in its place')
+  // The arrows re-enter the list from "nowhere": Down selects the first verb.
+  pane.key('\u001b[B')
+  await waitUntil('Down re-enters the list at its first verb', () => props(pane).selected === 'action:rename-workspace')
   // A fresh explicit gesture on the re-projected page is legitimate.
   await chooseMenuItem(pane, 'Move down [D]')
   await waitUntil('the fresh gesture reached the shared owner', () => moves.length === 1)

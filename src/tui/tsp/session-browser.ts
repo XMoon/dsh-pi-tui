@@ -3287,9 +3287,13 @@ export class TspSessionBrowser {
     const count = panel.page === 'view'
       ? ARCHIVE_FILTERS.length
       : panel.actionsPage?.items.length ?? 0
+    // The Actions page's keyboard position is the SELECTED verb's own; a
+    // selection the projection withdrew is "nowhere" (-1), never the first row.
     const at = panel.page === 'view'
       ? panel.viewPage?.index ?? 0
-      : panel.actionsPage === undefined || panel.actionsPage.selected === undefined ? 0 : Math.max(0, panel.actionsPage.items.indexOf(panel.actionsPage.selected))
+      : panel.actionsPage === undefined || panel.actionsPage.selected === undefined
+        ? -1
+        : panel.actionsPage.items.indexOf(panel.actionsPage.selected)
     // SB-4A: the ONE local unmodified `p` shortcut inside the Actions page
     // only. It commits the SAME explicit sink as `Select`/Enter and exists only
     // while the exact page paints the applicable pin/unpin item.
@@ -3321,11 +3325,14 @@ export class TspSessionBrowser {
       return undefined
     }
     if (key.name === 'up' || key.name === 'home') {
-      return { kind: 'menu-highlight', index: key.name === 'home' ? 0 : Math.max(0, at - 1) }
+      // From "nowhere" the arrows re-enter the list at its end / start.
+      return { kind: 'menu-highlight', index: key.name === 'home' ? 0 : at < 0 ? count - 1 : Math.max(0, at - 1) }
     }
     if (key.name === 'down' || key.name === 'end') {
-      return { kind: 'menu-highlight', index: key.name === 'end' ? count - 1 : Math.min(count - 1, at + 1) }
+      return { kind: 'menu-highlight', index: key.name === 'end' ? count - 1 : at < 0 ? 0 : Math.min(count - 1, at + 1) }
     }
+    // Enter commits the selected verb itself: with no selection (withdrawn)
+    // this is -1 and commits nothing — never the row that took its place.
     if (key.name === 'enter') return { kind: 'menu-commit', index: at }
     return undefined
   }
