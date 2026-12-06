@@ -573,12 +573,19 @@ export class SessionArchiveActionOwner {
       const key = ids.join('\u0000')
       if (acceptedOrders.at(-1) !== key) acceptedOrders.push(key)
     }
+    // The witness records the orders the ROOT really accepted (the committed
+    // view, after the observation merged the frame), never a raw payload.
     record(observation.snapshot().items.map(item => item.workspaceId))
     let resolveFollowed!: (value: 'order-observed' | 'invalidated' | 'target-gone' | 'abandoned') => void
     const followed = new Promise<'order-observed' | 'invalidated' | 'target-gone' | 'abandoned'>(resolve => { resolveFollowed = resolve })
     const unsubscribe = observation.subscribe(frame => {
-      if (frame !== undefined && (frame.type === 'baseline' || frame.type === 'replace')) record(frame.items.map(item => item.workspaceId))
-      else if (frame !== undefined && frame.type === 'order') record(frame.workspaceIds)
+      // Every notification arrives AFTER the observation committed its frame:
+      // the committed view is the accepted order content (an unrelated
+      // archive/pin frame leaves it unchanged, so nothing is recorded).
+      if (frame !== undefined && (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'order')) {
+        const current = observation.snapshot()
+        if (current.state === 'ready') record(current.items.map(item => item.workspaceId))
+      }
       const pending = pendingAck
       if (pending === undefined) return
       const current = observation.snapshot()

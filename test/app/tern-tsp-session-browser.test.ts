@@ -1896,6 +1896,37 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   await waitUntil('Back returns to Browse', () => picker(pane) !== undefined && details(pane) === undefined)
 })
 
+test('a pane without input+field offers no Folder Rename verb either, while Move and Remove stay', async (t) => {
+  // The registered-Folder Rename opens the SAME native `field`+`input`
+  // editor as the Session Rename: the ONE composition-boundary capability
+  // omission withholds both verbs, and never the editor-free Move/Remove.
+  const folderRenames: string[] = []
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, {
+    kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'picker', 'row', 'overlay', 'text', 'button'],
+    features: ['flow', 'styles', 'scroll'],
+  }, source.facts, {
+    onRenameWorkspace: async (target, rawTitle) => { folderRenames.push(`${target.workspaceId}:${rawTitle}`); return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' } },
+    onMoveWorkspace: async () => ({ kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }),
+    onRemoveWorkspace: async (target) => ({ kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }),
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(['ws-folder-a', 'ws-folder-b', 'ws-folder-c'])(target, direction),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  const labels = items(pane).map((item) => String(item.label))
+  assert.equal(labels.includes('Rename workspace [R]'), false,
+    `a pane without input+field offers no Folder Rename verb: ${JSON.stringify(labels)}`)
+  assert.ok(labels.includes('Move up [U]') && labels.includes('Move down [D]') && labels.includes('Remove workspace [X]'),
+    `the editor-free Folder verbs stay: ${JSON.stringify(labels)}`)
+  assert.equal(layerNodes(pane, BROWSER).some((node) => node.k === 'field' || node.k === 'input'), false,
+    'no unsupported editor node reaches a pane that cannot draw it')
+  assert.deepEqual(folderRenames, [], 'no Folder Rename write is dispatched')
+  assert.equal(m.fatals.length, 0)
+})
+
 test('native Session: a KV re-render and a resize never remount the Reader body', async (t) => {
   // The Reader's scroll target is the body node the frame REALLY drew, addressed by
   // the id the SDK assigned it. The grid keys identify a GROUP within one reading, so

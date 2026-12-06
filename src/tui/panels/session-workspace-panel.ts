@@ -384,17 +384,28 @@ interface SessionConfirmPage {
   busy: boolean
 }
 
-/** The same-lease selected-Session title editor. It owns ONE raw title buffer
- *  and the exact painted target/revision/format it opened for; Save re-enters
- *  the action owner's admission and never writes optimistically. */
-interface SessionRenamePage {
-  readonly sessionId: string
-  readonly returnFocus: 'list' | 'search-results'
-  readonly viewRevision: number
-  readonly formatStatus: 'current' | 'migration-required' | undefined
-  /** The ORIGINAL backend/read authority admitted for this editor. */
-  readonly intent: SessionRenameIntent
-}
+/** The ONE same-lease title editor. It owns ONE raw title buffer (the shared
+ *  `renameInput`) and the exact painted target it opened for; Save re-enters
+ *  the action owner's admission and never writes optimistically. The `kind`
+ *  tag selects the verb (a selected Session, or a registered Folder whose
+ *  target is a Host Workspace id, never a Session id); both share the same
+ *  Input, cursor, painted-input/Save admission and Back/Cancel lifecycle. */
+type SessionRenamePage =
+  | {
+    readonly kind: 'session'
+    readonly sessionId: string
+    readonly returnFocus: 'list' | 'search-results'
+    readonly viewRevision: number
+    readonly formatStatus: 'current' | 'migration-required' | undefined
+    /** The ORIGINAL backend/read authority admitted for this editor. */
+    readonly intent: SessionRenameIntent
+  }
+  | {
+    readonly kind: 'folder'
+    readonly workspaceId: string
+    readonly title: string
+    readonly viewRevision: number
+  }
 
 /** One actions-page item. The letters are the menu-local bare shortcuts. */
 type SessionActionItem = 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'fork'
@@ -429,13 +440,6 @@ interface FolderActionsPage {
 
 /** One Folder actions-page item. `u`/`d` are the menu-local move shortcuts. */
 type FolderActionItem = 'rename' | 'move-up' | 'move-down' | 'remove'
-
-/** SB-5: the same-lease Folder title editor over the raw official title. */
-interface FolderRenamePage {
-  readonly workspaceId: string
-  readonly title: string
-  readonly viewRevision: number
-}
 
 /** SB-5: the explicit Remove-registration danger confirmation. Cancel is the
  *  initial choice; Remove is selectable only while the exact target and BOTH
@@ -760,7 +764,6 @@ interface HitRegion {
     | 'directory-input'
     | 'directory-suggestion'
     | 'rename-input'
-    | 'folder-rename-input'
     | WheelZoneKind
   readonly id?: string
   readonly action?: SessionBarAction
@@ -865,6 +868,14 @@ export class SessionWorkspacePanel implements Component {
    *  raw durable title; rendering is display-sanitized without rewriting it. */
   private readonly renameInput = new Input({ prompt: 'Title: ' })
   private renamePage: SessionRenamePage | undefined
+  /** The ONE tagged title editor narrowed to its Folder variant (never a
+   *  second page or state). */
+  private folderRenamePage(): Extract<SessionRenamePage, { kind: 'folder' }> | undefined {
+    return this.renamePage?.kind === 'folder' ? this.renamePage : undefined
+  }
+  private sessionRenamePage(): Extract<SessionRenamePage, { kind: 'session' }> | undefined {
+    return this.renamePage?.kind === 'session' ? this.renamePage : undefined
+  }
   private renameSubmitting = false
   private renameInputPainted = false
   /** Whether the last frame really painted the readable Save segment. A
@@ -872,15 +883,6 @@ export class SessionWorkspacePanel implements Component {
   private renameSavePainted = false
   private renameInputDisplaySafe = true
   private lastRenameInputWidth = 0
-  /** SB-5: the same-lease Folder title editor over the raw official title.
-   *  It owns its OWN private Input so a Session edit can never leak into a
-   *  Workspace write; the same painted-input/painted-Save admission applies. */
-  private readonly folderRenameInput = new Input({ prompt: 'Title: ' })
-  private folderRenameSubmitting = false
-  private folderRenameInputPainted = false
-  private folderRenameSavePainted = false
-  private folderRenameInputDisplaySafe = true
-  private lastFolderRenameInputWidth = 0
   /** The ONE per-open inline Host-directory editor; `undefined` means the
    *  editor is closed. It owns the private Input, the Host home read and the
    *  latest prefix query generation. */
@@ -922,7 +924,6 @@ export class SessionWorkspacePanel implements Component {
    *  Session or Folder page stack owns the `actions`/`rename`/`confirm`
    *  seat at a time; a Folder page never carries a Session id. */
   private folderActionsPage: FolderActionsPage | undefined
-  private folderRenamePage: FolderRenamePage | undefined
   private folderConfirmPage: FolderConfirmPage | undefined
   private lastPaintedFolderActionItems: readonly FolderActionItem[] = []
   private lastPaintedFolderConfirmRemove = false
@@ -1027,8 +1028,7 @@ export class SessionWorkspacePanel implements Component {
       }
     }
     if (this.focus === 'rename') {
-      if (this.folderRenamePage !== undefined) return undefined
-      const page = this.renamePage
+      const page = this.sessionRenamePage()
       if (page === undefined || !this.actionTargetAdmitted(page.sessionId, page.returnFocus)) return undefined
       const workspace = this.snapshot.workspace
       if (workspace !== undefined && workspace.baselineProven && workspace.revision !== page.viewRevision) return undefined
@@ -1463,15 +1463,15 @@ export class SessionWorkspacePanel implements Component {
       this.folderConfirmPage = undefined
       this.focus = 'list'
     }
-    const folderRename = this.folderRenamePage
-    if (folderRename !== undefined && !this.folderRenameSubmitting && this.folderPageStale(folderRename)) {
-      this.folderRenamePage = undefined
-      this.folderRenameSubmitting = false
+    const folderRename = this.folderRenamePage()
+    if (folderRename !== undefined && !this.renameSubmitting && this.folderPageStale(folderRename)) {
+      this.renamePage = undefined
+      this.renameSubmitting = false
       this.folderActionsPage = undefined
       this.focus = 'list'
       this.statusMessage = 'Rename unavailable — view changed'
     }
-    const renamePage = this.renamePage
+    const renamePage = this.sessionRenamePage()
     if (renamePage !== undefined && !this.renameSubmitting
       && (!this.actionTargetAdmitted(renamePage.sessionId, renamePage.returnFocus)
         || (this.snapshot.workspace !== undefined
@@ -1584,8 +1584,7 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     if (this.focus === 'rename') {
-      if (this.folderRenamePage !== undefined) this.handleFolderRenameInput(data)
-      else this.handleRenameInput(data)
+      this.handleRenameInput(data)
       return
     }
     if (matchesKey(data, Key.escape)) {
@@ -2205,6 +2204,7 @@ export class SessionWorkspacePanel implements Component {
   private openRename(page: SessionActionsPage, admission: { readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }): void {
     if (this.host.onRenameSession === undefined || page.busy) return
     this.renamePage = {
+      kind: 'session',
       sessionId: page.sessionId,
       returnFocus: page.returnFocus,
       viewRevision: page.viewRevision,
@@ -2223,9 +2223,17 @@ export class SessionWorkspacePanel implements Component {
 
   /** Leave the editor. `keepActions` returns to the Actions page; otherwise
    *  the whole page stack returns to the captured list/result seat. */
+  /** Leave the shared editor. A Session page returns to its Actions page or
+   *  its captured list/result seat; a Folder page returns to the Folder
+   *  Actions page or the Browse list. Both clear the ONE tagged page and its
+   *  painted-input/Save admission. */
   private closeRename(keepActions: boolean): void {
     const page = this.renamePage
     if (page === undefined) return
+    if (page.kind === 'folder') {
+      this.closeFolderRename(keepActions)
+      return
+    }
     this.renamePage = undefined
     this.renameSubmitting = false
     this.renameInputPainted = false
@@ -2241,14 +2249,16 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private handleRenameInput(data: string): void {
-    const page = this.renamePage
-    if (page === undefined || this.renameSubmitting) return
+    if (this.renamePage === undefined || this.renameSubmitting) return
+    // Esc/Enter follow the ONE page's tag: the shared editor closes/saves
+    // through the same route for a Session or a Folder target.
     if (matchesKey(data, Key.escape)) {
       this.closeRename(true)
       return
     }
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-      this.saveRename()
+      if (this.renamePage.kind === 'folder') this.saveFolderRename()
+      else this.saveRename()
       return
     }
     this.renameInput.focused = true
@@ -2257,7 +2267,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private saveRename(): void {
-    const page = this.renamePage
+    const page = this.sessionRenamePage()
     const rename = this.host.onRenameSession
     if (page === undefined || rename === undefined || this.renameSubmitting) return
     if (!this.renameInputPainted || !this.renameSavePainted) return
@@ -2508,7 +2518,7 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
-  private folderTargetOf(page: FolderActionsPage | FolderRenamePage | FolderConfirmPage): WorkspaceFolderTarget {
+  private folderTargetOf(page: FolderActionsPage | Extract<SessionRenamePage, { kind: 'folder' }> | FolderConfirmPage): WorkspaceFolderTarget {
     return { workspaceId: page.workspaceId, viewRevision: page.viewRevision }
   }
 
@@ -2635,12 +2645,12 @@ export class SessionWorkspacePanel implements Component {
     switch (item) {
       case 'rename':
         if (this.host.onRenameWorkspace === undefined) return
-        this.folderRenamePage = { workspaceId: page.workspaceId, title: page.title, viewRevision: page.viewRevision }
-        this.folderRenameInput.setValue(page.title)
-        this.folderRenameInput.focused = true
-        this.folderRenameSubmitting = false
-        this.folderRenameInputPainted = false
-        this.folderRenameSavePainted = false
+        this.renamePage = { kind: 'folder', workspaceId: page.workspaceId, title: page.title, viewRevision: page.viewRevision }
+        this.renameInput.setValue(page.title)
+        this.renameInput.focused = true
+        this.renameSubmitting = false
+        this.renameInputPainted = false
+        this.renameSavePainted = false
         this.statusMessage = undefined
         this.focus = 'rename'
         this.host.requestRender()
@@ -2789,7 +2799,7 @@ export class SessionWorkspacePanel implements Component {
   private closeFolderActions(): void {
     this.folderActionsPage?.abandonFollow?.()
     this.folderActionsPage = undefined
-    this.folderRenamePage = undefined
+    this.renamePage = undefined
     this.folderConfirmPage = undefined
     if (this.focus === 'actions' || this.focus === 'rename' || this.focus === 'confirm') this.focus = 'list'
     this.host.requestRender()
@@ -2805,31 +2815,13 @@ export class SessionWorkspacePanel implements Component {
     this.closeFolderActions()
   }
 
-  /** Keyboard of the Folder title editor. The raw official title is the ONE
-   *  buffer; the Host trims the accepted value. */
-  private handleFolderRenameInput(data: string): void {
-    const page = this.folderRenamePage
-    if (page === undefined || this.folderRenameSubmitting) return
-    if (matchesKey(data, Key.escape)) {
-      this.closeFolderRename(true)
-      return
-    }
-    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
-      this.saveFolderRename()
-      return
-    }
-    this.folderRenameInput.focused = true
-    this.folderRenameInput.handleInput(data)
-    this.host.requestRender()
-  }
-
   private closeFolderRename(keepActions: boolean): void {
-    const page = this.folderRenamePage
+    const page = this.folderRenamePage()
     if (page === undefined) return
-    this.folderRenamePage = undefined
-    this.folderRenameSubmitting = false
-    this.folderRenameInputPainted = false
-    this.folderRenameSavePainted = false
+    this.renamePage = undefined
+    this.renameSubmitting = false
+    this.renameInputPainted = false
+    this.renameSavePainted = false
     if (keepActions && this.folderActionsPage !== undefined) {
       this.focus = 'actions'
     } else {
@@ -2841,11 +2833,11 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private saveFolderRename(): void {
-    const page = this.folderRenamePage
+    const page = this.folderRenamePage()
     const rename = this.host.onRenameWorkspace
-    if (page === undefined || rename === undefined || this.folderRenameSubmitting) return
-    if (!this.folderRenameInputPainted || !this.folderRenameSavePainted) return
-    const rawTitle = this.folderRenameInput.getValue()
+    if (page === undefined || rename === undefined || this.renameSubmitting) return
+    if (!this.renameInputPainted || !this.renameSavePainted) return
+    const rawTitle = this.renameInput.getValue()
     // A blank value is only an operability guard; the Host owns the official
     // trim/uniqueness decision and its real refusal keeps the edit intact.
     if (rawTitle.trim() === '') {
@@ -2858,14 +2850,14 @@ export class SessionWorkspacePanel implements Component {
       this.statusMessage = 'Rename unavailable — view changed'
       return
     }
-    this.folderRenameSubmitting = true
+    this.renameSubmitting = true
     this.statusMessage = undefined
     this.host.requestRender()
-    const liveSeat = (): boolean => !this.disposed && this.folderRenamePage === page
+    const liveSeat = (): boolean => !this.disposed && this.folderRenamePage() === page
       && this.focus === 'rename' && this.folderPageCurrent(page)
       && this.actionTargetAdmittedFolder(page.workspaceId)
     if (!liveSeat()) {
-      this.folderRenameSubmitting = false
+      this.renameSubmitting = false
       this.statusMessage = 'Rename unavailable — view changed'
       this.host.requestRender()
       return
@@ -2874,23 +2866,23 @@ export class SessionWorkspacePanel implements Component {
     try {
       pending = rename(this.folderTargetOf(page), rawTitle, liveSeat)
     } catch (error) {
-      this.folderRenameSubmitting = false
+      this.renameSubmitting = false
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
       this.host.requestRender()
       return
     }
     pending.then(outcome => this.settleFolderRename(page, outcome), error => {
       if (this.disposed) return
-      this.folderRenameSubmitting = false
+      this.renameSubmitting = false
       this.statusMessage = sanitizedPhysicalLine(safeErrorMessage(error))
       this.host.requestRender()
     })
   }
 
-  private settleFolderRename(page: FolderRenamePage, outcome: WorkspaceActionOutcome): void {
+  private settleFolderRename(page: Extract<SessionRenamePage, { kind: 'folder' }>, outcome: WorkspaceActionOutcome): void {
     if (this.disposed) return
-    this.folderRenameSubmitting = false
-    if (this.folderRenamePage !== page) {
+    this.renameSubmitting = false
+    if (this.folderRenamePage() !== page) {
       this.statusMessage = this.folderOutcomeStatus(outcome, 'Rename')
       this.host.requestRender()
       return
@@ -3784,24 +3776,6 @@ export class SessionWorkspacePanel implements Component {
       })
       this.host.requestRender()
     }
-    // SB-5: the Folder title editor gets the SAME contract on its own Input.
-    if (region?.kind === 'folder-rename-input' && this.folderRenameInputDisplaySafe
-      && this.folderRenamePage !== undefined && !this.folderRenameSubmitting) {
-      this.folderRenameInput.handleMouse({
-        type: 'press',
-        button: 'left',
-        x,
-        y: 0,
-        screenX: x,
-        screenY: y,
-        width: this.lastFolderRenameInputWidth,
-        height: 1,
-        shift: false,
-        alt: false,
-        ctrl: false,
-      })
-      this.host.requestRender()
-    }
   }
 
   onCellClick(x: number, y: number): void {
@@ -3924,7 +3898,6 @@ export class SessionWorkspacePanel implements Component {
     }
     switch (region.kind) {
       case 'rename-input':
-      case 'folder-rename-input':
         return
       case 'bar-action': {
         // The bar only re-enters the EXISTING keyboard/currentness path; it
@@ -3961,15 +3934,12 @@ export class SessionWorkspacePanel implements Component {
           case 'view': return this.openView()
           case 'rename-save':
             if (this.focus === 'rename') {
-              if (this.folderRenamePage !== undefined) this.saveFolderRename()
+              if (this.renamePage?.kind === 'folder') this.saveFolderRename()
               else this.saveRename()
             }
             return
           case 'rename-cancel':
-            if (this.focus === 'rename') {
-              if (this.folderRenamePage !== undefined) this.closeFolderRename(true)
-              else this.closeRename(true)
-            }
+            if (this.focus === 'rename') this.closeRename(true)
             return
           case 'page-select': {
             if (this.focus === 'actions') {
@@ -3978,7 +3948,7 @@ export class SessionWorkspacePanel implements Component {
                 if (folderPage.busy) return
                 const folderItems = this.folderActionItems(folderPage)
                 const folderItem = folderItems[Math.min(folderPage.index, folderItems.length - 1)]
-                if (folderItem !== undefined) this.runFolderActionItem(folderItem)
+                if (folderItem !== undefined && this.lastPaintedFolderActionItems.includes(folderItem)) this.runFolderActionItem(folderItem)
                 return
               }
               const page = this.actionsPage
@@ -4034,8 +4004,10 @@ export class SessionWorkspacePanel implements Component {
               : undefined) as FolderActionItem | undefined
             if (folderItem === undefined || !this.folderActionItems(folderPage).includes(folderItem)
               || !this.lastPaintedFolderActionItems.includes(folderItem)) return
+            // A row click only moves the highlight: the explicit Select/Enter
+            // (or a painted menu shortcut) is the ONE commit route.
             folderPage.index = this.folderActionItems(folderPage).indexOf(folderItem)
-            this.runFolderActionItem(folderItem)
+            this.host.requestRender()
             return
           }
           const page = this.actionsPage
@@ -4261,8 +4233,9 @@ export class SessionWorkspacePanel implements Component {
       const identity = ` · ${sanitizedPhysicalLine(this.folderConfirmPage.title)}`
       return { line: fit(`${color.textStrong('Remove workspace?')}${color.textMuted(identity)}`, width), regions: [] }
     }
-    if (this.focus === 'rename' && this.folderRenamePage !== undefined) {
-      const identity = ` · ${sanitizedPhysicalLine(this.folderRenamePage.title)}`
+    const folderRename = this.folderRenamePage()
+    if (this.focus === 'rename' && folderRename !== undefined) {
+      const identity = ` · ${sanitizedPhysicalLine(folderRename.title)}`
       return { line: fit(`${color.textStrong('Rename workspace')}${color.textMuted(identity)}`, width), regions: [] }
     }
     if (this.focus === 'actions' || this.focus === 'confirm') {
@@ -4277,7 +4250,7 @@ export class SessionWorkspacePanel implements Component {
       return { line: fit(`${color.textStrong('View Options')}${color.textMuted(' · Archived sessions')}`, width), regions: [] }
     }
     if (this.focus === 'rename') {
-      const page = this.renamePage
+      const page = this.sessionRenamePage()
       const identity = page === undefined ? '' : ` · ${sanitizedPhysicalLine(shortSessionId(page.sessionId))}`
       return { line: fit(`${color.textStrong('Rename session')}${color.textMuted(identity)}`, width), regions: [] }
     }
@@ -5403,8 +5376,6 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderRenamePage(width: number, budget: number): PaneRender {
-    const folder = this.folderRenamePage
-    if (folder !== undefined) return this.renderFolderRenamePage(folder, width, budget)
     const page = this.renamePage
     if (page === undefined || budget <= 0) {
       this.renameInputPainted = false
@@ -5413,15 +5384,15 @@ export class SessionWorkspacePanel implements Component {
     const lines: string[] = []
     const regions: HitRegion[] = []
     this.paintRenameInput(width, lines, regions)
-    if (this.renameSubmitting && lines.length < budget) {
-      lines.push(fit(color.textDim('Saving title…'), width))
-    }
+    const busyText = page.kind === 'folder' ? 'Renaming workspace…' : 'Saving title…'
+    const hint = page.kind === 'folder'
+      ? 'Only the title changes; the path, Sessions and current Session stay.'
+      : 'The Host normalizes the accepted title.'
+    if (this.renameSubmitting && lines.length < budget) lines.push(fit(color.textDim(busyText), width))
     if (!this.renameSubmitting && this.statusMessage !== undefined && lines.length < budget) {
       lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
     }
-    if (!this.renameSubmitting && lines.length < budget) {
-      lines.push(fit(color.textMuted('The Host normalizes the accepted title.'), width))
-    }
+    if (!this.renameSubmitting && lines.length < budget) lines.push(fit(color.textMuted(hint), width))
     return { lines: lines.slice(0, budget), regions }
   }
 
@@ -5521,32 +5492,6 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedFolderActionItems = painted
     if (this.statusMessage !== undefined && lines.length < budget) {
       lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
-    }
-    return { lines: lines.slice(0, budget), regions }
-  }
-
-  /** SB-5: the Folder title editor over the raw official title. */
-  private renderFolderRenamePage(page: FolderRenamePage, width: number, budget: number): PaneRender {
-    if (budget <= 0) {
-      this.folderRenameInputPainted = false
-      return { lines: [], regions: [] }
-    }
-    const lines: string[] = []
-    const regions: HitRegion[] = []
-    this.folderRenameInput.focused = !this.folderRenameSubmitting
-    const row = lines.length
-    const projected = projectInputLine(this.folderRenameInput.render(width)[0] ?? '', width, this.folderRenameInput.getValue())
-    this.folderRenameInputDisplaySafe = projected.safe
-    this.folderRenameInputPainted = true
-    this.lastFolderRenameInputWidth = width
-    lines.push(projected.line)
-    regions.push({ kind: 'folder-rename-input', xStart: 0, xEnd: Math.max(0, width - 1), line: row })
-    if (this.folderRenameSubmitting && lines.length < budget) lines.push(fit(color.textDim('Renaming workspace…'), width))
-    if (!this.folderRenameSubmitting && this.statusMessage !== undefined && lines.length < budget) {
-      lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
-    }
-    if (!this.folderRenameSubmitting && lines.length < budget) {
-      lines.push(fit(color.textMuted('Only the title changes; the path, Sessions and current Session stay.'), width))
     }
     return { lines: lines.slice(0, budget), regions }
   }
@@ -6027,13 +5972,10 @@ export class SessionWorkspacePanel implements Component {
     const segments = this.actionBarSegments()
     const layout = segments.length === 0 ? undefined : layoutActionBarRow(segments, width)
     if (this.focus === 'rename') {
-      const painted = layout !== undefined && !layout.truncated
+      this.renameSavePainted = layout !== undefined && !layout.truncated
         && layout.spans.some(span => segments[span.inputIndex]?.action === 'rename-save')
-      if (this.folderRenamePage !== undefined) this.folderRenameSavePainted = painted
-      else this.renameSavePainted = painted
     } else {
       this.renameSavePainted = false
-      this.folderRenameSavePainted = false
     }
     if (layout === undefined) {
       return { line: color.textMuted(renderActionBarRow(segments, width)), regions: [] }
@@ -6129,18 +6071,13 @@ export class SessionWorkspacePanel implements Component {
       return segments
     }
     if (this.focus === 'rename') {
-      if (this.folderRenamePage !== undefined) {
-        if (this.folderRenameSubmitting) return [{ text: 'Renaming workspace…', priority: 9, short: 'Saving' }]
-        const segments: SessionBarSegment[] = []
-        if (this.folderRenameInputPainted) {
-          segments.push({ text: 'Save [Enter]', priority: 7, short: 'Save', action: 'rename-save', ink: 'primary' })
-        }
-        segments.push({ text: 'Cancel [Esc]', priority: 9, short: 'Cancel', action: 'rename-cancel', ink: 'secondary' })
-        return segments
-      }
       const page = this.renamePage
       if (page === undefined) return []
-      if (this.renameSubmitting) return [{ text: 'Saving title…', priority: 9, short: 'Saving' }]
+      // ONE editor bar for both tags: Save exists only when the input really
+      // painted; only the busy label names the verb.
+      if (this.renameSubmitting) {
+        return [{ text: page.kind === 'folder' ? 'Renaming workspace…' : 'Saving title…', priority: 9, short: 'Saving' }]
+      }
       const segments: SessionBarSegment[] = []
       if (this.renameInputPainted) {
         segments.push({ text: 'Save [Enter]', priority: 7, short: 'Save', action: 'rename-save', ink: 'primary' })

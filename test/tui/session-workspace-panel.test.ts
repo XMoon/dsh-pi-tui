@@ -8951,42 +8951,103 @@ test('an even shorter frame that cannot paint a menu item makes its shortcut ine
   h.dispose()
 })
 
-test('pointer selects a Folder menu row and the bar commits it; a resize between press and release drops the gesture', async () => {
+test('pointer journey: Folder rows only highlight, the bar Select commits once, and stale or unpainted presses never act', async () => {
   const renames: string[] = []
+  const moves: string[] = []
   const h = harness({
     columns: 100, rows: 30,
     onRenameWorkspace: async (target, rawTitle) => {
       renames.push(`${target.workspaceId}:${rawTitle}`)
       return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
     },
+    onMoveWorkspace: async (target) => {
+      moves.push(`${target.workspaceId}:up`)
+      // The real Host order changes and the accepted view repaints it.
+      const moved = [FOLDER_FACTS[1]!, FOLDER_FACTS[0]!, FOLDER_FACTS[2]!]
+      h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: { ...folderSnapshot(4), facts: moved } }))
+      return { kind: 'moved', workspaceIds: ['ws-b', 'ws-a', 'ws-c'], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    // The probe reads the SAME order the accepted snapshot carries.
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(moves.length === 0 ? FOLDER_FACTS.map(folder => folder.workspaceId) : ['ws-b', 'ws-a', 'ws-c'])(target, direction),
+  })
+  const barSegmentCell = (text: string): { x: number; y: number } => {
+    const y = panelFrame(h).length - 1
+    const line = panelFrame(h)[y] ?? ''
+    const x = visibleWidth(line.slice(0, line.indexOf(text))) + 2
+    return { x, y }
+  }
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  // Pointer-only: select the Folder row, then click the bar's Actions segment.
+  await clickCell(h, 3, folderLineIndexOf(panelFrame(h), 'Beta'))
+  await h.paint()
+  const actionsCell = barSegmentCell('Actions [F3]')
+  await clickCell(h, actionsCell.x, actionsCell.y)
+  assert.ok(h.view().includes('Workspace Actions · Beta'), `the bar's Actions segment opens the Folder page:\n${h.view()}`)
+  // A Move row click only highlights: zero dispatch.
+  const moveRow = lineIndexOf(panelFrame(h), 'Move up [U]')
+  await clickCell(h, 3, moveRow)
+  assert.ok(/^> Move up/m.test(h.view()), 'the Move row click only highlights')
+  assert.deepEqual(moves, [], 'a row click never dispatches a Move')
+  // The bar's Select commits exactly once through the same painted admission.
+  const selectCell = barSegmentCell('Select [Enter]')
+  await clickCell(h, selectCell.x, selectCell.y)
+  assert.deepEqual(moves, ['ws-b:up'], 'Select committed ONE move')
+  await waitUntil(() => h.view().includes('Host order: 1 / 3'), 'the settled Move re-derives the menu')
+  // A press on the Move-down row whose release lands after a resize is dropped…
+  const staleRow = lineIndexOf(panelFrame(h), 'Rename workspace [R]')
+  h.vt.sendInput(`\x1b[<0;4;${staleRow + 1}M`)
+  await h.paint()
+  h.vt.resize(90, 30)
+  await h.paint()
+  h.vt.sendInput(`\x1b[<0;4;${lineIndexOf(panelFrame(h), 'Rename workspace [R]') + 1}m`)
+  await h.paint()
+  assert.ok(!h.view().includes('Title: Beta'), 'a stale press never opens the editor')
+  assert.deepEqual(moves, ['ws-b:up'], 'the stale release dispatched nothing')
+  // …a clean Move-down row click only highlights (a different cell from the
+  // stale press, so the fork does not read it as a same-cell double click).
+  await clickCell(h, 3, lineIndexOf(panelFrame(h), 'Move down [D]'))
+  assert.ok(/^> Move down/m.test(h.view()), 'the Move-down row click only highlights')
+  assert.deepEqual(moves, ['ws-b:up'], 'a row click never dispatches a Move')
+  // A clean Rename row click highlights, Select opens the shared editor, and
+  // the bar's Save segment writes the raw value once.
+  await clickCell(h, 3, lineIndexOf(panelFrame(h), 'Rename workspace [R]'))
+  assert.ok(/^> Rename workspace/m.test(h.view()), `the Rename row click only highlights:\n${h.view()}`)
+  assert.deepEqual(renames, [], 'a row click never dispatches a Rename')
+  const selectAgain = barSegmentCell('Select [Enter]')
+  await clickCell(h, selectAgain.x, selectAgain.y)
+  assert.ok(h.view().includes('Title: Beta'), 'Select opens the editor with the raw title')
+  h.vt.sendInput(' Two')
+  await h.paint()
+  const saveCell = barSegmentCell('Save [Enter]')
+  await clickCell(h, saveCell.x, saveCell.y)
+  assert.deepEqual(renames, ['ws-b:Beta Two'], 'the Save segment wrote the raw edited value once')
+  assert.ok(!h.view().includes('Rename workspace ·'), 'a settled Rename returns to Browse')
+  h.dispose()
+})
+
+test('a short frame never offers an unpainted Folder action through the bar Select', async () => {
+  const moves: string[] = []
+  const h = harness({
+    // 5 rows: the Folder menu paints its identity/order lines but no action row.
+    rows: 5, columns: 60,
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-c', title: 'x', notice: 'Workspace renamed' }),
+    onMoveWorkspace: async (target, direction) => { moves.push(`${target.workspaceId}:${direction}`); return { kind: 'moved', workspaceIds: [], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' } },
     workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
   })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
   await h.paint()
-  await selectFolder(h, 'Beta')
-  // The bar's Actions entry is a real pointer target for the painted Folder.
-  const bar = panelFrame(h).at(-1) ?? ''
-  assert.ok(bar.includes('Actions [F3]'), `the bar advertises the Folder Actions entry:\n${bar}`)
+  await selectFolder(h, 'Gamma')
   h.vt.sendInput('\x1bOR')
   await h.paint()
-  const renameRow = lineIndexOf(panelFrame(h), 'Rename workspace [R]')
-  // Press on the row, resize before the release: the gesture is dropped.
-  h.vt.sendInput(`\x1b[<0;4;${renameRow + 1}M`)
+  assert.ok(!h.view().includes('Move up [U]'), `the 5-row frame paints no action row:\n${h.view()}`)
+  // The bar paints no Select for an empty action list, so Enter/Down cannot
+  // reach an unpainted Move either.
+  h.vt.sendInput('\x1b[B')
   await h.paint()
-  h.vt.resize(90, 30)
-  await h.paint()
-  h.vt.sendInput(`\x1b[<0;4;${renameRow + 1}m`)
-  await h.paint()
-  assert.ok(!h.view().includes('Title: Beta'), 'a stale press never opens the editor')
-  // A clean click selects the row and Select commits it through the same sink.
-  await clickCell(h, 3, lineIndexOf(panelFrame(h), 'Rename workspace [R]'))
-  assert.ok(/^> Rename workspace/m.test(h.view()), 'the row click only highlights')
-  assert.deepEqual(renames, [], 'a row click is not a commit')
   h.vt.sendInput('\r')
   await h.paint()
-  assert.ok(h.view().includes('Title: Beta'), 'Select opens the same editor')
-  h.vt.sendInput('\x1b')
-  await h.paint()
+  assert.deepEqual(moves, [], 'no unpainted action was dispatched')
   h.dispose()
 })
 

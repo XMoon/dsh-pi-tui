@@ -531,7 +531,10 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   dispatched Folder write holds the same reload gate the queue writes use until
   its official settlement only. Up/Down only move the highlight; `r`/`u`/`d`/`x`
   commit only a row the frame really painted; a row click only highlights and
-  `Select [Enter]` commits through the same sink.
+  `Select [Enter]` commits a painted row through the same sink. The Folder
+  Rename editor is the SAME one-lease title editor as the selected-Session
+  Rename (one Input, cursor, painted-Save admission and Back/Cancel ladder);
+  only the verb, admission and hint differ.
   `F4` opens the same-lease Archived-sessions view (Hide/Show/Only) and a
   selection applies immediately with no Host write. Archive first performs a
   normal write; only the Host's typed active refusal offers the explicit

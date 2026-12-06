@@ -1423,17 +1423,24 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     notify: (message, kind) => presetPicker!.presentation.notify(message, kind),
   }
   // The native Rename editor is a `ui.field` wrapping a `ui.input`: a pane that
-  // negotiated neither kind cannot present it. The Rename-only callbacks are
-  // withheld on THIS composition boundary so the Browser's existing menu
-  // capability omission paints no Rename verb (fail closed, no fallback form);
-  // every other Browser command stays on the base gate above.
+  // negotiated neither kind cannot present it. BOTH Rename verbs (a selected
+  // Session and a registered Folder — they open the SAME editor) are withheld
+  // on THIS composition boundary so the Browser's existing menu capability
+  // omission paints no Rename verb (fail closed, no fallback form); Move and
+  // Remove need no editor and every other Browser command stays on the base
+  // gate above.
   const renameEditorSupported = ['input', 'field'].every(kind => session.caps.kinds.includes(kind))
   const sessionBrowserPresentation: SessionBrowserPresentation = {
     open: (request) => openExclusively(
       siblingRetirements('browser'),
       () => sessionBrowser!.presentation.open(
         renameEditorSupported ? request
-          : { ...request, onRenameSession: undefined, onRenameAdmission: undefined },
+          : {
+            ...request,
+            onRenameSession: undefined,
+            onRenameAdmission: undefined,
+            onRenameWorkspace: undefined,
+          },
       ),
       // The read owner retires its OWN panel and starts no read for this inert
       // handle (it is `isDisposed()` from the first instant).

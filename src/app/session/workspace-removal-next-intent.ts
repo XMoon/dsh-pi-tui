@@ -23,23 +23,33 @@ export function bindWorkspaceRemovalToNextIntent(
   observation: Pick<WorkspaceArchiveObservation, 'subscribe' | 'snapshot'>,
   nextIntent: Pick<WorkspaceNextIntentOwner, 'revokeRemovedWorkspace' | 'snapshot' | 'subscribe'>,
 ): () => void {
-  /** The selection the root's LAST ACCEPTED READY membership really contained,
-   *  re-derived from every accepted membership frame AND every next-intent
-   *  change while the view is ready (never a second roster: one id/revision
-   *  witness). The ready→unknown boundary keeps it as the proof a later
-   *  complete baseline may consume. */
+  /** The selection the root's LAST ACCEPTED READY membership REALLY listed,
+   *  captured whenever a ready view names the confirmed selection (on every
+   *  accepted membership frame and every selection change; never a second
+   *  roster — one id/revision witness). A same-generation `replace`/`order`
+   *  that merely omits the id does NOT clear it: that omission may be a
+   *  pending delete rolling back, or a real delete whose proof is still
+   *  owed; only a real `remove`, a consumed baseline or a different selection
+   *  retires it. */
   let provenSelection: { readonly workspaceId: string; readonly revision: number } | undefined
   const rememberProvenSelection = (): void => {
     const view = observation.snapshot()
     const confirmed = nextIntent.snapshot()
     const intent = confirmed.intent
     if (view.state !== 'ready' || intent?.kind !== 'workspace-id') {
-      provenSelection = undefined
+      // A different (or no) selection owns the surface: the old proof is
+      // nobody's and must never revoke the newer choice.
+      if (intent?.kind !== 'workspace-id' || provenSelection?.workspaceId !== intent.workspaceId) {
+        provenSelection = undefined
+      }
       return
     }
-    provenSelection = view.items.some(item => item.workspaceId === intent.workspaceId)
-      ? { workspaceId: intent.workspaceId, revision: confirmed.revision }
-      : undefined
+    if (provenSelection?.workspaceId !== intent.workspaceId) provenSelection = undefined
+    if (view.items.some(item => item.workspaceId === intent.workspaceId)) {
+      provenSelection = { workspaceId: intent.workspaceId, revision: confirmed.revision }
+    }
+    // else: the ready view omits the current selection — keep any proof of
+    // that SAME selection (an omission is not a deletion) and never invent one.
   }
   // The subscription is silent on attach: a view the root already proved is
   // read once now so the starting point has no gap.

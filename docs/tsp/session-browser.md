@@ -329,8 +329,11 @@ production default; TSP keeps the experimental opt-in described in
   Folder write in flight withholds `Back` and paints only its working label.
   Remove opens the same-layer modal danger card with the exact title/path and
   both risk lines in the body (never only the preview), `Cancel` carrying the
-  initial Enter; the real `Remove` button is the ONE commit. The target,
-  anchor and next-create revocation semantics are owned by
+  initial Enter; the real `Remove` button is the ONE commit. The Folder Rename
+  opens the SAME native field as the Session Rename, so the one composition
+  capability gate withholds BOTH Rename verbs on a pane that negotiated
+  neither `input` nor `field` while the editor-free Move/Remove stay. The
+  target, anchor and next-create revocation semantics are owned by
   [surface-session.md](../architecture/surface-session.md).
 - The same-layer View page applies Archived sessions Hide/Show/Only immediately
   through the Client-root view owner and returns to the SAME Browse query,

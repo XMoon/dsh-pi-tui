@@ -649,6 +649,34 @@ test('a Verify ACK whose membership has not landed is no proof: a later baseline
   assert.equal(intent.snapshot().status, 'confirmed')
 })
 
+test('a same-generation omission keeps the proof, so an externally deleted selection is revoked after a loss', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  const changed = nextChange()
+  facts.handles[0]!.push(baseline([WORKSPACE]))
+  await changed
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  // Another Client deletes B: the official singleton publishes `replace`
+  // WITHOUT B before the table row goes. The omission itself is no proof —
+  // it may still roll back — but it must not erase the proof that B WAS listed.
+  const omitted = nextChange()
+  facts.handles[0]!.push({ type: 'replace', items: [OTHER], archivedSessionIds: [], pinnedSessionIds: [] })
+  await omitted
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'an omission is not a deletion')
+  const lost = nextChange()
+  facts.generation = { id: 'gen-2' }
+  for (const listener of facts.generationListeners) listener()
+  await lost
+  const reconnected = nextChange()
+  facts.handles.at(-1)!.push(baseline([OTHER]))
+  await reconnected
+  assert.equal(intent.capture(), undefined, 'the complete baseline after the loss consumed the proof that B was really listed')
+  assert.equal(intent.snapshot().status, 'unselected')
+})
+
 test('disposing the consumer detaches it: later removals no longer reach the intent', async () => {
   const facts = scriptedFacts()
   const { observation, nextChange } = startObservation(facts)

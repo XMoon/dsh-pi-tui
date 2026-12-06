@@ -2670,22 +2670,23 @@ export class TspSessionBrowser {
     }
     if (outcome.kind === 'moved') {
       if (outcome.settled) {
-        this.refreshFolderMenu(panel, true)
+        // The accepted view already presents the ACK order: re-derive once
+        // and wait for nothing.
+        this.refreshFolderMenu(panel, false)
         return
       }
-      // Follow-only wait: the ACK proved the official write; the page is not
-      // busy, Back/Close ends the wait, and a second Move waits.
-      page.busy = false
-      page.pending = undefined
+      // Follow-only wait: the ACK proved the official write and is stated at
+      // once; the page is not busy, Back/Close ends the wait, and a second
+      // Move waits until the snapshot carrying the follow re-derives the menu.
       panel.folderFollowPending = true
       panel.abandonFolderFollow = outcome.abandon
       outcome.followed.then(() => {
         if (this.current() !== panel || panel.actionsPage !== page) return
         panel.folderFollowPending = false
         panel.abandonFolderFollow = undefined
-        this.refreshFolderMenu(panel, true)
+        this.refreshFolderMenu(panel, false)
       })
-      this.change(panel)
+      this.refreshFolderMenu(panel, true)
       return
     }
     page.busy = false
@@ -2700,9 +2701,11 @@ export class TspSessionBrowser {
 
   /** After a settled Move the SAME menu stays open against the real accepted
    *  view: the captured target and the raw-order subtitle are re-derived.
-   *  `fromSettlement` marks the page as waiting for the snapshot that carries
-   *  the follow, because the official order may publish after the ACK. */
-  private refreshFolderMenu(panel: SessionBrowserPanel, fromSettlement: boolean): void {
+   *  `awaitingFollow` is true only while the ACK landed but its follow has not:
+   *  the arriving snapshot (which carries the real order) then re-derives the
+   *  menu once more. A menu already refreshed from the presented order waits
+   *  for nothing — an unrelated snapshot never masquerades as the follow. */
+  private refreshFolderMenu(panel: SessionBrowserPanel, awaitingFollow: boolean): void {
     const page = panel.actionsPage
     if (page === undefined || page.target.folderWorkspaceId === undefined) return
     const workspaceId = page.target.folderWorkspaceId
@@ -2716,8 +2719,8 @@ export class TspSessionBrowser {
     }
     page.busy = false
     page.pending = undefined
-    panel.folderFollowPending = false
-    panel.abandonFolderFollow = undefined
+    // The follow-only wait (if any) outlives this re-derivation: only the
+    // settled follow or leaving the page ends it.
     const target = captureMenuTarget(panel)
     const items = actionMenuItems(panel, target)
     if (items.length === 0) {
@@ -2726,10 +2729,8 @@ export class TspSessionBrowser {
       return
     }
     panel.actionsPage = { target, items, index: Math.min(page.index, items.length - 1), busy: false, pending: undefined }
-    // The follow may still publish after this refresh when the ACK won the
-    // race; the next real snapshot then re-derives the menu once more.
-    panel.folderMenuRefreshPending = fromSettlement
-    if (fromSettlement) this.notify('Workspace moved', 'info')
+    panel.folderMenuRefreshPending = awaitingFollow
+    this.notify('Workspace moved', 'info')
     this.change(panel)
   }
 
