@@ -31,7 +31,7 @@ import type { ClientUiStartupFacts } from '../application-runtime.ts'
 import type { ConfigPort } from '../../runtime/config-port.ts'
 import type { PluginManagerPort, PluginManagerSnapshot } from '../../runtime/plugin-manager-port.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
-import { createClientExtensionMountOwner, type ClientExtensionMountOwner, type ClientExtensionObservation, type ClientExtensionObservationSource } from '../client-extensions/mount-owner.ts'
+import { createClientExtensionMountOwner, type ClientExtensionMountOwner, type ClientExtensionObservationSource } from '../client-extensions/mount-owner.ts'
 import type { CurrentClientPackageLookup } from '../client-extensions/discovery.ts'
 import { mergeCause } from './dispose-cause.ts'
 
@@ -53,12 +53,9 @@ export interface RemoteClientUiRuntime {
    */
   reconcileClientExtensions(snapshot: PluginManagerSnapshot): Promise<void>
   /**
-   * Read-only Client-local facts for tests and the future status projection.
-   * Never a second Host inventory and never a public package export.
+   * Read/revision/subscribe source for Client-local extension observations,
+   * used by the Plugin Manager's `This Client` projection. Process-local only.
    */
-  clientExtensionObservation(): readonly ClientExtensionObservation[]
-  /** The SAME observations as a read/revision/subscribe source for the
-   *  Plugin Manager's `This Client` projection. Process-local only. */
   clientExtensionObservationSource(): ClientExtensionObservationSource
   /** Dispose external entries first, then the three subtree fibers (reverse
    * order), idempotent. Never disposes the Client Context itself. */
@@ -215,9 +212,6 @@ export async function createRemoteClientUiRuntime(
         if (disposed) return
         if (extensionMountOwner === undefined) return
         await extensionMountOwner.reconcile(snapshot)
-      },
-      clientExtensionObservation(): readonly ClientExtensionObservation[] {
-        return extensionMountOwner?.observation() ?? []
       },
       clientExtensionObservationSource(): ClientExtensionObservationSource {
         return {
