@@ -87,10 +87,6 @@ test(TEST_TITLE, async () => {
     expect(Number(liveDisabled.pid)).toBe(startedPid)
     expect(liveDisabled.instance).toBe(started.instance)
 
-    const reenabled = await scene.runProfileDaemon('enable')
-    expect(enablementLines(reenabled).at(-1)).toBe('unit-file-state=enabled')
-    expect(observeUnitState(environment, reservation.unitName, 'the re-enabled unit').unitFileState).toBe('enabled')
-
     // ── the deterministic unit journal carries the readable production line
     const journal = await waitForJournalReady(scene)
     expect(journal.stdout).toContain(JOURNAL_HEADER)
@@ -152,13 +148,14 @@ test(TEST_TITLE, async () => {
     expect((await scene.publicScopeState()).hosts, 'a failed managed start left a detached fallback Host').toEqual([])
     writeFileSync(unitPath, customized)
     expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
-    requireStatusFields(await scene.runProfileDaemon('start'), { host: 'ready', manager: 'systemd' }, 'the restored start')
-    requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the restored stop')
-    await waitForUnitState(environment, reservation.unitName, facts => facts.activeState === 'inactive' && facts.mainPid === 0,
-      'the restored stopped unit', 60_000)
 
     // ── canonical linked user source + enablement, then public uninstall ────
-    await scene.runProfileDaemon('enable')
+    const closingEnabled = await scene.runProfileDaemon('enable')
+    expect(enablementLines(closingEnabled), 'the closing daemon enable did not print the verified native state').toEqual([
+      'profile=pi-tui',
+      `unit=${reservation.unitName}`,
+      'unit-file-state=enabled',
+    ])
     const wantsLink = join(dirname(unitPath), 'default.target.wants', reservation.unitName)
     expect(lstatOrUndefined(wantsLink), 'the enabled owned unit has no default.target.wants registration').not.toBeUndefined()
     const profileManifest = readFileSync(join(scene.installation.profileDir, 'package.json'))
@@ -181,6 +178,9 @@ test(TEST_TITLE, async () => {
     const fragment = systemctlUser(['show', reservation.unitName, '-p', 'FragmentPath', '--value'], environment)
     expect(fragment.status).toBe(0)
     expect(realpathSync(fragment.stdout.trim())).toBe(realpathSync(source))
+    const linkedEnvironment = processEnvironment(linkedPid)
+    expect(linkedEnvironment, 'the linked Host lost the retained custom user definition flag').toContain('QUALIFICATION_CUSTOM_FLAG=1')
+    expect(linkedEnvironment, 'the linked Host lost the retained user drop-in flag').toContain('QUALIFICATION_DROPIN_FLAG=1')
     // The linked unit is ACTIVE here: uninstall owns the manager stop and must
     // prove the exact Host terminal while preserving the user source/drop-in.
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {

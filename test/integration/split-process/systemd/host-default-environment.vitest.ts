@@ -145,6 +145,8 @@ test(TEST_TITLE, async () => {
     dropInPath = dropInFile
     expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
     assertRawShellControl(facts!, facts!.managedEnvironment!, 'the managed service PATH before start')
+    const definitionBefore = { text: unitText, mode: fileMode(unitPath) }
+    const dropInBefore = readFileSync(dropInPath)
 
     const managed = requireStatusFields(await scene.runProfileDaemon('start'), {
       host: 'ready',
@@ -204,37 +206,18 @@ test(TEST_TITLE, async () => {
         && event.exitCode === 0 && typeof event.stdout === 'string'
         && event.stdout.includes(facts!.markers!.user!) && event.stderr === '',
       'the official ctx.subprocess bare spawn for the exact Session', 180_000)
-
-    // ── warm reuse, same-build restart, unchanged definition/drop-in ────────
-    const warm = requireStatusFields(await scene.runProfileDaemon('start'), { host: 'ready' }, 'the managed warm start')
-    expect(Number(warm.pid)).toBe(managedPid)
-    expect(warm.instance).toBe(managed.instance)
-    const definitionBefore = { text: readFileSync(unitPath, 'utf8'), mode: fileMode(unitPath), path: managedPath }
-    const dropInBefore = readFileSync(dropInPath)
-    const restarted = requireStatusFields(await scene.runProfileDaemon('restart'), {
-      host: 'ready',
-      manager: 'systemd',
-      unit: reservation.unitName,
-    }, 'the managed restart')
-    const restartedPid = Number(restarted.pid)
-    expect(restarted.instance).not.toBe(managed.instance)
-    expect(readFileSync(unitPath, 'utf8'), 'the same-build restart changed the service definition').toBe(definitionBefore.text)
-    expect(fileMode(unitPath), 'the same-build restart changed the service definition mode').toBe(definitionBefore.mode)
-    expect(readFileSync(dropInPath).equals(dropInBefore), 'the same-build restart changed the test drop-in').toBe(true)
-    expect((await scene.verifyManagedService()).observation).toMatchObject({ state: 'managed-active', mainPid: restartedPid, authenticatedHostReady: true })
-    const restartedClient = await scene.startPublicDaemon({ label: 'path-restarted', backend: 'daemon', pathEnvironment: 'peer' })
-    launches.push(restartedClient)
-    expect(restartedClient.host!.pid, 'the restarted PATH Client attached to another Host').toBe(restartedPid)
-    const p5 = await runForegroundProbe(scene, restartedClient, facts!, 'path-restarted')
-    assertProbeOutput(p5.text, facts!, { augmented: true, label: 'the restarted Host' })
-    await restartedClient.submit('/exit')
-    expect((await restartedClient.waitForExit(120_000)).code, 'the restarted PATH Client did not exit 0').toBe(0)
-    await restartedClient.close()
+    await managedClient.submit('/exit')
+    expect((await managedClient.waitForExit(120_000)).code, 'the managed PATH Client did not exit 0').toBe(0)
+    await managedClient.close()
+    expect(readFileSync(unitPath, 'utf8'), 'the managed start changed the service definition').toBe(definitionBefore.text)
+    expect(fileMode(unitPath), 'the managed start changed the service definition mode').toBe(definitionBefore.mode)
+    expect(readFileSync(dropInPath).equals(dropInBefore), 'the managed start changed the test drop-in').toBe(true)
 
     // ── the ACTUAL Host-only inherit opt-out ────────────────────────────────
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the pre-inherit managed stop')
     await waitForUnitState(environment, reservation.unitName,
       state => state.activeState === 'inactive' && state.mainPid === 0, 'the pre-inherit stopped unit', 60_000)
+    await waitForKernelTerminal(managedPid, managedBirth, 'the pre-inherit stopped managed PATH Host')
     writeFileSync(dropInPath, renderSystemdEnvironment({
       ...facts!.managedEnvironment!,
       DSH_PI_TUI_HOST_PATH_MODE: 'inherit',

@@ -87,24 +87,7 @@ test(TEST_TITLE, async () => {
       activeState: 'active', mainPid: hostBPid,
     })
 
-    // ── A restart must not touch B ──────────────────────────────────────────
-    const restartedA = requireStatusFields(await sceneA.runProfileDaemon('restart'), {
-      host: 'ready', manager: 'systemd', unit: reservedA.reservation.unitName, 'unit-state': 'active',
-    }, 'Profile A restart')
-    expect(restartedA.instance).not.toBe(startedA.instance)
-    const restartedAPid = Number(restartedA.pid)
-    const restartedABirth = kernelBirth(restartedAPid)
-    expect((await sceneA.verifyManagedService()).observation).toMatchObject({ state: 'managed-active', mainPid: restartedAPid, authenticatedHostReady: true })
-    expect(kernelState(hostBPid, birthB), 'restarting A terminated the B Host').toBe('alive')
-    const bAfterARestart = requireStatusFields(await sceneB.runProfileDaemon('status'), {
-      host: 'ready', manager: 'systemd', unit: reservedB.reservation.unitName, 'unit-state': 'active',
-    }, 'Profile B status after A restart')
-    expect(Number(bAfterARestart.pid)).toBe(hostBPid)
-    expect(bAfterARestart.instance).toBe(startedB.instance)
-
     // ── one temporary foreign definition is refused read-only ──────────────
-    requireStatusFields(await sceneA.runProfileDaemon('stop'), { host: 'stopped' }, 'Profile A stop before the foreign control')
-    await waitForKernelTerminal(restartedAPid, restartedABirth, 'Profile A Host before the foreign control')
     const unitAPath = reservedA.reservation.unitPath
     const ownUnitA = readFileSync(unitAPath, 'utf8')
     const foreign = `[Unit]\nDescription=foreign qualification unit\nX-DshPiTuiOwner=foreign-qualification\nX-DshPiTuiScopeId=${'f'.repeat(64)}\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n`
@@ -137,15 +120,24 @@ test(TEST_TITLE, async () => {
       host: 'ready', manager: 'systemd', unit: reservedA.reservation.unitName, 'unit-state': 'active',
     }, 'Profile A historical restart')
     const historicalPid = Number(historicalStart.pid)
+    expect(historicalStart.instance).not.toBe(startedA.instance)
+    const historicalBirth = kernelBirth(historicalPid)
     expect(readFileSync(unitAPath, 'utf8'), 'restart rewrote the retired-metadata user definition').toBe(historicalA)
     expect(observeUnitState(environment, reservedA.reservation.unitName, 'A unit after historical restart').mainPid).toBe(historicalPid)
     expect((await sceneA.verifyManagedService()).observation).toMatchObject({ state: 'managed-active', mainPid: historicalPid, authenticatedHostReady: true })
+    expect(kernelState(hostBPid, birthB), 'restarting A terminated the B Host').toBe('alive')
+    const bAfterARestart = requireStatusFields(await sceneB.runProfileDaemon('status'), {
+      host: 'ready', manager: 'systemd', unit: reservedB.reservation.unitName, 'unit-state': 'active',
+    }, 'Profile B status after A restart')
+    expect(Number(bAfterARestart.pid)).toBe(hostBPid)
+    expect(bAfterARestart.instance).toBe(startedB.instance)
 
     // ── A uninstall removes only A's unit; B stays untouched ───────────────
     const uninstalledA = requireStatusFields(await sceneA.runProfileDaemon('uninstall'), {
       unit: 'none', 'unit-state': 'not-found', 'unit-file-state': 'not-found', host: 'unknown', manager: 'unmanaged', compatibility: 'unknown',
     }, 'Profile A uninstall')
     expect(uninstalledA.pid).toBeUndefined()
+    await waitForKernelTerminal(historicalPid, historicalBirth, 'Profile A Host after uninstall')
     expect((await sceneA.verifyManagedService()).observation).toMatchObject({ state: 'removed', file: 'absent' })
     expect(readFileSync(reservedB.reservation.unitPath, 'utf8'), 'A uninstall rewrote the B unit').toBe(unitBText)
     expect(fileMode(reservedB.reservation.unitPath), 'A uninstall changed the B unit mode').toBe(unitBMode)

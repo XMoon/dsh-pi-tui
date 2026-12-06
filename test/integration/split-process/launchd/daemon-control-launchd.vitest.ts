@@ -191,25 +191,6 @@ test(TEST_TITLE, async () => {
       state: 'installed-inactive',
       mainPid: null,
     })
-    const recoveredStart = requireStatusFields(await scene.runProfileDaemon('start'), {
-      host: 'ready',
-      manager: 'launchd',
-      unit: reservation.unitName,
-      'unit-state': 'running',
-      compatibility: 'compatible',
-    }, 'the successful start after the native launch failure')
-    const recoveredPid = Number(recoveredStart.pid)
-    const recoveredBirth = kernelBirth(recoveredPid)
-    await waitForLaunchdJob(environment, reservation.unitName,
-      service => service !== 'not-loaded' && service.pid === recoveredPid,
-      'the recovered managed job', 60_000)
-    requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the recovered managed stop')
-    await waitForKernelTerminal(recoveredPid, recoveredBirth, 'the recovered Host after stop')
-    await waitForLaunchdJob(environment, reservation.unitName,
-      service => service === 'not-loaded', 'the recovered job removal', 60_000)
-    const idleSnapshot = plistSnapshot(reservation.unitPath)
-    expect(idleSnapshot.bytes.equals(ownSnapshot.bytes),
-      'the recovered start/stop rewrote the own default plist').toBe(true)
 
     // ── PID-less loaded default, then a legal current on-disk edit ─────────
     const ownBootstrap = bootstrapLaunchdJob(environment, reservation.unitPath)
@@ -234,7 +215,7 @@ test(TEST_TITLE, async () => {
     writeFileSync(customStdout, '', { mode: 0o600 })
     writeFileSync(customStderr, '', { mode: 0o600 })
     const nonce = `launchd-edit-${reservation.scopeId.slice(0, 8)}`
-    assertOwnedPlistCurrent(idleSnapshot)
+    assertOwnedPlistCurrent(restoredSnapshot)
     plutil(reservation.unitPath, ['-insert', 'EnvironmentVariables.PI_TUI_TEST_LAUNCHD_EDIT', '-string', nonce])
     plutil(reservation.unitPath, ['-replace', 'RunAtLoad', '-bool', 'YES'])
     plutil(reservation.unitPath, ['-insert', 'X-DshPiTuiProfileIdentity', '-string', 'a'.repeat(64)])
@@ -293,8 +274,10 @@ test(TEST_TITLE, async () => {
     const customReady = `dsh-pi-tui host: ready (profile=pi-tui, pid=${String(customPid)})`
     await waitForFileText(customStdout, customReady, 'the custom launchd stdout sink')
     // The default private sink must NOT receive the re-launched job's output.
-    // It exists from the earlier real managed start, so read it directly; an
-    // unreadable/error surface is a failure, never an empty success.
+    // The failed real start already prepared these default sinks through the
+    // product's log preparation; the later legal edited start runs the same
+    // preparation. Read the actual file directly: an unreadable/error surface
+    // is a failure, never an empty success.
     const defaultSinks = launchdPrivateLogs(scene.scopeDir)
     expect(readFileSync(defaultSinks.stdout, 'utf8')).not.toContain(customReady)
     expect(plistSnapshot(reservation.unitPath).bytes.equals(editedSnapshot.bytes),

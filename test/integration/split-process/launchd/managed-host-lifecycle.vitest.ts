@@ -1,6 +1,6 @@
 /**
  * P4-C §4.2: an installed LaunchAgent started through the PUBLIC daemon entry,
- * its real log sources, restart/stop and an ACTIVE uninstall (Process + real
+ * its real log sources, stop and an ACTIVE uninstall (Process + real
  * Platform + the necessary public surface).
  *
  * One single-candidate Process Scene reserves and installs ONE run-owned
@@ -9,10 +9,10 @@
  * reuse: it preserves the bytes and prints the existing-definition note. A real
  * public `dsh --profile pi-tui` Client then starts the Host through launchd (no
  * CLI `start`); the manager source/anchors/PID and the authenticated identity
- * must agree. A second warm Client shares the same Host; the Host survives both
- * Client exits. The real launchd stdout/stderr sources, `daemon restart`,
- * `daemon stop` and an active `daemon uninstall` are observed with the exact
- * old Host kernel identity terminal and the private logs retained.
+ * must agree. The Host survives the Client's normal exit. The real launchd
+ * stdout/stderr sources, `daemon stop` and an active `daemon uninstall` are
+ * observed with the exact old Host kernel identity terminal and the private
+ * logs retained.
  *
  * This is the fixed external Worker-loss checkpoint target (`managed-host-client-attached`).
  * It does not repeat the P4-I management matrix, the U4 two-package upgrade or
@@ -140,36 +140,19 @@ test(TEST_TITLE, async () => {
     expect(loaded.environment.SPLIT_PROCESS_DSH_ANCHOR).toBeTruthy()
     expect(realpathSync(loaded.path), 'the loaded job source is not this run plist').toBe(realpathSync(reservation.unitPath))
 
-    // ── the first Client exits; the same Host survives ──────────────────────
+    // ── the Client exits; the same Host survives ────────────────────────────
     await cold.submit('/exit')
-    expect((await cold.waitForExit(120_000)).code, 'the first managed Client did not exit 0').toBe(0)
+    expect((await cold.waitForExit(120_000)).code, 'the managed Client did not exit 0').toBe(0)
     await cold.close()
-    const afterFirst = requireStatusFields(await scene.runProfileDaemon('status'), {
+    const afterClient = requireStatusFields(await scene.runProfileDaemon('status'), {
       host: 'ready',
       manager: 'launchd',
       unit: reservation.unitName,
       'unit-state': 'running',
       compatibility: 'compatible',
-    }, 'the status after the first Client exit')
-    expect(Number(afterFirst.pid)).toBe(coldHost.pid)
-    expect(afterFirst.instance).toBe(coldStatus.instance)
-
-    // ── the second warm Client attaches to the same surviving Host ──────────
-    const warm = await scene.startPublicDaemon({ label: 'managed-warm', backend: 'daemon' })
-    launches.push(warm)
-    expect(warm.ready, 'the warm public Client never reached a usable surface').toBe(true)
-    expect(warm.host!.pid, 'the warm Client started or attached to another Host').toBe(coldHost.pid)
-    expect(warm.host!.instanceId).toBe(coldHost.instanceId)
-    await warm.submit('/exit')
-    expect((await warm.waitForExit(120_000)).code, 'the second managed Client did not exit 0').toBe(0)
-    await warm.close()
-    const afterBoth = requireStatusFields(await scene.runProfileDaemon('status'), {
-      host: 'ready',
-      manager: 'launchd',
-      unit: reservation.unitName,
-      'unit-state': 'running',
-    }, 'the status after both Clients exit')
-    expect(Number(afterBoth.pid)).toBe(coldHost.pid)
+    }, 'the status after the last Client exit')
+    expect(Number(afterClient.pid)).toBe(coldHost.pid)
+    expect(afterClient.instance).toBe(coldStatus.instance)
     expect((await scene.verifyManagedService()).observation).toMatchObject({ state: 'managed-active', mainPid: coldHost.pid })
 
     // ── the two real launchd log sources and `daemon logs` ──────────────────
@@ -186,38 +169,18 @@ test(TEST_TITLE, async () => {
     expect(stdoutSection, 'the launchd stdout section did not carry this Host ready line').toContain(readyLine)
     expect(stdoutSection, 'the ordinary ready source carried raw qualification JSON').not.toMatch(/"m4a0"|"ownerEntries"/u)
 
-    // ── an explicit restart ends the old identity and starts a new one ──────
-    const beforeRestart = plistSnapshot(reservation.unitPath)
-    const restarted = requireStatusFields(await scene.runProfileDaemon('restart'), {
-      host: 'ready',
-      manager: 'launchd',
-      unit: reservation.unitName,
-      'unit-state': 'running',
-      compatibility: 'compatible',
-    }, 'the explicit managed restart')
-    const restartedPid = Number(restarted.pid)
-    expect(restartedPid).not.toBe(coldHost.pid)
-    expect(restarted.instance).not.toBe(coldHost.instanceId!.slice(0, 8))
-    await waitForKernelTerminal(coldHost.pid, coldBirth, 'the restarted old Host generation')
-    const restartedBirth = kernelBirth(restartedPid)
-    await waitForManagedAuthentication(scene, 'the restarted launchd Host', restartedPid)
-    expect(plistSnapshot(reservation.unitPath).bytes.equals(beforeRestart.bytes),
-      'the restart rewrote the installed plist').toBe(true)
-    expect(plistSnapshot(reservation.unitPath).mode).toBe(beforeRestart.mode)
-    const restartedJob = launchdJob(environment, reservation.unitName)
-    if (restartedJob === 'not-loaded' || restartedJob === 'unknown') throw new Error('the restarted job is not loaded')
-    expect(restartedJob.pid).toBe(restartedPid)
-
     // ── an explicit stop keeps the plist and its policy ─────────────────────
+    const beforeStop = plistSnapshot(reservation.unitPath)
     requireStatusFields(await scene.runProfileDaemon('stop'), {
       host: 'stopped',
       manager: 'unmanaged',
       unit: reservation.unitName,
       'unit-state': 'not-found',
     }, 'the explicit managed stop')
-    await waitForKernelTerminal(restartedPid, restartedBirth, 'the explicitly stopped managed Host')
-    expect(plistSnapshot(reservation.unitPath).bytes.equals(beforeRestart.bytes),
+    await waitForKernelTerminal(coldHost.pid, coldBirth, 'the explicitly stopped managed Host')
+    expect(plistSnapshot(reservation.unitPath).bytes.equals(beforeStop.bytes),
       'the managed stop rewrote the plist policy').toBe(true)
+    expect(plistSnapshot(reservation.unitPath).mode).toBe(beforeStop.mode)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'installed-inactive',

@@ -1,5 +1,5 @@
 /**
- * Same-SemVer local/2 compatibility — the old package Client on the NEW Host.
+ * Same-SemVer same-wire compatibility — the old package Client on the NEW Host.
  *
  * Kept in its OWN test file so the old installed Native entry is the only
  * Native Client module graph loaded in this realm; the reverse direction (new
@@ -59,16 +59,15 @@ test('the old package Native Client owns an ordinary Session on the new Host acr
   try {
     setSceneEnvironment(scene)
     const oldSide = await scene.installOldSideBySide()
-    const newSide = await scene.installNewSideBySide()
     assert.equal(oldSide.buildId, scene.initialOldProfile.buildId, 'the old side is the installed old build')
-    assert.notEqual(oldSide.buildId, newSide.buildId, 'the pair carries two real builds')
     const oldHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
     assert.equal(oldHost.buildId, oldSide.buildId, 'the old Host is the old side build')
     const oldExit = await scene.stopHost(oldHost)
     assert.equal(oldExit.code, 0, `the old Host did not stop before activation: ${JSON.stringify(oldExit)}`)
-    await scene.activateNewProfileAfterOldStopped()
+    const activated = await scene.activateNewProfileAfterOldStopped()
+    assert.notEqual(oldSide.buildId, activated.buildId, 'the pair carries two real builds')
     host = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
-    assert.equal(host.buildId, newSide.buildId, 'the activated profile Host is the new side build')
+    assert.equal(host.buildId, activated.buildId, 'the activated profile Host is the new installed build')
     const module = await importNative(oldSide.packageRoot)
     client = await attach(scene, module, host)
     const cwd = join(scene.workRoot, 'native-old-client-workspace')

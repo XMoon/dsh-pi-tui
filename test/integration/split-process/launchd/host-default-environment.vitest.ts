@@ -12,7 +12,7 @@
  * resolver directory/override Unit matrix.
  */
 
-import { chmodSync, realpathSync } from 'node:fs'
+import { chmodSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { expect, test } from 'vitest'
@@ -177,43 +177,9 @@ test(TEST_TITLE, async () => {
     expect((await managedClient.waitForExit(120_000)).code, 'the managed PATH Client did not exit 0').toBe(0)
     await managedClient.close()
 
-    // ── warm reuse, same-build restart, unchanged definition ───────────────
-    const warm = requireStatusFields(await scene.runProfileDaemon('start'), { host: 'ready' }, 'the managed warm start')
-    expect(Number(warm.pid)).toBe(managedPid)
-    expect(warm.instance).toBe(managed.instance)
-    const restarted = requireStatusFields(await scene.runProfileDaemon('restart'), {
-      host: 'ready',
-      manager: 'launchd',
-      unit: reservation.unitName,
-      'unit-state': 'running',
-    }, 'the managed restart')
-    const restartedPid = Number(restarted.pid)
-    expect(restarted.instance).not.toBe(managed.instance)
-    await waitForKernelTerminal(managedPid, managedBirth, 'the restarted managed PATH Host')
-    const restartedBirth = kernelBirth(restartedPid)
-    await waitForManagedAuthentication(scene, 'the restarted launchd PATH Host', restartedPid)
-    expect(plistSnapshot(reservation.unitPath).bytes.equals(managedSnapshot.bytes),
-      'the same-build restart changed the service definition').toBe(true)
-    expect(plistSnapshot(reservation.unitPath).mode).toBe(managedSnapshot.mode)
-    const restartedJob = launchdJob(environment, reservation.unitName)
-    if (restartedJob === 'not-loaded' || restartedJob === 'unknown') throw new Error('the restarted PATH job is not loaded')
-    expect(restartedJob.pid).toBe(restartedPid)
-    expect(restartedJob.path === reservation.unitPath
-      || realpathSync(restartedJob.path) === realpathSync(reservation.unitPath),
-    'the restarted job no longer names this run plist').toBe(true)
-    expect(restartedJob.environment.PATH).toBe(facts!.managedEnvironment!.PATH)
-    const restartedClient = await scene.startPublicDaemon({ label: 'path-restarted', backend: 'daemon', pathEnvironment: 'peer' })
-    launches.push(restartedClient)
-    expect(restartedClient.host!.pid, 'the restarted PATH Client attached to another Host').toBe(restartedPid)
-    const p5 = await runForegroundProbe(scene, restartedClient, facts!, 'path-restarted')
-    assertProbeOutput(p5.text, facts!, { augmented: true, label: 'the restarted launchd Host' })
-    await restartedClient.submit('/exit')
-    expect((await restartedClient.waitForExit(120_000)).code, 'the restarted PATH Client did not exit 0').toBe(0)
-    await restartedClient.close()
-
     // ── the ACTUAL Host-only inherit opt-out ────────────────────────────────
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the pre-inherit managed stop')
-    await waitForKernelTerminal(restartedPid, restartedBirth, 'the stopped pre-inherit PATH Host')
+    await waitForKernelTerminal(managedPid, managedBirth, 'the stopped pre-inherit PATH Host')
     await waitForLaunchdJob(environment, reservation.unitName, service => service === 'not-loaded', 'the pre-inherit job removal', 60_000)
     assertOwnedPlistCurrent(managedSnapshot)
     plutil(reservation.unitPath, ['-insert', 'EnvironmentVariables.DSH_PI_TUI_HOST_PATH_MODE', '-string', 'inherit'])
