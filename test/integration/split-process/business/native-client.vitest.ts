@@ -67,14 +67,6 @@ const fixtureHelpers = await import(
   ): Promise<Record<string, any>>
 }
 
-const evidenceDir = process.env.NAF1_NATIVE_EVIDENCE_DIR
-
-function writeNativeEvidence(fileName: string, evidence: Record<string, any>): void {
-  if (evidenceDir === undefined) return
-  mkdirSync(evidenceDir, { recursive: true, mode: 0o700 })
-  writeFileSync(join(evidenceDir, fileName), JSON.stringify(evidence, null, 2), { mode: 0o600 })
-}
-
 function digest(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
@@ -666,25 +658,6 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
     DSH_HOME: process.env.DSH_HOME,
     SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
   }
-  const evidence: Record<string, any> = {
-    startedAt: new Date().toISOString(),
-    candidate: scene.candidate,
-    scope: scene.scope,
-    installation: {
-      anchor: scene.installation.anchor,
-      dshHome: scene.installation.dshHome,
-      profileDir: scene.installation.profileDir,
-    },
-    results: {} as Record<string, string>,
-  }
-  const save = (): void => {
-    writeNativeEvidence('native-attachment-evidence.json', evidence)
-  }
-  const pass = (name: string, detail: unknown): void => {
-    evidence.results[name] = 'PASS'
-    evidence[name] = detail
-    save()
-  }
   let primary: unknown
   try {
     process.env.HOME = scene.installation.base.env.HOME
@@ -694,9 +667,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
     expect(existsSync(nativeEntry), `installed Native entry is absent: ${nativeEntry}`).toBe(true)
     ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
       attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-    })
-    evidence.nativeEntry = nativeEntry
-    save()
+    });
 
     // Pre-auth negatives run before any Host exists or authentication is attempted.
     {
@@ -711,7 +682,6 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
       writeFileSync(join(fakeAnchorDir, 'package.json'), JSON.stringify({ name: 'not-dsh', version: '0.2.2-rc.5' }), { mode: 0o600 })
       await expect(attachNativeClient({ ...base, dshAnchor: join(fakeAnchorDir, 'package.json') }))
         .rejects.toMatchObject({ code: 'NATIVE_CLIENT_UNSUPPORTED_DSH' })
-      pass('pre-auth-negatives', { missingHost: true, foreignScope: true, preCancelled: true, foreignPackage: true })
     }
 
     // One real Host carries the stale-registry, authentication, realm,
@@ -754,7 +724,6 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
         } finally {
           writeFileSync(launchPath, originalLaunch, { mode: 0o600 })
         }
-        pass('pre-auth-host-negatives', { staleRegistry: true, invalidAuth: true })
         const damagedLink = join(dirname(nativeEntry), 'ds01r-unused-dangling.mjs')
         symlinkSync(join(scene.installation.dshHome, 'ds01r-missing-payload.mjs'), damagedLink)
         try {
@@ -891,18 +860,6 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
         const hostAfterClose = await scene.hostStatus(host)
         expect(hostAfterClose.localHost.instanceId).toBe(identity.instanceId)
         expect(hostAfterClose.localHost.hostPid).toBe(identity.hostPid)
-        pass('attach-status-realm-close-reattach', {
-          identity,
-          generationId: reattached.generationId,
-          beforeCloseSessionAccess: beforeClose.sessionAccess,
-          terminalStatus,
-          lateStatusKind: lateStatus[0]?.kind,
-          socketLifecycle: { acquired: true, released: true, reattached: true },
-          startupCancel,
-          hostAfterClose: { instanceId: hostAfterClose.localHost.instanceId, hostPid: hostAfterClose.localHost.hostPid },
-          duplicateEntryRejected: true,
-          hostUnchanged: true,
-        })
       } finally {
         try {
           await first?.close()
@@ -954,7 +911,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
           open => open !== undefined), 'startup rollover first control stream')
         const oldSocket = defined(mux.terminate(firstControl.socket), 'startup rollover exact control socket')
         expect(oldSocket).toBe(firstControl.socket)
-        const replacementControl = defined(await waitFor('startup rollover replacement control stream', () => mux?.opens().find(open =>
+        defined(await waitFor('startup rollover replacement control stream', () => mux?.opens().find(open =>
           open.endpoint === '$events' && open.socket !== oldSocket), open => open !== undefined), 'startup rollover replacement control stream')
         await waitFor('startup rollover replacement list response', () => replacementListArrived,
           value => value, 20_000)
@@ -968,12 +925,6 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
           const status = ok(fresh.status(), 'startup rollover fresh status')
           expect(status.identity.instanceId).toBe(host.ready.localHost.instanceId)
           expect(status.sessionAccess).toBe('current')
-          pass('startup-rollover-refused-fresh-root', {
-            firstControlStreamId: firstControl.streamId,
-            replacementControlStreamId: replacementControl.streamId,
-            listCalls,
-            freshGenerationId: status.generationId,
-          })
         } finally {
           await fresh.close()
         }
@@ -996,12 +947,8 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
       await scene.stopHost(host)
     }
 
-    evidence.completedAt = new Date().toISOString()
   } catch (error) {
     primary = error
-    evidence.status = 'FAIL'
-    evidence.error = error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error)
-    save()
     throw error
   } finally {
     if (previousEnv.HOME === undefined) delete process.env.HOME
@@ -1016,10 +963,6 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
       if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Native attachment qualification and Scene cleanup both failed')
       throw cleanupError
     }
-    if (primary === undefined) {
-      evidence.status = 'PASS'
-      save()
-    }
   }
 })
 
@@ -1030,25 +973,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
     DSH_HOME: process.env.DSH_HOME,
     SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
     SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: process.env.SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK,
-  }
-  const evidence: Record<string, any> = {
-    startedAt: new Date().toISOString(),
-    candidate: scene.candidate,
-    scope: scene.scope,
-    installation: {
-      anchor: scene.installation.anchor,
-      dshHome: scene.installation.dshHome,
-      profileDir: scene.installation.profileDir,
-    },
-    results: {} as Record<string, string>,
-  }
-  const save = (): void => {
-    writeNativeEvidence('native-evidence.json', evidence)
-  }
-  const pass = (name: string, detail: unknown): void => {
-    evidence.results[name] = 'PASS'
-    evidence[name] = detail
-    save()
   }
   let primary: unknown
   let coldTarget: {
@@ -1088,9 +1012,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
     expect(existsSync(nativeEntry), `installed Native entry is absent: ${nativeEntry}`).toBe(true)
     ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
       attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-    })
-    evidence.nativeEntry = nativeEntry
-    save()
+    });
 
     // 1. The business Host publishes the installed identity, then real
     // Session handling, explicit close and a cold reattach.
@@ -1107,7 +1029,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(identity.instanceId).toBe(host.ready.localHost.instanceId)
 
         // 2. Workspace/Session/two handles/cold history/typed text+tool stream/config/commands.
-        const initialWorkspaces = ok(await first.listWorkspaces(), 'Workspace discovery before explicit create')
         const created = await createSession(scene, first, 'basic')
 
         // C1: one explicit absolute Host cwd creates an ungrouped Session with
@@ -1229,19 +1150,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           } finally {
             globalThis.fetch = invalidCreateFetch
           }
-          pass('session-create-explicit-cwd', {
-            sessionId: cwdCreated.value.sessionId,
-            cwd: cwdCreateDir,
-            hostDefaultCwd: hostCwdProof.cwd,
-            hostPid: hostCwdProof.pid,
-            requestCwd: cwdRequest?.cwd,
-            requestWorkspaceId: cwdRequest?.workspaceId,
-            reusedSameId: reused.value.sessionId,
-            defaultCwdSessionId: defaultCreated.value.sessionId,
-            defaultHeaderCwd: ok(defaultInfo, 'default-cwd Session header').cwd,
-            ungrouped: true,
-            invalidDispatches: invalidCreateDispatches,
-          })
         }
         const binaryPath = 'files/native-resource.bin'
         const baseFilePath = 'files/native-base.txt'
@@ -1322,14 +1230,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(durableEvents(scene, created.sessionId).some(event =>
             event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId),
           'the held tool must have no result after the refusal').toBe(false)
-          pass('archive-active-refusal', {
-            kind: refusal.kind,
-            code: refusal.kind === 'rejected' ? refusal.code : undefined,
-            archiveDispatched: archiveBodies.length,
-            stopDispatched: false,
-            toolStillHeld: true,
-            archivedSetContainsTarget: afterRefusal.archivedSessionIds.includes(created.sessionId),
-          })
         }
         expect(host.toolReleasePath).toBeTypeOf('string')
         writeFileSync(host.toolReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
@@ -1378,23 +1278,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'the settlement must preserve the user message').toBe(true)
           expect(settledView.window.entries.some(entry => entry.type === 'event' && entry.event.seq === seqOf(toolCall)),
             'the settlement must preserve the earlier tool-call entry').toBe(true)
-          pass('real-assistant-settlement', {
-            attemptId: settlement.attemptId,
-            settlementCarriesEntry: settlement.entry !== undefined,
-            settlementKind: settlement.kind,
-            durableAssistantSeq,
-            durableAssistantType: 'assistant/message',
-            answerStepAttempts: appendedAttempts,
-            transientRetired: true,
-            userMessagePreserved: true,
-            toolCallPreserved: true,
-            appendedTransients: appendedAttempts.length,
-          })
         }
         // A second ordinary prompt gives the cold idle wait two committed
         // assistant records on one producer Session.
         const secondPrompt = accepted(await sibling.prompt({ content: [{ type: 'text', text: 'native foreground second' }] }), 'second foreground prompt')
-        const secondTerminal = await waitForPromptTerminal(scene, created.sessionId, secondPrompt.requestId, 'second foreground prompt')
+        await waitForPromptTerminal(scene, created.sessionId, secondPrompt.requestId, 'second foreground prompt')
         const assistantSeqs = durableEvents(scene, created.sessionId)
           .filter(event => event.type === 'assistant/message' && eventText(event).includes('foreground answer'))
           .map(seqOf)
@@ -1494,20 +1382,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(missing.kind === 'rejected' ? missing.code : undefined).toBe('session/not-found')
           const afterMissing = ok(await first.listWorkspaces(), 'Workspace baseline after missing archive')
           expect(afterMissing).toEqual(beforeMissing)
-          pass('archive-unarchive-durable', {
-            sessionId: created.sessionId,
-            pinSet: pinProof.pinnedSessionIds,
-            archivedSet: archived.value.archivedSessionIds,
-            membershipPreserved: true,
-            pinRemoved: !archivedBaseline.pinnedSessionIds.includes(created.sessionId),
-            durableAssistantIds: assistantIdsBefore.length,
-            durableAssistantSeqs: assistantSeqsBefore,
-            archivedReadRecords: archivedRead.records.length,
-            unarchiveCalls: unarchiveBodies.length,
-            idempotentKind: idempotent.kind,
-            missingCode: missing.kind === 'rejected' ? missing.code : undefined,
-            unchangedAfterMissing: true,
-          })
 
           // A3: a real Host archive whose HTTP response is observed and then
           // lost settles unknown; a fresh baseline proves the durable effect
@@ -1546,13 +1420,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const baselineRestored = ok(await first.listWorkspaces(), 'Workspace baseline after lost-ACK restore')
           expect(baselineRestored.archivedSessionIds).not.toContain(created.sessionId)
           expect(baselineRestored.pinnedSessionIds).not.toContain(created.sessionId)
-          pass('archive-lost-ack', {
-            kind: lost.kind,
-            dispatches: lossArchiveDispatches,
-            observedResponseArchiveSet: actualArchiveSet,
-            freshBaselineArchived: true,
-            restored: true,
-          })
         }
 
         const configured = await createSession(scene, first, 'config')
@@ -1586,7 +1453,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(selectedAfterCreate.sessionIds).toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).not.toContain(selectedCreated.sessionId)
         expect(otherAfterCreate.sessionIds).toEqual(discoveredWorkspaces.items.find(row => row.workspaceId === otherWorkspaceId)?.sessionIds)
-        const { models, presets, permissions } = await (async () => {
+        const { models } = await (async () => {
           const originalFetch = globalThis.fetch
           const calls = { modelCatalog: 0, presetRoster: 0, permissionCatalog: 0 }
           globalThis.fetch = async (input, init) => {
@@ -1606,7 +1473,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             const isolatedPermissions = ok(await first.permissionCatalog(), 'permission catalog')
             expect(isolatedPermissions.options.some(option => option.value === 'read-only')).toBe(true)
             expect(calls).toEqual({ modelCatalog: 1, presetRoster: 1, permissionCatalog: 1 })
-            return { models: isolatedModels, presets: isolatedPresets, permissions: isolatedPermissions }
+            return { models: isolatedModels }
           } finally {
             globalThis.fetch = originalFetch
           }
@@ -1679,14 +1546,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             expect(durableEvents(scene, configured.sessionId).filter(event => event.type === 'user/message'),
               'a command line never becomes a user message').toHaveLength(usersBefore)
             expect(promptDispatches, 'a command line never falls back to a prompt').toBe(0)
-            pass('generic-command-settlement', {
-              notMatched: [unknownCommand.kind, tuiOnlyCommand.kind],
-              dispatches: commandLines.length,
-              commandId: planCommand.commandId,
-              runSeq: seqOf(planRun),
-              doneSeq: seqOf(planDone),
-              promptDispatches,
-            })
           } finally {
             globalThis.fetch = originalFetch
           }
@@ -1902,14 +1761,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             newestAssistantSeq: seqOf(assistants.at(-1)),
           }
           await long.session.close()
-          pass('partial-history-producer', {
-            sessionId: long.sessionId,
-            turns: 27,
-            userMessages: userMessages.length,
-            assistantMessages: assistants.length,
-            oldestSeq: longTarget.oldestSeq,
-            newestAssistantSeq: longTarget.newestAssistantSeq,
-          })
         }
 
         const clientToClose = first
@@ -2031,28 +1882,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             expect(durableEvents(scene, long.sessionId).filter(event => event.type === 'user/message'
               && event.data?.source?.rpcId === failingPrompt.requestId)).toHaveLength(1)
             off()
-            pass('stream-failure-and-sticky-partial', {
-              sessionId: long.sessionId,
-              oldestSeq: long.oldestSeq,
-              oldestRequestId: long.oldestRequestId,
-              newestAssistantSeq: long.newestAssistantSeq,
-              baselineRevision: baseline.value.window.revision,
-              baselineHasMore: baseline.value.window.hasMore,
-              oldestBaselineSeq,
-              cutEntryCount: baselineEntries.length,
-              readableOlderRecord: true,
-              stickyPartialAfterRead: true,
-              streamId,
-              replacedOriginalType: mux.replacedFrames()[0]?.originalType,
-              openState: failed.value.snapshot.openState,
-              openError: failed.value.snapshot.openError,
-              sameRootGeneration: statusAfterFailure.generationId === generationBeforeFailure,
-              previousCutPreserved: true,
-              noFakeSettlement: true,
-              healthyRootRead: true,
-              hostTerminalRequestId: failingPrompt.requestId,
-              deliveryFaultInjection: true,
-            })
           } finally {
             await longOpened?.close()
           }
@@ -2060,36 +1889,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         watched.release()
         await sibling.close()
-        pass('session-close-and-cold-reattach', {
-          identity,
-          generationId: reattached.generationId,
-          beforeCloseSessionAccess: beforeClose.sessionAccess,
-          terminalStatus,
-          reattachedRereadRecords: reread.records.length,
-        })
-        pass('session-handles-history-config-commands-file', {
-          sessionId: created.sessionId,
-          workspacePath: created.workspacePath,
-          terminal,
-          toolCallId: toolCall.data?.callId,
-          toolResultSeq: seqOf(toolResult),
-          catalogs: {
-            models: models.routableProviders,
-            presets: presets.presets.map(preset => preset.id),
-            permissionDefault: permissions.defaultPreset,
-            independentDispatch: true,
-            permissionFailure: 'unavailable',
-          },
-          genuineRefusals: { lockedPreset: 'agent-preset/locked', missingModel: 'session/model-unavailable' },
-        })
-        pass('workspace-discovery-and-selected-create', {
-          initialWorkspaceCount: initialWorkspaces.items.length,
-          discoveredWorkspaceIds: discoveredWorkspaces.items.map(row => row.workspaceId),
-          selectedWorkspaceId: selectedWorkspace.workspaceId,
-          selectedSessionId: selectedCreated.sessionId,
-          selectedMembership: selectedAfterCreate.sessionIds,
-          otherMembership: otherAfterCreate.sessionIds,
-        })
       } finally {
         try {
           await first?.close()
@@ -2243,21 +2042,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(mux.opens().filter(open => open.endpoint === 'session/follow').length,
             'cold File reads must not open a history follow').toBe(followOpensBeforeFiles)
           expect(coldAgentEvents(), 'cold File reads must not activate an Agent').toHaveLength(0)
-          pass('cold-file-resource-read', {
-            sessionId: cold.sessionId,
-            full: { bytes: fullRead.bytes, offset: fullRead.offset, eof: fullRead.eof, version: fullRead.version },
-            range: { offset: rangeRead.offset, eof: rangeRead.eof, bytes: rangeRead.data.byteLength },
-            eof: { eof: eofRead.eof, bytes: eofRead.data.byteLength },
-            baseFile: baseRead.absolutePath,
-            outside: outsideRead.absolutePath,
-            outsideRelative: outsideRelativeRead.absolutePath,
-            missing: missingRead.kind === 'rejected' ? missingRead.code : missingRead.kind,
-            preAborted: preAbortedRead.kind,
-            readBytesDispatches: dispatched.filter(method => method === 'workspaceFiles/readBytes').length,
-            sessionDispatches: dispatched.filter(method => method.startsWith('session/')).length,
-            historyFollowOpens: 0,
-            agentCreatedBeforeReads: coldAgentEvents().length,
-          })
         }
 
         const coldConfiguration = ok(await client.readConfiguration(cold.configuredSessionId), 'cold Session configuration')
@@ -2348,20 +2132,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(defined(coldRosterAfter.find(row => row.sessionId === cold.configuredSessionId), 'cold configured row after reads').agentAvailable).toBe(false)
         expect(ok(await client.readConfiguration(cold.configuredSessionId), 'configuration after header release').title).toBe(cold.configuredTitle)
         expect(coldAgentEvents(), 'passive reads must not activate either cold target').toHaveLength(0)
-        pass('cold-passive-discovery', {
-          sessionId: cold.sessionId,
-          configuredSessionId: cold.configuredSessionId,
-          searchItems: coldSearch.items.length,
-          info: coldInfo,
-          state: coldState,
-          waitReason: coldIdle.reason,
-          waitRecords: coldIdle.output.records.length,
-          idleTruncated: coldIdle.output.truncated,
-          tailTruncated: coldTail.output.truncated,
-          policy: coldPolicy.kind,
-          lifecycleTargets: coldTargetIds,
-          agentCreatedBeforeReads: 0,
-        })
 
         // The passive root reconciles a persisted cold Session without open,
         // retain, activation or a follow stream; caller cancellation and a
@@ -2438,20 +2208,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
           const missing = await client.resolvePrompt(`native-missing-session-${Date.now()}`, 'native-missing-request')
           expect(missing).toMatchObject({ kind: 'unknown', requestId: 'native-missing-request', code: 'session/not-found' })
-          pass('cold-passive-prompt-reconciliation', {
-            sessionId: cold.sessionId,
-            requestId: cold.promptRequestId,
-            resolution: coldResolution,
-            coldFollowOpens: coldFollowOpens() - followsBefore,
-            preAbort: { kind: preAbortResult.kind, pageDispatches },
-            callerAbort: {
-              kind: settledCancelled.kind,
-              pageDispatches: cancelledPageDispatches,
-              code: settledCancelled.kind === 'unavailable' ? settledCancelled.code : undefined,
-            },
-            missingSession: missing,
-            rootGenerationUnchanged: true,
-          })
         }
 
         ok(await client.listSessions(), 'initial raw Session roster')
@@ -2560,14 +2316,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // The same Session immediately resumes through the ordinary prompt route.
         const next = accepted(await session.prompt({ content: [{ type: 'text', text: 'native after cancel' }] }),
           'post-cancel prompt')
-        const nextTerminal = await waitForPromptTerminal(scene, sessionId, next.requestId, 'post-cancel prompt')
-        pass('cancel', {
-          sessionId,
-          heldRequestId: heldPrompt.requestId,
-          cancelledTurn,
-          turnEndSeq: seqOf(cancelledEnd),
-          nextTerminal,
-        })
+        await waitForPromptTerminal(scene, sessionId, next.requestId, 'post-cancel prompt')
 
         const sibling = ok(await client.openSession(sessionId), 'independent observer sibling')
         let siblingCalls = 0
@@ -2686,7 +2435,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             resolve()
           }
         })
-        let currentRosterCount = 0
         let pendingList: Promise<NativeResultLike<readonly NativeSessionSummary[]>> | undefined
         let heldListHit = false
         let resolverPageCalls = 0
@@ -2694,7 +2442,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         let secondResolverPageArrived = false
         const resolverPageGate = Promise.withResolvers<void>()
         let staleResolverPageCalls = 0
-        let staleResolutionKind: string | undefined
         let replacementResolution: NativePromptResolution | undefined
         globalThis.fetch = async (input, init) => {
           const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin)
@@ -2766,14 +2513,12 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const staleResolution = await settleWithin(pendingResolution, 'held cold resolver settlement after generation replacement', 30_000)
           holdResolverPages = false
           staleResolverPageCalls = resolverPageCalls
-          staleResolutionKind = staleResolution.kind
           expect(staleResolution.kind, `old root resolver must be stale: ${resultSummary(staleResolution)}`).toBe('stale')
           expect(staleResolverPageCalls, 'the superseded fixed cut must not request another page').toBe(2)
           releaseResponse?.()
           const late = await pendingList
           expect(late.kind, `late list result must be stale: ${resultSummary(late)}`).toBe('stale')
           const currentRoster = ok(await client.listSessions(), 'Session roster on replacement generation')
-          currentRosterCount = currentRoster.length
           expect(currentRoster.map(row => row.sessionId)).toEqual(beforeFailure.map(row => row.sessionId))
           expect(oldSocket.readyState).not.toBe(1)
           replacementResolution = resolved(await client.resolvePrompt(cold.sessionId, cold.promptRequestId, {
@@ -2911,7 +2656,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(['stale', 'unavailable']).toContain(lateWorkspaces.kind)
           expect(workspaceMux.opens().filter(open => open.endpoint === 'workspace/follow').length).toBe(workspaceOpensBeforeHold + 1)
           const freshWorkspaces = ok(await workspaceClient.listWorkspaces(), 'Workspace baseline on replacement generation')
-          const replacementGenerationId = ok(workspaceClient.status(), 'status on replacement generation').generationId
+          ok(workspaceClient.status(), 'status on replacement generation')
           const freshObserved = defined(freshWorkspaces.items.find(row => row.workspaceId === observationWorkspaceId), 'observed Workspace after generation drop')
           expect(freshObserved.sessionIds).toContain(sessionId)
           expect(freshObserved.path).toBe(observedWorkspace.path)
@@ -2976,28 +2721,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             expect(hostAfterWorkspaceClose.localHost.hostStarttime).toBe(host.ready.localHost.hostStarttime)
           }
           off()
-          pass('workspace-discovery-loss-and-close', {
-            observedWorkspaceId: observationWorkspaceId,
-            observedMemberCount: freshObserved.sessionIds.length,
-            lateReadKind: lateWorkspaces.kind,
-            lateReadSettledBeforeHeldDelivery: true,
-            replacementGenerationId,
-            heldWorkspaceStreamId: heldWorkspaceOpen.streamId,
-            heldWorkspaceSocket: oldWorkspaceSocket === heldWorkspace.socket,
-            workspaceOpenStreamId: workspaceOpen.streamId,
-            workspaceCancelled,
-            hostAfterLoss: {
-              instanceId: hostAfterWorkspaceDrop.localHost.instanceId,
-              hostPid: hostAfterWorkspaceDrop.localHost.hostPid,
-              sameHostBirth: true,
-            },
-            closeReadKind: closedRead.kind,
-            hostAfterClose: {
-              instanceId: hostAfterWorkspaceClose.localHost.instanceId,
-              hostPid: hostAfterWorkspaceClose.localHost.hostPid,
-              sameHostBirth: true,
-            },
-          })
         } finally {
           try {
             if (client !== undefined) await settleWithin(client.close(), 'emergency Workspace discovery Client close', 30_000)
@@ -3007,25 +2730,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
             await settleWithin(pendingWorkspaces.catch(() => undefined), 'Workspace discovery drain', 30_000)
           }
         }
-        pass('state-only-and-list-currentness', {
-          sessionId,
-          initialRevision,
-          observedRevision: observed.value.window.revision,
-          observedChange: observed.value.window.change,
-          projectionOnlyCallbacks,
-          statusOnlyCallbacks,
-          unrelatedListCallbacks,
-          staleViewCount,
-          staleSubagentCount,
-          staleDispatches: dispatched,
-          rootResolutionMidScan: { kind: staleResolutionKind, pageCalls: staleResolverPageCalls },
-          rootResolutionReplacement: replacementResolution?.source,
-          listFailureHit,
-          heldListHit,
-          recoveredRosterCount: recoveredRoster.length,
-          currentRosterCount,
-          hostAfterDrop: { instanceId: hostAfterDrop.localHost.instanceId, hostPid: hostAfterDrop.localHost.hostPid, sameHostBirth: true },
-        })
       } finally {
         try {
           await client?.close()
@@ -3103,7 +2807,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.type === 'tool/call' && event.data?.name === 'c1_foreground_tool',
           'typed file tool/call')
         writeFileSync(host.toolReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const terminal = await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'typed file prompt')
+        await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'typed file prompt')
         const toolResult = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/result' && event.data?.message?.toolCallId === toolCall.data?.callId,
           'typed file tool/result')
@@ -3133,15 +2837,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(typeof abortIds[0]).toBe('string')
         expect(uploadCalls - uploadsBeforeAbort, 'the aborted prompt still staged its file exactly once').toBe(1)
         expect(promptCalls - promptsBeforeAbort, 'an aborted staged prompt must dispatch no business prompt').toBe(0)
-        pass('typed-file-input', {
-          sessionId,
-          attachment: file,
-          modelRow,
-          terminal,
-          toolCallId: toolCall.data?.callId,
-          callback: { count: callbackIds.length, idMatched: callbackIds[0] === prompt.requestId, uploadsBeforePrompt },
-          stagingAbort: { result: aborted.kind, code: aborted.kind === 'not-dispatched' ? aborted.code : undefined, uploads: 1, dispatches: 0 },
-        })
       } finally {
         globalThis.fetch = originalFetch
         await client?.close()
@@ -3182,8 +2877,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'user skill tool/result')
         expect(result.data?.message?.isError).not.toBe(true)
         expect(eventText(result)).toContain('NATIVE_SKILL_INSTRUCTIONS_MARKER')
-        const terminal = await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'skill prompt')
-        pass('user-skill', { sessionId, toolCallId: call.data?.callId, terminal, skill: nativeSkill })
+        await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'skill prompt')
         await session.close()
         const afterClose = await session.skills()
         expect(afterClose.kind, resultSummary(afterClose)).toBe('closed')
@@ -3350,10 +3044,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
           return commandId
         }
 
-        const permissionReadbackCommandId = await readbackCase(payload => { delete payload.result.value.values.permissions },
+        await readbackCase(payload => { delete payload.result.value.values.permissions },
           () => session.selectPermissionPreset('read-only'),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
-        const planReadbackCommandId = await readbackCase(payload => { delete payload.result.value.values.plan },
+        await readbackCase(payload => { delete payload.result.value.values.plan },
           () => session.selectPlanMode(false),
           { kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISSING' })
 
@@ -3361,8 +3055,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // handler never ran: it settles unknown, never rejected.
         executions = 0
         let genericDispatchMarker: string | undefined
-        let genericFailureCode: string | undefined
-        let malformedExecutionCode: string | undefined
         await withFetch(async (input, init) => {
           if (methodOf(init) === 'commands/execute') {
             executions += 1
@@ -3387,7 +3079,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(generic.code.length).toBeGreaterThan(0)
           expect('commandId' in generic ? generic.commandId : undefined,
             'an unproven generic command fabricates no command id').toBeUndefined()
-          genericFailureCode = generic.code
         })
         expect(executions, 'the generic command wire error must not be replayed').toBe(1)
         expect(genericDispatchMarker).toBe('/plan off')
@@ -3414,7 +3105,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(malformed.code.length).toBeGreaterThan(0)
           expect('commandId' in malformed ? malformed.commandId : undefined,
             'a malformed execution fabricates no command id').toBeUndefined()
-          malformedExecutionCode = malformed.code
         })
         expect(executions, 'the malformed execution must not be replayed').toBe(1)
         let closedExecutions = 0
@@ -3438,26 +3128,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           await closing
         })
         expect(closedExecutions).toBe(1)
-        pass('config-negative-readbacks', {
-          canonicalPermissionError: true,
-          permissionEffectObserved: true,
-          noncanonicalPermissionBlocked: true,
-          canonicalPlanError: true,
-          planEffectObserved: true,
-          noncanonicalPlanBlocked: true,
-          postDispatchWireErrorUnknown: true,
-          projectionsAfterCommandError: 0,
-          missing: true,
-          closed: true,
-          permissionCommandId: permissionHandlerCommandId,
-          planCommandId: planHandlerCommandId,
-          readbackCommandIds: [permissionReadbackCommandId, planReadbackCommandId],
-          postDispatchCommandId: postDispatchResult.commandId ?? null,
-          genericDomainErrorUnknown: true,
-          genericDomainErrorCode: genericFailureCode ?? null,
-          malformedExecutionUnknown: true,
-          malformedExecutionCode: malformedExecutionCode ?? null,
-        })
       } finally {
         globalThis.fetch = originalFetch
         await client?.close()
@@ -3551,14 +3221,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(await planA.result).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_MISMATCH' })
         expect(executions, 'competing Plan targets must not be replayed').toBe(2)
 
-        pass('o5-root-evidence', {
-          rename: { original: 'A title', current: 'B title' },
-          model: { original: 'low', current: 'high' },
-          preset: { original: 'minimal', current: 'ptc' },
-          droppedAck: { dispatches: droppedDispatches, effect: 'dropped title' },
-          missingCatalogDispatches: 0,
-          competingTargets: { permissionDispatches: 2, planDispatches: 2 },
-        })
       } finally {
         for (const release of releases) release()
         globalThis.fetch = originalFetch
@@ -3607,7 +3269,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
       try {
         client = await attach(scene, host)
-        mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
+        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!)
         const { sessionId, session } = await createSession(scene, client, 'ack-currentness')
         const renameHold = holdMethods(['session/rename'], 1)
         const renaming = session.rename('native historical title')
@@ -3657,7 +3319,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await client.close()
         client = await attach(scene, host)
         mux.dispose()
-        mux = await installNativeMuxControl(evidence.nativeEntry, host.ready.localHost.origin!)
+        mux = await installNativeMuxControl(nativeEntry, host.ready.localHost.origin!)
         const reopened = ok(await client.openSession(sessionId), 'reopen for projection currentness')
         const projectionCut = (scene.sessionEvents(sessionId) ?? []).length
         const permissionProjectionHold = holdMethods(['session/projections'], 1)
@@ -3704,13 +3366,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // hold (the accepted plan explicitly avoids that matrix).
         const currentHeader = ok(await client.readSessionInfo(sessionId), 'header on the replacement generation')
         expect(currentHeader.sessionId).toBe(sessionId)
-        pass('ack-and-readback-currentness', {
-          historicalAcks: ['rename', 'selectModel', 'selectPreset'],
-          commandResults: [permission.kind, plan.kind],
-          configuration: configuration.kind,
-          projectionResults: [permissionReadback.kind, planReadback.kind],
-          catalogCurrentness: { held: staleCatalog.kind, current: currentCatalog.groups.length, staleHandle: reopened.snapshot().kind },
-        })
       } finally {
         for (const release of releases) release()
         globalThis.fetch = originalFetch
@@ -3771,12 +3426,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const catalogAfterClose = await rootClient.modelCatalog()
         expect(catalogAfterClose.kind).toBe('closed')
         expect(rootCatalogDispatches, 'a closed root must not dispatch another catalog read').toBe(1)
-        pass('pre-execute-discovery-invalidation', { executions })
-        pass('catalog-root-close-currentness', {
-          held: closedCatalog.kind,
-          afterClose: catalogAfterClose.kind,
-          dispatches: rootCatalogDispatches,
-        })
       } finally {
         for (const release of releases) release()
         globalThis.fetch = originalFetch
@@ -3909,25 +3558,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(missing).toMatchObject({ code: 'workspace/not-found' })
         const afterRejects = ok(await client.listSessions(), 'roster after missing-Workspace create')
         expect(afterRejects.map(row => row.sessionId)).toEqual(beforeRejects.map(row => row.sessionId))
-        pass('create-truth', {
-          partial: {
-            kind: partial.kind,
-            requestedSessionId: partial.requestedSessionId,
-            sessionId: partial.sessionId,
-            distinctIdentity: partial.sessionId !== partial.requestedSessionId,
-            code: partial.code,
-            dispatched: 1,
-          },
-          ambiguous: {
-            kind: ambiguous.kind,
-            requestedSessionId: ambiguous.requestedSessionId,
-            publishedClaimAbsent: !('sessionId' in ambiguous),
-            code: ambiguous.code,
-            actualInRoster: ambiguousRoster.some(row => row.sessionId === ambiguousId),
-          },
-          workspace: { kind: workspaceUnknown.kind, code: workspaceUnknown.code, listed: afterWorkspace.items.some(row => row.path === controlledWorkspacePath) },
-          missingWorkspace: { kind: missing.kind, code: missing.code, noNewSession: afterRejects.length === beforeRejects.length },
-        })
       } finally {
         globalThis.fetch = originalFetch
         await client?.close()
@@ -4048,17 +3678,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           'a wait cancellation must never cancel or stop the Agent').toBe(false)
         const stillRunning = ok(await client.readSessionState(sessionId), 'state after caller-aborted wait')
         expect(stillRunning.running).toBe(true)
-        pass('state-wait', {
-          sessionId,
-          waitCursor,
-          boundedReason: boundedWait.reason,
-          boundedRecords: boundedWait.output.records.length,
-          abortedWait: settledWait.kind,
-          waitDispatches: 1,
-          agentStillRunning: true,
-        })
         globalThis.fetch = originalFetch
-        const echoPageCalls = pageCalls
 
         // The SAME held Turn now proves the official queue/steer ownership and
         // the fixed-cut resolution over a real closed and reopened handle.
@@ -4129,17 +3749,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(cancelledPlan).toEqual({ active: false, pending: false })
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
         const firstTerminal = await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'held prompt')
-        pass('accepted-echo-resolution', {
-          sessionId,
-          requestId: prompt.requestId,
-          pageCalls: echoPageCalls,
-          terminal: firstTerminal,
-          callback: {
-            count: callbackIds.length,
-            idMatched: callbackIds[0] === prompt.requestId,
-            callbackBeforeDispatch: callbackCountAtPromptDispatch === 1,
-          },
-        })
         const queuedTerminal = await waitForPromptTerminal(scene, sessionId, queued.requestId, 'steered prompt')
         const pageWitness: Array<{ request: Record<string, any>; cursor: number; hasMore: boolean; firstEventSeq?: number }> = []
         const witnessFetch = globalThis.fetch
@@ -4218,21 +3827,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         }
         expect(rootCloseResult?.kind, 'a closed root must publish closed over a matching held page').toBe('closed')
         expect(rootClosePageCalls, 'a closed fixed cut must not request another page').toBe(1)
-        pass('queue-steer', {
-          sessionId,
-          itemId: item.id,
-          inboxResolution,
-          firstTerminal,
-          queuedTerminal,
-          firstResolution,
-          queuedResolution,
-          fixedCut,
-          pageRequests: pageWitness.map(page => page.request),
-          rootClose: { kind: rootCloseResult?.kind, pageCalls: rootClosePageCalls },
-          queuedPlan,
-          oppositePendingMismatch: true,
-          cancelledPlan,
-        })
       } finally {
         promptGate.resolve()
         for (const release of releases) release()
@@ -4294,17 +3888,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           requestId: childRequest.requestId,
           messageId: childTerminal.messageId,
           turn: childTerminal.turn,
-        })
-        pass('fork-request-resolution', {
-          sessionId,
-          childId,
-          parentRequest: parentRequest.requestId,
-          parentResolution,
-          inheritedParentCopy: true,
-          inheritedSeed: true,
-          childRequest: childRequest.requestId,
-          childTerminal,
-          childResolution,
         })
       } finally {
         await tui?.exitGracefully()
@@ -4380,7 +3963,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
             DSH_HOME: scene.installation.dshHome,
             SPLIT_PROCESS_DSH_ANCHOR: scene.installation.anchor,
             SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1',
-            NAF_ACK_NATIVE_ENTRY: pathToFileURL(evidence.nativeEntry).href,
+            NAF_ACK_NATIVE_ENTRY: pathToFileURL(nativeEntry).href,
             NAF_ACK_ANCHOR: scene.installation.anchor,
             NAF_ACK_SCOPE: scene.scope.scopeId,
             NAF_ACK_INSTANCE: host.ready.localHost.instanceId,
@@ -4414,12 +3997,11 @@ test('qualifies the installed Native Client business and interaction paths', { t
           event => event.kind === 'long-turn-held' && event.sessionId === sessionId,
           'ACK-loss held Turn')
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const terminal = await waitForPromptTerminal(scene, sessionId, requestId, 'ACK-loss prompt')
+        await waitForPromptTerminal(scene, sessionId, requestId, 'ACK-loss prompt')
         const matching = durableEvents(scene, sessionId).filter(event =>
           event.type === 'user/message' && event.data?.source?.rpcId === requestId)
         expect(matching).toHaveLength(1)
         expect(durableEvents(scene, sessionId).filter(event => event.type === 'turn/end')).toHaveLength(1)
-        pass('ack-loss-accepted-reconciliation', { sessionId, marker, result, terminal, userMessageCount: matching.length, exit, injectionProof: message.injectionProof })
       } finally {
         await scene.stopHost(host)
       }
@@ -4488,12 +4070,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(releasedFirst.commandId).toBe(started.commandId)
         expect(releasedSecond.commandId).toBe(secondStarted.commandId)
         await reopened.close()
-        pass('post-dispatch-cancel', {
-          sessionId,
-          first: { commandId: started.commandId, result: firstResult.kind },
-          second: { commandId: secondStarted.commandId, result: secondResult.kind, handleSurvived: true },
-          released: [releasedFirst.commandId, releasedSecond.commandId],
-        })
       } catch (error) {
         primary = error
         throw error
@@ -4556,7 +4132,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const user = await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'user/message' && eventText(event) === marker,
           'held-live durable request')
-        const held = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
+        await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
           event => event.kind === 'long-turn-held' && event.sessionId === created.sessionId,
           'held-live producer')
         const turnStart = nearestTurnStart(durableEvents(scene, created.sessionId), user)
@@ -4641,7 +4217,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const reopened = ok(await client.openSession(created.sessionId), 'held-live fresh root open')
         const freshViews: Array<NativeResultLike<NativeSessionView>> = []
         const offFresh = reopened.subscribe(result => { freshViews.push(result) })
-        const freshFollow = defined(await waitFor('held-live fresh follow opening', () => {
+        defined(await waitFor('held-live fresh follow opening', () => {
           const freshOpens = mux?.opens().filter(open => open.endpoint === 'session/follow').slice(followOpensBeforeFresh) ?? []
           return mux?.rows().find(row => row.value.type === 'snapshot' && row.value.header?.id === created.sessionId
             && freshOpens.some(open => open.socket === row.socket && open.streamId === row.streamId))
@@ -4664,7 +4240,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           && (entry.event.data as { source?: { rpcId?: string } }).source?.rpcId === prompt.requestId)).toBe(true)
         expect(existsSync(host.holdReleasePath!)).toBe(false)
         writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const terminal = await waitForPromptTerminal(scene, created.sessionId, prompt.requestId, 'held-live recovered prompt')
+        await waitForPromptTerminal(scene, created.sessionId, prompt.requestId, 'held-live recovered prompt')
         defined(await waitFor('held-live fresh observer settlement', () => freshViews.at(-1),
           result => result?.kind === 'ok' && result.value.snapshot.running === false
             && result.value.window.entries.some(entry => entry.type === 'event' && entry.event.type === 'assistant/message')),
@@ -4676,21 +4252,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         offFresh()
         offSubagents()
         off()
-        pass('held-live-explicit-fresh-root', {
-          sessionId: created.sessionId,
-          requestId: prompt.requestId,
-          attemptId,
-          turn,
-          step,
-          oldFollowStreamId: oldFollow.streamId,
-          freshFollowStreamId: freshFollow.streamId,
-          beforeLossGenerationId: beforeLoss.generationId,
-          replacementGenerationId: replacement.value.generationId,
-          oldCloseStatus: closedStatus,
-          followOpensBeforeFresh,
-          terminal,
-          sameHostBirth: true,
-        })
       } finally {
         globalThis.fetch = originalFetch
         releasePromptResponse()
@@ -4762,7 +4323,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const firstRosterOpen = openOf('job/list')
         offSecond = client.observeJobs(sessionId, result => { rowsA.push(result) })
         await waitFor('second root Job roster rows', () => rowsA.at(-1), result => result?.kind === 'ok')
-        const secondRosterOpen = defined(mux.opens().find(open => open.endpoint === 'job/list' && open.streamId !== firstRosterOpen.streamId),
+        defined(mux.opens().find(open => open.endpoint === 'job/list' && open.streamId !== firstRosterOpen.streamId),
           'second root Job roster open')
         const releasedBeforeOff = releasedRows.length
         offFirst()
@@ -5006,16 +4567,13 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const hostAfterJobLoss = await scene.hostStatus(host)
         expect(hostAfterJobLoss.localHost.instanceId).toBe(host.ready.localHost.instanceId)
         expect(hostAfterJobLoss.localHost.hostPid).toBe(host.ready.localHost.hostPid)
-        let sameHostBirth: boolean
         if (process.platform === 'darwin') {
           const initialBirth = defined(host.ready.localHost.hostKernelIdentity, 'initial Host kernel birth')
           const afterBirth = defined(hostAfterJobLoss.localHost.hostKernelIdentity, 'replacement-checked Host kernel birth')
-          sameHostBirth = JSON.stringify(afterBirth) === JSON.stringify(initialBirth)
           expect(afterBirth).toEqual(initialBirth)
         } else {
           const initialBirth = defined(host.ready.localHost.hostStarttime, 'initial Host starttime')
           const afterBirth = defined(hostAfterJobLoss.localHost.hostStarttime, 'replacement-checked Host starttime')
-          sameHostBirth = afterBirth === initialBirth
           expect(afterBirth).toBe(initialBirth)
         }
         expect(mux.opens().filter(open => open.endpoint === 'job/follow').length,
@@ -5231,57 +4789,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(durableEvents(scene, sessionId).filter(event => event.type === 'job/settled'
           && event.data?.jobId === job.id)).toHaveLength(1)
 
-        pass('jobs-root-resource-access', {
-          sessionId,
-          secondSessionId: B.sessionId,
-          toolCallId: toolCall.data?.callId,
-          job,
-          jobB,
-          unownedId,
-          registered,
-          opened,
-          prefix,
-          nextOffset,
-          outputCallId: outputCall.data?.callId,
-          outputResult: outputResult.data?.message,
-          sameObserverRecovery: {
-            kind: sameObserverRecovery.kind,
-            heldRunning: rosterRows(sameObserverRecovery, 'recovered A Job').some(item => item.id === job.id && item.status === 'running'),
-            unownedRunning: rosterRows(sameObserverRecovery, 'recovered unowned Job').some(item => item.id === unownedId && item.status === 'running'),
-            excludesB: !rosterRows(sameObserverRecovery, 'recovered A excludes B').some(item => item.id === jobB.id),
-          },
-          replacementJobStreamId: recoveredFrame.streamId,
-          hostAfterJobLoss: {
-            instanceId: hostAfterJobLoss.localHost.instanceId,
-            hostPid: hostAfterJobLoss.localHost.hostPid,
-            sameHostBirth,
-          },
-          releasedObserverCalls: releasedRows.length,
-          releasedObserverCallsBeforeLoss: releasedBeforeOff,
-          bFollow: { streamId: bFollowOpen.streamId, from: bOpened.from, status: bStatus.job.status, done: bFollowDone.done },
-          stopped,
-          alreadyFinished: already,
-          lostKillDispatches,
-          lostKillReceipt,
-          settled,
-          settledB,
-          settledUnowned,
-          terminalFailure: {
-            kind: terminalFailure.kind,
-            code: 'code' in terminalFailure ? terminalFailure.code : undefined,
-            terminalCallbacks: terminalRows.filter(result => result.kind !== 'ok').length,
-          },
-          durableRegistered,
-          durableSettled,
-          coldRosterCount: roster.length,
-          cutRecords: cut.records.length,
-          resumedFrom: resumeOpened.from,
-          tail: { text: tailText, next: tailBytes, status: statusFrame.job.status },
-          firstTerminal,
-          followupRequestId: followup.requestId,
-          followupTerminal,
-          closedStatus: { transport: 'closed', sessionAccess: 'closed' },
-        })
       } finally {
         offTerminal?.()
         offRe?.()
@@ -5344,7 +4851,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         const decisions = durableEvents(scene, sessionId).filter(event => event.type === 'approval/decided' && event.data?.id === asked.data?.id)
         expect(decisions).toHaveLength(1)
         expect(decisions[0]?.data?.outcome).toBe('rejected')
-        pass('approval-deny', { sessionId, callId: request.callId, asked, decided, result })
       } finally {
         await client?.close()
         await scene.stopHost(host)
@@ -5431,7 +4937,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         await waitFor('continued delivery settlement', () => ok(defined(second, 'continued Client').status(), 'continued status').pendingInteractions,
           pending => pending === 1)
         writeFileSync(host.timedAfterBarrierPath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const reply = await scene.waitForSessionEvent(created.sessionId, 0,
+        await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply'
             && event.data?.source?.callId === callId,
           'durable continued reply')
@@ -5446,7 +4952,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           && event.data?.source?.callId === callId)).toHaveLength(1)
         await reopenedSibling.close()
         await reopened.close()
-        pass('question-pending-continued', { sessionId: created.sessionId, callId, request, recovered, continuedOffers, reply, duplicate, expired })
       } finally {
         await first?.close()
         await second?.close()
@@ -5571,7 +5076,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(answerRequests).toHaveLength(1)
         expect(answerRequests[0]).toMatchObject({ path: '/api/userQuestions/answer', callId })
         writeFileSync(host.timedAfterBarrierPath!, 'release\n', { mode: 0o600, flag: 'wx' })
-        const reply = await scene.waitForSessionEvent(created.sessionId, 0,
+        await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'user/message' && event.data?.source?.kind === 'user-question-reply'
             && event.data?.source?.callId === callId,
           'native answered durable reply')
@@ -5583,7 +5088,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           && event.data?.source?.callId === callId)).toHaveLength(1)
         expect(answerRequests, 'exactly one fresh-root answer RPC must be dispatched').toHaveLength(1)
         await reopened.close()
-        pass('question-native-answer-positive', { sessionId: created.sessionId, callId, answeredCallId: callId, continuedOffersAtLoss, replacementGenerationId: replacement.value.generationId, oldCloseStatus: closedStatus, answerRequests, reply, terminal, sameHostBirth: true })
       } finally {
         globalThis.fetch = originalFetch
         try {
@@ -5619,7 +5123,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(on.active).toBe(true)
         await waitFor('Plan active readback', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan configuration').plan,
           plan => plan?.active === true)
-        const planPrompt = accepted(await created.session.prompt({ content: [{ type: 'text', text: 'Present the plan FR8_PLAN_APPROVE' }] }), 'Plan prompt')
+        accepted(await created.session.prompt({ content: [{ type: 'text', text: 'Present the plan FR8_PLAN_APPROVE' }] }), 'Plan prompt')
         const call = await scene.waitForSessionEvent(created.sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'exit_plan_mode',
           'exit_plan_mode tool/call', 30_000)
@@ -5640,7 +5144,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(seqOf(modeOff)).toBeGreaterThan(seqOf(result))
         await waitFor('Plan inactive projection', async () => ok(await first!.readConfiguration(created.sessionId), 'Plan final configuration').plan,
           plan => plan?.active === false)
-        pass('plan', { sessionId: created.sessionId, prompt: planPrompt, callId: request.callId, request, result, modeOff })
       } finally {
         await first?.close()
         await scene.stopHost(host)
@@ -5819,7 +5322,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(digest(freshRead.data)).toBe(digest(png))
         expect((await scene.hostStatus(host)).localHost.instanceId).toBe(host.ready.localHost.instanceId)
 
-        const terminal = await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'image prompt')
+        await waitForPromptTerminal(scene, sessionId, prompt.requestId, 'image prompt')
         const imageProbePath = defined(host.imageProbePath, 'Host image probe path')
         const hostImageProbe = await waitFor<Record<string, any>[]>('Host image probe digest', () => {
           if (!existsSync(imageProbePath)) return []
@@ -5831,34 +5334,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(probe.success, JSON.stringify(probe)).toBe(true)
         expect(probe.sha256).toBe(digest(png))
         expect(probe.bytes).toBe(png.byteLength)
-        pass('image', {
-          sessionId,
-          inputBytes: png.byteLength,
-          inputSha256: digest(png),
-          attachment: image,
-          modelRow,
-          readBackBytes: stored.data.byteLength,
-          readBackSha256: digest(stored.data),
-          hostImageProbePath: host.imageProbePath,
-          hostImageProbe,
-          textOnlyNegative: negative,
-          crossScope: {
-            sessionId: other.sessionId,
-            attachmentId: crossRead.attachment.attachmentId,
-            bytes: crossRead.data.byteLength,
-            sha256: digest(crossRead.data),
-            attachmentSessionId: attachmentCalls[0]?.sessionId,
-            pageDispatches,
-            followOpens: 0,
-          },
-          invalidRef: { kind: invalidRef.kind, code: invalidRef.kind === 'rejected' ? invalidRef.code : undefined },
-          cancellation: {
-            kind: defined(cancelledRead, 'cancelled image read').kind,
-            code: 'code' in defined(cancelledRead, 'cancelled image read') ? (defined(cancelledRead, 'cancelled image read') as { code?: string }).code : undefined,
-            freshSha256: digest(freshRead.data),
-          },
-          terminal,
-        })
       } catch (error) {
         primary = error
         throw error
@@ -6086,18 +5561,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         } finally {
           globalThis.fetch = invalidSettingsFetch
         }
-        pass('subagent-settings-cas', {
-          initialRevision: settingsA.revision,
-          confirmedRevision: writeA.value.revision,
-          effective: writeA.value.effective,
-          inherited: writeA.value.inherited,
-          mutateOps: writeAArgs?.ops,
-          conflictCode: conflict.kind === 'rejected' ? conflict.code : undefined,
-          conflictDispatches: conflictMutates,
-          invalidDispatches: invalidSettingsMutates,
-          oldParentNoPolicy: !oldEvents.some(event => event.type === 'subagent/model-selection-policy'),
-          oldTitle,
-        })
 
         const { sessionId, session, workspacePath } = await createSession(scene, client, 'child')
 
@@ -6191,12 +5654,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(lostResponseObserved?.result?.ok, 'the lost response was a real official ACK').toBe(true)
           const afterUnknown = ok(await client.readSubagentModelSettings(), 'independent read after lost ACK')
           expect(afterUnknown.effective).toEqual({ enabled: false, allowedModels: [] })
-          pass('subagent-settings-delivery', {
-            acceptedUnverified: { kind: unverified.kind, mutates: unverifiedMutates, readbacks: unverifiedDescribes },
-            unknown: { kind: lost.kind, mutates: unknownMutates, describes: unknownDescribes, observedAck: lostResponseObserved?.result?.ok },
-            confirmedAfterUnverified: afterUnverified.effective,
-            confirmedAfterUnknown: afterUnknown.effective,
-          })
         }
 
         const childPng = await sharp({
@@ -6234,15 +5691,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(parentPolicyEvents[0]?.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
         expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
           'the old parent gained no policy from the later writes').toHaveLength(0)
-        pass('subagent-settings-consumer', {
-          parentSessionId: sessionId,
-          childSessionId: child.id,
-          parentPolicy: parentPolicyEvents[0]?.data,
-          childPolicy: childPolicy.data,
-          childPolicySeq: seqOf(childPolicy),
-          childFirstStepSeq: seqOf(childFirstStep),
-          oldParentPolicyAbsent: true,
-        })
         const call = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'subagent',
           'subagent tool/call')
@@ -6344,9 +5792,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(childToolImage !== undefined)
         expect(childToolImage.mediaType).toBe('image/png')
         expect(childToolImage.bytes).toBe(childPng.byteLength)
-        const inactive = await waitFor('Native inactive child', () => snapshots.at(-1),
+        await waitFor('Native inactive child', () => snapshots.at(-1),
           result => result?.kind === 'ok' && result.value.descendants.some(entry => entry.kind === 'child' && entry.id === child.id && entry.activity === 'inactive'))
-        const childEnd = await scene.waitForSessionEvent(child.id, 0,
+        await scene.waitForSessionEvent(child.id, 0,
           event => event.type === 'turn/end',
           'child turn/end')
         const childMessage = await scene.waitForSessionEvent(child.id, 0,
@@ -6513,14 +5961,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
         offStatusB()
         offReentrant()
         const freshClient = await attach(scene, host)
-        let freshRediscovery: {
-          readonly childId: string
-          readonly records: number
-          readonly imageBytes: number
-          readonly staleImage: string
-          readonly staleImageDispatches: number
-          readonly ordinaryImageBytes: number
-        } | undefined
         try {
           const freshStatus = ok(freshClient.status(), 'fresh root after child generation loss')
           expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
@@ -6591,16 +6031,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
           expect(sameValue.kind, resultSummary(sameValue)).toBe('confirmed')
           assert(sameValue.kind === 'confirmed')
           expect(sameValue.value.effective).toEqual({ enabled: false, allowedModels: [] })
-          pass('subagent-settings-root-generation', {
-            oldRevision: finalSettings.revision,
-            freshRevision: freshSettings.revision,
-            foreignKind: foreign.kind,
-            foreignDispatches: foreignMutates,
-            staleKind: stale.kind,
-            staleDispatches: staleMutates,
-            sameValueKind: sameValue.kind,
-            sameValueRevision: sameValue.value.revision,
-          })
           const freshOldFetch = globalThis.fetch
           let staleImageDispatches = 0
           globalThis.fetch = async (input, init) => {
@@ -6619,59 +6049,9 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const ordinaryImage = ok(await freshClient.readAttachment(sessionId, defined(childToolImage, 'child tool image')),
             'ordinary root image read after child resource loss')
           expect(digest(ordinaryImage.data)).toBe(digest(childPng))
-          freshRediscovery = {
-            childId: child.id,
-            records: freshRead.records.length,
-            imageBytes: freshImage.data.byteLength,
-            staleImage: staleImage.kind,
-            staleImageDispatches,
-            ordinaryImageBytes: ordinaryImage.data.byteLength,
-          }
         } finally {
           await freshClient.close()
         }
-        pass('subagent', {
-          sessionId,
-          toolCallId: call.data?.callId,
-          child,
-          catalog,
-          childEnd,
-          childMessage,
-          inactive,
-          addressedRead: addressedRootPageAddress,
-          addressedOwnedHistory: addressedOwnedPageAddress,
-          childReadCursor: childRead.cursor,
-          childReadHasMore: childRead.hasMore,
-          childSeeded: false,
-          olderChildPageSeq: olderEvent.type === 'event' ? olderEvent.event.seq : undefined,
-          childStatusNotification: true,
-          childImage: {
-            callId: childImageCall.data?.callId,
-            resultCallId: childImageResult.data?.message?.toolCallId,
-            attachment: defined(childToolImage, 'child tool image'),
-            storeBytes: childImageRead.data.byteLength,
-            storeSha256: digest(childImageRead.data),
-            expectedSha256: digest(childPng),
-            requests: childImageRequests,
-            pageDispatches: 0,
-            followOpens: 0,
-          },
-          childPromptResolution: { kind: childResolutionUnsupported.kind, code: 'NATIVE_PROMPT_RESOLUTION_SUBAGENT_UNSUPPORTED', pageDispatches: 0 },
-          coldRead: coldRead.records.length,
-          coldHistory: coldHistoryPage.records.length,
-          staleChildHistory: staleChildHistory.kind,
-          freshRediscovery,
-          closedWithObserver: true,
-          statusBroadcast: {
-            initialConnected: statusA[0]?.kind === 'ok' && statusA[0].value.transport === 'connected',
-            secondSubscriberStatuses: statusB.map(result => result.kind === 'ok' ? result.value.transport : result.kind),
-            closedTerminals: closedTerminals.length,
-            noActiveStatusAfterTerminal: statusB.at(-1) === closedTerminals[0],
-          },
-          activeJobStreamId: activeJobOpen.streamId,
-          reentrantCloseSilent: true,
-          reentrantCloseStatus: reentrantClosedStatus,
-        })
       } finally {
         globalThis.fetch = childOriginalFetch
         holdChildPages = false
@@ -6690,12 +6070,8 @@ test('qualifies the installed Native Client business and interaction paths', { t
       }
     }
 
-    evidence.completedAt = new Date().toISOString()
   } catch (error) {
     primary = error
-    evidence.status = 'FAIL'
-    evidence.error = error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error)
-    save()
     throw error
   } finally {
     if (previousEnv.HOME === undefined) delete process.env.HOME
@@ -6712,10 +6088,6 @@ test('qualifies the installed Native Client business and interaction paths', { t
       if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Native qualification and Scene cleanup both failed')
       throw cleanupError
     }
-    if (primary === undefined) {
-      evidence.status = 'PASS'
-      save()
-    }
   }
 })
 
@@ -6729,20 +6101,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     HOME: process.env.HOME,
     DSH_HOME: process.env.DSH_HOME,
     SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
-  const evidence: Record<string, any> = {
-    startedAt: new Date().toISOString(),
-    candidate: scene.candidate,
-    scope: scene.scope,
-    results: {} as Record<string, string>,
-  }
-  const save = (): void => {
-    writeNativeEvidence('native-prompt-identity-evidence.json', evidence)
-  }
-  const pass = (name: string, detail: unknown): void => {
-    evidence.results[name] = 'PASS'
-    evidence[name] = detail
-    save()
   }
 
   type ObservedWireCall = {
@@ -6835,8 +6193,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
       attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
     })
-    evidence.nativeEntry = nativeEntry
-    save()
 
     const host = await scene.startHost({ scenario: 'child', holdChild: true })
     hosts.push(host)
@@ -6929,13 +6285,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     expect(ok(client.status(), 'root status after callback Session close').transport).toBe('connected')
     const siblingAlive = await session.rename(`${marker}-sibling-alive`)
     expect(siblingAlive.kind, resultSummary(siblingAlive)).toBe('committed')
-    pass('fences', {
-      callbackThrow: { result: threw.kind, code: threw.kind === 'not-dispatched' ? threw.code : undefined, requestId: throwIds[0], dispatches: 0 },
-      callbackAbort: { result: aborted.kind, code: aborted.kind === 'not-dispatched' ? aborted.code : undefined, requestId: abortIds[0], dispatches: 0 },
-      preAborted: { result: preAborted.kind, callbacks: preAbortCalls, requestId: 'absent' },
-      callbackClose: { result: closedPrompt.kind, code: closedPrompt.kind === 'closed' ? closedPrompt.code : undefined, requestId: closeRequestId, dispatches: 0 },
-      siblingAlive: siblingAlive.kind,
-    })
 
     // I2b.1 — one real parent prompt mints the id before the actual
     // session/prompt wire call and starts a real continuable child.
@@ -7082,7 +6431,7 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     expect(continuationImage.mediaType).toBe('image/png')
     expect(continuationImage.bytes).toBe(png.byteLength)
     const continuationTerminal = await waitForPromptTerminal(scene, child.id, childQueue.requestId, 'queued child continuation')
-    const continuationAssistant = defined(await waitFor('child continuation assistant inside its Turn', () =>
+    defined(await waitFor('child continuation assistant inside its Turn', () =>
       durableEvents(scene, child.id).find(event =>
         event.type === 'assistant/message'
         && seqOf(event) > Number(continuationTerminal.turnStartSeq)
@@ -7105,40 +6454,8 @@ test('qualifies Native prompt identity admission and continuable child delivery'
       mediaType: 'image/png',
       bytes: png.byteLength,
     }))
-    const parentTerminal = await waitForPromptTerminal(scene, sessionId, parentPrompt.requestId, 'parent prompt that started the child')
+    await waitForPromptTerminal(scene, sessionId, parentPrompt.requestId, 'parent prompt that started the child')
     expect(ordinaryCancelCalls().length, 'the parent Turn must never be cancelled').toBe(ordinaryCancelsBefore)
-    pass('child-admission', {
-      parentSessionId: sessionId,
-      child: { id: child.id, mode: child.mode, parentId: child.parentId },
-      parent: { requestId: parentPrompt.requestId, callbackBeforeWire: promptCallbackCounts.get(parentWire.order) === 1, terminal: parentTerminal },
-      childFile: { result: childFile.kind, code: childFile.kind === 'unsupported' ? childFile.code : undefined, callbacks: childFileCallbacks, uploads: 0, dispatches: 0 },
-      childCommandFile: {
-        result: childCommandFile.kind,
-        code: childCommandFile.kind === 'unsupported' ? childCommandFile.code : undefined,
-        uploads: 0,
-        dispatches: 0,
-      },
-      childQueue: {
-        requestId: childQueue.requestId,
-        delivery: childWire.delivery,
-        contentTypes: wireTypes,
-        callbackBeforeWire: promptCallbackCounts.get(childWire.order) === 1,
-      },
-      childCancel: { accepted: true, wireTarget: childCancelWires[0]!.target },
-      initialTurn: { turn: childInitialTurn, terminal: childEnd.data?.reason?.kind, cause: childEnd.data?.reason?.reason?.kind },
-      continuation: {
-        turn: continuationTerminal.turn,
-        userSeq: continuationTerminal.userSeq,
-        messageId: continuationTerminal.messageId,
-        assistantSeq: seqOf(continuationAssistant),
-        terminalSeqs: [continuationTerminal.turnStartSeq, continuationTerminal.turnEndSeq],
-        preservedAfterCancel: true,
-        wakeRequestId: wakePrompt.requestId,
-        wakeTurn: wakeTerminal.turn,
-        image: { attachmentId: continuationImage.attachmentId, mediaType: continuationImage.mediaType, bytes: continuationImage.bytes },
-        modelRow: { userImages: modelEvidence.userImages.length, markerMatched: true },
-      },
-    })
 
     // I2d — a callback root close fences the prompt, settles through the
     // existing Client cleanup and leaves the same Host attachable.
@@ -7164,7 +6481,6 @@ test('qualifies Native prompt identity admission and continuable child delivery'
     expect(oldRead.kind, 'an old aggregate never revives after root close').toBe('closed')
     const freshClient = await attach(scene, host)
     nativeClients.push(freshClient)
-    let freshFacts: Record<string, unknown>
     try {
       const freshStatus = ok(freshClient.status(), 'fresh root on the same Host')
       expect(freshStatus.identity.scopeId).toBe(scene.scope.scopeId)
@@ -7183,21 +6499,9 @@ test('qualifies Native prompt identity admission and continuable child delivery'
       await freshParent.close()
       const freshChildInfo = ok(await freshClient.readSessionInfo(child.id), 'fresh passive child header on the same Host')
       expect(freshChildInfo.parentSessionId).toBe(sessionId)
-      freshFacts = {
-        instanceId: freshStatus.identity.instanceId,
-        roster: { parent: true, child: true },
-        childParent: freshChildInfo.parentSessionId,
-        oldAggregate: oldRead.kind,
-      }
     } finally {
       await freshClient.close()
     }
-    pass('root-close-reentry', {
-      result: rootClosed.kind,
-      requestId: rootCloseCallbackIds[0],
-      dispatches: 0,
-      fresh: freshFacts,
-    })
 
     // I2c — a genuinely new Host generation cannot continue the persisted
     // child without its live tree root: the real Host refuses the delivery
@@ -7245,28 +6549,14 @@ test('qualifies Native prompt identity admission and continuable child delivery'
         'a refused cold delivery leaves no durable user acceptance').toBe(false)
         const coldRosterAfter = ok(await coldClient.listSessions(), 'cold Host roster after refusal')
         expect(defined(coldRosterAfter.find(row => row.sessionId === sessionId), 'cold parent row after refusal').agentAvailable).toBe(false)
-        pass('cold-refusal', {
-          requestId: coldCallbackIds[0],
-          result: coldPrompt.kind,
-          code: coldPrompt.kind === 'rejected' ? coldPrompt.code : undefined,
-          wire: { kind: coldWires[0]!.kind, target: coldWires[0]!.target, delivery: coldWires[0]!.delivery },
-          parentCold: true,
-          durableUser: false,
-        })
       } finally {
         await coldChild.close()
       }
     } finally {
       await coldClient.close()
     }
-    evidence.completedAt = new Date().toISOString()
   } catch (error) {
     primary = error
-    evidence.status = 'FAIL'
-    evidence.error = error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error)
-    evidence.fetchTraces = fetchTraces
-    evidence.wireCalls = wireCalls.slice(0, 40)
-    save()
     throw error
   } finally {
     globalThis.fetch = originalFetch
@@ -7293,14 +6583,7 @@ test('qualifies Native prompt identity admission and continuable child delivery'
       if (primary !== undefined) {
         throw new AggregateError([primary, ...cleanupErrors], 'Native prompt identity qualification and Scene cleanup both failed')
       }
-      evidence.status = 'FAIL'
-      evidence.cleanupErrors = cleanupErrors.map(error => error instanceof Error ? error.message : String(error))
-      save()
       throw cleanupErrors[0]
-    }
-    if (primary === undefined) {
-      evidence.status = 'PASS'
-      save()
     }
   }
 })
@@ -7311,20 +6594,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     HOME: process.env.HOME,
     DSH_HOME: process.env.DSH_HOME,
     SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
-  const evidence: Record<string, any> = {
-    startedAt: new Date().toISOString(),
-    candidate: scene.candidate,
-    scope: scene.scope,
-    results: {} as Record<string, string>,
-  }
-  const save = (): void => {
-    writeNativeEvidence('native-command-attachment-evidence.json', evidence)
-  }
-  const pass = (name: string, detail: unknown): void => {
-    evidence.results[name] = 'PASS'
-    evidence[name] = detail
-    save()
   }
 
   type ObservedCall = {
@@ -7420,8 +6689,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
       attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
     })
-    evidence.nativeEntry = nativeEntry
-    save()
 
     const host = await scene.startHost({ scenario: 'host-command-attachments' })
     hosts.push(host)
@@ -7551,31 +6818,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       && eventText(event).includes(mixedMarker)), 'a command never inserts a user message').toBe(false)
     expect(observedCalls.filter(call => call.kind === 'commands/list'),
       'a matched generic command needs no catalog preflight').toHaveLength(0)
-    pass('mixed-command-attachments', {
-      commandId: mixed.commandId,
-      sessionId,
-      invocation: {
-        attachments: mixedAttachments.map(entry => ({
-          type: entry.type,
-          name: entry.name,
-          bytes: entry.bytes,
-          storedBytes: entry.storedBytes,
-          sha256: entry.sha256,
-        })),
-      },
-      wire: {
-        dispatches: mixedWire.length,
-        uploadDispatches: uploadDispatches - uploadsBeforeMixed,
-        receipts: [wireAttachments[1]!.receiptId, wireAttachments[3]!.receiptId],
-        uploads: mixedUploads.map(call => call.receipt),
-      },
-      capturedInput: {
-        slotReplaced: true,
-        descriptorMutated: true,
-        mutatedName: laterFileDescriptor.name,
-      },
-      lifecycle: { runSeq: seqOf(mixedRun), doneSeq: seqOf(mixedDone), doneKind: mixedDone.data?.kind },
-    })
 
     // B. A real command that does not declare attachments completes with an
     // official error after the file was staged, and never enters the handler.
@@ -7605,13 +6847,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       event.kind === 'cfr-command-invocation' && event.command === 'no-files'
       && typeof event.args === 'string' && event.args.includes(noFilesMarker)),
     'an undeclared-attachment refusal never reaches the handler').toBe(false)
-    pass('undeclared-command-attachments', {
-      commandId: noFiles.commandId,
-      result: noFiles.result,
-      handlerInvoked: false,
-      uploads: 1,
-      lifecycle: { runSeq: seqOf(noFilesRun), doneSeq: seqOf(noFilesDone), doneKind: noFilesDone.data?.kind },
-    })
 
     // C. A pre-aborted caller and an invalid tail both finish before staging.
     const preAbort = new AbortController()
@@ -7638,12 +6873,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INVALID_INPUT' })
     expect(uploadDispatches, 'the complete array is validated before any staging').toBe(uploadsBeforeInvalid)
     expect(observedCalls.filter(call => call.kind === 'commands/execute').length).toBe(executionsBeforeInvalid)
-    pass('command-staging-admission', {
-      preAborted,
-      invalidTail: 'NATIVE_CLIENT_INVALID_INPUT',
-      uploads: 0,
-      dispatches: 0,
-    })
 
     // D. A caller abort after the real staged receipt keeps the command
     // business-undispatched.
@@ -7673,12 +6902,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
     expect(stagedAbortUpload.receipt?.receiptId).toBe(stagingAbortReceipt)
     expect(observedCalls.filter(call => call.kind === 'commands/execute').length,
       'a staged abort dispatches no business command').toBe(executionsBeforeStagingAbort)
-    pass('command-staging-abort', {
-      result: stagedAbort,
-      uploads: 1,
-      receiptId: stagingAbortReceipt,
-      dispatches: 0,
-    })
 
     // E. A real completed command whose acknowledgement is lost stays
     // unknown without a fabricated id, and the Host work is observable.
@@ -7716,22 +6939,10 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       'dropped acknowledgement Host invocation')
     expect(droppedInvocation.commandId).toBe(dropped.commandId)
     expect(promptDispatches(), 'no command ever falls back to a prompt').toHaveLength(0)
-    pass('command-lost-acknowledgement', {
-      result: delivery.kind,
-      commandId: 'absent',
-      dispatches: 1,
-      durable: { runSeq: seqOf(droppedRun), doneSeq: seqOf(droppedDone), doneKind: droppedDone.data?.kind },
-      hostInvocation: dropped.commandId,
-    })
 
     await session.close()
-    evidence.completedAt = new Date().toISOString()
   } catch (error) {
     primary = error
-    evidence.status = 'FAIL'
-    evidence.error = error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error)
-    evidence.observedCalls = observedCalls.slice(0, 40)
-    save()
     throw error
   } finally {
     globalThis.fetch = originalFetch
@@ -7758,14 +6969,7 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
       if (primary !== undefined) {
         throw new AggregateError([primary, ...cleanupErrors], 'Native command attachment qualification and Scene cleanup both failed')
       }
-      evidence.status = 'FAIL'
-      evidence.cleanupErrors = cleanupErrors.map(error => error instanceof Error ? error.message : String(error))
-      save()
       throw cleanupErrors[0]
-    }
-    if (primary === undefined) {
-      evidence.status = 'PASS'
-      save()
     }
   }
 })
@@ -9901,12 +9105,6 @@ test('preserves pending interactions across native root startup and replacement'
       expect(hostAfter.localHost.hostPid).toBe(host.ready.localHost.hostPid)
       await waitFor('replacement pending zero', () => ok(secondClient.status(), 'replacement status').pendingInteractions, pending => pending === 0)
       await waitForTuiTextGone(tui, '[1] Proceed', 'replacement peer question modal closed')
-      writeNativeEvidence('g2-startup-replacement.json', {
-        candidate: scene.candidate,
-        first: { sessionId: firstSessionId, callId: firstCallId, listResponse, pendingFrame },
-        second: { sessionId: secondSessionId, callId: secondCallId, settled },
-        hostAfter: { instanceId: hostAfter.localHost.instanceId, hostPid: hostAfter.localHost.hostPid },
-      })
     } finally {
       await secondHandle?.close()
       await secondClient.close()
