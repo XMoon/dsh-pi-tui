@@ -2776,7 +2776,8 @@ export class TspSessionBrowser {
    *  accepted snapshot, a return from a sub-page, a settled Move or its follow). */
   private reprojectOpenFolderMenu(panel: SessionBrowserPanel): void {
     const open = panel.actionsPage
-    if (panel.page !== 'actions' || open === undefined || open.busy) return
+    // Folder pages only: a Session Actions page keeps its own captured facts.
+    if (panel.page !== 'actions' || open === undefined || open.busy || open.target.folderWorkspaceId === undefined) return
     if (!this.projectFolderMenu(panel, open)) {
       if (open.follow !== undefined) { open.follow.abandon(); open.follow = undefined }
       this.finishMenuPage(panel, 'Workspace unavailable')
