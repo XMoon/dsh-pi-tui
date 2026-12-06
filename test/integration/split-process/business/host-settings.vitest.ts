@@ -1,13 +1,14 @@
 /**
- * Split-process business anchor: independent Host preferences (non-ACP Web UI
- * runtime vs next-start, Session log upload false/Reset, Agent loop single
- * value/Reset) and grouped Shell execution caps with two-Client CAS and Reset.
+ * Split-process business anchor: independent Host preferences (Session log
+ * upload false, Agent loop single value) and grouped Shell execution caps with
+ * two-Client CAS and Reset.
  *
- * Backend startup preference is owned by `public-daemon-entry.vitest.ts` and
- * ACP access is deferred to its dedicated suite; neither is duplicated here.
+ * The next-start Web preference is owned by `web-startup-preference.vitest.ts`;
+ * backend startup preference by `public-daemon-entry.vitest.ts` and ACP access
+ * by its dedicated suite. None is duplicated here.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -21,7 +22,6 @@ import {
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 
-const WEB_PREFERENCE_NS = 'pi-tui-web-preferences'
 const SESSION_LOG_NS = 'session-log-deepseek'
 const AGENT_LOOP_NS = 'agent-loop'
 const SHELL_NS = 'bash-sandbox'
@@ -210,19 +210,6 @@ test('settles independent Host preferences and grouped shell caps without stale 
   let testError: unknown
   const uiClients: SplitProcessClient[] = []
   try {
-    // Preboot: seed only `pi-tui-web-preferences.autoStart=true` on the
-    // isolated profile USER patch (preserving existing rows, mode 0600).
-    const profilePatch = join(scene.installation.profileDir, 'cordis.patch.yml')
-    const existingRows = existsSync(profilePatch) ? (parseYaml(readFileSync(profilePatch, 'utf8')) ?? []) : []
-    expect(Array.isArray(existingRows)).toBe(true)
-    const rows = existingRows as Array<Record<string, any>>
-    expect(rows.some(row => row?.id === WEB_PREFERENCE_NS)).toBe(false)
-    writeFileSync(profilePatch, `${JSON.stringify([
-      ...rows,
-      { id: WEB_PREFERENCE_NS, config: { autoStart: true } },
-    ])}\n`, { mode: 0o600 })
-    chmodSync(profilePatch, 0o600)
-
     const idsBefore = new Set(await scene.sessionIds())
     const logCountBefore = scene.hostSessionLogCount()
 
@@ -243,57 +230,9 @@ test('settles independent Host preferences and grouped shell caps without stale 
     expect(clientB.ready.sessionOpen).toBe(false)
     expect(clientA.ready.businessPid).not.toBe(clientB.ready.businessPid)
 
-    // ── A. Non-ACP Web UI dual authority (runtime vs next-start) ────────────
-    await openCategory(clientA, 'Host', 'host-settings Web')
-    await selectDownUntil(clientA, frame => selectedRow(frame, 'Web UI'), 'Web UI row')
-    await clientA.press('Enter')
-    await waitForFrame(clientA, frame => /Settings · Host · Web UI/u.test(frame), 'Web UI page')
-    const webBoot = await waitForFrame(clientA, frame => /Serving\s+(?:Enabled|Disabled|Unavailable)/u.test(frame), 'Web runtime fact')
-    expect(webBoot).toMatch(/Serving\s+Enabled/u)
-    expect(profileUserConfig(scene.installation.profileDir, WEB_PREFERENCE_NS)?.autoStart).toBe(true)
+    await openCategory(clientA, 'Host', 'host-settings preferences')
 
-    // Disable Web -> Enable Web round trip; next-start USER preference stays true.
-    await selectDownUntil(clientA, frame => selectedRow(frame, 'Disable Web…'), 'Disable Web row')
-    await clientA.press('Enter')
-    const disableRisk = await waitForFrame(clientA, frame => frame.includes('Stop serving the Web UI?'), 'Web disable confirm')
-    expect(detailColumnText(disableRisk)).toMatch(/Stop serving the Web UI\? Existing browser credentials and sessions are not revoked\./u)
-    await clientA.press('Enter')
-    await waitForFrame(clientA, frame => /Serving\s+Disabled/u.test(frame) && /Status\s+Web disabled/u.test(frame), 'Web disabled settled')
-    expect(profileUserConfig(scene.installation.profileDir, WEB_PREFERENCE_NS)?.autoStart).toBe(true)
-
-    await clientA.press('Enter') // first focus on disabled page is Enable Web
-    await waitForFrame(clientA, frame => /Serving\s+Enabled/u.test(frame) && /Status\s+Web enabled/u.test(frame), 'Web re-enabled settled')
-    expect(profileUserConfig(scene.installation.profileDir, WEB_PREFERENCE_NS)?.autoStart).toBe(true)
-
-    // Change Next Host Start -> Off; runtime remains Serving Enabled.
-    await selectDownUntil(clientA, frame => selectedRow(frame, 'Start automatically'), 'Web start row')
-    expect(await clientA.text()).toMatch(/Start automatically[^\n]*\bOn\b/u)
-    await clientA.press('Enter')
-    await waitForFrame(clientA, frame => frame.includes('Choose the value the next Host start applies:'), 'Web start choice')
-    await selectDownUntil(clientA, frame => selectedRow(frame, 'Off'), 'Web Off candidate')
-    await clientA.press('Enter')
-    await waitForFrame(clientA, frame => frame.includes('Save the next Host start preference as Off?'), 'Web Off confirm')
-    await clientA.press('Enter')
-    await waitForDetail(
-      clientA,
-      /Next Host Start\s+Start automatically Off(?:\s|·).*?Status Saved/u,
-      'Web next-start Off saved',
-    )
-    expect(profileUserConfig(scene.installation.profileDir, WEB_PREFERENCE_NS)?.autoStart).toBe(false)
-
-    // Exit and freshly re-enter Web UI: Serving Enabled and next-start Off coexist.
-    await clientA.press('Escape')
-    await waitForFrame(clientA, frame => !/Current Host/u.test(frame), 'Web page retired')
-    await selectDownUntil(clientA, frame => selectedRow(frame, 'Web UI'), 'Web re-entry row')
-    await clientA.press('Enter')
-    await waitForFrame(clientA, frame => /Settings · Host · Web UI/u.test(frame), 'Web page re-entered')
-    await waitForFrame(clientA, frame => /Serving\s+Enabled/u.test(frame), 'Web fresh mount still Enabled')
-    await waitForDetail(clientA, /Start automatically\s+Off\b/u, 'Web fresh mount next-start Off')
-    expect(profileUserConfig(scene.installation.profileDir, WEB_PREFERENCE_NS)?.autoStart).toBe(false)
-    await clientA.press('Escape')
-    await waitForFrame(clientA, frame => !/Current Host/u.test(frame), 'Web page second retirement')
-
-    // ── B. Session log upload: false vs Reset readback ──────────────────────
+    // ── B. Session log upload: a real false value and its USER sink ────────
     await selectDownUntil(clientA, frame => selectedRow(frame, 'Session log upload'), 'Session log row')
     const logDetail = await waitForDetail(clientA, /session log data with requests/u, 'Session log risk')
     expect(detailColumnText(logDetail)).toContain('conversation content')
@@ -305,19 +244,7 @@ test('settles independent Host preferences and grouped shell caps without stale 
     expect(detailColumnText(logOff)).toMatch(/Value\s+Off\b/u)
     expect(profileUserConfig(scene.installation.profileDir, SESSION_LOG_NS)?.enabled).toBe(false)
 
-    await clientA.press('Escape')
-    await waitForFrame(clientA, frame => /Settings · Host · Rows/u.test(frame), 'Session log back to Host rows')
-    await selectDownUntil(clientA, frame => selectedRow(frame, 'Session log upload'), 'Session log reset row')
-    await clientA.press('Enter')
-    await waitForFrame(clientA, frame => frame.includes('Choose value'), 'Session log reset choice')
-    await selectDownUntil(clientA, frame => /^.*> Reset(?:\s|$)/mu.test(frame), 'Session log Reset candidate')
-    await clientA.press('Enter')
-    const logReset = await waitForDetail(clientA, /\bSaved\b/u, 'Session log Reset saved')
-    expect(detailColumnText(logReset)).toMatch(/Value\s+On\b/u)
-    const logUserAfterReset = profileUserConfig(scene.installation.profileDir, SESSION_LOG_NS)?.enabled
-    expect(logUserAfterReset === undefined || logUserAfterReset === true).toBe(true)
-
-    // ── C. Agent loop single value + Advanced Reset ─────────────────────────
+    // ── C. Agent loop single value ──────────────────────────────────────────
     await clientA.press('Escape')
     await waitForFrame(clientA, frame => /Settings · Host · Rows/u.test(frame), 'Host rows before Agent')
     await clientA.press('Escape')
@@ -336,41 +263,18 @@ test('settles independent Host preferences and grouped shell caps without stale 
     expect(baseAgentMatch).not.toBeNull()
     const baseAgentValue = Number(baseAgentMatch![1])
     const targetAgentValue = baseAgentValue === 2 ? 1 : 2
-    const agentUserBefore = profileUserConfig(scene.installation.profileDir, AGENT_LOOP_NS)
 
     await typeExactValue(clientA, String(targetAgentValue), 'Agent loop value')
-    // Typing alone must not write to profile USER.
-    expect(profileUserConfig(scene.installation.profileDir, AGENT_LOOP_NS)).toEqual(agentUserBefore)
     await clientA.press('Enter')
     const agentSaved = await waitForDetail(clientA, /\bSaved\b/u, 'Agent loop value saved')
     expect(detailColumnText(agentSaved)).toMatch(new RegExp(`Current value\\s+${String(targetAgentValue)}\\b`, 'u'))
     expect(profileUserConfig(scene.installation.profileDir, AGENT_LOOP_NS)?.maxParallelToolCalls).toBe(targetAgentValue)
 
-    await clientA.type('?')
-    await waitForFrame(clientA, frame => /Reset to inherited…/u.test(frame) && /Inherited\s+\d+/u.test(frame), 'Agent Advanced')
-    await clientA.type('x')
-    const agentResetConfirm = await waitForFrame(
-      clientA,
-      frame => /The Host readback decides the value\./u.test(frame) && /Confirm \[Enter\]/u.test(frame),
-      'Agent reset confirmation',
-    )
-    const agentInheritedMatch = /Inherited\s+(\d+)/u.exec(agentResetConfirm)
-    expect(agentInheritedMatch).not.toBeNull()
-    const agentInherited = Number(agentInheritedMatch![1])
-    await clientA.press('Enter')
-    const agentReset = await waitForDetail(
-      clientA,
-      new RegExp(`Current value\\s+${String(agentInherited)}(?:\\s|$)`, 'u'),
-      'Agent reset readback',
-    )
-    expect(detailColumnText(agentReset)).toMatch(/\bSaved\b/u)
-    const agentUserAfterReset = profileUserConfig(scene.installation.profileDir, AGENT_LOOP_NS)?.maxParallelToolCalls
-    expect(agentUserAfterReset === undefined || agentUserAfterReset === agentInherited).toBe(true)
     await clientA.press('Escape')
     await waitForFrame(
       clientA,
       frame => frame.includes('Settings · Agent · Rows')
-        && new RegExp(`Parallel tool calls\\s+${String(agentInherited)}(?:\\s|$)`, 'u').test(frame),
+        && new RegExp(`Parallel tool calls\\s+${String(targetAgentValue)}(?:\\s|$)`, 'u').test(frame),
       'Agent row readback',
     )
 

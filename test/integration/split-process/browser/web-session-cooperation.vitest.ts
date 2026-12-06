@@ -1,13 +1,11 @@
 /**
  * Web Session cooperation: the real Browser and the real Split TUI observe and
- * settle the SAME Host Session through the official Question card. The two
- * tests keep ONE seat per Scene so a settled Question can never be confused
- * with a stale second settlement:
+ * settle independent Host Sessions through the official Question card. ONE real
+ * Browser/Host/TUI Scene drives two distinct real Sessions, one browser-first
+ * and one tui-first; each Question settles exactly once and the other seat
+ * converges on the SAME current question identity, never a stale settlement.
  *
- *   - browser-first: the TUI owns the Session; the Browser opens it and answers.
- *   - tui-first: the Browser owns a new Session; the TUI resumes it and answers.
- *
- * Evidence level: real packed Host + real TUI + real Chromium on one Session.
+ * Evidence level: real packed Host + real TUI + real Chromium on two Sessions.
  */
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
@@ -191,12 +189,12 @@ async function finish(prepared: Prepared): Promise<void> {
   if (failures.length > 1) throw new AggregateError(failures, 'coop cleanup failed')
 }
 
-test('browser-first question answers once and the tui converges', async () => {
+test('browser and tui each settle an independent Question once and the other seat converges', async () => {
   const prepared = await prepare()
   const { scene, host, client, workRoot } = prepared
   let primary: unknown
   try {
-    // The Browser creates the real Session; the TUI resumes that exact id.
+    // ── Segment 1: browser-first, the TUI owns the first Session ───────────
     const created = await scene.webAction(host, { kind: 'new-session' })
     const sessionId = created.sessionId as string
     expect(sessionId, 'the Browser did not create the Question Session').toBeTruthy()
@@ -230,53 +228,49 @@ test('browser-first question answers once and the tui converges', async () => {
       'the Browser-first Question produced more than one tool result').toBe(1)
     expect(durable.filter(event => event.type === 'turn/end').length,
       'the Browser-first Question produced more than one terminal').toBe(1)
-  } catch (error) {
-    primary = error
-  }
-  try {
-    await finish(prepared)
-  } catch (error) {
-    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
-    throw error
-  }
-  if (primary !== undefined) throw primary
-})
 
-test('tui-first question answers once and the browser converges', async () => {
-  const prepared = await prepare()
-  const { scene, host, client, workRoot } = prepared
-  let primary: unknown
-  try {
-    const created = await scene.webAction(host, { kind: 'new-session' })
-    const sessionId = created.sessionId as string
-    expect(sessionId, 'the Browser did not create the Question Session').toBeTruthy()
-    await resumeTuiSession(client, sessionId, 'tui-first')
+    // ── Segment 2: tui-first on a SECOND real Session ──────────────────────
+    // The same real Host/Browser/TUI drives a second Session: the Session and
+    // the pending Question are independent identities, not another install.
+    const secondCreated = await scene.webAction(host, { kind: 'new-session' })
+    const secondSessionId = secondCreated.sessionId as string
+    expect(secondSessionId, 'the Browser did not create the second Question Session').toBeTruthy()
+    expect(secondSessionId, 'the second Question reused the first Session identity').not.toBe(sessionId)
+    await resumeTuiSession(client, secondSessionId, 'tui-first')
     await scene.webAction(host, { kind: 'send-prompt', text: 'cq-tui-first' })
     await waitForC1(workRoot, 'question-request', 'the TUI-first Question request',
-      event => event.sessionId === sessionId)
+      event => event.sessionId === secondSessionId)
     await waitForFrame(client, frame => frame.includes('[1] Proceed'), 'the TUI-first Question card', 120_000)
-    const card = await scene.webAction(host, { kind: 'question-read' })
-    expect(typeof card.callId, 'the Browser has no current question-card identity').toBe('string')
-    expect((card.callId as string).length, 'the Browser question-card identity is empty').toBeGreaterThan(0)
-    expect(card.answered, 'the Browser Question was already answered before the TUI acted').toBe(false)
-    expect((card.options as Array<Record<string, any>>).some(option => option.disabled === false),
+    const secondCard = await scene.webAction(host, { kind: 'question-read' })
+    expect(typeof secondCard.callId, 'the Browser has no current question-card identity').toBe('string')
+    expect((secondCard.callId as string).length, 'the Browser question-card identity is empty').toBeGreaterThan(0)
+    expect(secondCard.callId, 'the second Question reused the first card identity').not.toBe(card.callId)
+    expect(secondCard.answered, 'the Browser Question was already answered before the TUI acted').toBe(false)
+    expect((secondCard.options as Array<Record<string, any>>).some(option => option.disabled === false),
       'the Browser Question had no answerable option before the TUI acted').toBe(true)
     await client.type('1')
     await waitForFrame(client, frame => frame.includes('Review your answer before submit'), 'the TUI review', 30_000)
     await client.press('Enter')
-    const settled = await waitForC1(workRoot, 'question-settled', 'the TUI-first settlement',
-      event => event.sessionId === sessionId)
-    expect(settled.answers?.[0]?.selected?.[0], 'the Host did not receive the TUI Proceed').toBe('Proceed')
+    const secondSettled = await waitForC1(workRoot, 'question-settled', 'the TUI-first settlement',
+      event => event.sessionId === secondSessionId)
+    expect(secondSettled.answers?.[0]?.selected?.[0], 'the Host did not receive the TUI Proceed').toBe('Proceed')
     await waitForFrame(client, frame => frame.includes('question answered'), 'the TUI-first answer', 180_000)
-    const browserSettled = await scene.webAction(host, { kind: 'question-settled', callId: card.callId })
-    expect(browserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
-    await scene.waitForSessionEvent(sessionId, 0,
+    await waitForFrame(client, frame => !frame.includes('[1] Proceed'), 'the TUI-first card withdrawal', 120_000)
+    const secondBrowserSettled = await scene.webAction(host, { kind: 'question-settled', callId: secondCard.callId })
+    expect(secondBrowserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
+    await scene.waitForSessionEvent(secondSessionId, 0,
       event => event.type === 'turn/end', 'the TUI-first Turn terminal', 120_000)
-    const durable = scene.sessionEvents(sessionId) ?? []
-    expect(durable.filter(event => event.type === 'tool/result').length,
+    const secondDurable = scene.sessionEvents(secondSessionId) ?? []
+    expect(secondDurable.filter(event => event.type === 'tool/result').length,
       'the TUI-first Question produced more than one tool result').toBe(1)
-    expect(durable.filter(event => event.type === 'turn/end').length,
+    expect(secondDurable.filter(event => event.type === 'turn/end').length,
       'the TUI-first Question produced more than one terminal').toBe(1)
+    // The second settlement must not rewrite the first Session's durable facts.
+    const firstAfterSecond = scene.sessionEvents(sessionId) ?? []
+    expect(firstAfterSecond.filter(event => event.type === 'tool/result').length,
+      'the second settlement wrote the first Session').toBe(1)
+    expect(firstAfterSecond.filter(event => event.type === 'turn/end').length,
+      'the second settlement re-terminated the first Session').toBe(1)
   } catch (error) {
     primary = error
   }

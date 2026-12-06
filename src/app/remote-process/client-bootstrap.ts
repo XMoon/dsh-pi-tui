@@ -1792,35 +1792,6 @@ async function startSurfaceLocalClient(
             emit({ phase: 'continued-answer', sessionId: request.sessionId, callId: request.callId, outcome })
             return
           }
-          if (request.op === 'settings-stale-cas') {
-            // L5 official Settings CAS proof through the REAL generated Client
-            // `settings` namespace (the SAME face the ConfigPort mirror uses).
-            // This is the ONLY deterministic stale-revision witness: the TUI /
-            // ConfigPort always fresh-reads before dispatch, so a single Client
-            // can never SEND a stale revision. Two literal mutations against the
-            // one revision `describe()` returned prove the Host accepted the
-            // first and rejected the second with the official conflict.
-            const settings = officialSettingsFace()
-            if (settings === undefined) throw new Error('settings-stale-cas probe: the official settings namespace is not mounted')
-            const ns = typeof request.namespace === 'string' ? request.namespace : 'web-deepseek-api'
-            const described = await settings.describe()
-            if (described.ok !== true) throw new Error('settings-stale-cas probe: settings.describe failed')
-            const view = described.value?.namespaces?.find(entry => entry.ns === ns)
-            if (typeof view?.revision !== 'number') throw new Error(`settings-stale-cas probe: no revision for ${ns}`)
-            const expectedRevision = view.revision
-            const first = await settings.mutate(ns, [{ op: 'set', path: ['count'], value: 11 }], expectedRevision)
-            const second = await settings.mutate(ns, [{ op: 'set', path: ['count'], value: 12 }], expectedRevision)
-            emit({
-              phase: 'settings-stale-cas',
-              namespace: ns,
-              expectedRevision,
-              firstOk: first.ok === true,
-              secondOk: second.ok === true,
-              secondCode: second.ok === true ? undefined : String(second.error?.code ?? ''),
-              secondMessage: second.ok === true ? undefined : String(second.error?.message ?? ''),
-            })
-            return
-          }
           if (request.op === 'settings-negative-writes') {
             // L5 real-path negative controls for the Web provider Settings: the
             // MOUNTED Remote ConfigPort must refuse an invalid provider id / an

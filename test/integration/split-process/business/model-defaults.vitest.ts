@@ -259,30 +259,9 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
     await assertSameHost(scene, host1, host1Facts, 'after A save')
 
-    // ── 3. Independent Client B reads c1-pro, writes c1; A agrees ───────────
-    const clientB = await scene.startClient({
-      label: 'model-defaults-b',
-      ...clientDirectories(scene, 'model-defaults-b'),
-    })
-    uiClients.push(clientB)
-    expect(clientB.ready.sessionOpen).toBe(false)
-    expect(clientB.ready.surfaceMounted).toBe(true)
-    expect(clientB.ready.businessPid).not.toBe(clientA.ready.businessPid)
-    expect(clientB.ready.hostPid).toBe(host1.ready.localHost?.hostPid)
-
-    await assertHostDefaultRoute(clientB, TARGET_MODEL, BASE_MODEL, 'model-defaults B initial read')
-    await saveDefaultModel(clientB, BASE_MODEL, 'model-defaults B save c1')
-    await assertHostDefaultRoute(clientB, BASE_MODEL, TARGET_MODEL, 'model-defaults B reread c1')
-    await assertHostDefaultRoute(clientA, BASE_MODEL, TARGET_MODEL, 'model-defaults A reread c1')
-    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
-      provider: PROVIDER,
-      model: BASE_MODEL,
-    })
-    expect(await scene.sessionIds()).toEqual([...idsBefore])
-    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
-    await assertSameHost(scene, host1, host1Facts, 'after B receive-order save')
-
-    // ── 4. Client D with post-dispatch ACK loss: indeterminate + reconcile ──
+    // ── 4. Second independent Client D with post-dispatch ACK loss ──────────
+    // D is a real second writer on the SAME Host (different business PID; the
+    // real post-dispatch ACK-loss option is unchanged).
     const clientD = await scene.startClient({
       label: 'model-defaults-d',
       ...clientDirectories(scene, 'model-defaults-d'),
@@ -292,10 +271,12 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     expect(clientD.ready.sessionOpen).toBe(false)
     expect(clientD.ready.surfaceMounted).toBe(true)
     expect(clientD.ready.businessPid).not.toBe(clientA.ready.businessPid)
-    expect(clientD.ready.businessPid).not.toBe(clientB.ready.businessPid)
 
+    // D first reads A's authoritative TARGET, then dispatches ONE save of the
+    // DIFFERENT BASE: the Host processes it and discards the ACK.
+    await assertHostDefaultRoute(clientD, TARGET_MODEL, BASE_MODEL, 'model-defaults D fresh read of A TARGET')
     await openModelPanel(clientD, 'model-defaults D ACK-loss')
-    await filterModel(clientD, TARGET_MODEL, 'model-defaults D filter c1-pro')
+    await filterModel(clientD, BASE_MODEL, 'model-defaults D filter c1')
     await clientD.press('Enter')
     await waitForFrame(clientD, frame => !frame.includes('Models'), 'model-defaults D panel closed on indeterminate')
     const ackFrame = await waitForFrame(
@@ -310,28 +291,42 @@ test('persists sessionless model defaults in Host receive order and reconciles a
     expect(ackFrame.replace(/\s+/gu, ' ')).toMatch(/model default save:.*(?:may still land|indeterminate)/iu)
 
     // Reconcile through fresh authoritative reads without any second save.
-    await assertHostDefaultRoute(clientD, TARGET_MODEL, BASE_MODEL, 'model-defaults D reconcile read')
-    await assertHostDefaultRoute(clientA, TARGET_MODEL, BASE_MODEL, 'model-defaults A cross-check after ACK loss')
+    await assertHostDefaultRoute(clientD, BASE_MODEL, TARGET_MODEL, 'model-defaults D reconcile read')
+    await assertHostDefaultRoute(clientA, BASE_MODEL, TARGET_MODEL, 'model-defaults A cross-check after ACK loss')
+    expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
+      provider: PROVIDER,
+      model: BASE_MODEL,
+    })
+    expect(await scene.sessionIds()).toEqual([...idsBefore])
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    await assertSameHost(scene, host1, host1Facts, 'after D ACK-loss reconcile')
+
+    // D now makes a NEW ordinary confirmed user selection of the TARGET: the
+    // one-shot ACK loss is already consumed, so this is not a retry of the lost
+    // write. A and D are both real normal writers in the A→D→A receive order.
+    await saveDefaultModel(clientD, TARGET_MODEL, 'model-defaults D normal confirmed save c1-pro')
+    await assertHostDefaultRoute(clientD, TARGET_MODEL, BASE_MODEL, 'model-defaults D reread TARGET')
+    await assertHostDefaultRoute(clientA, TARGET_MODEL, BASE_MODEL, 'model-defaults A reread TARGET')
     expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
       provider: PROVIDER,
       model: TARGET_MODEL,
     })
     expect(await scene.sessionIds()).toEqual([...idsBefore])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
-    await assertSameHost(scene, host1, host1Facts, 'after D ACK-loss reconcile')
+    await assertSameHost(scene, host1, host1Facts, 'after D normal confirmed save')
 
     // Leave the shared profile on the no-effort c1 route. Host #2 will add
     // reasoning metadata to THAT route, so the default write stays absent
     // effort while the display derives low from the real catalog.
     await saveDefaultModel(clientA, BASE_MODEL, 'model-defaults pre-reasoning c1 setup')
     await assertHostDefaultRoute(clientA, BASE_MODEL, TARGET_MODEL, 'model-defaults pre-reasoning c1 readback')
+    await assertHostDefaultRoute(clientD, BASE_MODEL, TARGET_MODEL, 'model-defaults D c1 readback before cold restart')
     expect(profileUserDefaultModel(scene.installation.profileDir)).toEqual({
       provider: PROVIDER,
       model: BASE_MODEL,
     })
 
     await exitClientNormally(clientD, 'model-defaults-d')
-    await exitClientNormally(clientB, 'model-defaults-b')
     await exitClientNormally(clientA, 'model-defaults-a')
     await scene.stopHost(host1)
 

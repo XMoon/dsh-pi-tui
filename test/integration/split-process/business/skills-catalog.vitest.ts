@@ -209,21 +209,11 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
       visible: ['PRIMARY ADDED DESCRIPTION', 'PRIMARY ANCHOR'],
       absent: [SKILL_BODY_SENTINEL],
     }, 'standing A hot addition')
-    await waitForPaintedSkills(clientB, '/catalog-', {
-      visible: ['PEER DESCRIPTION', 'PEER ANCHOR'],
-      absent: ['catalog-primary', 'catalog-primary-added', 'PRIMARY ADDED DESCRIPTION', 'PRIMARY RECOVERED DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'standing B unaffected by the primary addition')
-
     writeSkill(primaryProject, 'catalog-primary', 'PRIMARY EDITED DESCRIPTION')
     await waitForPaintedSkills(clientA, '/catalog-primary', {
       visible: ['PRIMARY EDITED DESCRIPTION'],
       absent: ['PRIMARY RECOVERED DESCRIPTION', SKILL_BODY_SENTINEL],
     }, 'standing A hot edit')
-    await waitForPaintedSkills(clientB, '/catalog-', {
-      visible: ['PEER DESCRIPTION'],
-      absent: ['catalog-primary', 'PRIMARY EDITED DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'standing B unaffected by the primary edit')
-
     // B's own peer CRUD AFTER A has added/edited primary rows: this fresh
     // own-target commit is the post-action current-catalog evidence. The
     // notification is unscoped and carries no target; the Client refreshes

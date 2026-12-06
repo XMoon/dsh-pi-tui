@@ -85,8 +85,10 @@ test('next-host web preference persists independently of current serving state',
   try {
     const declared = await scene.webDeclaredRows()
     expect(declared.length, 'the installed candidate declares no Web rows').toBeGreaterThan(0)
+    const idsBefore = await scene.sessionIds()
+    const logCountBefore = scene.hostSessionLogCount()
 
-    // ── Generation 1: default Off, saved On, runtime enabled separately ───
+    // ── Generation 1: default Off; saving On never enables the running Host ─
     host = await scene.startHost()
     const firstFresh = await scene.hostStatus(host)
     const firstPid = firstFresh.localHost?.hostPid
@@ -110,37 +112,6 @@ test('next-host web preference persists independently of current serving state',
     expect(await readAutoStart(client, 'A after save'), 'the saved On value was lost').toBe('On')
     const stillDisabled = await scene.webServingFacts(host)
     expect(stillDisabled.indexStatus, 'saving the preference enabled the running Host').not.toBe(200)
-
-    await enableWeb(client, 'A runtime enable')
-    expect(await readAutoStart(client, 'A runtime enabled'), 'the runtime enable rewrote the preference').toBe('On')
-    const enabled = await scene.webServingFacts(host)
-    expect(enabled.indexStatus, 'the real runtime enable did not serve the index').toBe(200)
-    expect(enabled.exchangeStatus, 'the real runtime enable did not exchange the launch token').toBe(303)
-
-    // ── Saving a changed value preserves the running Host's final ON ──────
-    await chooseAutoStart(client, false, 'A save Off while serving')
-    expect(userPreference(scene), 'the changed Off value was not persisted').toBe(false)
-    await openWebPage(client, 'A after Off save')
-    expect(await readAutoStart(client, 'A after Off save'), 'the changed Off value was lost').toBe('Off')
-    // The preference save may briefly recompose the running Host; wait for the
-    // actual serving/UI to settle instead of issuing a second runtime mutation.
-    let recovered = false
-    const recoverDeadline = Date.now() + 120_000
-    while (Date.now() < recoverDeadline) {
-      if ((await scene.webServingFacts(host)).indexStatus === 200) {
-        recovered = true
-        break
-      }
-      await sleep(250)
-    }
-    expect(recovered, 'the running Host did not recover ON after the Off preference save').toBe(true)
-    await openWebPage(client, 'A recovered after Off save')
-    await expectServing(client, 'Enabled', 'A recovered after Off save')
-    expect(await readAutoStart(client, 'A recovered after Off save'), 'the recovery rewrote the preference').toBe('Off')
-    await chooseAutoStart(client, true, 'A save On while serving')
-    expect(userPreference(scene), 'the restored On value was not persisted').toBe(true)
-    await openWebPage(client, 'A after On save')
-    expect((await scene.webServingFacts(host)).indexStatus, 'saving On changed the running Host').toBe(200)
     const stable = await scene.hostStatus(host)
     expect(stable.localHost?.instanceId, 'a preference save replaced the Host instance').toBe(firstInstance)
     expect(stable.localHost?.hostPid, 'a preference save replaced the Host PID').toBe(firstPid)
@@ -165,16 +136,55 @@ test('next-host web preference persists independently of current serving state',
     client = await scene.startClient({ label: 'pref-b', ...clientDirectories(scene, 'pref-b') })
     await openWebPage(client, 'B')
     expect(await readAutoStart(client, 'B'), 'the next cold Host did not retain the On preference').toBe('On')
+
+    // Runtime Disable/Enable under the persisted On never rewrites it.
+    await disableWeb(client, 'B disable with On')
+    expect(await readAutoStart(client, 'B disabled with On'), 'the runtime disable rewrote the On preference').toBe('On')
+    expect(userPreference(scene), 'the runtime disable wrote autoStart').toBe(true)
+    expect((await scene.webServingFacts(host)).indexStatus,
+      'the runtime disable left the SPA serving').not.toBe(200)
+    await enableWeb(client, 'B enable with On')
+    await openWebPage(client, 'B enabled with On')
+    expect(await readAutoStart(client, 'B enabled with On'), 'the runtime enable rewrote the On preference').toBe('On')
+    expect(userPreference(scene), 'the runtime enable wrote autoStart').toBe(true)
+    const enabledFacts = await scene.webServingFacts(host)
+    expect(enabledFacts.indexStatus, 'the runtime enable did not serve the index').toBe(200)
+    expect(enabledFacts.exchangeStatus, 'the runtime enable did not exchange the launch token').toBe(303)
+
+    // ── Saving Off while serving keeps the running Host's final ON ─────────
     await chooseAutoStart(client, false, 'B save Off while serving')
-    expect(userPreference(scene), 'the Off save was not persisted in generation 2').toBe(false)
-    await openWebPage(client, 'B after Off save')
-    expect(await readAutoStart(client, 'B after Off save'), 'the Off value was lost').toBe('Off')
-    // Runtime Disable/Enable never rewrites the saved Off.
+    expect(userPreference(scene), 'the changed Off value was not persisted').toBe(false)
+    // The preference save may briefly recompose the running Host; wait for the
+    // actual serving/UI to settle instead of issuing a second runtime mutation.
+    let recovered = false
+    const recoverDeadline = Date.now() + 120_000
+    while (Date.now() < recoverDeadline) {
+      if ((await scene.webServingFacts(host)).indexStatus === 200) {
+        recovered = true
+        break
+      }
+      await sleep(250)
+    }
+    expect(recovered, 'the running Host did not recover ON after the Off preference save').toBe(true)
+    await openWebPage(client, 'B recovered after Off save')
+    await expectServing(client, 'Enabled', 'B recovered after Off save')
+    expect(await readAutoStart(client, 'B recovered after Off save'), 'the recovery rewrote the preference').toBe('Off')
+
+    // ── Generation 2 keeps its Off preference across runtime toggles ───────
     await disableWeb(client, 'B disable')
     expect(await readAutoStart(client, 'B disabled'), 'the runtime disable rewrote the preference').toBe('Off')
+    expect(userPreference(scene), 'the runtime disable wrote autoStart').toBe(false)
+    expect((await scene.webServingFacts(host)).indexStatus,
+      'the runtime disable left the SPA serving').not.toBe(200)
     await enableWeb(client, 'B re-enable')
     expect(await readAutoStart(client, 'B re-enabled'), 'the runtime re-enable rewrote the preference').toBe('Off')
     expect(userPreference(scene), 'the runtime toggles rewrote autoStart').toBe(false)
+    expect((await scene.webServingFacts(host)).indexStatus,
+      'the runtime re-enable did not serve the index').toBe(200)
+    // The runtime mutations and the preference save kept the SAME Host.
+    const stableSecond = await scene.hostStatus(host)
+    expect(stableSecond.localHost?.instanceId, 'a runtime toggle replaced the Host instance').toBe(secondInstance)
+    expect(stableSecond.localHost?.hostPid, 'a runtime toggle replaced the Host PID').toBe(secondPid)
     await closeClient(client, 'B')
     client = undefined
     await scene.stopHost(host)
@@ -192,6 +202,9 @@ test('next-host web preference persists independently of current serving state',
     await openWebPage(client, 'C')
     expect(await readAutoStart(client, 'C'), 'the next cold Host did not retain the Off preference').toBe('Off')
     expect(userPreference(scene), 'the Off preference was not persisted at the end').toBe(false)
+    // No real journey above created a Session or a Host session log.
+    expect(await scene.sessionIds()).toEqual(idsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
     await closeClient(client, 'C')
     client = undefined
     await scene.stopHost(host)

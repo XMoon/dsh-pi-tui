@@ -366,26 +366,7 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await waitForScreenText(clientA, 'Saved configuration: Inherited', 'the restored inherited provenance')
     await waitForState(clientA, 'Connected', 'the restored inherited connection')
 
-    // ── 5. Dirty discard: a real draft is dropped with zero writes ──────
-    await openServerRow(clientA, USER_STDIO, 'dirty stdio')
-    const beforeDiscard = readFileSync(settingsDocumentPath(profileDir), 'utf8')
-    await openConfigurationForm(clientA, 'e', 'dirty edit')
-    await focusFormRow(clientA, 'Command', 'dirty command')
-    await clientA.press('Enter')
-    await sleep(150)
-    await clientA.type('z')
-    await sleep(150)
-    await clientA.press('Enter')
-    await sleep(200)
-    await clientA.press('Escape')
-    await waitForScreenText(clientA, 'Discard changes?', 'the dirty discard confirmation')
-    await clientA.press('d')
-    await sleep(500)
-    expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'),
-      'a discarded draft wrote the USER patch').toBe(beforeDiscard)
-    expect((await clientA.text()).includes('Discard changes?'), 'the discarded form stayed open').toBe(false)
-
-    // ── 6. Two Clients: A's stale URL save loses to B's real write ──────
+    // ── 5. Two Clients: A's stale URL save loses to B's real write ──────
     await openMcpPage(clientB, 'B stale subject')
     await openServerRow(clientB, USER_HTTP, 'B stale subject')
     await waitForState(clientB, 'Connected', 'B HTTP baseline')
@@ -404,6 +385,9 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     expect(expectedUserServers(profileDir)[USER_HTTP]?.enabled, 'B winner did not reach the USER patch').toBe(false)
     const winnerUrl = expectedUserServers(profileDir)[USER_HTTP]?.url
     expect(winnerUrl, 'B changed or removed the URL').toBe(fixtures.http.url)
+    // The stale A draft is later discarded: capture B's winner document first
+    // so the discard can prove it wrote nothing.
+    const beforeStaleDiscard = readFileSync(settingsDocumentPath(profileDir), 'utf8')
 
     await clientA.press('s')
     await waitForScreenPattern(clientA, new RegExp(`Save server ${USER_HTTP}\\.`, 'u'), 'A stale save disclosure')
@@ -423,6 +407,8 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await clientA.press('d')
     await sleep(400)
     await openServerRow(clientA, USER_HTTP, 'A recovered')
+    expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'),
+      'the dirty stale discard wrote the USER patch').toBe(beforeStaleDiscard)
     await clientA.press('r')
     await waitForScreenText(clientA, 'Config Ready', 'A explicit refresh settled')
     // The refused write's stale Config presentation is cleared by a real
@@ -438,11 +424,8 @@ test('the settings page persists inherited and user MCP servers and refuses a st
       await sleep(300)
     }
 
-    await openServerRow(clientA, USER_HTTP, 'A recovered discard health')
-    await waitForState(clientA, 'Disabled', 'A recovered discard state')
-    await clientA.press('p')
-    await waitForScreenText(clientA, 'Probe passed', 'A recovered discard probe')
-    await waitForState(clientA, 'Disabled', 'A recovered discard state after probe')
+    await openServerRow(clientA, USER_HTTP, 'A enable baseline')
+    await waitForState(clientA, 'Disabled', 'A enable baseline')
     // Re-enable the HTTP server so its own Delete has a fresh, post-gesture
     // connection. Capture the log cut immediately before the real Enable.
     const httpEnableCut = readRecords(fixtures.http.logPath).length

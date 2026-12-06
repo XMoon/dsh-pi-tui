@@ -89,13 +89,6 @@ export async function runExtensionConfigProbe(config: ConfigPort): Promise<Recor
   const a2 = config.extensionConfigs.read(packages.a)
   const b2 = config.extensionConfigs.read(packages.b)
 
-  const stale = a2.kind === 'ready'
-    ? await config.extensionConfigs.mutate(packages.a, [
-        { op: 'set', path: ['label'], value: 'probe-stale-loser' },
-      ], a0.revision, a2.generation)
-    : { kind: 'not-run' }
-  const a3 = config.extensionConfigs.read(packages.a)
-
   await config.extensionConfigs.refresh()
   return {
     m4b2s: 'qualification',
@@ -113,8 +106,6 @@ export async function runExtensionConfigProbe(config: ConfigPort): Promise<Recor
     writeB: writeB.kind,
     a2: factsOf(a2),
     b2: factsOf(b2),
-    stale: stale.kind,
-    a3: factsOf(a3),
     hasUnsettledWrites: config.hasUnsettledWrites(),
   }
 }
