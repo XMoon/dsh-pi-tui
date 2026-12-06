@@ -75,9 +75,9 @@ export const SESSION_BROWSER_VIEW_OPTIONS: readonly SessionBrowserViewOptionDefi
   { id: 'archive:only', section: 'Archived', label: 'Only', option: { kind: 'archive', value: 'only' } },
 ]
 
-/** The row label of one option (`Group · Workspace`). */
+/** The candidate label of one option; the section is its own heading. */
 export function sessionBrowserViewOptionLabel(option: SessionBrowserViewOptionDefinition): string {
-  return `${option.section} · ${option.label}`
+  return option.label
 }
 
 /** The exact option ids the THREE current values select. */

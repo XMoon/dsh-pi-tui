@@ -375,9 +375,9 @@ interface SessionActionsPage {
   pending: SessionActionItem | undefined
 }
 
-/** The SB-6 View Options page: Group/Sort/Archived in ONE eight-row page.
- *  `offset` is the physical window into the eight-row table when the body
- *  grant is too short to paint them all; the cursor may never leave it. */
+/** The SB-6 View Options page: three section headings over their eight
+ *  candidate rows. `offset` is the physical window into that grouped page when
+ *  the body grant is too short; the cursor only ever rests on a candidate. */
 interface SessionViewPage {
   readonly returnFocus: 'list' | 'search-results'
   index: number
@@ -464,8 +464,8 @@ interface FolderConfirmPage {
   busy: boolean
 }
 
-/** One row of the shared View Options table. The label/order authority is the
- *  SAME table the TSP presenter consumes. */
+/** The shared View Options candidate table. The label/order/current authority
+ *  is the SAME table the TSP presenter consumes. */
 const VIEW_OPTION_COUNT = SESSION_BROWSER_VIEW_OPTIONS.length
 
 /** The option at one table index (the table is a fixed, exhaustive list). */
@@ -3104,7 +3104,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   /** The View page's ONE keyboard/wheel position move. Keyboard wraps; the
-   *  wheel navigates within the real eight-row range. */
+   *  wheel navigates within the real eight-candidate range. */
   private moveViewSelection(delta: number): void {
     const page = this.viewPage
     if (page === undefined || delta === 0) return
@@ -3518,11 +3518,18 @@ export class SessionWorkspacePanel implements Component {
     }
     const rows = this.treeRows()
     const index = rows.findIndex(candidate => candidate.id === row.id)
-    const next = index < 0 ? undefined : rows[index + 1]
-    if (next === undefined) return
-    // The first real child may itself be a nested Folder or the inline New
-    // action: Right only MOVES onto it; Enter is still its own verb.
-    this.selectedBrowseRowId = next.id
+    if (index < 0) return
+    // The first real DIRECT child may itself be a nested Folder or the inline
+    // New action: Right only MOVES onto it; Enter is still its own verb. A
+    // following sibling is never a child, so an expanded empty Folder is inert.
+    const child = rows.slice(index + 1).find((candidate) => {
+      if (candidate.kind === 'addDirectory' || candidate.depth !== row.depth + 1) return false
+      return candidate.kind === 'folder'
+        ? candidate.parentWorkspaceId === row.workspaceId
+        : candidate.workspaceId === row.workspaceId
+    })
+    if (child === undefined) return
+    this.selectedBrowseRowId = child.id
     this.host.requestRender()
   }
 
@@ -3916,7 +3923,7 @@ export class SessionWorkspacePanel implements Component {
         if (this.focus === 'inspector' && this.inspectorPage !== undefined) this.scrollInspectorPage(delta)
         return consumed
       case 'wheel-view':
-        // The eight-row View page owns its own body navigation; the wheel moves
+        // The grouped View page owns its own body navigation; the wheel moves
         // the same cursor the keyboard uses, within the real row range.
         if (this.focus !== 'view' || this.viewPage === undefined) return consumed
         this.pressed = undefined
@@ -4316,7 +4323,7 @@ export class SessionWorkspacePanel implements Component {
       return { line: fit(`${color.textStrong(title)}${color.textMuted(identity)}`, width), regions: [] }
     }
     if (this.focus === 'view') {
-      return { line: fit(`${color.textStrong('View Options')}${color.textMuted(' · Group, Sort, Archived')}`, width), regions: [] }
+      return { line: fit(color.textStrong('View Options'), width), regions: [] }
     }
     if (this.focus === 'rename') {
       const page = this.sessionRenamePage()
@@ -5504,47 +5511,72 @@ export class SessionWorkspacePanel implements Component {
     return { lines: lines.slice(0, budget), regions }
   }
 
-  /** ONE same-lease View Options page: eight typed rows in a fixed order.
-   *  The cursor is the `> ` device; each group's current value owns the atomic
-   *  `[current]` chip. A short grant windows the SAME eight-row table, and only
-   *  the rows this frame really painted are click/wheel/Enter targets. */
+  /** ONE same-lease View Options page: three non-selectable section headings
+   *  over their eight option rows. The cursor only visits option rows; each
+   *  group's current value owns the atomic `[current]` chip. A short grant
+   *  windows the SAME grouped page and only the rows this frame really painted
+   *  are click/wheel/Enter targets. */
   private renderViewPage(width: number, budget: number): PaneRender {
     const page = this.viewPage
     if (page === undefined || budget <= 0) return { lines: [], regions: [] }
     const lines: string[] = []
     const regions: HitRegion[] = []
-    const capacity = Math.max(1, budget)
-    const offset = rebaseOffset(page.offset, page.index, VIEW_OPTION_COUNT, capacity)
-    page.offset = offset
     const currentIds = currentSessionBrowserViewOptionIds(
       this.effectiveGroupMode(),
       this.effectiveSortMode(),
       this.snapshot.archiveFilter ?? 'hide',
     )
+    type ViewEntry =
+      | { readonly kind: 'heading'; readonly label: string }
+      | { readonly kind: 'option'; readonly index: number; readonly option: (typeof SESSION_BROWSER_VIEW_OPTIONS)[number]; readonly current: boolean }
+    const entries: ViewEntry[] = []
+    let section: string | undefined
+    for (const [index, option] of SESSION_BROWSER_VIEW_OPTIONS.entries()) {
+      if (option.section !== section) {
+        section = option.section
+        entries.push({ kind: 'heading', label: option.section })
+      }
+      entries.push({ kind: 'option', index, option, current: currentIds.includes(option.id) })
+    }
+    const capacity = Math.max(1, budget)
+    const selectedLine = entries.findIndex(entry => entry.kind === 'option' && entry.index === page.index)
+    const maxOffset = Math.max(0, entries.length - capacity)
+    let offset = Math.min(Math.max(0, page.offset), maxOffset)
+    offset = rebaseOffset(offset, Math.max(0, selectedLine), entries.length, capacity)
+    // Keep the current group's heading visible when the grant can carry it with
+    // the selected row; a one-row grant necessarily shows the option alone.
+    if (capacity >= 2 && selectedLine >= 0) {
+      let headingLine = selectedLine
+      while (headingLine >= 0 && entries[headingLine]?.kind !== 'heading') headingLine -= 1
+      if (headingLine >= 0 && selectedLine - headingLine + 1 <= capacity && offset > headingLine) offset = headingLine
+    }
+    page.offset = offset
     const painted: SessionBrowserViewOptionId[] = []
-    const end = Math.min(VIEW_OPTION_COUNT, offset + capacity)
-    for (let index = offset; index < end; index += 1) {
-      const option = viewOptionAt(index)
-      const label = sessionBrowserViewOptionLabel(option)
-      lines.push(this.viewOptionRowLine(label, index === page.index, currentIds.includes(option.id), width))
-      regions.push({ kind: 'page-row', id: option.id, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
-      painted.push(option.id)
+    const end = Math.min(entries.length, offset + capacity)
+    for (let line = offset; line < end; line += 1) {
+      const entry = entries[line]!
+      if (entry.kind === 'heading') {
+        lines.push(fit(color.textMuted(entry.label), width))
+        continue
+      }
+      lines.push(this.viewOptionRowLine(entry.option.label, entry.index === page.index, entry.current, width))
+      regions.push({ kind: 'page-row', id: entry.option.id, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
+      painted.push(entry.option.id)
     }
     this.lastPaintedViewOptions = painted
-    // The eight-row list is the page's ONE wheel viewport; the action bar stays
-    // the physical last row and Back remains reachable on every height.
+    // The grouped page body is the page's ONE wheel viewport; the action bar
+    // stays the physical last row and Back remains reachable on every height.
     if (painted.length > 0) regions.push(...this.wheelZoneRegions('wheel-view', 0, lines.length, width))
     return { lines: lines.slice(0, budget), regions }
   }
 
-  /** One View row: the shared `> ` + bold selection device and the atomic
+  /** One candidate row: the shared `> ` + bold selection device and the atomic
    *  `[current]` state chip. The chip yields whole before the readable label
    *  would be squeezed below one cell; it is never sliced. */
   private viewOptionRowLine(label: string, selected: boolean, current: boolean, width: number): string {
     const prefix = selected ? color.primary('> ') : '  '
-    const room = Math.max(0, width - visibleWidth(prefix))
-    const chip = current && room >= CURRENT_CHIP_CELLS + 1 ? color.textMuted(` ${CURRENT_CHIP_TEXT}`) : ''
-    const labelCells = Math.max(0, room - visibleWidth(chip))
+    const chip = current && width - 2 >= 2 + CURRENT_CHIP_CELLS + 1 ? color.textMuted(`  ${CURRENT_CHIP_TEXT}`) : ''
+    const labelCells = Math.max(1, width - 2 - visibleWidth(chip))
     const painted = truncateToWidth(label, labelCells, '…', false)
     return fit(`${prefix}${selected ? color.textStrong(painted) : color.text(painted)}${chip}`, width)
   }

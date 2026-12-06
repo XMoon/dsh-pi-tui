@@ -61,8 +61,8 @@ const DETAILS_BODY_KEY_PREFIX = 'session-browser-details-body-'
 type BrowserPage = 'browse' | 'details' | 'actions' | 'view' | 'confirm' | 'rename'
 type BrowserZone = 'list' | 'footer'
 
-/** The fixed eight-row View Options page. The row order/labels are the SAME
- *  shared table the PiTUI page consumes. */
+/** The shared eight-candidate View Options table, grouped into three native
+ *  headers; the SAME table the PiTUI page consumes. */
 const VIEW_OPTION_COUNT = SESSION_BROWSER_VIEW_OPTIONS.length
 const VIEW_OPTION_INDEX = new Map(SESSION_BROWSER_VIEW_OPTIONS.map((option, index) => [option.id, index] as const))
 
@@ -312,18 +312,19 @@ function effectiveSortMode(panel: SessionBrowserPanel): SessionBrowserSortMode {
 
 function workspaceModel(panel: SessionBrowserPanel) {
   const snapshot = panel.snapshot.workspace
-  if (snapshot === undefined) return undefined
+  // A missing/unproven official baseline still has ONE shared ordering and
+  // eligibility derivation; only its membership/pin facts are absent.
   return buildSessionWorkspaceView({
     rows: panel.snapshot.rows,
     archiveFilter: panel.snapshot.archiveFilter,
     groupMode: effectiveGroupMode(panel),
     sortMode: effectiveSortMode(panel),
-    activity: snapshot.activity,
-    answerEligibility: snapshot.answerEligibility,
+    activity: snapshot?.activity,
+    answerEligibility: snapshot?.answerEligibility,
     status: panel.snapshot.status?.rows,
-    workspaces: snapshot.facts,
-    pinnedSessionIds: snapshot.pinnedSessionIds,
-    workspaceBaselineProven: snapshot.baselineProven,
+    workspaces: snapshot?.facts ?? [],
+    pinnedSessionIds: snapshot?.pinnedSessionIds ?? [],
+    workspaceBaselineProven: snapshot?.baselineProven === true,
     scope: { kind: 'all' },
     currentSessionId: panel.request.subject.currentSessionId,
     ...(panel.request.subject.currentSessionId === undefined && panel.nextCreateWorkspaceId !== undefined
@@ -356,12 +357,14 @@ function defaultWorkspaceExpanded(panel: SessionBrowserPanel, workspaceId: strin
 }
 
 function browseRows(panel: SessionBrowserPanel): readonly { readonly row: SessionBrowserRow; readonly depth: number }[] {
-  if (panel.snapshot.workspace === undefined) {
-    return eligibleBrowseRows(panel).map(row => ({ row, depth: 0 }))
-  }
   const model = workspaceModel(panel)
-  if (model === undefined || !model.workspaceBaselineProven) {
-    return eligibleBrowseRows(panel).map(row => ({ row, depth: 0 }))
+  if (!model.workspaceBaselineProven) {
+    // TSP's historical fallback shape is a root-level flat list; its ORDER is
+    // still the ONE shared listIds derivation (Updated included).
+    return model.listIds.flatMap((id) => {
+      const row = panel.snapshot.rows.find(candidate => candidate.id === id)
+      return row === undefined ? [] : [{ row, depth: 0 }]
+    })
   }
   const visible = visibleWorkspaceBrowserRows(model, {
     expanded: panel.expandedWorkspaces,
@@ -394,6 +397,9 @@ function officialWorkspaceSelected(panel: SessionBrowserPanel): boolean {
   if (queryMode(panel)) return false
   const item = panel.selectedItem
   if (item === undefined || !item.startsWith('workspace:')) return false
+  // The registry may still contain the Folder; it is an actionable target only
+  // while the CURRENT projection really paints that item (Flat has none).
+  if (!visiblePickerIds(panel).has(item)) return false
   const workspaceId = item.slice('workspace:'.length)
   return panel.snapshot.workspace?.facts.some(fact => fact.workspaceId === workspaceId) === true
 }
@@ -419,7 +425,7 @@ function inspectorView(panel: SessionBrowserPanel): SessionInspectorView | undef
     : undefined
   return buildSessionInspectorView({
     row,
-    fact: workspaceModel(panel)?.rowsById.get(row.id),
+    fact: panel.snapshot.workspace === undefined ? undefined : workspaceModel(panel).rowsById.get(row.id),
     inspector: panel.snapshot.inspector?.sessionId === row.id ? panel.snapshot.inspector : undefined,
     workspaces: panel.snapshot.workspace?.facts ?? [],
     workspaceBaselineProven: panel.snapshot.workspace?.baselineProven === true,
@@ -827,10 +833,10 @@ function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
   // fallback; without blank proof no Folder is fabricated.
   if (!queryMode(panel)) {
     const model = workspaceModel(panel)
-    const hiddenCurrentFolder = model?.workspaceBaselineProven === true
+    const hiddenCurrentFolder = model.workspaceBaselineProven
       ? model.currentQuietBlankWorkspaceId
       : undefined
-    if (hiddenCurrentFolder !== undefined) {
+    if (hiddenCurrentFolder !== undefined && visiblePickerIds(panel).has(`workspace:${hiddenCurrentFolder}`)) {
       panel.selected = undefined
       panel.selectedItem = `workspace:${hiddenCurrentFolder}`
       return
@@ -848,7 +854,7 @@ function selectFirstVisibleSession(panel: SessionBrowserPanel): void {
 function folderTargetVisible(panel: SessionBrowserPanel, workspaceId: string | undefined): boolean {
   if (workspaceId === undefined || knownOnlyEmpty(panel) || queryMode(panel) || panel.directoryEntry) return false
   return panel.snapshot.workspace?.state === 'ready'
-    && panel.snapshot.workspace.facts.some(fact => fact.workspaceId === workspaceId)
+    && visiblePickerIds(panel).has(`workspace:${workspaceId}`)
 }
 
 function archiveOutcomeNotice(outcome: SessionArchiveActionOutcome): string {
@@ -1064,6 +1070,14 @@ function normalize(panel: SessionBrowserPanel): void {
     } else {
       return
     }
+  }
+  // The typed selection names a CURRENT painted item, not merely a legal
+  // prefix. A hidden/withdrawn Folder, Show-more or Session is reconciled
+  // together before any action admission reads it.
+  const paintedIds = visiblePickerIds(panel)
+  if (panel.selectedItem !== undefined && !paintedIds.has(panel.selectedItem)) {
+    panel.selectedItem = undefined
+    if (panel.selected !== undefined && !paintedIds.has(`session:${panel.selected}`)) panel.selected = undefined
   }
   const folderOrMore = !knownOnlyEmpty(panel)
     && (panel.selectedItem?.startsWith('workspace:') === true || panel.selectedItem?.startsWith('more:') === true)
@@ -1282,10 +1296,19 @@ function showMoreItem(group: { readonly workspaceId: string; readonly remaining:
 
 function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   const model = workspaceModel(panel)
-  if (model === undefined || !model.workspaceBaselineProven) {
-    const rows = eligibleBrowseRows(panel)
+  // No Workspace snapshot means no accepted Activity/Inspector fact source for
+  // the row status, even though the shared ordering is still well-defined.
+  const factFor = (id: string) => panel.snapshot.workspace === undefined ? undefined : model.rowsById.get(id)
+  if (!model.workspaceBaselineProven) {
+    // The unproven fallback keeps the historical flat item shape, but its
+    // order is the SAME shared listIds derivation as every other view (so the
+    // Updated sort is never silently replaced by Activity priority groups).
+    const rows = model.listIds.flatMap((id) => {
+      const row = panel.snapshot.rows.find(candidate => candidate.id === id)
+      return row === undefined ? [] : [row]
+    })
     const duplicates = duplicateTitleIds(rows)
-    return rows.map(row => rowItem(row, 0, undefined, model?.rowsById.get(row.id), false, duplicates.has(row.id)))
+    return rows.map(row => rowItem(row, 0, undefined, factFor(row.id), false, duplicates.has(row.id)))
   }
   const display = {
     expanded: new Map([...panel.expandedWorkspaces].map(([id, value]) => [id, value] as const)),
@@ -1307,7 +1330,7 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
       // Workspace children: keep their real cwd source hint, exactly like flat
       // fallback and Search.
       const grouped = model.groups.some(group => group.official && group.workspaceId === row.workspaceId)
-      return session === undefined ? [] : [rowItem(session, row.depth, undefined, model.rowsById.get(row.sessionId), grouped, duplicates.has(row.sessionId))]
+      return session === undefined ? [] : [rowItem(session, row.depth, undefined, factFor(row.sessionId), grouped, duplicates.has(row.sessionId))]
     }
     return []
   })
@@ -1316,22 +1339,33 @@ function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
   // ONE visible projection: a proven Only-empty view has no picker item, so
   // keyboard/native navigation can never reach a hidden Folder/row.
   if (knownOnlyEmpty(panel)) return []
-  if (panel.snapshot.workspace?.baselineProven === true) return visibleBrowseItems(panel)
-  const rows = eligibleBrowseRows(panel)
-  const duplicates = duplicateTitleIds(rows)
-  const statusById = workspaceModel(panel)?.rowsById
-  return rows.map(row => rowItem(row, 0, undefined, statusById?.get(row.id), false, duplicates.has(row.id)))
+  return visibleBrowseItems(panel)
+}
+
+/** The Search cards in the exact order the picker paints them. Keyboard
+ *  navigation consumes THIS list, never the Browse projection. */
+function searchPickerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
+  if (!queryMode(panel)) return []
+  const results = visibleSearchResults(panel)
+  const statusById = panel.snapshot.workspace === undefined ? undefined : workspaceModel(panel).rowsById
+  const duplicates = duplicateTitleIds(results.map((result) => result.row))
+  return results.map(result => rowItem(result.row, undefined, result, statusById?.get(result.row.id), false, duplicates.has(result.row.id)))
+}
+
+/** The currently painted picker rows (Browse or Search). Selection, action
+ *  admission and keyboard navigation all reconcile against this ONE set. */
+function currentPickerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
+  return queryMode(panel) ? searchPickerItems(panel) : pickerLayerItems(panel)
+}
+
+function visiblePickerIds(panel: SessionBrowserPanel): ReadonlySet<string> {
+  return new Set(currentPickerItems(panel).map(item => item.id))
 }
 
 function pickerLayer(panel: SessionBrowserPanel, nativeKv: boolean): Node {
   const pathEntry = panel.directoryEntry
   const searching = !pathEntry && queryMode(panel)
-  const searchResults = searching ? visibleSearchResults(panel) : []
-  const searchStatus = searching ? workspaceModel(panel)?.rowsById : undefined
-  const searchDuplicates = duplicateTitleIds(searchResults.map((result) => result.row))
-  const rows: readonly PickerItem[] = pathEntry ? [] : searching
-    ? searchResults.map((result) => rowItem(result.row, undefined, result, searchStatus?.get(result.row.id), false, searchDuplicates.has(result.row.id)))
-    : pickerLayerItems(panel)
+  const rows: readonly PickerItem[] = pathEntry ? [] : currentPickerItems(panel)
   // ONLY a proven-ready archived view with no archived Session is the exact
   // empty result. The tree layout otherwise keeps its Folder ITEMS (which are
   // not archived Sessions), so the client would paint `0 sessions` Folders and
@@ -1554,32 +1588,30 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
   return ui.col({ key: `session-browser-actions-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
 }
 
-/** The same-layer View Options page: eight typed rows (Group, Sort, Archived)
- *  from the ONE shared option table. `select` only highlights; the explicit
- *  Activate/Select/Enter applies exactly the addressed row and returns to the
- *  SAME Browse context. */
+/** The same-layer View Options page: three native group headers over the eight
+ *  candidate rows. `select` only highlights; the explicit Activate/Select/Enter
+ *  applies exactly the addressed option and returns to the SAME Browse context.
+ *  Group headers are native `PickerGroup`s, never selectable items. */
 function viewLayer(panel: SessionBrowserPanel): Node {
   const page = panel.viewPage
   if (page === undefined) return ui.col({ key: `session-browser-view-empty-${panel.serial}` })
   const rows: PickerItem[] = SESSION_BROWSER_VIEW_OPTIONS.map((option) => ({
     id: option.id,
     label: sessionBrowserViewOptionLabel(option),
-    detail: option.option.kind === 'group'
-      ? option.option.value === 'workspace'
-        ? 'One row per registered Workspace in Host order.'
-        : option.option.value === 'tree'
-          ? 'Nest registered Workspaces under their nearest registered ancestor.'
-          : 'List every eligible Session once, with no Folder row.'
-      : option.option.kind === 'sort'
-        ? option.option.value === 'activity'
-          ? 'Pinned MRU first, then Needs, Working, Completed unread and recent.'
-          : 'Pinned MRU first, then official updatedAt only.'
-        : option.option.value === 'hide'
-          ? 'Keep archived Sessions out of ordinary Browse and Search.'
-          : option.option.value === 'show'
-            ? 'List archived and unarchived rows; archived rows stay read-only.'
-            : 'List only proven archived rows. A proven empty result states it.',
   }))
+  const order: Array<string | PickerGroup> = []
+  let section: string | undefined
+  for (const option of SESSION_BROWSER_VIEW_OPTIONS) {
+    if (option.section !== section) {
+      section = option.section
+      order.push({
+        group: `view-section:${option.section.toLowerCase()}`,
+        label: option.section,
+        count: SESSION_BROWSER_VIEW_OPTIONS.filter(candidate => candidate.section === option.section).length,
+      })
+    }
+    order.push(option.id)
+  }
   const actions = footerActions(panel).map((action): PickerAction => ({
     id: action.id,
     label: action.base === focusedFooter(panel) && panel.zone === 'footer' ? `${action.label} [Enter]` : action.label,
@@ -1588,17 +1620,15 @@ function viewLayer(panel: SessionBrowserPanel): Node {
   const props: PickerProps & { readonly key: string } = {
     key: `session-browser-menu-${panel.serial}-${panel.pageVisit}`,
     title: 'View Options',
-    subtitle: 'Group, Sort, Archived · applies locally',
     layout: 'rows',
     size: 'md',
     preview: 'none',
-    placeholder: 'Choose a view option',
     noun: 'options',
     focus: panel.zone === 'list' ? 'list' : undefined,
     state: 'ready',
     total: rows.length,
     items: rows,
-    order: rows.map((item) => item.id),
+    order,
     selected: SESSION_BROWSER_VIEW_OPTIONS[Math.min(Math.max(0, page.index), VIEW_OPTION_COUNT - 1)]!.id,
     current: currentSessionBrowserViewOptionIds(
       effectiveGroupMode(panel),
@@ -3114,7 +3144,8 @@ export class TspSessionBrowser {
       return
     }
     switch (intent.kind) {
-      case 'browse-workspace':
+      case 'browse-workspace': {
+        if (!visiblePickerIds(panel).has(`workspace:${intent.workspaceId}`)) return
         panel.selectedItem = `workspace:${intent.workspaceId}`
         panel.selected = undefined
         if (intent.toggle) {
@@ -3131,7 +3162,9 @@ export class TspSessionBrowser {
         }
         this.change(panel)
         return
-      case 'browse-more':
+      }
+      case 'browse-more': {
+        if (!visiblePickerIds(panel).has(`more:${intent.workspaceId}`)) return
         panel.selectedItem = `more:${intent.workspaceId}`
         panel.selected = undefined
         if (intent.reveal) {
@@ -3148,6 +3181,7 @@ export class TspSessionBrowser {
         }
         this.change(panel)
         return
+      }
       case 'use-directory': {
         this.useDirectory(panel, intent.workspaceId)
         return
@@ -3195,7 +3229,7 @@ export class TspSessionBrowser {
       }
       case 'new-session': {
         const item = panel.selectedItem
-        if (item?.startsWith('workspace:')) panel.request.onNewSession?.(item.slice('workspace:'.length))
+        if (item?.startsWith('workspace:')) this.newSession(panel, item.slice('workspace:'.length))
         return
       }
       case 'add-directory':
@@ -3205,6 +3239,7 @@ export class TspSessionBrowser {
         this.change(panel)
         return
       case 'workspace-toggle': {
+        if (!visiblePickerIds(panel).has(intent.workspaceId)) return
         const workspaceId = intent.workspaceId.slice('workspace:'.length)
         const expanded = panel.expandedWorkspaces.get(workspaceId)
           ?? defaultWorkspaceExpanded(panel, workspaceId)
@@ -3465,7 +3500,7 @@ export class TspSessionBrowser {
       const session = selectedSessionRow(panel)
       return session === undefined ? undefined : { kind: 'resume', sessionId: session.id, source: 'enter' }
     }
-    const pickerItems = pickerLayerItems(panel)
+    const pickerItems = currentPickerItems(panel)
     const index = Math.max(0, pickerItems.findIndex(item => item.id === selectedId))
     const targetIndex = key.name === 'home' ? 0
       : key.name === 'end' ? pickerItems.length - 1
@@ -3497,6 +3532,7 @@ export class TspSessionBrowser {
 
   private rowIntent(panel: SessionBrowserPanel, item: string, kind: 'select' | 'activate'): BrowserIntent | undefined {
     if (knownOnlyEmpty(panel)) return undefined
+    if (!visiblePickerIds(panel).has(item)) return undefined
     if (item.startsWith('workspace:')) return kind === 'select'
       ? { kind: 'browse-workspace', workspaceId: item.slice('workspace:'.length), toggle: false }
       : { kind: 'browse-workspace', workspaceId: item.slice('workspace:'.length), toggle: true }

@@ -82,7 +82,13 @@ production default; TSP keeps the experimental opt-in described in
   not guessed into the current Workspace.
 - Workspace folder expansion is per Browser open. Search remains global and
   ignores folder expansion; clearing the query restores the same typed
-  selection and expansion state.
+  selection and expansion state. The Search cards are the ONE painted and
+  keyboard-selected order; Browse items never substitute. Folder/Show-more
+  operations are admitted only while the current Browse projection paints
+  that exact item, so Flat or a withdrawn/collapsed target exposes none.
+- Updated remains the ONE order in the honest flat unavailable-membership
+  fallback; a missing baseline never substitutes Activity priority, and
+  explicit Flat stays root-level at every proof state.
 - A sessionless Welcome chooser opens this same Browser at its Workspace folder
   list. A retained first-submit Host refusal opens it directly in `Add
   directory` path-entry mode with the refused absolute path prefilled, after the
@@ -349,15 +355,15 @@ production default; TSP keeps the experimental opt-in described in
   neither `input` nor `field` while the editor-free Move/Remove stay. The
   target, anchor and next-create revocation semantics are owned by
   [surface-session.md](../architecture/surface-session.md).
-- The same-layer View Options page paints eight typed rows in fixed order:
-  Group (Workspace/Tree/Flat), Sort (Activity/Updated) and Archived sessions
-  (Hide/Show/Only). Each group carries its ONE current value and the page keeps
-  one `selected` cursor; `select` only highlights, while the existing Activate
-  or explicit `Select`/Enter applies exactly the addressed field and returns to
-  the SAME Browse query, selection and expansion. There is no Save/Apply step
-  and no Host write. A non-default Group/Sort/Archive value is carried in the
-  existing subtitle (the client owns its layout); Search does not imply a Browse
-  grouping or order. A proven-ready Only
+- The same-layer View Options page paints three non-selectable native group
+  headers (Group, Sort, Archived) over their eight candidate rows. Each group
+  carries its ONE current value and the page keeps one `selected` cursor;
+  `select` only highlights, while the existing Activate or explicit
+  `Select`/Enter applies exactly the addressed field and returns to the SAME
+  Browse query, selection and expansion. There is no Save/Apply step and no
+  Host write. A non-default Group/Sort/Archive value is carried in the existing
+  subtitle (the client owns its layout); Search does not imply a Browse grouping
+  or order. A proven-ready Only
   empty result states `No archived sessions`, while an unknown or failed archive
   view never claims an empty archived set. `F3`/`F4` are exact
   unmodified local chords derived from `SESSION_WORKSPACE_CHORDS`; they are inert

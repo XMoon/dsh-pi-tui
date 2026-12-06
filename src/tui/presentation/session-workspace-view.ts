@@ -431,14 +431,16 @@ export function visibleWorkspaceBrowserRows(
   selectedSessionId?: string,
   currentSessionId?: string,
 ): readonly WorkspaceBrowserRow[] {
+  if (model.groupMode === 'flat') {
+    // Explicit Flat never depends on membership proof and is root-level at
+    // every baseline state.
+    return model.listIds.map(sessionId => ({ kind: 'session' as const, id: `session:${sessionId}`, workspaceId: 'flat', sessionId, depth: 0 }))
+  }
   if (!model.workspaceBaselineProven) {
     // The honest unproven-baseline fallback keeps the historical Session
-    // child indent (there is no user-chosen Flat here); only an EXPLICIT Flat
-    // is a root-level corpus.
+    // child indent for the non-Flat saved modes; only explicit Flat is a
+    // root-level corpus.
     return model.listIds.map(sessionId => ({ kind: 'session' as const, id: `session:${sessionId}`, workspaceId: 'unavailable', sessionId, depth: 1 }))
-  }
-  if (model.groupMode === 'flat') {
-    return model.listIds.map(sessionId => ({ kind: 'session' as const, id: `session:${sessionId}`, workspaceId: 'flat', sessionId, depth: 0 }))
   }
   const expandedDefault = defaultExpandedIds(model)
   const labels = workspaceDisplayLabels(model.groups)
@@ -699,11 +701,17 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
     const scoped = classified.filter(fact => inScope(fact, input.scope, currentWorkspaceId, false))
     const legacyGroups: SessionWorkspaceGroupView[] = []
     const legacyListIds: string[] = []
-    for (const kind of ['needs', 'working', 'unread', 'recent'] as const) {
-      const ids = scoped.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
-      if (ids.length === 0) continue
-      legacyGroups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0, official: false })
-      legacyListIds.push(...ids)
+    if (sortMode === 'updated') {
+      // Updated is the one order even without membership proof: official
+      // timestamps and available Activity facts are still real.
+      legacyListIds.push(...scoped.sort(orderOf).map(fact => fact.sessionId))
+    } else {
+      for (const kind of ['needs', 'working', 'unread', 'recent'] as const) {
+        const ids = scoped.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
+        if (ids.length === 0) continue
+        legacyGroups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0, official: false })
+        legacyListIds.push(...ids)
+      }
     }
     return { groupMode, sortMode, groups: legacyGroups, listIds: legacyListIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: false }
   }

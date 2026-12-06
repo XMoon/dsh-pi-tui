@@ -114,8 +114,8 @@ test('the view owner keeps ONE preference and notifies only on a real change', (
   view.setOption({ kind: 'sort', value: 'activity' })
   assert.equal(notifications, 6, 'one call mutates exactly one field and only a real change notifies')
   off()
-  view.setFilter('show')
-  assert.equal(notifications, 6, 'an unsubscribed listener is inert')
+  view.setFilter('hide')
+  assert.equal(notifications, 6, 'an unsubscribed listener is inert after a real mutation')
 })
 
 interface Scripted {
@@ -194,6 +194,13 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   let pending: Array<{ readonly predicate: (snapshot: SessionBrowserReadSnapshot) => boolean; readonly resolve: () => void }> = []
   const waitFor = (predicate: (snapshot: SessionBrowserReadSnapshot) => boolean): Promise<void> =>
     new Promise(resolve => { pending.push({ predicate, resolve }) })
+  const waitUntil = async (predicate: () => boolean, label: string, timeoutMs = 3_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
   let request: SessionBrowserPanelRequest | undefined
   const handle: SessionBrowserPanelHandle = {
     isDisposed: () => false,
@@ -211,6 +218,8 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   }
   const resumeIntents: string[] = []
   const calls = { list: 0, search: 0 }
+  let holdSearch = false
+  let releaseSearch: ((page: { readonly items: readonly []; readonly hasMore: false }) => void) | undefined
   const owner = createSessionBrowserReadOwner({
     reader: {
       list: async () => {
@@ -220,6 +229,9 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
       projectionBatch: async () => new Map(),
       search: async () => {
         calls.search += 1
+        if (holdSearch) {
+          return await new Promise(resolve => { releaseSearch = resolve })
+        }
         return { items: [], hasMore: false }
       },
       blank: () => undefined,
@@ -294,9 +306,16 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
 
   // SB-6: Group/Sort are pure display derivations of the accepted cut. They
   // publish the SAME snapshot with the new values and start no list, search,
-  // projection or Host read.
+  // projection or Host read. This runs while a Search page is genuinely
+  // pending: the query and its own generation stay untouched.
   const listsBeforeDisplay = calls.list
   const searchesBeforeDisplay = calls.search
+  holdSearch = true
+  request!.onQueryChange('needle')
+  await waitUntil(
+    () => calls.search === searchesBeforeDisplay + 1 && snapshots.at(-1)?.query === 'needle',
+    'the pending Search page started',
+  )
   const displayChanged = waitFor(candidate => candidate.groupMode === 'tree' && candidate.sortMode === 'updated')
   view.setGroupMode('tree')
   view.setSortMode('updated')
@@ -304,8 +323,17 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   assert.equal(snapshots.at(-1)?.groupMode, 'tree')
   assert.equal(snapshots.at(-1)?.sortMode, 'updated')
   assert.equal(calls.list, listsBeforeDisplay, 'a Group/Sort change never re-lists')
-  assert.equal(calls.search, searchesBeforeDisplay, 'a Group/Sort change never re-searches')
+  assert.equal(calls.search, searchesBeforeDisplay + 1, 'a Group/Sort change never restarts the pending Search')
   assert.equal(snapshots.at(-1)?.archiveFilter, 'show', 'the archive filter is untouched by Group/Sort mutation')
+  assert.equal(snapshots.at(-1)?.query, 'needle', 'the active query survives a Group/Sort change')
+  releaseSearch!({ items: [], hasMore: false })
+  await waitUntil(
+    () => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.query === 'needle',
+    'the original Search page settles',
+  )
+  assert.equal(calls.search, searchesBeforeDisplay + 1, 'the original Search generation is the only one')
+  assert.equal(snapshots.at(-1)?.groupMode, 'tree', 'the settled page keeps the accepted display mode')
+  holdSearch = false
 
   // A same-root reopen borrows the SAME owner values; a new root is the only
   // place defaults are created.

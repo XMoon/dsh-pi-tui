@@ -83,7 +83,8 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   child row, active and current ones included, and leaves the Folder row with
   its trustworthy right-aligned `N Needs`/`M Working`/`K Unread` counts; a non-zero count
   stays whole on a narrow row while zero counts yield first. `Enter`/`Right`
-  restores the automatic view, `Left` collapses again. An expanded non-current
+  restores the automatic view and enters only a real visible direct child;
+  an expanded empty Folder is inert. `Left` collapses again. An expanded non-current
   Workspace starts at five ordinary rows (the current or a Host-confirmed
   next-create destination at eight). The shared projection and TSP native keep
   that five-row manual step; this PiTUI panel's own `Show more` reveals ONE
@@ -107,8 +108,10 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   a POSIX backslash stays a path character), so an unregistered intermediate
   path never creates a synthetic Folder. Flat lists the shared eligible corpus
   once in global order with no Folder, quota or watermark; an explicit Flat is
-  distinct from the honest unavailability fallback. The Sessionless chooser
-  always presents Workspace grouping and never writes the saved Group.
+  distinct from the honest unavailability fallback. The Updated order applies
+  to that fallback too; missing membership proof never substitutes Activity
+  priority. The Sessionless chooser always presents Workspace grouping and
+  never writes the saved Group.
   Current/Next and their real ancestor chain are promoted per sibling list and
   default-open, but an ancestor expanded only for a descendant never spends its
   own ordinary history quota.
@@ -560,13 +563,13 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Rename editor is the SAME one-lease title editor as the selected-Session
   Rename (one Input, cursor, painted-Save admission and Back/Cancel ladder);
   only the verb, admission and hint differ.
-  `F4` opens the same-lease View Options page: Group (Workspace/Tree/Flat),
-  Sort (Activity/Updated) and Archived (Hide/Show/Only) as eight typed rows with
-  three current values and ONE cursor. A selection applies exactly that ONE
-  field immediately and returns to the same Browse/Search context; Back applies
-  nothing, and there is no Save/Apply step or Host write. A short body windows
-  the same eight-row page, keeps every option keyboard/wheel-reachable and keeps
-  a real Back. Archive first performs a
+  `F4` opens the same-lease View Options page: three non-selectable group
+  headings (Group, Sort, Archived) over their eight typed candidate rows, with
+  exactly one current value per group and ONE cursor. A selection applies
+  exactly that ONE field immediately and returns to the same Browse/Search
+  context; Back applies nothing, and there is no Save/Apply step or Host write.
+  A short body windows the same grouped page, keeps every candidate
+  keyboard/wheel-reachable and keeps a real Back. Archive first performs a
   normal write; only the Host's typed active refusal offers the explicit
   Stop-and-Archive page, which defaults to Cancel and shows the real activity,
   the queued-input risk and the retained history. A successful archive notice

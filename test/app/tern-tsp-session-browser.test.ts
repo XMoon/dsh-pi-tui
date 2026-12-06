@@ -623,7 +623,7 @@ test('Welcome chooser lists official folders and Add directory retains rejected 
   // The compact footer keeps ONE primary; Add directory is a same-layer Actions
   // item that must reach the SAME real path chooser.
   await openActions(pane)
-  assert.ok(!items(pane).some(item => item.id === 'view'),
+  assert.ok(!items(pane).some(item => item.id === 'action:view'),
     'the chooser Actions page offers no View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('Add directory uses the same Picker path query', () => props(pane).title === 'Add directory')
@@ -940,7 +940,7 @@ test('a failed first-submit chooser opens the same TSP Browser prefilled in Host
   await waitUntil('Escape in path mode cancels only the path entry', () => picker(pane) !== undefined && props(pane).title === 'Sessions')
   // Add directory is a same-layer Actions item in the compact design.
   await openActions(pane)
-  assert.ok(!items(pane).some(item => item.id === 'view'),
+  assert.ok(!items(pane).some(item => item.id === 'action:view'),
     'the chooser Actions page offers no View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('the path editor reopens for the same Browser', () => props(pane).title === 'Add directory')
@@ -1068,6 +1068,7 @@ test('native Browser flat fallback keeps all listed Sessions, then a global card
 })
 
 test('a hidden quiet current blank re-anchors on its proved current Folder', async (t) => {
+  const view = new SessionBrowserViewOwner()
   const facts: SessionWorkspaceFactsPort = {
     observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
@@ -1088,7 +1089,7 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   }), false, 'ready', {}, { sessionBrowser: true }, facts, {
     onAddDirectory: () => {},
     onWorkspaceNewSession: () => {},
-    sessionBrowserView: new SessionBrowserViewOwner(),
+    sessionBrowserView: view,
   })
   const { pane } = m
   await waitUntil('the current Folder is listed', () => items(pane).some(item => item.id === 'workspace:ws-current'))
@@ -1112,6 +1113,29 @@ test('a hidden quiet current blank re-anchors on its proved current Folder', asy
   await waitUntil('Back returns to the same Folder', () => props(pane).selected === 'workspace:ws-current')
   sendSelect(pane, 'session:session-other', picker(pane)!.id)
   await waitUntil('the ordinary sibling Session stays selectable', () => props(pane).selected === 'session:session-other')
+
+  // Flat removes the Folder item: the hidden-Folder anchor must not survive as
+  // a selectable/action target, and switching back restores the real Folder.
+  pane.key('\x1bOS')
+  await waitUntil('View Options opens from the hidden-current Folder', () => props(pane).title === 'View Options')
+  console.error('DEBUG before choose', props(pane).title, props(pane).selected, JSON.stringify(footerBases(pane)), JSON.stringify(footerActions(pane)))
+  await chooseMenuItem(pane, 'Flat')
+  console.error('DEBUG quiet', props(pane).title, props(pane).selected, view.groupMode(), JSON.stringify(footerBases(pane)), JSON.stringify(items(pane).map(item => item.id)))
+  await waitUntil('Flat removes every Folder item', () => view.groupMode() === 'flat'
+    && !items(pane).some(item => String(item.id).startsWith('workspace:')))
+  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
+    'the withdrawn Folder identity was reconciled out of the selection')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'no Folder New action remains in Flat')
+  sendSelect(pane, 'workspace:ws-current', picker(pane)!.id)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
+    'a native select for the withdrawn Folder item is inert')
+  pane.key('\x1bOS')
+  await waitUntil('View Options reopens to restore grouping', () => props(pane).title === 'View Options')
+  await activateMenuItem(pane, 'Workspace')
+  await waitUntil('Workspace grouping restores the real Folder item', () => view.groupMode() === 'workspace'
+    && items(pane).some(item => item.id === 'workspace:ws-current'))
 })
 
 test('native flat fallback filters quiet blanks and revokes Details/action/Inspector targets', async (t) => {
@@ -1566,6 +1590,106 @@ test('an explicit Flat keeps its identity without a baseline while a saved Tree 
   await waitUntil('the unproven baseline never claims Tree', () =>
     props(pane).layout === 'tree' && !String(props(pane).subtitle).includes('Tree'))
   assert.ok(items(pane).every(item => item.depth === 0), 'the fallback rows keep their flat fallback shape')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('Search keyboard navigation follows the painted cards, not the Browse projection', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setGroupMode('flat')
+  view.setSortMode('updated')
+  const rows = [
+    row('session-current', { updatedAt: 300 }),
+    row('session-other', { updatedAt: 200 }),
+    row('session-content', { updatedAt: 100 }),
+  ]
+  const m = await mounted(t, reader({
+    list: async () => rows,
+    projectionBatch: async (batch) => new Map(batch.map(entry => [entry.id, { title: `${entry.id} title` }])),
+    search: async () => ({
+      items: [
+        { sessionId: 'session-content', snippet: 'content hit' },
+        { sessionId: 'session-other', snippet: 'other hit' },
+      ],
+      hasMore: false,
+    }),
+  }), false, 'ready', {}, { sessionBrowser: true }, undefined, {
+    sessionBrowserView: view,
+  }, null)
+  const { pane } = m
+  await waitUntil('the unproven Browse corpus is listed',
+    () => props(pane).layout === 'tree' && items(pane).some(item => item.id === 'session:session-current'))
+  pane.key('zzz')
+  await waitUntil('the Search cards are painted',
+    () => props(pane).layout === 'cards' && items(pane).length === 2)
+  const cards = items(pane).map(item => String(item.id))
+  assert.deepEqual(cards, ['session:session-content', 'session:session-other'],
+    'the cards keep the Host/metadata result order')
+  await waitUntil('the first Search card is selected', () => props(pane).selected === cards[0])
+  pane.key('\x1b[B')
+  await waitUntil('Down uses the Search card order', () => props(pane).selected === 'session:session-other')
+  pane.key('\x1b[H')
+  await waitUntil('Home reaches the first Search card', () => props(pane).selected === 'session:session-content')
+  pane.key('\x1b[F')
+  await waitUntil('End reaches the last Search card', () => props(pane).selected === 'session:session-other')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('unproven TSP fallback keeps the shared Updated order and explicit Flat depth', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setGroupMode('flat')
+  view.setSortMode('updated')
+  const rows = [
+    row('session-old', { updatedAt: 10 }),
+    row('session-new', { updatedAt: 30 }),
+    row('session-mid', { updatedAt: 20 }),
+  ]
+  const m = await mounted(t, reader({
+    list: async () => rows,
+    projectionBatch: async (batch) => new Map(batch.map(entry => [entry.id, { title: `${entry.id} title` }])),
+  }), false, 'ready', {}, { sessionBrowser: true }, undefined, {
+    sessionBrowserView: view,
+  }, null)
+  const { pane } = m
+  await waitUntil('the unproven explicit Flat corpus is listed',
+    () => items(pane).length === 3 && items(pane).every(item => item.depth === 0))
+  assert.deepEqual(items(pane).map(item => item.id), [
+    'session:session-new', 'session:session-mid', 'session:session-old',
+  ], 'Updated is the one order even without a Workspace baseline')
+  assert.match(String(props(pane).subtitle), /Flat/u)
+
+  view.setGroupMode('tree')
+  await waitUntil('the saved Tree preference is accepted', () => view.groupMode() === 'tree')
+  await waitUntil('the unproven Tree fallback keeps the same shared order', () =>
+    !String(props(pane).subtitle).includes('Tree')
+    && items(pane).map(item => item.id).join(',') === 'session:session-new,session:session-mid,session:session-old')
+  assert.ok(items(pane).every(item => item.depth === 0),
+    'the non-Flat TSP fallback keeps its historical root-level fallback shape')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('clearing Search after a Group change never revives a withdrawn Folder selection', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    archiveWorkspaceFacts(), {
+      onAddDirectory: () => {},
+      sessionBrowserView: view,
+    })
+  const { pane } = m
+  await waitUntil('the official Folder is painted', () => items(pane).some(item => item.id === `workspace:${ARCHIVE_WORKSPACE}`))
+  sendSelect(pane, `workspace:${ARCHIVE_WORKSPACE}`, picker(pane)!.id)
+  await waitUntil('the Folder is selected before Search', () => props(pane).selected === `workspace:${ARCHIVE_WORKSPACE}`)
+  pane.key('session-other')
+  await waitUntil('Search cards are active', () => props(pane).layout === 'cards')
+  view.setGroupMode('flat')
+  await waitUntil('Flat is accepted while Search is active', () => view.groupMode() === 'flat')
+  pane.key('\x1b')
+  await waitUntil('Search clears back to Browse', () => props(pane).title === 'Sessions' && props(pane).layout === 'tree')
+  assert.ok(!items(pane).some(item => String(item.id).startsWith('workspace:')),
+    'Flat paints no Folder after clearing Search')
+  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
+    'the restored previousBrowse Folder is reconciled against the current Flat items')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'no withdrawn Folder New action survives Search restoration')
   assert.equal(m.fatals.length, 0)
 })
 
@@ -2616,10 +2740,11 @@ test('F3/F4 open the same-layer pages only from the root list and are inert else
   pane.key('\x1b')
   await waitUntil('Details returns', () => details(pane) === undefined)
 
-  // The inline directory path editor owns its keys.
+  // The ordinary Browser has a view owner, so its Actions page legitimately
+  // offers View Options; the path editor below owns its own keys.
   await openActions(pane)
-  assert.ok(!items(pane).some(item => item.id === 'view'),
-    'the chooser Actions page offers no View Options item')
+  assert.ok(items(pane).some(item => item.id === 'action:view'),
+    'the ordinary Browser Actions page offers the real View Options item')
   await chooseMenuItem(pane, 'Add directory')
   await waitUntil('the path editor is open', () => props(pane).title === 'Add directory')
   pane.key('\x1bOR')
@@ -2950,20 +3075,19 @@ test('the only-known empty archived view states No archived sessions and never f
   pane.key('\x1bOS')
   await waitUntil('F4 opens the View page', () => props(pane).title === 'View Options')
   assert.deepEqual(items(pane).map((item) => item.label), [
-    'Group · Workspace',
-    'Group · Tree',
-    'Group · Flat',
-    'Sort · Activity',
-    'Sort · Updated',
-    'Archived · Hide',
-    'Archived · Show',
-    'Archived · Only',
-  ], 'the fixed eight-row View Options table is painted in order')
+    'Workspace', 'Tree', 'Flat',
+    'Activity', 'Updated',
+    'Hide', 'Show', 'Only',
+  ], 'the eight candidate rows are painted in order under their group headers')
+  const groups = order(pane).filter((entry): entry is PickerGroup => typeof entry === 'object')
+  assert.deepEqual(groups.map((group) => [group.label, group.count]), [
+    ['Group', 3], ['Sort', 2], ['Archived', 3],
+  ], 'three non-selectable native group headers carry their real group sizes')
   assert.deepEqual(props(pane).current, ['group:workspace', 'sort:activity', 'archive:hide'],
     'the three active values are the client-native current badges')
 
   // Show applies immediately and preserves query/selection.
-  await chooseMenuItem(pane, 'Archived · Show')
+  await chooseMenuItem(pane, 'Show')
   await waitUntil('Show applies through the shared view owner', () => view.filter() === 'show')
   await waitUntil('Show returns to the SAME Browse card', () => props(pane).layout === 'cards' && props(pane).query === 'needle')
   assert.equal(props(pane).selected, 'session:session-other', 'Show preserves the typed selection')
@@ -2972,7 +3096,7 @@ test('the only-known empty archived view states No archived sessions and never f
   // Only applies immediately too; a ready empty result states the truth.
   pane.key('\x1bOS')
   await waitUntil('F4 opens View again', () => props(pane).title === 'View Options')
-  await chooseMenuItem(pane, 'Archived · Only')
+  await chooseMenuItem(pane, 'Only')
   await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
   await waitUntil('Only returns to Browse', () => props(pane).layout === 'cards' && props(pane).query === 'needle')
   assert.match(String(props(pane).subtitle), /Archived only/u)
@@ -3049,7 +3173,7 @@ test('the only-known empty archived view states No archived sessions and never f
   // a proven empty archived corpus.
   pane.key('\x1bOS')
   await waitUntil('F4 opens View for Only', () => props(pane).title === 'View Options')
-  await chooseMenuItem(pane, 'Archived · Only')
+  await chooseMenuItem(pane, 'Only')
   await waitUntil('Only applies through the shared view owner', () => view.filter() === 'only')
   m.publishSnapshot({
     listState: 'ready',
@@ -3141,6 +3265,7 @@ test('the only-known empty archived view states No archived sessions and never f
 
 test('View Options applies Group and Sort through the shared owner and Tree/Flat project the same corpus', async (t) => {
   const view = new SessionBrowserViewOwner()
+  const newSessions: string[] = []
   const facts: SessionWorkspaceFactsPort = {
     observeActivity: () => inertActivityObservation(),
     readActivity: async () => [],
@@ -3174,6 +3299,7 @@ test('View Options applies Group and Sort through the shared owner and Tree/Flat
     projectionBatch: async (batch) => new Map(batch.map(entry => [entry.id, { title: `${entry.id} title` }])),
   }), false, 'ready', {}, { sessionBrowser: true }, facts, {
     onAddDirectory: () => {},
+    onWorkspaceNewSession: (workspaceId) => { newSessions.push(workspaceId) },
     sessionBrowserView: view,
   }, 'session-child')
   const { pane } = m
@@ -3189,7 +3315,13 @@ test('View Options applies Group and Sort through the shared owner and Tree/Flat
     'archive:hide', 'archive:show', 'archive:only',
   ])
   assert.deepEqual(props(pane).current, ['group:workspace', 'sort:activity', 'archive:hide'])
-  await chooseMenuItem(pane, 'Group · Tree')
+  // The native group headers are never cursor stops: Down moves from Workspace
+  // straight to Tree, and Up returns to Workspace.
+  pane.key('\x1b[B')
+  await waitUntil('Down skips the Group header and reaches Tree', () => props(pane).selected === 'group:tree')
+  pane.key('\x1b[A')
+  await waitUntil('Up returns to Workspace without a header stop', () => props(pane).selected === 'group:workspace')
+  await chooseMenuItem(pane, 'Tree')
   await waitUntil('Tree applies through the ONE view owner', () => view.groupMode() === 'tree')
   await waitUntil('the Tree projection paints the nested registered Folders',
     () => items(pane).some((item) => item.id === 'workspace:ws-child' && item.depth === 1))
@@ -3214,7 +3346,7 @@ test('View Options applies Group and Sort through the shared owner and Tree/Flat
   sendSelect(pane, 'sort:updated', picker(pane)!.id)
   await waitUntil('the native select only highlights the Sort row',
     () => props(pane).selected === 'sort:updated' && view.sortMode() === 'activity')
-  await activateMenuItem(pane, 'Sort · Updated')
+  await activateMenuItem(pane, 'Updated')
   await waitUntil('the native Activate applies exactly that one row through the shared owner',
     () => view.sortMode() === 'updated')
   await waitUntil('the Browse subtitle names the non-default order',
@@ -3223,8 +3355,19 @@ test('View Options applies Group and Sort through the shared owner and Tree/Flat
   await waitUntil('View Options reopens after Sort', () => props(pane).title === 'View Options')
   assert.deepEqual(props(pane).current, ['group:tree', 'sort:updated', 'archive:hide'],
     'the three current values follow the same owner')
+  pane.key('\x1b')
+  await waitUntil('View closes before the Folder test', () => props(pane).title === 'Sessions')
 
-  await chooseMenuItem(pane, 'Group · Flat')
+  // A real Folder selection is actionable while its item is painted. Capture
+  // its New token, then withdraw the Folder by switching Flat: the stale item,
+  // action token and activate route must all be inert.
+  sendSelect(pane, 'workspace:ws-root', picker(pane)!.id)
+  await waitUntil('the real Folder is selected', () => props(pane).selected === 'workspace:ws-root')
+  const staleNew = pickerActionByBase(pane, 'new-session', BROWSER)
+  assert.ok(staleNew, 'the painted official Folder offers its real New session action')
+  pane.key('\x1bOS')
+  await waitUntil('View Options opens with the Folder selected', () => props(pane).title === 'View Options')
+  await chooseMenuItem(pane, 'Flat')
   await waitUntil('Flat applies through the ONE view owner', () => view.groupMode() === 'flat')
   await waitUntil('Flat repaints the same corpus without Folders',
     () => props(pane).layout === 'tree' && !items(pane).some((item) => String(item.id).startsWith('workspace:')))
@@ -3235,6 +3378,34 @@ test('View Options applies Group and Sort through the shared owner and Tree/Flat
   ], 'the proven pin leads the whole corpus, then the shared updatedAt order')
   assert.ok(items(pane).every((item) => item.depth === 0), 'Flat rows are root rows, not tree children')
   assert.match(String(props(pane).subtitle), /Flat · Updated/u)
+  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
+    'the withdrawn Folder is reconciled out of the typed selection')
+  assert.equal(pickerActionByBase(pane, 'new-session', BROWSER), undefined,
+    'Flat paints no Folder New action')
+  sendSelect(pane, 'workspace:ws-root', picker(pane)!.id)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
+    'a stale native select for the withdrawn Folder is inert')
+  sendActivate(pane, 'workspace:ws-root', picker(pane)!.id)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.ok(!String(props(pane).selected ?? '').startsWith('workspace:'),
+    'a stale native activate for the withdrawn Folder is inert')
+  sendAction(pane, String(staleNew.id), undefined, picker(pane)!.id)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(newSessions, [], 'a stale Folder action token creates no Session')
+
+  // Restore the real Folder and prove its New action uses the exact id.
+  pane.key('\x1bOS')
+  await waitUntil('View Options reopens from the reconciled Flat selection',
+    () => props(pane).title === 'View Options')
+  await chooseMenuItem(pane, 'Tree')
+  await waitUntil('Tree restores the real Folder item', () => view.groupMode() === 'tree'
+    && items(pane).some(item => item.id === 'workspace:ws-root'))
+  sendSelect(pane, 'workspace:ws-root', picker(pane)!.id)
+  await waitUntil('the restored Folder is selected', () => props(pane).selected === 'workspace:ws-root')
+  sendPickerAction(pane, 'new-session', BROWSER)
+  await waitUntil('the restored Folder creates through its exact id', () => newSessions.length === 1)
+  assert.deepEqual(newSessions, ['ws-root'])
   assert.equal(m.fatals.length, 0)
 })
 

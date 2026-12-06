@@ -1017,3 +1017,35 @@ test('duplicate registered paths stay distinct roots and do not merge their chil
     ['b', 1],
   ])
 })
+
+test('Updated is the one order in the unproven fallback and explicit Flat stays root-level', () => {
+  const rows = [
+    row('needs-old', 100),
+    row('recent-new', 500),
+    row('working-mid', 300),
+  ]
+  const facts = [
+    question('needs-old'),
+    activity('working-mid', { running: true, attention: 'none', attentionSourceState: 'known' }),
+    activity('recent-new', { attention: 'none', attentionSourceState: 'known' }),
+  ]
+  const updated = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false, sortMode: 'updated' })
+  assert.deepEqual(updated.listIds, ['recent-new', 'working-mid', 'needs-old'],
+    'Updated never falls back to Activity priority when membership is unproven')
+  const fallback = visibleWorkspaceBrowserRows(updated, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(fallback.map(entry => [entry.kind, entry.kind === 'session' ? entry.depth : undefined]), [
+    ['session', 1], ['session', 1], ['session', 1],
+  ], 'the non-Flat unproven fallback keeps its historical child indent')
+
+  const flat = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false, groupMode: 'flat', sortMode: 'updated' })
+  const flatRows = visibleWorkspaceBrowserRows(flat, { expanded: new Map(), historyLimit: new Map() })
+  assert.deepEqual(flatRows.map(entry => [entry.kind, entry.kind === 'session' ? entry.sessionId : undefined, entry.depth]), [
+    ['session', 'recent-new', 0],
+    ['session', 'working-mid', 0],
+    ['session', 'needs-old', 0],
+  ], 'explicit Flat is root-level and keeps the shared Updated order without a baseline')
+
+  const activityOrder = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false })
+  assert.deepEqual(activityOrder.listIds, ['needs-old', 'working-mid', 'recent-new'],
+    'Activity keeps its historical unproven priority order')
+})

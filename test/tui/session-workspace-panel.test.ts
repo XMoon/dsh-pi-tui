@@ -7264,16 +7264,15 @@ test('F4 applies ONE typed View option immediately and returns to the same Brows
   await h.paint()
   const page = h.view()
   assert.ok(page.includes('View Options'), `F4 opens the View Options page:\n${page}`)
-  for (const label of [
-    'Group · Workspace', 'Group · Tree', 'Group · Flat',
-    'Sort · Activity', 'Sort · Updated',
-    'Archived · Hide', 'Archived · Show', 'Archived · Only',
-  ]) {
-    assert.ok(page.includes(label), `the fixed eight-row table paints ${label}:\n${page}`)
+  for (const heading of ['Group', 'Sort', 'Archived']) {
+    assert.match(page, new RegExp(`^${heading}\\s*$`, 'm'), `the non-selectable ${heading} heading paints:\n${page}`)
   }
-  assert.match(page, /^> Group · Workspace \[current\]/m, 'the first row is the cursor and the current grouping')
-  assert.match(page, /^ {2}Sort · Activity \[current\]/m, 'the current sort keeps its own current chip')
-  assert.match(page, /^ {2}Archived · Hide \[current\]/m, 'the current archive filter keeps its own current chip')
+  for (const label of ['Workspace', 'Tree', 'Flat', 'Activity', 'Updated', 'Hide', 'Show', 'Only']) {
+    assert.ok(page.includes(label), `the grouped page paints the ${label} candidate:\n${page}`)
+  }
+  assert.match(page, /^> Workspace\s+\[current\]/m, 'the first candidate is the cursor and the current grouping')
+  assert.match(page, /^ {2}Activity\s+\[current\]/m, 'the current sort keeps its own current chip')
+  assert.match(page, /^ {2}Hide\s+\[current\]/m, 'the current archive filter keeps its own current chip')
   h.vt.sendInput('\x1b')
   await h.paint()
   assert.ok(h.view().includes('Other session'), 'Esc returns without applying')
@@ -7282,7 +7281,7 @@ test('F4 applies ONE typed View option immediately and returns to the same Brows
   assert.ok(h.view().includes('View Options'), `the painted header span opens the same View page:\n${h.view()}`)
   h.vt.sendInput('\x1b[B')
   await h.paint()
-  assert.match(h.view(), /^> Group · Tree/m, 'Down moves the View cursor')
+  assert.match(h.view(), /^> Tree/m, 'Down moves the View cursor to the next candidate')
   h.vt.sendInput('\r')
   await h.paint()
   assert.deepEqual(applied, [{ kind: 'group', value: 'tree' }],
@@ -9385,7 +9384,7 @@ test('the sessionless chooser exposes Folder management on a painted official Fo
   h.dispose()
 })
 
-// ── SB-6: Tree / Flat grouping and the eight-row View Options page ─────────
+// ── SB-6: Tree / Flat grouping and the grouped View Options page ───────────
 
 test('Tree nests real registered Folders under their nearest ancestor and keeps the current chain open', async () => {
   const created: string[] = []
@@ -9557,7 +9556,7 @@ test('a Group switch keeps a still-visible exact Session selection and never sta
   h.dispose()
 })
 
-test('the eight-row View Options page windows all options on a short frame, keeps Back reachable and scrolls by wheel', async () => {
+test('the grouped View Options page windows all options on a short frame, keeps Back reachable and scrolls by wheel', async () => {
   const applied: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserViewOption[] = []
   const h = harness({ columns: 80, rows: 8, onSetViewOption: (option) => { applied.push(option) } })
   h.handle.setSnapshot(snapshot({
@@ -9581,20 +9580,20 @@ test('the eight-row View Options page windows all options on a short frame, keep
   let frame = panelFrame(h)
   assert.ok(frame[0]!.includes('View Options'), `the short page keeps its identity:\n${frame.join('\n')}`)
   assert.ok(frame[frame.length - 1]!.includes('Back [Esc]'), 'the physical last row keeps Back reachable')
-  assert.match(h.view(), /^> Group · Workspace \[current\]/m, 'the initial cursor is the first row')
+  assert.match(h.view(), /^> Workspace\s+\[current\]/m, 'the initial cursor is the first candidate')
   assert.ok(!h.view().includes('Archived · Only'), 'a short grant paints a real window, not an unpainted tail')
   h.vt.sendInput('\x1b[F')
   await h.paint()
   frame = panelFrame(h)
-  assert.match(h.view(), /^> Archived · Only(?: \[current\])?/m, 'End reaches the last option through the window')
+  assert.match(h.view(), /^> Only(?:\s+\[current\])?/m, 'End reaches the last candidate through the window')
   assert.ok(frame[frame.length - 1]!.includes('Back [Esc]'), 'Back stays on the last physical row at the end too')
   h.vt.sendInput('\x1b[H')
   await h.paint()
   const body = bodyTopRow(h)
   await wheelCell(h, 5, body, 'down')
-  assert.match(h.view(), /^> Group · Tree/m, 'one wheel notch moves the View cursor exactly once')
+  assert.match(h.view(), /^> Tree/m, 'one wheel notch moves the View cursor exactly once')
   await wheelCell(h, 5, body, 'up')
-  assert.match(h.view(), /^> Group · Workspace/m, 'the opposite wheel notch moves it back')
+  assert.match(h.view(), /^> Workspace/m, 'the opposite wheel notch moves it back')
   h.vt.sendInput('\x1b[F')
   await h.paint()
   h.vt.sendInput('\r')
@@ -9688,5 +9687,40 @@ test('an unavailable Workspace baseline paints the honest flat fallback and rest
   await h.paint()
   assert.equal(panelFrame(h)[folderLineIndexOf(panelFrame(h), 'Child')]!.indexOf('▸'), 4,
     'the restored Tree paints the real nested level once its parent is expanded')
+  h.dispose()
+})
+
+test('Right on an expanded empty chooser Folder is inert, never a following sibling', async () => {
+  const h = harness({ columns: 100, rows: 24, initialDirectoryChooser: true })
+  h.handle.setSnapshot(snapshot({
+    rows: [],
+    groupMode: 'workspace',
+    sortMode: 'activity',
+    archiveFilter: 'hide',
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-empty', path: '/ws/empty', title: 'Empty', sessionIds: [] },
+        { workspaceId: 'ws-next', path: '/ws/next', title: 'Next', sessionIds: [] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
+  await h.paint()
+  h.vt.sendInput('\x1b[H')
+  await h.paint()
+  assert.match(h.view(), /^> +▸ Empty/m, 'the first empty official Folder is selected')
+  h.vt.sendInput('\x1b[C')
+  await h.paint()
+  assert.match(h.view(), /^> +▾ Empty/m, 'Right expands the empty Folder')
+  h.vt.sendInput('\x1b[C')
+  await h.paint()
+  assert.match(h.view(), /^> +▾ Empty/m,
+    'Right on an expanded Folder with no direct child never selects the following sibling')
+  assert.doesNotMatch(h.view(), /^> +[▸▾] Next/m, 'the sibling never becomes the Right target')
   h.dispose()
 })
