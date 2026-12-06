@@ -195,18 +195,18 @@ function darwinFailure(result: { readonly kind: 'gone' } | { readonly kind: 'unk
   return result.kind === 'gone' ? { kind: 'gone' } : { kind: 'unknown', code: result.code }
 }
 
-function readDarwinKernelProcess(pid: number): KernelObservation {
-  const bootBefore = readDarwinBootSessionUuid()
+function readDarwinKernelProcess(pid: number, dshAnchor?: string): KernelObservation {
+  const bootBefore = readDarwinBootSessionUuid(dshAnchor)
   if (bootBefore.kind !== 'ok') return darwinFailure(bootBefore)
-  const before = readDarwinBsdInfo(pid)
+  const before = readDarwinBsdInfo(pid, dshAnchor)
   if (before.kind !== 'ok') return darwinFailure(before)
-  const unique = readDarwinUniqueInfo(pid)
+  const unique = readDarwinUniqueInfo(pid, dshAnchor)
   if (unique.kind !== 'ok') return darwinFailure(unique)
-  const after = readDarwinBsdInfo(pid)
+  const after = readDarwinBsdInfo(pid, dshAnchor)
   if (after.kind !== 'ok') return darwinFailure(after)
-  const session = readDarwinSessionId(pid)
+  const session = readDarwinSessionId(pid, dshAnchor)
   if (session.kind !== 'ok') return darwinFailure(session)
-  const bootAfter = readDarwinBootSessionUuid()
+  const bootAfter = readDarwinBootSessionUuid(dshAnchor)
   if (bootAfter.kind !== 'ok') return darwinFailure(bootAfter)
   // The boot session is the outermost bracket: a reboot invalidates the whole
   // observation even when the numeric fields happen to agree.
@@ -244,9 +244,9 @@ function readDarwinKernelProcess(pid: number): KernelObservation {
  * Read the current kernel identity of one pid. Never cached: the caller decides
  * whether an observation is still the process it captured.
  */
-export function readKernelProcess(pid: number): KernelObservation {
+export function readKernelProcess(pid: number, dshAnchor?: string): KernelObservation {
   if (process.platform === 'linux') return readLinuxKernelProcess(pid)
-  if (process.platform === 'darwin') return readDarwinKernelProcess(pid)
+  if (process.platform === 'darwin') return readDarwinKernelProcess(pid, dshAnchor)
   if (process.platform === 'win32') return readWin32KernelProcessObservation(pid)
   return { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }
 }

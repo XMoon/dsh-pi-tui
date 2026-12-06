@@ -107,17 +107,17 @@ interface DarwinBridge {
 
 type BridgeLoad = { readonly ok: true; readonly bridge: DarwinBridge } | { readonly ok: false; readonly code: KernelReadFailureCode }
 
-let loaded: BridgeLoad | undefined
+let loaded: { readonly anchor: string | undefined; readonly result: BridgeLoad } | undefined
 
 
-/** Load and ABI-check the Darwin bridge once per process. The loader itself
+/** Load and ABI-check the Darwin bridge for the selected installation. The loader itself
  * never throws: an unavailable dylib/addon or an unexpected struct size is a
  * classified observation, and the caller fails closed. */
-function loadBridge(): BridgeLoad {
-  if (loaded !== undefined) return loaded
+function loadBridge(dshAnchor?: string): BridgeLoad {
+  if (loaded !== undefined && loaded.anchor === dshAnchor) return loaded.result
   let result: BridgeLoad
   try {
-    const anchor = installedDshAnchor()
+    const anchor = dshAnchor ?? installedDshAnchor()
     if (anchor === undefined) throw new Error('native process identity: no installed DSH anchor')
     const koffi = createRequire(import.meta.url)(resolveDshKoffi(anchor)) as typeof import('koffi')
     const libproc = koffi.load(LIBPROC)
@@ -170,13 +170,13 @@ function loadBridge(): BridgeLoad {
   } catch {
     result = { ok: false, code: 'NATIVE_UNAVAILABLE' }
   }
-  loaded = result
+  loaded = { anchor: dshAnchor, result }
   return result
 }
 
 /** One libproc read, classified. `read` returns the kernel byte count. */
-function readRecord<T>(expectedBytes: number, read: (out: Record<string, unknown>, bridge: DarwinBridge) => number, decode: (out: Record<string, unknown>) => T): DarwinNativeResult<T> {
-  const load = loadBridge()
+function readRecord<T>(expectedBytes: number, read: (out: Record<string, unknown>, bridge: DarwinBridge) => number, decode: (out: Record<string, unknown>) => T, dshAnchor?: string): DarwinNativeResult<T> {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return { kind: 'unknown', code: load.code }
   const out: Record<string, unknown> = {}
   let actual: number
@@ -203,7 +203,7 @@ function integerField(out: Record<string, unknown>, name: string): number {
 }
 
 /** `proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ...)` decoded. */
-export function readDarwinBsdInfo(pid: number): DarwinNativeResult<DarwinBsdInfo> {
+export function readDarwinBsdInfo(pid: number, dshAnchor?: string): DarwinNativeResult<DarwinBsdInfo> {
   return readRecord(DARWIN_BSDINFO_BYTES, (out, bridge) => bridge.procPidinfoBsd(pid, PROC_PIDTBSDINFO_FLAVOR, 0, out, DARWIN_BSDINFO_BYTES), (out) => {
     const observedPid = integerField(out, 'pbi_pid')
     if (observedPid !== pid) throw new Error('proc_pidinfo returned another pid')
@@ -216,11 +216,11 @@ export function readDarwinBsdInfo(pid: number): DarwinNativeResult<DarwinBsdInfo
       startSec: decimal(out['pbi_start_tvsec']),
       startUsec: decimal(out['pbi_start_tvusec']),
     }
-  })
+  }, dshAnchor)
 }
 
 /** `proc_pidinfo(pid, flavor 17, 0, ...)` decoded. */
-export function readDarwinUniqueInfo(pid: number): DarwinNativeResult<DarwinUniqueInfo> {
+export function readDarwinUniqueInfo(pid: number, dshAnchor?: string): DarwinNativeResult<DarwinUniqueInfo> {
   return readRecord(DARWIN_UNIQINFO_BYTES, (out, bridge) => bridge.procPidinfoUniq(pid, PROC_PIDUNIQIDENTIFIER_FLAVOR, 0, out, DARWIN_UNIQINFO_BYTES), (out) => {
     const uuid = out['p_uuid']
     if (!(uuid instanceof Uint8Array) || uuid.length !== 16) throw new Error('p_uuid is not 16 bytes')
@@ -229,12 +229,12 @@ export function readDarwinUniqueInfo(pid: number): DarwinNativeResult<DarwinUniq
       parentUniqueId: decimal(out['p_puniqueid']),
       processUuid: [...uuid].map(byte => byte.toString(16).padStart(2, '0')).join(''),
     }
-  })
+  }, dshAnchor)
 }
 
 /** `sysctlbyname("kern.bootsessionuuid")` decoded. */
-export function readDarwinBootSessionUuid(): DarwinNativeResult<string> {
-  const load = loadBridge()
+export function readDarwinBootSessionUuid(dshAnchor?: string): DarwinNativeResult<string> {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return { kind: 'unknown', code: load.code }
   const bytes = Buffer.alloc(BOOT_UUID_CAPACITY)
   const length = [BOOT_UUID_CAPACITY]
@@ -263,8 +263,8 @@ function classifySysctlFailure(errno: number): { readonly kind: 'unknown'; reado
 }
 
 /** `getsid(pid)`: the kernel session id of one process. */
-export function readDarwinSessionId(pid: number): DarwinNativeResult<number> {
-  const load = loadBridge()
+export function readDarwinSessionId(pid: number, dshAnchor?: string): DarwinNativeResult<number> {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return { kind: 'unknown', code: load.code }
   let sid: number
   try {
