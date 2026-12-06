@@ -22,6 +22,7 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 import { createDirectTspFixture, DIRECT_TSP_MODEL, DIRECT_TSP_PROVIDER, waitFor, waitForAsync, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+import { waitForEditableComposer, type ComposerProbeState } from '../support/tsp-composer-readiness.ts'
 import { unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
 import { layerNodes, pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 
@@ -316,6 +317,15 @@ function composerText(pane: Parameters<typeof pickerProps>[0]): string | undefin
   return typeof composer?.p.text === 'string' ? composer.p.text : undefined
 }
 
+/** One folded observation of the controlled composer, for the shared probe. */
+function composerState(pane: Parameters<typeof pickerProps>[0]): ComposerProbeState {
+  const composer = wireNodes(pane).find((node) => node.id === 'dock.composer')
+  return {
+    text: typeof composer?.p.text === 'string' ? composer.p.text : '',
+    cursor: Number(composer?.p.cursor ?? -1),
+  }
+}
+
 /** The native Rename editor's ONE input node (same-layer `ui.input`), or
  *  `undefined` while it is not painted. */
 const renameInput = (pane: Parameters<typeof pickerProps>[0]): WireNode | undefined =>
@@ -430,9 +440,12 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
     assert.ok(setupAcquire > 0, 'the real /new path proves the recorder observes a live Agent acquisition')
     const afterNew = await sessionIds()
     const sessionA = afterNew.find(id => id !== sessionB)!
-    await waitFor('the fresh Session owns its live Agent', () =>
-      agents.list().some(agent => agent.session.id === sessionA))
-    await waitForInputDelivery(pane)
+    // A persisted row and the live Agent both exist before the projection
+    // commit. Wait for the old owner's retirement, then prove the composer
+    // fence has lifted; a key typed inside it is dropped, not replayed.
+    await waitFor('the fresh Session is the only live Agent', () =>
+      agents.list().length === 1 && agents.list()[0]?.session.id === sessionA)
+    await waitForEditableComposer(pane, () => composerState(pane))
     await submitCommand(pane, 'seed the current session')
     await waitFor('the second seed turn completes', () => fixture.modelCalls() === 2)
     await waitForTurnEnd(sessionA)
@@ -707,6 +720,9 @@ test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit R
     const resumesOfB = (): number => acquisitions.filter(call => call.verb === 'resume' && call.sessionId === b).length
     await waitFor('ordinary explicit Open resumes B exactly once and retires the Browser', () =>
       resumesOfB() === 1 && pickerNode(fixture.pane, BROWSER) === undefined)
+    // The Browser retires only after the new generation is published; the
+    // composer probe additionally proves its hydration fence has lifted.
+    await waitForEditableComposer(fixture.pane, () => composerState(fixture.pane))
     // The currentness oracle is the REOPENED Browser's own current marker, not a
     // selected row or an output substring. The existing later step reopens the
     // Browser anyway; observe the marker there instead of opening a second one.
