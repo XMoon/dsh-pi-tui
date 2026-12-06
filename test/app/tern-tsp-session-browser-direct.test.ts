@@ -1190,7 +1190,11 @@ test('REAL_DIRECT_HEADLESS: production Folder Actions rename, move and remove re
     assert.ok(sessionA)
     await waitFor('A alone owns the live Agent', () =>
       agents.list().length === 1 && agents.list()[0]!.session.id === sessionA)
-    await waitForInputDelivery(pane)
+    // The old owner is retired and the fresh subject is published, but the
+    // composer still fences hydration: a key typed inside that window is
+    // dropped, not replayed. Prove the live editor accepts one probe byte and
+    // erases it before the first business line.
+    await waitForEditableComposer(pane, () => composerState(pane))
     await submitCommand(pane, 'seed the current session A')
     await waitFor('the A seed turn completes', () => fixture.modelCalls() === 2)
     const agentsBefore = agents.list().map(agent => agent.session.id)
