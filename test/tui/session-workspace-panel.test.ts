@@ -9148,6 +9148,26 @@ test('a selected Move whose verb the next frame no longer offers commits nothing
   h.dispose()
 })
 
+test('the Folder Actions page keeps its identity, Host order and legal verbs at 72x24', async () => {
+  const h = harness({
+    columns: 72, rows: 24,
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'ws-b', title: 'x', notice: 'Workspace renamed' }),
+    onMoveWorkspace: async () => ({ kind: 'moved', workspaceIds: [], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }),
+    ...folderProbes(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot(3) }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const frame = h.view()
+  assert.ok(frame.includes('Workspace Actions · Beta'), `the page names its Folder at 72x24:\n${frame}`)
+  assert.ok(frame.includes('Host order: 2 / 3'), 'the raw Host position stays readable at 72x24')
+  assert.ok(frame.includes('Rename workspace [R]') && frame.includes('Move up [U]') && frame.includes('Move down [D]'),
+    `the legal verbs stay painted at 72x24:\n${frame}`)
+  h.dispose()
+})
+
 test('a short frame never offers an unpainted Folder action through the bar Select', async () => {
   const moves: string[] = []
   const h = harness({

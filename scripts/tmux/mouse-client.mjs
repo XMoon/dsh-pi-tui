@@ -96,7 +96,9 @@ function parseArgs(argv) {
     } else if (head === '--rows') {
       rows = Number(remaining.shift())
     } else if (head === '--socket') {
-      socket = remaining.shift()
+      const value = remaining.shift()
+      if (value === undefined || value === '') throw new Error(USAGE)
+      socket = value
     } else if (cell === undefined && verb !== 'attach') {
       cell = { x: Number(head), y: Number(remaining.shift()) }
     } else {

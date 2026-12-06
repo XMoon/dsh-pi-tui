@@ -4372,9 +4372,17 @@ test('a Folder Actions page states success only for its OWN Move outcome: the AC
   // Every notification is observed through the shared Dock the user actually sees.
   const dockNotices = (pane: TspPane): number => (sheetText(pane, 'dock').match(/Workspace moved/g) ?? []).length
   const moves: string[] = []
+  const renames: string[] = []
   let releaseFollow!: () => void
   const source = folderWorkspaceFacts()
   const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    // The editor-free verbs of a real composition: with the Move verbs withdrawn
+    // for the wait, these are what the user can still see and navigate.
+    onRenameWorkspace: async (target, rawTitle) => {
+      renames.push(`${target.workspaceId}:${rawTitle}`)
+      return { kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }
+    },
+    onRemoveWorkspace: async (target) => ({ kind: 'removed', workspaceId: target.workspaceId, notice: 'Workspace registration removed — files and sessions kept' }),
     onMoveWorkspace: async (target, direction) => {
       moves.push(`${target.workspaceId}:${direction}`)
       const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
@@ -4400,10 +4408,31 @@ test('a Folder Actions page states success only for its OWN Move outcome: the AC
   await waitUntil('the ACK stated the outcome once', () => dockNotices(pane) === baseline + 1)
   await waitUntil('no next Move is offered while the follow is pending', () =>
     !items(pane).some((item) => item.label === 'Move up [U]') && !items(pane).some((item) => item.label === 'Move down [D]'))
-  // A second gesture during the wait is refused.
+  // The frame, the highlight and the arrows are ONE projection: the wait shows
+  // exactly the editor-free verbs, and Down walks to the verb that is really
+  // painted next — never to a Move this wait withdrew.
+  assert.deepEqual(items(pane).map((item) => item.id), ['action:rename-workspace', 'action:remove-workspace'],
+    'the painted projection is exactly the verbs still on offer')
+  sendSelect(pane, 'action:rename-workspace', picker(pane)!.id)
+  await waitUntil('the painted Rename verb is highlighted', () => props(pane).selected === 'action:rename-workspace')
+  pane.key('\u001b[B')
+  await waitUntil('Down selects the NEXT PAINTED verb, not a withdrawn Move', () => props(pane).selected === 'action:remove-workspace')
+  pane.key('\u001b[A')
+  await waitUntil('Up returns to the painted Rename verb', () => props(pane).selected === 'action:rename-workspace')
+  // The explicit Select commits that same identity: the Rename editor opens and
+  // writes nothing until its Save.
   sendPickerAction(pane, 'select', BROWSER)
+  await waitUntil('Select opens the editor of the verb it named', () => renameInput(pane) !== undefined)
+  assert.deepEqual(renames, [], 'opening the editor wrote nothing')
+  pane.key('\u001b')
+  await waitUntil('Esc cancels back to the same Folder page', () => renameInput(pane) === undefined && String(props(pane).title) === 'Folder Actions')
+  assert.deepEqual(renames, [], 'cancelling wrote nothing')
+  // A second Move during the wait has no row to address: the Move shortcut is
+  // inert (it names a verb the projection withdrew).
+  pane.key('u')
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.deepEqual(moves, ['ws-folder-b:up'], 'no second Move was dispatched while the follow was pending')
+  assert.equal(renameInput(pane), undefined, 'the inert Move shortcut did not divert into another verb')
   // The REAL follow lands: the page re-projects and offers the legal verbs
   // again — and states nothing more (the ACK already did).
   releaseFollow()

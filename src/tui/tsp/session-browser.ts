@@ -690,10 +690,16 @@ function sameItems(a: readonly ActionMenuItem[], b: readonly ActionMenuItem[]): 
 
 /** The painted Move decisions of one Folder page: read from the SAME accepted
  *  order the items were derived from, at the moment the page is derived. */
-function captureMoveDecisions(panel: SessionBrowserPanel, target: SessionMenuTarget): ActionsPage['moveDecisions'] {
+function captureMoveDecisions(
+  panel: SessionBrowserPanel,
+  target: SessionMenuTarget,
+  offered?: readonly ActionMenuItem[],
+): ActionsPage['moveDecisions'] {
   const decisions: ActionsPage['moveDecisions'] = {}
   if (target.folderWorkspaceId === undefined || panel.request.onMoveWorkspace === undefined) return decisions
   for (const direction of ['up', 'down'] as const) {
+    // A decision exists only for a Move row the projection REALLY offers.
+    if (offered !== undefined && !offered.includes(direction === 'up' ? 'move-up' : 'move-down')) continue
     if (!folderMoveOffered(panel, target, direction)) continue
     const anchor = panel.request.workspaceMoveAnchor?.({ workspaceId: target.folderWorkspaceId, viewRevision: target.viewRevision }, direction)
     if (anchor !== undefined) decisions[direction] = { beforeWorkspaceId: anchor.beforeWorkspaceId, crossesWorkspaceId: anchor.crossesWorkspaceId }
@@ -1508,7 +1514,8 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
   const orderLine = position === undefined
     ? undefined
     : `Host order: ${position.hostPosition} / ${position.hostCount}${target.folderPromoted === true && position.hostPosition !== 1 ? ' · Current/Next shown first' : ''}`
-  const rows: PickerItem[] = actionMenuItems(panel, target).map((item) => {
+  const menuItems = page.target.folderWorkspaceId === undefined ? actionMenuItems(panel, target) : page.items
+  const rows: PickerItem[] = menuItems.map((item) => {
     const detail = item === 'copy'
       ? sanitizeTerminalText(target.sessionId ?? '')
       : item === 'archive'
@@ -1567,7 +1574,9 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
     total: rows.length,
     items: rows,
     order: rows.map((item) => item.id),
-    ...(selected === undefined ? {} : { selected: actionMenuItemId(selected) }),
+    ...(selected === undefined || !rows.some(row => row.id === actionMenuItemId(selected))
+      ? {}
+      : { selected: actionMenuItemId(selected) }),
     actions,
   }
   return ui.col({ key: `session-browser-actions-layer-${panel.serial}-${panel.pageVisit}` }, ui.picker(props))
@@ -2727,13 +2736,16 @@ export class TspSessionBrowser {
       page.busy = false
       page.pending = undefined
       page.follow = { abandon: outcome.abandon ?? (() => {}) }
+      // The projection withdraws the Move verbs for the wait and brings back
+      // the real ones when the follow lands: the frame, the highlight, the
+      // arrows and the commit all read this same list.
+      this.refreshFolderMenu(panel)
+      this.notify(folderOutcomeNotice(outcome, 'Move'), 'info')
       outcome.followed.then(() => {
         if (this.current() !== panel || panel.actionsPage !== page) return
         page.follow = undefined
         this.refreshFolderMenu(panel)
       })
-      this.notify(folderOutcomeNotice(outcome, 'Move'), 'info')
-      this.change(panel)
       return
     }
     page.busy = false
@@ -2746,51 +2758,60 @@ export class TspSessionBrowser {
     this.finishMenuPage(panel, folderOutcomeNotice(outcome, 'Move'), 'error')
   }
 
-  /** Re-project the open Folder Actions page whenever it is shown again (an
-   *  accepted snapshot, or a return from the Rename/Confirm sub-page): the
-   *  position, the legal verbs and the decisions are the CURRENT order's facts.
-   *  A page still waiting for its own Move's follow keeps the menu the user
-   *  chose — an unrelated update must neither fake that settlement nor offer a
-   *  next Move against an order that has not landed. */
-  private reprojectOpenFolderMenu(panel: SessionBrowserPanel): void {
-    const open = panel.actionsPage
-    if (panel.page !== 'actions' || open === undefined || open.target.folderWorkspaceId === undefined
-      || open.busy || open.follow !== undefined) return
-    const decisions = captureMoveDecisions(panel, open.target)
-    const items = actionMenuItems(panel, open.target)
-    if (!sameDecisions(decisions, open.moveDecisions) || !sameItems(items, open.items)) this.refreshFolderMenu(panel)
-  }
-
-  /** Re-derive the SAME open Folder menu in place from the real accepted view
-   *  (position, verbs and legal directions). The page OBJECT is kept: the one
-   *  Move operation that owns this visit compares its identity when its follow
-   *  lands. The follow-only wait (if any) outlives this re-derivation: only the
-   *  arrived follow or leaving the page ends it, never an unrelated snapshot. */
-  private refreshFolderMenu(panel: SessionBrowserPanel): void {
-    const page = panel.actionsPage
-    if (page === undefined || page.target.folderWorkspaceId === undefined) return
+  /** Project THIS Folder page from the current accepted facts: the Folder it
+   *  targets, the verbs it offers and the decision each painted Move row
+   *  carries. This IS the page's one verb list — the frame, highlight,
+   *  navigation, shortcuts and the explicit Select/Enter all read it, so they
+   *  cannot disagree. A page waiting for its own Move's follow projects without
+   *  the Move verbs (the real order has not landed); the wait is never ended
+   *  here and no snapshot can fake its settlement. Returns false when the Folder
+   *  really left the accepted view (the caller retires the page). */
+  private projectFolderMenu(panel: SessionBrowserPanel, page: ActionsPage): boolean {
     const workspaceId = page.target.folderWorkspaceId
+    if (workspaceId === undefined) return false
     const workspace = panel.snapshot.workspace
     const folder = workspace?.facts.find(fact => fact.workspaceId === workspaceId)
     if (workspace === undefined || !workspace.baselineProven || folder === undefined
-      || !folderTargetVisible(panel, workspaceId)) {
-      if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
+      || !folderTargetVisible(panel, workspaceId)) return false
+    const target = captureMenuTarget(panel)
+    // An empty projection is NOT a reason to retire the page: while its own
+    // Move follow is pending, a composition that installs no other Folder verb
+    // legitimately has nothing to offer, and Back/Close must stay reachable.
+    // Only the Folder really leaving the accepted view retires it.
+    const items = actionMenuItems(panel, target)
+    page.target = target
+    page.items = items
+    page.moveDecisions = captureMoveDecisions(panel, target, items)
+    return true
+  }
+
+  /** Re-project the open Folder Actions page whenever it is shown again (an
+   *  accepted snapshot, a return from a sub-page, a settled Move or its follow). */
+  private reprojectOpenFolderMenu(panel: SessionBrowserPanel): void {
+    const open = panel.actionsPage
+    if (panel.page !== 'actions' || open === undefined || open.busy) return
+    const items = open.items
+    const decisions = open.moveDecisions
+    if (!this.projectFolderMenu(panel, open)) {
+      if (open.follow !== undefined) { open.follow.abandon(); open.follow = undefined }
       this.finishMenuPage(panel, 'Workspace unavailable')
       return
     }
-    const target = captureMenuTarget(panel)
-    const items = actionMenuItems(panel, target)
-    if (items.length === 0) {
+    if (!sameItems(open.items, items) || !sameDecisions(open.moveDecisions, decisions)) this.change(panel)
+  }
+
+  /** The settlement cut's re-projection: the page's own Move outcome (or its
+   *  follow) changed the facts the menu is made of. */
+  private refreshFolderMenu(panel: SessionBrowserPanel): void {
+    const page = panel.actionsPage
+    if (page === undefined) return
+    if (!this.projectFolderMenu(panel, page)) {
       if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
       this.finishMenuPage(panel, 'Workspace unavailable')
       return
     }
     page.busy = false
     page.pending = undefined
-    page.target = target
-    page.items = items
-    page.moveDecisions = captureMoveDecisions(panel, target)
-    if (page.selected !== undefined && !items.includes(page.selected)) page.selected = undefined
     this.change(panel)
   }
 
@@ -2824,7 +2845,9 @@ export class TspSessionBrowser {
     // nothing (never the verb that took its place). `-1` names the selected
     // identity (the footer Select / Enter), which may have been withdrawn.
     const addressed = index < 0 ? page.selected : page.items[Math.min(index, page.items.length - 1)]
-    if (addressed === undefined) return
+    // A verb the projection no longer offers (a Move withdrawn for its own
+    // follow wait, or one an external order removed) has no commit authority.
+    if (addressed === undefined || !page.items.includes(addressed)) return
     const item = addressed
     if (navigation && !NAVIGATION_MENU_ITEMS.has(item)) return
     page.selected = item

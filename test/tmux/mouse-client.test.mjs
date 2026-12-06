@@ -81,7 +81,7 @@ function bytePane(modes) {
 }
 
 test('the driver refuses a malformed invocation with its usage line and status 1', () => {
-  for (const args of [[], ['click'], ['poke', 's', '3', '3'], ['click', 's'], ['click', 's', '0', '5'], ['click', 's', '3', '3', '--cols', 'x']]) {
+  for (const args of [[], ['click'], ['poke', 's', '3', '3'], ['click', 's'], ['click', 's', '0', '5'], ['click', 's', '3', '3', '--cols', 'x'], ['click', 's', '3', '3', '--socket'], ['attach', 's', '--socket'], ['click', 's', '3', '3', '--socket', 'a/b']]) {
     const run = driver(args)
     assert.equal(run.status, 1, `${JSON.stringify(args)} exits 1`)
     assert.match(run.stderr, /^mouse-client: usage: /, `${JSON.stringify(args)} prints the usage`)
@@ -155,6 +155,8 @@ test('real tmux: an injected click reaches a mouse-mode pane as the exact SGR se
 test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a long session outlives the start deadline, and a non-default geometry is real', { skip: SKIP_REAL }, async () => {
   const server = privateServer()
   const session = 'stream'
+  // Owned here so a failure path can always reap this case's own driver.
+  let attach
   try {
     server.setGlobal('mouse', 'on')
     // A NON-default pane geometry (the default client is 100x30).
@@ -162,7 +164,7 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
     server.tmux(['set-option', '-t', session, 'window-size', 'manual'])
     server.tmux(['resize-window', '-t', session, '-x', '70', '-y', '14'])
     // The client is 70x15: the pinned 70x14 pane plus the status line.
-    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15', '--socket', server.socket], {
+    attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15', '--socket', server.socket], {
       stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
     })
     let stderr = ''
@@ -190,6 +192,7 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
     attach.stdin.end()
     assert.equal(await exited, 0, `the streaming attach exits 0: ${stderr}`)
   } finally {
+    attach?.kill()
     server.kill()
   }
 })
@@ -197,10 +200,12 @@ test('real tmux: attach streams EVERY stdin chunk to the client until EOF, a lon
 test('the driver fails honestly when the session dies while its stream is still open', { skip: SKIP_REAL }, async () => {
   const server = privateServer()
   const session = 'dying'
+  // Owned here so a failure path can always reap this case's own driver.
+  let attach
   try {
     server.setGlobal('mouse', 'on')
     server.tmux(['new-session', '-d', '-s', session, '-x', '70', '-y', '14', bytePane('\\033[?1003h\\033[?1006h')])
-    const attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15', '--socket', server.socket], {
+    attach = spawn(process.execPath, [DRIVER, 'attach', session, '--cols', '70', '--rows', '15', '--socket', server.socket], {
       stdio: ['pipe', 'ignore', 'pipe'], env: server.env,
     })
     let stderr = ''
@@ -217,10 +222,12 @@ test('the driver fails honestly when the session dies while its stream is still 
     // The session dies while the stream stays OPEN: no further input is ever
     // written, so only an owner that watches its own client can notice.
     server.tmux(['kill-session', '-t', session])
-    const code = await closed
+    const code = await Promise.race([closed, new Promise((resolve) => setTimeout(() => resolve('no-settlement'), 15_000))]) // reason: bounded window for the settlement; a hang is a failure
+    assert.notEqual(code, 'no-settlement', 'the driver settles instead of hanging while its stdin stays open')
     assert.notEqual(code, 0, `a stream whose session died settles non-zero (code ${code}): ${stderr}`)
     assert.match(stderr, /mouse-client: .*(exited|ended|did not attach)/, `the failure carries its actual diagnosis: ${JSON.stringify(stderr)}`)
   } finally {
+    attach?.kill()
     server.kill()
   }
 })
