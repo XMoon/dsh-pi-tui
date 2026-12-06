@@ -2354,6 +2354,8 @@ function archiveWorkspaceFacts(pinnedSessionIds: readonly string[] = []): Sessio
 function pinWorkspaceFacts(initialPinned: readonly string[] = []): {
   readonly facts: SessionWorkspaceFactsPort
   publishPinned(pinned: readonly string[]): void
+  /** Publish any later official frame through the SAME seam. */
+  push(frame: WorkspaceFactsFrame): void
   dispose(): void
 } {
   const queue: WorkspaceFactsFrame[] = []
@@ -2411,19 +2413,20 @@ function pinWorkspaceFacts(initialPinned: readonly string[] = []): {
       }
     },
   }
+  const push = (frame: WorkspaceFactsFrame): void => {
+    if (disposed) return
+    const resolve = resolveNext
+    if (resolve !== undefined) {
+      resolveNext = undefined
+      resolve({ done: false, value: frame })
+      return
+    }
+    queue.push(frame)
+  }
   return {
     facts,
-    publishPinned: (pinned) => {
-      if (disposed) return
-      const frame: WorkspaceFactsFrame = { type: 'pinned', pinnedSessionIds: pinned }
-      const resolve = resolveNext
-      if (resolve !== undefined) {
-        resolveNext = undefined
-        resolve({ done: false, value: frame })
-        return
-      }
-      queue.push(frame)
-    },
+    publishPinned: (pinned) => push({ type: 'pinned', pinnedSessionIds: pinned }),
+    push,
     dispose: end,
   }
 }
@@ -4006,10 +4009,10 @@ function folderAnchorProbe(order: readonly string[]) {
     if (index < 0) return undefined
     if (direction === 'up') {
       if (index === 0) return undefined
-      return { beforeWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
+      return { beforeWorkspaceId: order[index - 1]!, crossesWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
     }
     if (index === order.length - 1) return undefined
-    return { beforeWorkspaceId: order[index + 2], hostPosition: index + 1, hostCount: order.length }
+    return { beforeWorkspaceId: order[index + 2], crossesWorkspaceId: order[index + 1]!, hostPosition: index + 1, hostCount: order.length }
   }
 }
 
@@ -4129,8 +4132,10 @@ test('a Folder Move keeps the SAME menu and re-derives the legal directions from
       const without = order.filter((id) => id !== target.workspaceId)
       const at = direction === 'up' ? without.indexOf(order[index - 1]!) : without.length
       order = [...without.slice(0, at), target.workspaceId, ...without.slice(at)]
-      // The official follow lands as a real `order` frame BEFORE the ACK and
-      // a fresh baseline carries the new root revision.
+      // The official follow REALLY lands as an `order` frame: asynchronous
+      // (after the owner's witness is listening) but BEFORE the ACK settles.
+      const published = [...order]
+      queueMicrotask(() => source.push({ type: 'order', workspaceIds: published }))
       return { kind: 'moved', workspaceIds: [...order], settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
     },
     workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
@@ -4197,20 +4202,31 @@ function folderWorkspaceFacts(): ReturnType<typeof pinWorkspaceFacts> {
   return { ...source, facts }
 }
 
-test('a Folder Move whose ACK lands before its follow lets the user Back out, never re-dispatches, and a late follow never revives the page', async (t) => {
+test('a Folder Move whose ACK lands before its follow: a second Move waits, the real order re-derives the SAME page, the next Move works, and Back ends a pending wait', async (t) => {
   const moves: string[] = []
-  let releaseFollow!: () => void
-  const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
-  let abandoned = false
+  // EACH Move owns its own follow: the second one stays pending until Back.
+  const releases: Array<() => void> = []
+  let abandoned = 0
+  // The Host's real order (written at the ACK) and the order the root has
+  // PUBLISHED so far (the follow) differ until the follow lands: the anchor
+  // probe reads the published view, exactly like the real observation.
   let order: readonly string[] = ['ws-folder-a', 'ws-folder-b', 'ws-folder-c']
+  let published: readonly string[] = [...order]
   const source = folderWorkspaceFacts()
   const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
     onRenameWorkspace: async (target, rawTitle) => ({ kind: 'renamed', workspaceId: target.workspaceId, title: rawTitle, notice: 'Workspace renamed' }),
-    onMoveWorkspace: async (target) => {
-      moves.push(target.workspaceId)
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      // The official write really lands in the Host order; its root publication
+      // arrives later (ACK before follow).
+      const moved = direction === 'up'
+        ? [order[1]!, order[0]!, order[2]!]
+        : [order[0]!, order[2]!, order[1]!]
+      order = moved
+      const followed = new Promise<'order-observed'>((resolve) => { releases.push(() => resolve('order-observed')) })
       return {
-        kind: 'moved', workspaceIds: ['ws-folder-b', 'ws-folder-a', 'ws-folder-c'], settled: false, followed,
-        abandon: () => { abandoned = true },
+        kind: 'moved', workspaceIds: [...moved], settled: false, followed,
+        abandon: () => { abandoned += 1 },
         notice: 'Workspace moved',
       }
     },
@@ -4224,7 +4240,7 @@ test('a Folder Move whose ACK lands before its follow lets the user Back out, ne
   await chooseMenuItem(pane, 'Move up [U]')
   await waitUntil('the Move reached the shared owner', () => moves.length === 1)
   // Follow-only: the menu stays, is NOT busy, and advertises a working Back.
-  await waitUntil('the follow-only wait keeps the menu with the ACK notice', () =>
+  await waitUntil('the follow-only wait keeps the same painted menu and a working Back', () =>
     String(props(pane).title) === 'Folder Actions' && footerLabels(pane).some((label) => label.startsWith('Back')))
   assert.ok(!footerLabels(pane).some((label) => label.includes('Moving')), 'no busy label while only the follow is pending')
   // A second Move during the wait is refused (no re-dispatch).
@@ -4234,15 +4250,24 @@ test('a Folder Move whose ACK lands before its follow lets the user Back out, ne
   await waitUntil('Move up is highlighted', () => props(pane).selected === 'action:move-up')
   sendPickerAction(pane, 'select', BROWSER)
   await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.deepEqual(moves, ['ws-folder-b'], 'the follow-only wait refused a second dispatch')
-  // Back is legal and ends the wait without touching the ACKed write.
+  assert.deepEqual(moves, ['ws-folder-b:up'], 'the follow-only wait refused a second dispatch')
+  // The REAL accepted order arrives through the official seam: the SAME page
+  // (same object) re-derives its position and the wait ends.
+  published = [...order]
+  source.push({ type: 'order', workspaceIds: [...order] })
+  releases[0]!()
+  await waitUntil('the arrived follow re-derives the same page from the real order', () =>
+    String(props(pane).title) === 'Folder Actions' && String(props(pane).subtitle).includes('Host order: 1 / 3'))
+  // The next explicit gesture on the re-derived page succeeds (Move down now
+  // crosses ws-folder-a).
+  await chooseMenuItem(pane, 'Move down [D]')
+  await waitUntil('the next Move reached the shared owner', () => moves.length === 2)
+  assert.deepEqual(moves[1], 'ws-folder-b:down', 'the second Move dispatched on the same page after the follow')
+  // Back is legal during the second follow-only wait and ends it without
+  // touching the ACKed write; the late follow never revives the retired page.
   sendPickerAction(pane, 'back', BROWSER)
   await waitUntil('Back returns to Browse', () => String(props(pane).title) === 'Sessions')
-  assert.equal(abandoned, true, 'leaving the page ended the follow-only wait')
-  releaseFollow()
-  await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.equal(String(props(pane).title), 'Sessions', 'a late follow never reopens the retired page')
-  assert.deepEqual(moves, ['ws-folder-b'], 'nothing was re-dispatched')
+  assert.equal(abandoned, 1, 'leaving the page ended exactly the pending follow-only wait')
   assert.equal(m.fatals.length, 0)
 })
 

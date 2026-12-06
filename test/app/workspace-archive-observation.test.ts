@@ -600,6 +600,14 @@ test('a complete baseline after a loss revokes the proved selection it no longer
   facts.handles[0]!.push(baseline([WORKSPACE]))
   await changed
   intent.setResolvedWorkspace('ws-a', '/ws')
+  // An EXTERNAL Client deletes an unrelated Folder first: B stays listed, and
+  // that unrelated remove must not throw away the proof that B is listed —
+  // the loss below removes B before its own remove frame can arrive.
+  const unrelated = nextChange()
+  facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-unrelated' })
+  await unrelated
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' },
+    'an unrelated remove is no deletion of the selected Folder')
   // The REAL reconnect sequence delivers TWO loss notifications: the
   // synchronous generation replacement (no frame) and then the recovering
   // stream's own `invalidated` frame. The proof taken at the first must

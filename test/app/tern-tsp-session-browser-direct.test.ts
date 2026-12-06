@@ -1182,7 +1182,6 @@ test('REAL_DIRECT_HEADLESS: production Folder Actions rename, move and remove re
     await submitCommand(pane, 'seed the non-current session B')
     await waitFor('the B seed turn completes', () => fixture.modelCalls() === 1)
     await waitForAsync('the B Session is durable', async () => (await sessionIds()).length === 1)
-    await waitForAsync('the B turn ended', async () => (await sessionIds()).length === 1)
     const [sessionB] = await sessionIds()
     assert.ok(sessionB)
     await submitCommand(pane, '/new')
@@ -1223,24 +1222,31 @@ test('REAL_DIRECT_HEADLESS: production Folder Actions rename, move and remove re
     assert.ok(gammaId, 'the surviving sibling Folder is listed')
     const gammaTitleBefore = registry.list().find(workspace => workspace.id === gammaId)?.title
 
-    // RENAME + MOVE the SURVIVING sibling through the real Controller: the raw
-    // title reaches the official registry, the root follow repaints the Folder
-    // label, and the raw registry order changes with the Browse repaint.
-    await openFolderActions(gammaId)
+    // RENAME the registered Folder that OWNS the non-current B through the real
+    // Controller: the raw title reaches the official registry, the root follow
+    // repaints the Folder label, and the Folder's OWN path and membership
+    // (both Sessions) stay exactly as they were.
+    await openFolderActions(sessionFolder.id)
     await choose('action:rename-workspace')
     await waitFor('the Folder Rename editor is painted', () =>
       layerNodes(pane, BROWSER).some(node => node.k === 'input' && node.id.includes('session-browser-rename-')))
     pane.input.type(' Renamed')
     pane.key('\r')
-    await waitForAsync('the Controller commits the renamed title', async () =>
-      registry.list().find(workspace => workspace.id === gammaId)?.title.endsWith('Renamed') === true)
+    const expectedTitle = `${sessionFolder.title ?? ''} Renamed`
+    await waitForAsync('the Controller commits the renamed title on the occupied Folder', async () =>
+      registry.list().find(workspace => workspace.id === sessionFolder.id)?.title === expectedTitle)
     await waitFor('the accepted root follow repaints the renamed Folder', () => {
-      const row = folderRow(gammaId)
+      const row = folderRow(sessionFolder.id)
       return JSON.stringify(row ?? {}).includes('Renamed')
     })
-    assert.deepEqual(registry.list().find(workspace => workspace.id === sessionFolder.id)?.sessionIds,
-      sessionFolder.sessionIds, 'rename changes no membership')
-    // A freshly created registration lands FIRST in the official order.
+    const renamedFolder = registry.list().find(workspace => workspace.id === sessionFolder.id)!
+    assert.equal(renamedFolder.path, sessionFolder.path, 'rename keeps the occupied Folder path')
+    assert.deepEqual(renamedFolder.sessionIds, sessionFolder.sessionIds, 'rename keeps BOTH Sessions (the non-current B included) in the Folder')
+    assert.deepEqual(agents.list().map(agent => agent.session.id), [sessionA], 'rename acquired or stopped no Agent')
+    assert.equal(registry.list().map(workspace => workspace.id).indexOf(gammaId), 0, 'rename changes no order')
+
+    // MOVE the surviving sibling down through the real Controller: the raw
+    // registry order changes and the Browse repaint follows it.
     const indexBeforeMove = registry.list().map(workspace => workspace.id).indexOf(gammaId)
     assert.equal(indexBeforeMove, 0, 'the sibling is the first Host Folder before the move')
     await openFolderActions(gammaId)
@@ -1258,8 +1264,10 @@ test('REAL_DIRECT_HEADLESS: production Folder Actions rename, move and remove re
       return order.indexOf(gammaId) >= 0 && order.indexOf(sessionFolder.id) < order.indexOf(gammaId)
     })
     assert.equal(registry.list().length, 2, 'move keeps every registration')
-    assert.ok(registry.list().find(workspace => workspace.id === gammaId)?.title === `${gammaTitleBefore} Renamed`,
+    assert.equal(registry.list().find(workspace => workspace.id === gammaId)?.title, gammaTitleBefore,
       'move changes no title')
+    assert.equal(registry.list().find(workspace => workspace.id === sessionFolder.id)?.title, expectedTitle,
+      'the occupied Folder keeps its new title through the sibling move')
     assert.deepEqual(registry.list().find(workspace => workspace.id === sessionFolder.id)?.sessionIds,
       sessionFolder.sessionIds, 'move keeps the membership')
 

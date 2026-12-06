@@ -298,7 +298,7 @@ export interface SessionBrowserReadOwnerOptions {
   readonly workspaceMoveAnchor?: (
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
-  ) => { readonly beforeWorkspaceId: string | undefined; readonly hostPosition: number; readonly hostCount: number } | undefined
+  ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
    *  fullscreen Workspace does not paint a stale Session list. TSP leaves it
    *  undefined and keeps its historical single read. */

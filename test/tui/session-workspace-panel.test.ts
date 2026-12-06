@@ -8703,11 +8703,11 @@ function folderAnchorProbe(order: readonly string[]) {
     if (index < 0) return undefined
     if (direction === 'up') {
       if (index === 0) return undefined
-      return { beforeWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
+      return { beforeWorkspaceId: order[index - 1]!, crossesWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
     }
     if (index === order.length - 1) return undefined
     const after = order[index + 2]
-    return { beforeWorkspaceId: after, hostPosition: index + 1, hostCount: order.length }
+    return { beforeWorkspaceId: after, crossesWorkspaceId: order[index + 1]!, hostPosition: index + 1, hostCount: order.length }
   }
 }
 
@@ -9026,6 +9026,55 @@ test('pointer journey: Folder rows only highlight, the bar Select commits once, 
   h.dispose()
 })
 
+test('an external reorder keeps a Folder position but changes its neighbour: the old painted Move is refused and a fresh gesture carries the new decision', async () => {
+  const moves: string[] = []
+  const four = [
+    ...FOLDER_FACTS,
+    { workspaceId: 'ws-d', path: '/host/d', title: 'Delta', sessionIds: [] as string[] },
+  ]
+  let order: readonly string[] = ['ws-a', 'ws-b', 'ws-c', 'ws-d']
+  const h = harness({
+    columns: 100, rows: 30,
+    onMoveWorkspace: async (target, direction) => {
+      const before = target.expectedAnchor?.beforeWorkspaceId ?? 'end'
+      const crosses = target.expectedAnchor?.crossesWorkspaceId ?? '?'
+      moves.push(`${target.workspaceId}:${direction}:before=${before}:crosses=${crosses}`)
+      // The real owner admission: the painted relation must still hold.
+      const now = folderAnchorProbe(order)(target, direction)
+      if (now === undefined || now.beforeWorkspaceId !== before || now.crossesWorkspaceId !== crosses) return { kind: 'stale' }
+      // The official write lands and the root publishes the new order.
+      const moved = [target.workspaceId, ...order.filter(id => id !== target.workspaceId)]
+      paint(moved)
+      return { kind: 'moved', workspaceIds: moved, settled: true, followed: Promise.resolve('order-observed'), notice: 'Workspace moved' }
+    },
+    workspaceMoveAnchor: (target, direction) => folderAnchorProbe(order)(target, direction),
+  })
+  const paint = (ids: readonly string[]): void => {
+    order = [...ids]
+    h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: { ...folderSnapshot(3), facts: ids.map(id => four.find(folder => folder.workspaceId === id)!) } }))
+  }
+  paint(['ws-a', 'ws-b', 'ws-c', 'ws-d'])
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  // Painted decision: B is 2/4 and Move up crosses A.
+  assert.ok(h.view().includes('Host order: 2 / 4'), `the page paints the real position:
+${h.view()}`)
+  // An EXTERNAL reorder swaps A and C: B is STILL 2/4 (the cached position
+  // alone could not tell), but its real neighbour is now C.
+  paint(['ws-c', 'ws-b', 'ws-a', 'ws-d'])
+  await h.paint()
+  assert.ok(h.view().includes('Host order: 2 / 4'), 'B is still second: position alone proves nothing')
+  // A fresh explicit gesture on the repainted page carries the NEW decision.
+  h.vt.sendInput('u')
+  await h.paint()
+  assert.deepEqual(moves, ['ws-b:up:before=ws-c:crosses=ws-c'], 'the gesture committed the repainted decision, not the stale Alpha one')
+  assert.ok(h.view().includes('Host order: 1 / 4'), 'the settled move re-derived the menu from the real order')
+  h.dispose()
+})
+
+
 test('a short frame never offers an unpainted Folder action through the bar Select', async () => {
   const moves: string[] = []
   const h = harness({
@@ -9139,6 +9188,43 @@ test('a Move whose ACK lands before its follow lets the user leave, never re-dis
   assert.deepEqual(moves, ['ws-a'], 'nothing was re-dispatched')
   h.dispose()
 })
+
+test('a Move ACK that lands after the panel was disposed releases its follow observer instead of leaking it', async () => {
+  const moves: string[] = []
+  let releaseAck!: (value: import('../../src/app/command/session-archive-action.ts').WorkspaceActionOutcome) => void
+  let abandoned = false
+  let followedSettled = false
+  const h = harness({
+    columns: 100, rows: 30,
+    onMoveWorkspace: (target) => {
+      moves.push(target.workspaceId)
+      return new Promise((resolve) => { releaseAck = resolve })
+    },
+    workspaceMoveAnchor: folderAnchorProbe(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot(3) }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('d')
+  await h.paint()
+  assert.deepEqual(moves, ['ws-b'], 'the official write is in flight')
+  // The surface is torn down while the write is in flight (lease reclaim).
+  h.dispose()
+  // The ACK lands LATE with a follow still pending: the retired surface
+  // releases that observer at once; the write keeps its own result.
+  releaseAck({
+    kind: 'moved', workspaceIds: ['ws-a', 'ws-c', 'ws-b'], settled: false,
+    followed: new Promise<'abandoned'>((resolve) => { resolve('abandoned') }).then((value) => { followedSettled = true; return value }),
+    abandon: () => { abandoned = true }, notice: 'Workspace moved',
+  })
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+  assert.equal(abandoned, true, 'the late ACK released its follow observer')
+  assert.equal(followedSettled, true, 'the wait settled as abandoned, never as a fabricated order observation')
+  assert.deepEqual(moves, ['ws-b'], 'nothing was re-dispatched')
+})
+
 
 test('the sessionless chooser exposes Folder management on a painted official Folder while Enter keeps its Use primary', async () => {
   const uses: string[] = []

@@ -55,10 +55,13 @@ export interface SessionArchiveTarget {
 export interface WorkspaceFolderTarget {
   readonly workspaceId: string
   readonly viewRevision: number
-  /** Move only: the anchor the user saw when the gesture was committed. A
-   *  changed neighbour relation (an external reorder) refuses the move rather
-   *  than silently moving against a different anchor. */
-  readonly expectedAnchor?: { readonly beforeWorkspaceId: string | undefined }
+  /** Move only: the decision the frame PAINTED when the user committed — the
+   *  Folder the move crosses and the official insertBefore anchor. The shared
+   *  dispatch cut re-proves BOTH against the current order: an external
+   *  reorder that changed either relation refuses the move rather than
+   *  silently acting on a different decision (before=D alone is not enough:
+   *  [A,B,C,D]→[A,B,X,D] keeps before=D but crosses X). */
+  readonly expectedAnchor?: { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string }
 }
 
 /** The two registry-neighbour moves of one painted Folder. */
@@ -461,7 +464,7 @@ export class SessionArchiveActionOwner {
   workspaceMoveAnchor(
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
-  ): { readonly beforeWorkspaceId: string | undefined; readonly hostPosition: number; readonly hostCount: number } | undefined {
+  ): { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined {
     const view = this.deps.observation.snapshot()
     if (view.state !== 'ready') return undefined
     const order = view.items.map(item => item.workspaceId)
@@ -469,12 +472,13 @@ export class SessionArchiveActionOwner {
     if (index < 0) return undefined
     if (direction === 'up') {
       if (index === 0) return undefined
-      return { beforeWorkspaceId: order[index - 1], hostPosition: index + 1, hostCount: order.length }
+      return { beforeWorkspaceId: order[index - 1], crossesWorkspaceId: order[index - 1]!, hostPosition: index + 1, hostCount: order.length }
     }
     if (index === order.length - 1) return undefined
     const afterSuccessor = order[index + 2]
     return {
       beforeWorkspaceId: afterSuccessor,
+      crossesWorkspaceId: order[index + 1]!,
       hostPosition: index + 1,
       hostCount: order.length,
     }
@@ -560,7 +564,8 @@ export class SessionArchiveActionOwner {
     // neighbour relation: an external reorder that moved a different Folder
     // between them refuses this move rather than re-anchoring it.
     if (target.expectedAnchor !== undefined
-      && target.expectedAnchor.beforeWorkspaceId !== anchor.beforeWorkspaceId) {
+      && (target.expectedAnchor.beforeWorkspaceId !== anchor.beforeWorkspaceId
+        || target.expectedAnchor.crossesWorkspaceId !== anchor.crossesWorkspaceId)) {
       return { kind: 'stale' }
     }
     const observation = this.deps.observation

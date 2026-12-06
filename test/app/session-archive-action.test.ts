@@ -839,11 +839,11 @@ test('a Folder move derives its anchor from the raw Host order, not from a visua
   await f.h.publish([])
   const { owner } = f.h
   assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-b'), 'up'),
-    { beforeWorkspaceId: 'ws-a', hostPosition: 2, hostCount: 3 }, 'up lands before the predecessor')
+    { beforeWorkspaceId: 'ws-a', crossesWorkspaceId: 'ws-a', hostPosition: 2, hostCount: 3 }, 'up lands before (and crosses) the predecessor')
   assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-b'), 'down'),
-    { beforeWorkspaceId: undefined, hostPosition: 2, hostCount: 3 }, 'down from the middle lands after its successor; at the end the anchor is omitted (append)')
+    { beforeWorkspaceId: undefined, crossesWorkspaceId: 'ws-c', hostPosition: 2, hostCount: 3 }, 'down from the middle crosses its successor; at the end the anchor is omitted (append)')
   assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-a'), 'down'),
-    { beforeWorkspaceId: 'ws-c', hostPosition: 1, hostCount: 3 }, 'down inserts before the Folder AFTER the successor, never before the successor itself')
+    { beforeWorkspaceId: 'ws-c', crossesWorkspaceId: 'ws-b', hostPosition: 1, hostCount: 3 }, 'down crosses the successor and inserts before the Folder AFTER it, never before the successor itself')
   assert.equal(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-a'), 'up'), undefined, 'the first Folder has no legal up anchor')
   assert.equal(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-c'), 'down'), undefined, 'the last Folder has no legal down anchor')
 
@@ -923,7 +923,7 @@ test('a Folder move whose target disappears or whose proof is lost while waiting
   assert.equal(settled, false)
 })
 
-test('an unrelated root revision change never stales a Folder gesture; a missing Folder or a changed Move neighbour relation does', async () => {
+test('an unrelated root revision change never stales a Folder gesture; a missing Folder or a changed painted Move relation does', async () => {
   const f = folderHarness()
   await f.h.publish([])
   const painted = f.h.revision()
@@ -945,21 +945,40 @@ test('an unrelated root revision change never stales a Folder gesture; a missing
   // was A, an external reorder put C in front of B.
   await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-a', 'ws-c', 'ws-b'] })
   const staleAnchor = await f.h.owner.moveWorkspace(
-    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-a' } }, 'up')
+    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-a', crossesWorkspaceId: 'ws-a' } }, 'up')
   assert.deepEqual(staleAnchor, { kind: 'stale' }, 'the real neighbour (ws-c) is no longer the committed anchor (ws-a)')
   assert.equal(f.moves.length, 1, 'nothing was dispatched for the changed relation')
   // With the CURRENT neighbour committed, the same move is legitimate.
   const legit = await f.h.owner.moveWorkspace(
-    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-c' } }, 'up')
+    { workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-c', crossesWorkspaceId: 'ws-c' } }, 'up')
   assert.equal(legit.kind, 'moved')
   assert.deepEqual(f.moves.at(-1), { workspaceId: 'ws-b', beforeWorkspaceId: 'ws-c' })
+  // [A,B,C,D]: B's painted "down" crosses C and anchors before D. An external
+  // insert [A,B,X,D] keeps before=D but the crossed neighbour is now X: the
+  // painted decision is no longer the real relation, so the move is refused
+  // even though the insertBefore anchor alone still matches.
+  await f.h.pushFrame({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+    ...FOLDERS, { workspaceId: 'ws-d', path: '/d', title: 'D', sessionIds: [] },
+  ] })
+  const paintedDown = f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: f.h.revision() }, 'down')!
+  assert.deepEqual({ before: paintedDown.beforeWorkspaceId, crosses: paintedDown.crossesWorkspaceId }, { before: 'ws-d', crosses: 'ws-c' })
+  await f.h.pushFrame({ type: 'upsert', workspace: { workspaceId: 'ws-x', path: '/x', title: 'X', sessionIds: [] } })
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-a', 'ws-b', 'ws-x', 'ws-d', 'ws-c'] })
+  const movedX = await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: 'ws-d', crossesWorkspaceId: 'ws-c' } }, 'down')
+  assert.deepEqual(movedX, { kind: 'stale' }, 'the same anchor with a different crossed neighbour is a different decision')
+  assert.equal(f.moves.length, 2, 'nothing was dispatched for the changed relation')
+  // The newly painted decision (crossing X) is legitimate.
+  const fresh = f.h.owner.workspaceMoveAnchor({ workspaceId: 'ws-b', viewRevision: f.h.revision() }, 'down')!
+  const legitX = await f.h.owner.moveWorkspace({ workspaceId: 'ws-b', viewRevision: f.h.revision(), expectedAnchor: { beforeWorkspaceId: fresh.beforeWorkspaceId, crossesWorkspaceId: fresh.crossesWorkspaceId } }, 'down')
+  assert.equal(legitX.kind, 'moved')
+  assert.deepEqual(f.moves.at(-1), { workspaceId: 'ws-b', beforeWorkspaceId: 'ws-d' })
 
   // A really missing Folder or an unknown root proves nothing.
   assert.deepEqual(await f.h.owner.renameWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'x'), { kind: 'stale' })
   assert.deepEqual(await f.h.owner.removeWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }), { kind: 'stale' })
   assert.deepEqual(await f.h.owner.moveWorkspace({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }, 'up'), { kind: 'stale' })
   assert.equal(f.renames.length, 1, 'only the legitimate rename dispatched')
-  assert.equal(f.moves.length, 2, 'only the two legitimately anchored moves dispatched')
+  assert.equal(f.moves.length, 3, 'only the legitimately anchored moves dispatched')
 
   const unknown = folderHarness()
   assert.deepEqual(await unknown.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'x'), { kind: 'stale' },

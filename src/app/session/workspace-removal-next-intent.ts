@@ -57,7 +57,11 @@ export function bindWorkspaceRemovalToNextIntent(
   const offIntent = nextIntent.subscribe(rememberProvenSelection)
   const offObservation = observation.subscribe((frame) => {
     if (frame?.type === 'remove') {
-      provenSelection = undefined
+      // A real remove reaches the ONE next-intent owner (exact id, idempotent).
+      // It retires the witness ONLY when it names the witnessed selection: an
+      // unrelated remove must not throw away the proof that B is still listed,
+      // which a later loss + complete baseline still needs.
+      if (provenSelection?.workspaceId === frame.workspaceId) provenSelection = undefined
       nextIntent.revokeRemovedWorkspace(frame.workspaceId)
       return
     }

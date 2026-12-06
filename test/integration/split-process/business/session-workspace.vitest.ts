@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
@@ -1489,19 +1489,39 @@ test('manages registered workspaces without stopping or deleting their sessions'
     await openFolderActions(clientA, 'ws-survivor renamed', 'A move survivor')
     await waitFramePredicate(clientA, frame => frame.includes('Host order: 1 / 3') && frame.includes('Move down [D]') && !frame.includes('Move up [U]'),
       'A states the raw first position with only Move down', 30_000)
-    await clientA.press('d')
-    await waitFrame(clientA, 'Workspace moved', 'A move ACK', 60_000)
-    await waitFramePredicate(clientA, frame => frame.includes('Workspace Actions') && frame.includes('Host order:'),
-      'A keeps the Folder menu after the move', 60_000)
+    // Move down TWICE so the surviving pair's relative order REALLY differs
+    // from the pre-move one: [survivor, ws-b, ws-a] -> [ws-b, ws-a, survivor].
+    // After ws-b's removal the durable order is [ws-a, survivor], which a
+    // dropped move could never produce.
+    for (const step of ['first', 'second']) {
+      await clientA.press('d')
+      await waitFrame(clientA, 'Workspace moved', `A move ACK (${step})`, 60_000)
+      await waitFramePredicate(clientA, frame => frame.includes('Workspace Actions') && frame.includes('Host order:'),
+        `A keeps the Folder menu after the ${step} move`, 60_000)
+      if (step === 'first') {
+        await waitFramePredicate(clientA, frame => frame.includes('Host order: 2 / 3') && frame.includes('Move down [D]'),
+          'A states the second position after the first move', 30_000)
+      }
+    }
+    await waitFramePredicate(clientA, frame => frame.includes('Host order: 3 / 3') && !frame.includes('Move down [D]'),
+      'A states the last position with no further Move down', 30_000)
+    // The real Host order read back from the official registry file, not the
+    // Current/Next promotion: [ws-b, ws-a, survivor].
+    const registry = JSON.parse(readFileSync(join(scene.installation.dshHome, 'storages', 'workspace.json'), 'utf8')) as {
+      global: { workspaceIds: string[] }
+      tables: { workspaces: Record<string, { path: string }> }
+    }
+    const hostOrderPaths = registry.global.workspaceIds.map(id => basename(registry.tables.workspaces[id]!.path))
+    expect(hostOrderPaths.slice(0, 3), 'the two moves reached the official registry order').toEqual(['ws-b', 'ws-a', 'ws-survivor'])
     await backToBrowse(clientA, 'A leaves the moved Folder menu')
     await waitFramePredicate(clientA, frame => {
       const lines = frame.split('\n')
       // The Folder's OWN tree row carries the disclosure glyph; the Add-directory
       // row may echo the next-create path tail without being the Folder.
       const survivorAt = lines.findIndex(line => line.includes('▸ ws-survivor renamed') || line.includes('▾ ws-survivor renamed'))
-      const bAt = lines.findIndex(line => line.includes('▸ ws-b') || line.includes('▾ ws-b'))
-      return bAt >= 0 && survivorAt > bAt
-    }, 'A repaints the surviving Folder one step later', 60_000)
+      const aAt = lines.findIndex(line => line.includes('▸ ws-a') || line.includes('▾ ws-a'))
+      return aAt >= 0 && survivorAt > aAt
+    }, 'A repaints the surviving Folder behind ws-a after the second move', 60_000)
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'rename/move switched A').toBe(sessionA)
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'rename/move switched B').toBe(sessionB)
 
@@ -1570,11 +1590,11 @@ test('manages registered workspaces without stopping or deleting their sessions'
     const aAt = linesC.findIndex(line => line.includes('▸ ws-a') || line.includes('▾ ws-a'))
     expect(survivorAt, 'the surviving registration is listed').toBeGreaterThanOrEqual(0)
     expect(aAt, 'the A registration is listed').toBeGreaterThanOrEqual(0)
-    // Registrations land first-in on create: [survivor, ws-b, ws-a] before the
-    // move; Move down anchored the survivor before ws-a, so after ws-b's
-    // removal the durable order is [survivor, ws-a] with C's own fresh
-    // registration in front (the Current Folder also paints first).
-    expect(survivorAt, 'the moved surviving registration precedes the A registration after the restart').toBeLessThan(aAt)
+    // Two Move-downs put the survivor BEHIND ws-a in the official order; after
+    // ws-b's removal the durable order is [ws-a, survivor] with C's own fresh
+    // registration in front (the Current Folder also paints first). A dropped
+    // move would have left the survivor in front, so this is distinguishable.
+    expect(survivorAt, 'the moved surviving registration follows the A registration after the restart').toBeGreaterThan(aAt)
     expect(existsSync(sentinel), 'the sentinel survived the restart').toBe(true)
     // Expand Unassigned and actually OPEN B's Session through the guarded
     // Resume route: the real row is still openable after its Folder was removed.

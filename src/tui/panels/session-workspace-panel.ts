@@ -232,7 +232,7 @@ export interface SessionWorkspacePanelHost {
   readonly workspaceMoveAnchor?: (
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
     direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
-  ) => { readonly beforeWorkspaceId: string | undefined; readonly hostPosition: number; readonly hostCount: number } | undefined
+  ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
 }
 
 export interface SessionWorkspacePanelOptions {
@@ -926,6 +926,10 @@ export class SessionWorkspacePanel implements Component {
   private folderActionsPage: FolderActionsPage | undefined
   private folderConfirmPage: FolderConfirmPage | undefined
   private lastPaintedFolderActionItems: readonly FolderActionItem[] = []
+  /** The Move decision each painted row carried when the frame was drawn (the
+   *  crossed Folder + the official anchor): a gesture commits THE PAINTED
+   *  decision, and the shared dispatch cut re-proves it. */
+  private paintedFolderMoves: Partial<Record<'move-up' | 'move-down', { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string }>> = {}
   private lastPaintedFolderConfirmRemove = false
   /** SB-3: the ONE Archived-sessions view page. */
   private viewPage: SessionViewPage | undefined
@@ -1218,10 +1222,7 @@ export class SessionWorkspacePanel implements Component {
     reader?.controller.abort()
     this.pressed = undefined
     this.closeDirectoryChooser(false)
-    // A follow-only Move wait belongs to this page: retiring the page ends
-    // the wait (the dispatched official write stays as ACKed).
-    this.folderActionsPage?.abandonFollow?.()
-    this.folderActionsPage = undefined
+    this.retireFolderActions()
   }
 
   // ── Pure view ────────────────────────────────────────────────────────────
@@ -1459,7 +1460,7 @@ export class SessionWorkspacePanel implements Component {
     const folderActions = this.folderActionsPage
     if (this.focus === 'actions' && folderActions !== undefined && folderActions.busy !== true
       && this.folderPageStale(folderActions)) {
-      this.folderActionsPage = undefined
+      this.retireFolderActions()
       this.folderConfirmPage = undefined
       this.focus = 'list'
     }
@@ -1467,7 +1468,7 @@ export class SessionWorkspacePanel implements Component {
     if (folderRename !== undefined && !this.renameSubmitting && this.folderPageStale(folderRename)) {
       this.renamePage = undefined
       this.renameSubmitting = false
-      this.folderActionsPage = undefined
+      this.retireFolderActions()
       this.focus = 'list'
       this.statusMessage = 'Rename unavailable — view changed'
     }
@@ -2221,6 +2222,13 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
+  /** Retire the open Folder Actions page. A pending follow-only Move wait
+   *  belongs to this page: leaving ends it without touching the ACKed write. */
+  private retireFolderActions(): void {
+    this.folderActionsPage?.abandonFollow?.()
+    this.folderActionsPage = undefined
+  }
+
   /** Leave the editor. `keepActions` returns to the Actions page; otherwise
    *  the whole page stack returns to the captured list/result seat. */
   /** Leave the shared editor. A Session page returns to its Actions page or
@@ -2683,7 +2691,8 @@ export class SessionWorkspacePanel implements Component {
     if (!this.folderMoveOffered(page, direction)) return
     // The anchor the user is committing against; the shared owner refuses the
     // move if an external reorder already changed this neighbour relation.
-    const expectedAnchor = this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), direction)
+    const expectedAnchor = this.paintedFolderMoves[direction === 'up' ? 'move-up' : 'move-down']
+    if (expectedAnchor === undefined) return
     page.busy = true
     page.pending = direction === 'up' ? 'move-up' : 'move-down'
     this.host.requestRender()
@@ -2697,7 +2706,7 @@ export class SessionWorkspacePanel implements Component {
     }
     let pending: Promise<WorkspaceActionOutcome>
     try {
-      pending = run({ ...this.folderTargetOf(page), expectedAnchor: { beforeWorkspaceId: expectedAnchor?.beforeWorkspaceId } }, direction, this.folderLiveAdmission(page))
+      pending = run({ ...this.folderTargetOf(page), expectedAnchor }, direction, this.folderLiveAdmission(page))
     } catch (error) {
       this.failFolderPage(safeErrorMessage(error))
       return
@@ -2711,7 +2720,12 @@ export class SessionWorkspacePanel implements Component {
    *  observation to present the order — Back/Close stays legal meanwhile and
    *  a second Move is refused until the wait ends. */
   private settleFolderMove(page: FolderActionsPage, outcome: WorkspaceActionOutcome): void {
-    if (this.disposed) return
+    if (this.disposed) {
+      // The write settled AFTER the panel was disposed: its follow observer
+      // must not outlive the surface (the official write keeps its result).
+      if (outcome.kind === 'moved') outcome.abandon?.()
+      return
+    }
     if (this.folderActionsPage !== page) {
       if (outcome.kind === 'moved') outcome.abandon?.()
       this.statusMessage = this.folderOutcomeStatus(outcome, 'Move')
@@ -2797,8 +2811,7 @@ export class SessionWorkspacePanel implements Component {
   /** Leaving the Folder pages ends a follow-only wait (the official write
    *  stays as ACKed); a busy mutation is never closed through this path. */
   private closeFolderActions(): void {
-    this.folderActionsPage?.abandonFollow?.()
-    this.folderActionsPage = undefined
+    this.retireFolderActions()
     this.renamePage = undefined
     this.folderConfirmPage = undefined
     if (this.focus === 'actions' || this.focus === 'rename' || this.focus === 'confirm') this.focus = 'list'
@@ -2825,7 +2838,7 @@ export class SessionWorkspacePanel implements Component {
     if (keepActions && this.folderActionsPage !== undefined) {
       this.focus = 'actions'
     } else {
-      this.folderActionsPage = undefined
+      this.retireFolderActions()
       this.folderConfirmPage = undefined
       this.focus = 'list'
     }
@@ -2944,7 +2957,7 @@ export class SessionWorkspacePanel implements Component {
     if (!this.lastPaintedFolderConfirmRemove) return
     if (!this.folderPageCurrent(page) || !this.actionTargetAdmittedFolder(page.workspaceId)) {
       this.folderConfirmPage = undefined
-      this.folderActionsPage = undefined
+      this.retireFolderActions()
       this.focus = 'list'
       this.statusMessage = 'Remove unavailable — view changed'
       this.host.requestRender()
@@ -2971,7 +2984,7 @@ export class SessionWorkspacePanel implements Component {
       }
       page.busy = false
       this.folderConfirmPage = undefined
-      this.folderActionsPage = undefined
+      this.retireFolderActions()
       this.focus = 'list'
       this.statusMessage = this.folderOutcomeStatus(outcome, 'Remove')
       this.host.requestRender()
@@ -2984,7 +2997,7 @@ export class SessionWorkspacePanel implements Component {
     if (page === undefined) return
     page.busy = false
     this.folderConfirmPage = undefined
-    this.folderActionsPage = undefined
+    this.retireFolderActions()
     this.focus = 'list'
     this.statusMessage = sanitizedPhysicalLine(message)
     this.host.requestRender()
@@ -5483,13 +5496,19 @@ export class SessionWorkspacePanel implements Component {
     if (order !== undefined && lines.length < budget) lines.push(fit(color.textMuted(order), width))
     const items = this.folderActionItems(page)
     const painted: FolderActionItem[] = []
+    const paintedMoves: typeof this.paintedFolderMoves = {}
     for (const [index, item] of items.entries()) {
       if (lines.length >= budget) break
       lines.push(this.pageRowLine(this.folderActionItemLabel(page, item), index === page.index, width))
       regions.push({ kind: 'page-row', id: `folder:${item}`, xStart: 0, xEnd: Math.max(0, width - 1), line: lines.length - 1 })
       painted.push(item)
+      if (item === 'move-up' || item === 'move-down') {
+        const anchor = this.host.workspaceMoveAnchor?.(this.folderTargetOf(page), item === 'move-up' ? 'up' : 'down')
+        if (anchor !== undefined) paintedMoves[item] = { beforeWorkspaceId: anchor.beforeWorkspaceId, crossesWorkspaceId: anchor.crossesWorkspaceId }
+      }
     }
     this.lastPaintedFolderActionItems = painted
+    this.paintedFolderMoves = paintedMoves
     if (this.statusMessage !== undefined && lines.length < budget) {
       lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
     }

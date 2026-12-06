@@ -395,7 +395,7 @@ export interface SessionBrowserPanelRequest {
   readonly workspaceMoveAnchor?: (
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
-  ) => { readonly beforeWorkspaceId: string | undefined; readonly hostPosition: number; readonly hostCount: number } | undefined
+  ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
   /** SB-3: the ONE Client-local archive-filter write. Absent = this composition
    *  has no filter owner, so F4/the View page is not painted. */
   readonly onSetArchiveFilter?: (filter: SessionBrowserArchiveFilter) => void
