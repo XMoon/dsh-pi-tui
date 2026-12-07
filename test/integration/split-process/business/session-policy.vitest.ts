@@ -145,6 +145,18 @@ async function openApprovalDetail(client: SplitProcessClient, label: string): Pr
     if (opened) break
   }
   await waitForFrame(client, frame => frame.includes('Settings · Categories'), `${label} Settings root`)
+  // The root title can paint one frame before the category rail owns its
+  // selected row. Prove the rail's positive selection before a Down can be
+  // routed to the right pane.
+  await waitForFrame(client, frame => frame.includes('Settings · Categories') && /^\s*> /mu.test(frame),
+    `${label} Settings category rail`)
+  // The Settings root may open on the last used category (Extensions is below
+  // Agent). Normalize the visible category selection to the first entry before
+  // walking Down; Down alone cannot reach an entry above the current one.
+  // Home is a no-op when the rail is already at About (its first entry); it
+  // moves an Extensions/last-used selection back above Agent. The following
+  // Down loop then owns the visible selected-row witness.
+  await client.press('Home')
   await selectDownUntil(client, frame => /^\s*> Agent\b/mu.test(frame), `${label} Agent category`)
   await client.press('Enter')
   await waitForFrame(client, frame => frame.includes('Approval policy (this session)'), `${label} approval row`)

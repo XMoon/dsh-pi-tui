@@ -51,11 +51,14 @@ async function submitAuthoredPrompt(
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
   // The fresh sessionless Client's screen being mounted is not composer
-  // readiness. Prove the ordinary empty editor seat first, then send ONE
-  // submit input with the complete caller-known prompt; the exact durable
-  // occurrence below proves the full target text.
+  // readiness. Prove the ordinary empty editor seat first, type the complete
+  // caller-known prompt through the real keyboard path, prove the painted
+  // target prefix, then send ONE Enter. The exact durable occurrence below
+  // proves the full target text even when the composer ellipsizes its paint.
   await waitForEmptyComposer(client, `${label}: editor seat ready`)
-  await client.submit(prompt)
+  await client.type(prompt)
+  await waitForComposerPrefix(client, prompt.slice(0, 8), `${label}: authored prompt in the composer`)
+  await client.press('Enter')
   await scene.waitForSessionEvent(sessionId, cut,
     event => event.type === 'user/message' && Array.isArray(event.data?.content)
       && event.data.content.some((part: Record<string, any>) => part?.text === prompt),

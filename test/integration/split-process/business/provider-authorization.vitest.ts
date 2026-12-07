@@ -17,7 +17,6 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
-  observeComposer,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -144,15 +143,22 @@ async function openProvider(client: SplitProcessClient, key: string, label: stri
   await waitForFrame(client, frame => frame.includes('Sign in (provider)'), `${label} provider detail for ${key}`)
 }
 
+function commandDraft(frame: string): string | undefined {
+  const lines = frame.split('\n')
+  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯'))
+  if (marker < 0) return undefined
+  const at = lines[marker]!.indexOf('❯')
+  return lines[marker]!.slice(at + '❯'.length).trim()
+}
+
 async function submitLine(client: SplitProcessClient, command: string, label: string): Promise<void> {
   await leaveWorkspace(client, `${label} command seat`)
-  // The command is the caller-known target; no blind Ctrl+U. The exact target
-  // draft must be visible before the one Enter.
+  // The command is the caller-known target; no blind Ctrl+U. The command row
+  // itself must carry the exact target before the one Enter; an active
+  // completion list is a separate product owner and must not make the row
+  // unreadable.
   await client.type(command)
-  await waitForFrame(client, frame => {
-    const observation = observeComposer(frame)
-    return observation.kind === 'draft' && observation.text === command
-  }, `${label} command draft`, 10_000)
+  await waitForFrame(client, frame => commandDraft(frame) === command, `${label} command draft`, 10_000)
   await client.press('Enter')
 }
 
