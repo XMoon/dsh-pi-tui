@@ -65,13 +65,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Allocate private root
         run: |
           test "$(id -u)" != 0
           root="$(mktemp -d "$HOME/.b6-g-s.XXXXXXXX")"
           root="$(cd "$root" && pwd -P)"
-          mkdir -p "$root"/{inputs,scenes,cache,reports,tools,worktrees}
+          mkdir -m 700 "$root"/{inputs,scenes,cache,reports,tools,worktrees}
           echo "ROOT=$root" >> "$GITHUB_ENV"
           git rev-parse HEAD
           git diff --stat 2e9729685b5ea6c2a7def87198a3f6dd475d4ca5 HEAD
