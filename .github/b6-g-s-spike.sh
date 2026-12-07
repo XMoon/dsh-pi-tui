@@ -240,6 +240,78 @@ case "$ROW" in
     export SPLIT_VITEST_UPGRADE_POLICY=compatibility
     run_lane U-target-invalid split-upgrade "$U/client-reload.vitest.ts" --testNamePattern '^the destructive target-invalid refusal keeps the live old Host, Session and held Turn$'
     ;;
+  chooser-fix)
+    run_lane chooser-fix split-process-business "$B/workspace-directory-chooser.vitest.ts"
+    ;;
+  pin-fix)
+    run_lane pin-fix split-process-business "$B/session-workspace.vitest.ts" --testNamePattern '^pins a sibling through the real Actions page, reads it back across Clients and a Host restart, and archive removes it$'
+    ;;
+  unread-diagnostic)
+    # One-off observation of the anomalous synthetic draft, not a new test
+    # protocol or permission to accept an incorrect draft.
+    export GS_UNREAD_DIAGNOSTIC="$ROOT/reports/unread-cells.json"
+    supervisor=test/support/split-host-supervisor.mjs
+    workspace="$B/session-workspace.vitest.ts"
+    python3 - "$supervisor" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old = """  const text = await withProcessNativeOperation('client-text', handle.clientId, () => handle.terminal.text({ full: false }))
+  return { text }
+}"""
+new = """  const text = await withProcessNativeOperation('client-text', handle.clientId, async () => {
+    const text = await handle.terminal.text({ full: false })
+    const out = process.env.GS_UNREAD_DIAGNOSTIC
+    if (out && handle.label === 'completion-unread-b' && !existsSync(out)) {
+      const seed = 'B sibling seed-c1-nonblank-seed'
+      const rows = text.split('\\n')
+      const row = rows.findIndex(line => line.includes(seed + '……'))
+      if (row !== -1) {
+        const start = rows[row].indexOf(seed)
+        const cells = await handle.terminal.cells(start, row, seed.length + 4, 1)
+        const cursor = await handle.terminal.getCursor()
+        const after = await handle.terminal.text({ full: false })
+        writeFileSync(out, JSON.stringify({ row, start, cells, cursor, sameObservedRow: after.split('\\n')[row] === rows[row] }, null, 2), { mode: 0o600 })
+      }
+    }
+    return text
+  })
+  return { text }
+}"""
+assert s.count(old) == 1
+p.write_text(s.replace(old, new))
+PY
+    python3 - "$workspace" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old = """  const started = Date.now()
+  for (;;) {
+    const draft = composerDraft(await client.text())
+    if (matchesKnownDraft(draft, expected)) return"""
+new = """  const started = Date.now()
+  let cursorControl = false
+  for (;;) {
+    const draft = composerDraft(await client.text())
+    if (!cursorControl && client.label === 'completion-unread-b'
+      && expected === 'B sibling seed-c1-nonblank-seed' && draft === expected + '……') {
+      cursorControl = true
+      console.info('UNREAD_DIAGNOSTIC: observed two suffix glyphs; move cursor once, do not edit draft')
+      await client.press('Left')
+      continue
+    }
+    if (matchesKnownDraft(draft, expected)) {
+      if (cursorControl) console.info('UNREAD_DIAGNOSTIC: exact draft after cursor-only movement')
+      return
+    }"""
+assert s.count(old) == 1
+p.write_text(s.replace(old, new))
+PY
+    run_lane unread-diagnostic split-process-business "$B/session-workspace.vitest.ts" --testNamePattern '^shows a real non-current completion unread and clears it after committed navigation$'
+    git restore -- "$supervisor" "$workspace"
+    ;;
   DB)
     run_lane DB-seat-acp split-process-business "$B/host-seat.vitest.ts" "$B/acp-listener-lifecycle.vitest.ts" "$B/acp-profile-isolation.vitest.ts"
     run_lane DB-auth split-process-business "$B/transport-authentication.vitest.ts" --testNamePattern '^(refuses unsafe or forged Host discovery facts without killing or replacing the live owner|cancels an installed Client during an in-flight authentication without disturbing the Host or peer)$'

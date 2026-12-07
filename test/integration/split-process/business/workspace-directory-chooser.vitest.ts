@@ -171,7 +171,8 @@ test('browses Host directory levels without registration and registers only on e
     await client.type('directory-probe')
     const filteredTop = await waitForFrame(
       client,
-      frame => frame.includes('> directory-probe/'),
+      frame => frame.split('\n').some(row => row.trimEnd() === `Host directory: ${probeDir}`)
+        && frame.includes('> directory-probe/'),
       'chooser filtered Host marker candidate',
     )
     expect(filteredTop).not.toContain('.hidden-child')
@@ -184,7 +185,8 @@ test('browses Host directory levels without registration and registers only on e
       'chooser next-level Host candidates',
     )
     await client.type('child')
-    await waitForFrame(client, frame => frame.includes('> child/'), 'chooser filtered child candidate')
+    await waitForFrame(client, frame => frame.split('\n').some(row => row.trimEnd() === `Host directory: ${canonicalChildDir}`)
+      && frame.includes('> child/'), 'chooser filtered child candidate')
     await client.press('Tab')
     const acceptedChild = await waitForFrame(
       client,
