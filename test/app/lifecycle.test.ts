@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint } from '../../src/app/bootstrap/exit.ts'
 import { createExitIntentCoordinator, type ExitIntentCoordinator, type StopCurrentWorkOutcome } from '../../src/app/bootstrap/exit-intent.ts'
-import { createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
+import { createFatalLifecycle, createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
 import { createExitIntentFacts } from '../../src/app/bootstrap/exit-facts.ts'
 import type { ExitChoiceModel, SurfaceExitChoiceSeam } from '../../src/app/surface/exit-choice.ts'
 import type { LiveSessionScope, SessionScope } from '../../src/app/session/scope.ts'
@@ -2201,14 +2201,16 @@ function teardownSurface(options: { readonly rendererReleaseFails?: boolean } = 
   }, { get: (target, key) => Reflect.get(target, key) ?? noop }) as never
 }
 
-function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean } = {}) {
+function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean; readonly batchFailure?: boolean } = {}) {
   let cleaned = false
   return createSurfaceLifecycle({
     diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
     isCleanedUp: () => cleaned,
     markCleanedUp: () => { cleaned = true },
     surface: teardownSurface(options),
-    abortLifecycle: () => {},
+    abortLifecycle: () => {
+      if (options.batchFailure === true) throw new Error('an independent synchronous cleanup failed')
+    },
     disposeExitIntent: () => {},
     disposeViewer: () => {},
     clearDraftImages: () => {},
@@ -2223,6 +2225,8 @@ function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean } =
     disposeRemoteProgressGeneration: () => {},
     retireOwnedSession: async () => ({}) as never,
     disposeSelectedTransport: async () => {},
+    releaseDiagnosticScope: () => {},
+    abandonDiagnosticScope: () => {},
     registerDisposal: () => {},
     whenRendererAcquired: () => Promise.resolve(),
   })
@@ -2242,6 +2246,44 @@ test('the lifecycle reports the TTY-release half separately from the batch', asy
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(lifecycle.surfaceReleased(), 'failed', 'a rejected release is NOT a granted terminal')
   }
+  {
+    // A sibling batch failure is NOT a terminal verdict: the renderer really
+    // released, so the exit/fatal path must still be allowed to write the
+    // human line and run the confirmed Host stop.
+    const lifecycle = releaseLifecycle({ batchFailure: true })
+    await Promise.resolve(lifecycle.disposeSurface()).catch(() => undefined)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(lifecycle.surfaceReleased(), 'released',
+      'an independent synchronous cleanup failure does not fabricate an unreleased terminal')
+  }
+})
+
+test('the fatal catch settles only the pre-transfer diagnostics lease', async () => {
+  const run = async (owns: boolean) => {
+    let releases = 0
+    let exits = 0
+    const lifecycle = createFatalLifecycle({
+      diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
+      clearStartupStatus: () => {},
+      logFatal: () => {},
+      writeOutput: () => {},
+      abortLifecycle: () => {},
+      surfaceCleanup: () => () => {},
+      retireOwnedSession: () => undefined,
+      disposeSelectedTransport: () => undefined,
+      terminalFatal: false,
+      ownsDiagnosticScope: () => owns,
+      releaseDiagnosticScope: () => { releases += 1 },
+      exit: () => { exits += 1 },
+    })
+    await lifecycle.handleStartupFailure(new Error('fatal diagnostics lease probe'))
+    return { releases, exits }
+  }
+
+  assert.deepEqual(await run(true), { releases: 1, exits: 1 },
+    'a pre-registration fatal still owns and settles the lease exactly once')
+  assert.deepEqual(await run(false), { releases: 0, exits: 1 },
+    'after transfer the registered runner disposer alone owns the lease; the fatal catch must not spend it early')
 })
 
 test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints (RFL-017)', async () => {

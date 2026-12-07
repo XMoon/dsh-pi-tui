@@ -409,7 +409,7 @@ function assertNoClientFailureRecords(client: SplitProcessClient, label: string)
 }
 
 function requireClientLog(scene: SplitProcessScene, client: SplitProcessClient, label: string): string {
-  const path = join(scene.installation.dshHome, 'logs', `pi-tui-${String(client.ready.businessPid)}.log`)
+  const path = join(scene.installation.dshHome, 'logs', 'pi-tui-runtime', 'client', `runtime-${String(client.ready.businessPid)}.log`)
   expect(existsSync(path), `${label}: the private Client diagnostics log is missing`).toBe(true)
   return readFileSync(path, 'utf8')
 }

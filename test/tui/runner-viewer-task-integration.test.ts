@@ -1483,7 +1483,7 @@ test('task catalog invalidation burst coalesces recursive descendant reads', asy
   // (never on stderr by default). Assert on the TRAILING line specifically:
   // the first read's line already carried the old count, so a whole-log
   // `includes()` would pass without locking the trailing read at all.
-  const profileLines = readFileSync(join(home, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
+  const profileLines = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
     .split('\n')
     .filter(line => line.includes('task catalog refresh profile'))
   const initialLine = profileLines.find(line => line.includes('trailing=false'))
@@ -1612,7 +1612,7 @@ test('session switch does not let an old coalesced refresh block the new session
     'a superseded generation must not schedule a trailing read while the new session is in flight')
   // The superseded traversal is still PROFILED, but only with its own
   // start-time facts: it must never report the new session's catalog state.
-  const supersededLine = readFileSync(join(home, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
+  const supersededLine = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
     .split('\n')
     .find(line => line.includes('task catalog refresh profile') && line.includes('superseded=true'))
   assert.ok(supersededLine !== undefined,

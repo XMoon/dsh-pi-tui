@@ -41,7 +41,7 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 /** The composition responsibilities A5 must keep owning, with a distinctive site. */
 const COMPOSITION_INVENTORY: ReadonlyArray<readonly [string, string]> = [
   ['runner lifetime signal', 'new AbortController()'],
-  ['process diagnostics', 'diagFromEnv(process.env)'],
+  ['process diagnostics', 'diagFromEnv(process.env,'],
   ['pre-mount startup status', 'createStartupStatus('],
   ['Host core services', "ctx.get('agents')"],
   ['session ownership core', 'createSessionOwnershipCore({'],

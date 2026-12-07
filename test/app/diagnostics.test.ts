@@ -7,11 +7,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { createDiag, diagFromEnv, diagLevelFromEnv, formatDiagTime, type DiagSink } from '../../src/runtime/process/diagnostics.ts'
+import { createDiag, defaultDiagLogPath, diagFromEnv, diagLevelFromEnv, formatDiagTime, type DiagSink } from '../../src/runtime/process/diagnostics.ts'
 
 /** Absolute path of the module for the child-process fd-2 probes. */
 const DIAG_MODULE_PATH = fileURLToPath(new URL('../../src/runtime/process/diagnostics.ts', import.meta.url))
@@ -58,7 +58,7 @@ test('stderrLevel off suppresses nothing else; diagFromEnv resolves the file lev
   assert.equal(diagLevelFromEnv({ DSH_PI_TUI_LOG_LEVEL: 'debug' }), 'debug')
   assert.equal(diagLevelFromEnv({ DSH_PI_TUI_LOG_LEVEL: 'bogus' }), 'info')
   // diagFromEnv with log off must not throw and must not write a file.
-  const diag = diagFromEnv({ DSH_PI_TUI_LOG: 'off' })
+  const diag = diagFromEnv({ DSH_PI_TUI_LOG: 'off' }, 'direct')
   diag.info('no file sink', {})
   diag.dispose()
 })
@@ -165,4 +165,56 @@ test('dispose is idempotent and no line is written after it', (t) => {
   assert.doesNotThrow(() => diag.dispose())
   assert.doesNotThrow(() => diag.info('after dispose', {}))
   assert.equal(readFileSync(filePath, 'utf8'), written, 'the closed handle is never reopened')
+})
+
+test('the role default path is pure and explicit/off configuration keeps its semantics', () => {
+  const home = join(process.cwd(), 'isolated-home')
+  const pid = String(process.pid)
+  assert.equal(defaultDiagLogPath({ DSH_HOME: home }, 'direct'), join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${pid}.log`))
+  assert.equal(defaultDiagLogPath({ DSH_HOME: home }, 'client'), join(home, 'logs', 'pi-tui-runtime', 'client', `runtime-${pid}.log`))
+  assert.equal(defaultDiagLogPath({ DSH_HOME: home }, 'host'), join(home, 'logs', 'pi-tui-runtime', 'host', `runtime-${pid}.log`))
+  assert.equal(defaultDiagLogPath({ DSH_HOME: home, DSH_PI_TUI_LOG: '/tmp/exact.log' }, 'direct'), '/tmp/exact.log',
+    'an explicit path is used exactly, with no role suffix')
+  assert.equal(defaultDiagLogPath({ DSH_HOME: home, DSH_PI_TUI_LOG: 'off' }, 'direct'), undefined)
+  assert.equal(defaultDiagLogPath({ DSH_HOME: home, DSH_PI_TUI_LOG: '' }, 'direct'), undefined)
+})
+
+test('construction is lazy: a role channel creates the file only at its first qualifying record', (t) => {
+  const life = testLifecycle(t)
+  const home = life.tempDir('diag-lazy-role-')
+  const diag = diagFromEnv({ DSH_HOME: home }, 'direct')
+  const path = join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`)
+  assert.equal(existsSync(path), false, 'constructing the channel must not create the role file')
+  diag.debug('below the default info threshold')
+  assert.equal(existsSync(path), false, 'a filtered record must not create the file')
+  diag.info('first persisted record')
+  assert.equal(existsSync(path), true)
+  assert.equal(statSync(path).mode & 0o777, 0o600, 'the role-default file is owner-only')
+  assert.match(readFileSync(path, 'utf8'), / INFO first persisted record\n$/)
+  diag.dispose()
+})
+
+test('dispose before the first record never creates the file, and a disposed sink never reopens', (t) => {
+  const life = testLifecycle(t)
+  const home = life.tempDir('diag-dispose-before-open-')
+  const path = join(home, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`)
+  const diag = diagFromEnv({ DSH_HOME: home }, 'client')
+  diag.dispose()
+  diag.info('after dispose')
+  assert.equal(existsSync(path), false, 'a disposed never-opened sink must not create or reopen the file')
+})
+
+test('the role log appends records from more than one channel of the same role', (t) => {
+  const life = testLifecycle(t)
+  const home = life.tempDir('diag-append-role-')
+  const path = join(home, 'logs', 'pi-tui-runtime', 'host', `runtime-${process.pid}.log`)
+  const first = diagFromEnv({ DSH_HOME: home }, 'host')
+  const second = diagFromEnv({ DSH_HOME: home }, 'host')
+  first.warn('first instance')
+  second.warn('second instance')
+  first.dispose()
+  second.dispose()
+  const content = readFileSync(path, 'utf8')
+  assert.match(content, / WARN first instance\n/u)
+  assert.match(content, / WARN second instance\n/u)
 })

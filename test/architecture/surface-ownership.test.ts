@@ -60,7 +60,7 @@ function surfaceSources(): Array<{ rel: string; source: string }> {
 test('the runner owns no surface construction or mount', () => {
   // The mounted TuiApp, the status store and the opening journal are constructed
   // by the surface owner — never in the runner.
-  assert.doesNotMatch(indexSource, /\bstartProcessTui\(/u,
+  assert.doesNotMatch(indexSource, /\bcreateProcessTui\(/u,
     'the runner must not mount the process TUI directly (SurfaceRuntime.start owns the mount)')
   assert.doesNotMatch(indexSource, /new StatusStore\(/u,
     'the runner must not construct the status store (the surface owner owns the instance)')

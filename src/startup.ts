@@ -780,7 +780,12 @@ Examples:
 // TEMPORARY DSH UPSTREAM WORKAROUND (dsh-v0.2.2-rc.1).
 // The official llm-deepseek-account and llm-deepseek-api-key model-listing
 // providers send routine catalog diagnostics through console.error/console.warn,
-// which corrupts the interactive TUI. Route only these tagged messages to a file.
+// which corrupts the interactive TUI. The INTERACTIVE Direct runner no longer
+// installs this hook: its runtime diagnostic scope captures every
+// console.warn/error into the direct role log. This exact two-argument tag
+// special case therefore survives ONLY for a non-TTY fd 2 (a legitimate
+// redirect), where no interactive scope protects the terminal. Route only these
+// tagged messages to a file.
 // REMOVE this interception after the upstream DSH release routes model-listing
 // diagnostics through a non-terminal log sink; verify both providers first.
 // Source: packages/llm/llm-deepseek/src/host.ts:createModelListingCache.
@@ -902,6 +907,8 @@ function installModelListingLogInterceptor(): () => void {
           ? process.env.DSH_HOME
           : join(homedir(), '.dsh'),
         'logs',
+        'pi-tui-runtime',
+        'direct',
         `dsh-model-listing-${process.pid}.log`,
       ),
       fileDisabled: false,
@@ -989,7 +996,13 @@ export function apply(ctx: Context, config?: Config): void {
     // publishes the startup service. `--help` never reaches the action, so
     // the help path installs nothing. A Host-only process keeps its own
     // standalone log behavior — the TUI must not change it.
-    if (!isHostOnlyRole()) {
+    //
+    // An INTERACTIVE Direct run (fd 2 is a real TTY) deliberately installs no
+    // hook: the real runner's diagnostic scope captures both providers and
+    // every other console.warn/error into the direct role log from the moment
+    // the runner starts. The narrow tag special case remains for a legitimate
+    // non-TTY redirect, where the runtime scope cannot protect a terminal.
+    if (!isHostOnlyRole() && process.stderr.isTTY !== true) {
       ctx.effect(() => installModelListingLogInterceptor(), 'tui-startup model-listing log interception')
     }
     // Startup compatibility notice: an incompatible harness (see

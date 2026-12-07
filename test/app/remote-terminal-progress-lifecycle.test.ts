@@ -226,7 +226,7 @@ function mountSurfaceProbe(
   })
   surface.attachEventRouting(minimalRoutingSource(sessionId, viewedChildId))
   surface.setCompletionOwner(sessionId)
-  // The mount goes through the production entry (`startProcessTui`), which reads
+  // The mount goes through the production entry (`createProcessTui`), which reads
   // the HOST terminal identity: a suite started inside a Tern pane would
   // otherwise silently switch this fixture — which asserts the boolean OSC 9;4
   // contract — to the X059 stateful projection.

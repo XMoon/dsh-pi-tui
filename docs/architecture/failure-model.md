@@ -9,10 +9,54 @@ misreported as a cancellation when it was a real failure.
 ## Diagnostics sink (`src/runtime/process/diagnostics.ts`)
 
 `ctx.logger` is invisible in this process (no exporter), so the TUI's own
-diagnostics go to **stderr + `$DSH_HOME/logs/pi-tui-<pid>.log`** (env
-`DSH_PI_TUI_LOG` / `DSH_PI_TUI_LOG_LEVEL`, default `info`). Keep new
-lifecycle logging in diag, not just ctx.logger — a log line that only goes to
-ctx.logger is a log line that never exists here.
+diagnostics go to a ROLE-SCOPED log file and, while the process has no
+protected interactive terminal scope, to stderr:
+
+```text
+$DSH_HOME/logs/pi-tui-runtime/direct/runtime-<pid>.log
+$DSH_HOME/logs/pi-tui-runtime/client/runtime-<pid>.log
+$DSH_HOME/logs/pi-tui-runtime/host/runtime-<pid>.log
+```
+
+Direct and its in-process Host are `direct`; a Split surface Client process is
+`client`; an explicit Host-only debug sink is `host`. `DSH_PI_TUI_LOG` names
+one exact path (no role suffix); `off` or an empty value disables the ordinary
+file; `DSH_PI_TUI_LOG_LEVEL` keeps its debug/info/warn/error parsing and the
+`info` default. The file is LAZY: construction creates nothing, and the first
+record at or above the file level creates the directory and appends. The role
+default is owner-only `0600` (POSIX umask applies); an explicit path keeps its
+original open-permission semantics. A failed write terminates that sink and
+leaves one sink-loss record. Keep new lifecycle logging in diag, not just
+ctx.logger — a log line that only goes to ctx.logger is a log line that never
+exists here. Records that are persisted are never replayed.
+
+Every Direct runner and the Split surface Client own ONE process diagnostic
+scope (shared across ESM/HMR generations). While the real fd 2 is a TTY,
+`console.warn`/`console.error` — including third-party packages such as the
+official connection notice — are appended to the same role file instead of the
+renderer/editor-owned terminal. A record that cannot be persisted (log off,
+filtered, write failure, disposed sink) is retained in ONE bounded process-wide
+pending buffer (64 KiB total; ordinary/profile records capped at 48 KiB; 4 KiB
+per record, UTF-8 safe and marked on truncation) and written once, through the
+original descriptor, after the LAST real owner releases the terminal. The configured
+`DSH_PI_TUI_LOG_LEVEL` is resolved once when the scope is created and filters
+ordinary console/borrowed records; opt-in profile records are the explicit
+bypass and keep their original writer outside a protected scope. A real
+external editor child that inherited the terminal borrows the same scope for
+its lifetime, so a retired app generation cannot flush underneath it. An
+unproven terminal release fences every real terminal descriptor: when stdout
+and/or stderr is a TTY, the abandoned scope and its role writer stay alive
+until the process terminates and pending physical-terminal delivery/replay is
+discarded; a descriptor that is not a TTY keeps its original immediate output,
+and fd2 console interception remains conditional on fd2 being a TTY. The
+registered runner disposer is the sole owner of the runner's diagnostic lease;
+a fatal catch that still owns the pre-registration lease settles it, while a
+transferred lease is settled only by that disposer after the complete teardown.
+The Direct fatal line carries one explicit terminal report flag so the real
+failure is still visible after a successful file write. The Split Client entry
+keeps its single controlled human reporter. The narrow non-TTY model-listing
+tag special case in `src/startup.ts` remains only for a legitimate fd-2
+redirect; the interactive Direct path no longer installs it.
 
 The Daemon surface Client is a separate process and owns a SEPARATE fatal
 diagnostics contract (`src/app/remote-process/client-fatal-diagnostics.ts`).
@@ -29,8 +73,8 @@ shareable report: arbitrary secrets cannot be guaranteed redacted. It is never
 created on successful start. The terminal receives one controlled Client line
 and a locator or explicit disabled/unavailable diagnostic.
 A diagnostic IO failure is best effort: it never replaces the primary error,
-changes its exit code or adds a second stop. The generic `pi-tui-<pid>.log`
-sink above remains the Direct/TUI runtime log and is not this incident file.
+changes its exit code or adds a second stop. The role-scoped runtime log above
+is not this incident file, and neither is the Host daemon's own log.
 
 ## Detached tasks (`src/runtime/process/tasks.ts`)
 

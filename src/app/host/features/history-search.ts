@@ -505,7 +505,7 @@ class HistorySearchConflictError extends Error {
  */
 function loggerDiag(ctx: Context, debugSink: boolean): Diag {
   const logger = ctx.logger('pi-tui-history-search')
-  const sink = debugSink ? diagFromEnv(process.env) : undefined
+  const sink = debugSink ? diagFromEnv(process.env, 'host') : undefined
   const emit = (level: 'debug' | 'info' | 'warn' | 'error') => (message: string, fields?: Record<string, unknown>): void => {
     logger[level](message, fields ?? {})
     sink?.[level](message, fields)

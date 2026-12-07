@@ -252,7 +252,7 @@ function hostUserRows(fixture: ShutdownFixture, sessionId: string): string[] {
 }
 
 function diagLogOf(host: HostFixture): string {
-  return readFileSync(join(host.workRoot, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
+  return readFileSync(join(host.workRoot, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`), 'utf8')
 }
 
 /* ── L6-A ──────────────────────────────────────────────────────────────── */
@@ -469,6 +469,61 @@ test('a mounted startup fatal uses the same surface cleanup authority before ret
   // `disposeTransport` is latched/idempotent, so a later call is a no-op
   // effect; the observed CALL above is the fatal path's exactly-once
   // disposal.)
+  const stopsAfterFatal = observed.filter(entry => entry === 'surface-stop').length
+  await fixture.runnerFiberDispose()
+  assert.equal(observed.filter(entry => entry === 'surface-stop').length, stopsAfterFatal,
+    'a later fiber disposal does not re-run the surface cleanup')
+})
+
+/* ── L6-E ──────────────────────────────────────────────────────────────── */
+
+test('a real TuiApp.start() failure after terminal acquisition is cleaned up through the same app', async (t) => {
+  const life = testLifecycle(t)
+  const presetId = 'm3-6-pr3-shutdown-preset'
+  const { apps } = instrumentTuiApps(life)
+  const observed: string[] = []
+  const exitCodes: number[] = []
+
+  const host = await mountHost(life, presetId)
+  const mainId = 'm3-6-pr3-shutdown-e-partial-start'
+  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+
+  // Fail INSIDE the real TuiApp.start(), AFTER `tui.start()` claimed the
+  // process slot/raw mode. The previous single-helper mount returned only a
+  // successfully started app, so this window had no app for disposeSurface to
+  // clean up; the runner must now save the constructed app BEFORE start().
+  const failure = new Error('m3-6-pr3 partial start probe')
+  const proto = TuiApp.prototype as unknown as { refreshSchemeRegistrations: () => void }
+  t.mock.method(proto, 'refreshSchemeRegistrations', () => { throw failure })
+  const originalStop = TuiApp.prototype.stop
+  t.mock.method(TuiApp.prototype, 'stop', function (this: TuiApp) {
+    observed.push('surface-stop')
+    return originalStop.call(this)
+  })
+
+  let transport: TransportDisposalObserver | undefined
+  const fixture = await mountShutdownRunner(life, apps, {
+    host,
+    presetId,
+    resumeSessionId: mainId,
+    appExit: (code) => { exitCodes.push(code) },
+    beforeMount: (aggregate) => { transport = instrumentAggregate(aggregate, observed).transport },
+  })
+
+  await waitFor('the partial-start fatal exits once', () => exitCodes.length === 1, 20_000)
+  assert.deepEqual(exitCodes, [1], 'the partial TuiApp.start() failure is a startup fatal (exit 1)')
+  assert.ok(observed.includes('surface-stop'),
+    'the cleanup authority reached the SAME partially started app (raw mode/process slot restored)')
+  assert.equal(liveTuiCountForTest(), 0,
+    'the partial start cleanup released the process TUI slot instead of stranding it')
+  assert.ok(transport !== undefined, 'the transport observer was installed')
+  assert.ok(observed.indexOf('surface-stop') < observed.indexOf('retirement-settled'),
+    'observed order: the partial-start surface cleanup precedes the Session retirement')
+  assert.match(diagLogOf(host), /m3-6-pr3 partial start probe/,
+    'the original partial-start failure is the reported reason')
+
+  // A later fiber disposal is inert: the fatal path already ran the ONE
+  // surface cleanup authority.
   const stopsAfterFatal = observed.filter(entry => entry === 'surface-stop').length
   await fixture.runnerFiberDispose()
   assert.equal(observed.filter(entry => entry === 'surface-stop').length, stopsAfterFatal,

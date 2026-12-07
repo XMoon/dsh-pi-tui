@@ -89,7 +89,7 @@ import { color } from '../tui/theme/runtime.ts'
 import type { TuiApp } from '../tui-app.ts'
 import { PI_TUI_EXTENSIONS_SERVICE, type PiTuiExtensionService } from '../extensions.ts'
 import { type CommandRegistryLike, type TuiCommandRunner } from '../commands.ts'
-import { diagFromEnv, dshHome, type Diag } from '../runtime/process/diagnostics.ts'
+import { acquireDiagnosticScope, abandonDiagnosticScope, diagFromEnv, dshHome, routeTerminalOutput, type Diag, type DiagRole } from '../runtime/process/diagnostics.ts'
 import { runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
 import { FileHistorySearchSource } from '../client/history/search.ts'
@@ -343,10 +343,15 @@ export function applyRunnerWithRuntime(
   // Host domains through narrow ports, never ctx.* directly. Direct is the
   // only backend today; remote/wire adapters join in later milestones
   // behind the SAME port interfaces.
-  // Process diagnostics: stderr + a log file under $DSH_HOME/logs. The cordis
-  // logger has no exporter in this process, so it is NOT the troubleshooting
-  // channel — diag is (see runtime/process/diagnostics.ts).
-  const diag: Diag = diagFromEnv(process.env)
+  // Process diagnostics: role-scoped log file under
+  // `$DSH_HOME/logs/pi-tui-runtime/<role>/`, lazily opened on the first
+  // qualifying record, plus stderr while no protected terminal scope exists.
+  // The cordis logger has no exporter in this process, so it is NOT the
+  // troubleshooting channel — diag is (see runtime/process/diagnostics.ts).
+  // The role is the REAL composition path: Direct composes Host+TUI in this
+  // process; the internal Split Client runner is always the Client role.
+  const diagRole: DiagRole = override === undefined ? 'direct' : 'client'
+  const diag: Diag = diagFromEnv(process.env, diagRole)
   // The patch row carries a static config; the real session id comes from the
   // startup service (no `!!js` expression, so loader hot-reloads cannot race
   // the service's availability while evaluating the row).
@@ -430,7 +435,10 @@ export function applyRunnerWithRuntime(
   const stderrWarningWriter = guardedStreamWriter(process.stderr)
   const safeTerminalWarning = (message: string): void => {
     try {
-      stderrWarningWriter.write(message)
+      // Necessary human warning: a legitimately redirected fd 2 keeps the
+      // immediate writer; while a protected TTY exists it waits for the final
+      // proven terminal release instead of polluting the live surface.
+      routeTerminalOutput(2, message, text => { stderrWarningWriter.write(text) })
     } catch {
       // A throwing stderr write must not break the retirement.
     }
@@ -485,6 +493,14 @@ export function applyRunnerWithRuntime(
   let directClientExtensionReconcile: ((snapshot: import('../runtime/plugin-manager-port.ts').PluginManagerSnapshot) => void) | undefined
   /** The initial Direct activation task, awaited right before the first surface attach. */
   let directClientExtensionActivation: Promise<void> | undefined
+  /**
+   * The runner's ONE process-diagnostics lease (acquired synchronously before
+   * the startup root). Ownership TRANSFERS to the registered runner disposer
+   * only when `surfaceLifecycle.registerRunnerDisposal()` really ran; a startup
+   * root that never reached that point releases it in its own settlement.
+   */
+  let releaseRunnerScope: (() => void) | undefined
+  let runnerDisposalRegistered = false
 
   /**
    * The terminal-total fatal catch (TS2 §11): the orchestration is owned by
@@ -501,6 +517,9 @@ export function applyRunnerWithRuntime(
     surfaceCleanup: () => disposeSurfaceRef,
     retireOwnedSession: () => retireOwnedSessionRef,
     disposeSelectedTransport: () => disposeSelectedTransportRef,
+    terminalFatal: override === undefined,
+    ownsDiagnosticScope: () => !runnerDisposalRegistered,
+    releaseDiagnosticScope: () => { releaseRunnerScope?.() },
     exit,
   })
 
@@ -4377,6 +4396,8 @@ export function applyRunnerWithRuntime(
       disposeRemoteProgressGeneration: retireRemoteProgressGeneration,
       retireOwnedSession: sessionRuntime.retireOwnedSession,
       disposeSelectedTransport,
+      releaseDiagnosticScope: () => { releaseRunnerScope?.() },
+      abandonDiagnosticScope,
       registerDisposal: (dispose) => { ctx.effect(function* () { yield dispose }) },
     })
     // The terminal-total fatal catch reaches the SAME surface cleanup authority
@@ -4465,7 +4486,11 @@ export function applyRunnerWithRuntime(
       // restore, so the exit root asks the SAME teardown transaction the TTY
       // release settled on — never a second teardown owner.
       rendererReleased: surfaceLifecycle.surfaceReleased,
-      hint: (message) => process.stdout.write(`\n${message}\n`),
+      // The resume hint is a necessary human line on stdout: a redirected
+      // stdout keeps the original writer, while a protected TTY defers it to
+      // the final proven terminal release (never into a surface/editor that
+      // still owns the physical terminal).
+      hint: (message) => routeTerminalOutput(1, `\n${message}\n`, text => { process.stdout.write(text) }),
       resumeHint: () => {
         const sessionId = ownership.currentSessionId() ?? agentNow()?.session.id ?? ''
         // M6 UX PR1: leaving a daemon Client is NOT stopping the Host. Print
@@ -4654,6 +4679,10 @@ export function applyRunnerWithRuntime(
     // retireOwnedSession closes it last), and the retirement promise is
     // always returned.
     surfaceLifecycle.registerRunnerDisposal()
+    // Ownership TRANSFER: from this point the registered disposer owns the
+    // runner's diagnostics lease and releases it after the complete teardown.
+    // The startup settlement below must not release it a second time.
+    runnerDisposalRegistered = true
     // The Direct stream adapter keeps active prefixes for Agents that were not
     // being displayed yet; enterView replays this exact-agent baseline before
     // mounting the child surface.
@@ -6490,5 +6519,13 @@ export function applyRunnerWithRuntime(
     startupSettlement?.surfaceFailed(error)
     return fatalLifecycle.handleStartupFailure(error)
   }
-  void startRunner().catch(failStartup) // allowlist: startup lifecycle root — see AGENTS.md
+  // Claim the runner's ONE process-diagnostics lease BEFORE the async startup
+  // root can touch the terminal/status. The lease is released by the registered
+  // runner disposer after the proven teardown, by the fatal lifecycle after its
+  // cleanup, or here when the root returns before ever registering a disposer.
+  releaseRunnerScope = acquireDiagnosticScope(diagRole, process.env)
+  const startupRoot = startRunner().catch(failStartup).finally(() => {
+    if (!runnerDisposalRegistered) releaseRunnerScope?.()
+  })
+  void startupRoot // allowlist: startup lifecycle root — see AGENTS.md
 }

@@ -110,12 +110,12 @@ function dirname(path) {
   return index <= 0 ? '/' : path.slice(0, index)
 }
 
-/** All pi-tui diagnostic logs under the isolated $DSH_HOME/logs. */
+/** The isolated Direct role's runtime diagnostics logs (append instances). */
 function piTuiLogs(dshHome) {
-  const logsDir = join(dshHome, 'logs')
+  const logsDir = join(dshHome, 'logs', 'pi-tui-runtime', 'direct')
   if (!existsSync(logsDir)) return []
   return readdirSync(logsDir)
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
+    .filter(name => name.startsWith('runtime-') && name.endsWith('.log'))
     .map(name => ({ name, text: readFileSync(join(logsDir, name), 'utf8') }))
 }
 
