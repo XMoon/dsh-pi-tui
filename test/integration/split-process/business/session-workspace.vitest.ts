@@ -13,6 +13,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { submitLine } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 
@@ -49,11 +50,12 @@ async function submitAuthoredPrompt(
   label: string,
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
-  await client.type(prompt)
-  // Only a stable prefix survives the composer's ellipsis truncation; the exact
-  // committed text is proved by the durable occurrence below.
-  await waitForComposerPrefix(client, prompt.slice(0, 8), `${label}: authored prompt in the composer`)
-  await client.press('Enter')
+  // The fresh sessionless Client's screen being mounted is not composer
+  // readiness. Prove the ordinary empty editor seat first, then send ONE
+  // submit input with the complete caller-known prompt; the exact durable
+  // occurrence below proves the full target text.
+  await waitForEmptyComposer(client, `${label}: editor seat ready`)
+  await client.submit(prompt)
   await scene.waitForSessionEvent(sessionId, cut,
     event => event.type === 'user/message' && Array.isArray(event.data?.content)
       && event.data.content.some((part: Record<string, any>) => part?.text === prompt),
@@ -233,6 +235,19 @@ function durableEvents(scene: SplitProcessScene, sessionId: string): SessionEven
   return scene.sessionEvents(sessionId) ?? []
 }
 
+/** The Session transcript view for no-write assertions: an INDEPENDENT
+ *  provider/fallback auto-title may land at any time, but a USER-sourced title
+ *  is a real write and must stay visible to the equality. */
+function transcriptEvents(events: readonly SessionEvent[]): SessionEvent[] {
+  return events.filter(event => {
+    if (event.type !== 'session/title') return true
+    const kind = (event.data as { source?: { kind?: string } } | undefined)?.source?.kind
+    // Only the real independent auto-title kinds are metadata; user, unknown or
+    // missing source facts stay in the no-write equality.
+    return kind !== 'provider' && kind !== 'fallback'
+  })
+}
+
 async function hostIdentity(scene: SplitProcessScene, host: SplitProcessHostHandle): Promise<Record<string, any>> {
   return (await scene.hostStatus(host)).localHost as Record<string, any>
 }
@@ -250,10 +265,8 @@ async function expectHostIdentityKept(
   expect(after.hostKernelIdentity, `${label}: native Host birth`).toEqual(before.hostKernelIdentity)
 }
 
-async function exitClientNormally(client: SplitProcessClient, label: string): Promise<void> {
-  await client.press('Ctrl+U')
-  await waitForEmptyComposer(client, `${label}: draft cleared before exit`)
-  await client.exitGracefully()
+async function exitClientNormally(client: SplitProcessClient, label: string, from = ''): Promise<void> {
+  await client.exitGracefully(from)
   const exit = await client.close()
   expect(exit.code, `${label}: native exit code`).toBe(0)
   expect(exit.signal, `${label}: native exit signal`).toBeNull()
@@ -293,11 +306,9 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
 }
 
 async function openWorkspace(client: SplitProcessClient, label: string): Promise<void> {
-  // Alt+W is the Question/Approval seat chord, not an editor chord. The plan
-  // admits the real /sessions command for the initial workspace entry.
-  await client.press('Ctrl+U')
-  await waitForEmptyComposer(client, `${label}: command draft cleared`)
-  await client.submit('/sessions')
+  // The real /sessions input owns the exact draft evidence; a separate
+  // clear-before-command (and a blind Ctrl+U) would duplicate it.
+  await submitLine(client, '/sessions', `${label} /sessions`)
   await waitFrame(client, 'Sessions ·', `${label}: Session Workspace opened`, 30_000)
 }
 
@@ -499,8 +510,10 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     const readerGeneration = lastSurfaceStatus(clientA)?.generationId
     expect(readerGeneration, 'A had no current generation before the Reader').toBeTypeOf('number')
     const expectReadOnlyCut = async (phase: string): Promise<void> => {
-      expect(durableEvents(scene, sessionX), `${phase}: X durable log changed`).toEqual(readerXEvents)
-      expect(durableEvents(scene, sessionY), `${phase}: Y durable log changed`).toEqual(readerYEvents)
+      expect(transcriptEvents(durableEvents(scene, sessionX)), `${phase}: X durable log changed`)
+        .toEqual(transcriptEvents(readerXEvents))
+      expect(transcriptEvents(durableEvents(scene, sessionY)), `${phase}: Y durable log changed`)
+        .toEqual(transcriptEvents(readerYEvents))
       expect(new Set(await scene.sessionIds()), `${phase}: Session inventory changed`).toEqual(readerSessionInventory)
       expect(lastSurfaceStatus(clientA)?.generationId, `${phase}: Client generation changed`).toBe(readerGeneration)
       expect(lastSurfaceStatus(clientA)?.openSessionId, `${phase}: current Session changed`).toBe(sessionY)
@@ -604,7 +617,8 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
     await clientA.press('End')
     await clientA.type('!')
     await waitForComposerDraft(clientA, 'keep this draft!', 'the editor still accepted typed input')
-    await clientA.press('Ctrl+E', 'Ctrl+U')
+    const clearedDraft = await clientA.clearComposerDraft('keep this draft!')
+    expect(clearedDraft.ok, 'the caller-known draft did not clear').toBe(true)
     await waitForEmptyComposer(clientA, 'the draft was cleared in the editor, not submitted')
 
     // Liveness control: a fresh empty draft can still open the Workspace.
@@ -781,7 +795,19 @@ test('renames a non-current sibling through the real Actions page and reads the 
     // enters the same-layer Actions page. Copy, Archive, Pin and then Rename
     // is the accepted relative order; the selected target is still B's.
     await openWorkspace(clientA, 'A opens the Workspace to rename the sibling')
-    await focusSearchResult(clientA, sessionX, 'A selects the sibling to rename')
+    const siblingTitle = await focusSearchResult(clientA, sessionX, 'A selects the sibling to rename')
+    // The rename admission's exact-title authority is the selected Session's
+    // Inspector snapshot. Open the read-only Inspector and wait for BOTH its
+    // positive exact identity and its valid selected title fact, not merely the
+    // disappearance of a loading notice.
+    await clientA.press('F2')
+    await waitFrame(clientA, 'Session Inspector', 'the read-only Inspector opens', 30_000)
+    await waitFrame(clientA, shortSessionId(sessionX), 'the Inspector targets the selected sibling', 30_000)
+    await waitFrame(clientA, siblingTitle, 'the Inspector carries the exact title fact', 60_000)
+    await waitFrameGone(clientA, 'Loading statistics…', 'the Inspector exact details are ready', 60_000)
+    await waitFrameGone(clientA, 'Refreshing', 'the Inspector details are not refreshing', 60_000)
+    await clientA.press('Escape')
+    await waitFrameGone(clientA, 'Session Inspector', 'the Inspector closes back to the result', 30_000)
     await clientA.press('F3')
     await waitFrame(clientA, 'Session Actions', 'A rename Actions page', 30_000)
     await waitFrame(clientA, 'Rename session [R]', 'the Rename verb is painted', 30_000)
@@ -790,23 +816,38 @@ test('renames a non-current sibling through the real Actions page and reads the 
     await clientA.press('Down')
     await clientA.press('Enter')
     await waitFrame(clientA, 'Rename session', 'the same-lease Rename editor opens', 30_000)
-    await clientA.press('Ctrl+U')
+    // The editor holds the exact selected title this test already proved. Delete
+    // the caller-known title once; the editor row must change before the new
+    // title is typed. No blind Ctrl+U.
+    await clientA.press('End')
+    await clientA.press(...Array.from({ length: Array.from(siblingTitle).length }, () => 'Backspace'))
+    await waitFramePredicate(clientA, frame => {
+      const row = frame.split('\n').find(line => line.includes('Title:'))
+      return row !== undefined && !row.includes(siblingTitle)
+    }, 'the prefilled exact title is cleared', 30_000)
     await clientA.type('renamed sibling')
     await waitFrame(clientA, 'Title: renamed sibling', 'the raw selected title is edited in place', 30_000)
     await clientA.press('Enter')
     await waitFrame(clientA, 'Session renamed', 'the Host accepted the selected title', 60_000)
     await waitFrame(clientA, 'renamed sibling', 'the accepted authoritative title reaches A', 60_000)
+    // The Host can append an independent provider/fallback auto-title around
+    // the same turn. The selected rename is the exact USER-sourced title event,
+    // not merely the next session/title of any source.
+    const isUserTitleEvent = (event: SessionEvent): boolean => event.type === 'session/title'
+      && (event.data as { source?: { kind?: string } } | undefined)?.source?.kind === 'user'
     await scene.waitForSessionEvent(sessionX, durableXBefore.length,
-      event => event.type === 'session/title', 'the durable selected title event', 60_000)
+      event => isUserTitleEvent(event)
+        && (event.data as { title?: string } | undefined)?.title === 'renamed sibling',
+      'the durable selected title event', 60_000)
 
     // The durable write belongs to X only. A keeps its own current Session and
     // B keeps its current Session; neither client was switched by the rename.
-    const titleEvents = durableEvents(scene, sessionX)
-      .filter(event => event.type === 'session/title')
-    expect(titleEvents.length - durableXBefore.filter(event => event.type === 'session/title').length,
-      'the selected rename appended exactly one durable title event').toBe(1)
+    const titleEvents = durableEvents(scene, sessionX).filter(isUserTitleEvent)
+    expect(titleEvents.length - durableXBefore.filter(isUserTitleEvent).length,
+      'the selected rename appended exactly one durable user title event').toBe(1)
     expect((titleEvents.at(-1)?.data as { title?: string } | undefined)?.title).toBe('renamed sibling')
-    expect(durableEvents(scene, sessionY), 'the sibling rename mutated A history').toEqual(durableYBefore)
+    expect(transcriptEvents(durableEvents(scene, sessionY)), 'the sibling rename mutated A history')
+      .toEqual(transcriptEvents(durableYBefore))
     expect(new Set(await scene.sessionIds()), 'the sibling rename created or removed a Session').toEqual(inventoryBefore)
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'the sibling rename switched A').toBe(sessionY)
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'the sibling rename switched B').toBe(sessionX)
@@ -876,8 +917,10 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     expect(pinnedFrame).toContain('Sessions ·')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'pin switched A').toBe(sessionY)
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'pin switched B or stopped it').toBe(sessionX)
-    expect(durableEvents(scene, sessionY), 'A pin mutated A history').toEqual(durableYBefore)
-    expect(durableEvents(scene, sessionX), 'A pin mutated B history').toEqual(durableXBefore)
+    expect(transcriptEvents(durableEvents(scene, sessionY)), 'A pin mutated A history')
+      .toEqual(transcriptEvents(durableYBefore))
+    expect(transcriptEvents(durableEvents(scene, sessionX)), 'A pin mutated B history')
+      .toEqual(transcriptEvents(durableXBefore))
     expect(new Set(await scene.sessionIds()), 'pin created or removed a Session').toEqual(inventoryBefore)
     await expectHostIdentityKept(scene, host, hostBefore, 'sibling pin')
 
@@ -936,10 +979,14 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     await openWorkspace(clientC, 'the fresh Client opens the Workspace after the restart')
     await waitFramePredicate(clientC, frame => {
       const lines = frame.split('\n')
-      const bLine = lines.find(line => line.includes('pin B seed-c1-nonblank-seed'))
-      const aLine = lines.find(line => line.includes('pin A seed-c1-nonblank-seed'))
-      return bLine !== undefined && bLine.includes('[pinned]')
-        && aLine !== undefined && lines.indexOf(bLine) < lines.indexOf(aLine)
+      // Tie the pinned row to the exact B seed fact and the unpinned sibling
+      // to the exact A seed fact. A broad `[pinned]` marker plus the shared
+      // fallback title could pass on an unrelated row.
+      const pinned = lines.findIndex(line => line.includes('pin B seed-c1-nonblank-seed')
+        && line.includes('[pinned]'))
+      const unpinnedSibling = lines.findIndex(line => line.includes('pin A seed-c1-nonblank-seed')
+        && !line.includes('[pinned]'))
+      return pinned >= 0 && unpinnedSibling >= 0 && pinned < unpinnedSibling
     }, 'the fresh Client reads the durable pinned row leading its group', 60_000)
 
     // Archive removes the pin and Unarchive never restores it, all through the
@@ -954,8 +1001,9 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     expect(sessionRow(hidden, sessionX), 'the archived sibling stayed visible under Hide').toBeUndefined()
     await clientC.press('F4')
     await waitFrame(clientC, 'View Options', 'C opens the archived-only View', 30_000)
-    await clientC.press('Down')
-    await clientC.press('Down')
+    // The View Options page is Group → Sort → Archived; End addresses the
+    // last typed option, Archived · Only, without assuming a row count.
+    await clientC.press('End')
     await clientC.press('Enter')
     await waitFramePredicate(clientC, frame => frame.includes('Archived only') && frame.includes('Archived ·'),
       'Only paints the archived sibling', 60_000)
@@ -966,14 +1014,17 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     // pin marker, proving Unarchive never repins.
     await clientC.press('F4')
     await waitFrame(clientC, 'View Options', 'C reopens View to restore Hide', 30_000)
-    await clientC.press('Up')
-    await clientC.press('Up')
+    // Archived · Hide is the sixth typed option after Group (3) and Sort (2).
+    await clientC.press('Home')
+    for (let step = 0; step < 5; step += 1) await clientC.press('Down')
     await clientC.press('Enter')
     await waitFramePredicate(clientC, frame => frame.includes('pin B seed-c1-nonblank-seed')
       && !frame.includes('[pinned]'),
     'Unarchive restores the row without restoring the archived pin', 60_000)
-    expect(durableEvents(scene, sessionX), 'archive/unarchive + pin rounds mutated B history').toEqual(durableXBefore)
-    expect(durableEvents(scene, sessionY), 'the whole pin round trip mutated A history').toEqual(durableYBefore)
+    expect(transcriptEvents(durableEvents(scene, sessionX)), 'archive/unarchive + pin rounds mutated B history')
+      .toEqual(transcriptEvents(durableXBefore))
+    expect(transcriptEvents(durableEvents(scene, sessionY)), 'the whole pin round trip mutated A history')
+      .toEqual(transcriptEvents(durableYBefore))
     expect(new Set(await scene.sessionIds()), 'the pin round trip created/removed a Session').toEqual(inventoryAfterRestart)
     expect(lastSurfaceStatus(clientC)?.openSessionId, 'the pin round trip switched the fresh Client').toBe(sessionC)
 
@@ -1031,8 +1082,8 @@ test('an external archive publishes the ordinary clear for a current draft and k
     expect(durableEvents(scene, sessionY).slice(archiveCut).filter(event => event.type === 'user/message'),
       'the external archive and ordinary clear submitted no draft message').toHaveLength(0)
     const clearCut = durableEvents(scene, sessionY).length
-    await clientA.press('Ctrl+U')
-    await sleep(250)
+    const clearedDraft = await clientA.clearComposerDraft('keep this draft through the external archive')
+    expect(clearedDraft.ok, 'the caller-known sessionless draft did not clear').toBe(true)
     expect(durableEvents(scene, sessionY).slice(clearCut).some(event => event.type === 'user/message'),
       'clearing the sessionless draft writes nothing to the archived Session').toBe(false)
     await clientB.press('Backspace')
@@ -1164,8 +1215,7 @@ test('an archived sibling stays archived and read-only after a real Host restart
     // default Hide view returns without a pin. B is not restarted here.
     await clientA.press('F4')
     await waitFrame(clientA, 'View Options', 'the real View page is open')
-    await clientA.press('Down')
-    await clientA.press('Down')
+    await clientA.press('End')
     await clientA.press('Enter')
     const onlyAfterArchive = await waitFramePredicate(clientA, frame => {
       const selected = frame.split('\n').find(line => line.startsWith('> '))
@@ -1178,8 +1228,8 @@ test('an archived sibling stays archived and read-only after a real Host restart
     expect(durableEvents(scene, sessionX), 'the warm archive/unarchive mutated Session history').toEqual(archivedCut)
     await clientA.press('F4')
     await waitFrame(clientA, 'View Options', 'A restores the default Hide filter')
-    await clientA.press('Up')
-    await clientA.press('Up')
+    await clientA.press('Home')
+    for (let step = 0; step < 5; step += 1) await clientA.press('Down')
     await clientA.press('Enter')
     await waitFramePredicate(clientA, frame => {
       const selected = frame.split('\n').find(line => line.startsWith('> '))
@@ -1235,8 +1285,7 @@ test('an archived sibling stays archived and read-only after a real Host restart
     expect(hidden, 'the archived row is visible under Hide').not.toContain('Archived ·')
     await clientC.press('F4')
     await waitFrame(clientC, 'View Options', 'the fresh Client opens View')
-    await clientC.press('Down')
-    await clientC.press('Down')
+    await clientC.press('End')
     await clientC.press('Enter')
     const only = await waitFramePredicate(clientC, frame =>
       frame.includes('Archived only')

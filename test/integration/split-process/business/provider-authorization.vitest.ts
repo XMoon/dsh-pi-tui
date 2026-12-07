@@ -17,6 +17,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  observeComposer,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -145,9 +146,13 @@ async function openProvider(client: SplitProcessClient, key: string, label: stri
 
 async function submitLine(client: SplitProcessClient, command: string, label: string): Promise<void> {
   await leaveWorkspace(client, `${label} command seat`)
-  await client.press('Ctrl+U')
+  // The command is the caller-known target; no blind Ctrl+U. The exact target
+  // draft must be visible before the one Enter.
   await client.type(command)
-  await waitForFrame(client, frame => frame.includes(`❯ ${command}`), `${label} command echo`, 10_000)
+  await waitForFrame(client, frame => {
+    const observation = observeComposer(frame)
+    return observation.kind === 'draft' && observation.text === command
+  }, `${label} command draft`, 10_000)
   await client.press('Enter')
 }
 

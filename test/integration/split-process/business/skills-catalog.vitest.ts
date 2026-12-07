@@ -189,6 +189,10 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     // A second real Client switches to the peer Host Workspace through Verify.
     const clientB = await scene.startClient({ label: 'standing-b', cwd: clientLocalProject, home: bHome })
     expect(clientB.ready.sessionOpen).toBe(false)
+    // The idle Welcome paints `Checking Host directory:` while the launch
+    // directory proof is pending; the composer seat is not a proven empty
+    // editor until that first frame settles.
+    await waitForConfirmedDirectory(clientB, clientLocalProject, 'standing B first-frame Welcome')
     await openWorkspaceTree(clientB, 'standing B Workspace')
     await addHostDirectory(clientB, basename(peerProject), 'standing B Add directory')
     await closeWorkspaceTree(clientB, 'standing B Add directory')
@@ -251,7 +255,7 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     'the held primary discovery already completed').toBe(false)
 
     const actionCut = skillFaultReadCount(faultDir)
-    await openWorkspaceTree(clientB, 'standing B switch Workspace')
+    await openWorkspaceTree(clientB, 'standing B switch Workspace', '/catalog-')
     await addHostDirectory(clientB, basename(primaryProject), 'standing B switch Add directory')
     await closeWorkspaceTree(clientB, 'standing B switch Add directory')
     await waitForConfirmedDirectory(clientB, primaryProject, 'standing B Welcome confirmed primary')
@@ -295,15 +299,13 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     expect(statusAfter.localHost?.hostPid, 'the Host PID changed').toBe(hostPid)
     expect(statusAfter.localHost?.instanceId, 'the Host instance changed').toBe(hostInstanceId)
 
-    await clearComposer(clientA, { label: 'standing A before exit' })
-    await clientA.exitGracefully()
+    await clientA.exitGracefully('/catalog-')
     expect(clientA.closed, 'standing A did not reach its verified close').toBe(true)
     expect((await clientB.state()).exited, 'the peer Client exited with the first Client').toBe(false)
     expect((await clientB.waitForSurfaceStatus(SESSIONLESS, 'standing B still sessionless after A exited')).transport)
       .toBe('connected')
 
-    await clearComposer(clientB, { label: 'standing B before exit' })
-    await clientB.exitGracefully()
+    await clientB.exitGracefully('/catalog-')
     await waitForHostWatch(scene, host, watches => watches === 0, 'standing Host watches after both exits')
     const hostAfter = await scene.hostStatus(host)
     expect(hostAfter.localHost?.hostPid, 'a Client exit replaced the Host').toBe(hostPid)
@@ -351,7 +353,7 @@ test('updates the exact live Session catalog on two Clients during held work', a
     // Turn; the workspace is the confirmed launch directory itself.
     const initialPrompt = 'live skills initial prompt'
     const workBoundary = fixtureHelpers.readC1WorkEvents(host.workloadRoot!).length
-    await submitLine(clientA, initialPrompt, 'live A initial prompt')
+    await submitLine(clientA, initialPrompt, 'live A initial prompt', '/catalog-live')
     const sessionId = await scene.waitForNewSessionId(new Set(sessionsBefore), 'live Session creation')
     await waitForFrame(clientA, frame => frame.includes('long-turn started'), 'live A held Turn painted', 120_000)
     const header = await scene.waitForHostSessionHeader(sessionId, 'live Session durable header')
@@ -388,7 +390,7 @@ test('updates the exact live Session catalog on two Clients during held work', a
     // Add directory from the LIVE Session Workspace: the current Session and
     // its live catalog must stay the owner.
     const sessionIdsBeforeAdd = [...await scene.sessionIds()].sort()
-    await openWorkspaceTree(clientA, 'live A Workspace')
+    await openWorkspaceTree(clientA, 'live A Workspace', '/catalog-live')
     await addHostDirectory(clientA, basename(otherRoot), 'live A Add directory')
     await closeWorkspaceTree(clientA, 'live A Add directory')
     await waitForPaintedSkills(clientA, '/catalog-live', {
@@ -438,7 +440,7 @@ test('updates the exact live Session catalog on two Clients during held work', a
       visible: ['LIVE ANCHOR'],
       absent: [SKILL_BODY_SENTINEL],
     }, 'live A inline skill lexicon')
-    await clearComposer(clientA, { label: 'live A after the human sinks' })
+    await clearComposer(clientA, 'please /catalog-live-anchor', { label: 'live A after the human sinks' })
 
     // A SECOND real held Turn on the same Session: the catalog changes while
     // the Turn is provably still running and must not cancel or replay it.
@@ -446,7 +448,7 @@ test('updates the exact live Session catalog on two Clients during held work', a
     expect(existsSync(holdPath(host)), 'the old held barrier still exists before the second Turn').toBe(false)
     const secondPrompt = 'live skills second held prompt'
     const secondBoundary = (scene.sessionEvents(sessionId) ?? []).length
-    await submitLine(clientB, secondPrompt, 'live B second prompt')
+    await submitLine(clientB, secondPrompt, 'live B second prompt', '/catalog-live')
     const secondHeld = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'long-turn-held' && event.sessionId === sessionId && event.attempt === 2,
       'live second Turn held')
@@ -473,8 +475,8 @@ test('updates the exact live Session catalog on two Clients during held work', a
     'the catalog invalidation settled the running Turn').toBe(false)
     expect(existsSync(holdPath(host)), 'the running Turn was released before the barrier').toBe(false)
 
-    await clearComposer(clientA, { label: 'live A busy draft before release', busy: true })
-    await clearComposer(clientB, { label: 'live B busy draft before release', busy: true })
+    await clearComposer(clientA, '/catalog-live-anchor', { label: 'live A busy draft before release', busy: true })
+    await clearComposer(clientB, '/catalog-live-anchor', { label: 'live B busy draft before release', busy: true })
     releaseHold(host)
     await scene.waitForSessionEvent(sessionId, secondBoundary,
       event => event.type === 'turn/end' && event.data?.turn === secondTurn && event.data?.reason?.kind === 'completed',
@@ -500,8 +502,6 @@ test('updates the exact live Session catalog on two Clients during held work', a
     expect([...await scene.sessionIds()].sort()).toEqual([sessionId])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore + 1)
 
-    await clearComposer(clientA, { label: 'live A before exit' })
-    await clearComposer(clientB, { label: 'live B before exit' })
     await clientA.exitGracefully()
     await clientB.exitGracefully()
     await waitForHostWatch(scene, host, watches => watches === 0, 'live Host watches after both exits')

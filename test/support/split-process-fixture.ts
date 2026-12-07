@@ -457,10 +457,12 @@ export interface SplitProcessClient {
   ): Promise<Record<string, any>>
   waitForExit(timeoutMs?: number): Promise<SplitProcessClientExitFacts>
   close(options?: { observeExitHint?: true }): Promise<SplitProcessClientExitFacts>
-  /** Use the existing current-frame safe /exit path, then close. */
-  exitGracefully(): Promise<void>
-  /** The ONE ordinary composer clear operation shared by Skills and exit. */
-  clearComposerDraft(): Promise<{ ok: true } | { ok: false; reason: string }>
+  /** Use the existing current-frame safe /exit path, then close. `from` is the
+   *  caller-known current draft text; omitted means the caller knows the editor
+   *  is empty. */
+  exitGracefully(from?: string): Promise<void>
+  /** Clear ONE caller-known ordinary single-line draft; never an inferred one. */
+  clearComposerDraft(expected: string): Promise<{ ok: true } | { ok: false; reason: string }>
   /** Send one declared product signal to the real business Client PID. */
   signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void>
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
@@ -1571,20 +1573,27 @@ export type ComposerObservation =
   | { readonly kind: 'draft'; readonly text: string }
   | { readonly kind: 'ambiguous' }
 
-/**
- * Observe the exact composer seat between the painted rules.
- *
- * A live `[connection] connection lost, retry #N` notice can share the captured
- * physical row as chrome and is removed before the draft is compared. No
- * transcript prompt, completion row or notice may be mistaken for the seat; an
- * unreadable/ambiguous seat is reported as such and must never receive input.
- */
+/** A painted rule can carry a stderr notice appended after the alternate
+ *  screen closes. The rule position is structural, never a draft: strip only
+ *  the ORIGINAL `[tui]`/`[connection]` chrome from a line that already paints
+ *  the rule. Draft content is never filtered. */
+function stripRuleChrome(line: string): string {
+  return line
+    .replace(/\[tui\]\s.*$/u, '')
+    .replace(/\[connection\] connection lost, retry #\d+/gu, '')
+    .trimEnd()
+}
+
+/** Observe the exact composer seat between the painted rules. The draft is
+ *  RAW user text: never a log/placeholder whitelist decision. An ambiguous
+ *  seat is refused; no synthetic key is sent by the observer. */
 export function observeComposer(frame: string): ComposerObservation {
   const lines = frame.split('\n')
+  const ruleLines = lines.map(line => /^─+/u.test(line.trim()) ? stripRuleChrome(line) : line)
   const marker = lines.findLastIndex(line => line.includes('❯'))
   if (marker < 0) return { kind: 'ambiguous' }
   const rules: number[] = []
-  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
+  ruleLines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
   const top = rules.filter(index => index < marker).at(-1)
   const bottom = rules.find(index => index > marker)
   if (top === undefined || bottom === undefined) return { kind: 'ambiguous' }
@@ -1598,15 +1607,66 @@ export function observeComposer(frame: string): ComposerObservation {
   const afterPrompt = row.slice(promptAt + '❯'.length)
   if (afterPrompt === '') return { kind: 'empty' }
   if (!afterPrompt.startsWith(' ')) return { kind: 'ambiguous' }
-  let draft = afterPrompt.slice(1)
-  // A stderr diagnostic can land on the terminal's prompt row after the
-  // alternate screen closes; it is not the user's draft.
-  const tuiLogAt = draft.search(/\[tui\]\s/u)
-  if (tuiLogAt >= 0) draft = draft.slice(0, tuiLogAt)
-  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
-  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
-  draft = draft.trimEnd()
-  return draft === '' ? { kind: 'empty' } : { kind: 'draft', text: draft }
+  const draft = afterPrompt.slice(1)
+  return draft.trim() === '' ? { kind: 'empty' } : { kind: 'draft', text: draft }
+}
+/** One Host Workspace roster row as the read-authority proof reports it. */
+export interface WorkspaceBaselineItem {
+  readonly workspaceId: string
+  readonly path: string | null
+  readonly sessionIds: string[]
+}
+
+/**
+ * Read the Host Workspace roster until the Client's initial launch-directory
+ * registration is visible. The TUI can confirm that directory before the Host
+ * roster read has settled; a before/after equality taken across that window is
+ * a false "the browse registered a Workspace" verdict.
+ */
+export async function readWorkspaceBaseline(
+  client: SplitProcessClient,
+  label: string,
+  expectedPath?: string,
+): Promise<WorkspaceBaselineItem[]> {
+  const started = Date.now()
+  for (;;) {
+    const dispatched = await client.readAuthority({ op: 'workspaces', window: 'peer-baseline' })
+    if (dispatched.op !== 'workspaces') throw new Error(`${label}: unexpected read-authority op`)
+    const frame = await client.waitForRecord(
+      record => record.m4b2s === 'qualification'
+        && record.op === 'read-authority-proof'
+        && record.nonce === dispatched.nonce
+        && record.phase === 'workspaces-frame',
+      `${label}: workspaces baseline frame`,
+    )
+    await client.waitForRecord(
+      record => record.m4b2s === 'qualification'
+        && record.op === 'read-authority-proof'
+        && record.nonce === dispatched.nonce
+        && record.phase === 'workspaces-ended',
+      `${label}: workspaces baseline terminal`,
+    )
+    const items: WorkspaceBaselineItem[] = (Array.isArray(frame.items) ? frame.items : []).map((item: Record<string, any>) => ({
+      workspaceId: String(item.workspaceId),
+      path: typeof item.path === 'string' ? canonicalExistingPath(item.path) : null,
+      sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds.map(String).sort() : [],
+    }))
+    items.sort((left, right) => left.workspaceId.localeCompare(right.workspaceId))
+    if (expectedPath === undefined || items.some(item => item.path === expectedPath)) return items
+    if (Date.now() - started >= 30_000) {
+      throw new Error(`${label}: the initial Host workspace ${expectedPath} never appeared in the roster`)
+    }
+    await sleep(50)
+  }
+}
+
+/** Canonical path when the Host roster names an existing directory. */
+function canonicalExistingPath(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
 }
 
 class ProcessClient implements SplitProcessClient {
@@ -1844,55 +1904,45 @@ class ProcessClient implements SplitProcessClient {
    * is selected, then close. It never guesses a hidden modal state.
    */
   /**
-   * Teardown preflight: delete only the currently painted draft, by its exact
-   * observed length, then REQUIRE the resulting composer to be empty. No key is
-   * invented and no Esc is sent. An unreadable/ambiguous seat, a failed read or
-   * a non-clearing draft is refused so `/exit` can never be appended to a query.
+   * Clear ONE caller-known ordinary single-line draft. The caller must pass the
+   * exact text it inserted and owns; the visible frame only confirms that known
+   * text. An already-empty composer is clear; an unknown draft is refused
+   * BEFORE any Backspace. No Esc, Ctrl+U, placeholder or log whitelist is used.
    */
-  async clearComposerDraft(): Promise<{ ok: true } | { ok: false; reason: string }> {
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const observation = observeComposer(await this.text().catch(() => ''))
-      if (observation.kind === 'empty') return { ok: true }
-      if (observation.kind === 'ambiguous') {
-        return { ok: false, reason: 'the composer seat is ambiguous' }
+  async clearComposerDraft(expected: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const observation = observeComposer(await this.text().catch(() => ''))
+    if (observation.kind === 'empty') return { ok: true }
+    if (observation.kind === 'ambiguous') return { ok: false, reason: 'the composer seat is ambiguous' }
+    if (observation.text !== expected) {
+      return {
+        ok: false,
+        reason: `the visible draft ${JSON.stringify(observation.text)} is not the caller-known ${JSON.stringify(expected)}`,
       }
-      await this.press(...Array.from({ length: Array.from(observation.text).length }, () => 'Backspace'))
     }
-    const final = observeComposer(await this.text().catch(() => ''))
-    return final.kind === 'empty'
-      ? { ok: true }
-      : {
+    await this.press('End')
+    await this.press(...Array.from({ length: Array.from(expected).length }, () => 'Backspace'))
+    const deadline = Date.now() + 5_000
+    for (;;) {
+      const after = observeComposer(await this.text().catch(() => ''))
+      if (after.kind === 'empty') return { ok: true }
+      if (after.kind === 'draft' && after.text !== expected) {
+        return { ok: false, reason: `the composer still holds ${JSON.stringify(after.text)}` }
+      }
+      if (Date.now() >= deadline) {
+        return {
           ok: false,
-          reason: final.kind === 'draft'
-            ? `the composer still holds ${JSON.stringify(final.text)}`
+          reason: after.kind === 'draft'
+            ? `the composer still holds ${JSON.stringify(after.text)}`
             : 'the composer seat is ambiguous',
         }
-  }
-
-  async exitGracefully(): Promise<void> {
-    if (this.#closed) return
-    const current = await this.state().catch(() => undefined)
-    if (current !== undefined && current.exited) {
-      await this.close()
-      return
-    }
-    const seat = await this.clearComposerDraft()
-    if (!seat.ok) {
-      throw new Error(`${this.label}: refusing to submit /exit into an unproven composer (${seat.reason})`)
-    }
-    await this.type('/exit')
-    const commandDeadline = Date.now() + 5_000
-    let command = observeComposer(await this.text().catch(() => ''))
-    while (command.kind !== 'draft' || (command.text !== '/exit' && command.text !== 'exit')) {
-      if (Date.now() >= commandDeadline) {
-        throw new Error(
-          `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
-        )
       }
       await sleep(25)
-      command = observeComposer(await this.text().catch(() => ''))
     }
-    await this.press('Enter')
+  }
+
+  /** The ONE post-gesture settlement: the real exit or its proven default
+   *  busy choice; never a guessed hidden modal row. */
+  async #awaitExitAfterGesture(gesture: string): Promise<void> {
     const deadline = Date.now() + 60_000
     let choiceTaken = false
     for (;;) {
@@ -1910,10 +1960,56 @@ class ProcessClient implements SplitProcessClient {
       }
       if (Date.now() >= deadline) {
         const frame = await this.text().catch(() => '')
-        throw new Error(`${this.label} did not exit after /exit; last frame: ${JSON.stringify(frame.slice(-2000))}`)
+        throw new Error(`${this.label} did not exit after ${gesture}; last frame: ${JSON.stringify(frame.slice(-2000))}`)
       }
       await sleep(100)
     }
+  }
+
+  async exitGracefully(from = ''): Promise<void> {
+    if (this.#closed) return
+    const current = await this.state().catch(() => undefined)
+    if (current !== undefined && current.exited) {
+      await this.close()
+      return
+    }
+    // The caller has returned to a known ordinary prompt. `from` is the exact
+    // test-owned draft it owns (empty when the caller knows the editor is
+    // empty). Replace ONLY that known draft with the one exact /exit command;
+    // an unknown or polluted draft is refused before any Backspace.
+    if (from !== '') {
+      const observation = observeComposer(await this.text().catch(() => ''))
+      if (observation.kind !== 'draft' || observation.text !== from) {
+        throw new Error(
+          `${this.label}: refusing /exit: the visible draft is not the caller-known ${JSON.stringify(from)} (${JSON.stringify(observation)})`,
+        )
+      }
+      await this.press('End')
+      await this.press(...Array.from({ length: Array.from(from).length }, () => 'Backspace'))
+      const changedDeadline = Date.now() + 5_000
+      for (;;) {
+        const after = observeComposer(await this.text().catch(() => ''))
+        if (after.kind === 'empty' || (after.kind === 'draft' && after.text !== from)) break
+        if (Date.now() >= changedDeadline) {
+          throw new Error(`${this.label}: refusing /exit: the caller-known draft did not change (${JSON.stringify(after)})`)
+        }
+        await sleep(25)
+      }
+    }
+    await this.type('/exit')
+    const commandDeadline = Date.now() + 5_000
+    let command = observeComposer(await this.text().catch(() => ''))
+    while (command.kind !== 'draft' || (command.text !== '/exit' && command.text !== 'exit')) {
+      if (Date.now() >= commandDeadline) {
+        throw new Error(
+          `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
+        )
+      }
+      await sleep(25)
+      command = observeComposer(await this.text().catch(() => ''))
+    }
+    await this.press('Enter')
+    await this.#awaitExitAfterGesture('/exit')
   }
 }
 

@@ -1,16 +1,15 @@
 /**
- * Split-process business anchor: public launch directory replacement and
- * workspace-object route authentication boundary.
+ * Split-process business anchor: a real launch-directory object replacement on
+ * a SESSIONLESS Host surface, the unauthenticated workspace-object route, and
+ * the one explicit Host-workspace verification that authorizes the first
+ * Session.
  *
- * Uses one shared real public daemon Scene on Linux and macOS:
- *   1. An unauthenticated POST to `/api/pi-tui.workspace-object` returns
- *      401 or 403 and leaks no directory object identity or path.
- *   2. Renaming and recreating the Client's launch directory invalidates its
- *      automatic mount-time proof: the first submit opens the unselected
- *      Workspace tree with zero durable Session writes.
- *   3. Explicitly selecting the recreated path through `Add directory` +
- *      Verify authorizes it, and a subsequent deliberate submit creates
- *      exactly one durable Session and Turn on the same Host.
+ * The replaced automatic launch proof never authorizes a Host write: the first
+ * human submit is refused with zero Session/log writes, the original draft is
+ * retained, and the Workspace Browser opens. Only the user's explicit
+ * Add-directory + Verify of the recreated Host path authorizes the next
+ * create; the retained draft is resubmitted by the user and produces exactly
+ * one legal Session/Turn with the recreated Host cwd.
  */
 
 import { mkdirSync, realpathSync, renameSync, statSync } from 'node:fs'
@@ -21,10 +20,14 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
-  type PublicDaemonLaunch,
+  observeComposer,
+  readWorkspaceBaseline,
   type SessionEvent,
+  type SplitProcessClient,
+  type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { waitForConfirmedDirectory } from '../../../support/split-process-skills-ui.ts'
 
 const MAX_REFUSAL_BODY_BYTES = 1024
 
@@ -33,28 +36,21 @@ function asError(error: unknown): Error {
 }
 
 function composerDraft(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯')
-    && !line.includes('[connection]'))
-  if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
+  const observation = observeComposer(frame)
+  if (observation.kind === 'ambiguous') return undefined
+  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
 }
 
 async function waitForComposerDraft(
-  launch: PublicDaemonLaunch,
+  client: SplitProcessClient,
   expected: string,
   label: string,
   timeoutMs = 60_000,
 ): Promise<void> {
   const started = Date.now()
   for (;;) {
-    const draft = composerDraft(await launch.text())
-    if (expected === '') {
-      if (typeof draft === 'string' && (draft === '' || /^…{1,2}$/u.test(draft))) return
-    } else if (draft === expected) {
-      return
-    }
+    const draft = composerDraft(await client.text())
+    if (draft === expected) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: composer did not hold ${JSON.stringify(expected)} (saw ${JSON.stringify(draft)})`)
     }
@@ -63,43 +59,20 @@ async function waitForComposerDraft(
 }
 
 async function waitForFrame(
-  launch: PublicDaemonLaunch,
+  client: SplitProcessClient,
   predicate: (frame: string) => boolean,
   label: string,
   timeoutMs = 120_000,
 ): Promise<string> {
   const started = Date.now()
   for (;;) {
-    const frame = await launch.text()
+    const frame = await client.text()
     if (predicate(frame)) return frame
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: condition not met within ${String(timeoutMs)}ms; frame=${JSON.stringify(frame.slice(-2000))}`)
     }
     await sleep(50)
   }
-}
-
-async function waitForConfirmedDirectory(
-  launch: PublicDaemonLaunch,
-  canonicalPath: string,
-  label: string,
-  timeoutMs = 120_000,
-): Promise<void> {
-  const flatPath = canonicalPath.replace(/\s+/gu, '')
-  await waitForFrame(launch, frame => {
-    const rows = frame.split('\n')
-    const labelRow = rows.find(row => row.includes('Host directory:'))
-    if (labelRow === undefined) return false
-    const factsStart = labelRow.indexOf('Host directory:')
-    const flat = rows
-      .map(row => (row.length > factsStart ? row.slice(factsStart) : ''))
-      .join('')
-      .replace(/[\u2502\u256d\u256e\u2570\u256f\u2500]/gu, '')
-      .replace(/\s+/gu, '')
-    return !flat.includes('CheckingHostdirectory:')
-      && !flat.includes('Hostdirectoryunavailable:')
-      && flat.includes(flatPath)
-  }, label, timeoutMs)
 }
 
 async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
@@ -184,36 +157,54 @@ async function waitForCompletedTurn(
   return { user, turn: turn as number, end }
 }
 
-test('rejects a replaced launch directory and creates only after explicit Workspace selection', async () => {
+test('rejects a replaced launch directory on the sessionless first submit and creates one Session only after explicit Host verification', async () => {
   const scene = await createSplitProcessScene()
-  let launch: PublicDaemonLaunch | undefined
   let primary: unknown
+  let host: SplitProcessHostHandle | undefined
   try {
-    launch = await scene.startPublicDaemon({
-      label: 'launch-directory-replacement',
-      backend: 'daemon',
-      ownWorkspace: true,
-      cols: 180,
-      rows: 40,
-    })
-    expect(launch.ready).toBe(true)
-    const origin = launch.host?.origin
-    const instanceId = launch.host?.instanceId
-    const hostPid = launch.host?.pid
-    expect(origin, 'public Host publication must expose its origin').toBeTypeOf('string')
+    const rawHostHome = scene.installation.base.env.HOME
+    expect(rawHostHome, 'the Scene installation must expose its isolated Host HOME').toBeTypeOf('string')
+    const canonicalHostHome = realpathSync(rawHostHome!)
+    const launchDir = join(scene.workDir, 'launch-host-workspace')
+    mkdirSync(launchDir, { recursive: true, mode: 0o700 })
+    const canonicalLaunchCwd = realpathSync(launchDir)
+    const originalStat = statSync(canonicalLaunchCwd, { bigint: true })
+
+    host = await scene.startHost()
+    const origin = host.ready.localHost?.origin
+    const instanceId = host.ready.localHost?.instanceId
+    expect(origin, 'the Host publication must expose its origin').toBeTypeOf('string')
     expect(origin).not.toBe('')
-    expect(instanceId, 'public Host publication must expose its instanceId').toBeTypeOf('string')
+    expect(instanceId, 'the Host publication must expose its instanceId').toBeTypeOf('string')
     expect(instanceId).not.toBe('')
 
-    const canonicalLaunchCwd = realpathSync(launch.launchCwd)
-    await waitForConfirmedDirectory(launch, canonicalLaunchCwd, 'initial public Welcome confirmed launch directory')
-    await waitForComposerDraft(launch, '', 'initial public composer ready')
+    const clientHome = join(scene.workDir, 'launch-client-home')
+    mkdirSync(clientHome, { recursive: true, mode: 0o700 })
+    const client = await scene.startClient({
+      label: 'launch-directory-replacement',
+      cwd: launchDir,
+      home: clientHome,
+      cols: 180,
+      rows: 40,
+      readAuthorityProof: true,
+    })
+    expect(client.ready.surfaceMounted, 'the real surface did not mount').toBe(true)
+    expect(client.ready.sessionOpen, 'a sessionless launch owns a Session').toBe(false)
+    await waitForConfirmedDirectory(client, canonicalLaunchCwd, 'initial sessionless Welcome confirmed launch directory')
 
-    const originalStat = statSync(canonicalLaunchCwd, { bigint: true })
+    // The mount-time automatic candidate really registered the launch
+    // Workspace; it owns no Session and no Session log.
+    const workspacesBefore = await readWorkspaceBaseline(client, 'launch before replacement', canonicalLaunchCwd)
+    expect(workspacesBefore.some(item => item.path === canonicalLaunchCwd && item.sessionIds.length === 0),
+      'the automatic launch Workspace is not the registered empty target').toBe(true)
     const sessionsBefore = [...await scene.sessionIds()].sort()
+    expect(sessionsBefore, 'the sessionless launch created a Session').toEqual([])
     const logCountBefore = scene.hostSessionLogCount()
+    expect(logCountBefore, 'the sessionless launch created a Session log').toBe(0)
 
-    // 1. Unauthenticated workspace-object route negative control (no cookies/tokens)
+    // 1. The workspace-object route is an Owner-only side channel: one
+    // unauthenticated request must refuse and leak neither the path nor the
+    // directory object identity.
     const routeResponse = await fetch(`${origin!}/api/pi-tui.workspace-object`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -221,137 +212,100 @@ test('rejects a replaced launch directory and creates only after explicit Worksp
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     })
-    expect([401, 403]).toContain(routeResponse.status)
+    expect([401, 403], 'the unauthenticated workspace-object request was admitted').toContain(routeResponse.status)
     const refusalBody = await readBoundedResponseText(routeResponse, MAX_REFUSAL_BODY_BYTES)
     expect(refusalBody).not.toMatch(/"device"|"inode"/u)
     expect(refusalBody).not.toContain(String(originalStat.ino))
     expect(refusalBody).not.toContain(canonicalLaunchCwd)
 
-    // 2. Replace the launch directory object in place under the Scene-owned parent
-    const displacedDir = join(dirname(canonicalLaunchCwd), 'original-launch-directory')
+    // 2. Replace the launch directory object in place under the Scene-owned
+    // parent. The automatic proof is bound to the original (dev, ino).
+    const displacedDir = join(dirname(canonicalLaunchCwd), 'launch-workspace-original')
     renameSync(canonicalLaunchCwd, displacedDir)
     mkdirSync(canonicalLaunchCwd, { mode: 0o700 })
     const displacedStat = statSync(displacedDir, { bigint: true })
     const replacedStat = statSync(canonicalLaunchCwd, { bigint: true })
     expect(displacedStat.dev).toBe(originalStat.dev)
     expect(displacedStat.ino).toBe(originalStat.ino)
-    expect(replacedStat.dev !== originalStat.dev || replacedStat.ino !== originalStat.ino).toBe(true)
+    expect(replacedStat.dev !== originalStat.dev || replacedStat.ino !== originalStat.ino,
+      'the recreated launch directory reused the original object identity').toBe(true)
 
+    // 3. A real human submit on the revoked automatic candidate is refused
+    // BEFORE any Host Session write; the submission owner restores the exact
+    // draft and opens the Workspace Browser.
     const refusedPrompt = 'launch directory replacement must not submit'
-    await launch.type(refusedPrompt)
-    await waitForComposerDraft(launch, refusedPrompt, 'typed refused prompt before Enter')
-    await launch.press('Enter')
-
-    // Revoked automatic proof opens the unselected full Workspace tree with zero durable writes.
-    await waitForFrame(
-      launch,
+    await client.type(refusedPrompt)
+    await waitForComposerDraft(client, refusedPrompt, 'typed prompt on the replaced launch directory')
+    await client.press('Enter')
+    await waitForFrame(client,
       frame => frame.includes('Sessions ·') && frame.includes('Add directory'),
-      'unselected Workspace tree after launch directory replacement',
-    )
-    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
-    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+      'the unselected first submit opens the Workspace Browser')
+    expect([...await scene.sessionIds()].sort(), 'the refused first submit created a Session').toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount(), 'the refused first submit created a Session log').toBe(logCountBefore)
 
-    // 3. Explicit manual selection via Add directory -> Verify -> Esc -> Welcome
-    await launch.press('Home')
-    await waitForFrame(
-      launch,
-      frame => frame.split('\n').some(line => line.includes('>') && line.includes('Add directory')),
-      'selected Add directory row after replacement',
-    )
-    await launch.press('Enter')
-    await waitForFrame(launch, frame => frame.includes('Host directory:'), 'inline Host editor after replacement')
-    await launch.press('Ctrl+U')
-    await waitForFrame(
-      launch,
-      frame => {
-        const line = frame.split('\n').find(row => row.includes('Host directory:'))
-        return line !== undefined && !line.includes(canonicalLaunchCwd)
-      },
-      'cleared inline Host editor before typing recreated path',
-    )
-    await launch.type(canonicalLaunchCwd)
-    await waitForFrame(launch, frame => frame.includes(canonicalLaunchCwd), 'typed recreated canonical path')
-    await launch.press('Enter')
-    await waitForFrame(
-      launch,
-      frame => frame.includes('Sessions ·') && !frame.includes('Cancel [Esc]'),
-      'ordinary Add Verify settled back to Browse tree',
-    )
-    await launch.press('Escape')
-    await waitForFrame(launch, frame => !frame.includes('Sessions ·'), 'Browser closed back to Welcome')
-    await waitForConfirmedDirectory(launch, canonicalLaunchCwd, 'Welcome confirmed explicitly selected Host directory')
+    // 4. The user explicitly verifies the recreated Host directory through the
+    // real inline Host editor. This commits only the next-create Workspace.
+    await client.press('Home')
+    await waitForFrame(client,
+      frame => frame.split('\n').some(line => line.trimStart().startsWith('>') && line.includes('Add directory')),
+      'selected Add directory row')
+    await client.press('Enter')
+    await waitForFrame(client, frame => frame.includes('Host directory:'), 'inline Host editor')
+    await client.press('Ctrl+U')
+    await waitForFrame(client, frame => {
+      const row = frame.split('\n').find(line => line.includes('Host directory:'))
+      return row !== undefined && !row.includes(canonicalHostHome)
+    }, 'cleared Host home prefill')
+    await client.type(canonicalLaunchCwd)
+    await waitForFrame(client, frame => frame.includes(canonicalLaunchCwd), 'typed recreated canonical path')
+    await client.press('Enter')
+    await waitForFrame(client, frame => frame.includes('Directory added:'),
+      'the explicit Host verification registered the recreated directory')
+    expect([...await scene.sessionIds()].sort(), 'explicit Verify created a Session').toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount(), 'explicit Verify created a Session log').toBe(logCountBefore)
 
-    // Still zero durable Sessions/logs after explicit Verify.
-    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
-    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+    // 5. Closing the Browser returns the retained draft to the same ordinary
+    // sessionless editor. The user, not the test or the product, resubmits it.
+    await client.press('Escape')
+    await waitForFrame(client, frame => !frame.includes('Sessions ·'),
+      'Browser closed back to the sessionless Welcome')
+    await waitForConfirmedDirectory(client, canonicalLaunchCwd, 'Welcome confirmed the explicitly verified Host directory')
+    await waitForComposerDraft(client, refusedPrompt, 'the refused draft is retained across the explicit verification')
 
-    // Clear any leftover draft and submit a distinct prompt explicitly.
-    const existingDraft = composerDraft(await launch.text())
-    if (existingDraft !== undefined && existingDraft !== '' && !/^…{1,2}$/u.test(existingDraft)) {
-      await launch.press('Ctrl+U')
-    }
-    await waitForComposerDraft(launch, '', 'empty composer before explicit post-replacement submit')
-
-    const acceptedPrompt = 'explicit workspace selection after replacement'
-    await launch.type(acceptedPrompt)
-    await waitForComposerDraft(launch, acceptedPrompt, 'typed accepted post-replacement prompt')
-    const beforeSubmitSet = new Set(sessionsBefore)
-    await launch.press('Enter')
-
-    const newSessionId = await scene.waitForNewSessionId(beforeSubmitSet, 'explicitly authorized post-replacement Session')
+    await client.press('Enter')
+    const newSessionId = await scene.waitForNewSessionId(
+      new Set(sessionsBefore), 'the explicitly verified post-replacement Session')
     const header = await scene.waitForHostSessionHeader(newSessionId, 'post-replacement durable header')
     expect((header as Record<string, any>).cwd).toBe(canonicalLaunchCwd)
     const settled = await waitForCompletedTurn(
-      scene, newSessionId, acceptedPrompt, 'stub answer', 'post-replacement')
-
+      scene, newSessionId, refusedPrompt, 'stub answer', 'post-replacement')
+    expect([...await scene.sessionIds()].sort(), 'the explicit submit created the wrong Session set')
+      .toEqual([newSessionId])
+    expect(scene.hostSessionLogCount(), 'the explicit submit created a second Session log').toBe(1)
     const finalEvents = scene.sessionEvents(newSessionId) ?? []
-    expect(finalEvents.filter(event => isHumanUserEvent(event, acceptedPrompt))).toHaveLength(1)
-    expect(finalEvents
-      .filter(event => event.type === 'user/message'
-        && messageText(event.data) === acceptedPrompt
-        && event.data?.source?.kind !== 'user')
-      .map(event => event.data?.source?.kind ?? 'missing')).toEqual([])
+    expect(finalEvents.filter(event => isHumanUserEvent(event, refusedPrompt)),
+      'the retained prompt was not the one human occurrence').toHaveLength(1)
     expect(finalEvents.some(event => event.type === 'turn/end'
-      && event.data?.turn === settled.turn && event.data?.reason?.kind === 'completed')).toBe(true)
-    expect(finalEvents.some(event => JSON.stringify(event.data ?? {}).includes(refusedPrompt))).toBe(false)
-    expect([...await scene.sessionIds()].sort()).toEqual([...sessionsBefore, newSessionId].sort())
-    expect(scene.hostSessionLogCount()).toBe(logCountBefore + 1)
+      && event.data?.turn === settled.turn && event.data?.reason?.kind === 'completed'),
+    'the explicit Turn did not complete on the Host').toBe(true)
 
-    // 4. Normal exit on the same Host
-    await waitForComposerDraft(launch, '', 'empty composer before /exit')
-    await launch.submit('/exit')
-    const exit = await launch.waitForExit()
-    expect(exit.code).toBe(0)
+    // 6. Normal exit, then the normal Host stop owned by this Scene.
+    await client.exitGracefully()
+    const exit = await client.close()
+    expect(exit.code, 'Client exit code').toBe(0)
     expect(exit.signal).toBeNull()
-    await launch.close()
-
-    const kernelAfter = await launch.kernelState()
-    expect(kernelAfter.hostState).toBe('alive')
-    expect(kernelAfter.hostPid).toBe(hostPid)
-    expect(kernelAfter.hostInstanceId).toBe(instanceId)
-    await launch.stopHost()
+    await scene.stopHost(host)
   } catch (error) {
     primary = error
     throw error
   } finally {
-    const cleanupErrors: Error[] = []
-    if (launch !== undefined && !launch.closed) {
-      try {
-        await launch.reclaim()
-      } catch (reclaimError) {
-        cleanupErrors.push(asError(reclaimError))
-      }
-    }
     try {
       await scene.dispose()
-    } catch (disposeError) {
-      cleanupErrors.push(asError(disposeError))
-    }
-    if (cleanupErrors.length > 0) {
+    } catch (cleanupError) {
       if (primary !== undefined) {
-        throw new AggregateError([primary, ...cleanupErrors], 'workspace-launch-locality failed and cleanup also failed')
+        throw new AggregateError([primary, asError(cleanupError)], 'workspace-launch-locality failed and Scene cleanup also failed')
       }
-      throw new AggregateError(cleanupErrors, 'workspace-launch-locality passed but cleanup failed')
+      throw cleanupError
     }
   }
 })
