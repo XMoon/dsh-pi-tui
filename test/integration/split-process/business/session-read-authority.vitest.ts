@@ -8,6 +8,7 @@ import { expect, test } from 'vitest'
 import {
   createSplitProcessScene,
   composerDraft,
+  matchesKnownDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -86,7 +87,7 @@ async function waitForComposerDraft(
   let last: string | undefined
   for (;;) {
     last = composerDraft(await client.text())
-    if (last === expected) return
+    if (matchesKnownDraft(last, expected)) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the composer did not hold ${JSON.stringify(expected)} (observed ${JSON.stringify(last)})`)
     }

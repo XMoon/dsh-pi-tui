@@ -17,6 +17,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { readOfficialClientRecords } from './split-process-client.ts'
 import {
   composerDraft,
+  matchesKnownDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
 } from './split-process-fixture.ts'
@@ -211,7 +212,7 @@ export async function replaceKnownDraft(
   label: string,
 ): Promise<void> {
   const before = await client.text().catch(() => '')
-  if (composerDraft(before) !== from) {
+  if (!matchesKnownDraft(composerDraft(before), from)) {
     throw new Error(`${label}: the visible draft is not the owned query ${JSON.stringify(from)}`)
   }
   await client.press('End')
@@ -221,10 +222,11 @@ export async function replaceKnownDraft(
   // caller must wait for a positive result before typing the next target.
   await waitForFrame(client, frame => {
     const draft = composerDraft(frame)
-    return draft === '' || (draft !== undefined && draft !== from)
+    return draft === '' || (draft !== undefined && !matchesKnownDraft(draft, from))
   }, `${label}: old draft changed`, 60_000)
   await client.type(to)
-  await waitForFrame(client, frame => frame !== before && composerDraft(frame) === to, `${label}: target draft`, 60_000)
+  await waitForFrame(client, frame => frame !== before && matchesKnownDraft(composerDraft(frame), to),
+    `${label}: target draft`, 60_000)
 }
 
 /** Put one known single-line command/prompt into the composer and submit it
@@ -240,7 +242,7 @@ export async function submitLine(
     await replaceKnownDraft(client, from, text, `${label} typed`)
   } else {
     await client.type(text)
-    await waitForFrame(client, f => composerDraft(f) === text, `${label} typed`, 60_000)
+    await waitForFrame(client, f => matchesKnownDraft(composerDraft(f), text), `${label} typed`, 60_000)
   }
   await client.press('Enter')
 }
@@ -310,7 +312,7 @@ export async function waitForPaintedSkills(
   if (from !== query) {
     if (from === '') {
       await client.type(query)
-      await waitForFrame(client, f => composerDraft(f) === query, `${label}: query typed`, 60_000)
+      await waitForFrame(client, f => matchesKnownDraft(composerDraft(f), query), `${label}: query typed`, 60_000)
     } else {
       await replaceKnownDraft(client, from, query, `${label}: query`)
     }
@@ -322,7 +324,7 @@ export async function waitForPaintedSkills(
     const candidates = completionCandidates(frame)
     const has = (needle: string): boolean =>
       candidates.some(candidate => candidate.label === needle || candidate.description === needle)
-    const matched = draft === query
+    const matched = matchesKnownDraft(draft, query)
       && spec.visible.every(has)
       && absent.every(needle => !has(needle))
       && !frame.includes(SKILL_BODY_SENTINEL)

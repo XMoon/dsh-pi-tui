@@ -14,6 +14,7 @@ import { expect, test } from 'vitest'
 import {
   createSplitProcessScene,
   composerDraft,
+  matchesKnownDraft,
   protectedOwnerFingerprint,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -130,7 +131,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
     // the target text itself is the acceptance witness (no marker/clear proxy).
     await client.type(standardMarker)
     await waitForFrame(client, frame => {
-      return composerDraft(frame) === standardMarker
+      return matchesKnownDraft(composerDraft(frame), standardMarker)
     }, 'the OFF TUI target draft', 60_000)
     await client.press('Enter')
     await scene.waitForSessionEvent(tuiSession, 0,

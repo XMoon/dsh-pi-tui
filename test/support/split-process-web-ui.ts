@@ -7,7 +7,7 @@
 
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { composerDraft, type SplitProcessClient } from './split-process-fixture.ts'
+import { composerDraft, matchesKnownDraft, type SplitProcessClient } from './split-process-fixture.ts'
 
 const WEB_PAGE = 'Settings · Host · Web UI'
 
@@ -51,7 +51,7 @@ export async function submitLine(client: SplitProcessClient, line: string, label
   await leaveToComposer(client, `${label} before submit`)
   await client.type(line)
   await waitForFrame(client, frame => {
-    return composerDraft(frame) === line
+    return matchesKnownDraft(composerDraft(frame), line)
   }, `${label} draft`)
   await client.press('Enter')
 }

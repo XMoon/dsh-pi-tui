@@ -9,6 +9,7 @@ import { readOfficialClientRecords } from '../../../support/split-process-client
 import {
   createSplitProcessScene,
   composerDraft,
+  matchesKnownDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -168,7 +169,7 @@ async function waitForComposerDraft(
   const started = Date.now()
   for (;;) {
     const draft = composerDraft(await client.text())
-    if (draft === expected) return
+    if (matchesKnownDraft(draft, expected)) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: composer draft was ${JSON.stringify(draft)}, expected ${JSON.stringify(expected)}`)
     }

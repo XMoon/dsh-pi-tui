@@ -1669,12 +1669,29 @@ function canonicalExistingPath(path: string): string {
   }
 }
 
-/** The actual left draft column, before the composer's right-side status
- *  chrome; undefined means the composer seat is not readable. */
+/** The actual draft painted after the prompt; undefined means the composer
+ *  seat is not readable. A draft may itself contain two adjacent spaces (a
+ *  staged file chip followed by typed text), so no column split is inferred
+ *  from spacing. */
 export function composerDraft(frame: string): string | undefined {
   const observation = observeComposer(frame)
   if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
+  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
+}
+
+/**
+ * True when the caller-known full draft is painted. Two display forms keep the
+ * COMPLETE target text: the live-cursor capture can mark the cursor's trailing
+ * blank cell with `…` (pressing Left removes it and leaves the same text), and
+ * the real command menu paints a bare `/command` as its own filter without the
+ * leading slash. A truncated prefix is never accepted.
+ */
+export function matchesKnownDraft(observed: string | undefined, expected: string): boolean {
+  if (observed === undefined) return false
+  const candidates = [expected]
+  if (expected.startsWith('/') && !expected.includes(' ')) candidates.push(expected.slice(1))
+  const forms = candidates.flatMap(candidate => [candidate, `${candidate}…`])
+  return forms.includes(observed)
 }
 
 class ProcessClient implements SplitProcessClient {
@@ -1923,7 +1940,7 @@ class ProcessClient implements SplitProcessClient {
     if (observation.kind === 'empty') return { ok: true }
     const draft = composerDraft(frame)
     if (draft === undefined) return { ok: false, reason: 'the composer seat is ambiguous' }
-    if (draft !== expected) {
+    if (!matchesKnownDraft(draft, expected)) {
       return {
         ok: false,
         reason: `the visible draft ${JSON.stringify(draft)} is not the caller-known ${JSON.stringify(expected)}`,
@@ -1936,7 +1953,7 @@ class ProcessClient implements SplitProcessClient {
       const afterFrame = await this.text().catch(() => '')
       const afterDraft = composerDraft(afterFrame)
       if (afterDraft === '') return { ok: true }
-      if (afterDraft !== undefined && afterDraft !== expected) {
+      if (afterDraft !== undefined && !matchesKnownDraft(afterDraft, expected)) {
         return { ok: false, reason: `the composer still holds ${JSON.stringify(afterDraft)}` }
       }
       if (Date.now() >= deadline) {
@@ -1986,13 +2003,13 @@ class ProcessClient implements SplitProcessClient {
     }
     // The caller has returned to a known ordinary prompt. `from` is the exact
     // test-owned draft it owns (empty when the caller knows the editor is
-    // empty). This helper types the full command `/exit` and requires exactly
-    // that admitted command; the normal full draft is observable.
+    // empty). This helper types the full command `/exit` and accepts only that
+    // admitted command (or its own command-menu filter), never another draft.
     if (from !== '') {
       const frame = await this.text().catch(() => '')
       const observation = observeComposer(frame)
       const draft = composerDraft(frame)
-      if (draft !== from) {
+      if (!matchesKnownDraft(draft, from)) {
         throw new Error(
           `${this.label}: refusing /exit: the visible draft is not the caller-known ${JSON.stringify(from)} (${JSON.stringify(observation)})`,
         )
@@ -2002,7 +2019,7 @@ class ProcessClient implements SplitProcessClient {
       const changedDeadline = Date.now() + 5_000
       for (;;) {
         const afterDraft = composerDraft(await this.text().catch(() => ''))
-        if (afterDraft === '' || (afterDraft !== undefined && afterDraft !== from)) break
+        if (afterDraft === '' || (afterDraft !== undefined && !matchesKnownDraft(afterDraft, from))) break
         if (Date.now() >= changedDeadline) {
           throw new Error(`${this.label}: refusing /exit: the caller-known draft did not change (${JSON.stringify(afterDraft)})`)
         }
@@ -2012,7 +2029,7 @@ class ProcessClient implements SplitProcessClient {
     await this.type('/exit')
     const commandDeadline = Date.now() + 5_000
     let command = composerDraft(await this.text().catch(() => ''))
-    while (command !== '/exit') {
+    while (!matchesKnownDraft(command, '/exit')) {
       if (Date.now() >= commandDeadline) {
         throw new Error(
           `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,

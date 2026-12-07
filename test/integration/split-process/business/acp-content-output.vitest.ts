@@ -22,6 +22,7 @@ import { expect, test } from 'vitest'
 import { composerDraft, waitForFrame } from '../../../support/split-process-skills-ui.ts'
 import {
   createSplitProcessScene,
+  matchesKnownDraft,
   observeComposer,
   type AcpCarrier,
   type QualificationClientHandle,
@@ -501,7 +502,7 @@ test('real ACP Views project near-ceiling committed images, tool content and gen
     await waitForFrame(tui, frame => frame.includes('❯'), 'output TUI composer ready')
     const attachDraft = `/attach ${JSON.stringify(tuiPath)}`
     await tui.type(attachDraft)
-    await waitForFrame(tui, frame => composerDraft(frame) === attachDraft,
+    await waitForFrame(tui, frame => matchesKnownDraft(composerDraft(frame), attachDraft),
       'output TUI typed attach command', 60_000)
     await tui.press('Enter')
     await waitForFrame(tui, frame => /\[file #\d+ \([^)]+\)\]/u.test(composerDraft(frame) ?? ''),
