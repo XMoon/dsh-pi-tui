@@ -15,44 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - row: B-1
+          - row: active
             os: ubuntu-latest
-            shard: '1/3'
-          - row: B-2
-            os: ubuntu-latest
-            shard: '2/3'
-          - row: B-3
-            os: ubuntu-latest
-            shard: '3/3'
-          - row: O
-            os: ubuntu-latest
-            shard: ''
-          - row: W
-            os: ubuntu-latest
-            shard: ''
-          - row: manager
-            os: ubuntu-latest
-            shard: ''
-          - row: mixed-restore
-            os: ubuntu-latest
-            shard: ''
-          - row: distinct-native-old
-            os: ubuntu-latest
-            shard: ''
-          - row: DB
-            os: macos-latest
-            shard: ''
-          - row: DO
-            os: macos-latest
-            shard: ''
-          - row: DW
-            os: macos-latest
-            shard: ''
-          - row: darwin-manager
-            os: macos-latest
-            shard: ''
-          - row: DC
-            os: macos-latest
             shard: ''
     defaults:
       run:
@@ -65,7 +29,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - name: Allocate private root
         run: |
           test "$(id -u)" != 0
@@ -85,14 +49,6 @@ jobs:
           run-id: 47823674678
           name: dsh-pi-tui-candidate
           path: ${{ env.ROOT }}/inputs/new
-      - name: Download exact L3OLD from historical CI
-        if: contains(fromJSON('["manager","mixed-restore","distinct-native-old","darwin-manager","DC"]'), matrix.row)
-        uses: actions/download-artifact@v8
-        with:
-          github-token: ${{ github.token }}
-          run-id: 47537132992
-          name: dsh-pi-tui-candidate
-          path: ${{ env.ROOT }}/inputs/old
       - name: Verify immutable inputs
         run: |
           bash .github/b6-g-s-spike.sh inputs
@@ -105,16 +61,8 @@ jobs:
         run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
       - name: Real OS prerequisites
         run: bash .github/b6-g-s-spike.sh tools
-      - name: Checkout fixed mixed-protocol old source
-        if: matrix.row == 'mixed-restore'
-        uses: actions/checkout@v7
-        with:
-          ref: 03affb36b25f82a9c81f1b2c7ad9a7cb36528373
-          path: mixed-source
-          persist-credentials: false
-      - name: Prepare MIXOLD once for its sole consumer
-        if: matrix.row == 'mixed-restore'
-        run: bash .github/b6-g-s-spike.sh mixed
+      - name: Prepare same-source U-OLD once for the active install experiment
+        run: bash .github/b6-g-s-spike.sh active-input
       - name: Real native Vitest experiment
         run: bash .github/b6-g-s-spike.sh run
       - name: Upload native JSON and safe terminal projection

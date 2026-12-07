@@ -5,6 +5,7 @@ set -eo pipefail
 NEW="$ROOT/inputs/new/xmoon76-dsh-pi-tui-0.5.9.tgz"
 L3OLD="$ROOT/inputs/old/xmoon76-dsh-pi-tui-0.5.9.tgz"
 MIXOLD="$ROOT/inputs/MIXOLD.tgz"
+UOLD="$ROOT/inputs/U-OLD.tgz"
 PIN=0.2.2-rc.5
 B=test/integration/split-process/business
 O=test/integration/split-process/optional
@@ -82,6 +83,36 @@ case "$1" in
     )
     git -C mixed-source worktree remove --force "$ROOT/worktrees/mixed"
     ;;
+  active-input)
+    # Same frozen production tree as the actual NEW; only the two loaded entry
+    # modules receive the temporary, semantically inert build stimulus.
+    owner=src/app/host/pi-tui-host-runtime-owner.ts
+    prefs=src/app/config/preferences.ts
+    git diff --exit-code 2e9729685b5ea6c2a7def87198a3f6dd475d4ca5 -- . ':!.github'
+    test -z "$(git status --porcelain --untracked-files=no)"
+    trap 'git restore -- "$owner" "$prefs"; rm -f xmoon76-dsh-pi-tui-0.5.9.tgz' EXIT
+    for file in "$owner" "$prefs"; do
+      printf '\nexport const qualificationBuildMarker = "b6-g-u-old"\n' >> "$file"
+    done
+    git diff --check
+    git diff -- "$owner" "$prefs"
+    pnpm build
+    pnpm pack:artifact
+    cp xmoon76-dsh-pi-tui-0.5.9.tgz "$UOLD"
+    chmod 0444 "$UOLD"
+    git restore -- "$owner" "$prefs"
+    python3 - "$UOLD" "$NEW" <<'PY'
+import sys, tarfile, hashlib
+with tarfile.open(sys.argv[1]) as old, tarfile.open(sys.argv[2]) as new:
+    assert old.extractfile('package/package.json').read() == new.extractfile('package/package.json').read(), 'INPUT_UNQUALIFIED: manifest bytes differ'
+    for name in ('host-runtime-owner.mjs', 'preferences.mjs'):
+        a = old.extractfile('package/dist/' + name).read()
+        b = new.extractfile('package/dist/' + name).read()
+        assert a != b and b'b6-g-u-old' in a and b'b6-g-u-old' not in b, 'INPUT_UNQUALIFIED: loaded entry stimulus ' + name
+        print(name, hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest())
+PY
+    echo "U-OLD $(hash "$UOLD")"
+    ;;
   run) ;;
   *) exit 2 ;;
 esac
@@ -147,7 +178,7 @@ pair() {
   export SPLIT_VITEST_UPGRADE_NEW_TGZ="$NEW"
 }
 cross() {
-  local label="$1" file="$U/cross-build-compatibility.vitest.ts"
+  local label="$1" file="${2:-$U/cross-build-compatibility.vitest.ts}"
   # Precisely the accepted temporary call, no shared guard change.
   node - "$file" <<'JS'
 const fs=require('node:fs'), file=process.argv[2], src=fs.readFileSync(file,'utf8')
@@ -185,6 +216,10 @@ case "$ROW" in
     pair "$L3OLD"
     cross U-P-cross
     run_lane K1 split-upgrade-compatibility "$U/native-compatibility-old-client.vitest.ts"
+    ;;
+  active)
+    pair "$UOLD"
+    cross U-P-active "$U/active-profile-host-upgrade.vitest.ts"
     ;;
   DB)
     run_lane DB-seat-acp split-process-business "$B/host-seat.vitest.ts" "$B/acp-listener-lifecycle.vitest.ts" "$B/acp-profile-isolation.vitest.ts"
