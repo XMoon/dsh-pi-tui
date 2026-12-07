@@ -524,6 +524,7 @@ export function applyRunnerWithRuntime(
     retireOwnedSession: () => retireOwnedSessionRef,
     disposeSelectedTransport: () => disposeSelectedTransportRef,
     terminalFatal: override === undefined,
+    ownsDiagnosticScope: () => !runnerDisposalRegistered,
     releaseDiagnosticScope: () => { releaseRunnerScope?.() },
     abandonDiagnosticScope,
     surfaceReleaseOutcome: () => surfaceReleaseOutcomeRef?.(),

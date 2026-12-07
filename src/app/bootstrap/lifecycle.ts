@@ -469,6 +469,9 @@ export interface FatalLifecycleDeps {
    * record; its entry-level reporter remains the single human authority.
    */
   readonly terminalFatal: boolean
+  /** True only while the fatal path still owns the runner diagnostics lease;
+   *  after the runner disposer was registered that owner alone settles it. */
+  readonly ownsDiagnosticScope: () => boolean
   readonly releaseDiagnosticScope: () => void
   readonly abandonDiagnosticScope: () => void
   /** The TTY-release verdict of the shared surface teardown. */
@@ -498,6 +501,7 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
     retireOwnedSession,
     disposeSelectedTransport,
     terminalFatal,
+    ownsDiagnosticScope,
     releaseDiagnosticScope,
     abandonDiagnosticScope,
     surfaceReleaseOutcome,
@@ -659,15 +663,19 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
         // The dispose must not block the process exit.
       }
     }
-    // Release the runner's diagnostics lease LAST: the fatal line and every
-    // deferred human warning are written once, now that the terminal state is
-    // known. An unproven release keeps them buffered (never replayed into a
-    // terminal another owner may still hold) until the process dies.
-    if (terminalReleased) {
-      releaseDiagnosticScope()
-    } else {
-      abandonDiagnosticScope()
-      releaseDiagnosticScope()
+    // Release the runner's diagnostics lease LAST, and ONLY when this fatal
+    // path still owns it. Once `registerRunnerDisposal()` ran, ownership was
+    // transferred: that disposer settles the lease after the complete surface
+    // → retirement → transport teardown, so spending the one-shot release here
+    // could hand late diagnostics an unprotected fd or truncate pending output.
+    // A pre-registration fatal owns the lease and settles it here.
+    if (ownsDiagnosticScope()) {
+      if (terminalReleased) {
+        releaseDiagnosticScope()
+      } else {
+        abandonDiagnosticScope()
+        releaseDiagnosticScope()
+      }
     }
     try {
       exit(1)

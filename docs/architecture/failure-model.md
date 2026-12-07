@@ -38,17 +38,25 @@ renderer/editor-owned terminal. A record that cannot be persisted (log off,
 filtered, write failure, disposed sink) is retained in ONE bounded process-wide
 pending buffer (64 KiB total; ordinary/profile records capped at 48 KiB; 4 KiB
 per record, UTF-8 safe and marked on truncation) and written once, through the
-original descriptor, after the LAST real owner releases the terminal. A real
-external editor child that inherited the terminal borrows the same scope for
-its lifetime, so a retired app generation cannot flush underneath it. An
-unproven terminal release abandons the pending buffer rather than replaying it
-into a terminal another owner may still hold. A legitimate stderr redirect is
-not intercepted: it keeps immediate stderr output and normal file records. The
-Direct fatal line carries one explicit terminal report flag so the real failure
-is still visible after a successful file write. The Split Client entry keeps
-its single controlled human reporter. Opt-in profile lines (search, scroll,
-transcript) use the same protection but bypass the ordinary file level, and
-keep their original writer when no protected terminal exists. The narrow
+original descriptor, after the LAST real owner releases the terminal. The configured
+`DSH_PI_TUI_LOG_LEVEL` is resolved once when the scope is created and filters
+ordinary console/borrowed records; opt-in profile records are the only explicit
+bypass. A real external editor child that inherited the terminal borrows the
+same scope for its lifetime, so a retired app generation cannot flush
+underneath it. An unproven terminal release gives the fence ONE meaning: the
+protected TTY stays fenced until the process terminates, pending
+physical-terminal delivery/replay is discarded, eligible ordinary file records
+continue, and a legitimate redirected fd keeps its immediate output. The
+registered runner disposer is the sole owner of the runner's diagnostic lease;
+a fatal catch that still owns the pre-registration lease settles it, while a
+transferred lease is settled only by that disposer after the complete teardown.
+A legitimate stderr redirect is not intercepted: it keeps immediate stderr
+output and normal file records. The Direct fatal line carries one explicit
+terminal report flag so the real failure is still visible after a successful
+file write. The Split Client entry keeps its single controlled human reporter.
+Opt-in profile lines (search, scroll, transcript) use the same protection but
+bypass the ordinary file level, and keep their original writer when no
+protected terminal exists. The narrow
 non-TTY model-listing tag special case in `src/startup.ts` remains only for a
 legitimate fd-2 redirect; the interactive Direct path no longer installs it.
 

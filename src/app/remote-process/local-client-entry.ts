@@ -1503,7 +1503,7 @@ async function runLocalClientEntryBody(
     // physical terminal is NOT proven released, so keep the process scope (and
     // every pending diagnostic) owned until the process dies rather than
     // replaying bytes into a terminal another owner may still hold.
-    abandonDiagnosticScope(true)
+    abandonDiagnosticScope()
     process.stdin.pause()
     // One immediate turn lets the small structured records reach the pipe; the
     // official fiber that failed to settle must not keep the process parked.

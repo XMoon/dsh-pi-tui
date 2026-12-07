@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint } from '../../src/app/bootstrap/exit.ts'
 import { createExitIntentCoordinator, type ExitIntentCoordinator, type StopCurrentWorkOutcome } from '../../src/app/bootstrap/exit-intent.ts'
-import { createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
+import { createFatalLifecycle, createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
 import { createExitIntentFacts } from '../../src/app/bootstrap/exit-facts.ts'
 import type { ExitChoiceModel, SurfaceExitChoiceSeam } from '../../src/app/surface/exit-choice.ts'
 import type { LiveSessionScope, SessionScope } from '../../src/app/session/scope.ts'
@@ -2256,6 +2256,42 @@ test('the lifecycle reports the TTY-release half separately from the batch', asy
     assert.equal(lifecycle.surfaceReleased(), 'released',
       'an independent synchronous cleanup failure does not fabricate an unreleased terminal')
   }
+})
+
+test('the fatal catch settles only the diagnostics lease it still owns', async () => {
+  const run = async (options: { readonly owns: boolean; readonly releaseOutcome: 'released' | 'failed' }) => {
+    let releases = 0
+    let abandons = 0
+    let exits = 0
+    const lifecycle = createFatalLifecycle({
+      diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
+      clearStartupStatus: () => {},
+      logFatal: () => {},
+      writeOutput: () => {},
+      abortLifecycle: () => {},
+      surfaceCleanup: () => () => {},
+      retireOwnedSession: () => undefined,
+      disposeSelectedTransport: () => undefined,
+      terminalFatal: false,
+      ownsDiagnosticScope: () => options.owns,
+      releaseDiagnosticScope: () => { releases += 1 },
+      abandonDiagnosticScope: () => { abandons += 1 },
+      surfaceReleaseOutcome: () => options.releaseOutcome,
+      exit: () => { exits += 1 },
+    })
+    await lifecycle.handleStartupFailure(new Error('fatal diagnostics lease probe'))
+    return { releases, abandons, exits }
+  }
+
+  assert.deepEqual(await run({ owns: true, releaseOutcome: 'released' }),
+    { releases: 1, abandons: 0, exits: 1 },
+    'a pre-registration fatal with a proven release settles its own lease exactly once')
+  assert.deepEqual(await run({ owns: true, releaseOutcome: 'failed' }),
+    { releases: 1, abandons: 1, exits: 1 },
+    'a pre-registration fatal with an unproven release fences the scope and releases its lease')
+  assert.deepEqual(await run({ owns: false, releaseOutcome: 'failed' }),
+    { releases: 0, abandons: 0, exits: 1 },
+    'after transfer the registered runner disposer alone owns the lease; the fatal catch must not spend it early')
 })
 
 test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints (RFL-017)', async () => {

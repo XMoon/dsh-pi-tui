@@ -232,9 +232,9 @@ interface DiagnosticScope {
   role: DiagRole
   refs: number
   abandoned: boolean
-  /** Keep the protection (and the lease) until the process really dies: used
-   *  only by the force-exit branch whose teardown is still running. */
-  keepLease: boolean
+  /** The configured ordinary-file threshold, resolved once at acquisition.
+   *  Profile records are the explicit exception and bypass it. */
+  readonly fileLevel: DiagLevel
   readonly stdoutTty: boolean
   readonly stderrTty: boolean
   readonly originalError: (...args: unknown[]) => void
@@ -287,17 +287,19 @@ function utf8Boundary(text: string, limit: number): string {
   return prefix.subarray(0, complete ? prefix.length : end - 1).toString('utf8')
 }
 
-/** Cap one pending record at the per-entry byte budget, keeping UTF-8 valid. */
-function capRecord(text: string): string {
-  if (Buffer.byteLength(text, 'utf8') <= PENDING_RECORD_BYTES) return text
+/** Cap one pending record at `limit` bytes, keeping UTF-8 valid. */
+function capRecord(text: string, limit = PENDING_RECORD_BYTES): string {
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text
   const markerBytes = Buffer.byteLength(TRUNCATION_MARK, 'utf8')
-  return utf8Boundary(text, PENDING_RECORD_BYTES - markerBytes) + TRUNCATION_MARK
+  return utf8Boundary(text, limit - markerBytes) + TRUNCATION_MARK
 }
 
 /** Project one diagnostic line as a single fixed line (no raw protocol). */
 function projectDiagnostic(line: string): string {
   const body = line.endsWith('\n') ? line.slice(0, -1) : line
-  return `${capRecord(copySafe(body))}\n`
+  // Reserve the LF the record itself carries: the per-record bound is the
+  // complete pending entry, separator included.
+  return `${capRecord(copySafe(body), PENDING_RECORD_BYTES - 1)}\n`
 }
 
 /** Project a controlled human line/multi-line hint, preserving its line breaks
@@ -350,15 +352,18 @@ function sinkLossRecord(): string {
   return `[tui] ${formatDiagTime(new Date())} WARN diag file sink disabled\n`
 }
 
-/** Append one record to the scope's role file. Returns false when the record
- *  could not be persisted (the caller decides pending vs. drop). */
-function writeScopeRecord(scope: DiagnosticScope, line: string): boolean {
+/** Append one record to the scope's role file. `level` is the ordinary file
+ *  level the record must pass; `undefined` is the explicit profile bypass.
+ *  Returns false when the record could not be persisted (the caller decides
+ *  pending vs. drop). */
+function writeScopeRecord(scope: DiagnosticScope, line: string, level?: DiagLevel): boolean {
   if (scope.sink === undefined) return false
+  if (level !== undefined && LEVEL_RANK[level] < LEVEL_RANK[scope.fileLevel]) return false
   const result = scope.sink.write(line)
   if (result === 'written') return true
   if (result === 'failed' && !scope.sinkLossReported) {
     scope.sinkLossReported = true
-    queuePending(scope, 2, projectDiagnostic(sinkLossRecord()), false)
+    if (!scope.abandoned) queuePending(scope, 2, projectDiagnostic(sinkLossRecord()), false)
   }
   return false
 }
@@ -383,9 +388,12 @@ function formatConsoleRecord(level: 'WARN' | 'ERROR', args: readonly unknown[]):
 
 function recordConsole(scope: DiagnosticScope, level: 'WARN' | 'ERROR', args: readonly unknown[]): void {
   const line = formatConsoleRecord(level, args)
-  if (writeScopeRecord(scope, line)) return
+  if (writeScopeRecord(scope, line, level === 'ERROR' ? 'error' : 'warn')) return
   // console.warn/error wrote to fd 2 before the protection existed: with no
   // complete file record the diagnostic is necessary and waits for release.
+  // After an unproven release the physical terminal is fenced for the rest of
+  // the process, so that unsafe delivery is dropped rather than replayed.
+  if (scope.abandoned) return
   queuePending(scope, 2, projectDiagnostic(line), false)
 }
 
@@ -393,7 +401,10 @@ function installConsoleWrappers(scope: DiagnosticScope): void {
   const errorWrapper = (...args: unknown[]): void => {
     const live = scopeSlot()
     if (live !== undefined && live.stderrTty) {
-      if (!live.abandoned) recordConsole(live, 'ERROR', args)
+      // The wrapper remains the ONE console owner while the scope exists. An
+      // abandoned scope still persists eligible records; recordConsole drops
+      // only the unsafe terminal delivery/replay.
+      recordConsole(live, 'ERROR', args)
       return
     }
     scope.originalError.apply(console, args)
@@ -401,7 +412,7 @@ function installConsoleWrappers(scope: DiagnosticScope): void {
   const warnWrapper = (...args: unknown[]): void => {
     const live = scopeSlot()
     if (live !== undefined && live.stderrTty) {
-      if (!live.abandoned) recordConsole(live, 'WARN', args)
+      recordConsole(live, 'WARN', args)
       return
     }
     scope.originalWarn.apply(console, args)
@@ -415,11 +426,12 @@ function installConsoleWrappers(scope: DiagnosticScope): void {
 function releaseScope(scope: DiagnosticScope): void {
   scope.refs -= 1
   if (scope.refs > 0) return
-  // The force-exit branch proved no safe release and its teardown is still
-  // running: keep the one process scope (and its wrappers/sink) until the
-  // process dies. Releasing it here would hand late diagnostics an
-  // unprotected fd 2.
-  if (scope.abandoned && scope.keepLease) return
+  // A failed/unproven renderer release fenced a REAL TTY: the sole scope, its
+  // console interception and its writer stay alive until the process dies.
+  // This is the one protection meaning; there is no second "keep lease" mode.
+  // A redirected fd has no protected terminal fact, so it releases normally
+  // (and never replays the abandoned pending buffer).
+  if (scope.abandoned && scope.stderrTty) return
   if (scopeSlot() === scope) setScopeSlot(undefined)
   // Restore the console BEFORE the buffered bytes reach the physical fd: the
   // pending flush is a raw write, never a second console call.
@@ -444,7 +456,7 @@ export function acquireDiagnosticScope(role: DiagRole, env: NodeJS.ProcessEnv): 
       role,
       refs: 0,
       abandoned: false,
-      keepLease: false,
+      fileLevel: diagLevelFromEnv(env),
       stdoutTty: isatty(1),
       stderrTty: isatty(2),
       originalError: console.error,
@@ -483,14 +495,12 @@ export function borrowDiagnosticScope(): (() => void) | undefined {
   }
 }
 
-/** Keep the scope (and any pending report) until the process dies: the
- *  terminal release was not proven, so replaying buffered output would write
- *  into a terminal that another owner may still hold. */
-export function abandonDiagnosticScope(keepLease = false): void {
+/** The renderer/TTY release was not proven: fence the physical terminal for
+ *  the rest of the process. An eligible ordinary writer keeps persisting; a
+ *  redirected fd keeps its original path; pending records are never replayed. */
+export function abandonDiagnosticScope(): void {
   const scope = scopeSlot()
-  if (scope === undefined) return
-  scope.abandoned = true
-  if (keepLease) scope.keepLease = true
+  if (scope !== undefined) scope.abandoned = true
 }
 
 /** Route one necessary human line to its original target descriptor. While the
@@ -498,14 +508,16 @@ export function abandonDiagnosticScope(keepLease = false): void {
  *  release; a legitimately redirected descriptor keeps the immediate writer. */
 export function routeTerminalOutput(fd: 1 | 2, text: string, write: (text: string) => void): void {
   const scope = scopeSlot()
-  if (scope !== undefined && scope.abandoned) {
-    // The terminal release was not proven: never write into a terminal
-    // another owner may still hold, even for a late human line.
-    return
-  }
   const protectedTty = scope !== undefined && (fd === 1 ? scope.stdoutTty : scope.stderrTty)
   if (!protectedTty) {
+    // A legitimate redirect is not a terminal-delivery risk; it keeps its
+    // original writer even when the renderer release was unproven.
     write(text)
+    return
+  }
+  if (scope.abandoned) {
+    // The physical terminal release was not proven: never write into a
+    // terminal another owner may still hold, even for a late human line.
     return
   }
   queuePending(scope, fd, projectHuman(text), true)
@@ -516,13 +528,15 @@ export function routeTerminalOutput(fd: 1 | 2, text: string, write: (text: strin
  *  ordinary file level); otherwise the caller's original writer is unchanged. */
 export function reportProfile(line: string, original: (line: string) => void): void {
   const scope = scopeSlot()
-  if (scope !== undefined && scope.abandoned) return
   if (scope === undefined || !scope.stderrTty) {
     original(line)
     return
   }
   const record = line.endsWith('\n') ? line : `${line}\n`
+  // Profile is its own admission: it bypasses the ordinary file level, but it
+  // is still never replayed into an unproven physical terminal.
   if (writeScopeRecord(scope, record)) return
+  if (scope.abandoned) return
   queuePending(scope, 2, projectDiagnostic(record), false)
 }
 
@@ -538,9 +552,12 @@ export function createDiag(options: DiagOptions = {}): Diag {
   const reportSinkLoss = (): void => {
     const line = sinkLossRecord()
     const scope = activeScope()
-    if (scope !== undefined && scope.abandoned) return
-    if (scope !== undefined && scope.stderrTty) queuePending(scope, 2, projectDiagnostic(line), false)
-    else writeFd(2, line)
+    if (scope !== undefined && scope.stderrTty) {
+      if (scope.abandoned) return
+      queuePending(scope, 2, projectDiagnostic(line), false)
+      return
+    }
+    writeFd(2, line)
   }
 
   const emit = (level: DiagLevel, message: string, fields: Record<string, unknown> | undefined, terminal = false): void => {
@@ -565,23 +582,25 @@ export function createDiag(options: DiagOptions = {}): Diag {
     }
     const needsStderr = stderrLevel !== 'off' && LEVEL_RANK[level] >= LEVEL_RANK[stderrLevel]
     const scope = activeScope()
-    if (scope !== undefined && scope.abandoned) return
     if (scope !== undefined && scope.stderrTty) {
       if (terminal) {
         // The explicit fatal/human report survives a successful file write:
         // the user must still see the real failure line once the terminal is
-        // actually released. Non-protected output already wrote to stderr.
-        queuePending(scope, 2, projectHuman(line), true)
+        // actually released. An unproven release drops that unsafe delivery.
+        if (!scope.abandoned) queuePending(scope, 2, projectHuman(line), true)
         return
       }
       if (fileWritten) return
       // A diag configured WITHOUT a file originally wrote only to stderr:
-      // while protected it may borrow the scope's env writer once. An explicit
-      // off (`filePath: null`) never borrows ("off stays off").
+      // while protected it may borrow the scope's env writer once. The scope
+      // applies its configured level; profile is the only explicit bypass.
+      // An explicit off (`filePath: null`) never borrows ("off stays off").
       if (needsStderr && options.filePath === undefined) {
-        if (writeScopeRecord(scope, line)) return
+        if (writeScopeRecord(scope, line, level)) return
       }
-      if (needsStderr) queuePending(scope, 2, projectDiagnostic(line), false)
+      // A safe file write above is still attempted after abandonment; only the
+      // unsafe pending replay is suppressed.
+      if (needsStderr && !scope.abandoned) queuePending(scope, 2, projectDiagnostic(line), false)
       return
     }
     if (needsStderr) writeFd(2, line)
