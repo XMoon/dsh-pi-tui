@@ -1,0 +1,129 @@
+# Temporary qualification of PR #1074. Never merge this workflow.
+name: PR 1074 Linux workspace qualification
+on:
+  push:
+    branches: ['spike/b6-g-s-pr1074']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify target and allocate private root
+        run: |
+          git diff --exit-code 33b34a63730cbace73a9eceda5443f862bcc0456 HEAD -- . ':!.github/workflows/b6-g-s-pr1074.yml'
+          test "$(git rev-parse HEAD^)" = 33b34a63730cbace73a9eceda5443f862bcc0456
+          test "$(id -u)" != 0
+          root="$(mktemp -d "$HOME/.b6-g-s-pr1074.XXXXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          mkdir -m 700 "$root"/{inputs,scenes,cache,reports}
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          uname -a
+          printf 'runner=%s image=%s version=%s\n' "$RUNNER_OS" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+      - name: Download exact PR candidate
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47848799525
+          name: dsh-pi-tui-candidate
+          path: ${{ env.ROOT }}/inputs
+      - name: Verify candidate bytes
+        run: |
+          candidate="$ROOT/inputs/xmoon76-dsh-pi-tui-0.5.9.tgz"
+          echo "f00439f04b9235204a07a4bb08aeddf8f6852458ab0bea390bee6e18aec68d34  $candidate" | sha256sum -c -
+          chmod 0444 "$candidate"
+      - uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+      - name: Prepare npm-mode dependencies
+        run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Real OS prerequisites
+        run: |
+          node --version
+          pnpm --version
+          pnpm exec vitest --version
+          command -v lsof
+          if ! command -v tmux; then sudo apt-get update && sudo apt-get install -y tmux; fi
+          tmux -V
+      - name: Native discovery and complete workspace file
+        run: |
+          export SPLIT_VITEST_PNPM_CACHE_ROOT="$ROOT/cache"
+          export SPLIT_VITEST_TMP_BASE="$ROOT/scenes"
+          export SPLIT_VITEST_CANDIDATE_TGZ="$ROOT/inputs/xmoon76-dsh-pi-tui-0.5.9.tgz"
+          unset SPLIT_VITEST_PROCESS_PROBE_POINT SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL SPLIT_PROCESS_MANAGED_HOST_ISOLATED SPLIT_VITEST_LAUNCHD_ISOLATED SPLIT_VITEST_UPGRADE_POLICY SPLIT_VITEST_UPGRADE_OLD_TGZ SPLIT_VITEST_UPGRADE_NEW_TGZ NAF1_NATIVE_EVIDENCE_DIR
+          file=test/integration/split-process/business/session-workspace.vitest.ts
+          pnpm exec vitest list --config vitest.split.config.ts --project split-process-business --json="$ROOT/reports/workspace-discovery.json" "$file"
+          pnpm exec vitest run --config vitest.split.config.ts --project split-process-business --retry=0 --passWithNoTests=false --reporter=default --reporter=json --outputFile="$ROOT/reports/workspace.json" "$file"
+      - name: Verify complete native results and actual normal terminals
+        if: always()
+        run: |
+          test -n "${ROOT:-}"
+          python3 - <<'PY'
+          import collections, json, os
+          from pathlib import Path
+          root = Path(os.environ["ROOT"])
+          scenes = root / "scenes"
+          reports = root / "reports"
+          rows = []
+          for f in sorted((scenes / "split-resources").glob("*.json")):
+              d = json.loads(f.read_text())
+              c = d.get("cleanup", {})
+              rows.append(dict(sceneId=d.get("sceneId"), phase=d["phase"],
+                  rootExists=Path(d["sceneRoot"]).exists(),
+                  hostsExited=c.get("hostsExited"), hostSeatFree=c.get("hostSeatFree"),
+                  qualificationSeatFree=c.get("qualificationSeatFree"), crossHomeSeatsFree=c.get("crossHomeSeatsFree"),
+                  hosts=[dict(exited=h.get("exited")) for h in d.get("hosts", [])],
+                  clients=[dict(label=x.get("label"), exited=x.get("exited"),
+                      verifiedTerminal=x.get("verifiedTerminal") is not None) for x in d.get("processClients", [])],
+                  helpers=[dict(kind=x.get("kind"), exited=x.get("exited"), finished=x.get("finished"),
+                      exitCode=x.get("exitCode"), terminal=x.get("terminal")) for x in d.get("qualificationHelpers", [])],
+                  pendingNativeOperations=len(d.get("processNativeOperations", [])),
+                  completedAt=c.get("completedAt")))
+          remaining = len([p for p in scenes.iterdir() if p.name != "split-resources"])
+          terminal = dict(receipts=rows, remaining=remaining)
+          (reports / "workspace-terminal.json").write_text(json.dumps(terminal, indent=2) + "\n")
+          print("Terminal projection:", json.dumps(terminal))
+          discovered = json.loads((reports / "workspace-discovery.json").read_text())
+          report = json.loads((reports / "workspace.json").read_text())
+          assert len(report["testResults"]) == 1
+          actual = report["testResults"][0]["assertionResults"]
+          assert len(discovered) == len(actual) == 11
+          assert collections.Counter(x["name"] for x in discovered) == collections.Counter(x["fullName"] for x in actual)
+          assert all(x["projectName"] == "split-process-business" and x["file"].endswith("/session-workspace.vitest.ts") for x in discovered)
+          assert report["testResults"][0]["name"].endswith("/session-workspace.vitest.ts")
+          assert report["success"] and report["numPassedTests"] == 11
+          assert all(x["status"] == "passed" for x in actual)
+          assert len(rows) == 11 and not remaining
+          for row in rows:
+              assert row["phase"] == "FINALIZED" and not row["rootExists"]
+              assert all(row[k] is True for k in ("hostsExited", "hostSeatFree", "qualificationSeatFree", "crossHomeSeatsFree"))
+              assert all(h["exited"] is True for h in row["hosts"])
+              assert all(x["exited"] is True and x["verifiedTerminal"] for x in row["clients"])
+              assert all(x["exited"] is True and x["finished"] is True and x["exitCode"] == 0 and x["terminal"] for x in row["helpers"])
+              assert row["pendingNativeOperations"] == 0
+          print("QUALIFIED: exact discovery/result union 11/11, 11 FINALIZED, no residual scene roots")
+          PY
+      - name: Upload native evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr1074-linux-workspace
+          path: ${{ env.ROOT }}/reports/*.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Reclaim proven-terminal private root
+        if: success()
+        run: |
+          rm -rf "$ROOT"
+          test ! -e "$ROOT"
