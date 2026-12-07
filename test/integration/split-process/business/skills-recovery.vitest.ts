@@ -20,7 +20,6 @@ import {
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 import {
-  clearComposer,
   clientRecordsAfter,
   makeProjectRoot,
   waitForClientRecordAfter,
@@ -136,17 +135,17 @@ test('reestablishes standing skill observation after carrier loss and Client dea
     await waitForPaintedSkills(first, '/catalog-recovery', {
       visible: ['RECOVERY BASELINE DESCRIPTION'],
       absent: ['RECOVERY AFTER CARRIER DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery re-armed baseline after the carrier loss')
+    }, 'recovery re-armed baseline after the carrier loss', { from: '/catalog-recovery' })
 
     writeSkill(project, 'catalog-recovery', 'RECOVERY AFTER CARRIER DESCRIPTION')
     await waitForPaintedSkills(first, '/catalog-recovery', {
       visible: ['RECOVERY AFTER CARRIER DESCRIPTION'],
       absent: ['RECOVERY BASELINE DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery hot update after the carrier loss')
+    }, 'recovery hot update after the carrier loss', { from: '/catalog-recovery' })
 
-    // Leave the proven nonempty catalog query in the composer: the shared
-    // exit preflight must clear it, submit the exact /exit command, and settle.
-    await first.exitGracefully()
+    // The caller returns the ordinary prompt before the exit: clear the owned
+    // catalog query explicitly, then submit the exact /exit command.
+    await first.exitGracefully('/catalog-recovery')
     expect(first.closed, 'the first Client did not reach its verified close').toBe(true)
     expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
@@ -202,10 +201,9 @@ test('reestablishes standing skill observation after carrier loss and Client dea
     await waitForPaintedSkills(replacement, '/catalog-recovery', {
       visible: ['RECOVERY AFTER REPLACEMENT DESCRIPTION'],
       absent: ['RECOVERY AFTER CARRIER DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery hot update after the replacement')
+    }, 'recovery hot update after the replacement', { from: '/catalog-recovery' })
 
-    await clearComposer(replacement, { label: 'recovery replacement before exit' })
-    await replacement.exitGracefully()
+    await replacement.exitGracefully('/catalog-recovery')
     await waitForHostWatch(scene, host, watches => watches === 0, 'recovery Host watches after the replacement exit')
     await assertSameHost(scene, host, { hostPid, hostInstanceId }, 'recovery Host after the replacement exit')
     expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)

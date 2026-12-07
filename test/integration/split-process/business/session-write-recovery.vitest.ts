@@ -7,6 +7,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  composerDraft,
   type PublicDaemonLaunch,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -183,39 +184,12 @@ function headerCwd(event: SessionEvent): string | undefined {
   return typeof cwd === 'string' ? cwd : undefined
 }
 
-function composerOf(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return undefined
-  const rules: number[] = []
-  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
-  const top = rules.filter(index => index < marker).at(-1)
-  const bottom = rules.find(index => index > marker)
-  if (top === undefined || bottom === undefined) return undefined
-  return lines.slice(top + 1, bottom).join('\n')
-}
-
 function composerDraftOf(frame: string): string | undefined {
-  const composer = composerOf(frame)
-  if (composer === undefined) return undefined
-  const lines = composer.split('\n')
-  const marker = lines.findIndex(line => line.includes('❯'))
-  if (marker < 0 || lines.some((line, index) => index !== marker && line.trim() !== '')) return undefined
-  const row = lines[marker]!
-  const promptAt = row.indexOf('❯')
-  const afterPrompt = row.slice(promptAt + '❯'.length)
-  if (afterPrompt === '') return ''
-  if (!afterPrompt.startsWith(' ')) return undefined
-  let draft = afterPrompt.slice(1)
-  // A live transport notice can share the captured physical row. It is chrome,
-  // not draft text; any other suffix remains part of the exact draft assertion.
-  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
-  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
-  return draft.trimEnd()
+  return composerDraft(frame)
 }
 
-async function exitChat(client: SplitProcessClient, label: string): Promise<void> {
-  if (!client.closed) await client.exitGracefully()
+async function exitChat(client: SplitProcessClient, label: string, from = ''): Promise<void> {
+  if (!client.closed) await client.exitGracefully(from)
   const facts = await client.close()
   expect(facts.code, `${label}: exit code`).toBe(0)
   expect(facts.signal, `${label}: exit signal`).toBeNull()
@@ -538,7 +512,7 @@ test('a dropped prompt ACK reconciles once through the live Host without replayi
     expect(disposition, 'ACK-drop: one legal settled Composer disposition').toBeDefined()
     expect(client.readRecords().filter(record => record?.m4b2s === 'qualification'
       && record.op === 'prompt-ack-dropped')).toHaveLength(1)
-    await exitChat(client, 'ACK-drop')
+    await exitChat(client, 'ACK-drop', disposition === 'unknown' ? token : '')
     client = undefined
 
     const fresh = await scene.startClient({
@@ -710,7 +684,7 @@ async function waitForComposerSettled(client: SplitProcessClient, label: string)
   const started = Date.now()
   for (;;) {
     const frame = await client.text()
-    if (composerOf(frame) !== undefined && !frame.includes('Submitting…') && !frame.includes('Queued…')) return frame
+    if (composerDraftOf(frame) !== undefined && !frame.includes('Submitting…') && !frame.includes('Queued…')) return frame
     if (Date.now() - started >= 120_000) throw new Error(`${label}: the Composer/ACK did not settle`)
     await sleep(50)
   }
@@ -720,7 +694,8 @@ async function proveDraftEditableAndClear(client: SplitProcessClient, text: stri
   expect(await waitForComposerDraft(client, text, `${label}: exact restored draft`)).toBe(text)
   await client.type('x')
   expect(await waitForComposerDraft(client, `${text}x`, `${label}: editable draft`)).toBe(`${text}x`)
-  await client.press('Ctrl+U')
+  const cleared = await client.clearComposerDraft(`${text}x`)
+  expect(cleared.ok, `${label}: the caller-known draft did not clear`).toBe(true)
   expect(await waitForComposerDraft(client, '', `${label}: cleared draft`)).toBe('')
 }
 

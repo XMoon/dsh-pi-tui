@@ -16,10 +16,13 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { readOfficialClientRecords } from './split-process-client.ts'
 import {
-  observeComposer,
+  composerDraft,
+  matchesKnownDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
 } from './split-process-fixture.ts'
+
+export { composerDraft } from './split-process-fixture.ts'
 
 /** A body marker that must never reach catalog metadata or the painted frame. */
 export const SKILL_BODY_SENTINEL = 'SKILL_BODY_NOT_CATALOG_METADATA'
@@ -77,13 +80,6 @@ export function makeProjectRoot(root: string): string {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'ignore' })
   return root
-}
-
-/** The exact composer draft, or undefined when the composer seat is not usable. */
-export function composerDraft(frame: string): string | undefined {
-  const observation = observeComposer(frame)
-  if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : observation.text
 }
 
 /** One active completion candidate as the list painted it. */
@@ -191,28 +187,70 @@ export async function waitForConfirmedDirectory(
   }, label, timeoutMs)
 }
 
-/** Clear the composer without ever submitting, using the shared fixture operation. */
+/** Clear ONE caller-known single-line test draft. The caller passes the exact
+ *  text it owns; the helper never infers a draft from the visible frame. Not
+ *  for the query-change path (see `replaceKnownDraft`). */
 export async function clearComposer(
   client: SplitProcessClient,
+  expected: string,
   options: { busy?: boolean; label: string },
 ): Promise<void> {
-  const seat = await client.clearComposerDraft()
+  const seat = await client.clearComposerDraft(expected)
   if (seat.ok) return
-  const frame = await client.text().catch(() => '')
-  throw new Error(`${options.label}: the composer never cleared (${seat.reason}); frame=${JSON.stringify(frame.slice(-2000))}`)
+  const failedFrame = await client.text().catch(() => '')
+  throw new Error(`${options.label}: the caller-known draft did not clear (${seat.reason}); frame=${JSON.stringify(failedFrame.slice(-2000))}`)
 }
 
-/** Type one line into an empty composer and submit it with the real Enter gesture. */
-export async function submitLine(client: SplitProcessClient, text: string, label: string): Promise<void> {
-  await clearComposer(client, { label })
-  await client.type(text)
-  await waitForComposerDraft(client, text, `${label} typed`)
+/** Replace one owned single-line test query with the next exact target:
+ *  End → exact admitted-length Backspace once → positive old-draft change →
+ *  type target once → exact target draft in a fresh frame. No marker, no
+ *  Ctrl+U, no unknown Esc. */
+export async function replaceKnownDraft(
+  client: SplitProcessClient,
+  from: string,
+  to: string,
+  label: string,
+): Promise<void> {
+  const before = await client.text().catch(() => '')
+  if (!matchesKnownDraft(composerDraft(before), from)) {
+    throw new Error(`${label}: the visible draft is not the owned query ${JSON.stringify(from)}`)
+  }
+  await client.press('End')
+  await client.press(...Array.from({ length: Array.from(from).length }, () => 'Backspace'))
+  // A deleted known draft must become empty or visibly change to a DIFFERENT
+  // draft. An ambiguous/unreadable frame is never accepted as "changed"; the
+  // caller must wait for a positive result before typing the next target.
+  await waitForFrame(client, frame => {
+    const draft = composerDraft(frame)
+    return draft === '' || (draft !== undefined && !matchesKnownDraft(draft, from))
+  }, `${label}: old draft changed`, 60_000)
+  await client.type(to)
+  await waitForFrame(client, frame => frame !== before && matchesKnownDraft(composerDraft(frame), to),
+    `${label}: target draft`, 60_000)
+}
+
+/** Put one known single-line command/prompt into the composer and submit it
+ *  once with the real Enter gesture. `from` is the caller-known current draft
+ *  (default empty). No draft is inferred from the visible frame. */
+export async function submitLine(
+  client: SplitProcessClient,
+  text: string,
+  label: string,
+  from = '',
+): Promise<void> {
+  if (from !== '') {
+    await replaceKnownDraft(client, from, text, `${label} typed`)
+  } else {
+    await client.type(text)
+    await waitForFrame(client, f => matchesKnownDraft(composerDraft(f), text), `${label} typed`, 60_000)
+  }
   await client.press('Enter')
 }
 
-/** Open the real `/sessions` Workspace tree and its root `Add directory` row. */
-export async function openWorkspaceTree(client: SplitProcessClient, label: string): Promise<void> {
-  await submitLine(client, '/sessions', `${label} /sessions`)
+/** Open the real `/sessions` Workspace tree and its root `Add directory` row.
+ *  `from` is the caller-known current draft (default: caller-known empty). */
+export async function openWorkspaceTree(client: SplitProcessClient, label: string, from = ''): Promise<void> {
+  await submitLine(client, '/sessions', `${label} /sessions`, from)
   await waitForFrame(client, frame => frame.includes('Sessions ·') && frame.includes('Add directory'),
     `${label} Workspace tree`, 120_000)
 }
@@ -263,12 +301,22 @@ export async function waitForPaintedSkills(
   query: string,
   spec: { visible: readonly string[]; absent?: readonly string[] },
   label: string,
-  options: { timeoutMs?: number; busy?: boolean } = {},
+  options: { timeoutMs?: number; busy?: boolean; from?: string } = {},
 ): Promise<string> {
   const timeoutMs = options.timeoutMs ?? 120_000
+  const from = options.from ?? ''
   const absent = spec.absent ?? []
   const started = Date.now()
-  let typedAt = 0
+  // ONE caller-known edit before passive observation. A later differing paint
+  // is never authorization to type or replace again.
+  if (from !== query) {
+    if (from === '') {
+      await client.type(query)
+      await waitForFrame(client, f => matchesKnownDraft(composerDraft(f), query), `${label}: query typed`, 60_000)
+    } else {
+      await replaceKnownDraft(client, from, query, `${label}: query`)
+    }
+  }
   let frame = ''
   for (;;) {
     frame = await client.text()
@@ -276,7 +324,7 @@ export async function waitForPaintedSkills(
     const candidates = completionCandidates(frame)
     const has = (needle: string): boolean =>
       candidates.some(candidate => candidate.label === needle || candidate.description === needle)
-    const matched = draft === query
+    const matched = matchesKnownDraft(draft, query)
       && spec.visible.every(has)
       && absent.every(needle => !has(needle))
       && !frame.includes(SKILL_BODY_SENTINEL)
@@ -284,14 +332,7 @@ export async function waitForPaintedSkills(
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the completion never reached the expected state (visible=${JSON.stringify(spec.visible)}, absent=${JSON.stringify(absent)}, draft=${JSON.stringify(draft)}, rows=${JSON.stringify(candidates)})\n${frame.slice(-4000)}`)
     }
-    // Only a proven empty/known-draft ordinary seat is edited. An ambiguous
-    // seat is never guessed at; the bounded poll lets a repaint settle.
-    if (Date.now() - typedAt >= 1_500 && draft !== undefined) {
-      await clearComposer(client, { busy: options.busy === true, label })
-      await client.type(query)
-      typedAt = Date.now()
-    }
-    await sleep(100)
+    await sleep(25)
   }
 }
 

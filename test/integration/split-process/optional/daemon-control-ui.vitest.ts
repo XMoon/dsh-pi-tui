@@ -27,7 +27,8 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 
 import {
   createSplitProcessScene,
-  observeComposer,
+  composerDraft,
+  matchesKnownDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -109,7 +110,7 @@ async function waitForText(
 async function waitForComposer(client: SplitProcessClient, label: string): Promise<string> {
   return await waitForFrame(
     client,
-    frame => observeComposer(frame).kind === 'empty',
+    frame => frame.includes('❯'),
     `${label}: composer seat`,
     60_000,
   )
@@ -318,14 +319,12 @@ async function closeSettings(client: SplitProcessClient, label: string): Promise
   await client.type('x')
   await waitForFrame(
     client,
-    frame => {
-      const composer = observeComposer(frame)
-      return composer.kind === 'draft' && composer.text === 'x'
-    },
+    frame => matchesKnownDraft(composerDraft(frame), 'x'),
     `${label}: restored composer input seat`,
     30_000,
   )
-  await client.clearComposerDraft()
+  const cleared = await client.clearComposerDraft('x')
+  expect(cleared.ok, `${label}: the known test draft did not clear`).toBe(true)
   await waitForComposer(client, `${label}: after Settings`)
 }
 

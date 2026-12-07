@@ -37,7 +37,6 @@ import {
   type HerdrSessionReport,
 } from '../../../support/split-process-herdr.ts'
 import {
-  clearComposer,
   makeProjectRoot,
   submitLine,
 } from '../../../support/split-process-skills-ui.ts'
@@ -283,7 +282,6 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     // Pane stay working while the Turns are still held.
     const paneReleasesBeforePeerExit = releaseCount(pane.invocations())
     const peerReleasesBeforeExit = releaseCount(peerPane.invocations())
-    await clearComposer(peer, { label: 'herdr publication peer before exit' })
     await peer.exitGracefully()
     await peerPane.waitFor(invocations => releaseCount(invocations) === peerReleasesBeforeExit + 1,
       'herdr publication peer own exit release', 60_000)
@@ -335,7 +333,6 @@ test.skipIf(process.platform !== 'linux')('publishes only the committed current 
     // baseline.
     expect(releaseCount(pane.invocations()), 'the primary Pane took another release before its own exit')
       .toBe(paneReleasesBeforePeerExit)
-    await clearComposer(client, { label: 'herdr publication before exit' })
     await client.exitGracefully()
     await pane.waitFor(invocations => releaseCount(invocations) === paneReleasesBeforePeerExit + 1,
       'herdr publication own exit release', 60_000)

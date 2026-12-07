@@ -7,7 +7,7 @@
 
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import type { SplitProcessClient } from './split-process-fixture.ts'
+import { composerDraft, matchesKnownDraft, type SplitProcessClient } from './split-process-fixture.ts'
 
 const WEB_PAGE = 'Settings · Host · Web UI'
 
@@ -45,12 +45,14 @@ export async function leaveToComposer(client: SplitProcessClient, label: string)
   throw new Error(`${label}: the composer seat never returned`)
 }
 
-/** Submit one line after the composer is provably ready. */
+/** Submit one known line after the composer is provably ready. The target text
+ *  itself is the witness; no blind Ctrl+U or inferred previous draft. */
 export async function submitLine(client: SplitProcessClient, line: string, label: string): Promise<void> {
   await leaveToComposer(client, `${label} before submit`)
-  await client.press('Ctrl+U')
   await client.type(line)
-  await waitForFrame(client, frame => frame.includes(line), `${label} draft`)
+  await waitForFrame(client, frame => {
+    return matchesKnownDraft(composerDraft(frame), line)
+  }, `${label} draft`)
   await client.press('Enter')
 }
 

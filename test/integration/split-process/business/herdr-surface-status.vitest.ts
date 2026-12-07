@@ -23,7 +23,6 @@ import {
   readHerdrInvocations,
 } from '../../../support/split-process-herdr.ts'
 import {
-  clearComposer,
   makeProjectRoot,
   waitForFrame,
 } from '../../../support/split-process-skills-ui.ts'
@@ -123,7 +122,6 @@ test.skipIf(process.platform !== 'linux')('reports a real Host Question as block
       expect(suffix.indexOf('idle'), 'the completed Turn did not report idle').toBeGreaterThan(suffix.indexOf('working'))
     }
 
-    await clearComposer(client, { label: 'herdr Question before exit' })
     await client.exitGracefully()
     await pane.waitFor(invocations =>
       herdrPaneStates(invocations).filter(state => state === 'release').length === 1,

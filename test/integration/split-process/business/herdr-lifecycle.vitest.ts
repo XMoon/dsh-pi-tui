@@ -36,7 +36,6 @@ import {
   waitForClientRecordAfter,
 } from '../../../support/split-process-herdr.ts'
 import {
-  clearComposer,
   makeProjectRoot,
 } from '../../../support/split-process-skills-ui.ts'
 
@@ -184,7 +183,6 @@ test.skipIf(process.platform !== 'linux')('keeps a sibling Herdr pane and held T
       'herdr lifecycle Turn completed')
     await paneB.waitForStates(['working', 'idle'], 'herdr lifecycle B idle after the completed Turn')
     const releasesBeforeBExit = releaseCount(paneB.invocations())
-    await clearComposer(clientB, { label: 'herdr lifecycle B before exit' })
     await clientB.exitGracefully()
     await paneB.waitFor(invocations => releaseCount(invocations) === releasesBeforeBExit + 1,
       'herdr lifecycle B own exit release', 60_000)
@@ -330,7 +328,6 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
         && event.data?.reason?.kind === 'completed',
       'herdr lifecycle D Turn completed')
     await paneD.waitForStates(['working', 'idle'], 'herdr lifecycle D idle after the completed Turn')
-    await clearComposer(clientD, { label: 'herdr lifecycle D before exit' })
     const dReleasesBeforeExit = releaseCount(paneD.invocations())
     await clientD.exitGracefully()
     await paneD.waitFor(invocations => releaseCount(invocations) === dReleasesBeforeExit + 1,

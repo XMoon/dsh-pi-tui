@@ -13,6 +13,8 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  composerDraft,
+  matchesKnownDraft,
   protectedOwnerFingerprint,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -124,10 +126,14 @@ test('a disabled web frontend serves no browser application until explicitly ena
     await waitForFrame(client, frame => frame.includes(tuiSession) && /❯/u.test(frame),
       'the OFF TUI composer', 60_000)
     const standardMarker = `t2-off-standard-${Date.now().toString(36)}`
-    // One typed submit, as the sibling Browser cases do: a separate bracketed
-    // paste followed by a bare Enter is two PTY writes the Client may observe
-    // out of order on a slow runner.
-    await client.submit(standardMarker)
+    // The session-open status is not a composer-readiness fact. Type the REAL
+    // target prompt once, prove it is the visible draft, then use one real Enter;
+    // the target text itself is the acceptance witness (no marker/clear proxy).
+    await client.type(standardMarker)
+    await waitForFrame(client, frame => {
+      return matchesKnownDraft(composerDraft(frame), standardMarker)
+    }, 'the OFF TUI target draft', 60_000)
+    await client.press('Enter')
     await scene.waitForSessionEvent(tuiSession, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(standardMarker),
       'the OFF TUI user message', 120_000)
@@ -255,6 +261,9 @@ test('a disabled web frontend serves no browser application until explicitly ena
     // A legal positive after the negatives still works: one new Browser Session.
     const second = await scene.webAction(host, { kind: 'new-session' })
     expect(typeof second.sessionId, 'the post-negative legal Browser action failed').toBe('string')
+    // The durable header is the Host's own write boundary; the in-memory id is
+    // not the log. Wait for the header before asserting the log exists.
+    await scene.waitForHostSessionHeader(second.sessionId as string, 'the second Browser Session header')
     expect(scene.sessionEvents(second.sessionId as string), 'the second Browser Session is not durable').toBeDefined()
     // Keep the Client teardown and the runtime-level disable out of one
     // window: exit the TUI first, then disable the same Host through the real

@@ -8,7 +8,7 @@
  * target Host directory.
  */
 
-import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -16,21 +16,12 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  readWorkspaceBaseline,
   type SplitProcessClient,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 
 type ProbeRecord = Record<string, any>
-
-interface WorkspaceSnapshotItem {
-  workspaceId: string
-  path: string | null
-  sessionIds: string[]
-}
-
-function canonicalExistingPath(path: string): string {
-  return existsSync(path) ? realpathSync(path) : path
-}
 
 function composerDraft(frame: string): string | undefined {
   const lines = frame.split('\n')
@@ -102,31 +93,6 @@ async function waitForConfirmedDirectory(
   }, label, timeoutMs)
 }
 
-async function readWorkspaceBaseline(client: SplitProcessClient, label: string): Promise<WorkspaceSnapshotItem[]> {
-  const dispatched = await client.readAuthority({ op: 'workspaces', window: 'peer-baseline' })
-  expect(dispatched.op, `${label}: unexpected read-authority op`).toBe('workspaces')
-  const frame = await client.waitForRecord(
-    record => record.m4b2s === 'qualification'
-      && record.op === 'read-authority-proof'
-      && record.nonce === dispatched.nonce
-      && record.phase === 'workspaces-frame',
-    `${label}: workspaces baseline frame`,
-  )
-  await client.waitForRecord(
-    record => record.m4b2s === 'qualification'
-      && record.op === 'read-authority-proof'
-      && record.nonce === dispatched.nonce
-      && record.phase === 'workspaces-ended',
-    `${label}: workspaces baseline terminal`,
-  )
-  const items: WorkspaceSnapshotItem[] = (Array.isArray(frame.items) ? frame.items : []).map((item: ProbeRecord) => ({
-    workspaceId: String(item.workspaceId),
-    path: typeof item.path === 'string' ? canonicalExistingPath(item.path) : null,
-    sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds.map(String).sort() : [],
-  }))
-  return items.sort((left, right) => left.workspaceId.localeCompare(right.workspaceId))
-}
-
 function hasSelectedRow(frame: string, fragment: string): boolean {
   return frame.split('\n').some(line => line.includes('>') && line.includes(fragment))
 }
@@ -182,7 +148,7 @@ test('browses Host directory levels without registration and registers only on e
 
     const sessionsBefore = [...await scene.sessionIds()].sort()
     const logCountBefore = scene.hostSessionLogCount()
-    const workspacesBefore = await readWorkspaceBaseline(client, 'chooser before')
+    const workspacesBefore = await readWorkspaceBaseline(client, 'chooser before', canonicalClientCwd)
 
     // 1. Open `/sessions` -> select `Add directory` -> verify Host HOME prefill
     await waitForComposerDraft(client, '', 'chooser empty composer before /sessions')

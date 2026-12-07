@@ -7,6 +7,8 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  composerDraft,
+  matchesKnownDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -44,11 +46,28 @@ function shortSessionId(id: string): string {
 async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
   await client.press('/')
   await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
+  // The Search editor is its own owned single-line input. Clear it through
+  // that editor before typing the new full id.
   await client.press('Ctrl+U')
-  await waitFrameGone(client, sessionId, `${label}: previous search query cleared`, 30_000)
+  // The Search editor is the owned input; its own row proves the clear.
+  await waitFramePredicate(client, frame => searchInputValue(frame) === '',
+    `${label}: previous search query cleared`, 30_000)
   await client.type(sessionId)
   await client.press('Enter')
-  await waitFrame(client, `> ${shortSessionId(sessionId)}`, `${label}: result row focused`, 60_000)
+  // Session rows are title-first; the exact query plus the selected-result
+  // action bar is the identity, not the retired ID-first prefix.
+  await waitFramePredicate(client, frame => {
+    const selected = frame.split('\n').find(line => line.startsWith('> '))
+    return selected !== undefined && frame.includes(`Search: ${sessionId}`)
+      && (frame.includes('Open [Enter]') || frame.includes('Return [Enter]'))
+  }, `${label}: result row focused`, 60_000)
+  // The selected result's own read-only Inspector names the same Session
+  // identity. This is a positive target witness, not a generic selected row.
+  await client.press('F2')
+  await waitFrame(client, 'Session Inspector', `${label}: read-only Inspector opens`, 30_000)
+  await waitFrame(client, shortSessionId(sessionId), `${label}: Inspector names the exact selected Session`, 30_000)
+  await client.press('Escape')
+  await waitFrameGone(client, 'Session Inspector', `${label}: Inspector closes back to the result`, 30_000)
 }
 
 function messageText(message: Record<string, any> | undefined): string {
@@ -56,15 +75,6 @@ function messageText(message: Record<string, any> | undefined): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
-}
-
-function composerDraft(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯')
-    && !line.includes('[connection]'))
-  if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
 }
 
 async function waitForComposerDraft(
@@ -77,22 +87,7 @@ async function waitForComposerDraft(
   let last: string | undefined
   for (;;) {
     last = composerDraft(await client.text())
-    if (expected === '') {
-      // A defined marker is the positive current-editor-seat control: `undefined`
-      // means an overlay/transition, while `……` is the painted empty placeholder.
-      if (typeof last === 'string' && (last === '' || /^…{1,2}$/u.test(last))) {
-        const seat = await client.waitForSurfaceStatus(record => record.transport === 'connected'
-          && record.surfaceMounted === true, `${label}: current editor seat`,
-        Math.max(1, timeoutMs - (Date.now() - started)))
-        expect(seat.transport, `${label}: current seat transport`).toBe('connected')
-        expect(seat.surfaceMounted, `${label}: current surface is not mounted`).toBe(true)
-        last = composerDraft(await client.text())
-        if (typeof last === 'string' && (last === '' || /^…{1,2}$/u.test(last))) return
-        continue
-      }
-    } else if (last === expected) {
-      return
-    }
+    if (matchesKnownDraft(last, expected)) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the composer did not hold ${JSON.stringify(expected)} (observed ${JSON.stringify(last)})`)
     }
@@ -101,8 +96,17 @@ async function waitForComposerDraft(
 }
 
 async function submitKnown(client: SplitProcessClient, text: string, label: string): Promise<void> {
-  await waitForComposerDraft(client, '', `${label}: editor seat is ready`)
-  await client.submit(text)
+  // The caller knows the editor is empty; do not infer it from a placeholder.
+  // The exact target draft after typing is the positive witness.
+  await client.type(text)
+  await waitForComposerDraft(client, text, `${label}: full target draft`)
+  await client.press('Enter')
+}
+
+function searchInputValue(frame: string): string | undefined {
+  const row = frame.split('\n').find(line => line.startsWith('Search:'))
+  if (row === undefined) return undefined
+  return row.slice('Search:'.length).split(/\s{2,}/u)[0]?.trim()
 }
 
 async function waitFrame(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<void> {
@@ -112,6 +116,21 @@ async function waitFrame(client: SplitProcessClient, text: string, label: string
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: ${JSON.stringify(text)} was not painted`)
     }
+    await sleep(25)
+  }
+}
+
+async function waitFramePredicate(
+  client: SplitProcessClient,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await client.text()
+    if (predicate(frame)) return frame
+    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: no matching painted frame`)
     await sleep(25)
   }
 }
@@ -265,15 +284,11 @@ async function releaseOnce(path: string | null | undefined, label: string): Prom
   writeFileSync(path!, 'release\n', { mode: 0o600, flag: 'wx' })
 }
 
-async function exitNormally(client: SplitProcessClient, label: string): Promise<void> {
-  // A settlement key (for example the loser's late `n`) can remain in the
-  // composer as ordinary draft text; exitGracefully() appends `/exit` to it.
-  // An idle editor paints `……`, which is not real draft text.
-  const draft = composerDraft(await client.text())
-  if (draft !== undefined && draft !== '' && !/^…{1,2}$/u.test(draft)) {
-    await client.press('Ctrl+U')
-  }
-  await client.exitGracefully()
+async function exitNormally(client: SplitProcessClient, label: string, from = ''): Promise<void> {
+  // The caller passes the exact test-owned draft it still holds; omitted means
+  // the caller knows the editor is empty. The exit replaces only that known
+  // draft with the one exact /exit command. No clear-before-exit inference.
+  await client.exitGracefully(from)
   const exit = await client.close()
   expect(exit.code, `${label}: Client exit code`).toBe(0)
   expect(exit.signal, `${label}: Client exit signal`).toBeNull()
@@ -344,7 +359,14 @@ async function makeSessionNonblank(
   label: string,
 ): Promise<void> {
   const cut = eventCount(scene, sessionId)
-  await submitKnown(client, `${label}-c1-nonblank-seed`, label)
+  const prompt = `${label}-c1-nonblank-seed`
+  await submitKnown(client, prompt, label)
+  // Input acceptance is the exact full durable occurrence; only after it is
+  // proven does the answer wait mean a Host answer stall rather than an input
+  // failure.
+  await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'user/message' && messageText(event.data) === prompt,
+    `${label}: exact authored occurrence`)
   await scene.waitForSessionEvent(sessionId, cut,
     event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
     `${label}: seed answer`)
@@ -474,8 +496,8 @@ test('reads another Session without retaining it or admitting its Question', asy
     const lateBoundary = eventCount(scene, sessionX)
     await clientB.type('2')
     await waitForComposerDraft(clientB, '2', 'B late option became ordinary draft', 30_000)
-    await clientB.press('Ctrl+U')
-    await waitForComposerDraft(clientB, '', 'B late draft cleared', 30_000)
+    const clearedLateKey = await clientB.clearComposerDraft('2')
+    expect(clearedLateKey.ok, 'B late draft did not clear').toBe(true)
     expect(scene.sessionEvents(sessionX)!.slice(lateBoundary).some(event => event.type === 'tool/call'
       || event.type === 'tool/result' || event.type === 'turn/start' || event.type === 'turn/end'),
     'a late loser key produced Host activity').toBe(false)
@@ -550,9 +572,12 @@ test('reads another Session\'s Approval without retaining it and settles only af
     await submitKnown(clientA, '/sessions', 'A opens the Browser before Approval navigation')
     await waitFrame(clientA, 'Sessions ·', 'A Session Browser opened')
     await focusSearchResult(clientA, sessionX, 'A selects the Approval Session')
+    // The authoritative exact subtype is the readAuthority fact above; this
+    // frame is the presentation witness. At the fixed 180-column frame the
+    // right-hand key-fact group paints the stable visible prefix `Appro…`.
     await waitFrameAny(clientA,
-      ['Needs attention · Approval', 'Needs: Approval'],
-      'the shared Browser classifies the Approval row with its exact subtype')
+      ['Needs attention · Appro', 'Needs: Approval'],
+      'the shared Browser classifies the Approval row')
     const browserRead = await readFacts(clientA, 'A reads while the Approval row is selected')
     expect(browserRead.openSessionId, 'opening the Browser moved A off Y').toBe(sessionY)
     expectNotRetained(browserRead, sessionX, 'Browser selection did not retain the Approval Session')
@@ -603,8 +628,8 @@ test('reads another Session\'s Approval without retaining it and settles only af
       'the current Session lost its own view').toBeGreaterThanOrEqual(1)
     expect(await sessionInventory(scene), 'settled Approval read created a Session').toEqual(approvalInventory)
 
-    await exitNormally(clientB, 'B approval')
-    await exitNormally(clientA, 'A approval')
+    await exitNormally(clientB, 'B approval', 'n')
+    await exitNormally(clientA, 'A approval', 'y')
     await scene.stopHost(host)
   } catch (error) {
     primary = error
