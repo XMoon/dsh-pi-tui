@@ -294,7 +294,11 @@ async function main() {
   }
   const env = sanitizeTestEnvironment(process.env)
   let spawnArgs
+  let tempBase
   if (laneName === 'tmux') {
+    // tmux's Unix socket lives in the owned root. Use the system short
+    // base, not an arbitrary ambient path that can overflow sun_path.
+    if (process.platform !== 'win32') tempBase = '/tmp'
     const bin = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
     const shard = parseShard(args)
     const concurrency = parseConcurrency(args)
@@ -310,7 +314,7 @@ async function main() {
     console.error(`unknown test lane: ${laneName}\nlanes: ${lanes}`)
     return 2
   }
-  return runWithTempRoot({ command: process.execPath, args: spawnArgs, shell: false }, { cwd: ROOT, env })
+  return runWithTempRoot({ command: process.execPath, args: spawnArgs, shell: false }, { cwd: ROOT, env, tempBase })
 }
 
 /**

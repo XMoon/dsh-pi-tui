@@ -386,7 +386,9 @@ a directory and never overflows the OS's unix-socket path limit (a long
 worktree-rooted `TMUX_TMPDIR` does). A per-run random name keeps concurrent runs
 apart, and `tmux -L <name> display -p '#{socket_path}'` is how a caller finds the
 socket to remove, since `kill-server` can leave the file behind.
-`test/tmux/mouse-client.vitest.mjs` uses exactly this.
+`mise run test:tmux` uses a short runner-owned temp root for these sockets
+and runs its private server in the owned process group (`tmux -D`), so
+interruption can stop the server and remove the socket with the root.
 
 Every sequence this driver sends is **control-injected**. It proves the
 application's pointer route (decode → hit region → admission → sink); it is

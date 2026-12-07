@@ -2,7 +2,7 @@
  * Structural safety gates for the interactive tmux demo. The demo itself is
  * intentionally manual, but every run owns a unique output directory and
  * isolated DSH_HOME so concurrent runs cannot share runtime state.
- * @module test/tmux/tui-demo.test
+ * @module test/tmux/tui-demo.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -14,7 +14,6 @@ const script = await readFile(new URL('../../scripts/tmux/tui-demo.sh', import.m
 test('each tmux demo owns a private output directory and DSH_HOME', () => {
   assert.match(script, /OUT=\$\(mktemp -d \/tmp\/tui-demo\.XXXXXX\)/)
   assert.match(script, /DSH_HOME="\$OUT\/dsh-home"/)
-
 })
 
 test('the linked worktree profile and every tmux launch use isolated DSH_HOME', () => {

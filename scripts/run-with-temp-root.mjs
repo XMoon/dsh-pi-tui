@@ -113,11 +113,11 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url)
 
 /** Run one resolved child plan. The caller owns argv selection; this function
  * owns the child, its temp root and terminal status. */
-export async function runWithTempRoot(plan, { cwd = process.cwd(), env = process.env } = {}) {
+export async function runWithTempRoot(plan, { cwd = process.cwd(), env = process.env, tempBase } = {}) {
   // Keep the runner's temp root outside the checkout, even when its ambient
   // TMPDIR is checkout-local. The chosen path is canonical on macOS too.
   prepareDarwinKoffiTestAnchor()
-  const root = createTestTempRoot(ROOT)
+  const root = createTestTempRoot(ROOT, tempBase)
   const keep = env.DSH_TEST_KEEP_TMP === '1'
   // POSIX only: the direct child leads its own process group, which is what a
   // forwarded signal can address as a TREE. Windows has no group id, so it
