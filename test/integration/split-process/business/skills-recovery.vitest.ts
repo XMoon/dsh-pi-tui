@@ -135,13 +135,13 @@ test('reestablishes standing skill observation after carrier loss and Client dea
     await waitForPaintedSkills(first, '/catalog-recovery', {
       visible: ['RECOVERY BASELINE DESCRIPTION'],
       absent: ['RECOVERY AFTER CARRIER DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery re-armed baseline after the carrier loss')
+    }, 'recovery re-armed baseline after the carrier loss', { from: '/catalog-recovery' })
 
     writeSkill(project, 'catalog-recovery', 'RECOVERY AFTER CARRIER DESCRIPTION')
     await waitForPaintedSkills(first, '/catalog-recovery', {
       visible: ['RECOVERY AFTER CARRIER DESCRIPTION'],
       absent: ['RECOVERY BASELINE DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery hot update after the carrier loss')
+    }, 'recovery hot update after the carrier loss', { from: '/catalog-recovery' })
 
     // The caller returns the ordinary prompt before the exit: clear the owned
     // catalog query explicitly, then submit the exact /exit command.
@@ -201,7 +201,7 @@ test('reestablishes standing skill observation after carrier loss and Client dea
     await waitForPaintedSkills(replacement, '/catalog-recovery', {
       visible: ['RECOVERY AFTER REPLACEMENT DESCRIPTION'],
       absent: ['RECOVERY AFTER CARRIER DESCRIPTION', SKILL_BODY_SENTINEL],
-    }, 'recovery hot update after the replacement')
+    }, 'recovery hot update after the replacement', { from: '/catalog-recovery' })
 
     await replacement.exitGracefully('/catalog-recovery')
     await waitForHostWatch(scene, host, watches => watches === 0, 'recovery Host watches after the replacement exit')

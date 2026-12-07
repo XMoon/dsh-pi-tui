@@ -1669,6 +1669,11 @@ function canonicalExistingPath(path: string): string {
   }
 }
 
+function draftText(observation: ReturnType<typeof observeComposer>): string | undefined {
+  if (observation.kind === 'ambiguous') return undefined
+  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
+}
+
 class ProcessClient implements SplitProcessClient {
   readonly clientId: string
   readonly label: string
@@ -1912,11 +1917,12 @@ class ProcessClient implements SplitProcessClient {
   async clearComposerDraft(expected: string): Promise<{ ok: true } | { ok: false; reason: string }> {
     const observation = observeComposer(await this.text().catch(() => ''))
     if (observation.kind === 'empty') return { ok: true }
-    if (observation.kind === 'ambiguous') return { ok: false, reason: 'the composer seat is ambiguous' }
-    if (observation.text !== expected) {
+    const draft = draftText(observation)
+    if (draft === undefined) return { ok: false, reason: 'the composer seat is ambiguous' }
+    if (draft !== expected) {
       return {
         ok: false,
-        reason: `the visible draft ${JSON.stringify(observation.text)} is not the caller-known ${JSON.stringify(expected)}`,
+        reason: `the visible draft ${JSON.stringify(draft)} is not the caller-known ${JSON.stringify(expected)}`,
       }
     }
     await this.press('End')
@@ -1924,15 +1930,16 @@ class ProcessClient implements SplitProcessClient {
     const deadline = Date.now() + 5_000
     for (;;) {
       const after = observeComposer(await this.text().catch(() => ''))
-      if (after.kind === 'empty') return { ok: true }
-      if (after.kind === 'draft' && after.text !== expected) {
-        return { ok: false, reason: `the composer still holds ${JSON.stringify(after.text)}` }
+      const afterDraft = draftText(after)
+      if (afterDraft === '') return { ok: true }
+      if (afterDraft !== undefined && afterDraft !== expected) {
+        return { ok: false, reason: `the composer still holds ${JSON.stringify(afterDraft)}` }
       }
       if (Date.now() >= deadline) {
         return {
           ok: false,
-          reason: after.kind === 'draft'
-            ? `the composer still holds ${JSON.stringify(after.text)}`
+          reason: afterDraft !== undefined
+            ? `the composer still holds ${JSON.stringify(afterDraft)}`
             : 'the composer seat is ambiguous',
         }
       }
@@ -1975,13 +1982,12 @@ class ProcessClient implements SplitProcessClient {
     }
     // The caller has returned to a known ordinary prompt. `from` is the exact
     // test-owned draft it owns (empty when the caller knows the editor is
-    // empty). This helper only ever types the FULL command `/exit`; the real
-    // command menu paints its filter as `exit` after consuming the slash, so
-    // both visible forms belong to the same full command. A caller-supplied
-    // bare `exit` target is never used.
+    // empty). This helper types the full command `/exit` and requires exactly
+    // that admitted command; the normal full draft is observable.
     if (from !== '') {
       const observation = observeComposer(await this.text().catch(() => ''))
-      if (observation.kind !== 'draft' || observation.text !== from) {
+      const draft = draftText(observation)
+      if (draft !== from) {
         throw new Error(
           `${this.label}: refusing /exit: the visible draft is not the caller-known ${JSON.stringify(from)} (${JSON.stringify(observation)})`,
         )
@@ -1990,25 +1996,25 @@ class ProcessClient implements SplitProcessClient {
       await this.press(...Array.from({ length: Array.from(from).length }, () => 'Backspace'))
       const changedDeadline = Date.now() + 5_000
       for (;;) {
-        const after = observeComposer(await this.text().catch(() => ''))
-        if (after.kind === 'empty' || (after.kind === 'draft' && after.text !== from)) break
+        const afterDraft = draftText(observeComposer(await this.text().catch(() => '')))
+        if (afterDraft === '' || (afterDraft !== undefined && afterDraft !== from)) break
         if (Date.now() >= changedDeadline) {
-          throw new Error(`${this.label}: refusing /exit: the caller-known draft did not change (${JSON.stringify(after)})`)
+          throw new Error(`${this.label}: refusing /exit: the caller-known draft did not change (${JSON.stringify(afterDraft)})`)
         }
         await sleep(25)
       }
     }
     await this.type('/exit')
     const commandDeadline = Date.now() + 5_000
-    let command = observeComposer(await this.text().catch(() => ''))
-    while (command.kind !== 'draft' || (command.text !== '/exit' && command.text !== 'exit')) {
+    let command = draftText(observeComposer(await this.text().catch(() => '')))
+    while (command !== '/exit') {
       if (Date.now() >= commandDeadline) {
         throw new Error(
           `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
         )
       }
       await sleep(25)
-      command = observeComposer(await this.text().catch(() => ''))
+      command = draftText(observeComposer(await this.text().catch(() => '')))
     }
     await this.press('Enter')
     await this.#awaitExitAfterGesture('/exit')

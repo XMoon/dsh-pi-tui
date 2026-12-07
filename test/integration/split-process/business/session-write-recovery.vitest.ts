@@ -187,7 +187,7 @@ function headerCwd(event: SessionEvent): string | undefined {
 function composerDraftOf(frame: string): string | undefined {
   const observation = observeComposer(frame)
   if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
+  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 async function exitChat(client: SplitProcessClient, label: string, from = ''): Promise<void> {

@@ -79,7 +79,7 @@ function messageText(message: Record<string, any> | undefined): string {
 function composerDraft(frame: string): string | undefined {
   const observation = observeComposer(frame)
   if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
+  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 async function waitForComposerDraft(

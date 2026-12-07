@@ -162,7 +162,7 @@ function workspaceFolderOfLine(frame: string, row: string | undefined): string |
 function composerDraft(frame: string): string | undefined {
   const observation = observeComposer(frame)
   if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
+  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 async function waitForComposerDraft(
@@ -174,11 +174,7 @@ async function waitForComposerDraft(
   const started = Date.now()
   for (;;) {
     const draft = composerDraft(await client.text())
-    // The product may append its own trailing ellipsis after the COMPLETE
-    // known target at this geometry. That marker is display-only; the full
-    // caller-known target text must be present in the same draft. This is not
-    // an arbitrary prefix gate.
-    if (draft === expected || draft === `${expected}…`) return
+    if (draft === expected) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: composer draft was ${JSON.stringify(draft)}, expected ${JSON.stringify(expected)}`)
     }

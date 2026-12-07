@@ -21,11 +21,6 @@ import {
   type SplitProcessHostHandle,
 } from './split-process-fixture.ts'
 
-/** The ONE test-owned query this helper last typed per Client. It is not a
- *  product state: it lets a later wait replace only the draft the test itself
- *  created, never an arbitrary visible draft. */
-const lastComposerQuery = new WeakMap<SplitProcessClient, string>()
-
 /** A body marker that must never reach catalog metadata or the painted frame. */
 export const SKILL_BODY_SENTINEL = 'SKILL_BODY_NOT_CATALOG_METADATA'
 
@@ -88,7 +83,7 @@ export function makeProjectRoot(root: string): string {
 export function composerDraft(frame: string): string | undefined {
   const observation = observeComposer(frame)
   if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : observation.text
+  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 /** One active completion candidate as the list painted it. */
@@ -205,10 +200,7 @@ export async function clearComposer(
   options: { busy?: boolean; label: string },
 ): Promise<void> {
   const seat = await client.clearComposerDraft(expected)
-  if (seat.ok) {
-    lastComposerQuery.set(client, '')
-    return
-  }
+  if (seat.ok) return
   const failedFrame = await client.text().catch(() => '')
   throw new Error(`${options.label}: the caller-known draft did not clear (${seat.reason}); frame=${JSON.stringify(failedFrame.slice(-2000))}`)
 }
@@ -238,12 +230,7 @@ export async function replaceKnownDraft(
       || (observation.kind === 'draft' && observation.text !== from)
   }, `${label}: old draft changed`, 60_000)
   await client.type(to)
-  // The composer command menu paints the typed full `/command` as its filter
-  // without the leading slash. Both forms belong to the same caller-known full
-  // target; any other visible draft is refused.
-  await waitForFrame(client, frame => frame !== before && (composerDraft(frame) === to
-    || (to.startsWith('/') && composerDraft(frame) === to.slice(1))), `${label}: target draft`, 60_000)
-  lastComposerQuery.set(client, to)
+  await waitForFrame(client, frame => frame !== before && composerDraft(frame) === to, `${label}: target draft`, 60_000)
 }
 
 /** Put one known single-line command/prompt into the composer and submit it
@@ -259,11 +246,9 @@ export async function submitLine(
     await replaceKnownDraft(client, from, text, `${label} typed`)
   } else {
     await client.type(text)
-    await waitForFrame(client, f => composerDraft(f) === text
-      || (text.startsWith('/') && composerDraft(f) === text.slice(1)), `${label} typed`, 60_000)
+    await waitForFrame(client, f => composerDraft(f) === text, `${label} typed`, 60_000)
   }
   await client.press('Enter')
-  lastComposerQuery.set(client, '')
 }
 
 /** Open the real `/sessions` Workspace tree and its root `Add directory` row.
@@ -320,9 +305,10 @@ export async function waitForPaintedSkills(
   query: string,
   spec: { visible: readonly string[]; absent?: readonly string[] },
   label: string,
-  options: { timeoutMs?: number; busy?: boolean } = {},
+  options: { timeoutMs?: number; busy?: boolean; from?: string } = {},
 ): Promise<string> {
   const timeoutMs = options.timeoutMs ?? 120_000
+  const from = options.from ?? ''
   const absent = spec.absent ?? []
   const started = Date.now()
   let frame = ''
@@ -345,21 +331,20 @@ export async function waitForPaintedSkills(
       continue
     }
     if (draft !== query) {
-      // Change the query exactly ONCE from the query this helper itself typed.
-      // The frame only confirms the result; it is never the source of the draft
-      // to clear, and an idle `……` presentation is never classified as empty.
-      const current = lastComposerQuery.get(client) ?? ''
-      if (current === query) {
+      // `from` is the caller-owned previous query for this exact case. The
+      // helper never remembers or infers it: a same-query observation is
+      // passive, an empty prior is the caller-known initial state, and a
+      // different prior is the caller-known one-shot replacement target.
+      if (from === query) {
         await sleep(25)
         continue
       }
-      if (current === '') {
+      if (from === '') {
         await client.type(query)
         await waitForFrame(client, f => composerDraft(f) === query, `${label}: query typed`, 60_000)
       } else {
-        await replaceKnownDraft(client, current, query, `${label}: query`)
+        await replaceKnownDraft(client, from, query, `${label}: query`)
       }
-      lastComposerQuery.set(client, query)
     }
     await sleep(25)
   }
