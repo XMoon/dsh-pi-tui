@@ -973,23 +973,15 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     const sessionC = await openEmptySession(scene, clientC, 'pin C fresh Client Session')
     const inventoryAfterRestart = new Set(await scene.sessionIds())
     await openWorkspace(clientC, 'the fresh Client opens the Workspace after the restart')
-    await waitFramePredicate(clientC, frame => {
-      const lines = frame.split('\n')
-      // Tie the pinned row to the exact B seed fact and the unpinned sibling
-      // to the exact A seed fact. A broad `[pinned]` marker plus the shared
-      // fallback title could pass on an unrelated row.
-      const pinned = lines.findIndex(line => line.includes('pin B seed-c1-nonblank-seed')
-        && line.includes('[pinned]'))
-      const unpinnedSibling = lines.findIndex(line => line.includes('pin A seed-c1-nonblank-seed')
-        && !line.includes('[pinned]'))
-      return pinned >= 0 && unpinnedSibling >= 0 && pinned < unpinnedSibling
-    }, 'the fresh Client reads the durable pinned row leading its group', 60_000)
-
-    // Archive removes the pin and Unarchive never restores it, all through the
-    // SAME real Browser on the fresh Client.
+    // Auto-title is independent of the authored seed. Read the durable pin
+    // through the exact Session's admitted Actions page, not its display title.
     await focusSearchResult(clientC, sessionX, 'C selects the pinned sibling to archive')
     await clientC.press('F3')
     await waitFrame(clientC, 'Session Actions', 'C opens the pinned Actions page', 30_000)
+    await waitFramePredicate(clientC, frame => frame.includes('Session Actions')
+      && frame.includes(shortSessionId(sessionX)) && frame.includes('Unpin session [P]'),
+    'the fresh Client reads the durable pin of the exact sibling', 60_000)
+    // Archive removes the pin and Unarchive never restores it.
     await clientC.press('Down')
     await clientC.press('Enter')
     await waitFrame(clientC, 'Session archived', 'the Host archive removes the pin durably', 60_000)
@@ -1014,8 +1006,13 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     await clientC.press('Home')
     for (let step = 0; step < 5; step += 1) await clientC.press('Down')
     await clientC.press('Enter')
-    await waitFramePredicate(clientC, frame => frame.includes('pin B seed-c1-nonblank-seed')
-      && !frame.includes('[pinned]'),
+    await waitFramePredicate(clientC, frame => frame.includes(`Search: ${sessionX}`)
+      && frame.split('\n').some(line => line.startsWith('> '))
+      && frame.includes('Open [Enter]'),
+    'the same exact search restores the ordinary result', 60_000)
+    await clientC.press('F3')
+    await waitFramePredicate(clientC, frame => frame.includes('Session Actions') && frame.includes(shortSessionId(sessionX))
+      && frame.includes('Pin session [P]') && !frame.includes('Unpin session [P]'),
     'Unarchive restores the row without restoring the archived pin', 60_000)
     expect(transcriptEvents(durableEvents(scene, sessionX)), 'archive/unarchive + pin rounds mutated B history')
       .toEqual(transcriptEvents(durableXBefore))
@@ -1024,11 +1021,13 @@ test('pins a sibling through the real Actions page, reads it back across Clients
     expect(new Set(await scene.sessionIds()), 'the pin round trip created/removed a Session').toEqual(inventoryAfterRestart)
     expect(lastSurfaceStatus(clientC)?.openSessionId, 'the pin round trip switched the fresh Client').toBe(sessionC)
 
-    for (let step = 0; step < 3 && (await clientC.text()).includes('Sessions ·'); step += 1) {
-      await clientC.press('Escape')
-      await sleep(250)
-    }
+    await clientC.press('Escape')
+    await waitFramePredicate(clientC, frame => frame.includes(`Search: ${sessionX}`)
+      && frame.includes('Open [Enter]'), 'C closes the proved Actions page', 30_000)
+    await leaveSearchToBrowse(clientC, 'C returns from the exact search result')
+    await clientC.press('Escape')
     await waitFrameGone(clientC, 'Sessions ·', 'C closes the Workspace before exit')
+    await waitForComposerDraft(clientC, '', 'C restores the ordinary empty composer before exit')
     await exitClientNormally(clientC, 'workspace pin C')
     await scene.stopHost(host)
   } catch (error) {
