@@ -1669,7 +1669,10 @@ function canonicalExistingPath(path: string): string {
   }
 }
 
-function draftText(observation: ReturnType<typeof observeComposer>): string | undefined {
+/** The actual left draft column, before the composer's right-side status
+ *  chrome; undefined means the composer seat is not readable. */
+export function composerDraft(frame: string): string | undefined {
+  const observation = observeComposer(frame)
   if (observation.kind === 'ambiguous') return undefined
   return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
@@ -1915,9 +1918,10 @@ class ProcessClient implements SplitProcessClient {
    * BEFORE any Backspace. No Esc, Ctrl+U, placeholder or log whitelist is used.
    */
   async clearComposerDraft(expected: string): Promise<{ ok: true } | { ok: false; reason: string }> {
-    const observation = observeComposer(await this.text().catch(() => ''))
+    const frame = await this.text().catch(() => '')
+    const observation = observeComposer(frame)
     if (observation.kind === 'empty') return { ok: true }
-    const draft = draftText(observation)
+    const draft = composerDraft(frame)
     if (draft === undefined) return { ok: false, reason: 'the composer seat is ambiguous' }
     if (draft !== expected) {
       return {
@@ -1929,8 +1933,8 @@ class ProcessClient implements SplitProcessClient {
     await this.press(...Array.from({ length: Array.from(expected).length }, () => 'Backspace'))
     const deadline = Date.now() + 5_000
     for (;;) {
-      const after = observeComposer(await this.text().catch(() => ''))
-      const afterDraft = draftText(after)
+      const afterFrame = await this.text().catch(() => '')
+      const afterDraft = composerDraft(afterFrame)
       if (afterDraft === '') return { ok: true }
       if (afterDraft !== undefined && afterDraft !== expected) {
         return { ok: false, reason: `the composer still holds ${JSON.stringify(afterDraft)}` }
@@ -1985,8 +1989,9 @@ class ProcessClient implements SplitProcessClient {
     // empty). This helper types the full command `/exit` and requires exactly
     // that admitted command; the normal full draft is observable.
     if (from !== '') {
-      const observation = observeComposer(await this.text().catch(() => ''))
-      const draft = draftText(observation)
+      const frame = await this.text().catch(() => '')
+      const observation = observeComposer(frame)
+      const draft = composerDraft(frame)
       if (draft !== from) {
         throw new Error(
           `${this.label}: refusing /exit: the visible draft is not the caller-known ${JSON.stringify(from)} (${JSON.stringify(observation)})`,
@@ -1996,7 +2001,7 @@ class ProcessClient implements SplitProcessClient {
       await this.press(...Array.from({ length: Array.from(from).length }, () => 'Backspace'))
       const changedDeadline = Date.now() + 5_000
       for (;;) {
-        const afterDraft = draftText(observeComposer(await this.text().catch(() => '')))
+        const afterDraft = composerDraft(await this.text().catch(() => ''))
         if (afterDraft === '' || (afterDraft !== undefined && afterDraft !== from)) break
         if (Date.now() >= changedDeadline) {
           throw new Error(`${this.label}: refusing /exit: the caller-known draft did not change (${JSON.stringify(afterDraft)})`)
@@ -2006,7 +2011,7 @@ class ProcessClient implements SplitProcessClient {
     }
     await this.type('/exit')
     const commandDeadline = Date.now() + 5_000
-    let command = draftText(observeComposer(await this.text().catch(() => '')))
+    let command = composerDraft(await this.text().catch(() => ''))
     while (command !== '/exit') {
       if (Date.now() >= commandDeadline) {
         throw new Error(
@@ -2014,7 +2019,7 @@ class ProcessClient implements SplitProcessClient {
         )
       }
       await sleep(25)
-      command = draftText(observeComposer(await this.text().catch(() => '')))
+      command = composerDraft(await this.text().catch(() => ''))
     }
     await this.press('Enter')
     await this.#awaitExitAfterGesture('/exit')

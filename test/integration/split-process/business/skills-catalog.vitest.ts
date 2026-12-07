@@ -268,7 +268,7 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     await waitForPaintedSkills(clientB, '/attach', {
       visible: ['attach'],
       absent: [SKILL_BODY_SENTINEL],
-    }, 'standing B transition attach command', { from: '/catalog-' })
+    }, 'standing B transition attach command', { from: '' })
     await waitForPaintedSkills(clientB, '/copy', {
       visible: ['copy'],
       absent: [SKILL_BODY_SENTINEL],

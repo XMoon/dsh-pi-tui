@@ -8,7 +8,7 @@ import { expect, test } from 'vitest'
 import { readOfficialClientRecords } from '../../../support/split-process-client.ts'
 import {
   createSplitProcessScene,
-  observeComposer,
+  composerDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -157,12 +157,6 @@ function workspaceFolderOfLine(frame: string, row: string | undefined): string |
     if (/^[▾▸] /u.test(lines[cursor]!.trimStart())) return lines[cursor]!.trim()
   }
   return undefined
-}
-
-function composerDraft(frame: string): string | undefined {
-  const observation = observeComposer(frame)
-  if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 async function waitForComposerDraft(

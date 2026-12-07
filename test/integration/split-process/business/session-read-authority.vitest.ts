@@ -7,7 +7,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
-  observeComposer,
+  composerDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -74,12 +74,6 @@ function messageText(message: Record<string, any> | undefined): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
-}
-
-function composerDraft(frame: string): string | undefined {
-  const observation = observeComposer(frame)
-  if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 async function waitForComposerDraft(

@@ -7,7 +7,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
-  observeComposer,
+  composerDraft,
   type PublicDaemonLaunch,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -185,9 +185,7 @@ function headerCwd(event: SessionEvent): string | undefined {
 }
 
 function composerDraftOf(frame: string): string | undefined {
-  const observation = observeComposer(frame)
-  if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
+  return composerDraft(frame)
 }
 
 async function exitChat(client: SplitProcessClient, label: string, from = ''): Promise<void> {

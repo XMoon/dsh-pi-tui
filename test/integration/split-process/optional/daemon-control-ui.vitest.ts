@@ -27,7 +27,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 
 import {
   createSplitProcessScene,
-  observeComposer,
+  composerDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -318,10 +318,7 @@ async function closeSettings(client: SplitProcessClient, label: string): Promise
   await client.type('x')
   await waitForFrame(
     client,
-    frame => {
-      const composer = observeComposer(frame)
-      return composer.kind === 'draft' && composer.text === 'x'
-    },
+    frame => composerDraft(frame) === 'x',
     `${label}: restored composer input seat`,
     30_000,
   )

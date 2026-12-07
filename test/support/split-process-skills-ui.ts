@@ -16,10 +16,12 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { readOfficialClientRecords } from './split-process-client.ts'
 import {
-  observeComposer,
+  composerDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
 } from './split-process-fixture.ts'
+
+export { composerDraft } from './split-process-fixture.ts'
 
 /** A body marker that must never reach catalog metadata or the painted frame. */
 export const SKILL_BODY_SENTINEL = 'SKILL_BODY_NOT_CATALOG_METADATA'
@@ -77,13 +79,6 @@ export function makeProjectRoot(root: string): string {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'ignore' })
   return root
-}
-
-/** The exact composer draft, or undefined when the composer seat is not usable. */
-export function composerDraft(frame: string): string | undefined {
-  const observation = observeComposer(frame)
-  if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : (observation.text.split(/\s{2,}/u)[0] ?? '').trimEnd()
 }
 
 /** One active completion candidate as the list painted it. */
@@ -225,9 +220,8 @@ export async function replaceKnownDraft(
   // draft. An ambiguous/unreadable frame is never accepted as "changed"; the
   // caller must wait for a positive result before typing the next target.
   await waitForFrame(client, frame => {
-    const observation = observeComposer(frame)
-    return observation.kind === 'empty'
-      || (observation.kind === 'draft' && observation.text !== from)
+    const draft = composerDraft(frame)
+    return draft === '' || (draft !== undefined && draft !== from)
   }, `${label}: old draft changed`, 60_000)
   await client.type(to)
   await waitForFrame(client, frame => frame !== before && composerDraft(frame) === to, `${label}: target draft`, 60_000)
@@ -311,6 +305,16 @@ export async function waitForPaintedSkills(
   const from = options.from ?? ''
   const absent = spec.absent ?? []
   const started = Date.now()
+  // ONE caller-known edit before passive observation. A later differing paint
+  // is never authorization to type or replace again.
+  if (from !== query) {
+    if (from === '') {
+      await client.type(query)
+      await waitForFrame(client, f => composerDraft(f) === query, `${label}: query typed`, 60_000)
+    } else {
+      await replaceKnownDraft(client, from, query, `${label}: query`)
+    }
+  }
   let frame = ''
   for (;;) {
     frame = await client.text()
@@ -325,26 +329,6 @@ export async function waitForPaintedSkills(
     if (matched) return frame
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the completion never reached the expected state (visible=${JSON.stringify(spec.visible)}, absent=${JSON.stringify(absent)}, draft=${JSON.stringify(draft)}, rows=${JSON.stringify(candidates)})\n${frame.slice(-4000)}`)
-    }
-    if (draft === undefined) {
-      await sleep(25)
-      continue
-    }
-    if (draft !== query) {
-      // `from` is the caller-owned previous query for this exact case. The
-      // helper never remembers or infers it: a same-query observation is
-      // passive, an empty prior is the caller-known initial state, and a
-      // different prior is the caller-known one-shot replacement target.
-      if (from === query) {
-        await sleep(25)
-        continue
-      }
-      if (from === '') {
-        await client.type(query)
-        await waitForFrame(client, f => composerDraft(f) === query, `${label}: query typed`, 60_000)
-      } else {
-        await replaceKnownDraft(client, from, query, `${label}: query`)
-      }
     }
     await sleep(25)
   }

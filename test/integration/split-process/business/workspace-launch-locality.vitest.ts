@@ -20,7 +20,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
-  observeComposer,
+  composerDraft,
   readWorkspaceBaseline,
   type SessionEvent,
   type SplitProcessClient,
@@ -33,12 +33,6 @@ const MAX_REFUSAL_BODY_BYTES = 1024
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
-}
-
-function composerDraft(frame: string): string | undefined {
-  const observation = observeComposer(frame)
-  if (observation.kind === 'ambiguous') return undefined
-  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
 }
 
 async function waitForComposerDraft(
