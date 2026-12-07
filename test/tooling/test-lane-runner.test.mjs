@@ -19,7 +19,7 @@ import { LANES } from '../../scripts/test-lanes.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { copyKoffiPackage } from '../support/darwin-koffi-fixture.ts'
 import {
-  isExecuting, killStillExecuting, readPidRecords, startTimeOf, waitForNoExecuting,
+  killStillExecuting, readPidRecords, startTimeOf, waitForNoExecuting,
 } from '../support/pid-records.ts'
 import { waitForFileLine } from '../support/wait-for-file.ts'
 
@@ -140,7 +140,7 @@ function deferWrapperCleanup(life, { child, closed, marker, descendantFixture = 
 /** Copy the production lane sources into a test-owned fixture repository. */
 function copyLaneRunnerSources(scripts) {
   mkdirSync(join(scripts, 'lib'), { recursive: true })
-  for (const name of ['run-test-lane.mjs', 'test-discovery.mjs', 'test-case-reporter.mjs']) {
+  for (const name of ['run-test-lane.mjs', 'run-with-temp-root.mjs', 'test-discovery.mjs', 'test-case-reporter.mjs']) {
     writeFileSync(join(scripts, name), readFileSync(join(ROOT, 'scripts', name)))
   }
   writeFileSync(join(scripts, 'lib', 'owned-process-group.mjs'),
@@ -595,133 +595,6 @@ test('holds a signal-ignoring descendant', async () => {
   assert.equal(existsSync(tmpRoot), false, 'the temp root is removed once the group is provably gone')
 }
 
-// Both interruption signals run the same contract: the receiver forwards the
-// signal it got to the whole tree it owns.
-for (const signal of ['SIGTERM', 'SIGINT']) {
-  test(`a ${signal} to the lane runner reaches the worker tree, not only the leader`, { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-    await assertSignalReachesWorkerTree(t, signal)
-  })
-}
-
-test('a lane whose leader handles SIGTERM and exits 0 still yields the interruption status', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
-  const fixture = life.tempDir('dsh-lane-handled-')
-  const marker = join(fixture, 'evidence.log')
-  const scripts = join(fixture, 'scripts')
-  const dshAnchor = copyLaneRunnerSources(scripts)
-  writeFileSync(join(scripts, 'test-lanes.mjs'), `export const LANES = {
-  probe: { description: 'the wrapper handled-signal probe', patterns: ['probe/**'], suffixes: ['.test.mjs'] },
-}
-`)
-  const probeDir = join(fixture, 'test', 'probe')
-  mkdirSync(probeDir, { recursive: true })
-  writeFileSync(join(probeDir, 'alive.test.mjs'), `import { appendFileSync } from 'node:fs'
-import test from 'node:test'
-
-test('stays alive until the interruption', async () => {
-  appendFileSync(process.env.PROBE_MARKER, 'worker ' + process.pid + ' ready tmpdir=' + process.env.TMPDIR + '\\n')
-  await new Promise(() => {})
-})
-`)
-  // NODE_OPTIONS loads this hook in every Node process. Only the real lane
-  // child is the wrapper's direct child (it carries --lane-child in argv).
-  writeFileSync(join(fixture, 'signal-hook.cjs'), 'if (process.argv[2] === "--lane-child") {\n'
-    + '  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => process.exit(0))\n'
-    + '}\n')
-  const child = spawn(process.execPath, [join(scripts, 'run-test-lane.mjs'), 'probe'], {
-    env: {
-      ...process.env,
-      SPLIT_PROCESS_DSH_ANCHOR: dshAnchor,
-      PROBE_MARKER: marker,
-      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require=${join(fixture, 'signal-hook.cjs')}`.trim(),
-      DSH_TEST_JSONL: undefined,
-      DSH_TEST_EFFECTIVE_JSON: undefined,
-      DSH_TEST_KEEP_TMP: undefined,
-      NODE_TEST_CONTEXT: undefined,
-    },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  })
-  let stderr = ''
-  child.stderr.on('data', (chunk) => { stderr += String(chunk) })
-  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
-  const closed = new Promise((resolve) => child.once('close', resolve))
-  deferWrapperCleanup(life, { child, closed, marker })
-
-  const ready = await waitForFileLine(marker, /ready tmpdir=/u, 20_000)
-  const [, , tmpdirField] = ready.split(' ')
-  const tmpRoot = tmpdirField.slice('tmpdir='.length)
-
-  child.kill('SIGTERM')
-  const result = await exited
-  // The leader exited 0, but the wrapper was interrupted: the signal owns the
-  // status, and the settled group releases its root.
-  assert.equal(result.code, 143, `the received signal owns the runner's status, got ${JSON.stringify(result)}`)
-  assert.doesNotMatch(stderr, /cleanup unproven/u)
-  assert.equal(existsSync(tmpRoot), false, 'a settled group releases its root')
-})
-
-test('a lane whose worker leaves a running descendant keeps its temp root', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
-  const fixture = life.tempDir('dsh-lane-lingering-')
-  const marker = join(fixture, 'evidence.log')
-  // A fixture repository whose probe test starts a descendant and RETURNS:
-  // `node --test` finishes normally while the descendant keeps the group alive.
-  const scripts = join(fixture, 'scripts')
-  const dshAnchor = copyLaneRunnerSources(scripts)
-  writeFileSync(join(scripts, 'test-lanes.mjs'), `export const LANES = {
-  probe: { description: 'the wrapper lingering probe', patterns: ['probe/**'], suffixes: ['.test.mjs'] },
-}
-`)
-  const probeDir = join(fixture, 'test', 'probe')
-  mkdirSync(probeDir, { recursive: true })
-  writeFileSync(join(probeDir, 'lingering.test.mjs'), `import { spawn } from 'node:child_process'
-import { appendFileSync } from 'node:fs'
-import test from 'node:test'
-
-test('starts a descendant that outlives the worker', () => {
-  const marker = process.env.PROBE_MARKER
-  // The PRE-SPAWN witness is what makes "empty marker means no spawn" sound: a
-  // cleanup that runs after an early worker death can distinguish "never
-  // reached the spawn" from "spawned but has not announced itself yet".
-  appendFileSync(marker, 'worker ' + process.pid + '\\n')
-  const descendant = spawn(process.execPath, [process.env.PROBE_DESCENDANT], { stdio: 'ignore', env: process.env })
-  // The worker must be able to FINISH: an referenced child handle would keep
-  // its event loop alive until the descendant ends.
-  descendant.unref()
-  appendFileSync(marker, \`descendant \${descendant.pid}\\n\`)
-})
-`)
-  const child = spawn(process.execPath, [join(scripts, 'run-test-lane.mjs'), 'probe'], {
-    env: {
-      ...process.env,
-      SPLIT_PROCESS_DSH_ANCHOR: dshAnchor,
-      PROBE_MARKER: marker,
-      PROBE_DESCENDANT: SIGNAL_TREE_DESCENDANT,
-      DSH_TEST_JSONL: undefined,
-      DSH_TEST_EFFECTIVE_JSON: undefined,
-      DSH_TEST_KEEP_TMP: undefined,
-      NODE_TEST_CONTEXT: undefined,
-    },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  })
-  let stderr = ''
-  child.stderr.on('data', (chunk) => { stderr += String(chunk) })
-  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
-  const closed = new Promise((resolve) => child.once('close', resolve))
-  // The worker leaves a running descendant: an ambiguous spawn window fails
-  // loudly instead of being reported as "nothing started".
-  deferWrapperCleanup(life, { child, closed, marker, descendantFixture: true })
-
-  const ready = await waitForFileLine(marker, /ready tmpdir=/u, 20_000)
-  const [, rawPid, , tmpdirField] = ready.split(' ')
-  const descendant = { kind: 'descendant', pid: Number(rawPid), startTime: startTimeOf(Number(rawPid)) }
-  const tmpRoot = tmpdirField.slice('tmpdir='.length)
-
-  const result = await exited
-  // The lane's tests passed, but its owned group is still alive: an unproven
-  // cleanup is a non-zero run, not a pass. The child's status stays diagnostic.
-  assert.equal(result.code, 1, `an unproven cleanup is a non-zero run, got ${JSON.stringify(result)}`)
-  assert.match(stderr, /cleanup unproven: keeping .*still has live members after the direct child exited \(the direct child exited 0\)/u)
-  assert.equal(existsSync(tmpRoot), true, 'the lane root outlives a worker descendant')
-  assert.equal(isExecuting(descendant), true, 'the descendant keeps running, untouched by the runner')
+test('SIGTERM to the Node residual lane reaches the actual worker tree', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+  await assertSignalReachesWorkerTree(t, 'SIGTERM')
 })

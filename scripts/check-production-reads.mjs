@@ -32,7 +32,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { discoverTestFiles } from './test-discovery.mjs'
+import { discoverOrdinaryTestFiles } from './test-discovery.mjs'
 import { productionReads } from './production-reads.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
@@ -45,7 +45,7 @@ const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
  * guard is exercised against a disposable fixture tree.
  */
 export function checkProductionReads(testRoot, repoRoot = ROOT) {
-  const files = discoverTestFiles(testRoot, ['.test.ts', '.test.mjs'])
+  const files = discoverOrdinaryTestFiles(testRoot)
   const missing = []
   const unresolved = []
   let readCount = 0

@@ -1,53 +1,16 @@
 #!/usr/bin/env node
-/**
- * The test LANE runner: resolve a lane's membership through the discovery
- * rule and hand the in-memory file list to Node's test-runner API.
- *
- * The lane's membership is a PATTERN, not a hand-maintained path list, so a
- * test that moves into an ownership directory cannot silently stop being
- * discovered. The patterns live in `scripts/test-lanes.mjs`; the short-argv
- * child resolves them and runs Node's native test runner.
- *
- * The lane runner keeps the repository's execution contract:
- *
- *   - the child runs under the disposable temp root (TMPDIR/TMP/TEMP), so a
- *     forgotten fixture cleanup can only leave ONE runner root behind;
- *   - the child is spawned WITHOUT a shell, so no glob is ever expanded by
- *     a shell (the pattern resolution happens HERE, in Node);
- *   - a CLEAN run passes the child's exit code through, but an INTERRUPTED run
- *     reports the first received SIGINT/SIGTERM/SIGHUP (128+signo) even when
- *     the child handles the signal and exits 0. A cleanup that cannot be proven
- *     is NON-ZERO as well: the child's own status stays diagnostic, because a
- *     lane that leaves a live process in its owned group is not a pass;
- *   - an EMPTY lane fails closed — a lane that discovers nothing must never
- *     report green;
- *   - discovery is sorted; only sharded product tests use deterministic
- *     historical-cost ordering before Node's native partition;
- *   - SIGNALS: on POSIX the child leads its OWN process group, so a forwarded
- *     SIGINT/SIGTERM/SIGHUP reaches the workers and commands it started, and
- *     the temp root is removed only once the whole group is provably gone — a
- *     bounded grace, then ONE SIGKILL escalation. The direct child's `close`
- *     alone is not the group's end, on a NORMAL exit either: a lane whose
- *     workers left a process running keeps (and reports) its root instead of
- *     deleting a directory that process still uses. On Windows there is no
- *     group id to address, so the signal is forwarded to the direct child only.
- *
- * Usage: node scripts/run-test-lane.mjs <lane>
- * @module @xmoon76/dsh-pi-tui/scripts/run-test-lane
+/** Ordinary lane entry: native Vitest for tmux, Node for residual lanes.
+ * Shared containment owns each direct child with raw argv.
  */
-
-import { spawn } from 'node:child_process'
 import { execFileSync } from 'node:child_process'
-import { realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { run } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { resolveLane } from './test-discovery.mjs'
 import { LANES } from './test-lanes.mjs'
-import { groupStillAlive, stopOwnedGroup } from './lib/owned-process-group.mjs'
-import { createTestTempRoot } from './lib/test-temp-root.mjs'
-import { activateDarwinKoffiTestAnchor, prepareDarwinKoffiTestAnchor } from './lib/darwin-koffi-test-anchor.mjs'
+import { runWithTempRoot } from './run-with-temp-root.mjs'
 
 const ROOT = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
 const TEST_ROOT = join(ROOT, 'test')
@@ -321,150 +284,33 @@ async function runLaneChild(laneName, args) {
   await reporter(events, {})
 }
 
-function main() {
+async function main() {
   const laneName = process.argv[2]
   const args = process.argv.slice(3)
+  const lanes = [...Object.keys(LANES), 'tmux'].join(', ')
   if (laneName === undefined) {
-    console.error(`usage: node scripts/run-test-lane.mjs <lane> [--shard=<index>/<total>] [--test-concurrency=<n>]\nlanes: ${Object.keys(LANES).join(', ')}`)
-    process.exit(2)
+    console.error(`usage: node scripts/run-test-lane.mjs <lane> [--shard=<index>/<total>] [--test-concurrency=<n>]\nlanes: ${lanes}`)
+    return 2
   }
-  const lane = LANES[laneName]
-  if (lane === undefined) {
-    console.error(`unknown test lane: ${laneName}\nlanes: ${Object.keys(LANES).join(', ')}`)
-    process.exit(2)
-  }
-  // Prepare the tool-only anchor before spawning: a preparation failure must
-  // not leave a detached child running. It is activated only after spawn so the
-  // child keeps its caller-supplied environment.
-  prepareDarwinKoffiTestAnchor()
-  // No discovered file path is passed through argv. The child resolves the
-  // lane inside its own process and calls node:test.run({ files, shard }).
-  // Keep the runner's temp root outside the checkout, even when its ambient
-  // TMPDIR is checkout-local. The chosen path is canonical on macOS too.
-  const root = createTestTempRoot(ROOT)
-  const keep = process.env.DSH_TEST_KEEP_TMP === '1'
-  const spawnArgs = [fileURLToPath(import.meta.url), '--lane-child', laneName, ...args]
-
-  // POSIX only: the child leads its own process group, which is what a
-  // forwarded signal can address as a TREE (the `node --test` workers and the
-  // commands they started). Windows has no group id, so it keeps the previous
-  // direct-child forwarding.
-  const ownsGroup = process.platform !== 'win32'
-  const child = spawn(process.execPath, spawnArgs, {
-    cwd: ROOT,
-    stdio: 'inherit',
-    shell: false,
-    detached: ownsGroup,
-    env: { ...sanitizeTestEnvironment(process.env), TMPDIR: root, TMP: root, TEMP: root },
-  })
-  // Activate the tool-only anchor only AFTER the child inherited its environment:
-  // a real DSH Direct child must keep its own argv identity and never receive
-  // the wrapper's test fixture anchor.
-  activateDarwinKoffiTestAnchor()
-
-  let childResult
-  let resolveClosed
-  /** Resolves on the direct child's `close`, never on a group fact. */
-  const closed = new Promise((resolve) => { resolveClosed = resolve })
-  let finished = false
-  let teardownStarted = false
-
-  const disposeRoot = () => {
-    if (keep) {
-      process.stderr.write(`[run-test-lane] keeping ${root} (DSH_TEST_KEEP_TMP=1)\n`)
-      return
+  const env = sanitizeTestEnvironment(process.env)
+  let spawnArgs
+  if (laneName === 'tmux') {
+    const bin = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
+    const shard = parseShard(args)
+    const concurrency = parseConcurrency(args)
+    spawnArgs = [bin, 'run', '--config', 'vitest.config.ts', '--project', 'tmux', '--passWithNoTests=false']
+    if (shard !== undefined) spawnArgs.push(`--shard=${shard}`)
+    if (concurrency !== undefined) {
+      delete env.VITEST_MAX_WORKERS
+      spawnArgs.push(`--maxWorkers=${concurrency.slice('--test-concurrency='.length)}`)
     }
-    rmSync(root, { recursive: true, force: true })
+  } else if (Object.hasOwn(LANES, laneName)) {
+    spawnArgs = [fileURLToPath(import.meta.url), '--lane-child', laneName, ...args]
+  } else {
+    console.error(`unknown test lane: ${laneName}\nlanes: ${lanes}`)
+    return 2
   }
-
-  /**
-   * The ONE place the lane finishes: whatever combination of child close,
-   * spawn failure and signal teardown reaches it first, the temp root is
-   * removed at most once and the exit code is set at most once.
-   */
-  const SIGNAL_EXIT = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGABRT: 6, SIGKILL: 9, SIGTERM: 15 }
-  // The first interruption signal this wrapper received, if any. It owns the
-  // wrapper's exit status: a child that "handles" SIGTERM and exits 0 must not
-  // turn an interrupted run into a success.
-  let receivedSignal
-  /** The wrapper's OWN status; the child's result is diagnostic. */
-  const exitCodeOf = () => {
-    if (receivedSignal !== undefined) return 128 + (SIGNAL_EXIT[receivedSignal] ?? 0)
-    if (childResult === undefined) return 1
-    if (childResult.code !== null) return childResult.code
-    const signo = SIGNAL_EXIT[childResult.signal] ?? 0
-    return signo > 0 ? 128 + signo : 1
-  }
-  const describeChild = () => (childResult === undefined
-    ? 'the direct child did not finish'
-    : childResult.code !== null ? `the direct child exited ${childResult.code}` : `the direct child was terminated by ${childResult.signal}`)
-  const finish = (settled, detail) => {
-    if (finished) return
-    finished = true
-    if (settled) {
-      disposeRoot()
-    } else {
-      // The root IS the child's TMPDIR. Removing it while a descendant still
-      // runs would delete the very directory that process is using, so an
-      // unproven group keeps the root and says so instead of claiming a
-      // cleanup it cannot prove.
-      process.stderr.write(`[run-test-lane] cleanup unproven: keeping ${root}: ${detail} (${describeChild()})\n`)
-    }
-    // A cleanup that cannot be proven is NOT a pass: the run gets a non-zero
-    // status and the child's own result stays diagnostic. The interruption
-    // signal already makes the status non-zero on its own path.
-    process.exitCode = settled || receivedSignal !== undefined ? exitCodeOf() : 1
-  }
-
-  child.on('error', (error) => {
-    // A child that never spawned has no group and no status: the spawn failure
-    // wins and is reported as such.
-    if (finished) return
-    finished = true
-    disposeRoot()
-    console.error(`[run-test-lane] failed to spawn the test runner: ${error.message}`)
-    process.exitCode = 1
-  })
-  child.on('close', (code, signal) => {
-    childResult = { code, signal }
-    resolveClosed()
-    if (teardownStarted) return
-    // A normal close is only the DIRECT child's end. A worker or command it
-    // started can still be using the root, and the root must not be deleted
-    // underneath it — the same rule the signal path follows.
-    if (ownsGroup && groupStillAlive(child)) {
-      finish(false, `process group ${child.pid} still has live members after the direct child exited`)
-      return
-    }
-    finish(true)
-  })
-
-  const onSignal = (signal) => {
-    if (teardownStarted || finished) return
-    teardownStarted = true
-    receivedSignal = signal
-    void (async () => {
-      let settled = true
-      if (ownsGroup) {
-        settled = await stopOwnedGroup(child, signal)
-      } else {
-        try {
-          child.kill(signal)
-        } catch {
-          // The child may have settled between the check and the kill.
-        }
-      }
-      if (!settled) {
-        finish(false, `process group ${child.pid} still has live members after SIGKILL`)
-        return
-      }
-      await closed
-      finish(true)
-    })()
-  }
-  process.on('SIGINT', () => onSignal('SIGINT'))
-  process.on('SIGTERM', () => onSignal('SIGTERM'))
-  process.on('SIGHUP', () => onSignal('SIGHUP'))
+  return runWithTempRoot({ command: process.execPath, args: spawnArgs, shell: false }, { cwd: ROOT, env })
 }
 
 /**
@@ -491,6 +337,6 @@ if (isMainModule(fileURLToPath(import.meta.url))) {
       process.exitCode = 1
     })
   } else {
-    main()
+    process.exitCode = await main()
   }
 }

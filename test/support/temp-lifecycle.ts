@@ -21,7 +21,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { TestContext } from 'node:test'
 
 /** A teardown action; may be async and may return anything. */
 export type Cleanup = () => unknown
@@ -69,7 +68,7 @@ export function createTestTempDir(prefix: string, baseDirectory = tmpdir()): str
  * (aggregated when several) propagates through `t.after` so the suite/gate
  * sees the leak instead of silently keeping the directory.
  */
-export function testLifecycle(t: TestContext): TestLifecycle {
+export function testLifecycle(t: { after(cleanup: () => void | Promise<void>): void }): TestLifecycle {
   const disposers: Cleanup[] = []
   const tempDirs: string[] = []
   let retainOnFailure = false

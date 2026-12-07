@@ -20,9 +20,7 @@
  *     (the scripts, the CI context, the static ownership gates). It is kept
  *     OUT of the packed artifact path so the artifact never depends on the
  *     developer git/CI environment.
- *   - `tmux` — the tmux terminal-tooling tests (the historical `test:docs`
- *     name: the lane never tested `docs/**`, it proves the tmux terminal
- *     tooling).
+ * Native tmux discovery belongs to vitest.config.ts.
  *
  * @module @xmoon76/dsh-pi-tui/scripts/test-lanes
  */
@@ -45,10 +43,5 @@ export const LANES = {
     description: 'the development and release tooling suite',
     patterns: ['tooling/**', 'architecture/**'],
     suffixes: ['.test.mjs', '.test.ts'],
-  },
-  tmux: {
-    description: 'the tmux terminal-tooling suite',
-    patterns: ['tmux/**'],
-    suffixes: ['.test.mjs'],
   },
 }
