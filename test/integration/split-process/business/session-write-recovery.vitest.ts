@@ -214,8 +214,8 @@ function composerDraftOf(frame: string): string | undefined {
   return draft.trimEnd()
 }
 
-async function exitChat(client: SplitProcessClient, label: string): Promise<void> {
-  if (!client.closed) await client.exitGracefully()
+async function exitChat(client: SplitProcessClient, label: string, from = ''): Promise<void> {
+  if (!client.closed) await client.exitGracefully(from)
   const facts = await client.close()
   expect(facts.code, `${label}: exit code`).toBe(0)
   expect(facts.signal, `${label}: exit signal`).toBeNull()
@@ -538,7 +538,7 @@ test('a dropped prompt ACK reconciles once through the live Host without replayi
     expect(disposition, 'ACK-drop: one legal settled Composer disposition').toBeDefined()
     expect(client.readRecords().filter(record => record?.m4b2s === 'qualification'
       && record.op === 'prompt-ack-dropped')).toHaveLength(1)
-    await exitChat(client, 'ACK-drop')
+    await exitChat(client, 'ACK-drop', disposition === 'unknown' ? token : '')
     client = undefined
 
     const fresh = await scene.startClient({

@@ -144,7 +144,17 @@ async function openApprovalDetail(client: SplitProcessClient, label: string): Pr
       .catch(() => false)
     if (opened) break
   }
-  await waitForFrame(client, frame => frame.includes('Settings · Categories'), `${label} Settings root`)
+  const settingsRoot = await waitForFrame(client, frame => frame.includes('Settings · Categories'), `${label} Settings root`)
+  if (settingsRoot.includes('Actions') && settingsRoot.includes('Source')) {
+    // /settings can reopen on the last Plugin detail page with the right pane
+    // focused. Back to its category list, then move focus to the category rail
+    // so the following Down keys own the rail selection.
+    await client.press('Escape')
+    await waitForFrame(client, frame => !frame.includes('Source') || !frame.includes('Description'),
+      `${label} Settings detail back`, 10_000)
+    await client.press('Tab')
+    await waitForFrame(client, frame => frame.includes('Settings · Categories'), `${label} Settings rail focus`, 5_000)
+  }
   // The root title can paint one frame before the category rail owns its
   // selected row. Prove the rail's positive selection before a Down can be
   // routed to the right pane.
