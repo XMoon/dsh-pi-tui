@@ -173,10 +173,12 @@ test('rejects a replaced launch directory on the sessionless first submit and cr
     host = await scene.startHost()
     const origin = host.ready.localHost?.origin
     const instanceId = host.ready.localHost?.instanceId
+    const hostPid = host.ready.localHost?.hostPid
     expect(origin, 'the Host publication must expose its origin').toBeTypeOf('string')
     expect(origin).not.toBe('')
     expect(instanceId, 'the Host publication must expose its instanceId').toBeTypeOf('string')
     expect(instanceId).not.toBe('')
+    expect(hostPid, 'the Host publication must expose its hostPid').toBeTypeOf('number')
 
     const clientHome = join(scene.workDir, 'launch-client-home')
     mkdirSync(clientHome, { recursive: true, mode: 0o700 })
@@ -283,17 +285,25 @@ test('rejects a replaced launch directory on the sessionless first submit and cr
       .toEqual([newSessionId])
     expect(scene.hostSessionLogCount(), 'the explicit submit created a second Session log').toBe(1)
     const finalEvents = scene.sessionEvents(newSessionId) ?? []
-    expect(finalEvents.filter(event => isHumanUserEvent(event, refusedPrompt)),
-      'the retained prompt was not the one human occurrence').toHaveLength(1)
+    // One legal human occurrence and no non-user replay hidden behind the
+    // human-only filter.
+    const sameTextOccurrences = finalEvents.filter(event =>
+      event.type === 'user/message' && messageText(event.data) === refusedPrompt)
+    expect(sameTextOccurrences, 'the retained prompt did not have exactly one occurrence').toHaveLength(1)
+    expect(sameTextOccurrences[0]!.data?.source?.kind, 'the retained prompt is not human-sourced').toBe('user')
     expect(finalEvents.some(event => event.type === 'turn/end'
       && event.data?.turn === settled.turn && event.data?.reason?.kind === 'completed'),
     'the explicit Turn did not complete on the Host').toBe(true)
 
-    // 6. Normal exit, then the normal Host stop owned by this Scene.
+    // 6. Normal Client exit leaves the Host alive; only then the normal Host
+    // stop owned by this Scene.
     await client.exitGracefully()
     const exit = await client.close()
     expect(exit.code, 'Client exit code').toBe(0)
     expect(exit.signal).toBeNull()
+    const hostAfterClientExit = await scene.hostStatus(host)
+    expect(hostAfterClientExit.localHost?.hostPid, 'the Host died with the Client').toBe(hostPid)
+    expect(hostAfterClientExit.localHost?.instanceId, 'the Host identity changed with the Client exit').toBe(instanceId)
     await scene.stopHost(host)
   } catch (error) {
     primary = error

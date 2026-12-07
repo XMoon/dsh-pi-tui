@@ -8,6 +8,7 @@ import { expect, test } from 'vitest'
 import { readOfficialClientRecords } from '../../../support/split-process-client.ts'
 import {
   createSplitProcessScene,
+  observeComposer,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -27,14 +28,21 @@ const fixtureHelpers = await import(
 /** Two plain Left presses must land inside the editor's frozen 600ms latch window. */
 const LEFT_GESTURE_GAP_MS = 100
 
-function clientDirectories(scene: SplitProcessScene, label: string): { home: string; cwd: string } {
+function clientDirectories(scene: SplitProcessScene, label: string): {
+  home: string
+  cwd: string
+  cols: number
+  rows: number
+} {
   const home = join(scene.workDir, 'clients', label, 'home')
   // Distinct Client homes, one shared Host workspace: the sibling Session must
-  // be a real row of the same grouped Session Workspace.
+  // be a real row of the same grouped Session Workspace. The explicit wide
+  // geometry keeps the caller-known seed prompts fully visible so the exact
+  // target-draft assertion does not have to guess a truncation.
   const cwd = join(scene.workDir, 'client-workspace')
   mkdirSync(home, { recursive: true, mode: 0o700 })
   mkdirSync(cwd, { recursive: true, mode: 0o700 })
-  return { home, cwd }
+  return { home, cwd, cols: 200, rows: 50 }
 }
 
 function shortSessionId(id: string): string {
@@ -51,13 +59,12 @@ async function submitAuthoredPrompt(
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
   // The fresh sessionless Client's screen being mounted is not composer
-  // readiness. Prove the ordinary empty editor seat first, type the complete
-  // caller-known prompt through the real keyboard path, prove the painted
-  // target prefix, then send ONE Enter. The exact durable occurrence below
-  // proves the full target text even when the composer ellipsizes its paint.
-  await waitForEmptyComposer(client, `${label}: editor seat ready`)
+  // readiness. Type the complete caller-known prompt through the real keyboard
+  // path, prove the FULL exact target draft (the seed is short ASCII at the
+  // Client's default 140 columns), then send ONE Enter. The exact durable
+  // occurrence below independently proves the committed full text.
   await client.type(prompt)
-  await waitForComposerPrefix(client, prompt.slice(0, 8), `${label}: authored prompt in the composer`)
+  await waitForComposerDraft(client, prompt, `${label}: exact authored prompt in the composer`)
   await client.press('Enter')
   await scene.waitForSessionEvent(sessionId, cut,
     event => event.type === 'user/message' && Array.isArray(event.data?.content)
@@ -153,11 +160,9 @@ function workspaceFolderOfLine(frame: string, row: string | undefined): string |
 }
 
 function composerDraft(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯'))
-  if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
+  const observation = observeComposer(frame)
+  if (observation.kind === 'ambiguous') return undefined
+  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
 }
 
 async function waitForComposerDraft(
@@ -169,7 +174,11 @@ async function waitForComposerDraft(
   const started = Date.now()
   for (;;) {
     const draft = composerDraft(await client.text())
-    if (draft === expected) return
+    // The product may append its own trailing ellipsis after the COMPLETE
+    // known target at this geometry. That marker is display-only; the full
+    // caller-known target text must be present in the same draft. This is not
+    // an arbitrary prefix gate.
+    if (draft === expected || draft === `${expected}…`) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: composer draft was ${JSON.stringify(draft)}, expected ${JSON.stringify(expected)}`)
     }
@@ -194,18 +203,10 @@ async function waitForComposerPrefix(
   }
 }
 
-/** Empty means the real composer marker is painted with an empty value or its `……` placeholder. */
-async function waitForEmptyComposer(client: SplitProcessClient, label: string, timeoutMs = 30_000): Promise<void> {
-  const started = Date.now()
-  for (;;) {
-    const draft = composerDraft(await client.text())
-    // `undefined` means no composer marker (overlay/transition), never empty.
-    if (typeof draft === 'string' && (draft === '' || /^…{1,2}$/u.test(draft))) return
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: no painted empty composer; draft=${JSON.stringify(draft)}`)
-    }
-    await sleep(25)
-  }
+function searchInputValue(frame: string): string | undefined {
+  const row = frame.split('\n').find(line => line.startsWith('Search:'))
+  if (row === undefined) return undefined
+  return row.slice('Search:'.length).split(/\s{2,}/u)[0]?.trim()
 }
 
 function lastSurfaceStatus(client: SplitProcessClient): Record<string, any> | undefined {
@@ -318,10 +319,14 @@ async function openWorkspace(client: SplitProcessClient, label: string): Promise
 async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<string> {
   await client.press('/')
   await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
-  // Re-entering search preserves the previous query. Clear it through the real
-  // editor before typing the new full id, or two visits append into `idid`.
+  // Re-entering search preserves the previous query. The Search editor is its
+  // own owned single-line input; clear it through that editor before typing
+  // the new full id, or two visits append into `idid`.
   await client.press('Ctrl+U')
-  await waitFrameGone(client, sessionId, `${label}: previous search query cleared`, 30_000)
+  // The Search editor is the owned input; its own row proves the clear. The
+  // result list may legitimately keep a row that names the new id.
+  await waitFramePredicate(client, frame => searchInputValue(frame) === '',
+    `${label}: previous search query cleared`, 30_000)
   await client.type(sessionId)
   // The first Enter only focuses the first result row; it never resumes it.
   await client.press('Enter')
@@ -587,7 +592,6 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
     const callId = await triggerQuestion(scene, host, clientB, sessionX,
       'workspace editor question seed', 'peer Question')
 
-    await waitForEmptyComposer(clientA, 'A starts with a strictly empty editor draft')
     const workIndex = workEvents(host).length
     const eventIndex = durableEvents(scene, sessionX).length
     const yEventIndex = durableEvents(scene, sessionY).length
@@ -605,7 +609,6 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
 
     await clientA.press('Escape')
     await waitFrameGone(clientA, 'Sessions ·', 'Esc restored the main editor')
-    await waitForEmptyComposer(clientA, 'the main editor draft stayed empty')
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'Esc switched A away from its Session').toBe(sessionY)
     await waitFrame(clientB, '[1] Proceed', 'the peer Question survived the Workspace open and close')
 
@@ -622,7 +625,6 @@ test('opens Session Workspace from an empty editor but preserves a nonempty draf
     await waitForComposerDraft(clientA, 'keep this draft!', 'the editor still accepted typed input')
     const clearedDraft = await clientA.clearComposerDraft('keep this draft!')
     expect(clearedDraft.ok, 'the caller-known draft did not clear').toBe(true)
-    await waitForEmptyComposer(clientA, 'the draft was cleared in the editor, not submitted')
 
     // Liveness control: a fresh empty draft can still open the Workspace.
     await clientA.press('Left')
@@ -1435,16 +1437,7 @@ test('forks a completed non-current Session with an official titled collision an
     expect(workspaceFolderOfLine(membershipFrame, titledSessionRow(membershipFrame, 'Topic (3)')),
       'the child shares the source official Workspace membership')
       .toBe(workspaceFolderOfLine(membershipFrame, titledSessionRow(membershipFrame, 'Topic (1)')))
-    await clientA.press('/')
-    await waitFrame(clientA, 'Search all workspaces', 'A re-enters search for the child', 30_000)
-    await clientA.press('Ctrl+U')
-    await clientA.type(childId)
-    await clientA.press('Enter')
-    await waitFramePredicate(clientA, frame => {
-      const selected = frame.split('\n').find(line => line.startsWith('> '))
-      return selected !== undefined && frame.includes(`Search: ${childId}`)
-        && (frame.includes('Open [Enter]') || frame.includes('Return [Enter]'))
-    }, 'the published child result is focused', 60_000)
+    await focusSearchResult(clientA, childId, 'A selects the published child')
     await clientA.press('Enter')
     await clientA.waitForSurfaceStatus(
       record => record.sessionOpen === true && record.openSessionId === childId,

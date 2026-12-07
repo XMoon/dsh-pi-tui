@@ -1975,8 +1975,10 @@ class ProcessClient implements SplitProcessClient {
     }
     // The caller has returned to a known ordinary prompt. `from` is the exact
     // test-owned draft it owns (empty when the caller knows the editor is
-    // empty). Replace ONLY that known draft with the one exact /exit command;
-    // an unknown or polluted draft is refused before any Backspace.
+    // empty). This helper only ever types the FULL command `/exit`; the real
+    // command menu paints its filter as `exit` after consuming the slash, so
+    // both visible forms belong to the same full command. A caller-supplied
+    // bare `exit` target is never used.
     if (from !== '') {
       const observation = observeComposer(await this.text().catch(() => ''))
       if (observation.kind !== 'draft' || observation.text !== from) {

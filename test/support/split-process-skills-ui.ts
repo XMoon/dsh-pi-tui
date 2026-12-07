@@ -21,6 +21,11 @@ import {
   type SplitProcessHostHandle,
 } from './split-process-fixture.ts'
 
+/** The ONE test-owned query this helper last typed per Client. It is not a
+ *  product state: it lets a later wait replace only the draft the test itself
+ *  created, never an arbitrary visible draft. */
+const lastComposerQuery = new WeakMap<SplitProcessClient, string>()
+
 /** A body marker that must never reach catalog metadata or the painted frame. */
 export const SKILL_BODY_SENTINEL = 'SKILL_BODY_NOT_CATALOG_METADATA'
 
@@ -200,7 +205,10 @@ export async function clearComposer(
   options: { busy?: boolean; label: string },
 ): Promise<void> {
   const seat = await client.clearComposerDraft(expected)
-  if (seat.ok) return
+  if (seat.ok) {
+    lastComposerQuery.set(client, '')
+    return
+  }
   const failedFrame = await client.text().catch(() => '')
   throw new Error(`${options.label}: the caller-known draft did not clear (${seat.reason}); frame=${JSON.stringify(failedFrame.slice(-2000))}`)
 }
@@ -221,9 +229,21 @@ export async function replaceKnownDraft(
   }
   await client.press('End')
   await client.press(...Array.from({ length: Array.from(from).length }, () => 'Backspace'))
-  await waitForFrame(client, frame => composerDraft(frame) !== from, `${label}: old draft changed`, 60_000)
+  // A deleted known draft must become empty or visibly change to a DIFFERENT
+  // draft. An ambiguous/unreadable frame is never accepted as "changed"; the
+  // caller must wait for a positive result before typing the next target.
+  await waitForFrame(client, frame => {
+    const observation = observeComposer(frame)
+    return observation.kind === 'empty'
+      || (observation.kind === 'draft' && observation.text !== from)
+  }, `${label}: old draft changed`, 60_000)
   await client.type(to)
-  await waitForFrame(client, frame => frame !== before && composerDraft(frame) === to, `${label}: target draft`, 60_000)
+  // The composer command menu paints the typed full `/command` as its filter
+  // without the leading slash. Both forms belong to the same caller-known full
+  // target; any other visible draft is refused.
+  await waitForFrame(client, frame => frame !== before && (composerDraft(frame) === to
+    || (to.startsWith('/') && composerDraft(frame) === to.slice(1))), `${label}: target draft`, 60_000)
+  lastComposerQuery.set(client, to)
 }
 
 /** Put one known single-line command/prompt into the composer and submit it
@@ -239,9 +259,11 @@ export async function submitLine(
     await replaceKnownDraft(client, from, text, `${label} typed`)
   } else {
     await client.type(text)
-    await waitForFrame(client, f => composerDraft(f) === text, `${label} typed`, 60_000)
+    await waitForFrame(client, f => composerDraft(f) === text
+      || (text.startsWith('/') && composerDraft(f) === text.slice(1)), `${label} typed`, 60_000)
   }
   await client.press('Enter')
+  lastComposerQuery.set(client, '')
 }
 
 /** Open the real `/sessions` Workspace tree and its root `Add directory` row.
@@ -323,15 +345,21 @@ export async function waitForPaintedSkills(
       continue
     }
     if (draft !== query) {
-      // Change the query exactly ONCE from the owned visible draft; then
-      // passively wait for the real catalog/list commit. No timer re-edits and
-      // no Esc/Ctrl+C on the busy path.
-      if (draft === '' || draft === '……') {
+      // Change the query exactly ONCE from the query this helper itself typed.
+      // The frame only confirms the result; it is never the source of the draft
+      // to clear, and an idle `……` presentation is never classified as empty.
+      const current = lastComposerQuery.get(client) ?? ''
+      if (current === query) {
+        await sleep(25)
+        continue
+      }
+      if (current === '') {
         await client.type(query)
         await waitForFrame(client, f => composerDraft(f) === query, `${label}: query typed`, 60_000)
       } else {
-        await replaceKnownDraft(client, draft, query, `${label}: query`)
+        await replaceKnownDraft(client, current, query, `${label}: query`)
       }
+      lastComposerQuery.set(client, query)
     }
     await sleep(25)
   }

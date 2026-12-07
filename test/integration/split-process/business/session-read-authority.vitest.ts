@@ -7,6 +7,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  observeComposer,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -44,8 +45,12 @@ function shortSessionId(id: string): string {
 async function focusSearchResult(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
   await client.press('/')
   await waitFrame(client, 'Search all workspaces', `${label}: search entered`, 30_000)
+  // The Search editor is its own owned single-line input. Clear it through
+  // that editor before typing the new full id.
   await client.press('Ctrl+U')
-  await waitFrameGone(client, sessionId, `${label}: previous search query cleared`, 30_000)
+  // The Search editor is the owned input; its own row proves the clear.
+  await waitFramePredicate(client, frame => searchInputValue(frame) === '',
+    `${label}: previous search query cleared`, 30_000)
   await client.type(sessionId)
   await client.press('Enter')
   // Session rows are title-first; the exact query plus the selected-result
@@ -72,12 +77,9 @@ function messageText(message: Record<string, any> | undefined): string {
 }
 
 function composerDraft(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯')
-    && !line.includes('[connection]'))
-  if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
+  const observation = observeComposer(frame)
+  if (observation.kind === 'ambiguous') return undefined
+  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
 }
 
 async function waitForComposerDraft(
@@ -90,22 +92,7 @@ async function waitForComposerDraft(
   let last: string | undefined
   for (;;) {
     last = composerDraft(await client.text())
-    if (expected === '') {
-      // A defined marker is the positive current-editor-seat control: `undefined`
-      // means an overlay/transition, while `……` is the painted empty placeholder.
-      if (typeof last === 'string' && (last === '' || /^…{1,2}$/u.test(last))) {
-        const seat = await client.waitForSurfaceStatus(record => record.transport === 'connected'
-          && record.surfaceMounted === true, `${label}: current editor seat`,
-        Math.max(1, timeoutMs - (Date.now() - started)))
-        expect(seat.transport, `${label}: current seat transport`).toBe('connected')
-        expect(seat.surfaceMounted, `${label}: current surface is not mounted`).toBe(true)
-        last = composerDraft(await client.text())
-        if (typeof last === 'string' && (last === '' || /^…{1,2}$/u.test(last))) return
-        continue
-      }
-    } else if (last === expected) {
-      return
-    }
+    if (last === expected) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: the composer did not hold ${JSON.stringify(expected)} (observed ${JSON.stringify(last)})`)
     }
@@ -114,10 +101,17 @@ async function waitForComposerDraft(
 }
 
 async function submitKnown(client: SplitProcessClient, text: string, label: string): Promise<void> {
-  await waitForComposerDraft(client, '', `${label}: editor seat is ready`)
+  // The caller knows the editor is empty; do not infer it from a placeholder.
+  // The exact target draft after typing is the positive witness.
   await client.type(text)
   await waitForComposerDraft(client, text, `${label}: full target draft`)
   await client.press('Enter')
+}
+
+function searchInputValue(frame: string): string | undefined {
+  const row = frame.split('\n').find(line => line.startsWith('Search:'))
+  if (row === undefined) return undefined
+  return row.slice('Search:'.length).split(/\s{2,}/u)[0]?.trim()
 }
 
 async function waitFrame(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<void> {

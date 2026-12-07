@@ -23,6 +23,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { submitLine } from '../../../support/split-process-skills-ui.ts'
 
 const SESSION_A = 'policy-session-a'
 const SESSION_B = 'policy-session-b'
@@ -131,19 +132,9 @@ async function exitSettingsWorkspace(client: SplitProcessClient, label: string):
 async function openApprovalDetail(client: SplitProcessClient, label: string): Promise<string> {
   await exitSettingsWorkspace(client, `${label} before /settings`)
   await waitForFrame(client, frame => frame.includes('❯'), `${label} composer seat`, 60_000)
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await client.press('Ctrl+U')
-    await client.type('/settings')
-    const echoed = await waitForFrame(client, frame => frame.includes('❯ /settings'), `${label} /settings echo`, 3_000)
-      .then(() => true)
-      .catch(() => false)
-    if (!echoed) continue
-    await client.press('Enter')
-    const opened = await waitForFrame(client, frame => frame.includes('Settings · Categories'), `${label} Settings root`, 30_000)
-      .then(() => true)
-      .catch(() => false)
-    if (opened) break
-  }
+  // The caller knows the ordinary composer is empty after closing Settings.
+  // Submit the known command once; no blind Ctrl+U and no retry loop.
+  await submitLine(client, '/settings', `${label} /settings`)
   const settingsRoot = await waitForFrame(client, frame => frame.includes('Settings · Categories'), `${label} Settings root`)
   if (settingsRoot.includes('Actions') && settingsRoot.includes('Source')) {
     // /settings can reopen on the last Plugin detail page with the right pane
@@ -197,8 +188,7 @@ async function exitClientNormally(client: SplitProcessClient, label: string): Pr
   if (client.closed) return
   await exitSettingsWorkspace(client, `${label} before exit`)
   await waitForFrame(client, frame => frame.includes('❯'), `${label} composer before exit`, 60_000)
-  await client.press('Ctrl+U')
-  await client.submit('/exit')
+  await client.exitGracefully()
   expect(await client.close()).toEqual({ code: 0, signal: null })
 }
 
@@ -335,8 +325,7 @@ test('binds approval policy writes to the exact Session across Clients and a col
     // still reads its own `never` override independently of Session A's `ask`.
     await exitSettingsWorkspace(clientB, 'session-policy B before /resume')
     await waitForFrame(clientB, frame => frame.includes('❯'), 'B composer before /resume', 60_000)
-    await clientB.press('Ctrl+U')
-    await clientB.submit(`/resume ${SESSION_B}`)
+    await submitLine(clientB, `/resume ${SESSION_B}`, 'B resumes exact Session B')
     const switchedToB = await clientB.waitForSurfaceStatus(
       record => record.sessionOpen === true && record.openSessionId === SESSION_B,
       'Client B switched to exact Session B',
@@ -399,7 +388,6 @@ test('binds approval policy writes to the exact Session across Clients and a col
       if (client.closed) continue
       try {
         await exitSettingsWorkspace(client, `${client.label} teardown`)
-        await client.press('Ctrl+U')
       } catch (error) {
         teardownErrors.push(asError(error))
       }
