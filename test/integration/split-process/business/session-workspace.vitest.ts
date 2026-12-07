@@ -37,9 +37,8 @@ function clientDirectories(scene: SplitProcessScene, label: string): {
 } {
   const home = join(scene.workDir, 'clients', label, 'home')
   // Distinct Client homes, one shared Host workspace: the sibling Session must
-  // be a real row of the same grouped Session Workspace. The explicit wide
-  // geometry keeps the caller-known seed prompts fully visible so the exact
-  // target-draft assertion does not have to guess a truncation.
+  // be a real row of the same grouped Session Workspace. Wide geometry keeps
+  // the Workspace identity and action rows visible during real navigation.
   const cwd = join(scene.workDir, 'client-workspace')
   mkdirSync(home, { recursive: true, mode: 0o700 })
   mkdirSync(cwd, { recursive: true, mode: 0o700 })
@@ -50,7 +49,7 @@ function shortSessionId(id: string): string {
   return id.replace(/^session[-_]/i, '').slice(0, 8)
 }
 
-/** Fence a prompt commit on the painted draft and the exact durable occurrence. */
+/** Submit one plain prompt from the ordinary composer and prove its Host occurrence. */
 async function submitAuthoredPrompt(
   scene: SplitProcessScene,
   client: SplitProcessClient,
@@ -59,18 +58,19 @@ async function submitAuthoredPrompt(
   label: string,
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
-  // The fresh sessionless Client's screen being mounted is not composer
-  // readiness. Type the complete caller-known prompt through the real keyboard
-  // path, prove the FULL exact target draft (the seed is short ASCII at the
-  // Client's default 140 columns), then send ONE Enter. The exact durable
-  // occurrence below independently proves the committed full text.
+  // Separate input delivery from Enter: the complete caller-known input
+  // must reach the ordinary composer first. The fresh Host occurrence,
+  // not the painted draft, proves the exact submitted text.
   await client.type(prompt)
-  await waitForComposerDraft(client, prompt, `${label}: exact authored prompt in the composer`)
+  await waitForComposerPrefix(client, prompt, `${label}: complete authored input reached the composer`)
   await client.press('Enter')
-  await scene.waitForSessionEvent(sessionId, cut,
-    event => event.type === 'user/message' && Array.isArray(event.data?.content)
-      && event.data.content.some((part: Record<string, any>) => part?.text === prompt),
-    `${label}: exact authored occurrence`)
+  const authored = await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'user/message' && event.data?.source?.kind === 'user',
+    `${label}: fresh authored occurrence`)
+  const content = authored.data?.content
+  expect(Array.isArray(content), `${label}: authored content`).toBe(true)
+  expect(content.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
+    `${label}: complete authored text at the Host`).toBe(prompt)
   return cut
 }
 
