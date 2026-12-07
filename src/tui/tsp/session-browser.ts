@@ -325,7 +325,6 @@ function workspaceModel(panel: SessionBrowserPanel) {
     workspaces: snapshot?.facts ?? [],
     pinnedSessionIds: snapshot?.pinnedSessionIds ?? [],
     workspaceBaselineProven: snapshot?.baselineProven === true,
-    scope: { kind: 'all' },
     currentSessionId: panel.request.subject.currentSessionId,
     ...(panel.request.subject.currentSessionId === undefined && panel.nextCreateWorkspaceId !== undefined
       ? { nextCreateWorkspaceId: panel.nextCreateWorkspaceId }

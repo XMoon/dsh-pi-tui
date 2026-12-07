@@ -40,15 +40,6 @@ import type {
   SessionWorkspaceFact,
 } from '../../runtime/session-workspace-facts-port.ts'
 
-/** The browse scope. `pending` means the official Workspace baseline has not
- *  arrived yet: no membership judgment is made and every listed row shows. */
-export type SessionWorkspaceScope =
-  | { readonly kind: 'pending' }
-  | { readonly kind: 'all' }
-  | { readonly kind: 'current' }
-  | { readonly kind: 'workspace'; readonly workspaceId: string }
-  | { readonly kind: 'unassigned' }
-
 /** Priority inside one official Workspace group; never a global group axis. */
 export type SessionWorkspacePriority = SessionBrowserPriority
 export type SessionWorkspaceGroup = SessionWorkspacePriority
@@ -205,13 +196,6 @@ export function workspaceDisplayLabels(
   return labels
 }
 
-/** What the header may claim about Sessions OUTSIDE the current scope.
- *  `unknown` means the proof of "0" is missing and no number may be painted. */
-export type SessionWorkspaceOutsideAttention =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'count'; readonly count: number }
-  | { readonly kind: 'unknown' }
-
 export interface SessionWorkspaceView {
   /** The Client-local grouping this frame really renders. */
   readonly groupMode: SessionBrowserGroupMode
@@ -222,7 +206,6 @@ export interface SessionWorkspaceView {
   /** Flat fallback for a missing Workspace baseline. */
   readonly listIds: readonly string[]
   readonly rowsById: ReadonlyMap<string, SessionWorkspaceRowFact>
-  readonly outsideAttention: SessionWorkspaceOutsideAttention
   /** The ONE Workspace whose official membership proves `current`; undefined
    *  when sessionless, absent or ambiguous. */
   readonly currentWorkspaceId: string | undefined
@@ -260,10 +243,8 @@ export interface SessionWorkspaceViewInput {
   readonly pinnedSessionIds: readonly string[]
   /** Whether this open received a valid official Workspace baseline. */
   readonly workspaceBaselineProven: boolean
-  readonly scope: SessionWorkspaceScope
   readonly currentSessionId: string | undefined
   readonly nextCreateWorkspaceId?: string
-  readonly legacyGroupMode?: boolean
   /** The previous list order: the deterministic tie-break after `updatedAt`. */
   readonly priorIdOrder?: readonly string[]
 }
@@ -559,31 +540,6 @@ export function workspaceMembershipOf(
   return { kind: 'assigned', workspaceIds }
 }
 
-/** Whether one classified row belongs to the current browse scope. */
-function inScope(
-  fact: SessionWorkspaceRowFact,
-  scope: SessionWorkspaceScope,
-  currentWorkspaceId: string | undefined,
-  baselineProven: boolean,
-): boolean {
-  switch (scope.kind) {
-    case 'pending':
-    case 'all':
-      return true
-    case 'current':
-      if (currentWorkspaceId === undefined) return false
-      return fact.membership.kind !== 'unknown'
-        && fact.membership.kind !== 'unassigned'
-        && fact.membership.workspaceIds.includes(currentWorkspaceId)
-    case 'workspace':
-      return fact.membership.kind !== 'unknown'
-        && fact.membership.kind !== 'unassigned'
-        && fact.membership.workspaceIds.includes(scope.workspaceId)
-    case 'unassigned':
-      return baselineProven && fact.membership.kind === 'unassigned'
-  }
-}
-
 /** Build the ONE view of one frame. Every input is an official fact or the
  *  previous pure ordering; nothing here reads, writes or invents a Session. */
 export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): SessionWorkspaceView {
@@ -684,40 +640,25 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
     return rosterIndex.get(left.sessionId)! - rosterIndex.get(right.sessionId)!
   }
 
-  if (input.legacyGroupMode) {
-    const scoped = classified.filter(fact => inScope(fact, input.scope, currentWorkspaceId, input.workspaceBaselineProven))
-    const groups: SessionWorkspaceGroupView[] = []
-    const listIds: string[] = []
-    for (const kind of ['needs', 'working', 'unread', 'recent'] as const) {
-      const ids = scoped.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
-      if (ids.length === 0) continue
-      groups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0, official: false })
-      listIds.push(...ids)
-    }
-    return { groupMode, sortMode, groups, listIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
-  }
-
   if (!input.workspaceBaselineProven) {
-    const scoped = classified.filter(fact => inScope(fact, input.scope, currentWorkspaceId, false))
     const legacyGroups: SessionWorkspaceGroupView[] = []
     const legacyListIds: string[] = []
     if (sortMode === 'updated') {
       // Updated is the one order even without membership proof: official
       // timestamps and available Activity facts are still real.
-      legacyListIds.push(...scoped.sort(orderOf).map(fact => fact.sessionId))
+      legacyListIds.push(...classified.sort(orderOf).map(fact => fact.sessionId))
     } else {
       for (const kind of ['needs', 'working', 'unread', 'recent'] as const) {
-        const ids = scoped.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
+        const ids = classified.filter(fact => fact.priority === kind).sort(orderOf).map(fact => fact.sessionId)
         if (ids.length === 0) continue
         legacyGroups.push({ kind, workspaceId: kind, title: kind === 'needs' ? 'Needs attention' : kind === 'working' ? 'Working' : kind === 'unread' ? 'Completed · unread' : 'Recent', path: '', ids, unread: kind === 'unread' ? ids.length : 0, official: false })
         legacyListIds.push(...ids)
       }
     }
-    return { groupMode, sortMode, groups: legacyGroups, listIds: legacyListIds, rowsById, outsideAttention: { kind: 'none' }, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: false }
+    return { groupMode, sortMode, groups: legacyGroups, listIds: legacyListIds, rowsById, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: false }
   }
 
-  const listIds = classified
-    .filter(fact => inScope(fact, input.scope, currentWorkspaceId, input.workspaceBaselineProven))
+  const listIds = [...classified]
     .sort(orderOf)
     .map(fact => fact.sessionId)
 
@@ -745,20 +686,6 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       }
     }
   }
-  let outsideAttention: SessionWorkspaceOutsideAttention = { kind: 'none' }
-  if (input.scope.kind !== 'all' && input.scope.kind !== 'pending') {
-    let count = 0
-    let unknown = false
-    for (const fact of classified) {
-      if (inScope(fact, input.scope, currentWorkspaceId, input.workspaceBaselineProven)) continue
-      if (fact.answerable) {
-        count += 1
-        continue
-      }
-      if (fact.pending !== 'none') unknown = true
-    }
-    outsideAttention = unknown ? { kind: 'unknown' } : { kind: 'count', count }
-  }
 
-  return { groupMode, sortMode, groups, listIds, rowsById, outsideAttention, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
+  return { groupMode, sortMode, groups, listIds, rowsById, currentWorkspaceId, currentQuietBlankWorkspaceId, nextCreateWorkspaceId: input.nextCreateWorkspaceId, workspaceBaselineProven: input.workspaceBaselineProven }
 }

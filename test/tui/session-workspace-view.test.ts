@@ -31,10 +31,7 @@ import {
   workspaceFolderPath,
   workspaceMembershipOf,
   workspaceOwnDefaultExpanded,
-  type SessionWorkspaceScope,
 } from '../../src/tui/presentation/session-workspace-view.ts'
-
-const ALL: SessionWorkspaceScope = { kind: 'all' }
 
 function row(id: string, updatedAt: number, extra: Partial<SessionBrowserRow> = {}): SessionBrowserRow {
   return { id, updatedAt, createdAt: updatedAt, cwd: '/ws', live: false, ...extra }
@@ -86,7 +83,6 @@ function view(input: {
   readonly workspaces?: readonly SessionWorkspaceFact[]
   readonly proven?: boolean
   readonly pinnedSessionIds?: readonly string[]
-  readonly scope?: SessionWorkspaceScope
   readonly currentSessionId?: string
   readonly priorIdOrder?: readonly string[]
   readonly archiveFilter?: SessionBrowserArchiveFilter
@@ -104,7 +100,6 @@ function view(input: {
     workspaces: input.workspaces ?? [],
     workspaceBaselineProven: input.proven ?? false,
     pinnedSessionIds: input.pinnedSessionIds ?? [],
-    scope: input.scope ?? ALL,
     currentSessionId: input.currentSessionId,
     ...(input.priorIdOrder === undefined ? {} : { priorIdOrder: input.priorIdOrder }),
   })
@@ -523,7 +518,7 @@ test('unread never widens a quiet blank or search eligibility', () => {
   assert.equal(built.rowsById.has('blank'), false, 'unread alone does not force a quiet blank back into Browse')
   assert.equal(buildSessionWorkspaceView({
     rows: [blank], activity: undefined, answerEligibility: undefined, workspaces: [],
-    workspaceBaselineProven: false, pinnedSessionIds: [], scope: ALL, currentSessionId: undefined,
+    workspaceBaselineProven: false, pinnedSessionIds: [], currentSessionId: undefined,
   }).listIds.length, 0)
 })
 
@@ -555,77 +550,6 @@ test('the official Workspace membership is proved, ambiguous or unassigned — n
   // Without a valid baseline NOTHING is unassigned: the absence of membership
   // is not a proved fact.
   assert.deepEqual(workspaceMembershipOf(workspaces, 'session-cold', false), { kind: 'unknown' })
-
-  const built = view({
-    rows: [row('session-a', 4_000), row('session-ambiguous', 3_000), row('session-cold', 2_000)],
-    workspaces,
-    proven: true,
-    scope: { kind: 'workspace', workspaceId: 'ws-a' },
-  })
-  assert.deepEqual(built.listIds, ['session-a', 'session-ambiguous'])
-
-  const unassigned = view({
-    rows: [row('session-a', 4_000), row('session-ambiguous', 3_000), row('session-cold', 2_000)],
-    workspaces,
-    proven: true,
-    scope: { kind: 'unassigned' },
-  })
-  assert.deepEqual(unassigned.listIds, ['session-cold'])
-
-  const unproven = view({
-    rows: [row('session-cold', 2_000)],
-    workspaces,
-    proven: false,
-    scope: { kind: 'unassigned' },
-  })
-  assert.deepEqual(unproven.listIds, [])
-})
-
-test('outside attention is a count only when every outside candidate is proved', () => {
-  const rows = [row('session-in', 4_000), row('session-out-needs', 3_000), row('session-out-unknown', 2_000)]
-  const workspaces = [workspace('ws-a', ['session-in'])]
-  const base = {
-    rows,
-    workspaces,
-    proven: true,
-    scope: { kind: 'workspace', workspaceId: 'ws-a' } as const,
-  }
-  const counted = view({
-    ...base,
-    activity: [
-      activity('session-in', { attention: 'none', attentionSourceState: 'known' }),
-      question('session-out-needs'),
-      activity('session-out-unknown', { attention: 'none', attentionSourceState: 'known' }),
-    ],
-    eligibility: [live('session-out-needs')],
-  })
-  assert.deepEqual(counted.outsideAttention, { kind: 'count', count: 1 })
-
-  const unproved = view({
-    ...base,
-    activity: [
-      activity('session-in', { attention: 'none', attentionSourceState: 'known' }),
-      question('session-out-needs'),
-      activity('session-out-unknown', { attention: 'none', attentionSourceState: 'known' }),
-    ],
-    // No eligibility: the outside need is only a candidate, so "0" is unproved.
-    eligibility: [],
-  })
-  assert.deepEqual(unproved.outsideAttention, { kind: 'unknown' })
-
-  const zero = view({
-    ...base,
-    activity: [
-      activity('session-in', { attention: 'none', attentionSourceState: 'known' }),
-      activity('session-out-needs', { attention: 'none', attentionSourceState: 'known' }),
-      activity('session-out-unknown', { attention: 'none', attentionSourceState: 'known' }),
-    ],
-    eligibility: [],
-  })
-  assert.deepEqual(zero.outsideAttention, { kind: 'count', count: 0 })
-
-  const allScope = view({ ...base, scope: ALL })
-  assert.deepEqual(allScope.outsideAttention, { kind: 'none' })
 })
 
 test('equal updatedAt keeps the roster order, and the previous order breaks the tie on refresh', () => {
