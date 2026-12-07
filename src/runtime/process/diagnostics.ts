@@ -426,12 +426,13 @@ function installConsoleWrappers(scope: DiagnosticScope): void {
 function releaseScope(scope: DiagnosticScope): void {
   scope.refs -= 1
   if (scope.refs > 0) return
-  // A failed/unproven renderer release fenced a REAL TTY: the sole scope, its
-  // console interception and its writer stay alive until the process dies.
+  // A failed/unproven renderer release fenced EITHER real terminal descriptor:
+  // the sole scope and its role writer stay alive until the process dies, so a
+  // stdout-only launch (`2>file`) is protected exactly like an all-TTY one.
   // This is the one protection meaning; there is no second "keep lease" mode.
-  // A redirected fd has no protected terminal fact, so it releases normally
-  // (and never replays the abandoned pending buffer).
-  if (scope.abandoned && scope.stderrTty) return
+  // Only when BOTH descriptors are redirected may the scope release normally
+  // (still without replaying the abandoned pending buffer).
+  if (scope.abandoned && (scope.stdoutTty || scope.stderrTty)) return
   if (scopeSlot() === scope) setScopeSlot(undefined)
   // Restore the console BEFORE the buffered bytes reach the physical fd: the
   // pending flush is a raw write, never a second console call.

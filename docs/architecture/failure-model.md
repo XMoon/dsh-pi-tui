@@ -30,8 +30,8 @@ leaves one sink-loss record. Keep new lifecycle logging in diag, not just
 ctx.logger — a log line that only goes to ctx.logger is a log line that never
 exists here. Records that are persisted are never replayed.
 
-While the real fd 2 is a TTY, the Direct runner and the Split surface Client
-own ONE process diagnostic scope (shared across ESM/HMR generations):
+Every Direct runner and the Split surface Client own ONE process diagnostic
+scope (shared across ESM/HMR generations). While the real fd 2 is a TTY,
 `console.warn`/`console.error` — including third-party packages such as the
 official connection notice — are appended to the same role file instead of the
 renderer/editor-owned terminal. A record that cannot be persisted (log off,
@@ -40,25 +40,23 @@ pending buffer (64 KiB total; ordinary/profile records capped at 48 KiB; 4 KiB
 per record, UTF-8 safe and marked on truncation) and written once, through the
 original descriptor, after the LAST real owner releases the terminal. The configured
 `DSH_PI_TUI_LOG_LEVEL` is resolved once when the scope is created and filters
-ordinary console/borrowed records; opt-in profile records are the only explicit
-bypass. A real external editor child that inherited the terminal borrows the
-same scope for its lifetime, so a retired app generation cannot flush
-underneath it. An unproven terminal release gives the fence ONE meaning: the
-protected TTY stays fenced until the process terminates, pending
-physical-terminal delivery/replay is discarded, eligible ordinary file records
-continue, and a legitimate redirected fd keeps its immediate output. The
+ordinary console/borrowed records; opt-in profile records are the explicit
+bypass and keep their original writer outside a protected scope. A real
+external editor child that inherited the terminal borrows the same scope for
+its lifetime, so a retired app generation cannot flush underneath it. An
+unproven terminal release fences every real terminal descriptor: when stdout
+and/or stderr is a TTY, the abandoned scope and its role writer stay alive
+until the process terminates and pending physical-terminal delivery/replay is
+discarded; a descriptor that is not a TTY keeps its original immediate output,
+and fd2 console interception remains conditional on fd2 being a TTY. The
 registered runner disposer is the sole owner of the runner's diagnostic lease;
 a fatal catch that still owns the pre-registration lease settles it, while a
 transferred lease is settled only by that disposer after the complete teardown.
-A legitimate stderr redirect is not intercepted: it keeps immediate stderr
-output and normal file records. The Direct fatal line carries one explicit
-terminal report flag so the real failure is still visible after a successful
-file write. The Split Client entry keeps its single controlled human reporter.
-Opt-in profile lines (search, scroll, transcript) use the same protection but
-bypass the ordinary file level, and keep their original writer when no
-protected terminal exists. The narrow
-non-TTY model-listing tag special case in `src/startup.ts` remains only for a
-legitimate fd-2 redirect; the interactive Direct path no longer installs it.
+The Direct fatal line carries one explicit terminal report flag so the real
+failure is still visible after a successful file write. The Split Client entry
+keeps its single controlled human reporter. The narrow non-TTY model-listing
+tag special case in `src/startup.ts` remains only for a legitimate fd-2
+redirect; the interactive Direct path no longer installs it.
 
 The Daemon surface Client is a separate process and owns a SEPARATE fatal
 diagnostics contract (`src/app/remote-process/client-fatal-diagnostics.ts`).

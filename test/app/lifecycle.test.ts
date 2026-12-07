@@ -2258,10 +2258,9 @@ test('the lifecycle reports the TTY-release half separately from the batch', asy
   }
 })
 
-test('the fatal catch settles only the diagnostics lease it still owns', async () => {
-  const run = async (options: { readonly owns: boolean; readonly releaseOutcome: 'released' | 'failed' }) => {
+test('the fatal catch settles only the pre-transfer diagnostics lease', async () => {
+  const run = async (owns: boolean) => {
     let releases = 0
-    let abandons = 0
     let exits = 0
     const lifecycle = createFatalLifecycle({
       diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
@@ -2273,24 +2272,17 @@ test('the fatal catch settles only the diagnostics lease it still owns', async (
       retireOwnedSession: () => undefined,
       disposeSelectedTransport: () => undefined,
       terminalFatal: false,
-      ownsDiagnosticScope: () => options.owns,
+      ownsDiagnosticScope: () => owns,
       releaseDiagnosticScope: () => { releases += 1 },
-      abandonDiagnosticScope: () => { abandons += 1 },
-      surfaceReleaseOutcome: () => options.releaseOutcome,
       exit: () => { exits += 1 },
     })
     await lifecycle.handleStartupFailure(new Error('fatal diagnostics lease probe'))
-    return { releases, abandons, exits }
+    return { releases, exits }
   }
 
-  assert.deepEqual(await run({ owns: true, releaseOutcome: 'released' }),
-    { releases: 1, abandons: 0, exits: 1 },
-    'a pre-registration fatal with a proven release settles its own lease exactly once')
-  assert.deepEqual(await run({ owns: true, releaseOutcome: 'failed' }),
-    { releases: 1, abandons: 1, exits: 1 },
-    'a pre-registration fatal with an unproven release fences the scope and releases its lease')
-  assert.deepEqual(await run({ owns: false, releaseOutcome: 'failed' }),
-    { releases: 0, abandons: 0, exits: 1 },
+  assert.deepEqual(await run(true), { releases: 1, exits: 1 },
+    'a pre-registration fatal still owns and settles the lease exactly once')
+  assert.deepEqual(await run(false), { releases: 0, exits: 1 },
     'after transfer the registered runner disposer alone owns the lease; the fatal catch must not spend it early')
 })
 

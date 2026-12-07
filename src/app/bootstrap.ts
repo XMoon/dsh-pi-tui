@@ -485,12 +485,6 @@ export function applyRunnerWithRuntime(
    */
   let disposeSurfaceRef: (() => void) | undefined
   /**
-   * The surface teardown's SEPARATE TTY-release verdict, for the fatal catch:
-   * a batch failure that did not actually keep the terminal must not suppress
-   * the deferred human report, and a failed renderer release must.
-   */
-  let surfaceReleaseOutcomeRef: (() => 'released' | 'failed' | undefined) | undefined
-  /**
    * Direct only: the ONE Client-extension mount owner of this runner fiber and
    * the late-bound reconcile entry its surface Plugin Manager callback uses.
    * Both stay undefined on the Split branch (its surface revision owns them).
@@ -526,8 +520,6 @@ export function applyRunnerWithRuntime(
     terminalFatal: override === undefined,
     ownsDiagnosticScope: () => !runnerDisposalRegistered,
     releaseDiagnosticScope: () => { releaseRunnerScope?.() },
-    abandonDiagnosticScope,
-    surfaceReleaseOutcome: () => surfaceReleaseOutcomeRef?.(),
     exit,
   })
 
@@ -4412,7 +4404,6 @@ export function applyRunnerWithRuntime(
     // through this ref (M3-6 PR3 D3), assigned now — before `surface.start`
     // and any later startup operation can fail with the surface owner live.
     disposeSurfaceRef = surfaceLifecycle.disposeSurface
-    surfaceReleaseOutcomeRef = surfaceLifecycle.surfaceReleased
     /**
      * M6 UX PR1: the EXACT-owner daemon Stop used by the Busy Exit Choice.
      * The control admission wraps ONLY the official cancel request; the idle

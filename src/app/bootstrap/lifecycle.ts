@@ -473,9 +473,6 @@ export interface FatalLifecycleDeps {
    *  after the runner disposer was registered that owner alone settles it. */
   readonly ownsDiagnosticScope: () => boolean
   readonly releaseDiagnosticScope: () => void
-  readonly abandonDiagnosticScope: () => void
-  /** The TTY-release verdict of the shared surface teardown. */
-  readonly surfaceReleaseOutcome: () => 'released' | 'failed' | undefined
   /** The launcher's bounded exit request. */
   readonly exit: (code: number) => void
 }
@@ -503,8 +500,6 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
     terminalFatal,
     ownsDiagnosticScope,
     releaseDiagnosticScope,
-    abandonDiagnosticScope,
-    surfaceReleaseOutcome,
     exit,
   } = deps
 
@@ -544,12 +539,6 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
     } catch {
       // A throwing diagnostics channel must not block the teardown.
     }
-    // The terminal-release fact this fatal teardown really proved. A fatal
-    // before any surface owner never had a renderer/editor on the terminal, so
-    // it may release immediately; once the surface owner exists, ONLY the
-    // teardown's own release verdict decides whether buffered human output may
-    // be replayed.
-    let terminalReleased = true
     // Startup failure: cancel every in-flight lifecycle load, then tear
     // down. (The runner-internal cleanup() never ran — the body threw.)
     // The pre-mount status line has already been cleared above; the lifecycle
@@ -578,10 +567,6 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
           // A throwing diagnostics channel must not block the teardown.
         }
       }
-      // The batch may reject for an independent synchronous cleanup failure
-      // while the renderer itself really released. The SEPARATE verdict is the
-      // only authority for whether the physical terminal is safe to write.
-      terminalReleased = surfaceReleaseOutcome() === 'released'
     } else {
       // Terminal focus reporting (CSI ? 1004) may already be enabled when
       // the body threw BEFORE the surface owner existed — disable it here so
@@ -668,15 +653,10 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
     // transferred: that disposer settles the lease after the complete surface
     // → retirement → transport teardown, so spending the one-shot release here
     // could hand late diagnostics an unprotected fd or truncate pending output.
-    // A pre-registration fatal owns the lease and settles it here.
-    if (ownsDiagnosticScope()) {
-      if (terminalReleased) {
-        releaseDiagnosticScope()
-      } else {
-        abandonDiagnosticScope()
-        releaseDiagnosticScope()
-      }
-    }
+    // A pre-registration fatal cannot have acquired a renderer (acquisition is
+    // after registration), so its lease settles normally; the registered
+    // disposer owns the only unproven-release branch.
+    if (ownsDiagnosticScope()) releaseDiagnosticScope()
     try {
       exit(1)
     } catch {

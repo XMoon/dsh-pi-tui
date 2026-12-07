@@ -40,12 +40,13 @@ interface ProbeResult {
 }
 
 /** Write one probe module and run it under the platform's real-PTY `script(1)`. */
-function runPtyProbe(t: test.TestContext, source: string, env: NodeJS.ProcessEnv = {}): ProbeResult {
+function runPtyProbe(t: test.TestContext, source: string, env: NodeJS.ProcessEnv = {}, stderrRedirect?: string): ProbeResult {
   const life = testLifecycle(t)
   const dir = life.tempDir('runtime-diagnostics-pty-')
   const probe = join(dir, 'probe.mjs')
   writeFileSync(probe, source)
-  const plan = ptyScriptArgv(process.platform, `${shellQuote(process.execPath)} ${shellQuote(probe)}`)
+  const command = `${shellQuote(process.execPath)} ${shellQuote(probe)}${stderrRedirect === undefined ? '' : ` 2> ${shellQuote(stderrRedirect)}`}`
+  const plan = ptyScriptArgv(process.platform, command)
   if (plan.program === undefined) throw new Error(plan.unsupported ?? 'no system script(1)')
   const result = spawnSync(plan.program, plan.args, {
     encoding: 'utf8',
@@ -170,7 +171,7 @@ const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
 const release = m.acquireDiagnosticScope('direct', process.env)
 const diag = m.diagFromEnv(process.env, 'direct')
 const borrowed = m.createDiag({ stderrLevel: 'warn' })
-diag.warn('level-warn')
+console.warn('level-warn')
 borrowed.warn('level-borrowed')
 diag.error('level-error')
 m.reportProfile('level-profile', line => { process.stderr.write(line) })
@@ -196,6 +197,46 @@ borrowed.dispose()
   assert.ok(afterRelease.includes('level-borrowed'), 'the filtered borrowed WARN keeps its original stderr duty')
   assert.ok(!afterRelease.includes('level-error'), 'a persisted ERROR is not replayed at the terminal')
   assert.ok(!afterRelease.includes('level-profile'), 'a persisted profile line is not replayed at the terminal')
+})
+
+test('an abandoned scope with a redirected stderr but a real stdout TTY keeps the stdout fence', { skip: PTY_SKIP }, (t) => {
+  const life = testLifecycle(t)
+  const home = life.tempDir('runtime-diagnostics-mixed-home-')
+  const redirect = join(life.tempDir('runtime-diagnostics-mixed-stderr-'), 'stderr.log')
+  const source = `
+const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
+const { isatty } = await import('node:tty')
+process.stdout.write('MIXED isatty1=' + isatty(1) + ' isatty2=' + isatty(2) + '\\n')
+const releaseRunner = m.acquireDiagnosticScope('direct', process.env)
+const releaseRoot = m.acquireDiagnosticScope('direct', process.env)
+m.abandonDiagnosticScope()
+releaseRunner()
+releaseRoot()
+m.routeTerminalOutput(1, 'MIXED-STDOUT-HUMAN', text => { process.stdout.write(text) })
+m.routeTerminalOutput(2, 'MIXED-STDERR-HUMAN\\n', text => { process.stderr.write(text) })
+console.warn('MIXED-STDERR-CONSOLE')
+m.diagFromEnv(process.env, 'direct').warn('MIXED-STDERR-DIAG')
+process.stdout.write('MIXED-DONE\\n')
+`
+  const result = runPtyProbe(t, source, { DSH_HOME: home }, redirect)
+  assert.equal(result.status, 0, `the PTY probe failed:
+${result.stdout}
+${result.stderr}`)
+  const transcript = `${result.stdout}${result.stderr}`
+  assert.match(transcript, /MIXED isatty1=true isatty2=false/u,
+    'the child really has a PTY stdout and a redirected stderr')
+  assert.match(transcript, /MIXED-DONE/u)
+  assert.ok(!transcript.includes('MIXED-STDOUT-HUMAN'),
+    'the last release retains the abandoned scope because stdout is still a physical TTY')
+  const redirected = readFileSync(redirect, 'utf8')
+  assert.match(redirected, /MIXED-STDERR-HUMAN\n/u,
+    'a redirected fd2 human line keeps its immediate writer')
+  assert.match(redirected, /MIXED-STDERR-CONSOLE/u,
+    'a redirected console call is not intercepted by the stdout-only scope')
+  assert.match(redirected, / WARN MIXED-STDERR-DIAG\n/u,
+    'a redirected ordinary diagnostic keeps its normal file/stderr routes')
+  assert.ok(!redirected.includes('MIXED-STDOUT-HUMAN'),
+    'the stdout human line is never redirected to stderr')
 })
 
 test('the pending buffer keeps the human reserve and reports the bounded multibyte overflow', { skip: PTY_SKIP }, (t) => {
