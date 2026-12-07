@@ -11660,7 +11660,7 @@ function handleProcessClientReadAuthority(message) {
       throw new Error('INPUT_UNQUALIFIED: workspaces window is not declared')
     }
     const window = READ_AUTHORITY_WINDOWS.workspaces[request.window]
-    payload = { op, ...window }
+    payload = { op, window: request.window, ...window }
   } else if (op === 'directory-browse') {
     const { target, interruption } = request
     if (typeof target !== 'string' || !DIRECTORY_BROWSE_TARGETS.has(target)) {
