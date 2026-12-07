@@ -266,8 +266,9 @@ the declared mode. Fresh Profile is required for every npm-mode candidate,
 including ordinary PRs, and is skipped only in Source Mode. Its single-package
 install in a fresh isolated Profile must prove both Direct and Daemon surfaces.
 The `pi2dsh` ecosystem check is nonblocking, not a release-qualification
-substitute. The packed Split qualification (the `split-process` job's two
-native Vitest Release cases) is required for tag publication. To exercise that
+substitute. The packed Split qualification (the `split-process` matrix's
+applicable native Vitest projects and platform/upgrade selections) is required
+for tag publication. To exercise that
 exact gate against a branch's current candidate before tagging, use GitHub
 Actions **Run workflow** on an npm-mode remote branch and enable **Run packed
 Host/Client Split qualification on this npm-mode branch**, leaving
@@ -279,11 +280,11 @@ Mode or non-branch ref fails explicitly. See the
 manual run qualifies only its actual candidate; it cannot replace a
 release-tag gate or authorize publication. When the Split job fails, Vitest's
 own reporter output and error stacks are in the Actions log, and the job
-uploads the native Vitest JSON results as the `split-process-failure`
-artifact. Download them before rerunning:
+uploads the native Vitest JSON results as `split-process-failure-<lane>`
+artifacts. Download them before rerunning:
 
 ```sh
-gh run download <RUN_ID> --name split-process-failure --dir <destination>
+gh run download <RUN_ID> --pattern 'split-process-failure-*' --dir <destination>
 ```
 
 Do not upload the candidate, a Profile or a Session directory alongside them.

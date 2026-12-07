@@ -326,20 +326,22 @@ to keep the repository's pinned Node/pnpm toolchain.
 artifact path: the artifact must never depend on the developer git/CI
 environment.
 
-The packed Split qualification is the CI `split-process` job: two native
-Vitest Release cases against the ONE downloaded candidate tarball, required on
-every npm release-tag push. It is not a local lane: ordinary PRs and Source
-Mode skip it, and a skipped status is never the proof.
+The packed Split qualification is the CI `split-process` matrix: native
+Vitest projects and platform-specific process, browser, manager and upgrade
+qualifications against the ONE downloaded candidate tarball, required on
+every npm release-tag push. Ordinary PRs, branch pushes and Source Mode skip
+it; a skipped status is never the proof. Upgrade roles use distinct, qualified
+pair inputs and the current candidate, not a replacement release tarball.
 
 To exercise the same gate on an npm-mode branch before tagging, use GitHub
 Actions **Run workflow** on that branch with **Run packed Host/Client Split
 qualification on this npm-mode branch** (`run_split_process=true`). An empty
-**Optional Split Vitest file** runs the two fixed Release cases; a non-empty
+**Optional Split Vitest file** runs the full Release qualification; a non-empty
 value runs ONE whole
 `test/integration/split-process/{business,optional,browser}/*.vitest.ts` file
 and proves only that file. On failure the Vitest reporter output is in the
 Actions log and the native JSON results are uploaded as the
-`split-process-failure` artifact.
+`split-process-failure-<lane>` artifacts.
 
 ### Fresh single-package installation smoke
 
@@ -795,8 +797,9 @@ Additional reusable rules shared by the `split-process-business` and
   unrun optional lane is `NOT_VERIFIED`, and passing it does not retire legacy
   cold-proof-hit or sentinel qualifications.
 
-This Project is the opt-in development lane; the Release gate above selects its own
-two cases from it through the native CLI and is not a whole-project run.
+The projects also support opt-in development runs. The Release gate above
+executes the applicable full projects and platform-specific selections through
+the native CLI; a focused run proves only its actual selection.
 
 ### Isolated single-file and probe runs
 
