@@ -1381,6 +1381,7 @@ async function startSurfaceLocalClient(
             readonly callId?: unknown
             readonly answers?: unknown
             readonly windowMs?: unknown
+            readonly window?: unknown
             readonly maxFrames?: unknown
             readonly path?: unknown
             readonly abort?: unknown
@@ -1471,6 +1472,11 @@ async function startSurfaceLocalClient(
             let frames = 0
             let frameSeq = 0
             let failed: string | undefined
+            // The window/frame limit bounds failure, not successful observation.
+            let completed = false
+            let openingMembers: Set<string> | undefined
+            let openingGeneration: unknown
+            let invalidated = false
             // The LOGICAL handle sequence: a replacement constructed below is
             // the only increment, so evidence can distinguish one-handle
             // carrier recovery from a new logical handle.
@@ -1520,10 +1526,27 @@ async function startSurfaceLocalClient(
                 try {
                   for await (const frame of handle) {
                     emitFrame(frame)
-                    if (frames >= maxFrames || Date.now() >= deadlineAt) break consume
+                    if (Date.now() >= deadlineAt) break consume
+                    if (request.window === 'peer-baseline') {
+                      completed = frame.type === 'baseline'
+                    } else if (openingMembers === undefined && frame.type === 'baseline') {
+                      openingMembers = new Set(frame.items.flatMap(item => item.sessionIds))
+                      openingGeneration = frame.transportGeneration
+                    } else if (request.window === 'stream' && openingMembers !== undefined) {
+                      const items = frame.type === 'upsert' ? [frame.workspace] : frame.type === 'replace' ? frame.items : []
+                      completed = items.some(item => item.sessionIds.some(id => !openingMembers!.has(id)))
+                    } else if (request.window === 'recovering') {
+                      if (frame.type === 'invalidated') invalidated = true
+                      completed = invalidated && frame.type === 'baseline' && openingGeneration !== undefined
+                        && frame.transportGeneration !== undefined && !Object.is(frame.transportGeneration, openingGeneration)
+                    }
+                    if (completed || frames >= maxFrames) break consume
                   }
                   break
                 } catch (error) {
+                  // Iterator return can itself fail during disposal. Only a
+                  // successfully completed observation may report ended.
+                  completed = false
                   if (mode !== 'recovering') {
                     failed = error instanceof Error ? error.message : String(error)
                     break
@@ -1568,8 +1591,8 @@ async function startSurfaceLocalClient(
               clearTimeout(expiry)
               handle.dispose()
             }
-            if (failed === undefined) emit({ phase: 'workspaces-ended' })
-            else emit({ phase: 'workspaces-failed', error: failed })
+            if (failed === undefined && completed) emit({ phase: 'workspaces-ended' })
+            else emit({ phase: 'workspaces-failed', error: failed ?? 'workspace observation ended before its required frame' })
             return
           }
           if (request.op === 'activity') {
