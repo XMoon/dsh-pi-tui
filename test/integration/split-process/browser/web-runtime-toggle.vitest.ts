@@ -21,6 +21,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { submitLine } from '../../../support/split-process-skills-ui.ts'
 import {
   closeWebPage,
   disableWeb,
@@ -141,7 +142,7 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     // painted; typing into the `/new` transition leaves the draft unsubmitted.
     await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
       'T3 composer ready', 60_000)
-    await step('submit prompt', () => client!.submit(marker))
+    await step('submit prompt', () => submitLine(client!, marker, 'T3 prompt'))
     const durableUser = await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'user/message' && JSON.stringify(event).includes(marker),
       'the TUI durable user message', 120_000)
