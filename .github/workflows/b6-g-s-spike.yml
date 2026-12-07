@@ -15,7 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - row: active
+          - row: systemd-path
+            os: ubuntu-latest
+            shard: ''
+          - row: target-invalid
             os: ubuntu-latest
             shard: ''
     defaults:
@@ -29,7 +32,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 5
       - name: Allocate private root
         run: |
           test "$(id -u)" != 0
@@ -49,6 +52,14 @@ jobs:
           run-id: 47823674678
           name: dsh-pi-tui-candidate
           path: ${{ env.ROOT }}/inputs/new
+      - name: Download qualified distinct build for the existing pair admission
+        if: matrix.row == 'target-invalid'
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47537132992
+          name: dsh-pi-tui-candidate
+          path: ${{ env.ROOT }}/inputs/old
       - name: Verify immutable inputs
         run: |
           bash .github/b6-g-s-spike.sh inputs
@@ -61,8 +72,6 @@ jobs:
         run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
       - name: Real OS prerequisites
         run: bash .github/b6-g-s-spike.sh tools
-      - name: Prepare same-source U-OLD once for the active install experiment
-        run: bash .github/b6-g-s-spike.sh active-input
       - name: Real native Vitest experiment
         run: bash .github/b6-g-s-spike.sh run
       - name: Upload native JSON and safe terminal projection

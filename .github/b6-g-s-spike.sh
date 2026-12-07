@@ -62,7 +62,7 @@ case "$1" in
         echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$tools" >> "$GITHUB_ENV"
         echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$tools/browsers" >> "$GITHUB_ENV"
         ;;
-      manager)
+      manager|systemd-path)
         systemctl --user show-environment >/dev/null || { echo "NOT_VERIFIED_HOSTED_SYSTEMD"; exit 1; }
         ;;
       darwin-manager)
@@ -220,6 +220,25 @@ case "$ROW" in
   active)
     pair "$UOLD"
     cross U-P-active "$U/active-profile-host-upgrade.vitest.ts"
+    ;;
+  systemd-path)
+    # The test owns a synthetic HOME/default pnpm path, while the hosted
+    # package-manager setup injects a different explicit PNPM_HOME.
+    # Keep PATH (including the real pnpm executable) and all test assertions.
+    printf 'Hosted tool PNPM_HOME was %s\n' "${PNPM_HOME-unset}"
+    unset PNPM_HOME
+    command -v pnpm
+    pnpm --version
+    export SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1
+    run_lane S-path split-process-systemd test/integration/split-process/systemd/host-default-environment.vitest.ts
+    ;;
+  target-invalid)
+    # This negative installs only pair.old, then removes the active profile
+    # target; pair.new is never installed. Exercise current candidate behavior.
+    export SPLIT_VITEST_UPGRADE_OLD_TGZ="$NEW"
+    export SPLIT_VITEST_UPGRADE_NEW_TGZ="$L3OLD"
+    export SPLIT_VITEST_UPGRADE_POLICY=compatibility
+    run_lane U-target-invalid split-upgrade "$U/client-reload.vitest.ts" --testNamePattern '^the destructive target-invalid refusal keeps the live old Host, Session and held Turn$'
     ;;
   DB)
     run_lane DB-seat-acp split-process-business "$B/host-seat.vitest.ts" "$B/acp-listener-lifecycle.vitest.ts" "$B/acp-profile-isolation.vitest.ts"
