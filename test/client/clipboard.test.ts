@@ -116,11 +116,17 @@ test('macOS: pbcopy receives the text on stdin', async () => {
   assert.deepEqual(calls, [{ command: 'pbcopy', args: [], input: 'hello' }])
 })
 
-test('Windows: clip receives the text on stdin', async () => {
-  const { run, calls } = scriptedRun({ clip: 0 })
-  const ok = await copyToClipboard('hello', run, envOf({ platform: 'win32' }))
+test('Windows sends Unicode text to the native helper on stdin without suppressing OSC 52', async () => {
+  const text = '中文 日本語 한글 😀\r\n  $text ` " \'\t\n'
+  const { run, calls } = scriptedRun({ 'powershell.exe': 0 })
+  const { env, written } = osc52Env({ platform: 'win32' })
+  const ok = await copyToClipboard(text, run, env)
   assert.equal(ok, true)
-  assert.deepEqual(calls, [{ command: 'clip', args: [], input: 'hello' }])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.command, 'powershell.exe')
+  assert.equal(calls[0]!.input, text)
+  assert.ok(calls[0]!.args.every(arg => !arg.includes(text)), 'clipboard data must not become PowerShell source or arguments')
+  assert.deepEqual(written, [text])
 })
 
 // --- terminal-client leg ---------------------------------------------------
@@ -220,15 +226,16 @@ test('fullscreen selection and /copy share the exact same routing (one policy)',
 
 // --- the real execFile runner ----------------------------------------------
 
-test('the real execFile runner pipes the input payload to the child stdin (issue #7 wiring)', async () => {
+test('the real execFile runner preserves Unicode input bytes on child stdin', async () => {
   // The production wiring (src/index.ts) runs the copy policy through
   // createClipboardRunner: the payload must reach the helper's stdin —
   // a runner that drops it would "succeed" while copying nothing
   // (review finding). `node -e` echoes stdin to stdout on every platform.
   const run = createClipboardRunner()
-  const result = await run(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], { input: 'hello stdin' })
+  const input = '\uFEFF中文 日本語 한글 😀\r\n  trailing\t\n'
+  const result = await run(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], { input })
   assert.equal(result.code, 0)
-  assert.equal(result.stdout.toString('utf8'), 'hello stdin')
+  assert.deepEqual(result.stdout, Buffer.from(input, 'utf8'))
 })
 
 test('the real execFile runner preserves binary stdout byte-for-byte (clipboard image intake)', async () => {

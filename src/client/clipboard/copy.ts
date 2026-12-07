@@ -15,7 +15,7 @@
  *    was EMITTED", never "the user's clipboard changed": best-effort by
  *    construction.
  * 2. **native/helper leg** — tmux → platform helper (`pbcopy` macOS,
- *    `wl-copy` Wayland, `xclip`/`xsel` X11, `clip` Windows). This is the
+ *    `wl-copy` Wayland, `xclip`/`xsel` X11, PowerShell Windows). This is the
  *    local-desktop compatibility path for terminals that restrict OSC 52.
  *    A helper success is a local compatibility signal ONLY: it must never
  *    stop the terminal-client leg. On a remote host a successful
@@ -113,7 +113,16 @@ async function tryNativeClipboard(text: string, run: CopyExecutor, env: CopyEnvi
   if (env.platform === 'darwin') {
     if (await tryRun(run, 'pbcopy', [], text)) return true
   } else if (env.platform === 'win32') {
-    if (await tryRun(run, 'clip', [], text)) return true
+    // clip.exe can interpret UTF-8 stdin using a legacy Windows code page.
+    // Decode the raw pipe explicitly, then write Unicode text without a
+    // console code-page change or PowerShell pipeline newline conversion.
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$text = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false), $false).ReadToEnd()',
+      'if ($text.Length -eq 0) { [System.Windows.Forms.Clipboard]::Clear() } else { [System.Windows.Forms.Clipboard]::SetText($text, [System.Windows.Forms.TextDataFormat]::UnicodeText) }',
+    ].join('; ')
+    if (await tryRun(run, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], text)) return true
   } else {
     // POSIX: each helper is gated on its display environment AND its
     // presence, so a Wayland+XWayland session without wl-copy still
