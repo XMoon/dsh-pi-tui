@@ -5,10 +5,10 @@
  *
  *     $DSH_PI_TUI_RENDERER (the only opt-in authority)
  *       -> the bootstrap-level selection seam (connect BEFORE PiTui)
- *       -> SurfaceRuntime.start({ renderer? }) vs startProcessTui
+ *       -> SurfaceRuntime.start({ renderer? }) vs createProcessTui
  *
  * A-01: opt-in + a real SDK connect success ⇒ the TSP renderer mounts, and
- *       `startProcessTui` NEVER runs (no TuiApp, no process-slot claim, the
+ *       `createProcessTui` NEVER runs (no TuiApp, no process-slot claim, the
  *       SDK session owns the tty).
  * A-02: `connect() === null` ⇒ the PiTui mount runs unchanged (TSP surface
  *       never opened).
@@ -718,6 +718,8 @@ function mountLifecycle(options: {
     disposeRemoteProgressGeneration: noop,
     retireOwnedSession: async () => ({ } as never),
     disposeSelectedTransport: async () => {},
+    releaseDiagnosticScope: () => {},
+    abandonDiagnosticScope: () => {},
     registerDisposal: () => {},
     whenRendererAcquired: () => acquired,
   })

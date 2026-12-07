@@ -122,6 +122,14 @@ export interface SurfaceLifecycleDeps {
   readonly retireOwnedSession: () => Promise<SessionRetirementReport>
   /** The selected runtime's transport disposer (awaited after the retirement). */
   readonly disposeSelectedTransport: () => Promise<void>
+  /**
+   * The runner's one-shot process-diagnostics lease. It is released only at the
+   * end of the complete teardown, and only when the SAME teardown proved the
+   * physical terminal released; an unproven release keeps the pending report
+   * buffered instead of replaying into a terminal another owner may hold.
+   */
+  readonly releaseDiagnosticScope: () => void
+  readonly abandonDiagnosticScope: () => void
   /** The Cordis fiber-effect registration (`ctx.effect`); the effect body stays here. */
   readonly registerDisposal: (dispose: () => unknown) => void
   /**
@@ -183,6 +191,8 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     disposeRemoteProgressGeneration,
     retireOwnedSession,
     disposeSelectedTransport,
+    releaseDiagnosticScope,
+    abandonDiagnosticScope,
     registerDisposal,
     whenRendererAcquired,
   } = deps
@@ -403,7 +413,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // unloading fiber or race it. The retirement's settlement is the
       // returned outcome; a disposal failure is recorded, never swapped
       // in front of a retirement failure.
-      return releaseSettled.then(() => retireOwnedSession())
+      const teardown = releaseSettled.then(() => retireOwnedSession())
         .then(
           report => disposeSelectedTransport()
             .catch(error => { diag.warn('selected transport disposal failed', { error: safeErrorMessage(error) }) })
@@ -412,6 +422,19 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
             .catch(disposeError => { diag.warn('selected transport disposal failed', { error: safeErrorMessage(disposeError) }) })
             .then(() => { throw error }),
         )
+      // The diagnostics lease is released only after the COMPLETE teardown,
+      // and only when that teardown really proved the physical terminal
+      // released. A failed/unproven release keeps the pending report buffered
+      // (abandoned) instead of replaying it into a terminal another real owner
+      // may still hold.
+      const settleDiagnosticScope = (): void => {
+        if (surfaceReleased() !== 'released') abandonDiagnosticScope()
+        releaseDiagnosticScope()
+      }
+      return teardown.then(
+        report => { settleDiagnosticScope(); return report },
+        error => { settleDiagnosticScope(); throw error },
+      )
     })
   }
 
@@ -439,6 +462,17 @@ export interface FatalLifecycleDeps {
   readonly retireOwnedSession: () => (() => Promise<SessionRetirementReport>) | undefined
   /** The selected-transport disposer, undefined until the selection seam ran. */
   readonly disposeSelectedTransport: () => (() => Promise<void>) | undefined
+  /**
+   * True only for the Direct composition: the fatal line is a user-facing
+   * terminal report and must survive a successful file write, once the
+   * terminal is really released. The Split Client runner keeps its ordinary
+   * record; its entry-level reporter remains the single human authority.
+   */
+  readonly terminalFatal: boolean
+  readonly releaseDiagnosticScope: () => void
+  readonly abandonDiagnosticScope: () => void
+  /** The TTY-release verdict of the shared surface teardown. */
+  readonly surfaceReleaseOutcome: () => 'released' | 'failed' | undefined
   /** The launcher's bounded exit request. */
   readonly exit: (code: number) => void
 }
@@ -463,6 +497,10 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
     surfaceCleanup,
     retireOwnedSession,
     disposeSelectedTransport,
+    terminalFatal,
+    releaseDiagnosticScope,
+    abandonDiagnosticScope,
+    surfaceReleaseOutcome,
     exit,
   } = deps
 
@@ -498,10 +536,16 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
       // The cordis logger must not block the teardown.
     }
     try {
-      diag.error('fatal', { error: message, ...(error instanceof Error && error.stack ? { stack: error.stack } : {}) })
+      diag.error('fatal', { error: message, ...(error instanceof Error && error.stack ? { stack: error.stack } : {}) }, terminalFatal)
     } catch {
       // A throwing diagnostics channel must not block the teardown.
     }
+    // The terminal-release fact this fatal teardown really proved. A fatal
+    // before any surface owner never had a renderer/editor on the terminal, so
+    // it may release immediately; once the surface owner exists, ONLY the
+    // teardown's own release verdict decides whether buffered human output may
+    // be replayed.
+    let terminalReleased = true
     // Startup failure: cancel every in-flight lifecycle load, then tear
     // down. (The runner-internal cleanup() never ran — the body threw.)
     // The pre-mount status line has already been cleared above; the lifecycle
@@ -530,6 +574,10 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
           // A throwing diagnostics channel must not block the teardown.
         }
       }
+      // The batch may reject for an independent synchronous cleanup failure
+      // while the renderer itself really released. The SEPARATE verdict is the
+      // only authority for whether the physical terminal is safe to write.
+      terminalReleased = surfaceReleaseOutcome() === 'released'
     } else {
       // Terminal focus reporting (CSI ? 1004) may already be enabled when
       // the body threw BEFORE the surface owner existed — disable it here so
@@ -610,6 +658,16 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
       } catch {
         // The dispose must not block the process exit.
       }
+    }
+    // Release the runner's diagnostics lease LAST: the fatal line and every
+    // deferred human warning are written once, now that the terminal state is
+    // known. An unproven release keeps them buffered (never replayed into a
+    // terminal another owner may still hold) until the process dies.
+    if (terminalReleased) {
+      releaseDiagnosticScope()
+    } else {
+      abandonDiagnosticScope()
+      releaseDiagnosticScope()
     }
     try {
       exit(1)

@@ -444,14 +444,14 @@ test('legacy history moves to JSONL files and never re-enters Config', () => {
   assert.doesNotMatch(migration, /migrateLegacyHistory|user-history/u, 'PR A ships no history migration')
 })
 
-test('startup-eager callbacks of startProcessTui never reference a later-declared binding (TDZ guard)', () => {
+test('startup-eager callbacks of the process TUI mount never reference a later-declared binding (TDZ guard)', () => {
   // Lifecycle regression (the footer-command startup ReferenceError):
   // `onTerminalResize` is invoked SYNCHRONOUSLY from TuiApp's render path —
   // the first syncSurfaceGeometry fires it (lastCommandWidth starts at 0),
   // and a first render IS reachable during startup before the runner body
   // finished (a keybinding rebuild's onInvalidate → requestRender lands
   // there). A callback referencing a runner-scope binding declared AFTER
-  // the startProcessTui call then reads the temporal dead zone, and the
+  // the process-TUI mount call then reads the temporal dead zone, and the
   // surrounding fail-soft catch (the keybinding startup apply) misreported
   // the ReferenceError as a keybinding configuration failure. Unlike the
   // cleanup audit above, this class is keyed on an EXPLICIT eager set:
@@ -507,7 +507,7 @@ test('startup-eager callbacks of startProcessTui never reference a later-declare
   const findCall = (node: ts.Node): void => {
     if (appCall !== undefined) return
     const isMountCall = ts.isCallExpression(node) && (
-      (ts.isIdentifier(node.expression) && node.expression.text === 'startProcessTui')
+      (ts.isIdentifier(node.expression) && node.expression.text === 'createProcessTui')
       || (ts.isPropertyAccessExpression(node.expression)
         && ts.isIdentifier(node.expression.expression)
         && node.expression.expression.text === 'surface'
@@ -520,7 +520,7 @@ test('startup-eager callbacks of startProcessTui never reference a later-declare
     ts.forEachChild(node, findCall)
   }
   findCall(runnerBlock)
-  assert.ok(appCall !== undefined, 'the mount call (startProcessTui / surface.start) must exist in the runner scope')
+  assert.ok(appCall !== undefined, 'the mount call (createProcessTui / surface.start) must exist in the runner scope')
   const callLine = sourceFile.getLineAndCharacterOfPosition(appCall.getStart()).line + 1
   const objectArgs = appCall.arguments.filter(argument => ts.isObjectLiteralExpression(argument))
   assert.ok(objectArgs.length > 0, 'the mount call must receive its deps as object-literal arguments')
@@ -638,7 +638,7 @@ test('startup-eager callbacks of startProcessTui never reference a later-declare
         const declLine = runnerDecls.get(ref)
         if (declLine !== undefined && declLine > callLine) {
           violations.push(
-            `${ref} → ${ref} (declared at line ${declLine}) captured by the startProcessTui arguments (call at line ${callLine})`
+            `${ref} → ${ref} (declared at line ${declLine}) captured by the process TUI mount arguments (call at line ${callLine})`
               + ' — TDZ ReferenceError when the callback/value fires before the declaration runs; hoist the declaration (see the footer-command slots)',
           )
         }
@@ -656,7 +656,7 @@ test('startup-eager callbacks of startProcessTui never reference a later-declare
           const declLine = runnerDecls.get(ref)
           if (declLine !== undefined && declLine > callLine) {
             violations.push(
-              `…${ref} (declared at line ${declLine}) spread into the startProcessTui arguments (call at line ${callLine})`
+              `…${ref} (declared at line ${declLine}) spread into the process TUI mount arguments (call at line ${callLine})`
                 + ' — TDZ ReferenceError when the callback/value fires before the declaration runs; hoist the declaration (see the footer-command slots)',
             )
           }
@@ -675,7 +675,7 @@ test('startup-eager callbacks of startProcessTui never reference a later-declare
         const declLine = runnerDecls.get(ref)
         if (declLine === undefined || declLine <= callLine) continue
         violations.push(
-          `${name} → ${ref} (declared at line ${declLine}) captured by the startProcessTui arguments (call at line ${callLine})`
+          `${name} → ${ref} (declared at line ${declLine}) captured by the process TUI mount arguments (call at line ${callLine})`
             + ' — TDZ ReferenceError when the callback/value fires before the declaration runs; hoist the declaration (see the footer-command slots)',
         )
       }
@@ -684,7 +684,7 @@ test('startup-eager callbacks of startProcessTui never reference a later-declare
   assert.deepEqual(
     violations,
     [],
-    'startup-eager callbacks and eagerly-evaluated values in the startProcessTui arguments must only reference runner-scope bindings declared BEFORE the call — a later declaration is a TDZ ReferenceError during startup',
+    'startup-eager callbacks and eagerly-evaluated values in the process TUI mount arguments must only reference runner-scope bindings declared BEFORE the call — a later declaration is a TDZ ReferenceError during startup',
   )
 })
 

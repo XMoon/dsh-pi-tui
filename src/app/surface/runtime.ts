@@ -19,7 +19,7 @@
  *
  * Ownership kept here (plan §7/§11/§12/§37):
  *
- * - the mounted `TuiApp` is CREATED here (`startProcessTui`) and disposed here;
+ * - the mounted `TuiApp` is CREATED here (`createProcessTui`) and disposed here;
  * - the opening-session journal instance and the status projection store are
  *   surface-owned concrete state;
  * - the surface-local TuiApp OPTION wiring lives here (image loader, history
@@ -97,7 +97,7 @@
  */
 
 import {
-  startProcessTui,
+  createProcessTui,
   type ComposerSubmitRequest,
   type DisplaySubjectPresentation,
   type HistoryOpenScope,
@@ -675,7 +675,8 @@ export interface TspHistorySearchBinding {
  */
 export interface SurfaceRendererMount {
   /**
-   * Mount the renderer. Runs at the exact original `startProcessTui` position;
+   * Mount the renderer at the original process-TUI mount position
+   * (`createProcessTui` + the caller-owned `start()`);
    * a throw is the runner's fatal path (never a silent PiTui fallback).
    *
    * PR-C: the mount receives the ONE image binding of this surface BEFORE the
@@ -954,7 +955,7 @@ export interface SurfaceRuntimeOptions {
    * H1: a READ-ONLY observer of the main-Agent logical program status the
    * mounted PiTui surface derives for itself. It is a Client-local notification
    * (the external Pane reporter), never a Backend port, and is forwarded into
-   * the existing `startProcessTui` mount unchanged. The TSP renderer branch has
+   * the existing PiTui mount unchanged. The TSP renderer branch has
    * no `TuiApp` and therefore never calls it.
    */
   readonly onProgramStatus?: (status: ProgramStatus) => void
@@ -3954,12 +3955,17 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // handed INTO the construction (plan addendum §25): the FIRST terminal
       // acquisition already asserts the final state, instead of writing idle
       // and being corrected one write later (an idle -> working flash).
-      app = startProcessTui(events, {
+      // SAVE the constructed app BEFORE `start()`: a throw from start() after
+      // the raw-mode/process-slot acquisition must still be reachable by the
+      // surface teardown below (the previous single helper returned only a
+      // successfully started app, so a partial start stranded the terminal).
+      app = createProcessTui(events, {
         ...buildOptions(deps, imageLoader, rasterLoader),
         initialTerminalProgress: interval.snapshot().active,
         terminalProgressMode: parseTerminalProgressMode(options.terminalProgress),
         ...(options.onProgramStatus === undefined ? {} : { onProgramStatus: options.onProgramStatus }),
       })
+      app.start()
       display = pituiDisplaySeam(app)
       exitChoiceSeam = pituiExitChoiceSeam(app)
       if (queueManager !== undefined) app.attachQueueManager(queueManager)
@@ -4051,6 +4057,13 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // plugin keybinding sync, the theme-unload hook release or the extension
       // surface detach. The process slot is NOT released here — TuiApp remains
       // its sole owner.
+      //
+      // A PiTui final-dispose failure is NOT a batch failure: it becomes the
+      // ONE renderer-release verdict (`whenRendererReleased`), so a sibling
+      // synchronous cleanup failure can never be confused with a terminal that
+      // is still owned.
+      let pituiDisposeFailed = false
+      let pituiDisposeFailure: unknown
       runSyncDisposalSteps('surface runtime disposal', [
         // Cancel the identity enrichment's pending title batch BEFORE the
         // mounted app dies: a late batch must never publish into a dying
@@ -4071,7 +4084,19 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         // classification (ASK_ABORTED/ASK_CANCELLED) instead of manufacturing a
         // user cancellation.
         () => interaction.dispose(),
-        () => app?.dispose(),
+        () => {
+          if (app === undefined) return
+          // Capture, rather than rethrow into the synchronous aggregate: the
+          // SAME failure is published as the renderer-release verdict below.
+          // Adding it to both would double-report one error and let a real
+          // synchronous sibling failure be confused with the tty verdict.
+          try {
+            app.dispose()
+          } catch (error) {
+            pituiDisposeFailed = true
+            pituiDisposeFailure = error
+          }
+        },
         // PR-C/Image-6A (Owner-approved minimal scope extension): retire the
         // PiTui mount's ONE image loader. `clear()` bumps the global epoch and
         // drops raw/derived caches, recorded failures and every QUEUED preview
@@ -4095,7 +4120,23 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         // deliberately NOT caught here, because a renderer cleanup failure must
         // reach those callers' error aggregation instead of being swallowed.
         () => {
-          rendererRelease = releaseRenderer === undefined ? Promise.resolve() : releaseRenderer()
+          // The ONE renderer-release promise. The TSP branch owns its own
+          // disposer; the PiTui branch's FINAL app dispose is this verdict —
+          // its synchronous throw becomes this promise's rejection so the
+          // existing `surfaceReleased()`/`whenRendererReleased()` authority
+          // never reports a terminal released by a half-torn-down app. An
+          // unacquired renderer (no app, no TSP mount) still resolves.
+          if (releaseRenderer !== undefined) {
+            try {
+              rendererRelease = releaseRenderer()
+            } catch (error) {
+              // A synchronous disposer throw is a release failure too, never
+              // a successful renderer release.
+              rendererRelease = Promise.reject(error)
+            }
+          } else {
+            rendererRelease = pituiDisposeFailed ? Promise.reject(pituiDisposeFailure) : Promise.resolve()
+          }
         },
         () => extension.dispose(),
       ])

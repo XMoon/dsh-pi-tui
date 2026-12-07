@@ -1,5 +1,7 @@
 /** Opt-in transcript presentation profiling for local diagnosis. */
 
+import { reportProfile } from '../../runtime/process/diagnostics.ts'
+
 export type TranscriptProfileKind = 'structural' | 'content' | 'noop'
 
 export interface TranscriptProfileFields {
@@ -40,7 +42,8 @@ export function createTranscriptRenderProfiler(
       if (fields.visible !== undefined) parts.push(`visible=${fields.visible}`)
       if (fields.rows !== undefined) parts.push(`rows=${fields.rows}`)
       parts.push(`total=${(end - start).toFixed(2)}ms`)
-      console.error(parts.join(' '))
+      const line = parts.join(' ')
+      reportProfile(line, text => { console.error(text) })
     },
   }
 }

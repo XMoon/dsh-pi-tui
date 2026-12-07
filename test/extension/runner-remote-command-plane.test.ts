@@ -1404,7 +1404,7 @@ test('stale catalog (M3-6 PR2): refresh A → Connection replacement → the old
   // line and releases the submit before generation B's catalog is installed.
   // Take the offset NOW, while the generation-A read is still held and no
   // other refresh can apply.
-  const logPath = join(fixture.host.workRoot, 'logs', `pi-tui-${process.pid}.log`)
+  const logPath = join(fixture.host.workRoot, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`)
   const logOffsetAtReconnect = readFileSync(logPath, 'utf8').length
   connection.reconnect()
   // While the old generation is gone (the client publishes `undefined`

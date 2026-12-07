@@ -36,6 +36,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
+import { abandonDiagnosticScope, acquireDiagnosticScope, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
   encodeProgramResumeHandoff,
@@ -1320,6 +1321,27 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
   // existing business startup. The Host fallback receives its own scrubbed
   // environment below.
   const programResumeCapture = takeProgramResumeHandoff(process.env)
+  // A real public surface Client owns the physical terminal from before the
+  // first pre-context await until the complete teardown (including the reexec
+  // parent's wait for its successor) has finished. Only the real `surface`
+  // mode claims it: the qualification/peer channels are not interactive and
+  // must keep their frozen output behavior.
+  const releaseRootScope = options.mode === 'surface' ? acquireDiagnosticScope('client', process.env) : undefined
+  try {
+    await runLocalClientEntryBody(options, programResumeCapture)
+  } finally {
+    // Normal teardown: the scope's LAST real owner flushes necessary pending
+    // reports to the original descriptors. An unproven terminal release has
+    // already abandoned the scope (see forceExitAfterCleanupFailure), so no
+    // buffered byte is replayed into a terminal another owner still holds.
+    releaseRootScope?.()
+  }
+}
+
+async function runLocalClientEntryBody(
+  options: LocalClientEntryOptions,
+  programResumeCapture: ReturnType<typeof takeProgramResumeHandoff>,
+): Promise<void> {
   // Handoff mode is validated before ANY process seat or Context exists: a
   // contradictory environment is refused without touching a seat.
   const expectedHostInstanceId = expectedHostInstanceFromEnvironment(options.mode)
@@ -1477,6 +1499,11 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
     return timedOut
   }
   const forceExitAfterCleanupFailure = (): void => {
+    // The teardown deadline expired or the transport cleanup failed: the
+    // physical terminal is NOT proven released, so keep the process scope (and
+    // every pending diagnostic) owned until the process dies rather than
+    // replaying bytes into a terminal another owner may still hold.
+    abandonDiagnosticScope(true)
     process.stdin.pause()
     // One immediate turn lets the small structured records reach the pipe; the
     // official fiber that failed to settle must not keep the process parked.
@@ -1613,7 +1640,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
         // The incident file records the real primary with every cleanup cause
         // collected by this ONE coordinator; the terminal classification stays
         // on the original failure so a typed scope code is never lost.
-        process.stderr.write(`${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors)}\n`)
+        routeTerminalOutput(2, `${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors)}\n`, text => { process.stderr.write(text) })
       }
       process.stdin.pause()
       resolveStopped?.()
@@ -2872,7 +2899,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       const phase: ClientFatalPhase = handle === undefined
         ? context === undefined ? 'pre-context' : 'client-assembly'
         : 'client-runtime'
-      process.stderr.write(`${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary)}\n`)
+      routeTerminalOutput(2, `${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary)}\n`, text => { process.stderr.write(text) })
     }
     process.stdin.pause()
     if (cleanupErrors.length === 0 && !timedOut && !transportCleanupFailed) {
@@ -2910,7 +2937,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
             },
           }),
       emit,
-      stderr: line => { process.stderr.write(`${line}\n`) },
+      stderr: line => { routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) }) },
       onChildSpawned: child => { reexecChild = child },
     })
     if (reexecExitCode !== undefined) process.exitCode = reexecExitCode
@@ -2918,7 +2945,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       recordSink?.close()
     } catch (error) {
       process.exitCode = 1
-      process.stderr.write(`local client entry: closing the surface record sink failed: ${error instanceof Error ? error.message : String(error)}\n`)
+      routeTerminalOutput(2, `local client entry: closing the surface record sink failed: ${error instanceof Error ? error.message : String(error)}\n`, text => { process.stderr.write(text) })
     }
   }
 }
@@ -3149,7 +3176,7 @@ if (import.meta.main) {
         handoff !== undefined && handoff !== '',
         process.env,
       )
-      process.stderr.write(`${line}\n`)
+      routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
     } else {
       writeEntryRecord(record)
     }

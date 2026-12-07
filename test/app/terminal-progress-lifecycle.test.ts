@@ -616,7 +616,7 @@ function mountSurface(
     endOpening: () => { surface.openingJournal.reset() },
   }
   beforeStart?.(controls)
-  // The mount goes through the production entry (`startProcessTui`), which reads
+  // The mount goes through the production entry (`createProcessTui`), which reads
   // the HOST terminal identity: a suite started inside a Tern pane would
   // otherwise silently switch every non-Tern fixture to the X059 stateful
   // projection. The fixture owns the identity for its mount window, so an
@@ -3070,6 +3070,8 @@ function disposeThroughProductionLifecycle(h: SurfaceHarness): () => void {
     disposeRemoteProgressGeneration: () => {},
     retireOwnedSession: async () => ({}) as never,
     disposeSelectedTransport: async () => {},
+    releaseDiagnosticScope: () => {},
+    abandonDiagnosticScope: () => {},
     registerDisposal: () => {},
     // No renderer acquisition in this harness: the stage is already settled.
     whenRendererAcquired: () => Promise.resolve(),

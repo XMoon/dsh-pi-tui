@@ -44,6 +44,7 @@ import {
   type RunCommand,
 } from '../../client/clipboard/read.ts'
 import { parseShellWords } from '../../client/shell/words.ts'
+import { borrowDiagnosticScope } from '../../runtime/process/diagnostics.ts'
 
 /** The client-local platform policy as the rest of the application consumes it. */
 export interface ClientActions {
@@ -105,6 +106,12 @@ export function createClientActions(): ClientActions {
     if (editor === undefined) throw new Error('empty editor command')
     const file = join(tmpdir(), `dsh-pi-tui-${process.pid}-${randomUUID()}.md`)
     writeFileSync(file, draft, { mode: 0o600 })
+    // The real child INHERITS the terminal (stdio: 'inherit') while it runs.
+    // Borrow the live diagnostic scope for exactly that window: a late
+    // diagnostic or a retired app generation must not flush into the editor's
+    // terminal, and the scope's last real owner decides when pending output is
+    // safe. A non-interactive invocation has no scope (no lease, no change).
+    const terminalLease = borrowDiagnosticScope()
     try {
       await new Promise<void>((resolve, reject) => {
         const child = spawn(editor, [...editorArgs, file], { stdio: 'inherit' })
@@ -136,6 +143,7 @@ export function createClientActions(): ClientActions {
     } finally {
       // Cleanup runs on EVERY path, including a failed read.
       rmSync(file, { force: true })
+      terminalLease?.()
     }
   }
 

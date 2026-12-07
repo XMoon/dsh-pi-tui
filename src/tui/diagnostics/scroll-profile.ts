@@ -6,6 +6,8 @@
  * `DSH_TUI_RENDER_PROFILE` (transcript presentation commits), which answers
  * a different question. */
 
+import { reportProfile } from '../../runtime/process/diagnostics.ts'
+
 export interface ScrollProfileFrame {
   /** scroll input -> painted frame latency (ms), including scheduler wait. */
   readonly latency: number
@@ -67,7 +69,8 @@ export function createScrollRenderProfiler(
         `preset=${frame.preset}`,
         `search=${frame.searchActive ? 'on' : 'off'}`,
       ]
-      console.error(parts.join(' '))
+      const line = parts.join(' ')
+      reportProfile(line, text => { console.error(text) })
     },
   }
 }

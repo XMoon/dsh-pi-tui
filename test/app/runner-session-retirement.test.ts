@@ -6,7 +6,7 @@
  * every reachable shutdown and transition timing. */
 
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
@@ -1660,10 +1660,7 @@ test('a flush failure OVERTAKEN by the shutdown is NOT swallowed: the real error
   await settle()
   // The genuine failure must survive the shutdown: it reaches the diagnostics
   // channel with its original message.
-  const diagText = readdirSync(join(home, 'logs'))
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
-    .map(name => readFileSync(join(home, 'logs', name), 'utf8'))
-    .join('\n')
+  const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   assert.ok(diagText.includes('persistence listener failed: disk full'),
     `a real flush failure must never be swallowed by the shutdown: ${JSON.stringify(diagText.slice(-800))}`)
   // It must be reported as a FAILURE (error level), not reclassified into an
@@ -1735,10 +1732,7 @@ test('a retirement flush failure during an overtaking shutdown is recorded as a 
   await transition
   // Bounded microtask drain: the appExit-triggered disposal settles.
   await settle()
-  const diagText = readdirSync(join(home, 'logs'))
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
-    .map(name => readFileSync(join(home, 'logs', name), 'utf8'))
-    .join('\n')
+  const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   assert.ok(/ERROR [^\n]*(?:retire phase failed|transition retire failed)[^\n]*retirement flush failed: disk full/u.test(diagText),
     `the retirement flush failure must be reported as a failure: ${JSON.stringify(diagText.slice(-1200))}`)
   await fiber.dispose()
@@ -1889,10 +1883,7 @@ test('a committed-child checkpoint failure is diagnosed AT THE FAILURE, before t
   await oldDrain
   const created = harness.createdSessions.at(-1)
   assert.ok(created, '/new must commit its child before the old retirement')
-  const diagNow = readdirSync(join(home, 'logs'))
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
-    .map(name => readFileSync(join(home, 'logs', name), 'utf8'))
-    .join('\n')
+  const diagNow = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   // BEFORE the drain is released: the exact session id and the original error.
   assert.ok(diagNow.includes('committed session durability checkpoint failed') && diagNow.includes(created.id),
     `the checkpoint failure must be diagnosed at the failure itself: ${JSON.stringify(diagNow.slice(-600))}`)
@@ -1985,10 +1976,7 @@ test('a checkpoint failure diagnosed before the old drain is not duplicated when
   await transition
   // Bounded microtask drain: the appExit-triggered disposal settles.
   await settle()
-  const diagText = readdirSync(join(home, 'logs'))
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
-    .map(name => readFileSync(join(home, 'logs', name), 'utf8'))
-    .join('\n')
+  const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   const checkpointLines = diagText.split('\n').filter(line => line.includes('committed session durability checkpoint failed'))
   assert.equal(checkpointLines.length, 1,
     `the same checkpoint failure must be diagnosed once, not re-reported: ${JSON.stringify(checkpointLines)}`)
@@ -2068,10 +2056,7 @@ test('an in-flight TRANSITION-RETIREMENT flush failure is retained on the runner
   await transition
   // Bounded microtask drain: the appExit-triggered disposal settles.
   await settle()
-  const diagText = readdirSync(join(home, 'logs'))
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
-    .map(name => readFileSync(join(home, 'logs', name), 'utf8'))
-    .join('\n')
+  const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   // The flush failure is retained with its phase; the close itself succeeded, so
   // nothing may present this exit as a durable success.
   assert.ok(/ERROR [^\n]*transition retire failed \(child committed\)[^\n]*old flush: retirement flush failed: disk full/u.test(diagText),

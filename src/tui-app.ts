@@ -2,7 +2,7 @@
  * The dsh-pi-tui application core: the interactive surface over the pi-tui
  * framework. The terminal is injected so tests can drive a headless
  * virtual terminal (@xterm/headless) instead of a real TTY; the process
- * entry point (startProcessTui) supplies ProcessTerminal.
+ * entry point (`createProcessTui`) supplies ProcessTerminal.
  *
  * Surface layout (regular mode): header (todo status), message transcript,
  * editor, footer status line. Fullscreen mode renders the same component
@@ -2557,7 +2557,7 @@ export interface TuiAppOptions {
   /**
    * Whether the injected terminal is Tern (`TERM_PROGRAM=tern`). A terminal
    * IDENTITY FACT read once by the process entry point
-   * ({@link startProcessTui}) — `src/tui/terminal/tern.ts` owns the single
+   * ({@link createProcessTui}) — `src/tui/terminal/tern.ts` owns the single
    * detection rule. Tern is the only terminal that receives the OSC 7 cwd
    * projection and the OSC 9;4 paused (`waiting_input`) refinement; every
    * other terminal — and every direct `new TuiApp(...)` construction — keeps
@@ -32153,17 +32153,19 @@ import { imageIdentityText, toolRowImageBlocks, toolRowProjectsImages } from './
 import { color } from './tui/theme/runtime.ts'
 
 /**
- * Start the TUI on the process terminal (raw-mode stdin/stdout). The runner
- * passes the presentation bridge and workspace root through the options. This
- * is the process ENTRY POINT, so it is also where the terminal identity fact
- * is read: `TERM_PROGRAM=tern` enables the Tern cwd/progress projections (a
- * direct `new TuiApp(...)` keeps them off for deterministic headless tests).
+ * Construct the TUI on the process terminal (raw-mode stdin/stdout), without
+ * starting it. The runner passes the presentation bridge and workspace root
+ * through the options. The caller SAVES the returned app BEFORE calling
+ * `start()`, so a throw from `start()` after the terminal/process-slot
+ * acquisition is still reachable by the surface teardown.
+ *
+ * This is the process ENTRY POINT, so it is also where the terminal identity
+ * fact is read: `TERM_PROGRAM=tern` enables the Tern cwd/progress projections
+ * (a direct `new TuiApp(...)` keeps them off for deterministic headless tests).
  */
-export function startProcessTui(events: TuiAppEvents, options: TuiAppOptions = {}): TuiApp {
-  const app = new TuiApp(new ProcessTerminal(), events, {
+export function createProcessTui(events: TuiAppEvents, options: TuiAppOptions = {}): TuiApp {
+  return new TuiApp(new ProcessTerminal(), events, {
     ...options,
     ternTerminal: options.ternTerminal ?? isTernTerminal(),
   })
-  app.start()
-  return app
 }

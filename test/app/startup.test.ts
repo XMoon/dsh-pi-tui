@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyStartup, TUI_STARTUP_SERVICE, TUI_DAEMON_STARTUP_SERVICE, HARNESS_COMPAT, bundleVersionLabel, harnessCompatEntryFor, incompatibleHarnessMessage } from '../../src/startup.ts'
 import type { TestContext } from 'node:test'
@@ -561,7 +561,7 @@ test('harnessCompatEntryFor follows the official DSH tag matrix below the publis
 // their model-listing diagnostics to console.error/console.warn with the
 // provider tag as the first argument. Those lines corrupt the full-screen
 // TUI, so the startup row diverts exactly those tagged lines to
-// `$DSH_HOME/logs/dsh-model-listing-<pid>.log`.
+// `$DSH_HOME/logs/pi-tui-runtime/direct/dsh-model-listing-<pid>.log`.
 
 /** The provider tags the official DSH providers use, exactly as
  * `createModelListingCache` builds them from the provider plugin name. */
@@ -591,14 +591,30 @@ function captureConsole(): {
   }
 }
 
-/** Point `$DSH_HOME` at an isolated directory for the duration of a test. */
+/** Force the process stderr's TTY fact for the duration of a case. */
+function forceStderrIsTTY(value: boolean): { restore: () => void } {
+  const descriptor = Object.getOwnPropertyDescriptor(process.stderr, 'isTTY')
+  Object.defineProperty(process.stderr, 'isTTY', { configurable: true, enumerable: true, value })
+  return {
+    restore: () => {
+      if (descriptor === undefined) delete (process.stderr as unknown as Record<string, unknown>).isTTY
+      else Object.defineProperty(process.stderr, 'isTTY', descriptor)
+    },
+  }
+}
+
+/** Point `$DSH_HOME` at an isolated directory for the duration of a test and
+ *  pin the non-TTY redirect that the narrow tag special case serves (the
+ *  interactive Direct runner owns console output through its runtime scope). */
 function isolatedDshHome(life: TestLifecycle): { home: string, restore: () => void } {
   const home = life.tempDir('dsh-model-listing-home-')
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
+  const stderrTty = forceStderrIsTTY(false)
   return {
     home,
     restore: () => {
+      stderrTty.restore()
       if (previous === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = previous
     },
@@ -607,7 +623,7 @@ function isolatedDshHome(life: TestLifecycle): { home: string, restore: () => vo
 
 /** The log file path the interception must use under the given home. */
 function listingLogPath(home: string): string {
-  return join(home, 'logs', `dsh-model-listing-${process.pid}.log`)
+  return join(home, 'logs', 'pi-tui-runtime', 'direct', `dsh-model-listing-${process.pid}.log`)
 }
 
 test('both provider tags are diverted to the log file and leave the terminal untouched', async (t) => {
@@ -706,6 +722,25 @@ test('a Host-only process installs no interception', async (t) => {
     if (previousEntry === undefined) delete process.env.DSH_PI_TUI_HOST_ENTRY
     else process.env.DSH_PI_TUI_HOST_ENTRY = previousEntry
     terminal.restore()
+    home.restore()
+  }
+})
+
+test('an interactive stderr (real TTY) installs no model-listing interception', async (t) => {
+  const life = testLifecycle(t)
+  const home = isolatedDshHome(life)
+  const stderrTty = forceStderrIsTTY(true)
+  const terminal = captureConsole()
+  const ctx = mountStartup(t, [])
+  try {
+    console.error(ACCOUNT_TAG, 'a tagged line in the interactive runner window')
+    assert.equal(terminal.errors.length, 1,
+      'the interactive Direct runner owns console output through its runtime scope, not this startup hook')
+    assert.ok(!existsSync(listingLogPath(home.home)),
+      'the startup row must not create the model-listing file in the interactive mode')
+  } finally {
+    terminal.restore()
+    stderrTty.restore()
     home.restore()
   }
 })
@@ -871,7 +906,7 @@ test('a session that never lists models leaves no log file behind', async (t) =>
 test('an existing log file keeps its earlier lines', async (t) => {
   const life = testLifecycle(t)
   const home = isolatedDshHome(life)
-  mkdirSync(join(home.home, 'logs'), { recursive: true })
+  mkdirSync(dirname(listingLogPath(home.home)), { recursive: true })
   writeFileSync(listingLogPath(home.home), 'an earlier line from a previous run\n')
   const terminal = captureConsole()
   const ctx = mountStartup(t, [])

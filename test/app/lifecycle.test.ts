@@ -2201,14 +2201,16 @@ function teardownSurface(options: { readonly rendererReleaseFails?: boolean } = 
   }, { get: (target, key) => Reflect.get(target, key) ?? noop }) as never
 }
 
-function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean } = {}) {
+function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean; readonly batchFailure?: boolean } = {}) {
   let cleaned = false
   return createSurfaceLifecycle({
     diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
     isCleanedUp: () => cleaned,
     markCleanedUp: () => { cleaned = true },
     surface: teardownSurface(options),
-    abortLifecycle: () => {},
+    abortLifecycle: () => {
+      if (options.batchFailure === true) throw new Error('an independent synchronous cleanup failed')
+    },
     disposeExitIntent: () => {},
     disposeViewer: () => {},
     clearDraftImages: () => {},
@@ -2223,6 +2225,8 @@ function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean } =
     disposeRemoteProgressGeneration: () => {},
     retireOwnedSession: async () => ({}) as never,
     disposeSelectedTransport: async () => {},
+    releaseDiagnosticScope: () => {},
+    abandonDiagnosticScope: () => {},
     registerDisposal: () => {},
     whenRendererAcquired: () => Promise.resolve(),
   })
@@ -2241,6 +2245,16 @@ test('the lifecycle reports the TTY-release half separately from the batch', asy
     await Promise.resolve(lifecycle.disposeSurface()).catch(() => undefined)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(lifecycle.surfaceReleased(), 'failed', 'a rejected release is NOT a granted terminal')
+  }
+  {
+    // A sibling batch failure is NOT a terminal verdict: the renderer really
+    // released, so the exit/fatal path must still be allowed to write the
+    // human line and run the confirmed Host stop.
+    const lifecycle = releaseLifecycle({ batchFailure: true })
+    await Promise.resolve(lifecycle.disposeSurface()).catch(() => undefined)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(lifecycle.surfaceReleased(), 'released',
+      'an independent synchronous cleanup failure does not fabricate an unreleased terminal')
   }
 })
 

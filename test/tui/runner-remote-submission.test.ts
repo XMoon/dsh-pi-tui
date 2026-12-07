@@ -309,7 +309,7 @@ function recordNotices(life: TestLifecycle, fixture: Pr3Fixture): string[] {
 function switchReported(host: HostFixture, fromSessionId: string): boolean {
   let text: string
   try {
-    text = readFileSync(join(host.workRoot, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
+    text = readFileSync(join(host.workRoot, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`), 'utf8')
   } catch {
     return false
   }

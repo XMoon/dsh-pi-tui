@@ -1894,7 +1894,7 @@ test('surface dispose clears the mounted PiTui image loader exactly once', async
   }
 })
 
-test('a throwing app.dispose() cannot strand the image-loader clear step', () => {
+test('a throwing app.dispose() cannot strand the image-loader clear and rejects the renderer release', async () => {
   const spy = spyOnImageLoaderClear()
   const vt = new VirtualTerminal(100, 30)
   const restoreTerminal = installVirtualProcessTerminal(vt)
@@ -1903,8 +1903,13 @@ test('a throwing app.dispose() cannot strand the image-loader clear step', () =>
   const originalDispose = app.dispose.bind(app) as TuiApp['dispose']
   app.dispose = () => { throw new Error('app dispose failed') }
   try {
-    assert.throws(() => surface.dispose(), /app dispose failed/)
+    // The PiTui final dispose is the ONE renderer-release verdict, not a
+    // synchronous batch step: the non-truncating batch still clears the
+    // loader, while the real failure reaches `whenRendererReleased` so the
+    // exit/fatal callers never treat the terminal as released.
+    surface.dispose()
     assert.equal(spy.clears(), 1, 'the non-truncating disposal batch still runs the clear step')
+    await assert.rejects(surface.whenRendererReleased(), /app dispose failed/)
   } finally {
     app.dispose = originalDispose
     originalDispose()

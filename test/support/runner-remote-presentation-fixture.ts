@@ -330,7 +330,7 @@ export async function mountRemoteRunner(
   const aggregateRef = aggregate
   // The mounted TuiApp instance, captured exactly like the Direct runner
   // suites' probe (a `start()` patch pushing `this`) — installed BEFORE the
-  // runner fiber so the surface's `startProcessTui` call lands inside it.
+  // runner fiber so the surface's `createProcessTui`/`start()` call lands inside it.
   const apps: unknown[] = []
   const originalStart = TuiApp.prototype.start
   TuiApp.prototype.start = function patchedStart(this: unknown) {

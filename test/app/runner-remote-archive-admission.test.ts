@@ -203,7 +203,7 @@ function archiveObservation(state: () => 'current' | 'archived' | 'unknown'): un
 }
 
 function diagLogOf(host: HostFixture): string {
-  return readFileSync(join(host.workRoot, 'logs', `pi-tui-${process.pid}.log`), 'utf8')
+  return readFileSync(join(host.workRoot, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`), 'utf8')
 }
 
 test('an unknown root refuses the runner startup --preset with zero Host select', async (t) => {

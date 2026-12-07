@@ -117,7 +117,7 @@ async function mountRemoteRunner(
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
   })
-  // The runner mounts through the production entry (`startProcessTui`), which
+  // The runner mounts through the production entry (`createProcessTui`), which
   // reads the HOST terminal identity: a suite started inside a Tern pane would
   // otherwise silently switch this fixture — which asserts the boolean OSC 9;4
   // contract — to the X059 stateful projection. Held for the whole test because

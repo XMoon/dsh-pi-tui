@@ -9432,9 +9432,10 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
   const root = life.tempDir('dsh-history-legacy-diagnostics-root-')
   const previousLog = process.env.DSH_PI_TUI_LOG
   const previousLevel = process.env.DSH_PI_TUI_LOG_LEVEL
-  const run = async (label: string, retained: boolean): Promise<{ bootstrap: Record<string, string>; verify: Record<string, string>; log: string }> => {
+  const run = async (label: string, retained: boolean, configured: 'explicit' | 'default'): Promise<{ bootstrap: Record<string, string>; verify: Record<string, string>; log: string }> => {
     const profileDir = life.tempDir(`dsh-history-legacy-diagnostics-${label}-profile-`)
     const logPath = join(life.tempDir(`dsh-history-legacy-diagnostics-${label}-log-`), 'history.log')
+    const roleHome = life.tempDir(`dsh-history-legacy-diagnostics-${label}-home-`)
     const legacyId = `legacy-diagnostics-${label}`
     const legacy = legacyMutableSource(root, legacyId)
     if (retained) {
@@ -9445,7 +9446,10 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
         ],
       })
     }
-    process.env.DSH_PI_TUI_LOG = logPath
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = roleHome
+    if (configured === 'explicit') process.env.DSH_PI_TUI_LOG = logPath
+    else delete process.env.DSH_PI_TUI_LOG
     process.env.DSH_PI_TUI_LOG_LEVEL = 'debug'
     const { deps } = mutableDeps(legacy)
     const ctx = new Context()
@@ -9456,8 +9460,13 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
     } finally {
       await service.dispose()
       await ctx.fiber.dispose()
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
     }
-    const log = readFileSync(logPath, 'utf8')
+    // One run proves the explicit path; the other proves the REAL Host role
+    // default under an isolated $DSH_HOME (no explicit log path).
+    const roleLogPath = join(roleHome, 'logs', 'pi-tui-runtime', 'host', `runtime-${process.pid}.log`)
+    const log = readFileSync(configured === 'explicit' ? logPath : roleLogPath, 'utf8')
     return {
       bootstrap: diagnosticFields(log, 'history-search.bootstrap.end'),
       verify: diagnosticFields(log, 'history-search.verify.end'),
@@ -9465,7 +9474,7 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
     }
   }
   try {
-    const noRow = await run('no-row', false)
+    const noRow = await run('no-row', false, 'explicit')
     for (const phase of [noRow.bootstrap, noRow.verify]) {
       assert.equal(phase.coldLegacyExcluded, '1')
       assert.equal(phase.coldLegacyCheckpointsDeleted, '0')
@@ -9474,7 +9483,7 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
     assert.ok(!noRow.log.includes('mutable first'))
     assert.ok(!noRow.log.includes(root))
 
-    const retained = await run('retained', true)
+    const retained = await run('retained', true, 'default')
     assert.equal(retained.bootstrap.coldLegacyExcluded, '1')
     assert.equal(retained.bootstrap.coldLegacyCheckpointsDeleted, '1')
     assert.equal(retained.verify.coldLegacyExcluded, '1')
