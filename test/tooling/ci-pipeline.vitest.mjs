@@ -17,7 +17,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -26,6 +26,7 @@ import { parse as parseYaml } from 'yaml'
 
 import { depsPlan, runPlan } from '../../scripts/ci-deps.mjs'
 import { requireSplitResults } from '../../scripts/ci-split-results.mjs'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   MODE_STATUS,
   RELEASE_PHASES,
@@ -654,7 +655,9 @@ test('the fresh-profile phase is fail-closed for every npm result except success
 
 test('the shard job passes BOTH the partition and the resolved concurrency', () => {
   const job = workflow().jobs['product-shard']
-  const run = job.steps.find(step => typeof step.run === 'string' && step.run.includes('run-test-lane.mjs')).run
+  const step = job.steps.find(step => typeof step.run === 'string' && step.run.includes('run-test-lane.mjs'))
+  const run = step.run
+  assert.equal(step.env.DSH_ACCEPTED_SKIPS_FILE, 'scripts/ci-accepted-skips.txt')
   assert.match(run, /--shard=\$\{\{ matrix\.shard \}\}\/\$\{\{ needs\.dsh-context\.outputs\.shard_total \}\}/u)
   assert.match(run, /--test-concurrency=\$\{\{ needs\.dsh-context\.outputs\.test_concurrency \}\}/u,
     'the claimed concurrency must reach the runner, or the run reports a level nobody applied')
@@ -902,6 +905,37 @@ test('the install RUNS with the planned environment, not merely reporting it', (
   assert.equal(sourced.status, 0, String(sourced.stderr))
   assert.equal(String(sourced.stdout), 'undefined|1|undefined')
 })
+
+test('native Product rejects unapproved skips and todo through the real Vitest exit', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-product-skip-')
+  mkdirSync(join(root, 'test'))
+  const file = join(root, 'test', 'policy.vitest.mjs')
+  const bin = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
+  const run = source => {
+    writeFileSync(file, source)
+    const result = spawnSync(process.execPath, [
+      bin, 'run', '--root', root, '--config', join(ROOT, 'vitest.config.ts'),
+      '--project', 'product', '--globals', '--passWithNoTests=false', '--maxWorkers=1',
+      '--reporter=default', '--reporter=' + join(ROOT, 'scripts/product-skip-reporter.mjs'),
+    ], {
+      cwd: ROOT, encoding: 'utf8', timeout: 15_000,
+      env: { ...process.env, DSH_ACCEPTED_SKIPS_FILE: join(ROOT, 'scripts/ci-accepted-skips.txt') },
+    })
+    assert.ifError(result.error)
+    return result
+  }
+  const approved = run("test('approved reason', t => t.skip('no fd/fdfind on PATH'))")
+  assert.equal(approved.status, 0, approved.stderr || approved.stdout)
+  const rejected = run([
+    "test('unknown', t => t.skip('unapproved reason'))",
+    "test.skip('missing', () => {})",
+    "test.todo('unfinished')",
+  ].join('\n'))
+  assert.equal(rejected.status, 1, rejected.stderr || rejected.stdout)
+  assert.match(rejected.stderr, /unknown unapproved reason/u)
+  assert.match(rejected.stderr, /missing no skip reason stated/u)
+  assert.match(rejected.stderr, /unfinished todo/u)
+}, 30_000)
 
 test('the aggregate gates on STRUCTURE and a skip POLICY, never on a count', () => {
   // A hand-maintained total is a MEASUREMENT device, not a delivery gate: it

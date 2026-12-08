@@ -315,9 +315,13 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
   let clientC: SplitProcessClient | undefined
   let primary: unknown
   try {
-    host = await scene.startHost({ scenario: 'long-turn' })
     const directoriesA = clientDirectories(scene, 'workspace-a')
+    mkdirSync(join(directoriesA.cwd, 'dist'), { recursive: true, mode: 0o700 })
     writeFileSync(join(directoriesA.cwd, 'ws2-host-marker.txt'), 'client-workspace-A\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(join(directoriesA.cwd, 't36notes.md'), 'private file reference\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(join(directoriesA.cwd, 'dist', 't36only-scoped.js'), 'x\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(join(scene.installation.base.env.HOME!, 't36home-note.md'), 'private home reference\n', { mode: 0o600, flag: 'wx' })
+    host = await scene.startHost({ scenario: 'long-turn' })
     clientA = await scene.startClient({ label: 'workspace-a', ...directoriesA })
     assertClientHost(clientA, host)
     await assertClientOwners(clientA, 1)
@@ -439,6 +443,17 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect(crossProof.workspacePathDigest).toBe(sessionHelpers.sha16(directoriesA.cwd))
     expect(crossProof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directoriesA.cwd))
     expect(crossProof.workspaceMarkerText).toBe('client-workspace-A')
+    // The files exist only in A's Workspace and the Host home, not C's launch
+    // directories. The already-mounted private Remotes must read the captured
+    // Session's Host authority after navigation.
+    expect(crossProof.terminalKind).toBe('snapshot')
+    expect(crossProof.owners?.sessions).toBe(1)
+    expect(crossProof.privateNamespaces).toBe(3)
+    expect(crossProof.bareOfficial).toBe(true)
+    expect(crossProof.officialEmpty).toBe(true)
+    expect(crossProof.officialExcludesDist).toBe(true)
+    expect(crossProof.scopedHostScanner).toBe(true)
+    expect(crossProof.homeAbsolute).toBe(true)
     const rows = Array.isArray(crossProof.workspaceRows) ? crossProof.workspaceRows : []
     const rowA = rows.find(row => row.pathDigest === sessionHelpers.sha16(directoriesA.cwd))
     const rowC = rows.find(row => row.pathDigest === sessionHelpers.sha16(directoriesC.cwd))
@@ -698,70 +713,6 @@ async function proveDraftEditableAndClear(client: SplitProcessClient, text: stri
   expect(cleared.ok, `${label}: the caller-known draft did not clear`).toBe(true)
   expect(await waitForComposerDraft(client, '', `${label}: cleared draft`)).toBe('')
 }
-
-test('the mounted private Namespaces read the Session Workspace and official file authorities', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  let primary: unknown
-  try {
-    const directories = clientDirectories(scene, 'private-proof')
-    mkdirSync(join(directories.cwd, 'dist'), { recursive: true, mode: 0o700 })
-    writeFileSync(join(directories.cwd, 'ws2-host-marker.txt'), 'client-workspace-A\n', { mode: 0o600, flag: 'wx' })
-    writeFileSync(join(directories.cwd, 't36notes.md'), 'private file reference\n', { mode: 0o600, flag: 'wx' })
-    writeFileSync(join(directories.cwd, 'dist', 't36only-scoped.js'), 'x\n', { mode: 0o600, flag: 'wx' })
-    writeFileSync(join(scene.installation.base.env.HOME!, 't36home-note.md'), 'private home reference\n', { mode: 0o600, flag: 'wx' })
-
-    host = await scene.startHost({ scenario: 'long-turn' })
-    client = await scene.startClient({ label: 'private-proof', ...directories, privateRpcProof: true })
-    const sessionA = await startHeldSession(scene, host, client, 'private proof a', 'private A')
-    releaseFile(host.holdReleasePath!, 'private A: release held Turn')
-    await waitForTurnSettlement(scene, sessionA, 0, 'private proof a', 'long-turn answer', 'private A')
-
-    const newBoundary = client.readRecords().length
-    await client.submit('/new')
-    const opened = await waitForSurfaceStatusAfter(client, newBoundary,
-      record => record.sessionOpen === true && typeof record.openSessionId === 'string'
-        && record.openSessionId !== sessionA,
-      'private proof: /new Session')
-    const sessionB = String(opened.openSessionId)
-    await submitSettledPrompt(scene, client, sessionB, 'private proof b', 'long-turn answer', 'private B')
-
-    const boundary = client.readRecords().length
-    await client.signal('SIGUSR2')
-    const proof = await waitForRecordAfter(client, boundary,
-      record => record?.m4b2s === 'qualification' && record.op === 'private-rpc-proof',
-      'private proof: real wire witness')
-    expect(proof.error).toBeUndefined()
-    expect(proof.sessionId).toBe(sessionB)
-    expect(proof.fileOk).toBe(true)
-    expect(proof.fileKind).toBeTypeOf('string')
-    expect(proof.terminalKind).toBe('snapshot')
-    expect(proof.owners?.sessions).toBe(1)
-    expect(proof.privateNamespaces).toBe(3)
-    expect(proof.bareOfficial).toBe(true)
-    expect(proof.officialEmpty).toBe(true)
-    expect(proof.officialExcludesDist).toBe(true)
-    expect(proof.scopedOk).toBe(true)
-    expect(proof.scopedHostScanner).toBe(true)
-    expect(proof.homeAbsolute).toBe(true)
-    expect(proof.workspaceMatchesClientCwd).toBe(true)
-    expect(proof.workspacePathDigest).toBe(sessionHelpers.sha16(directories.cwd))
-    expect(proof.workspaceSessionDigests).toContain(sessionHelpers.sha16(sessionA))
-    expect(proof.workspaceSessionDigests).toContain(sessionHelpers.sha16(sessionB))
-    expect(proof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directories.cwd))
-    expect(proof.workspaceMarkerText).toBe('client-workspace-A')
-    await exitChat(client, 'private proof')
-    client = undefined
-    await scene.stopHost(host)
-    host = undefined
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'private wire proof')
-  }
-})
 
 test('stops a surface in each declared pre-ready window', async () => {
   const scene = await createSplitProcessScene()

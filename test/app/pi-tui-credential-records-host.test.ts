@@ -1,19 +1,8 @@
 /**
- * L2 IN_PROCESS: the private `piTuiCredentialRecords` Host bridge over the REAL
- * official `ctx.credentials` store (`@deepseek-ai/dsh-credentials-local`),
- * dispatched through the REAL Typert Gateway with explicit peers.
- *
- * The records are seeded with the OFFICIAL `modifyRecord()` write path on an
- * isolated fixture store (never a hand-edited YAML file), so the whole chain
- * `official store -> private bridge -> Gateway` is the production one. The
- * two-Client OS-process proof is the split-process
- * `provider-credential-records` suite.
- *
- * Evidence level: IN_PROCESS. It pins the metadata-only boundary (no token,
- * grant payload or api-key/env value can cross), the exact-key durable delete
- * (absent = official no-op), the Owner ACL and the missing-store refusal.
- *
- * @module @xmoon76/dsh-pi-tui/pi-tui-credential-records-host.test
+ * Host credential-record trust boundaries through the real Gateway and store:
+ * invalid keys, non-Owner invocations and an unavailable official store.
+ * Complete metadata, empty-store and exact-delete success are exercised by
+ * pi-tui-credential-records-wire.test.ts through the generated Client Remote.
  */
 
 import assert from 'node:assert/strict'
@@ -24,19 +13,12 @@ import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { createRemoteApplicationHostFixture } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import {
-  PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
-  parsePiTuiCredentialRecordList,
-  type CredentialRecordMetadata,
-} from '../../src/runtime/remote/pi-tui-credential-records-contract.ts'
+import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE } from '../../src/runtime/remote/pi-tui-credential-records-contract.ts'
 import { PiTuiCredentialRecordsHostService } from '../../src/app/host/features/credential-records.ts'
 
 type Host = Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>
 
-/**
- * The seeded record sentinels. They are the SECRETS the wire must never carry:
- * every assertion below looks for their absence in the transport result.
- */
+/** Nonempty records for the no-mutation refusal controls. */
 const GRANT_TOKEN = 'f7b-grant-token-sentinel'
 const API_KEY_VALUE = 'f7b-api-key-value-sentinel'
 const API_ENV_VALUE = 'f7b-env-value-sentinel'
@@ -51,7 +33,6 @@ const ACCOUNT_KEY = credentialKey('deepseek-account-platform', 'default')
 interface HostFixture {
   readonly ctx: Host['ctx']
   readonly peerA: PeerScope
-  readonly peerB: PeerScope
   readonly nonOwner: PeerScope
   readonly invoke: (method: string, args: Record<string, unknown>, peer: PeerScope) => Promise<unknown>
   dispose(): Promise<void>
@@ -62,7 +43,6 @@ async function hostFixture(life: TestLifecycle, presetId: string): Promise<HostF
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const connection = host.ctx.connection
   const peerA = connection.browserPeer
-  const peerB = connection.createPeer({ principal: { kind: 'owner' } })
   // The pinned protocol declares only the Owner principal; a synthetic peer is
   // the only way to prove the ACL refuses a NON-owner before the store is read.
   // This is the negative control, never a stand-in for a production identity.
@@ -71,7 +51,6 @@ async function hostFixture(life: TestLifecycle, presetId: string): Promise<HostF
   return {
     ctx: host.ctx,
     peerA,
-    peerB,
     nonOwner,
     invoke: (method, args, peer) => gateway.invoke({
       namespace: PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
@@ -81,7 +60,7 @@ async function hostFixture(life: TestLifecycle, presetId: string): Promise<HostF
       signal: new AbortController().signal,
     }),
     dispose: async () => {
-      await Promise.all([peerB.dispose(), nonOwner.dispose()])
+      await nonOwner.dispose()
       await hostRuntime.dispose()
       await host.dispose()
     },
@@ -109,72 +88,6 @@ async function seedRecords(ctx: Host['ctx']): Promise<void> {
     payload: { token: ACCOUNT_TOKEN },
   }))
 }
-
-function metadataOf(result: unknown): readonly CredentialRecordMetadata[] {
-  return parsePiTuiCredentialRecordList(result)
-}
-
-function sortedMetadata(records: readonly CredentialRecordMetadata[]): readonly CredentialRecordMetadata[] {
-  return [...records].sort((left, right) => left.key.localeCompare(right.key))
-}
-
-function assertNoSecret(value: unknown, label: string): void {
-  const text = JSON.stringify(value)
-  for (const secret of [GRANT_TOKEN, API_KEY_VALUE, API_ENV_VALUE, FOREIGN_TOKEN, ACCOUNT_TOKEN]) {
-    assert.equal(text.includes(secret), false, `${label} leaked ${JSON.stringify(secret)}`)
-  }
-}
-
-test('IN_PROCESS: Owner list returns every stored record as exact key+kind metadata', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f7b-host-list')
-  try {
-    await seedRecords(host.ctx)
-    const listed = metadataOf(await host.invoke('list', {}, host.peerA))
-    assert.deepEqual(sortedMetadata(listed), [
-      { key: 'deepseek-account-platform/default', kind: 'grant' },
-      { key: 'llm-pi-ai/f7b-api-key', kind: 'api-key' },
-      { key: 'llm-pi-ai/f7b-grant', kind: 'grant' },
-      { key: 'other-plugin/f7b-orphan', kind: 'grant' },
-    ], 'the Host bridge lists the official store without inventing or dropping a row')
-    assertNoSecret(listed, 'the list result')
-    // A second Owner peer reads the SAME Host truth (no per-peer mirror).
-    assert.deepEqual(sortedMetadata(metadataOf(await host.invoke('list', {}, host.peerB))), sortedMetadata(listed))
-  } finally {
-    await host.dispose()
-  }
-})
-
-test('IN_PROCESS: Owner delete removes EXACTLY one record, keeps the others and is a no-op when absent', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f7b-host-delete')
-  try {
-    await seedRecords(host.ctx)
-    const updated: string[] = []
-    host.ctx.on('credentials/record-updated', key => { updated.push(key) })
-    await host.invoke('delete', { key: GRANT_KEY }, host.peerA)
-    const records = await host.ctx.credentials.listRecords()
-    const keys = records.map(record => record.key)
-    assert.deepEqual([...keys].sort(), [ACCOUNT_KEY, API_KEY_KEY, FOREIGN_KEY].sort(),
-      'the exact-key delete removes only the named record')
-    // The official commit event fired for the deleted key at least once.
-    assert.ok(updated.includes(GRANT_KEY), `the official record-updated event must fire: ${JSON.stringify(updated)}`)
-    // The absent-key delete is the official no-op, not an error and not an
-    // `unset()` of some derived reference.
-    await host.invoke('delete', { key: GRANT_KEY }, host.peerB)
-    assert.deepEqual([...(await host.ctx.credentials.listRecords()).map(record => record.key)].sort(),
-      [ACCOUNT_KEY, API_KEY_KEY, FOREIGN_KEY].sort(),
-      'a repeated delete of an absent record must not touch another record')
-    // A foreign scope's orphan record is a legal exact delete target.
-    await host.invoke('delete', { key: FOREIGN_KEY }, host.peerA)
-    assert.deepEqual([...(await host.ctx.credentials.listRecords()).map(record => record.key)].sort(),
-      [ACCOUNT_KEY, API_KEY_KEY].sort(),
-      'a valid other-plugin key must be deletable (no llm-pi-ai scope restriction)')
-    assert.equal(await host.ctx.credentials.readRecord(GRANT_KEY), undefined)
-  } finally {
-    await host.dispose()
-  }
-})
 
 test('IN_PROCESS: malformed keys are refused BEFORE the official store and nothing is written', async (t) => {
   const life = testLifecycle(t)
@@ -231,16 +144,6 @@ test('IN_PROCESS: a non-Owner peer is refused at BOTH methods before the store i
     assert.deepEqual([...(await host.ctx.credentials.listRecords()).map(record => record.key)].sort(),
       [ACCOUNT_KEY, API_KEY_KEY, FOREIGN_KEY, GRANT_KEY].sort())
     assert.notEqual(await host.ctx.credentials.readRecord(GRANT_KEY), undefined)
-  } finally {
-    await host.dispose()
-  }
-})
-
-test('IN_PROCESS: an installed-but-empty store answers a REAL empty list (never a failure)', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f7b-host-empty')
-  try {
-    assert.deepEqual(metadataOf(await host.invoke('list', {}, host.peerA)), [])
   } finally {
     await host.dispose()
   }

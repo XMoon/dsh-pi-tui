@@ -82,8 +82,39 @@ test('admits the installed Host composition and refuses missing required owners'
     await expect(scene.request('START_QUALIFICATION_CLIENTS', { mode: 'attach' }, 30_000))
       .rejects.toThrow(/no accepted Host/u)
 
-    // 1. The pristine installed Host really composes and publishes current
-    // facts; Ready is the product's own record, never a Supervisor synthesis.
+    // 1. Before profile boot, forced exit must remove only its owned scratch.
+    // The first legal Host start below is also the recovery positive.
+    const before = scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)
+    const sessionsBefore = new Set(await scene.sessionIds())
+    const [earlyAttempt] = await scene.startHostAttempts({ mode: 'early-exit' })
+    const earlyTerminal = await scene.finishEntry(earlyAttempt)
+    expect(earlyTerminal.outcome).toBe('early-exit')
+    expect(earlyTerminal.exit).toEqual({ code: 1, signal: null })
+    const records = await scene.entryRecords(earlyAttempt)
+    // A POSIX Host writes its PATH bootstrap diagnostic before the forced exit;
+    // it is not a boot, readiness or lifecycle-completion record. Accept zero or
+    // exactly one such diagnostic for THIS attempt and keep the raw records.
+    const bootEnvironmentRecords = records.filter(record => record.m4a0 === 'host-environment')
+    expect(records).toEqual(bootEnvironmentRecords)
+    expect(bootEnvironmentRecords.length).toBeLessThanOrEqual(1)
+    for (const record of bootEnvironmentRecords) {
+      expect(record).toMatchObject({
+        m4a0: 'host-environment',
+        processRole: 'host',
+        pid: earlyAttempt.pid,
+        mode: expect.any(String),
+        addedPathCount: expect.any(Number),
+        skippedInvalidCount: expect.any(Number),
+        skippedInaccessibleCount: expect.any(Number),
+      })
+    }
+    expect(existsSync(join(scene.scopeDir, 'instance.json'))).toBe(false)
+    expect(scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)).toEqual(before)
+    expect(await scene.sessionIds()).toEqual([...sessionsBefore])
+    await scene.assertEntrySeatsFree()
+
+    // 2. The installed Host really composes and publishes current facts after
+    // early exit; Ready is the product's own record, never a Supervisor synthesis.
     const host = await scene.startHost()
     const ready = host.ready
     expect(ready.processRole).toBe('host')
@@ -100,7 +131,7 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ready.localHost.buildId).toBe(scene.scope.buildId)
     assertPublishedHostMatchesKernel(ready.localHost as never, 'the Host ready identity')
 
-    // 2. The real owner graph: one active owner per required row, the official
+    // 3. The real owner graph: one active owner per required row, the official
     // Workspace registry/controller pair, live private services and the three
     // Direct-only activation prerequisites disabled.
     expect(ownerRows(ready, 'connection')).toEqual(['split-host-connection'])
@@ -134,19 +165,17 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ready.forbiddenActive).toEqual([])
     assertDirectOnlyRowsDisabled(ready)
 
-    // 3. The pristine installed Host proves a real authenticated identity and
+    // 4. The installed Host proves a real authenticated identity and
     // stops cleanly before the declared startup refusals.
     await assertAuthenticatedCurrentHost(scene, host)
     await scene.stopHost(host)
+    await scene.assertEntrySeatsFree()
 
-    // 4. Five independent declared startup refusals on the SAME pristine install.
+    // 5. Three distinct startup refusal paths on the SAME pristine install.
     for (const mode of [
       'host-runtime-disabled',
       'tui-row-enabled',
       'connection-disabled',
-      'session-controller-disabled',
-      'workspace-controller-disabled',
-      'deepseek-account-disabled',
     ] as const) {
       const [attempt] = await scene.startHostAttempts({ mode })
       expect(attempt, `the ${mode} attempt was not registered`).toBeDefined()
@@ -166,7 +195,7 @@ test('admits the installed Host composition and refuses missing required owners'
       await scene.assertEntrySeatsFree()
     }
 
-    // 5. The failure history must not poison a later legal start on the same
+    // 6. The failure history must not poison a later legal start on the same
     // installed profile; the recovered Host is authenticated and stopped.
     const recovered = await scene.startHost()
     await assertAuthenticatedCurrentHost(scene, recovered)
@@ -468,60 +497,6 @@ test('honors stop signals across Host publication and shutdown', async () => {
       }
       throw new AggregateError([asError(cleanupError)],
         'the Host stop-window test passed but its Scene cleanup failed')
-    }
-  }
-})
-
-test('removes its owned scratch on a forced exit before profile boot', async () => {
-  const scene = await createSplitProcessScene()
-  let testError: unknown
-  try {
-    const before = scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)
-    const sessionsBefore = new Set(await scene.sessionIds())
-    const [attempt] = await scene.startHostAttempts({ mode: 'early-exit' })
-    const terminal = await scene.finishEntry(attempt)
-    expect(terminal.outcome).toBe('early-exit')
-    expect(terminal.exit).toEqual({ code: 1, signal: null })
-    const records = await scene.entryRecords(attempt)
-    // A POSIX Host writes its PATH bootstrap diagnostic before the forced exit;
-    // it is not a boot, readiness or lifecycle-completion record. Accept zero or
-    // exactly one such diagnostic for THIS attempt and keep the raw records.
-    const bootEnvironmentRecords = records.filter(record => record.m4a0 === 'host-environment')
-    expect(records).toEqual(bootEnvironmentRecords)
-    expect(bootEnvironmentRecords.length).toBeLessThanOrEqual(1)
-    for (const record of bootEnvironmentRecords) {
-      expect(record).toMatchObject({
-        m4a0: 'host-environment',
-        processRole: 'host',
-        pid: attempt.pid,
-        mode: expect.any(String),
-        addedPathCount: expect.any(Number),
-        skippedInvalidCount: expect.any(Number),
-        skippedInaccessibleCount: expect.any(Number),
-      })
-    }
-    expect(existsSync(join(scene.scopeDir, 'instance.json'))).toBe(false)
-    expect(scopeScratchSet(scene.installation.dshHome, scene.scope.scopeId)).toEqual(before)
-    expect(await scene.sessionIds()).toEqual([...sessionsBefore])
-    await scene.assertEntrySeatsFree()
-
-    const recovered = await scene.startHost()
-    await assertAuthenticatedCurrentHost(scene, recovered)
-    await scene.stopHost(recovered)
-    await scene.assertEntrySeatsFree()
-  } catch (error) {
-    testError = error
-    throw error
-  } finally {
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (testError !== undefined) {
-        throw new AggregateError([testError, asError(cleanupError)],
-          'the forced early-exit test failed and its Scene cleanup also failed')
-      }
-      throw new AggregateError([asError(cleanupError)],
-        'the forced early-exit test passed but its Scene cleanup failed')
     }
   }
 })

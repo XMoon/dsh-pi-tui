@@ -176,6 +176,7 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   const life = testLifecycle(t)
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-binding')
   host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
+  host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
   t.after(async () => {
@@ -185,6 +186,7 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   })
   await waitFor('the official Session list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await waitFor('the target Session is listed', () => client.sessions.list.getSnapshot().ids.includes(SessionId(CURRENT)))
+  await waitFor('the cold Session is listed', () => client.sessions.list.getSnapshot().ids.includes(SessionId(LATE)))
 
   const generation = client.connection.generation
   const forwarded = client.remote.$on.bind(client.remote)
@@ -196,33 +198,36 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
     workspaceStream: client.workspaceStream,
     initialGeneration: client.initialGeneration,
   })
-  const target = client.remote.session as unknown as { projections: (...args: unknown[]) => unknown }
-  const descriptor = Object.getOwnPropertyDescriptor(target, 'projections')
-  const original = target.projections
-  const calls: string[] = []
-  Object.defineProperty(target, 'projections', {
-    configurable: true,
-    enumerable: true,
-    value: async (...args: unknown[]): Promise<unknown> => {
-      const request = args[0] as { readonly sessionId?: unknown } | undefined
-      if (typeof request?.sessionId === 'string') calls.push(request.sessionId)
-      return await Reflect.apply(original, target, args)
-    },
-  })
-  t.after(() => {
-    if (descriptor !== undefined) Object.defineProperty(target, 'projections', descriptor)
-  })
+  const target = client.remote.session as unknown as Record<'state' | 'projections', (...args: unknown[]) => unknown>
+  const calls = { state: [] as string[], projections: [] as string[] }
+  for (const method of ['state', 'projections'] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, method)!
+    const original = target[method]
+    Object.defineProperty(target, method, {
+      configurable: true,
+      enumerable: true,
+      value: async (...args: unknown[]): Promise<unknown> => {
+        const request = args[0] as { readonly sessionId?: unknown } | undefined
+        if (typeof request?.sessionId === 'string') calls[method].push(request.sessionId)
+        return await Reflect.apply(original, target, args)
+      },
+    })
+    t.after(() => { Object.defineProperty(target, method, descriptor) })
+  }
 
   const observation = facts.observeActivity(new AbortController().signal)
   t.after(() => { observation.dispose() })
-  observation.setRoster([{ id: CURRENT, updatedAt: 1, live: false }], 1, undefined)
+  const roster = await new RemoteSessionReader(client.sessions, generation).list(undefined)
+  assert.ok(roster)
+  observation.setRoster(roster, 1, undefined)
+  assert.deepEqual(observation.getSnapshot().facts.map(fact => fact.sessionId).sort(), [CURRENT, LATE].sort())
   assert.equal(client.sessions.binding(SessionId(CURRENT)), undefined)
-  assert.deepEqual(calls, [], 'an unbound cold row performs no exact Activity read')
+  assert.deepEqual(calls, { state: [], projections: [] }, 'unbound cold rows perform no Activity reads')
 
   const first = client.sessions.retain(SessionId(CURRENT), { source: 'controllerOperation' })
   t.after(() => { first.release() })
   const firstBinding = await first.ready
-  await waitFor('the first borrowed binding drives one exact read', () => calls.filter(id => id === CURRENT).length === 1)
+  await waitFor('the first borrowed binding drives one exact read', () => calls.projections.filter(id => id === CURRENT).length === 1)
   assert.equal(client.sessions.binding(SessionId(CURRENT)), firstBinding)
   assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 1)
 
@@ -234,9 +239,17 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   t.after(() => { second.release() })
   const secondBinding = await second.ready
   assert.notEqual(secondBinding, firstBinding, 'same-id rebind is a new official binding identity')
-  await waitFor('the rebound binding drives its own exact read', () => calls.filter(id => id === CURRENT).length === 2)
+  await waitFor('the rebound binding drives its own exact read', () => calls.projections.filter(id => id === CURRENT).length === 2)
   assert.equal(client.sessions.binding(SessionId(CURRENT)), secondBinding)
   assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 1)
+  assert.deepEqual(calls.state, [], 'initial-generation Activity requires no state recovery')
+  assert.deepEqual(calls.projections, [CURRENT, CURRENT], 'only borrowed bindings drive exact projections')
+  assert.equal(client.sessions.retainInfo(SessionId(LATE)).getSnapshot().referenceCount, 0)
+  const cold = observation.getSnapshot().facts.find(fact => fact.sessionId === LATE)
+  assert.ok(cold)
+  assert.equal(cold.attention, 'unknown')
+  assert.equal(cold.pendingKinds, undefined)
+  assert.equal(cold.continuedQuestionCallIds, undefined)
 })
 
 test('L5 the selected Rename writes a bound current title and a cold exact reference title', async (t) => {

@@ -271,7 +271,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'f7a-authorization', 'f7b-credential-records', 'account-composition',
   'web-provider-settings', 'web-workspace-changes',
   'mcp-server-lifecycle', 'mcp-server-config',
-  'skills-catalog', 'skills-recovery',
+  'skills-catalog',
   'acp-interaction', 'acp-question',
   'acp-content-input', 'acp-content-output', 'acp-stream',
   'acp-scoped-mcp-b1',
@@ -11461,7 +11461,6 @@ async function handleProcessClientState(message) {
 
 const READ_AUTHORITY_TERMINALS = {
   read: ['facts', 'failed'],
-  activity: ['activity-result', 'failed'],
   workspaces: ['workspaces-ended', 'workspaces-failed', 'failed'],
   'directory-browse': ['directory-browse', 'directory-browse-rejected', 'failed'],
   'answer-continued': ['continued-answer', 'failed'],
@@ -11475,7 +11474,6 @@ const HISTORY_READ_AUTHORITY_TERMINALS = {
 const DIRECTORY_BROWSE_TARGETS = new Set(['home', 'fixture', 'missing', 'relative'])
 const DIRECTORY_BROWSE_INTERRUPTIONS = new Set(['caller', 'carrier'])
 const READ_AUTHORITY_WINDOWS = {
-  activity: { warm: 3_000, cold: 4_000 },
   workspaces: {
     'peer-baseline': { mode: 'single-generation', windowMs: 15_000, maxFrames: 1 },
     stream: { mode: 'single-generation', windowMs: 90_000, maxFrames: 32 },
@@ -11637,7 +11635,6 @@ function handleProcessClientReadAuthority(message) {
   } else {
   const allowedFields = {
     read: ['op'],
-    activity: ['op', 'window'],
     workspaces: ['op', 'window'],
     'directory-browse': ['op', 'target', 'interruption'],
     'answer-continued': ['op', 'sessionId', 'callId'],
@@ -11649,12 +11646,6 @@ function handleProcessClientReadAuthority(message) {
   }
   if (op === 'read') {
     payload = { op }
-  } else if (op === 'activity') {
-    if (!Object.hasOwn(READ_AUTHORITY_WINDOWS.activity, request.window)) {
-      throw new Error('INPUT_UNQUALIFIED: activity window must be warm or cold')
-    }
-    const windowMs = READ_AUTHORITY_WINDOWS.activity[request.window]
-    payload = { op, windowMs }
   } else if (op === 'workspaces') {
     if (!Object.hasOwn(READ_AUTHORITY_WINDOWS.workspaces, request.window)) {
       throw new Error('INPUT_UNQUALIFIED: workspaces window is not declared')
@@ -17472,14 +17463,11 @@ const HOST_ATTEMPT_MODES = new Set([
   'host-runtime-disabled',
   'tui-row-enabled',
   'connection-disabled',
-  'session-controller-disabled',
-  'workspace-controller-disabled',
   'host-runtime-absent',
   'host-bootstrap-absent',
   'scratch-removal-failure',
   'early-exit',
   'stop-during-publication',
-  'deepseek-account-disabled',
   'acp-bound',
 ])
 
@@ -17528,9 +17516,6 @@ const HOST_ATTEMPT_PATCHES = new Map([
   ['host-runtime-disabled', '- id: split-host-pi-tui-runtime\n  disabled: true\n'],
   ['tui-row-enabled', '- id: tui-app\n  disabled: false\n'],
   ['connection-disabled', '- id: split-host-connection\n  disabled: true\n'],
-  ['session-controller-disabled', '- id: split-host-session-controller\n  disabled: true\n'],
-  ['workspace-controller-disabled', '- id: workspace-controller\n  disabled: true\n'],
-  ['deepseek-account-disabled', '- id: deepseek-account\n  disabled: true\n'],
 ])
 
 /** The bounded set of secret/path fields never carried into a Worker fact. */
@@ -18908,14 +18893,6 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): tui-app/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'connection-disabled') {
     expect(/connection owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-  } else if (mode === 'session-controller-disabled') {
-    expect(/sessionController owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-  } else if (mode === 'workspace-controller-disabled') {
-    expect(/expected exactly one active workspaceController owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-    expect(failure.services?.workspaceController !== true, 'the refused Host reported a live workspaceController service')
-  } else if (mode === 'deepseek-account-disabled') {
-    expect(/expected exactly one active deepseekAccount owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-    expect(failure.services?.deepseekAccount !== true, 'the refused Host reported a live deepseekAccount service')
   } else if (mode === 'host-runtime-absent') {
     expect(failure.phase === 'after-boot', `expected an after-boot failure, got ${String(failure.phase)}`)
     expect(

@@ -101,8 +101,8 @@ function host(services: Record<string, unknown>): HostContextLike {
 }
 
 /** Build the real composition: official Direct config + production admin port +
- *  the captured production Settings handlers. */
-function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capture') {
+ *  the production Settings panel and command handlers. */
+function buildComposition(t: test.TestContext) {
   const life = testLifecycle(t)
   const accountHome = life.tempDir('p1-acct-')
   const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
@@ -208,43 +208,35 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
   }
   const service = settingsService({ backend: 'direct' }, 1)
   const config = new DirectConfigPort(host({ settings: service }), undefined, () => undefined)
-  let capturedCommit: ((req: unknown) => Promise<unknown>) | undefined
-  let capturedInstall: ((settle: (r: { ok: boolean; detail?: string }) => void) => void) | undefined
   let livePanel: SettingsWorkspacePanel | undefined
   const app: any = {
     isDisposed: () => false, requestRender: () => {}, notify: () => {},
-    openSettingsWorkspace: (spec: any, options: any) => {
-      if (mode === 'panel') {
-        // The production panel class with the SAME options `settings.ts`
-        // produced: `onBackendServiceInstall` is passed through unchanged (only
-        // `onCommit` needs the panel's settle adapter, exactly like TuiApp).
-        livePanel = new SettingsWorkspacePanel({ readSnapshot: () => panelSnapshot(service) }, {
-          rows: () => 60,
-          columns: () => 120,
-          requestRender: () => {},
-          notice: () => undefined,
-          aboutVersionFacts: { tui: '0.5.7', dsh: '0.2.2-rc.5' },
-          onClose: () => {},
-          onCopy: () => {},
-          onCommit: (request: any, settle: any) => {
-            void Promise.resolve(options.onCommit(request)).then(settle, error => {
-              settle({ outcome: 'not-saved', reason: error instanceof Error ? error.message : String(error) })
-            })
-          },
-          ...(options.onBackendServiceInstall === undefined ? {} : { onBackendServiceInstall: options.onBackendServiceInstall }),
-        }, { initialRowId: 'startup-backend' })
-        return { close: () => {}, release: () => {} }
-      }
-      capturedCommit = options.onCommit
-      capturedInstall = options.onBackendServiceInstall
+    openSettingsWorkspace: (_spec: any, options: any) => {
+      // The production panel class with the SAME options `settings.ts`
+      // produced: `onBackendServiceInstall` is passed through unchanged (only
+      // `onCommit` needs the panel's settle adapter, exactly like TuiApp).
+      livePanel = new SettingsWorkspacePanel({ readSnapshot: () => panelSnapshot(service) }, {
+        rows: () => 60,
+        columns: () => 120,
+        requestRender: () => {},
+        notice: () => undefined,
+        aboutVersionFacts: { tui: '0.5.7', dsh: '0.2.2-rc.5' },
+        onClose: () => {},
+        onCopy: () => {},
+        onCommit: (request: any, settle: any) => {
+          void Promise.resolve(options.onCommit(request)).then(settle, error => {
+            settle({ outcome: 'not-saved', reason: error instanceof Error ? error.message : String(error) })
+          })
+        },
+        ...(options.onBackendServiceInstall === undefined ? {} : { onBackendServiceInstall: options.onBackendServiceInstall }),
+      }, { initialRowId: 'startup-backend' })
       return { close: () => {}, release: () => {} }
     },
     openModelsWorkspace: () => ({ close: () => {} }), openAccountWorkspace: () => ({ close: () => {} }), openAuthWorkspace: () => ({ close: () => {} }),
   }
-  const transitions: Array<string | undefined> = []
   const runner: any = {
     config, backendKind: 'direct', profileDaemonAdmin: admin,
-    recordBackendExitTransition: (v: string | undefined) => { transitions.push(v) },
+    recordBackendExitTransition: () => {},
     diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
     currentSessionId: undefined, captureLiveSessionScope: () => undefined, isSessionScopeCurrent: () => true,
     subscribeSessionScopeInvalidation: (() => undefined) as any, signal: undefined, copyToClipboard: async () => {},
@@ -266,8 +258,6 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
   })
   registrars.openPluginsWorkspace()
   return {
-    capturedCommit: () => capturedCommit!,
-    capturedInstall: () => capturedInstall!,
     state: () => config.backendStartupPreference.read(),
     observed,
     expected,
@@ -279,76 +269,10 @@ function buildComposition(t: test.TestContext, mode: 'capture' | 'panel' = 'capt
     verifiedDefinition,
     managerCalls,
     hostReads: () => ({ recordReads, authentications }),
-    transitions,
     panel: () => livePanel,
     mutations: () => service.mutateCount(),
   }
 }
-
-test('the Settings verified direct→daemon confirmation installs one verified definition for the bound Profile', async t => {
-  const c = buildComposition(t)
-  assert.ok(c.capturedCommit() !== undefined && c.capturedInstall() !== undefined, 'the production Settings handlers are captured')
-  const decision = c.state()
-  assert.ok(decision !== undefined && decision.generation !== undefined)
-  const outcome = (await c.capturedCommit()({
-    field: 'startup-backend', value: 'Daemon', revision: decision.revision, generation: decision.generation,
-  })) as any
-  assert.equal(outcome.outcome, 'verified', 'the official DirectConfigPort confirmed the save')
-  assert.deepEqual(outcome.followUp, { kind: 'daemon-service-install', installable: true }, 'the verified direct→daemon save offers the service install')
-  const installResult = await new Promise<{ ok: boolean; detail?: string }>(resolve => c.capturedInstall()(resolve))
-  assert.deepEqual(installResult, { ok: true }, 'the production confirmation accepts the real control-plane result')
-  assert.equal(c.observed.length, 1, 'exactly one install reaches the production admin boundary')
-  const observed = c.observed[0]!
-  assert.equal(observed.verb, 'install')
-  assert.equal(observed.profile, c.profile, 'the admin boundary receives the actual bound Profile')
-  assert.ok(observed.result !== undefined)
-  assert.equal(observed.result.code, 0, observed.result.stderr)
-  assert.equal(observed.result.stderr, '')
-  assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 }, 'install never reads or authenticates a Host')
-  const definition = c.verifiedDefinition()
-  assert.ok(definition !== undefined, 'the native adapter wrote a definition accepted by the real inspector')
-  assert.equal(definition.path, c.definitionPath)
-  assert.ok(definition.content.includes(c.expected.scopeId), 'the verified definition carries the full bound ScopeId')
-  assert.equal(observed.result.stdout, `profile=${c.profile.name}\nunit=${definition.name}\n`)
-
-  const uid = process.getuid?.() ?? 1000
-  if (c.platform === 'linux') {
-    const showUnit = [
-      '--user', '--no-pager', '--no-ask-password', 'show',
-      '-p', 'LoadState', '-p', 'ActiveState', '-p', 'FragmentPath',
-      '-p', 'MainPID', '-p', 'UnitFileState', c.unitName,
-    ]
-    assert.deepEqual(c.managerCalls, [
-      ['--user', '--no-pager', '--no-ask-password', 'show', '-p', 'UnitPath', '--value'],
-      showUnit,
-      ['--user', '--no-pager', '--no-ask-password', 'daemon-reload'],
-      showUnit,
-    ])
-  } else {
-    assert.deepEqual(c.managerCalls, [
-      ['print', `gui/${String(uid)}`],
-      ['print', `gui/${String(uid)}/${c.label}`],
-    ])
-  }
-})
-
-test('the safe Not-now path through the real Settings route performs zero manager or definition action', async t => {
-  const c = buildComposition(t)
-  const decision = c.state()
-  assert.ok(decision !== undefined && decision.generation !== undefined)
-  const outcome = (await c.capturedCommit()({
-    field: 'startup-backend', value: 'Daemon', revision: decision.revision, generation: decision.generation,
-  })) as any
-  assert.equal(outcome.outcome, 'verified', 'the save is verified and the follow-up is offered')
-  // The user chooses `Not now` (or Esc): the production install handler is never
-  // invoked, so neither the native manager nor a definition writer is reached.
-  assert.deepEqual(c.observed, [])
-  assert.deepEqual(c.managerCalls, [])
-  assert.equal(c.verifiedDefinition(), undefined)
-  assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 })
-})
-
-// ── N2: the REAL panel input -> production command handler -> admin sink ─────
 
 const stripAnsi = (line: string): string => line.replace(/\x1b\[[0-9;]*m/gu, '').trimEnd()
 const panelText = (panel: SettingsWorkspacePanel): string => panel.render(120).map(stripAnsi).join('\n')
@@ -373,10 +297,15 @@ async function driveToFollowUp(panel: SettingsWorkspacePanel): Promise<void> {
 }
 
 test('the real Settings panel confirmation installs exactly one verified definition', async t => {
-  const c = buildComposition(t, 'panel')
+  const c = buildComposition(t)
   const panel = c.panel()
   assert.ok(panel !== undefined, 'the production SettingsWorkspacePanel was mounted')
   await driveToFollowUp(panel)
+  assert.equal(c.state()?.backend, 'daemon', 'the DirectConfigPort readback confirms the new preference')
+  assert.equal(c.mutations(), 1)
+  assert.equal(c.observed.length, 0, 'the preference save itself never installs')
+  assert.deepEqual(c.managerCalls, [])
+  assert.equal(c.verifiedDefinition(), undefined)
   // Tab moves the focus to `Install service`; Enter is the ONE confirmation.
   // The install only reaches the sink when the panel's painted risk+action
   // grant is true (a refused grant is proven by the short-viewport test).
@@ -390,26 +319,50 @@ test('the real Settings panel confirmation installs exactly one verified definit
   assert.equal(observed.profile, c.profile)
   assert.ok(observed.result !== undefined)
   assert.equal(observed.result.code, 0, observed.result.stderr)
+  assert.equal(observed.result.stderr, '')
+  assert.match(panelText(panel), /Service installed \(or already owned\)/u)
   const definition = c.verifiedDefinition()
   assert.ok(definition !== undefined, 'the confirmed panel action produced one real verified definition')
   assert.equal(definition.path, c.definitionPath)
   assert.ok(definition.content.includes(c.expected.scopeId))
   assert.equal(observed.result.stdout, `profile=${c.profile.name}\nunit=${definition.name}\n`)
-  assert.equal(c.managerCalls.length, c.platform === 'linux' ? 4 : 2, 'one confirmation performs one native install sequence')
-  assert.equal(c.managerCalls.filter(args => args.includes('daemon-reload')).length, c.platform === 'linux' ? 1 : 0)
+  const uid = process.getuid?.() ?? 1000
+  if (c.platform === 'linux') {
+    const showUnit = [
+      '--user', '--no-pager', '--no-ask-password', 'show',
+      '-p', 'LoadState', '-p', 'ActiveState', '-p', 'FragmentPath',
+      '-p', 'MainPID', '-p', 'UnitFileState', c.unitName,
+    ]
+    assert.deepEqual(c.managerCalls, [
+      ['--user', '--no-pager', '--no-ask-password', 'show', '-p', 'UnitPath', '--value'],
+      showUnit,
+      ['--user', '--no-pager', '--no-ask-password', 'daemon-reload'],
+      showUnit,
+    ])
+  } else {
+    assert.deepEqual(c.managerCalls, [
+      ['print', `gui/${String(uid)}`],
+      ['print', `gui/${String(uid)}/${c.label}`],
+    ])
+  }
   assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 })
 })
 
 test('the real panel `Not now` performs zero install or manager action and no extra settings write', async t => {
-  const c = buildComposition(t, 'panel')
+  const c = buildComposition(t)
   const panel = c.panel()
   assert.ok(panel !== undefined)
   await driveToFollowUp(panel)
+  assert.equal(c.state()?.backend, 'daemon')
   const writesBefore = c.mutations()
+  assert.equal(writesBefore, 1)
   pressPanel(panel, '\r') // Enter on the default `Not now`
   await settleTick()
   assert.deepEqual(c.observed, [], 'Not now never reaches the admin run boundary')
   assert.deepEqual(c.managerCalls, [], 'Not now never queries the native manager')
   assert.equal(c.verifiedDefinition(), undefined, 'Not now never writes a service definition')
   assert.equal(c.mutations(), writesBefore, 'Not now performs no additional settings write')
+  assert.equal(c.state()?.backend, 'daemon', 'Not now preserves the verified preference')
+  assert.deepEqual(c.hostReads(), { recordReads: 0, authentications: 0 })
+  assert.doesNotMatch(panelText(panel), /Optional OS supervision/u)
 })

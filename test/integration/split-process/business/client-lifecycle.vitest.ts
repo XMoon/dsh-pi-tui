@@ -483,7 +483,6 @@ test('fails HMR closed and stops during HMR without publishing a forged Ready', 
   let host: SplitProcessHostHandle | undefined
   let failure: SplitProcessClient | undefined
   let hold: SplitProcessClient | undefined
-  let reuse: SplitProcessClient | undefined
   let primary: unknown
   try {
     host = await scene.startHost({ scenario: 'job' })
@@ -494,33 +493,31 @@ test('fails HMR closed and stops during HMR without publishing a forged Ready', 
       terminal: 'hmr-failure',
     })
     await failure.signal('SIGUSR2')
-    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'T59 failure start')
-    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'T59 failure retired')
-    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-failure', 'T59 failure')
-    const failureExit = await failure.waitForExit(120_000)
-    expect(failureExit).toMatchObject({ code: 1, signal: null })
-    const failureFacts = await failure.close()
-    expect(failureFacts.code).toBe(1)
-    for (const operation of ['hmr-revision-start', 'hmr-revision-retired', 'hmr-revision-failure']) {
-      expect(failure.readRecords().filter(record => record.m4b2s === 'qualification' && record.op === operation)).toHaveLength(1)
-    }
+    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'HMR failure start')
+    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'HMR failure retired')
+    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-failure', 'HMR mount failure')
+    await failure.waitForExit(120_000)
+    // The declared HMR-failure terminal checks the exact exit, revision records,
+    // absence of replacement Ready and released Client owners in close().
+    await failure.close()
     expect((await scene.hostStatus(host)).localHost.hostPid).toBe(host.ready.localHost.hostPid)
-    reuse = await scene.startClient({ label: 'hmr-failure-reuse', ...clientDirectories(scene, 'hmr-failure-reuse') })
-    await exitChat(reuse, 'T59 reuse Client')
-    await closeHost(scene, host)
 
-    host = await scene.startHost({ scenario: 'job' })
+    // The next Client's initial Ready is also the recovery admission after the
+    // failed revision. Exercise its distinct stop path on the same live Host.
     hold = await scene.startClient({
       label: 'hmr-hold-stop',
       ...clientDirectories(scene, 'hmr-hold-stop'),
       hmr: 'hold',
     })
+    expect(hold.ready.surfaceMounted).toBe(true)
+    expect(hold.ready.hostPid).toBe(host.ready.localHost.hostPid)
+    expect(hold.ready.instanceId).toBe(host.ready.localHost.instanceId)
     expect(hold.holdBarrierPath).not.toBeNull()
     await hold.signal('SIGUSR2')
-    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'T59 hold start')
-    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'T59 hold retired')
+    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'HMR hold start')
+    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'HMR hold retired')
     await hold.signal('SIGTERM')
-    await hold.waitForRecord(record => record.m4a0 === 'signal' && record.signal === 'SIGTERM', 'T59 stop signal')
+    await hold.waitForRecord(record => record.m4a0 === 'signal' && record.signal === 'SIGTERM', 'HMR hold stop signal')
     hold.releaseHmrHold()
     const stopExit = await hold.waitForExit(120_000)
     expect(stopExit).toMatchObject({ code: 0, signal: null })
@@ -536,7 +533,7 @@ test('fails HMR closed and stops during HMR without publishing a forged Ready', 
     primary = error
     throw error
   } finally {
-    await disposeScene(scene, primary, 'T59')
+    await disposeScene(scene, primary, 'HMR failure and held stop')
   }
 })
 

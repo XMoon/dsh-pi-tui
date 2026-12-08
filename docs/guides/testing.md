@@ -273,7 +273,8 @@ Review capability it covers, so only the milestone goes and the file becomes
 `auto-review.test.ts`. The test is whether the name lets a reader find the
 behaviour, not whether the prefix happened to be a project code.
 
-The full name is `test/<production-owner>/<contract-or-behaviour>.test.<ext>`
+The full name is `test/<production-owner>/<contract-or-behaviour>.vitest.<ext>`
+for native Vitest tests (or `.test.<ext>` for the residual Node cohort),
 in kebab-case. The directory supplies the ownership; the basename names
 the behaviour without requiring any project history.
 

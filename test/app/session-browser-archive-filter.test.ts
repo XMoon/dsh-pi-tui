@@ -277,7 +277,6 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
     workspaces: snapshot.workspace?.facts ?? [],
     workspaceBaselineProven: snapshot.workspace?.baselineProven === true,
     pinnedSessionIds: snapshot.workspace?.pinnedSessionIds ?? [],
-    scope: { kind: 'all' },
     currentSessionId: CURRENT,
   })
   assert.ok(sharedView.listIds.includes(CURRENT))
@@ -302,7 +301,6 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
     workspaces: snapshots.at(-1)!.workspace?.facts ?? [],
     workspaceBaselineProven: true,
     pinnedSessionIds: snapshots.at(-1)!.workspace?.pinnedSessionIds ?? [],
-    scope: { kind: 'all' },
     currentSessionId: CURRENT,
   })
   assert.ok(shown.listIds.includes(ARCHIVED), 'Show keeps the archived row visible (read-only)')

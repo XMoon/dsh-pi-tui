@@ -144,7 +144,7 @@ export type ProcessHostScenario =
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
   | 'web-provider-settings' | 'web-workspace-changes'
   | 'mcp-server-lifecycle' | 'mcp-server-config'
-  | 'skills-catalog' | 'skills-recovery'
+  | 'skills-catalog'
   | 'acp-interaction' | 'acp-question'
   | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
   | 'acp-scoped-mcp-b1'
@@ -187,7 +187,6 @@ export type QualificationTuiPreferencesControl =
 /** A bounded read-authority operation: the Supervisor owns the concrete wire values. */
 export type ProcessReadAuthorityRequest =
   | { readonly op: 'read' }
-  | { readonly op: 'activity'; readonly window: 'warm' | 'cold' }
   | { readonly op: 'workspaces'; readonly window: 'peer-baseline' | 'stream' | 'recovering' }
   | {
       readonly op: 'directory-browse'
@@ -827,14 +826,11 @@ export type HostAttemptMode =
   | 'host-runtime-disabled'
   | 'tui-row-enabled'
   | 'connection-disabled'
-  | 'session-controller-disabled'
-  | 'workspace-controller-disabled'
   | 'host-runtime-absent'
   | 'host-bootstrap-absent'
   | 'scratch-removal-failure'
   | 'early-exit'
   | 'stop-during-publication'
-  | 'deepseek-account-disabled'
   | 'acp-bound'
 
 export type QualificationClientMode =

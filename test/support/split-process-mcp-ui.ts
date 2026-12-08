@@ -15,7 +15,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { parse as parseYaml } from 'yaml'
 
 import type { SplitProcessClient } from './split-process-fixture.ts'
-import { leaveToComposer } from './split-process-web-ui.ts'
+import { leaveToComposer, waitForFrame } from './split-process-web-ui.ts'
 
 export const MCP_PAGE = 'Settings · Tools · MCP servers'
 export const MCP_STDIO = 'fixture-stdio'
@@ -222,20 +222,26 @@ export async function backToMcpList(client: SplitProcessClient, label: string): 
   throw new Error(`${label}: the page never returned to its list:\n${await frameOf(client)}`)
 }
 
+async function filterServerName(client: SplitProcessClient, name: string, label: string): Promise<void> {
+  await client.press('/')
+  await waitForFrame(client, frame => actionBarOf(frame).includes('Done [Enter]'), `${label} search input`)
+  await client.press('Ctrl+U')
+  await client.type(name)
+  await waitForScreenText(client, `search: / ${name}`, `${label} painted query`)
+  await client.press('Enter')
+  await waitForFrame(client, frame => actionBarOf(frame).includes('Search [/]'), `${label} committed query`)
+}
+
 /**
- * Open ONE exact server through the page's real name filter. The List column
- * may tail-omit a long name, so the painted list marker is not a reliable
- * identity; the filtered result and the Detail's complete `Server:` row are.
- */
-/**
- * Fresh-lease proof that an exact server name is absent from a CURRENT roster.
+ * Fresh-lease proof that exact server names are absent from a CURRENT roster.
  * The SAME lease must first observe a surviving positive server's ready Detail
  * (Connected, no loading/unavailable/read-error); an empty/error first snapshot
- * cannot substitute for retirement. Then return to the List and filter once.
+ * cannot substitute for retirement. Each exact filter must retain Add
+ * admission (the manager and configuration authority are current).
  */
-export async function expectNoServer(
+export async function expectNoServers(
   client: SplitProcessClient,
-  name: string,
+  names: readonly string[],
   positiveName: string,
   label: string,
 ): Promise<void> {
@@ -249,16 +255,14 @@ export async function expectNoServer(
     }
   }
   await backToMcpList(client, `${label} positive list`)
-  await client.press('/')
-  await sleep(150)
-  await client.press('Ctrl+U')
-  await client.type(name)
-  await sleep(200)
-  await client.press('Enter')
-  await sleep(200)
-  await waitForScreenText(client, 'No managed MCP servers match', `${label}: ${name} is absent`)
+  for (const name of names) {
+    await filterServerName(client, name, label)
+    await waitForFrame(client, frame => frame.includes('No managed MCP servers match')
+      && actionBarOf(frame).includes('Add [A]'), `${label}: ${name} is absent from the ready roster`)
+  }
 }
 
+/** Open ONE exact server through the real filter and complete Detail identity. */
 export async function openServerRow(client: SplitProcessClient, name: string, label: string): Promise<void> {
   // A form/detail Escape may already have yielded the whole Settings lease
   // (or returned to another Settings surface). Re-enter through the real
@@ -268,15 +272,8 @@ export async function openServerRow(client: SplitProcessClient, name: string, la
     await openMcpPage(client, label)
   }
   await backToMcpList(client, label)
-  await client.press('/')
-  await sleep(150)
-  await client.press('Ctrl+U')
-  await client.type(name)
-  await sleep(200)
-  await client.press('Enter')
-  await sleep(200)
-  await client.press('Home')
-  await sleep(150)
+  await filterServerName(client, name, label)
+  await waitForFrame(client, frame => actionBarOf(frame).includes('Open [Enter]'), `${label} filtered result`)
   await client.press('Enter')
   await waitForScreenText(client, `Server: ${name}`, `${label} detail`, 60_000)
 }
@@ -286,13 +283,20 @@ function focusedRowLabel(frame: string): string | undefined {
   return match === null ? undefined : (match[1] ?? '').trim()
 }
 
-/** Move the form focus onto the row whose label starts with `label`. */
-export async function focusFormRow(client: SplitProcessClient, label: string, where: string): Promise<void> {
-  for (let step = 0; step < 20; step += 1) {
-    const current = focusedRowLabel(await frameOf(client))
-    if (current !== undefined && current.startsWith(label)) return
-    await client.press('Down')
-    await sleep(120)
+/** Move the form focus to the exact field, observing each painted move. */
+export async function focusFormRow(client: SplitProcessClient, label: string, where: string, direction: 'Up' | 'Down' = 'Down'): Promise<void> {
+  let current = focusedRowLabel(await waitForScreenPattern(client, /^> [^:\n]+:/mu, `${where} focused field`))
+  for (let step = 0; step < 24; step += 1) {
+    if (current === label) return
+    const previous = current
+    await client.press(direction)
+    const deadline = Date.now() + 15_000
+    do {
+      current = focusedRowLabel(await frameOf(client))
+      if (current !== undefined && current !== previous) break
+      if (Date.now() >= deadline) throw new Error(`${where}: the form cursor did not move from ${previous}`)
+      await sleep(50)
+    } while (true)
   }
   throw new Error(`${where}: the form row ${JSON.stringify(label)} was never focused:\n${await frameOf(client)}`)
 }

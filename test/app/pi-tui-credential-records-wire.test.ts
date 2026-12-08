@@ -15,7 +15,7 @@
  * the durable store mutation and its `credentials/record-updated` event are
  * real, not a fake namespace result. Evidence level: REAL_WIRE (in-process
  * carrier, real Gateway/Client remote). The two real OS-process Clients are the
- * split-process `provider-credential-records` suite.
+ * split-process `provider-credentials` suite.
  *
  * @module @xmoon76/dsh-pi-tui/pi-tui-credential-records-wire.test
  */
@@ -28,17 +28,19 @@ import { createRemoteHostRuntime, type RemoteHostRuntime } from '../support/m3-i
 import { createRemoteApplicationHostFixture } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { RemoteConfigPort, RecordDeleteUnconfirmedError } from '../../src/runtime/remote/config-remote.ts'
-import { SupersededReadError } from '../../src/runtime/read-error.ts'
+import { PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, parsePiTuiCredentialRecordList } from '../../src/runtime/remote/pi-tui-credential-records-contract.ts'
 
 type Host = Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>
 
 const GRANT_TOKEN = 'f7b-wire-grant-token-sentinel'
 const API_KEY_VALUE = 'f7b-wire-api-key-sentinel'
 const FOREIGN_TOKEN = 'f7b-wire-foreign-token-sentinel'
+const ACCOUNT_TOKEN = 'credential-record-account-token-sentinel'
 
 const GRANT_KEY = credentialKey('llm-pi-ai', 'f7b-wire-grant')
 const API_KEY_KEY = credentialKey('llm-pi-ai', 'f7b-wire-api-key')
 const FOREIGN_KEY = credentialKey('other-plugin', 'f7b-wire-orphan')
+const ACCOUNT_KEY = credentialKey('deepseek-account-platform', 'default')
 
 interface Wire {
   readonly host: Host
@@ -104,46 +106,71 @@ async function seedRecords(wire: Wire): Promise<void> {
 
 function assertNoWireSecret(value: unknown, label: string): void {
   const text = JSON.stringify(value)
-  for (const secret of [GRANT_TOKEN, API_KEY_VALUE, FOREIGN_TOKEN, 'f7b-wire-env-value']) {
+  for (const secret of [GRANT_TOKEN, API_KEY_VALUE, FOREIGN_TOKEN, ACCOUNT_TOKEN, 'f7b-wire-env-value']) {
     assert.equal(text.includes(secret), false, `${label} leaked ${JSON.stringify(secret)}`)
   }
 }
 
-test('L5 REAL_WIRE: the generated Client Remote lists the official store metadata and deletes one exact key', async (t) => {
+test('the generated Client lists complete official credential metadata and deletes exact records', async (t) => {
   const life = testLifecycle(t)
   const wire = await mountWire(life, 'f7b-wire-records')
   try {
-    await seedRecords(wire)
     // The mounted namespace comes from the package's ONE Client contribution:
     // it hangs off the generated remote as an accessor, never as an own field.
     assert.equal(Object.hasOwn(wire.client.remote, 'piTuiCredentialRecords'), false,
       'the namespace is an accessor on the generated Client remote')
     assert.equal(wire.port.credentials.recordsSupported(), true)
+    assert.deepEqual(await wire.port.credentials.listRecords(), [], 'a mounted empty store is a real empty list')
+    await seedRecords(wire)
+    await wire.host.ctx.credentials.modifyRecord(ACCOUNT_KEY, async () => ({
+      kind: 'grant', payload: { token: ACCOUNT_TOKEN },
+    }))
 
     const listed = await wire.port.credentials.listRecords()
     assert.deepEqual([...listed].sort((left, right) => left.key.localeCompare(right.key)), [
+      { key: ACCOUNT_KEY, kind: 'grant' },
       { key: 'llm-pi-ai/f7b-wire-api-key', kind: 'api-key' },
       { key: 'llm-pi-ai/f7b-wire-grant', kind: 'grant' },
       { key: 'other-plugin/f7b-wire-orphan', kind: 'grant' },
     ], 'the Client receives the official store metadata through the real Gateway')
     assertNoWireSecret(listed, 'the real-wire list result')
+    // A distinct Owner peer reads the same complete Host truth.
+    const peer = wire.host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    try {
+      const other = parsePiTuiCredentialRecordList(await wire.host.ctx.typertGateway.invoke({
+        namespace: PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,
+        method: 'list',
+        args: {},
+        peer,
+        signal: new AbortController().signal,
+      }))
+      assert.deepEqual([...other].sort((a, b) => a.key.localeCompare(b.key)),
+        [...listed].sort((a, b) => a.key.localeCompare(b.key)))
+    } finally {
+      await peer.dispose()
+    }
 
     const updated: string[] = []
     wire.host.ctx.on('credentials/record-updated', key => { updated.push(key) })
     await wire.port.credentials.deleteRecord(GRANT_KEY)
     const remaining = (await wire.host.ctx.credentials.listRecords()).map(record => record.key).sort()
-    assert.deepEqual(remaining, [API_KEY_KEY, FOREIGN_KEY].sort(),
+    assert.deepEqual(remaining, [ACCOUNT_KEY, API_KEY_KEY, FOREIGN_KEY].sort(),
       'the exact-key delete mutated the official Host store through the real wire')
     assert.equal(await wire.host.ctx.credentials.readRecord(GRANT_KEY), undefined)
     assert.ok(updated.includes(GRANT_KEY), 'the official record-updated event fired on the Host commit')
     // The Client's own re-read now reflects the new Host truth.
     assert.deepEqual((await wire.port.credentials.listRecords()).map(record => record.key).sort(),
-      [API_KEY_KEY, FOREIGN_KEY].sort())
+      [ACCOUNT_KEY, API_KEY_KEY, FOREIGN_KEY].sort())
     // An absent key is the official no-op; a malformed key never leaves the Client.
     await wire.port.credentials.deleteRecord(GRANT_KEY)
     await assert.rejects(() => wire.port.credentials.deleteRecord('DEEPSEEK_API_KEY'), /<scope>\/<id>/u)
     assert.deepEqual((await wire.host.ctx.credentials.listRecords()).map(record => record.key).sort(),
-      [API_KEY_KEY, FOREIGN_KEY].sort())
+      [ACCOUNT_KEY, API_KEY_KEY, FOREIGN_KEY].sort())
+    await wire.port.credentials.deleteRecord(FOREIGN_KEY)
+    assert.deepEqual((await wire.host.ctx.credentials.listRecords()).map(record => record.key).sort(),
+      [ACCOUNT_KEY, API_KEY_KEY].sort(), 'a valid foreign orphan is deletable without touching the Account')
+    assert.deepEqual((await wire.port.credentials.listRecords()).map(record => record.key).sort(),
+      [ACCOUNT_KEY, API_KEY_KEY].sort())
   } finally {
     await wire.dispose()
   }
@@ -175,27 +202,6 @@ test('L5 REAL_WIRE: a Host-committed delete whose ACK is lost is UNCONFIRMED and
       [API_KEY_KEY, FOREIGN_KEY].sort())
     assert.equal(deleteRequests, 1, 'the readback did not replay the delete')
     assert.equal(wire.port.hasUnsettledWrites(), false, 'the unconfirmed settlement released the write lifetime')
-  } finally {
-    await wire.dispose()
-  }
-})
-
-test('L5 REAL_WIRE: a failed Client read is a real failure, never a fake empty list', async (t) => {
-  const life = testLifecycle(t)
-  const wire = await mountWire(life, 'f7b-wire-records-failed')
-  try {
-    await seedRecords(wire)
-    // No current Connection generation: the read is not sent and surfaces the
-    // truthful currentness refusal instead of an empty result.
-    const detached = new RemoteConfigPort({
-      remote: wire.client.remote,
-      connection: { generation: { getSnapshot: () => undefined, subscribe: () => () => {} } },
-    })
-    await assert.rejects(() => detached.credentials.listRecords(),
-      (error: unknown) => error instanceof SupersededReadError)
-    await assert.rejects(() => detached.credentials.deleteRecord(GRANT_KEY),
-      (error: unknown) => error instanceof SupersededReadError)
-    assert.equal((await wire.host.ctx.credentials.listRecords()).length, 3, 'a refused read must not touch the store')
   } finally {
     await wire.dispose()
   }

@@ -1512,31 +1512,6 @@ test('a verified billing write reads back the committed mode on its own row', as
   assert.equal(h.store.web.api.fetchBilling, 'auto', 'the Search billing write never touches Fetch')
 })
 
-test('a billing write reports Could not confirm save when the read-back is unreadable', async t => {
-  const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
-  await openWebPage(h)
-  await openWebRow(h, 4)
-  await chooseCandidate(h, 1)
-  // The pre-read is readable; the write's verification readback is unreadable.
-  const releasePre = h.holdRead()
-  const readsBefore = h.readCount()
-  await key(h, ENTER)
-  await waitForFrame(() => h.view(), () => h.readCount() >= readsBefore + 1,
-    () => h.vt.waitForRender(), 'the queue-head fresh pre-read to be issued')
-  h.store.readUndefined = true
-  releasePre()
-  await waitForFrame(() => h.view(), () => h.readCount() >= readsBefore + 2,
-    () => h.vt.waitForRender(), 'the write readback R1 to be issued')
-  await settlePainted(h, 'the billing Could not confirm save verdict', frame =>
-    frame.includes('Could not confirm save') && !frame.includes('Saving…'))
-  const frame = h.view()
-  assert.match(frame, /Could not confirm save/u, `an unobservable result is never a save:\n${frame}`)
-  assert.ok(frame.includes('the Host readback after the write was unavailable'),
-    `the Detail states what could not be observed:\n${frame}`)
-  assert.doesNotMatch(frame, /Saved/u, 'an unreadable read-back is never a save')
-})
-
 test('a settled unknown in the list is not a Detail task seat: a clean parent change retires the page', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
   t.after(h.dispose)
@@ -1556,6 +1531,7 @@ test('a settled unknown in the list is not a Detail task seat: a clean parent ch
   // Force the write's verification readback unreadable, so the settled row is a
   // visible unknown rather than a save or a refusal.
   const releasePre = h.holdRead()
+  t.after(releasePre)
   const readsBefore = h.readCount()
   await key(h, ENTER)
   await waitForFrame(() => h.view(), () => h.readCount() >= readsBefore + 1,
@@ -1564,8 +1540,14 @@ test('a settled unknown in the list is not a Detail task seat: a clean parent ch
   releasePre()
   await waitForFrame(() => h.view(), () => h.readCount() >= readsBefore + 2,
     () => h.vt.waitForRender(), 'the write readback to be issued')
-  await settlePainted(h, 'the settled unknown verdict', frame =>
+  const unknown = await settlePainted(h, 'the settled unknown verdict', frame =>
     frame.includes('Could not confirm save') && !frame.includes('Saving…'))
+  assert.deepEqual(h.writes, ['searchBilling:account'], 'the exact billing mutation was accepted')
+  assert.equal(h.store.web.api.searchBilling, 'account')
+  assert.ok(unknown.includes('the Host readback after the write was unavailable'),
+    `the Detail states what could not be observed:
+${unknown}`)
+  assert.doesNotMatch(unknown, /Saved/u, 'an unreadable read-back is never a save')
   // The visible unknown is a Detail-held task seat: a parent rail click is
   // refused until the user's own Detail Back ends that seat.
   const writesBeforeUnknown = h.writes.length
@@ -2193,6 +2175,7 @@ test('the page states the automatic routing facts, billing and read-only overrid
   // secret) and states that the override owns the configuration over the
   // billing row. The URL carries userinfo ON PURPOSE: the painted fact must
   // mask it (and any query/fragment) instead of exposing the credential.
+  const overrideGeneration = {}
   const overrideFacts = (): WebSettingsFacts => ({
     kind: 'ready',
     settings: {
@@ -2205,22 +2188,18 @@ test('the page states the automatic routing facts, billing and read-only overrid
         searchApiKeyEnv: 'SEARCH_API_KEY_ENV',
       },
       credential: { configured: true, source: 'file' },
-      authority: { generation: {}, webRevision: 1, apiRevision: 1 },
+      authority: { generation: overrideGeneration, webRevision: 1, apiRevision: 1 },
     },
   })
-  const overriddenWrites: string[] = []
   const overridden = new WebSettingsPage({
     readFacts: overrideFacts,
     writableRefusal: () => undefined,
     credentialAvailable: () => true,
-    commit: async () => {
-      overriddenWrites.push("unexpected")
-      return { kind: 'not-saved', reason: 'the commit path must never run' }
-    },
+    commit: async () => assert.fail('the overridden Billing row must not commit'),
     refresh: () => {},
     navigateToModels: () => {},
     requestRender: () => {},
-    run: () => {},
+    run: () => assert.fail('the overridden Billing row must not schedule a write'),
     done: () => {},
   })
   overridden.focused = true
@@ -2243,7 +2222,6 @@ test('the page states the automatic routing facts, billing and read-only overrid
     assert.doesNotMatch(billingFrame, /Confirm \[Enter\]/u,
       'an overridden billing row offers no Confirm affordance')
     overridden.handleInput('\r') // Enter with no candidate: zero writes
-    assert.deepEqual(overriddenWrites, [], 'the overridden billing row never dispatches a write')
     // The Search override row itself paints the masked fields read-only.
     overridden.handleInput('\x1b')
     for (let step = 0; step < 2; step += 1) overridden.handleInput('\x1b[B')
@@ -2581,6 +2559,7 @@ test('a wide Detail wheel onto the candidate row keeps the bar and the activatio
 })
 
 test('Billing rows are Not selected and inert when their API provider is not the current route', async () => {
+  const generation = {}
   const facts = (): WebSettingsFacts => ({
     kind: 'ready',
     settings: {
@@ -2590,22 +2569,18 @@ test('Billing rows are Not selected and inert when their API provider is not the
       api: { searchBilling: 'auto', fetchBilling: 'auto', count: 10, sendOriginalQuestion: true },
       advanced: {},
       credential: { configured: false },
-      authority: { generation: {}, webRevision: 1, apiRevision: 1 },
+      authority: { generation, webRevision: 1, apiRevision: 1 },
     },
   })
-  const writes: string[] = []
   const page = new WebSettingsPage({
     readFacts: facts,
     writableRefusal: () => undefined,
     credentialAvailable: () => false,
-    commit: async request => {
-      writes.push(`${request.rowId}:${request.kind}`)
-      return { kind: 'not-saved', reason: 'the inert row must never dispatch' }
-    },
+    commit: async () => assert.fail('the non-API Billing row must not commit'),
     refresh: () => {},
     navigateToModels: () => {},
     requestRender: () => {},
-    run: () => {},
+    run: () => assert.fail('the non-API Billing row must not schedule a write'),
     done: () => {},
   })
   try {
@@ -2623,8 +2598,8 @@ test('Billing rows are Not selected and inert when their API provider is not the
       'the inert row explains the Automatic routing without claiming a fixed route')
     assert.doesNotMatch(search, /Automatic · follows/u,
       'a non-API Search route never paints the billing credential claim')
+    assert.doesNotMatch(search, /Confirm \[Enter\]/u)
     page.handleInput('\r')
-    assert.deepEqual(writes, [], 'the non-API Search route dispatches zero writes')
     // Back to the list, then the Fetch Billing row (HTTP is not the API route).
     page.handleInput('\x1b')
     page.handleInput('\x1b[B')
@@ -2632,8 +2607,8 @@ test('Billing rows are Not selected and inert when their API provider is not the
     const fetch = stripTerminalSequences(page.render(140).join('\n'))
     assert.match(fetch, /Current: Not selected/u)
     assert.match(fetch, /EDITABLE HERE/u)
+    assert.doesNotMatch(fetch, /Confirm \[Enter\]/u)
     page.handleInput('\r')
-    assert.deepEqual(writes, [], 'the non-API Fetch route dispatches zero writes')
   } finally {
     page.dispose()
   }

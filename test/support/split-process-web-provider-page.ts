@@ -51,7 +51,6 @@ export const CREDENTIAL_REF = 'DEEPSEEK_API_KEY'
 export const WEB_NS = 'web'
 export const WEB_API_NS = 'web-deepseek-api'
 export const OVERRIDE_REQUEST_FILE = 'f3-search-override-request.json'
-export const WEB_PROVIDER_REQUEST_FILE = 'f3-web-provider-request.json'
 
 function fail(message: string): never {
   throw new Error(message)
@@ -143,19 +142,14 @@ function regionOf(frame: string): 'list' | 'detail' | 'other' {
 }
 
 async function returnToWebList(client: SplitProcessClient, label: string): Promise<void> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const frame = await frameOf(client)
-    const region = regionOf(frame)
-    if (region === 'list') return
-    if (region === 'other') {
-      await sleep(150)
-      continue
-    }
-    await client.press('Escape')
-    await sleep(250)
-  }
-  const frame = await frameOf(client)
-  if (regionOf(frame) !== 'list') fail(`${label}: never returned to the list; bar=${JSON.stringify(actionBarOf(frame))}`)
+  let frame = ''
+  await waitForCondition(async () => {
+    frame = await frameOf(client)
+    return regionOf(frame) !== 'other'
+  }, `${label} painted Web region`, 15_000)
+  if (regionOf(frame) === 'list') return
+  await client.press('Escape')
+  await waitForCondition(async () => regionOf(await frameOf(client)) === 'list', `${label} return to Web list`, 15_000)
 }
 
 function listColumnStart(frame: string): number {
@@ -183,25 +177,24 @@ function selectedPageRowIndex(frame: string): number | undefined {
 
 export async function selectListRow(client: SplitProcessClient, index: number, label: string): Promise<void> {
   await returnToWebList(client, label)
-  let frame = await frameOf(client)
-  if (regionOf(frame) !== 'list') fail(`${label}: the list region was lost`)
-  let current = selectedPageRowIndex(frame)
-  if (current === undefined) {
-    await client.press('Up')
-    await sleep(160)
+  let frame = ''
+  await waitForCondition(async () => {
     frame = await frameOf(client)
-    current = selectedPageRowIndex(frame)
+    return regionOf(frame) === 'list' && selectedPageRowIndex(frame) !== undefined
+  }, `${label} painted list cursor`, 15_000)
+  const initial = selectedPageRowIndex(frame)
+  if (initial === undefined) fail(`${label}: the page list cursor is not readable`)
+  let current: number = initial
+  while (current !== index) {
+    const down = index > current
+    const next = current + (down ? 1 : -1)
+    await client.press(down ? 'Down' : 'Up')
+    await waitForCondition(async () => {
+      const frame = await frameOf(client)
+      return regionOf(frame) === 'list' && selectedPageRowIndex(frame) === next
+    }, `${label} painted row ${WEB_ROW_LABELS[next]}`, 15_000)
+    current = next
   }
-  if (current === undefined) fail(`${label}: the page list cursor is not readable`)
-  const delta = Math.abs(index - current)
-  for (let step = 0; step < delta; step += 1) {
-    await client.press(index > current ? 'Down' : 'Up')
-    await sleep(160)
-    if (regionOf(await frameOf(client)) !== 'list') fail(`${label}: the list region was lost after ${index > current ? 'Down' : 'Up'} ${String(step + 1)}`)
-  }
-  frame = await frameOf(client)
-  const owned = selectedPageRowIndex(frame)
-  if (owned !== index) fail(`${label}: row ${String(index)} (${WEB_ROW_LABELS[index]}) never owned the list cursor; owned=${String(owned)}; frame=${JSON.stringify(frame.slice(-1600))}`)
 }
 
 export async function openWebRow(

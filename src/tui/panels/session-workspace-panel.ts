@@ -2,8 +2,8 @@
  * M5-U-D — the fullscreen PiTUI Session Workspace panel.
  *
  * ONE client-local component owns the whole Session Workspace surface: the
- * grouped browse list (`Needs attention` → `Working` → `Recent`), the complete
- * Workspace scope selector, the global content-search editor and its result
+ * grouped browse list (`Needs attention` → `Working` → `Recent`), the one-time
+ * Current-intent Workspace notice, the global content-search editor and its result
  * list, the read-only `Space` Transcript Reader, the responsive two-column layout, the
  * per-open selection/scroll anchors, the focus ring and the last-painted mouse
  * hit-map. It is the layout ROOT of the temporary workspace lease
@@ -1128,7 +1128,7 @@ export class SessionWorkspacePanel implements Component {
       this.activityError = snapshot.workspace.activityError
       this.answerEligibility = snapshot.workspace.answerEligibility
       this.activitySampleRevision = snapshot.workspace.activityRevision ?? 0
-      this.recomputeWorkspaceScope()
+      this.recomputeCurrentWorkspaceNotice()
     }
     const activitySnapshot = snapshot.workspace
     if (activitySnapshot !== undefined
@@ -1192,11 +1192,11 @@ export class SessionWorkspacePanel implements Component {
   }
 
   /** Apply ONE official Workspace follow frame. Only the membership projection
-   *  and the scope labels change; Session rows stay the read owner's. */
+   *  and the Current-intent notice change; Session rows stay the read owner's. */
   updateWorkspaces(frame: WorkspaceFactsFrame): void {
     if (this.disposed) return
     this.workspaces = foldWorkspaceFrame(this.workspaces, frame)
-    this.recomputeWorkspaceScope()
+    this.recomputeCurrentWorkspaceNotice()
     this.ensureSelection()
     this.host.requestRender()
   }
@@ -1207,10 +1207,10 @@ export class SessionWorkspacePanel implements Component {
     if (this.disposed) return
     this.workspaceError = message
     this.workspaces = EMPTY_PROJECTION
-    this.recomputeWorkspaceScope()
-    // The stream failure IS the current scope fact. A one-time missing/lost
-    // Current fallback that this same open set earlier is now superseded by
-    // it; painting both would state two scope facts in one frame.
+    this.recomputeCurrentWorkspaceNotice()
+    // The stream failure IS the current membership fact. A one-time missing/lost
+    // Current notice that this same open set earlier is now superseded by
+    // it; painting both would state two membership facts in one frame.
     if (this.lastNotice === 'current-workspace-unavailable' || this.lastNotice === 'current-workspace-lost') {
       this.lastNotice = undefined
       this.statusMessage = undefined
@@ -1278,7 +1278,6 @@ export class SessionWorkspacePanel implements Component {
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
       pinnedSessionIds: this.workspaces.pinned,
-      scope: { kind: 'all' },
       currentSessionId: this.options.currentSessionId,
       ...(this.options.currentSessionId === undefined && this.nextCreateWorkspaceId !== undefined
         ? { nextCreateWorkspaceId: this.nextCreateWorkspaceId }
@@ -1308,7 +1307,7 @@ export class SessionWorkspacePanel implements Component {
   }
 
   /** Re-derive the ONE Current Workspace notice after each official frame. */
-  private recomputeWorkspaceScope(): void {
+  private recomputeCurrentWorkspaceNotice(): void {
     if (!this.workspaces.proven) return
     const current = currentWorkspaceOf(this.workspaceFacts(), this.options.currentSessionId)
     if (current !== undefined) {
@@ -3849,7 +3848,7 @@ export class SessionWorkspacePanel implements Component {
     this.pressed = undefined
     if (pressed === undefined) return
     // The frame the user pressed must still be the frame at the release: a
-    // scroll/resize/scope/search/Activity/content change between the two halves
+    // scroll/resize/search/Activity/content change between the two halves
     // drops the gesture instead of activating a target that appeared later.
     // A resize that has NOT repainted yet leaves the previous frame revision in
     // place, so the LIVE grant is re-proved too: an old physical cell can never

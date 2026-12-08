@@ -1,12 +1,12 @@
 /**
- * SB-2 B2: the Client-root status view. It must catch a real running→idle while
+ * The Client-root status view. It must catch a real running→idle while
  * no Browser is open, keep the resulting bit across HMR/false revocations, and
  * clear it only on a real commit, new running or authoritative removal.
- * @module @xmoon76/dsh-pi-tui/session-browser-status.test
+ * @module @xmoon76/dsh-pi-tui/session-browser-status.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   SessionBrowserStatusView,
   provenDirectChildIds,

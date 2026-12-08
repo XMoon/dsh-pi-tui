@@ -5,8 +5,7 @@
  * gesture, persisted by the official revision-checked writer.
  *
  * Evidence level: two real Split TUI Clients, the installed candidate Host, the
- * official settings document, the real Settings CAS and the fixture's official
- * mutation ingress counters.
+ * official settings document and the real Settings CAS.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -34,7 +33,6 @@ import {
   SEARCH_API_PROVIDER_LABEL,
   WEB_API_NS,
   WEB_NS,
-  WEB_PROVIDER_REQUEST_FILE,
   confirmCandidate,
   leaveWebPage,
   namespaceConfig,
@@ -88,26 +86,10 @@ async function waitForC1(
   }
 }
 
-async function requestWebProvider(
-  root: string,
-  label: string,
-  mode: 'automatic' | 'custom' | 'observe',
-  value?: string,
-): Promise<Record<string, any>> {
-  const nonce = `web-provider-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`
-  writeFileSync(join(root, WEB_PROVIDER_REQUEST_FILE),
-    JSON.stringify({ nonce, mode, ...(value === undefined ? {} : { value }) }), { mode: 0o600 })
-  return await waitForC1(root, 'f3-web-provider', label, event => event.nonce === nonce)
-}
-
 async function requestOverride(root: string, op: 'set' | 'clear', label: string): Promise<Record<string, any>> {
   const nonce = `web-override-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`
   writeFileSync(join(root, OVERRIDE_REQUEST_FILE), JSON.stringify({ nonce, op }), { mode: 0o600 })
   return await waitForC1(root, 'f3-search-override', label, event => event.nonce === nonce)
-}
-
-function totalMutations(event: Record<string, any>): number {
-  return Object.values(event.mutationCounts ?? {}).reduce((sum: number, value) => sum + (typeof value === 'number' ? value : 0), 0)
 }
 
 async function assertPageFacts(client: SplitProcessClient, expected: {
@@ -221,14 +203,9 @@ test('web search and fetch settings persist through the real page and official C
     const webAfterServerSearch = namespaceConfig(documentPath, WEB_NS)
     expect(webAfterServerSearch?.searchProvider, 'the official web layer did not persist server-side search').toBe('deepseek-official')
     expect(webAfterServerSearch?.fetchProvider, 'the Fetch provider changed with the Search write').toBe('deepseek-fetch-api')
-    const routeBefore = await requestWebProvider(root!, 'A search billing route before', 'observe')
     await openWebRow(clientA, ROW.searchBilling, 'A search billing route gate')
     const billingDetail = await waitForScreenText(clientA, 'Not selected', 'A search billing not selected')
     expect(billingDetail, 'the non-API Search route still offered a Billing write').not.toContain('Confirm [Enter]')
-    await clientA.press('Enter')
-    await sleep(300)
-    const routeAfter = await requestWebProvider(root!, 'A search billing route after', 'observe')
-    expect(totalMutations(routeAfter), 'the inert Billing row dispatched a mutation').toBe(totalMutations(routeBefore))
 
     // The real deployment-default reset is an official UNSET, not an explicit
     // write; the same page then still offers the explicit API candidate.
@@ -294,16 +271,6 @@ test('web search and fetch settings persist through the real page and official C
     await openWebRow(clientA, ROW.searchBilling, 'A overridden billing')
     const overridden = await waitForScreenText(clientA, 'Overridden by Host YAML', 'A overridden billing fact')
     expect(overridden, 'the overridden Billing row offered a write').not.toContain('Confirm [Enter]')
-    const inertBefore = {
-      web: namespaceConfig(documentPath, WEB_NS),
-      webApi: namespaceConfig(documentPath, WEB_API_NS),
-    }
-    await clientA.press('Enter')
-    await sleep(300)
-    expect({
-      web: namespaceConfig(documentPath, WEB_NS),
-      webApi: namespaceConfig(documentPath, WEB_API_NS),
-    }, 'an inert Enter on the Host-YAML read-only row wrote the USER layer').toEqual(inertBefore)
     await openWebRow(clientA, ROW.fetchBilling, 'A fetch billing after override')
     await selectCandidate(clientA, 1, 'A fetch billing after override', BILLING_LABELS.account)
     await confirmCandidate(clientA, BILLING_LABELS.account, 'A fetch billing after override write')

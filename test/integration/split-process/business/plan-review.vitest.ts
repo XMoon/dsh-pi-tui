@@ -9,7 +9,6 @@ import {
   createSplitProcessScene,
   type SessionEvent,
   type SplitProcessClient,
-  type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 
@@ -140,179 +139,169 @@ async function disposeScene(scene: SplitProcessScene, primary: unknown): Promise
   }
 }
 
-test('approves a reviewed plan only after returning from its read-only view', async () => {
+async function approveAfterReading(scene: SplitProcessScene): Promise<void> {
+  const client = await scene.startClient({
+    label: 'plan-approve-review',
+    ...clientDirectories(scene, 'plan-approve-review'),
+  })
+  const sessionId = await openSeededSession(scene, client, 'plan review seed turn', 'plan approve')
+  await enterPlanMode(scene, client, sessionId, 'plan approve')
+
+  const reviewCut = scene.sessionEvents(sessionId)?.length ?? 0
+  await client.submit(`Review the plan ${approvePlanMarker}`)
+  const call = await scene.waitForSessionEvent(sessionId, reviewCut,
+    event => event.type === 'tool/call' && event.data?.name === 'exit_plan_mode',
+    'plan approve: official exit_plan_mode call')
+  const callId = String(call.data?.callId)
+  expect(callId, 'plan approve: call identity').not.toBe('')
+  expect(String(call.data?.arguments ?? ''), 'plan approve: reviewed plan tail is the official argument')
+    .toContain(planTailMarker)
+  await waitFrame(client, 'Plan review', 'plan approve: decision seat')
+
+  const beforeView = scene.sessionEvents(sessionId)?.length ?? 0
+  const viewAction = ['> View plan', '> View review text'] as const
+  await waitFrame(client, viewAction, 'plan approve: painted read-only action row')
+  await client.press('Enter')
+  await waitFrame(client, ['Reading the submitted plan', 'Full review text'],
+    'plan approve: read-only plan viewport')
+  await revealPlanTail(client, 'plan approve')
+  await client.press('Escape')
+  await waitFrame(client, viewAction, 'plan approve: returned to the decision list')
+
+  const afterReading = scene.sessionEvents(sessionId) ?? []
+  expect(afterReading.slice(beforeView).some(event => event.type === 'tool/result'
+    && String(event.data?.message?.toolCallId) === callId),
+  'plan approve: reading and Esc settled no tool result').toBe(false)
+  expect(afterReading.slice(beforeView).some(event => event.type === 'plan/mode'),
+  'plan approve: reading and Esc did not leave plan mode').toBe(false)
+
+  await client.press('Down')
+  await waitFrame(client, '> Keep planning', 'plan approve: painted Keep row')
+  await client.press('Down')
+  await waitFrame(client, '> Approve plan', 'plan approve: painted Approve row')
+  await client.press('Enter')
+
+  const result = await scene.waitForSessionEvent(sessionId, beforeView,
+    event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
+    'plan approve: official approve result')
+  expect(result.data?.message?.isError, 'plan approve: approved result is not a tool error').not.toBe(true)
+  expect(messageText(result.data?.message), 'plan approve: approved result content').toContain('Plan approved')
+
+  const events = scene.sessionEvents(sessionId) ?? []
+  const resultIndex = eventIndex(events, result, 'plan approve result')
+  const modeOff = await scene.waitForSessionEvent(sessionId, resultIndex + 1,
+    event => event.type === 'plan/mode' && event.data?.active === false,
+    'plan approve: plan mode off in a later accepted pre-step')
+  const afterModeOff = scene.sessionEvents(sessionId) ?? []
+  const offIndex = eventIndex(afterModeOff, modeOff, 'plan approve mode-off')
+  expect(afterModeOff.slice(resultIndex + 1, offIndex).some(event => event.type === 'step/end'),
+    'plan approve: a step boundary separates the result from the mode write').toBe(true)
+  expect(lastPlanMode(afterModeOff), 'plan approve: last durable plan mode is inactive').toBe(false)
+  expect(afterModeOff.filter(event => event.type === 'tool/result'
+    && String(event.data?.message?.toolCallId) === callId),
+  'plan approve: the reviewed call settled exactly once').toHaveLength(1)
+  await waitFrame(client, 'Plan approved', 'plan approve: settled result painted')
+
+  await client.exitGracefully()
+  const exit = await client.close()
+  expect(exit.code, 'plan approve: native Client exit code').toBe(0)
+  expect(exit.signal, 'plan approve: native Client exit signal').toBeNull()
+}
+
+async function keepPlanningWithFeedback(scene: SplitProcessScene): Promise<void> {
+  const client = await scene.startClient({
+    label: 'plan-feedback-review',
+    ...clientDirectories(scene, 'plan-feedback-review'),
+  })
+  const sessionId = await openSeededSession(scene, client, 'plan feedback seed turn', 'plan feedback')
+  await enterPlanMode(scene, client, sessionId, 'plan feedback')
+
+  const reviewCut = scene.sessionEvents(sessionId)?.length ?? 0
+  await client.submit(`Present the plan for edits ${keepPlanMarker}`)
+  const call = await scene.waitForSessionEvent(sessionId, reviewCut,
+    event => event.type === 'tool/call' && event.data?.name === 'exit_plan_mode',
+    'plan feedback: official exit_plan_mode call')
+  const callId = String(call.data?.callId)
+  expect(callId, 'plan feedback: call identity').not.toBe('')
+  await waitFrame(client, 'Plan review', 'plan feedback: decision seat')
+
+  await client.press('Down')
+  await waitFrame(client, '> Keep planning', 'plan feedback: painted Keep row')
+  await client.press('Enter')
+  await waitFrame(client, 'Request changes', 'plan feedback: feedback step')
+  await client.press('Escape')
+  await waitFrame(client, '> Keep planning', 'plan feedback: local back to the decision list')
+  expect((scene.sessionEvents(sessionId) ?? []).slice(reviewCut).some(event => event.type === 'tool/result'
+    && String(event.data?.message?.toolCallId) === callId),
+  'plan feedback: the Feedback Esc settled no tool result').toBe(false)
+
+  await client.press('Enter')
+  await waitFrame(client, 'Request changes', 'plan feedback: feedback step reopened')
+  await client.type('修改第 2 步')
+  await waitFrame(client, '修改第 2 步', 'plan feedback: authored feedback is in the live input')
+  await client.press('Enter')
+  const result = await scene.waitForSessionEvent(sessionId, reviewCut,
+    event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
+    'plan feedback: official tool-error feedback result')
+  expect(result.data?.message?.isError, 'plan feedback: Keep returns the official tool error').toBe(true)
+  expect(messageText(result.data?.message), 'plan feedback: authored CJK feedback is returned')
+    .toContain('修改第 2 步')
+
+  const keptEvents = scene.sessionEvents(sessionId) ?? []
+  expect(lastPlanMode(keptEvents), 'plan feedback: plan mode stays active').toBe(true)
+  expect(keptEvents.some(event => event.type === 'plan/mode' && event.data?.active === false),
+    'plan feedback: no plan exit was written').toBe(false)
+  expect(keptEvents.filter(event => event.type === 'tool/result'
+    && String(event.data?.message?.toolCallId) === callId),
+  'plan feedback: the reviewed call settled exactly once').toHaveLength(1)
+
+  const nextCut = keptEvents.length
+  await client.submit(`Continue after the feedback ${nextStepPlanMarker}`)
+  const nextUser = await scene.waitForSessionEvent(sessionId, nextCut,
+    event => event.type === 'user/message' && messageText(event.data).includes(nextStepPlanMarker),
+    'plan feedback: genuine next Turn occurrence')
+  const afterNext = scene.sessionEvents(sessionId) ?? []
+  const nextIndex = eventIndex(afterNext, nextUser, 'plan feedback next occurrence')
+  const turnStartIndex = afterNext.slice(0, nextIndex).findLastIndex(event => event.type === 'turn/start')
+  expect(turnStartIndex, 'plan feedback: no authoritative Turn start precedes the next occurrence')
+    .toBeGreaterThanOrEqual(0)
+  const nextTurn = afterNext[turnStartIndex]?.data?.turn
+  expect(nextTurn, 'plan feedback: the next Turn start carries no numeric identity').toBeTypeOf('number')
+  expect(afterNext.slice(turnStartIndex + 1, nextIndex).some(event =>
+    event.type === 'turn/end' && event.data?.turn === nextTurn),
+  'plan feedback: the preceding Turn ended before the next occurrence was claimed').toBe(false)
+  const nextAnswer = await scene.waitForSessionEvent(sessionId, nextIndex,
+    event => event.type === 'assistant/message' && messageText(event.data?.message).includes('next-step answer'),
+    'plan feedback: next Turn answer')
+  const answerIndex = eventIndex(scene.sessionEvents(sessionId) ?? [], nextAnswer, 'plan feedback next answer')
+  const nextEnd = await scene.waitForSessionEvent(sessionId, answerIndex,
+    event => event.type === 'turn/end' && event.data?.turn === nextTurn,
+    'plan feedback: exact next Turn end')
+  expect(nextEnd.data?.reason?.kind, 'plan feedback: the next Turn completed normally').toBe('completed')
+  const finalEvents = scene.sessionEvents(sessionId) ?? []
+  expect(eventIndex(finalEvents, nextEnd, 'plan feedback next Turn end'),
+    'plan feedback: the final cut does not include the real next Turn terminal').toBeGreaterThan(answerIndex)
+  expect(finalEvents.filter(event => event.type === 'user/message'
+    && messageText(event.data).includes(nextStepPlanMarker)),
+  'plan feedback: the next-step occurrence is claimed once').toHaveLength(1)
+  expect(lastPlanMode(finalEvents), 'plan feedback: plan mode stays active through the next Turn terminal')
+    .toBe(true)
+  expect(finalEvents.some(event => event.type === 'plan/mode' && event.data?.active === false),
+    'plan feedback: no plan exit was written through the next Turn terminal').toBe(false)
+
+  await client.exitGracefully()
+  const exit = await client.close()
+  expect(exit.code, 'plan feedback: native Client exit code').toBe(0)
+  expect(exit.signal, 'plan feedback: native Client exit signal').toBeNull()
+}
+
+test('reviews and approves a plan or returns feedback and continues planning in distinct Sessions', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
   try {
-    host = await scene.startHost({ scenario: 'plan-review' })
-    client = await scene.startClient({
-      label: 'plan-approve-review',
-      ...clientDirectories(scene, 'plan-approve-review'),
-    })
-    const sessionId = await openSeededSession(scene, client, 'plan review seed turn', 'plan approve')
-    await enterPlanMode(scene, client, sessionId, 'plan approve')
-
-    const reviewCut = scene.sessionEvents(sessionId)?.length ?? 0
-    await client.submit(`Review the plan ${approvePlanMarker}`)
-    const call = await scene.waitForSessionEvent(sessionId, reviewCut,
-      event => event.type === 'tool/call' && event.data?.name === 'exit_plan_mode',
-      'plan approve: official exit_plan_mode call')
-    const callId = String(call.data?.callId)
-    expect(callId, 'plan approve: call identity').not.toBe('')
-    expect(String(call.data?.arguments ?? ''), 'plan approve: reviewed plan tail is the official argument')
-      .toContain(planTailMarker)
-    await waitFrame(client, 'Plan review', 'plan approve: decision seat')
-
-    const beforeView = scene.sessionEvents(sessionId)?.length ?? 0
-    const viewAction = ['> View plan', '> View review text'] as const
-    await waitFrame(client, viewAction, 'plan approve: painted read-only action row')
-    await client.press('Enter')
-    await waitFrame(client, ['Reading the submitted plan', 'Full review text'],
-      'plan approve: read-only plan viewport')
-    await revealPlanTail(client, 'plan approve')
-    await client.press('Escape')
-    await waitFrame(client, viewAction, 'plan approve: returned to the decision list')
-
-    const afterReading = scene.sessionEvents(sessionId) ?? []
-    expect(afterReading.slice(beforeView).some(event => event.type === 'tool/result'
-      && String(event.data?.message?.toolCallId) === callId),
-    'plan approve: reading and Esc settled no tool result').toBe(false)
-    expect(afterReading.slice(beforeView).some(event => event.type === 'plan/mode'),
-    'plan approve: reading and Esc did not leave plan mode').toBe(false)
-
-    await client.press('Down')
-    await waitFrame(client, '> Keep planning', 'plan approve: painted Keep row')
-    await client.press('Down')
-    await waitFrame(client, '> Approve plan', 'plan approve: painted Approve row')
-    await client.press('Enter')
-
-    const result = await scene.waitForSessionEvent(sessionId, beforeView,
-      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
-      'plan approve: official approve result')
-    expect(result.data?.message?.isError, 'plan approve: approved result is not a tool error').not.toBe(true)
-    expect(messageText(result.data?.message), 'plan approve: approved result content').toContain('Plan approved')
-
-    const events = scene.sessionEvents(sessionId) ?? []
-    const resultIndex = eventIndex(events, result, 'plan approve result')
-    const modeOff = await scene.waitForSessionEvent(sessionId, resultIndex + 1,
-      event => event.type === 'plan/mode' && event.data?.active === false,
-      'plan approve: plan mode off in a later accepted pre-step')
-    const afterModeOff = scene.sessionEvents(sessionId) ?? []
-    const offIndex = eventIndex(afterModeOff, modeOff, 'plan approve mode-off')
-    expect(afterModeOff.slice(resultIndex + 1, offIndex).some(event => event.type === 'step/end'),
-      'plan approve: a step boundary separates the result from the mode write').toBe(true)
-    expect(lastPlanMode(afterModeOff), 'plan approve: last durable plan mode is inactive').toBe(false)
-    expect(afterModeOff.filter(event => event.type === 'tool/result'
-      && String(event.data?.message?.toolCallId) === callId),
-    'plan approve: the reviewed call settled exactly once').toHaveLength(1)
-    await waitFrame(client, 'Plan approved', 'plan approve: settled result painted')
-
-    await client.exitGracefully()
-    const exit = await client.close()
-    expect(exit.code, 'plan approve: native Client exit code').toBe(0)
-    expect(exit.signal, 'plan approve: native Client exit signal').toBeNull()
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary)
-  }
-})
-
-test('returns plan feedback without leaving plan mode and accepts the next Turn', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  try {
-    host = await scene.startHost({ scenario: 'plan-review' })
-    client = await scene.startClient({
-      label: 'plan-feedback-review',
-      ...clientDirectories(scene, 'plan-feedback-review'),
-    })
-    const sessionId = await openSeededSession(scene, client, 'plan feedback seed turn', 'plan feedback')
-    await enterPlanMode(scene, client, sessionId, 'plan feedback')
-
-    const reviewCut = scene.sessionEvents(sessionId)?.length ?? 0
-    await client.submit(`Present the plan for edits ${keepPlanMarker}`)
-    const call = await scene.waitForSessionEvent(sessionId, reviewCut,
-      event => event.type === 'tool/call' && event.data?.name === 'exit_plan_mode',
-      'plan feedback: official exit_plan_mode call')
-    const callId = String(call.data?.callId)
-    expect(callId, 'plan feedback: call identity').not.toBe('')
-    await waitFrame(client, 'Plan review', 'plan feedback: decision seat')
-
-    await client.press('Down')
-    await waitFrame(client, '> Keep planning', 'plan feedback: painted Keep row')
-    await client.press('Enter')
-    await waitFrame(client, 'Request changes', 'plan feedback: feedback step')
-    await client.press('Escape')
-    await waitFrame(client, '> Keep planning', 'plan feedback: local back to the decision list')
-    expect((scene.sessionEvents(sessionId) ?? []).slice(reviewCut).some(event => event.type === 'tool/result'
-      && String(event.data?.message?.toolCallId) === callId),
-    'plan feedback: the Feedback Esc settled no tool result').toBe(false)
-
-    await client.press('Enter')
-    await waitFrame(client, 'Request changes', 'plan feedback: feedback step reopened')
-    await client.type('修改第 2 步')
-    await waitFrame(client, '修改第 2 步', 'plan feedback: authored feedback is in the live input')
-    await client.press('Enter')
-    const result = await scene.waitForSessionEvent(sessionId, reviewCut,
-      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
-      'plan feedback: official tool-error feedback result')
-    expect(result.data?.message?.isError, 'plan feedback: Keep returns the official tool error').toBe(true)
-    expect(messageText(result.data?.message), 'plan feedback: authored CJK feedback is returned')
-      .toContain('修改第 2 步')
-
-    const keptEvents = scene.sessionEvents(sessionId) ?? []
-    expect(lastPlanMode(keptEvents), 'plan feedback: plan mode stays active').toBe(true)
-    expect(keptEvents.some(event => event.type === 'plan/mode' && event.data?.active === false),
-      'plan feedback: no plan exit was written').toBe(false)
-    expect(keptEvents.filter(event => event.type === 'tool/result'
-      && String(event.data?.message?.toolCallId) === callId),
-    'plan feedback: the reviewed call settled exactly once').toHaveLength(1)
-
-    const nextCut = keptEvents.length
-    await client.submit(`Continue after the feedback ${nextStepPlanMarker}`)
-    const nextUser = await scene.waitForSessionEvent(sessionId, nextCut,
-      event => event.type === 'user/message' && messageText(event.data).includes(nextStepPlanMarker),
-      'plan feedback: genuine next Turn occurrence')
-    const afterNext = scene.sessionEvents(sessionId) ?? []
-    const nextIndex = eventIndex(afterNext, nextUser, 'plan feedback next occurrence')
-    const turnStartIndex = afterNext.slice(0, nextIndex).findLastIndex(event => event.type === 'turn/start')
-    expect(turnStartIndex, 'plan feedback: no authoritative Turn start precedes the next occurrence')
-      .toBeGreaterThanOrEqual(0)
-    const nextTurn = afterNext[turnStartIndex]?.data?.turn
-    expect(nextTurn, 'plan feedback: the next Turn start carries no numeric identity').toBeTypeOf('number')
-    expect(afterNext.slice(turnStartIndex + 1, nextIndex).some(event =>
-      event.type === 'turn/end' && event.data?.turn === nextTurn),
-    'plan feedback: the preceding Turn ended before the next occurrence was claimed').toBe(false)
-    const nextAnswer = await scene.waitForSessionEvent(sessionId, nextIndex,
-      event => event.type === 'assistant/message' && messageText(event.data?.message).includes('next-step answer'),
-      'plan feedback: next Turn answer')
-    const answerIndex = eventIndex(scene.sessionEvents(sessionId) ?? [], nextAnswer, 'plan feedback next answer')
-    const nextEnd = await scene.waitForSessionEvent(sessionId, answerIndex,
-      event => event.type === 'turn/end' && event.data?.turn === nextTurn,
-      'plan feedback: exact next Turn end')
-    expect(nextEnd.data?.reason?.kind, 'plan feedback: the next Turn completed normally').toBe('completed')
-    const finalEvents = scene.sessionEvents(sessionId) ?? []
-    expect(eventIndex(finalEvents, nextEnd, 'plan feedback next Turn end'),
-      'plan feedback: the final cut does not include the real next Turn terminal').toBeGreaterThan(answerIndex)
-    expect(finalEvents.filter(event => event.type === 'user/message'
-      && messageText(event.data).includes(nextStepPlanMarker)),
-    'plan feedback: the next-step occurrence is claimed once').toHaveLength(1)
-    expect(lastPlanMode(finalEvents), 'plan feedback: plan mode stays active through the next Turn terminal')
-      .toBe(true)
-    expect(finalEvents.some(event => event.type === 'plan/mode' && event.data?.active === false),
-      'plan feedback: no plan exit was written through the next Turn terminal').toBe(false)
-
-    await client.exitGracefully()
-    const exit = await client.close()
-    expect(exit.code, 'plan feedback: native Client exit code').toBe(0)
-    expect(exit.signal, 'plan feedback: native Client exit signal').toBeNull()
+    const host = await scene.startHost({ scenario: 'plan-review' })
+    await approveAfterReading(scene)
+    await keepPlanningWithFeedback(scene)
     await scene.stopHost(host)
   } catch (error) {
     primary = error
