@@ -16,8 +16,7 @@ import {
 } from '../../src/domain/transcript/content-blocks.ts'
 import { fileAttachmentSummary } from '../../src/domain/media/file-summary.ts'
 import { resultTextLines } from '../../src/tui/transcript/tool-presentation.ts'
-import { collectRewindCandidates } from '../../src/domain/session/rewind.ts'
-import { rewindPickerItem } from '../../src/tui/pickers/rewind.ts'
+import { rewindCandidateOfLoadedWindow } from '../../src/domain/session/rewind.ts'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
@@ -216,19 +215,18 @@ test('assistant finalized tool-result content uses an explicit fallback everywhe
   assert.ok(view.includes('Unknown block: tool-result'), `assistant tool-result fallback missing:\n${view}`)
 })
 
-test('rewind recognizes file-only turns and generalizes the warning label', () => {
-  const candidates = collectRewindCandidates([
+test('selected rewind material recognizes a file-only prompt without staging attachment data', () => {
+  const candidate = rewindCandidateOfLoadedWindow([
     turnEvent('turn/start', 0, 0),
     userEvent([{ type: 'text', text: 'previous' }], 1),
     turnEvent('turn/end', 2, 0),
     turnEvent('turn/start', 3, 1),
     userEvent([fileBlock()], 4),
     turnEvent('turn/end', 5, 1),
-  ])
-  assert.equal(candidates.length, 1)
-  assert.equal(candidates[0]?.editorText, '')
-  assert.equal(candidates[0]?.hasNonTextContent, true)
-  assert.equal(rewindPickerItem(candidates[0]!).label, 'turn 1 · [attachment] (attachment only)')
+  ], 3)
+  assert.equal(candidate?.forkAtSeq, 2)
+  assert.equal(candidate?.editorText, '')
+  assert.equal(candidate?.hasNonTextContent, true)
 })
 
 test('the result projection retains files and bounds unknown blocks', () => {

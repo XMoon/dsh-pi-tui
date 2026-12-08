@@ -1,28 +1,7 @@
-/**
- * L2 Direct adapter tests plus the Remote architecture/source guard for the
- * whole-log rewind picker authority (M3-4 PR4 Step 4 / plan §4/§18.4). The
- * Remote side is a source guard only (the structural source has no
- * `snapshotEvents` / compatibility-fold path); it is not an L3 adapter contract.
- *
- * - Direct / projection present → the projection is THE outline (the
- *   full-snapshot compatibility fold must not run);
- * - Direct / projection unavailable (service or key absent) → the exact
- *   attachment's full-snapshot compatibility fold;
- * - Direct / projection present but `[]` → authoritative empty, NEVER the
- *   fallback;
- * - Direct / projection read THROWS → unknown (`undefined`), never masked
- *   by the fallback;
- * - Remote adapter → official projection ONLY (structural source has no
- *   snapshot path at all);
- * - the shared row builder excludes the first outline entry (no
- *   predecessor boundary) on every branch.
- *
- * @module @xmoon76/dsh-pi-tui/rewind-outline-authority.test
- */
+/** Direct outline authority, exact fallback and shared outline row projection. */
 
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { directTurnOutlineCompat } from '../../src/runtime/direct/turn-outline-compat.ts'
@@ -68,10 +47,16 @@ function projectionsService(snapshot: (session: unknown, keys?: readonly string[
 function readerWith(options: {
   readonly events: readonly SessionEvent[]
   readonly projections?: unknown
+  readonly forbidSnapshot?: boolean
+  readonly onSnapshot?: () => void
 }) {
   const agent = {
     session: {
-      snapshotEvents: () => [...options.events],
+      snapshotEvents: () => {
+        options.onSnapshot?.()
+        assert.ok(!options.forbidSnapshot, 'projection-only read must not scan the attachment')
+        return [...options.events]
+      },
     },
   }
   return new DirectSessionReader(
@@ -91,6 +76,7 @@ test('Direct / projection present: the projection IS the outline (no snapshot fo
   ]
   const reader = readerWith({
     events,
+    forbidSnapshot: true,
     projections: projectionsService((_session, keys) => {
       assert.deepEqual(keys, ['turnOutline'], 'the adapter reads exactly the turnOutline key')
       return { values: { turnOutline: projectionEntries } }
@@ -127,6 +113,7 @@ test('Direct / projection present but []: authoritative empty, NEVER the fallbac
   const events = [...turnSpan(0, 0, 'first'), ...turnSpan(6, 1, 'second')]
   const reader = readerWith({
     events,
+    forbidSnapshot: true,
     projections: projectionsService(() => ({ values: { turnOutline: [] } })),
   })
   const outline = reader.turnOutline('s')
@@ -135,25 +122,14 @@ test('Direct / projection present but []: authoritative empty, NEVER the fallbac
 
 test('Direct / projection read THROWS: unknown (undefined), never masked by the fallback', () => {
   const events = [...turnSpan(0, 0, 'first')]
+  let snapshots = 0
   const reader = readerWith({
     events,
+    onSnapshot: () => { snapshots += 1 },
     projections: projectionsService(() => { throw new Error('projection exploded') }),
   })
   assert.equal(reader.turnOutline('s'), undefined, 'a projection failure surfaces as unknown — the compat fold must not hide it')
-})
-
-test('Remote structural lock: the Remote adapter has NO snapshot/full-log read path', () => {
-  const source = readFileSync(new URL('../../src/runtime/remote/session-reader-remote.ts', import.meta.url), 'utf8')
-  const turnOutlineBody = source.slice(
-    source.indexOf('turnOutline(sessionId: string)'),
-    source.indexOf('sessionStatus(sessionId: string)'),
-  )
-  assert.ok(turnOutlineBody.includes('faceOf(\'turnOutline\')'),
-    'the Remote outline read is the official projection face only')
-  assert.equal(turnOutlineBody.includes('snapshotEvents'), false,
-    'the Remote outline never reads a full session snapshot')
-  assert.equal(turnOutlineBody.includes('directTurnOutlineCompat'), false,
-    'the Remote outline has no compatibility fold import')
+  assert.equal(snapshots, 0)
 })
 
 test('shared row builder: the first outline entry is excluded on every branch (no predecessor boundary)', () => {

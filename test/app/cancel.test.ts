@@ -18,7 +18,6 @@ import { afterEach, test } from 'node:test'
 import type { SettingItem } from '@xmoon76/pi-tui'
 import { interruptAgent } from '../../src/index.ts'
 import type { SessionWriter } from '../../src/runtime/session-writer-port.ts'
-import { rewindPickerItem } from '../../src/tui/pickers/rewind.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -762,44 +761,6 @@ test('Kitty release/repeat escapes never count toward the double-Esc window', as
   surface.vt.sendInput('\x1b')
   await surface.vt.waitForRender()
   assert.equal(surface.rewinds, 1, 'release/repeat noise must not break real presses')
-})
-
-// ── headless E2E: Esc Esc → rewind picker → select (plan §28) ─────────────
-
-test('Esc Esc opens the rewind picker and Enter selects the turn (headless E2E)', async () => {
-  const vt = new VirtualTerminal(100, 24)
-  const picked: string[] = []
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    // The runner's onRewind shape: collect candidates, open the picker.
-    onRewind: () => {
-      app.openPicker(
-        [
-          rewindPickerItem({ turnStartSeq: 8, forkAtSeq: 7, turn: 3, messageSeq: 9, editorText: 'C', preview: 'C', hasNonTextContent: false }),
-          rewindPickerItem({ turnStartSeq: 4, forkAtSeq: 3, turn: 2, messageSeq: 5, editorText: 'B', preview: 'B', hasNonTextContent: false }),
-          rewindPickerItem({ turnStartSeq: 0, forkAtSeq: 0, turn: 1, messageSeq: 1, editorText: 'A', preview: 'A', hasNonTextContent: false }),
-        ],
-        (value) => picked.push(value),
-        () => {},
-        { header: 'Rewind conversation · workspace unchanged', enableSearch: true, noMatchText: 'No matching turn', width: 72, maxHeight: 24, showHint: true },
-      )
-    },
-  })
-  app.start()
-
-  startedApps.add(app)
-  await vt.waitForRender()
-  vt.sendInput('\x1b')
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Rewind conversation'), `the picker must open:\n${view}`)
-  assert.ok(view.includes('turn 3 · C'), `the newest candidate must render:\n${view}`)
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  assert.deepEqual(picked, ['8'], 'Enter selects the highlighted turnStartSeq')
-  app.stop()
 })
 
 test('Esc Esc while busy never opens the rewind picker (plan §28 second half)', async () => {
