@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -40,8 +40,8 @@ interface ProbeResult {
 }
 
 /** Write one probe module and run it under the platform's real-PTY `script(1)`. */
-function runPtyProbe(t: test.TestContext, source: string, env: NodeJS.ProcessEnv = {}, stderrRedirect?: string): ProbeResult {
-  const life = testLifecycle(t)
+function runPtyProbe(t: TestContext, source: string, env: NodeJS.ProcessEnv = {}, stderrRedirect?: string): ProbeResult {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('runtime-diagnostics-pty-')
   const probe = join(dir, 'probe.mjs')
   writeFileSync(probe, source)
@@ -59,8 +59,8 @@ function runPtyProbe(t: test.TestContext, source: string, env: NodeJS.ProcessEnv
 }
 
 /** Run one probe with piped stdio (a legitimate non-TTY redirect). */
-function runPipedProbe(t: test.TestContext, source: string, env: NodeJS.ProcessEnv = {}): ProbeResult {
-  const life = testLifecycle(t)
+function runPipedProbe(t: TestContext, source: string, env: NodeJS.ProcessEnv = {}): ProbeResult {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('runtime-diagnostics-pipe-')
   const probe = join(dir, 'probe.mjs')
   writeFileSync(probe, source)
@@ -87,8 +87,8 @@ function transcriptLines(text: string): string[] {
   return text.split('\n').map(line => line.replace(/\r+$/u, ''))
 }
 
-test('a protected TTY diverts console/diagnostics/profiles and flushes necessary reports after the last owner', { skip: PTY_SKIP }, (t) => {
-  const life = testLifecycle(t)
+test('a protected TTY diverts console/diagnostics/profiles and flushes necessary reports after the last owner', { skip: Boolean(PTY_SKIP) }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-pty-home-')
   const source = `
 const m1 = await import(${JSON.stringify(DIAG_MODULE_URL)} + '?owner=first')
@@ -152,7 +152,7 @@ borrowedDiag.dispose()
   assert.ok(!protectedWindow.includes('protected-warn'), 'a diag record written to the file must not be replayed at the terminal')
   assert.ok(!protectedWindow.includes('fatal-probe'), 'the fatal line waits for the final release')
   const afterEnd = transcript.slice(transcript.indexOf('END_PROTECTED'))
-  assert.ok(afterEnd.includes('HUMAN-PENDING'), 'the buffered human line is written once after release')
+  assert.equal(afterEnd.split('HUMAN-PENDING').length - 1, 1, 'the buffered human line is written once after release')
   assert.ok(afterEnd.includes('fatal-probe'), 'the fatal line is visible after release even though it was persisted')
   assert.ok(afterEnd.includes('off-warn'), 'a log-off record with an original stderr duty is delivered once at release')
   const afterMarker = transcript.slice(transcript.indexOf('AFTER_RELEASE'))
@@ -163,8 +163,8 @@ borrowedDiag.dispose()
     'a console wrapper still held after the first owner release reads the live scope')
 })
 
-test('the configured ordinary level filters console and borrowed diagnostics, while profile bypasses it', { skip: PTY_SKIP }, (t) => {
-  const life = testLifecycle(t)
+test('the configured ordinary level filters console and borrowed diagnostics, while profile bypasses it', { skip: Boolean(PTY_SKIP) }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-level-home-')
   const source = `
 const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
@@ -199,8 +199,8 @@ borrowed.dispose()
   assert.ok(!afterRelease.includes('level-profile'), 'a persisted profile line is not replayed at the terminal')
 })
 
-test('an abandoned scope with a redirected stderr but a real stdout TTY keeps the stdout fence', { skip: PTY_SKIP }, (t) => {
-  const life = testLifecycle(t)
+test('an abandoned scope with a redirected stderr but a real stdout TTY keeps the stdout fence', { skip: Boolean(PTY_SKIP) }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-mixed-home-')
   const redirect = join(life.tempDir('runtime-diagnostics-mixed-stderr-'), 'stderr.log')
   const source = `
@@ -239,8 +239,8 @@ ${result.stderr}`)
     'the stdout human line is never redirected to stderr')
 })
 
-test('the pending buffer keeps the human reserve and reports the bounded multibyte overflow', { skip: PTY_SKIP }, (t) => {
-  const life = testLifecycle(t)
+test('the pending buffer keeps the human reserve and reports the bounded multibyte overflow', { skip: Boolean(PTY_SKIP) }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-budget-home-')
   const source = `
 const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
@@ -276,7 +276,7 @@ process.stdout.write('AFTER_RELEASE\\n')
 })
 
 test('a legitimate stderr redirect keeps the original writers and never buffers', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-redirect-home-')
   const source = `
 const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
@@ -301,7 +301,7 @@ diag.dispose()
 })
 
 test('an abandoned scope keeps a redirected fd immediate', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-abandon-redirect-home-')
   const source = `
 const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
@@ -324,7 +324,7 @@ release()
 })
 
 test('constructing and releasing a scope without records creates no role file', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-lazy-home-')
   const source = `
 const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
@@ -337,8 +337,8 @@ release()
     'no directory/file may be created by construction or an empty scope')
 })
 
-test('an unproven release fences the TTY but keeps eligible file output and drops pending replay', { skip: PTY_SKIP }, (t) => {
-  const life = testLifecycle(t)
+test('an unproven release fences the TTY but keeps eligible file output and drops pending replay', { skip: Boolean(PTY_SKIP) }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-abandon-pty-home-')
   const source = `
 const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
@@ -420,8 +420,8 @@ process.stdout.write('EDITOR_SETTLED\\n')
 `
 
 /** Run one actual editor child whose exit is controlled by this test. */
-function runEditorCase(t: test.TestContext, replaceDraft: boolean): { readonly result: ProbeResult, readonly transcript: string, readonly file: string } {
-  const life = testLifecycle(t)
+function runEditorCase(t: TestContext, replaceDraft: boolean): { readonly result: ProbeResult, readonly transcript: string, readonly file: string } {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir(`runtime-diagnostics-editor-${replaceDraft ? 'failure' : 'normal'}-home-`)
   const editor = join(life.tempDir('runtime-diagnostics-editor-bin-'), 'editor.sh')
   const started = join(home, 'editor-started')
@@ -442,7 +442,7 @@ function runEditorCase(t: test.TestContext, replaceDraft: boolean): { readonly r
   }
 }
 
-test('an external editor holds the scope: the retired root does not flush into the editor', { skip: PTY_SKIP }, (t) => {
+test('an external editor holds the scope: the retired root does not flush into the editor', { skip: Boolean(PTY_SKIP) }, (t) => {
   const { result, transcript, file } = runEditorCase(t, false)
   assert.equal(result.status, 0, `the PTY probe failed:\n${result.stdout}\n${result.stderr}`)
   assert.match(file, /during-editor/u,
@@ -456,12 +456,12 @@ test('an external editor holds the scope: the retired root does not flush into t
   assert.ok(!beforeEditorExit.includes('HUMAN-DURING-EDITOR'),
     'no pending byte may be replayed while the real editor child is still on screen')
   const afterEditorExit = transcript.slice(transcript.indexOf('EDITOR_EXITING'))
-  assert.ok(afterEditorExit.includes('HUMAN-DURING-EDITOR'),
+  assert.equal(afterEditorExit.split('HUMAN-DURING-EDITOR').length - 1, 1,
     'the editor close releases the last scope reference and flushes once')
   assert.ok(!transcript.includes('EDITOR_FAILED'), 'the normal editor close succeeds')
 })
 
-test('an editor whose draft cleanup throws still releases the scope and flushes once', { skip: PTY_SKIP }, (t) => {
+test('an editor whose draft cleanup throws still releases the scope and flushes once', { skip: Boolean(PTY_SKIP) }, (t) => {
   const { result, transcript, file } = runEditorCase(t, true)
   assert.equal(result.status, 0, `the PTY probe failed:\n${result.stdout}\n${result.stderr}`)
   assert.match(file, /during-editor/u, 'the editor-held scope still persists the console record')
@@ -471,8 +471,8 @@ test('an editor whose draft cleanup throws still releases the scope and flushes 
   assert.ok(!beforeExit.includes('HUMAN-DURING-EDITOR'),
     'the pending human line is not replayed while the child is still on screen')
   const afterExit = transcript.slice(transcript.indexOf('EDITOR_EXITING'))
-  assert.ok(afterExit.includes('HUMAN-DURING-EDITOR'),
-    'the lease is released in a finally even when draft cleanup throws')
+  assert.equal(afterExit.split('HUMAN-DURING-EDITOR').length - 1, 1,
+    'the lease is released exactly once even when draft cleanup throws')
   const settledAt = afterExit.indexOf('EDITOR_SETTLED')
   assert.ok(settledAt >= 0, 'the editor call settled after the cleanup failure')
   assert.ok(afterExit.indexOf('HUMAN-DURING-EDITOR') < settledAt,
@@ -480,7 +480,7 @@ test('an editor whose draft cleanup throws still releases the scope and flushes 
 })
 
 test('a log file that cannot be opened stays silent and never reopens', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-open-failure-')
   mkdirSync(home, { recursive: true })
   writeFileSync(join(home, 'logs'), 'not a directory')

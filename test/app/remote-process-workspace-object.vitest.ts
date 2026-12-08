@@ -1,19 +1,19 @@
 /**
  * The Host-owned read-only Workspace directory-object route contract.
  *
- * These are L2/L3 unit tests for the handler and the Client observation
+ * These tests exercise the handler and the Client observation
  * helper: exact request/response shapes, the request/path/response bounds, the
  * instance fence and the fail-closed mapping. The OFFICIAL Owner-only Cookie
- * admission and the real Host inode fact are proven by the packed macOS L6
+ * admission and the real Host inode fact are proven by the packed macOS
  * smoke, not here.
  *
- * @module @xmoon76/dsh-pi-tui/remote-process-workspace-object.test
+ * @module @xmoon76/dsh-pi-tui/remote-process-workspace-object.vitest
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   createWorkspaceObjectHandler,
@@ -26,7 +26,7 @@ const INSTANCE = '11111111-1111-4111-8111-111111111111'
 const ORIGIN = 'http://127.0.0.1:41001'
 
 function tempDir(t: TestContext): string {
-  return testLifecycle(t).tempDir('dsh-workspace-object-')
+  return testLifecycle({ after: t.onTestFinished }).tempDir('dsh-workspace-object-')
 }
 
 function request(body: unknown, init: { method?: string; contentType?: string | null; raw?: string } = {}): Request {
@@ -44,36 +44,34 @@ function fetchOf(response: () => Response): (input: string | URL, init?: Request
   return async () => response()
 }
 
-test('the handler returns the exact decimal Host directory object for a real directory', async t => {
-  const dir = tempDir(t)
-  const handler = createWorkspaceObjectHandler(INSTANCE)
-  const response = await handler(request({ instanceId: INSTANCE, path: dir }))
-  assert.equal(response.status, 200)
-  assert.match(response.headers.get('content-type') ?? '', /^application\/json/u)
-  assert.equal(response.headers.get('cache-control'), 'no-store')
-  const body = await response.text()
-  assert.ok(Buffer.byteLength(body, 'utf8') <= 1024)
-  assert.deepEqual(Object.keys(JSON.parse(body) as Record<string, unknown>).sort(), ['device', 'inode', 'instanceId', 'schema'])
-  const value = JSON.parse(body) as { readonly schema: number; readonly instanceId: string; readonly device: string; readonly inode: string }
-  assert.equal(value.schema, 1)
-  assert.equal(value.instanceId, INSTANCE)
-  assert.match(value.device, /^\d+$/u)
-  assert.match(value.inode, /^\d+$/u)
-  // The observation is read-only: the directory gained no entry.
-  assert.deepEqual(readdirSync(dir), [])
-})
-
-test('a symlinked alias of the SAME directory reports the same object', async t => {
+test('the Client observes the exact Host directory object through the handler, including an alias', async t => {
   const root = tempDir(t)
   const dir = join(root, 'real')
   mkdirSync(dir)
   const alias = join(root, 'alias')
-  symlinkSync(dir, alias)
+  symlinkSync(dir, alias, 'dir')
   const handler = createWorkspaceObjectHandler(INSTANCE)
-  const real = JSON.parse(await (await handler(request({ instanceId: INSTANCE, path: dir }))).text()) as { device: string; inode: string }
-  const linked = JSON.parse(await (await handler(request({ instanceId: INSTANCE, path: alias }))).text()) as { device: string; inode: string }
-  assert.equal(linked.device, real.device)
-  assert.equal(linked.inode, real.inode)
+  const stat = statSync(dir, { bigint: true })
+  const expected = { device: stat.dev.toString(), inode: stat.ino.toString() }
+  // Route admission and authenticated HTTP are the installed-process owner's
+  // responsibility; this transport only carries the real Request/Response.
+  const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const req = new Request(input, init)
+    assert.equal(req.url, ORIGIN + LOCAL_WORKSPACE_OBJECT_ROUTE)
+    const response = await handler(req)
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') ?? '', /^application\/json/u)
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    const body = await response.clone().text()
+    assert.ok(Buffer.byteLength(body, 'utf8') <= 1024)
+    assert.deepEqual(JSON.parse(body), { schema: 1, instanceId: INSTANCE, ...expected })
+    return response
+  }
+  for (const path of [dir, alias]) {
+    assert.deepEqual(await observeHostWorkspaceObject(fetch, ORIGIN, INSTANCE, path),
+      { kind: 'observed', ...expected })
+  }
+  assert.deepEqual(readdirSync(dir), [], 'the observation must not write into the directory')
 })
 
 test('the handler refuses every method, body, instance and path shape outside its contract', async t => {
@@ -85,7 +83,8 @@ test('the handler refuses every method, body, instance and path shape outside it
   const handler = createWorkspaceObjectHandler(INSTANCE)
   const status = async (req: Request): Promise<number> => {
     const response = await handler(req)
-    await response.body?.cancel()
+    assert.equal(await response.text(), '', 'a refused route must not disclose Host paths or errors')
+    assert.equal(response.headers.get('cache-control'), 'no-store')
     return response.status
   }
   assert.equal(await status(new Request(`${ORIGIN}${LOCAL_WORKSPACE_OBJECT_ROUTE}`, { method: 'GET' })), 405)
@@ -117,18 +116,7 @@ test('Windows path admission accepts only an ordinary drive-absolute spelling', 
   assert.equal(isBoundedWorkspaceObjectPath('C:\\Users\\x', 'linux'), false)
 })
 
-test('the Client observation accepts only the exact positive response', async () => {
-  const observed = await observeHostWorkspaceObject(
-    fetchOf(() => Response.json(
-      { schema: 1, instanceId: INSTANCE, device: '123', inode: '456' },
-      { headers: { 'cache-control': 'no-store' } },
-    )),
-    ORIGIN,
-    INSTANCE,
-    '/tmp/workspace',
-  )
-  assert.deepEqual(observed, { kind: 'observed', device: '123', inode: '456' })
-
+test('the Client rejects invalid or non-current external route responses', async () => {
   const cases: readonly [string, Response][] = [
     ['a non-200 status', new Response(null, { status: 403, headers: { 'cache-control': 'no-store' } })],
     ['a non-JSON content type', Response.json(

@@ -18,11 +18,11 @@
  * describe never registers, so a `/reload` catalog/settings refresh does not
  * block itself out.
  *
- * @module @xmoon76/dsh-pi-tui/client-reload-config-write.test
+ * @module @xmoon76/dsh-pi-tui/client-reload-config-write.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createClientReloadCommandRequest } from '../../src/app/command/client-reload.ts'
@@ -140,11 +140,12 @@ interface Harness {
   run(): Promise<{ readonly kind: string; readonly text?: string } | undefined>
 }
 
-function startHarness(options: {
+function startHarness(t: TestContext, options: {
   readonly heldSettings?: HeldWrite
   readonly heldCredentials?: HeldWrite
 } = {}): Harness {
   const port = new RemoteConfigPort(fakeSource(options))
+  t.onTestFinished(() => port.dispose())
   let requests = 0
   const request = createClientReloadCommandRequest({
     facts: {
@@ -183,9 +184,9 @@ function startHarness(options: {
   }
 }
 
-test('a held settings write refuses the reload and releases only at settlement', async () => {
+test('a held settings write refuses the reload and releases only at settlement', async (t) => {
   const held = heldWrite()
-  const harness = startHarness({ heldSettings: held })
+  const harness = startHarness(t, { heldSettings: held })
   await harness.port.describe()
   // A READ never registers: `/reload` settings/catalog refreshes must not block.
   assert.equal(harness.port.hasUnsettledWrites(), false, 'a describe registered as a write')
@@ -209,9 +210,9 @@ test('a held settings write refuses the reload and releases only at settlement',
   assert.equal(harness.requests, 1, 'the settled write allows exactly one process request')
 })
 
-test('a failed settings write releases the lifetime instead of latching it', async () => {
+test('a failed settings write releases the lifetime instead of latching it', async (t) => {
   const held = heldWrite()
-  const harness = startHarness({ heldSettings: held })
+  const harness = startHarness(t, { heldSettings: held })
   await harness.port.describe()
   const write = harness.port.presetDefault.set('code')
   await held.entered
@@ -224,9 +225,9 @@ test('a failed settings write releases the lifetime instead of latching it', asy
   assert.equal(harness.requests, 1)
 })
 
-test('a held credential write refuses the reload too', async () => {
+test('a held credential write refuses the reload too', async (t) => {
   const held = heldWrite()
-  const harness = startHarness({ heldCredentials: held })
+  const harness = startHarness(t, { heldCredentials: held })
   const write = harness.port.credentials.setReference('provider', 'secret')
   // The lifetime is registered SYNCHRONOUSLY by the adapter's dispatch entry.
   assert.equal(harness.port.hasUnsettledWrites(), true,

@@ -849,7 +849,7 @@ test('a pre-mount unload while the resume whenIdle is pending cancels the agent 
   // any unobservable pre-mount wait. It is deliberately NOT a production
   // reachability claim — the real Direct `agents.resume` experiment (which
   // always materializes an idle, crash-repaired owner) lives in
-  // test/app/startup-resume-reachability.test.ts. This case proves the abort
+  // test/app/startup-resume-reachability.vitest.ts. This case proves the abort
   // path itself: the pre-mount wait must be broken by the lifecycle abort, not
   // left hanging forever.
   let whenIdleStarted!: () => void

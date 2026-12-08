@@ -18,11 +18,11 @@
  * controller's accepted-command lifetime for its WHOLE handler (preparation
  * included); read-only commands and `/reload-client` itself stay uncounted.
  *
- * @module @xmoon76/dsh-pi-tui/client-reload-local-command.test
+ * @module @xmoon76/dsh-pi-tui/client-reload-local-command.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createClientReloadCommandRequest } from '../../src/app/command/client-reload.ts'

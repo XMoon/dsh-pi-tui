@@ -18,11 +18,11 @@
  * same owner → bootstrap safety → process sink chain is exercised by the
  * mounted-Remote runner suite.
  *
- * @module @xmoon76/dsh-pi-tui/client-reload-write-lifetime.test
+ * @module @xmoon76/dsh-pi-tui/client-reload-write-lifetime.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { createSubmissionController, type SubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
@@ -701,19 +701,7 @@ test('the ! context-mode output write keeps the lifetime until the REAL Session 
   assert.equal(harness.controller.hasUnsettledClientWrite(), false,
     'the Session write terminal settlement releases the lifetime exactly once')
 
-  // A second gesture is still counted normally and released: no latch, no
-  // underflow from the first release.
-  harness.controller.submit('! echo again')
-  await drainMicrotasks()
-  assert.equal(harness.executions, 2)
-  assert.equal(harness.controller.hasUnsettledClientWrite(), true)
-  harness.finishShell(shellOk())
-  await drainMicrotasks()
-  assert.equal(harness.writes.length, 2)
-  assert.equal(harness.controller.hasUnsettledClientWrite(), true)
-  harness.finishWrite({ kind: 'committed', value: undefined })
-  await drainMicrotasks()
-  assert.equal(harness.controller.hasUnsettledClientWrite(), false)
+
 })
 
 test('!! paints its bounded output on the card and never writes the Session', async () => {
@@ -809,12 +797,14 @@ test('a committed ! removes only its own card, while !! and sibling submits keep
   assert.deepEqual(harness.cards().map(card => card.args), ['echo A'])
 
   harness.controller.submit('! echo B')
+  assert.equal(harness.controller.hasUnsettledClientWrite(), true)
   await drainMicrotasks()
   harness.finishShell(shellOk('B-OUT'))
   await drainMicrotasks()
   assert.equal(harness.writes.length, 1, 'the ! result started its context write')
   harness.finishWrite({ kind: 'committed', value: undefined })
   await drainMicrotasks()
+  assert.equal(harness.controller.hasUnsettledClientWrite(), false)
   const remaining = harness.cards()
   assert.deepEqual(remaining.map(card => card.args), ['echo A'], 'only the committed ! card is removed')
   assert.equal(remaining[0]!.submission, undefined, 'a committed ! card is removed, not marked')

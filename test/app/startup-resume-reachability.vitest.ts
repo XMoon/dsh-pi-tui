@@ -25,11 +25,11 @@
  *   a real paid provider, a physical terminal, and a Remote transport (the
  *   Remote half is qualified separately through the official Client binding).
  *
- * @module @xmoon76/dsh-pi-tui/startup-resume-reachability.test
+ * @module @xmoon76/dsh-pi-tui/startup-resume-reachability.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, LlmAdapter, MessageId, type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -93,7 +93,7 @@ function openTurnEvents(): SessionEvent[] {
 }
 
 test('a REAL Direct resume of an interrupted-turn session mounts without waiting on a busy owner', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-prd-real-resume-root-')
   const home = life.tempDir('dsh-prd-real-resume-home-')
   const previousHome = process.env.DSH_HOME
@@ -239,14 +239,14 @@ class HeldWireLlmAdapter extends LlmAdapter {
 }
 
 test('an official Remote running binding keeps the pre-mount idle wait open until the Host turn settles', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const llm = new HeldWireLlmAdapter()
   const host = await createRemoteApplicationHostFixture(life, 'prd-remote-startup-running', { llmAdapter: llm })
   const runtime = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
   })
-  life.defer(() => runtime.dispose().catch(() => {}))
+  life.defer(() => runtime.dispose())
   const sessions = runtime.client.sessions
   await sessions.refresh()
   const allocation = createSessionAllocationClient({

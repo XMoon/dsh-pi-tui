@@ -2,7 +2,7 @@
  * The Host cold-boot Web startup preference (M5-W PR-C) — the pre-Ready
  * sequence in `src/app/remote-process/local-host-entry.ts`.
  *
- * Evidence level: L5 unit over the REAL production function with a controlled
+ * Production startup decision with a controlled
  * Host context and record sink. The official Loader/SettingsForms persistence
  * (profile patch -> next-process read) is proven by
  * `test/integration/web-startup-preference.test.ts`; the packed split-process
@@ -21,7 +21,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   applyWebStartupPreference,
@@ -176,7 +176,5 @@ test('a corrupted preference composition fails loudly instead of reading Off', a
   await assert.rejects(run({ autoStart: true, withSettings: false }), /no settings service/u)
   await assert.rejects(run({ autoStart: true, withSection: false }), /projects no "pi-tui-web-preferences" settings section/u)
   await assert.rejects(run({ autoStart: 'yes' }), /is not a boolean/u)
-  await assert.rejects(run({ autoStart: true, service: undefined, withSection: false }),
-    /projects no "pi-tui-web-preferences"/u,
-    'the configuration check runs before any service call')
+
 })

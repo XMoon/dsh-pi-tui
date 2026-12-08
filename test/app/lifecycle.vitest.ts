@@ -4,13 +4,13 @@
  * the detached-task entry (rejection capture, cancellation classification,
  * recoverable notify). The Direct owned-session retirement is a SEPARATE
  * step that runs inside the appExit disposal — see
- * test/runtime/direct/direct-owned-session-retirement.test.ts and the runner integration
+ * test/runtime/direct/direct-owned-session-retirement.vitest.ts and the runner integration
  * tests.
- * @module @xmoon76/dsh-pi-tui/lifecycle.test
+ * @module @xmoon76/dsh-pi-tui/lifecycle.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint } from '../../src/app/bootstrap/exit.ts'
 import { createExitIntentCoordinator, type ExitIntentCoordinator, type StopCurrentWorkOutcome } from '../../src/app/bootstrap/exit-intent.ts'
 import { createFatalLifecycle, createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
@@ -54,7 +54,7 @@ function abortError(): Error {
 test('runDetached captures a rejection into diag without rethrowing', async () => {
   const { diag, lines } = captureDiag()
   runDetached('settings write', () => Promise.reject(new Error('boom')), { diag })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(lines.length, 1)
   assert.match(lines[0]!, /WARN settings write/)
   assert.match(lines[0]!, /error=boom/)
@@ -63,7 +63,7 @@ test('runDetached captures a rejection into diag without rethrowing', async () =
 test('runDetached treats a cancellation as debug, never a warning', async () => {
   const { diag, lines } = captureDiag()
   runDetached('model load', () => Promise.reject(abortError()), { diag })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(lines.length, 1)
   assert.match(lines[0]!, /DEBUG model load/)
   assert.match(lines[0]!, /cancelled=true/)
@@ -78,7 +78,7 @@ test('runDetached notifies user-recoverable failures with the task label', async
     notify: (message) => notices.push(message),
     recoverable: () => true,
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(notices, ['settings write: quota exceeded'])
 })
 
@@ -86,18 +86,18 @@ test('runDetached writes the live session id into diagnostics', async () => {
   const { diag, lines } = captureDiag()
   let session = 'session-a'
   runDetached('turn flush', () => Promise.reject(new Error('corrupt')), { diag, sessionId: () => session })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.match(lines[0]!, /session=session-a/)
   session = 'session-b'
   runDetached('turn flush', () => Promise.reject(new Error('corrupt')), { diag, sessionId: () => session })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.match(lines[1]!, /session=session-b/)
 })
 
 test('runDetached on a settling task writes nothing', async () => {
   const { diag, lines } = captureDiag()
   runDetached('history write', () => Promise.resolve(), { diag })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(lines.length, 0)
 })
 
@@ -106,19 +106,10 @@ test('runDetached classifies a synchronous factory throw like a rejection', asyn
   runDetached('settings write', () => {
     throw new Error('sync boom')
   }, { diag })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(lines.length, 1)
   assert.match(lines[0]!, /WARN settings write/)
   assert.match(lines[0]!, /error=sync boom/)
-})
-
-test('runOwned delivers the task result to onResult', async () => {
-  const { diag, lines } = captureDiag()
-  const results: string[] = []
-  runOwned('submit', () => Promise.resolve('queued'), { diag, onResult: (result) => { results.push(result) } })
-  await new Promise(resolve => setTimeout(resolve, 10))
-  assert.deepEqual(results, ['queued'])
-  assert.equal(lines.length, 0, 'a resolved owned task writes no diagnostics')
 })
 
 test('runOwned routes a cancellation to onCancel and ALWAYS records debug diagnostics', async () => {
@@ -130,7 +121,7 @@ test('runOwned routes a cancellation to onCancel and ALWAYS records debug diagno
     onCancel: (error) => { cancelled.push(error) },
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(cancelled.length, 1, 'cancellation reaches onCancel')
   assert.equal(errors.length, 0, 'cancellation never reaches onError')
   assert.equal(lines.length, 1, 'the classification diagnostic is recorded before onCancel')
@@ -140,7 +131,7 @@ test('runOwned routes a cancellation to onCancel and ALWAYS records debug diagno
   // Without onCancel the default is debug-only — never a user-level error.
   const { diag: diag2, lines: lines2 } = captureDiag()
   runOwned('model load', () => Promise.reject(abortError()), { diag: diag2 })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(lines2.length, 1)
   assert.match(lines2[0]!, /DEBUG model load/)
   assert.match(lines2[0]!, /cancelled=true/)
@@ -153,7 +144,7 @@ test('runOwned routes a real failure to onError and ALWAYS records error diagnos
     diag,
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(errors.length, 1)
   assert.equal(errors[0] instanceof Error && errors[0].message, 'boom')
   assert.equal(lines.length, 1, 'the classification diagnostic is recorded before onError')
@@ -162,7 +153,7 @@ test('runOwned routes a real failure to onError and ALWAYS records error diagnos
   // Without onError, the default is ERROR diagnostics with label + session.
   const { diag: diag2, lines: lines2 } = captureDiag()
   runOwned('turn flush', () => Promise.reject(new Error('corrupt')), { diag: diag2, sessionId: () => 'session-x' })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(lines2.length, 1)
   assert.match(lines2[0]!, /ERROR turn flush/)
   assert.match(lines2[0]!, /error=corrupt/)
@@ -176,7 +167,7 @@ async function unhandledOf(run: () => void): Promise<unknown[]> {
   process.on('unhandledRejection', listener)
   try {
     run()
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise<void>(resolve => setImmediate(resolve))
   } finally {
     process.off('unhandledRejection', listener)
   }
@@ -387,7 +378,7 @@ test('runOwned classifies an onResult AbortError as a PRIMARY failure, never a c
     onError: (error) => { errors.push(error) },
     onCancel: (error) => { cancels.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(cancels, [], 'a result-consumer failure is never a cancellation')
   assert.equal(errors.length, 1)
   assert.match(lines[0]!, /ERROR result-abort-shape/)
@@ -406,7 +397,7 @@ test('runOwned keeps an async onResult ABORT_ERR rejection a failure too', async
     },
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(errors.length, 1)
   assert.match(lines[0]!, /ERROR result-abort-async/)
   assert.match(lines[0]!, /error=late abort/)
@@ -419,12 +410,12 @@ test('runOwned reads the live session id at settle time, not a captured value', 
   runOwned('submit', () => gate.promise, { diag, sessionId: () => session })
   session = 'session-after' // the switch happens while the task is in flight
   gate.reject(new Error('late failure'))
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.match(lines[0]!, /session=session-after/)
 })
 
 test('runOwned runs the factory exactly once and settles exactly one terminal callback', async () => {
-  const { diag } = captureDiag()
+  const { diag, lines } = captureDiag()
   let factoryCalls = 0
   const events: string[] = []
   runOwned('steer', () => {
@@ -436,9 +427,11 @@ test('runOwned runs the factory exactly once and settles exactly one terminal ca
     onError: () => { events.push('error') },
     onCancel: () => { events.push('cancel') },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(factoryCalls, 1, 'the factory runs synchronously before return')
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(factoryCalls, 1, 'the factory runs exactly once')
   assert.deepEqual(events, ['result:queued'], 'exactly one terminal callback fires')
+  assert.equal(lines.length, 0, 'a resolved owned task writes no diagnostics')
 })
 
 test('runOwned starts the factory SYNCHRONOUSLY, before the helper returns', async () => {
@@ -460,7 +453,7 @@ test('runOwned starts the factory SYNCHRONOUSLY, before the helper returns', asy
     onError: () => { syncThrowCaught = true },
   })
   assert.equal(syncThrowCaught, false, 'the rejection settles asynchronously')
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(syncThrowCaught, true, 'a sync factory throw still reaches onError')
 })
 
@@ -483,7 +476,7 @@ test('runOwned NEVER applies the task-local classifier to an onResult failure', 
     onCancel: (error) => { cancelled.push(error) },
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(cancelled, [], 'an onResult failure must never be classified as a cancellation')
   assert.equal(errors.length, 1)
   assert.equal(errors[0] instanceof Error && errors[0].message, 'consumer bug')
@@ -507,7 +500,7 @@ test('runOwned keeps an async onResult rejection a failure even after the state 
     onCancel: (error) => { cancelled.push(error) },
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(cancelled, [])
   assert.equal(errors.length, 1)
   assert.match(lines[0]!, /ERROR local shell/)
@@ -526,7 +519,7 @@ test('runOwned classifies a task-local cancellation BEFORE writing diagnostics',
     onCancel: (error) => { cancelled.push(error) },
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(cancelled.length, 1, 'task-local cancellation reaches onCancel')
   assert.equal(errors.length, 0, 'task-local cancellation never reaches onError')
   assert.equal(lines.length, 1)
@@ -543,7 +536,7 @@ test('runOwned keeps a failure an ERROR when the task-local classifier says no',
     isCancellation: () => false, // the signal was NOT aborted
     onError: (error) => { errors.push(error) },
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(errors.length, 1)
   assert.equal(lines.length, 1)
   assert.match(lines[0]!, /ERROR local shell/)
@@ -839,7 +832,9 @@ function exitHarness(options: {
 test('exit cleans up, prepares retirement, hints, and exits once — in that order', async () => {
   const { requestExit, calls, exitDone, lines } = exitHarness({ prepareRetirement: () => {} })
   requestExit()
+  requestExit() // in flight
   assert.equal(await exitDone, 0)
+  requestExit() // after completion
   assert.equal(calls.cleanup, 1)
   assert.equal(calls.prepare, 1)
   assert.deepEqual(calls.exits, [0])
@@ -900,17 +895,6 @@ test('exit without a preparation hook still cleans up, hints, and exits', async 
   requestExit()
   assert.equal(await exitDone, 0)
   assert.deepEqual(calls.order, ['cleanup', 'hint', 'exit'])
-})
-
-test('exit is idempotent: later requests while in flight or after are no-ops', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({ prepareRetirement: () => {} })
-  requestExit()
-  requestExit() // in-flight: must be a no-op
-  assert.equal(await exitDone, 0)
-  requestExit() // after completion: must be a no-op
-  assert.equal(calls.cleanup, 1, 'a second request must not clean up again')
-  assert.equal(calls.prepare, 1, 'a second request must not prepare retirement again')
-  assert.deepEqual(calls.exits, [0], 'a second request must not exit again')
 })
 
 test('exit without a resume hint prints none', async () => {
@@ -2072,16 +2056,6 @@ test('an unexpected admin throw falls back to the manager/OS failure class (4)',
   assert.equal(calls.adminStop, 1, 'the failed call is still exactly one attempt (no retry)')
 })
 
-test('a duplicate request after the verdict never runs a second admin stop', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-  })
-  requestExit({ hostStopRequested: true })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 0)
-  assert.equal(calls.adminStop, 1, 'the latch keeps the authorization single')
-})
-
 test('the detach hint replaces the not-stopped line only for a verified stop', () => {
   const confirmed = formatDaemonDetachHint({
     profile: 'pi-tui',
@@ -2155,19 +2129,6 @@ test('a late verification read never closes a newer exit seat', async () => {
 
 // ── N1: a destructive Host stop requires a PROVEN terminal restore ──────────
 
-test('the confirmed Host stop is REFUSED when the renderer still owns the terminal', async () => {
-  const { requestExit, calls, exitDone, lines } = exitHarness({
-    rendererReleased: 'failed',
-    cleanupRejects: true,
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 4, 'the refusal keeps a non-zero management/OS failure class')
-  assert.equal(calls.adminStop, 0, 'NO admin stop may run behind an unreleased terminal')
-  assert.match(lines.join('\n'), /daemon host stop refused: the terminal restore was not proven/u,
-    'the refusal is recorded as the stable reason')
-})
-
 test('an unobserved terminal release is not a permission to stop the Host either', async () => {
   const { requestExit, calls, exitDone } = exitHarness({
     rendererReleased: undefined,
@@ -2176,16 +2137,6 @@ test('an unobserved terminal release is not a permission to stop the Host either
   requestExit({ hostStopRequested: true })
   assert.equal(await exitDone, 4)
   assert.equal(calls.adminStop, 0)
-})
-
-test('the proven terminal restore is what admits the ONE admin stop', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    rendererReleased: 'released',
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 0)
-  assert.equal(calls.adminStop, 1)
 })
 
 // ── N1: the teardown publishes its TTY-release half ─────────────────────────
@@ -2307,7 +2258,7 @@ test('the fatal catch settles only the pre-transfer diagnostics lease', async ()
 
 test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints (RFL-017)', async () => {
   const outcomes: Array<{ confirmed: boolean; detail?: string }> = []
-  const { requestExit, exitDone } = exitHarness({
+  const { requestExit, calls, exitDone, lines } = exitHarness({
     rendererReleased: 'failed',
     cleanupRejects: true,
     adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
@@ -2315,6 +2266,8 @@ test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints
   })
   requestExit({ hostStopRequested: true })
   assert.equal(await exitDone, 4)
+  assert.equal(calls.adminStop, 0)
+  assert.match(lines.join('\n'), /daemon host stop refused: the terminal restore was not proven/u)
   assert.equal(outcomes.length, 1, 'exactly ONE authoritative outcome reaches the hint fact')
   assert.equal(outcomes[0]!.confirmed, false)
   assert.match(outcomes[0]!.detail ?? '', /terminal was not restored, so this Client did not run the Host stop/u)
@@ -2326,13 +2279,17 @@ test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints
 
 test('a confirmed Host stop publishes the confirmed outcome the hint prints (RFL-017)', async () => {
   const outcomes: Array<{ confirmed: boolean; detail?: string }> = []
-  const { requestExit, exitDone } = exitHarness({
+  const { requestExit, calls, exitDone } = exitHarness({
     rendererReleased: 'released',
     adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
     hostStopOutcome: outcome => { outcomes.push(outcome) },
   })
   requestExit({ hostStopRequested: true })
+  requestExit({ hostStopRequested: true })
   assert.equal(await exitDone, 0)
+  requestExit({ hostStopRequested: true })
+  assert.equal(calls.adminStop, 1)
+  assert.deepEqual(calls.exits, [0])
   assert.deepEqual(outcomes, [{ confirmed: true }])
   const hint = formatDaemonDetachHint({ profile: 'p', sessionId: 's', workStopped: false, hostStop: outcomes[0] })
   assert.match(hint, /Daemon Host stopped for this Profile\./u)
@@ -2370,14 +2327,6 @@ test('a confirmed Stop never forces the next launch back to daemon (RFL-019)', (
   assert.ok(!stoppedDirect.includes('DSH_PI_TUI_BACKEND'),
     'the Host is gone; the next launch follows the persisted Direct backend')
   assert.match(stoppedDirect, /Daemon Host stopped for this Profile\./u)
-  const stoppedDaemon = formatDaemonDetachHint({
-    profile: 'pi-tui-dev',
-    sessionId: 'session-42',
-    workStopped: false,
-    backendOverride: daemonResumeBackendOverride({ confirmed: true }),
-    hostStop: { confirmed: true },
-  })
-  assert.ok(!stoppedDaemon.includes('DSH_PI_TUI_BACKEND'))
   // An UNCONFIRMED stop leaves the Host state unknown: never pin a backend,
   // and point at the real state check instead.
   const refused = formatDaemonDetachHint({

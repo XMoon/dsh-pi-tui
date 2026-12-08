@@ -1,5 +1,5 @@
 /**
- * UNIT: the pre-Ready ACP startup preference consumption (PO-1B).
+ * The pre-Ready ACP startup preference consumption (PO-1B).
  *
  * `applyAcpStartupPreference` reads the profile-owned
  * `pi-tui-acp-preferences.autoStart` BEFORE Ready and, only when it is strictly
@@ -8,11 +8,11 @@
  * section, non-boolean value) fails startup loudly, while a failing bind is a
  * bounded `acp-autostart-unavailable` diagnostic that keeps the Host Ready.
  *
- * @module @xmoon76/dsh-pi-tui/app/acp-startup-preference.test
+ * @module @xmoon76/dsh-pi-tui/app/acp-startup-preference.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   applyAcpStartupPreference,
@@ -54,7 +54,7 @@ function collect(): { emit: (record: Record<string, unknown>) => void; records: 
   return { emit: record => { records.push(record) }, records }
 }
 
-test('UNIT: a corrupted composition fails startup loudly (never read as Off)', async () => {
+test('a corrupted composition fails startup loudly (never read as Off)', async () => {
   const { controller } = controllerReturning(async () => ({ state: 'enabled' }))
   await assert.rejects(applyAcpStartupPreference(contextWithSettings('no-service'), controller, () => {}),
     /no settings service/u)
@@ -70,7 +70,7 @@ test('UNIT: a corrupted composition fails startup loudly (never read as Off)', a
   )
 })
 
-test('UNIT: autoStart=false binds nothing and records no diagnostic', async () => {
+test('autoStart=false binds nothing and records no diagnostic', async () => {
   const { controller, calls } = controllerReturning(async () => ({ state: 'enabled' }))
   const { emit, records } = collect()
   await applyAcpStartupPreference(
@@ -82,7 +82,7 @@ test('UNIT: autoStart=false binds nothing and records no diagnostic', async () =
   assert.deepEqual(records, [])
 })
 
-test('UNIT: autoStart=true binds once and records the applied fact', async () => {
+test('autoStart=true binds once and records the applied fact', async () => {
   const { controller, calls } = controllerReturning(async () => ({ state: 'enabled' }))
   const { emit, records } = collect()
   await applyAcpStartupPreference(
@@ -96,7 +96,7 @@ test('UNIT: autoStart=true binds once and records the applied fact', async () =>
   assert.equal(records[0].status, 'enabled')
 })
 
-test('UNIT: a bind that did not reach enabled is a bounded unavailable diagnostic', async () => {
+test('a bind that did not reach enabled is a bounded unavailable diagnostic', async () => {
   const { controller } = controllerReturning(async () => ({ state: 'disabled' }))
   const { emit, records } = collect()
   await applyAcpStartupPreference(
@@ -111,9 +111,9 @@ test('UNIT: a bind that did not reach enabled is a bounded unavailable diagnosti
   assert.equal(records[0].state, 'disabled')
 })
 
-test('UNIT: a rejected enable is a mutation-failed diagnostic and never enabled', async () => {
+test('a rejected enable is a mutation-failed diagnostic and never enabled', async () => {
   const controller = {
-    setEnabled: async () => { throw new Error('socket in use') },
+    setEnabled: async () => { throw new Error('socket in use: /private/profile/socket token=SECRET') },
     getStatus: async () => ({ state: 'disabled' } as AcpAccessStatus),
     quiesce: () => {},
     close: async () => {},
@@ -129,10 +129,11 @@ test('UNIT: a rejected enable is a mutation-failed diagnostic and never enabled'
   assert.equal(records[0].code, 'acp-autostart-unavailable')
   assert.equal(records[0].failure, 'mutation-failed')
   // The exception text (a socket path) must NOT be published.
-  assert.equal('error' in records[0], false)
+  assert.deepEqual(records[0], { m4a0: 'diagnostic', processRole: 'host', pid: process.pid, code: 'acp-autostart-unavailable', failure: 'mutation-failed' })
+  assert.doesNotMatch(JSON.stringify(records), /SECRET|token=|private\/profile/u)
 })
 
-test('UNIT: a missing controller is a controller-missing diagnostic', async () => {
+test('a missing controller is a controller-missing diagnostic', async () => {
   const { emit, records } = collect()
   await applyAcpStartupPreference(
     contextWithSettings({ ns: 'pi-tui-acp-preferences', value: { autoStart: true } }),

@@ -7,7 +7,7 @@
  * source -> decision -> sink contract; the real backed Host/Connection/admission
  * lane is the selectable packed split-process case.
  *
- * @module @xmoon76/dsh-pi-tui/local-web-control.test
+ * @module @xmoon76/dsh-pi-tui/local-web-control.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -15,7 +15,7 @@ import { EventEmitter } from 'node:events'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   inspectInstalledProfileScope,
@@ -42,7 +42,7 @@ interface Fixture {
 }
 
 function fixture(t: TestContext): Fixture {
-  const root = testLifecycle(t).tempDir('m6web-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m6web-')
   const home = join(root, 'dsh-home')
   const profileDir = join(root, 'profiles', 'pi-tui')
   const packageRoot = join(root, 'package')
@@ -127,7 +127,7 @@ function startServer(t: TestContext, initial: HttpReply): Promise<LocalServer> {
       response.end(resolved.body)
     })
   })
-  t.after(() => new Promise<void>((resolve, reject) => {
+  t.onTestFinished(() => new Promise<void>((resolve, reject) => {
     server.close(error => { if (error !== undefined) reject(error); else resolve() })
   }))
   return new Promise((resolve, reject) => {
@@ -421,7 +421,7 @@ test('url prints exactly the Host-returned authenticated URL and nothing else', 
   assert.deepEqual(JSON.parse(server.calls[0].body), { schema: 1, instanceId: UUID, op: 'url' })
 })
 
-test('url while disabled is WEB_DISABLED and never calls the URL method', async (t) => {
+test('url maps the Host disabled reply to WEB_DISABLED', async (t) => {
   const fx = fixture(t)
   const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, error: 'WEB_DISABLED' }) })
   const result = await run(fx, recordOf(fx.scope, server.origin), 'url')
@@ -440,38 +440,43 @@ test('url while changing is WEB_CHANGING with exit 5', async (t) => {
   assert.match(result.stderr, /WEB_CHANGING/u)
 })
 
-for (const badUrl of [
-  'https://127.0.0.1:4444/?token=x',
-  'http://127.0.0.1:4444/?token=x',
-  'http://127.0.0.1:4444/other?token=x',
-  'http://127.0.0.1:4444/?token=x&extra=y',
-  'http://127.0.0.1:4444/?token=',
-  'http://127.0.0.1:4444/#frag?token=x',
-  'http://user:pass@127.0.0.1:4444/?token=x',
-]) {
-  test(`url rejects an unexpected URL shape without printing it: ${badUrl}`, async (t) => {
-    const fx = fixture(t)
-    const server = await startServer(t, {
-      status: 200,
-      body: JSON.stringify({ schema: 1, instanceId: UUID, url: badUrl }),
-    })
-    // The record origin is the real listener; only the exact `http://<listener>/?token=` shape is legal.
-    const result = await run(fx, recordOf(fx.scope, server.origin), 'url')
-    assert.equal(result.code, 4)
+test('url rejects each invalid shape against the authenticated origin', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
+  const valid = server.origin + '/?token=x'
+  const reply = (url: string) => ({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url }) })
+  server.setReply(reply(valid))
+  assert.equal((await run(fx, record, 'url')).stdout, valid + '\n')
+  for (const badUrl of [
+    valid.replace('http:', 'https:'),
+    'http://127.0.0.1:1/?token=x',
+    server.origin + '/other?token=x',
+    valid + '&extra=y',
+    server.origin + '/?token=',
+    valid + '#frag',
+    valid.replace('http://', 'http://user:pass@'),
+  ]) {
+    server.setReply(reply(badUrl))
+    const result = await run(fx, record, 'url')
+    assert.equal(result.code, 4, badUrl)
     assert.equal(result.stdout, '')
     assert.match(result.stderr, /WEB_CLI_UNAVAILABLE/u)
     assert.doesNotMatch(result.stderr, /token|user:pass/u)
-  })
-}
+  }
+  assert.equal(server.calls.length, 8)
+})
 
 test('url fails closed when the Host changes before the URL is read', async (t) => {
   const fx = fixture(t)
-  const realUrl = `${'http://127.0.0.1:4444'}/?token=x`
-  const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const realUrl = server.origin + '/?token=x'
+  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
   const record = recordOf(fx.scope, server.origin)
   const replacement = recordOf(fx.scope, server.origin, { instanceId: OTHER_UUID })
   let reads = 0
   const result = await run(fx, record, 'url', { current: () => { reads += 1; return reads === 1 ? record : replacement } })
+  assert.equal(server.calls.length, 1)
   assert.equal(result.code, 3)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /HOST_IDENTITY_REFUSED/u)
@@ -526,7 +531,7 @@ test('open reports non-zero opener exit, waiting for Windows even beyond the POS
   server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
   const systemRoot = process.env.SystemRoot
   if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
-  t.after(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
+  t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
   for (const platform of ['linux', 'win32'] as const) {
     let detached: boolean | undefined
     let unrefs = 0

@@ -8,7 +8,7 @@
  * and the real strict control-reply parser; the real backed Host/Connection/
  * admission lane is the selectable packed split-process case.
  *
- * @module @xmoon76/dsh-pi-tui/local-acp-control.test
+ * @module @xmoon76/dsh-pi-tui/local-acp-control.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -16,7 +16,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import type { Socket } from 'node:net'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   inspectInstalledProfileScope,
@@ -33,8 +33,9 @@ import {
 import type { LinuxLocalInstanceRecord, VerifiedLocalHost } from '../../src/app/remote-process/local-discovery.ts'
 import {
   LOCAL_ACP_CONTROL_ROUTE,
+  createLocalAcpControlHandler,
 } from '../../src/app/remote-process/local-acp-control-route.ts'
-import { LOCAL_ACP_STATUS_ROUTE } from '../../src/app/remote-process/local-acp-status.ts'
+import { LOCAL_ACP_STATUS_ROUTE, createLocalAcpStatusHandler } from '../../src/app/remote-process/local-acp-status.ts'
 
 const UUID = '11111111-1111-4111-8111-111111111111'
 const OTHER_UUID = '22222222-2222-4222-8222-222222222222'
@@ -52,7 +53,7 @@ interface FixtureOptions {
 }
 
 function fixture(t: TestContext, options: FixtureOptions = {}): Fixture {
-  const root = options.root ?? testLifecycle(t).tempDir('acp-cli-')
+  const root = options.root ?? testLifecycle({ after: t.onTestFinished }).tempDir('acp-cli-')
   const home = join(root, 'dsh-home')
   const profileName = options.profileName ?? 'pi-tui'
   const profileDir = join(root, 'profiles', profileName)
@@ -115,21 +116,21 @@ interface HttpReply {
 interface LocalServer {
   readonly origin: string
   readonly calls: HttpCall[]
-  setReply(reply: HttpReply | ((call: HttpCall) => HttpReply)): void
+  setReply(reply: HttpReply | ((call: HttpCall) => HttpReply | Promise<HttpReply>)): void
 }
 
-function startServer(t: TestContext, initial: HttpReply | ((call: HttpCall) => HttpReply)): Promise<LocalServer> {
-  let reply: HttpReply | ((call: HttpCall) => HttpReply) = initial
+function startServer(t: TestContext, initial: HttpReply | ((call: HttpCall) => HttpReply | Promise<HttpReply>)): Promise<LocalServer> {
+  let reply: HttpReply | ((call: HttpCall) => HttpReply | Promise<HttpReply>) = initial
   const calls: HttpCall[] = []
   const sockets = new Set<Socket>()
   const server: Server = createServer((request, response) => {
     let body = ''
     request.setEncoding('utf8')
     request.on('data', chunk => { body += chunk })
-    request.on('end', () => {
+    request.on('end', async () => {
       const call: HttpCall = { method: request.method ?? '', path: request.url ?? '', headers: request.headers, body }
       calls.push(call)
-      const resolved = typeof reply === 'function' ? reply(call) : reply
+      const resolved = typeof reply === 'function' ? await reply(call) : reply
       if (resolved.hang === true) return
       if (resolved.drop === true) {
         request.socket.destroy()
@@ -146,7 +147,7 @@ function startServer(t: TestContext, initial: HttpReply | ((call: HttpCall) => H
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
   })
-  t.after(() => new Promise<void>((resolve, reject) => {
+  t.onTestFinished(() => new Promise<void>((resolve, reject) => {
     for (const socket of sockets) socket.destroy()
     server.close(error => { if (error !== undefined) reject(error); else resolve() })
   }))
@@ -175,22 +176,28 @@ interface StatefulReceiver {
 /** A real loopback ACP receiver whose status and control state are mutable. */
 async function statefulReceiver(t: TestContext, instanceId: string, initial: 'enabled' | 'disabled'): Promise<StatefulReceiver> {
   let state = initial
-  const server = await startServer(t, call => {
-    if (call.method === 'GET' && call.path === LOCAL_ACP_STATUS_ROUTE) return statusReply(instanceId, state)
-    if (call.method === 'POST' && call.path === LOCAL_ACP_CONTROL_ROUTE) {
-      let body: { schema?: unknown; instanceId?: unknown; op?: unknown }
-      try {
-        body = JSON.parse(call.body) as typeof body
-      } catch {
-        return { status: 400, body: JSON.stringify({ schema: 1, error: 'ACP_INVALID_REQUEST' }) }
-      }
-      if (body.schema !== 1 || body.instanceId !== instanceId || (body.op !== 'enable' && body.op !== 'disable')) {
-        return { status: 400, body: JSON.stringify({ schema: 1, error: 'ACP_INVALID_REQUEST' }) }
-      }
-      state = body.op === 'enable' ? 'enabled' : 'disabled'
-      return controlReply(instanceId, state)
-    }
-    return { status: 404, body: JSON.stringify({ schema: 1, error: 'ACP_INVALID_REQUEST' }) }
+  const controller = {
+    getStatus: async () => ({ state }),
+    setEnabled: async (enabled: boolean) => {
+      state = enabled ? 'enabled' : 'disabled'
+      return { state }
+    },
+  }
+  const status = createLocalAcpStatusHandler(instanceId, controller)
+  const control = createLocalAcpControlHandler(instanceId, controller)
+  const server = await startServer(t, async call => {
+    const handler = call.path === LOCAL_ACP_STATUS_ROUTE ? status
+      : call.path === LOCAL_ACP_CONTROL_ROUTE ? control : undefined
+    if (handler === undefined) return { status: 404, body: '' }
+    const request = new Request('http://127.0.0.1' + call.path, {
+      method: call.method,
+      headers: { 'content-type': String(call.headers['content-type'] ?? '') },
+      ...(call.method === 'POST' ? { body: call.body } : {}),
+    })
+    const response = await handler(request)
+    return { status: response.status, body: await response.text(),
+      contentType: response.headers.get('content-type') ?? '',
+      cacheControl: response.headers.get('cache-control') ?? '' }
   })
   return { server, state: () => state }
 }
@@ -307,10 +314,12 @@ test('a live Host whose status read produces no response is ACP_CLI_UNAVAILABLE,
 
 test('a status read cancelled by the caller is a bounded unprovable read', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 0, body: '', hang: true })
   const controller = new AbortController()
+  const server = await startServer(t, () => {
+    controller.abort()
+    return { status: 0, body: '', hang: true }
+  })
   const pending = run(fx, recordOf(fx.scope, server.origin), 'status', { deps: { signal: controller.signal } })
-  setTimeout(() => { controller.abort() }, 30)
   const result = await pending
   assert.equal(result.code, 4)
   assert.equal(result.stdout, '')
@@ -513,10 +522,12 @@ test('a lost write response is EMPTY stdout and OUTCOME_UNCONFIRMED, never retri
 
 test('a write cancelled after dispatch keeps the unknown outcome and never replays', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 0, body: '', hang: true })
   const controller = new AbortController()
+  const server = await startServer(t, () => {
+    controller.abort()
+    return { status: 0, body: '', hang: true }
+  })
   const pending = run(fx, recordOf(fx.scope, server.origin), 'disable', { deps: { signal: controller.signal } })
-  setTimeout(() => { controller.abort() }, 30)
   const result = await pending
   assert.equal(result.code, 5)
   assert.equal(result.stdout, '')
@@ -576,21 +587,6 @@ for (const [status, code, expected] of [
   })
 }
 
-test('an authenticated sequence reuses the same Host across status/enable/status', async (t) => {
-  const fx = fixture(t)
-  const replies: HttpReply[] = [statusReply(UUID, 'disabled'), controlReply(UUID, 'enabled'), statusReply(UUID, 'enabled')]
-  const server = await startServer(t, () => replies.shift()!)
-  const record = recordOf(fx.scope, server.origin)
-  assert.deepEqual(await run(fx, record, 'status'), { code: 0, stdout: 'acp=disabled\n', stderr: '' })
-  assert.deepEqual(await run(fx, record, 'enable'), { code: 0, stdout: 'acp=enabled\n', stderr: '' })
-  assert.deepEqual(await run(fx, record, 'status'), { code: 0, stdout: 'acp=enabled\n', stderr: '' })
-  assert.deepEqual(server.calls.map(call => `${call.method} ${call.path}`), [
-    `GET ${LOCAL_ACP_STATUS_ROUTE}`,
-    `POST ${LOCAL_ACP_CONTROL_ROUTE}`,
-    `GET ${LOCAL_ACP_STATUS_ROUTE}`,
-  ])
-})
-
 // ── output hygiene ─────────────────────────────────────────────────────────
 
 test('every failure line stays one sanitized line without private paths or credentials', async (t) => {
@@ -606,7 +602,7 @@ test('every failure line stays one sanitized line without private paths or crede
 
 
 test('same-home canonical Profiles route ACP status and control to their own registries', async (t) => {
-  const root = testLifecycle(t).tempDir('acp-cli-two-profiles-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('acp-cli-two-profiles-')
   const a = fixture(t, { root, profileName: 'pi-tui' })
   const b = fixture(t, { root, profileName: 'secondary' })
   assert.equal(a.profile.home, b.profile.home, 'both Profiles share one canonical DSH_HOME')
@@ -650,6 +646,12 @@ test('same-home canonical Profiles route ACP status and control to their own reg
   assert.equal(aReceiver.server.calls.length, 1)
   assert.equal(aReceiver.state(), 'enabled')
   const bControls = bReceiver.server.calls.filter(call => call.method === 'POST')
+  assert.deepEqual(bReceiver.server.calls.map(call => `${call.method} ${call.path}`), [
+    `GET ${LOCAL_ACP_STATUS_ROUTE}`, `GET ${LOCAL_ACP_STATUS_ROUTE}`,
+    `POST ${LOCAL_ACP_CONTROL_ROUTE}`, `GET ${LOCAL_ACP_STATUS_ROUTE}`,
+    `POST ${LOCAL_ACP_CONTROL_ROUTE}`, `GET ${LOCAL_ACP_STATUS_ROUTE}`,
+  ])
+  for (const call of bReceiver.server.calls) assert.equal(call.headers.cookie, 'signed-cookie')
   assert.deepEqual(bControls.map(call => JSON.parse(call.body)), [
     { schema: 1, instanceId: OTHER_UUID, op: 'enable' },
     { schema: 1, instanceId: OTHER_UUID, op: 'disable' },

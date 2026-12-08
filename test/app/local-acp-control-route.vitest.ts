@@ -6,11 +6,11 @@
  * Host process are proven by the selectable packed split-process case, never
  * inferred from these tests.
  *
- * @module @xmoon76/dsh-pi-tui/local-acp-control-route.test
+ * @module @xmoon76/dsh-pi-tui/local-acp-control-route.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   createLocalAcpControlHandler,
   LOCAL_ACP_CONTROL_MAX_REQUEST_BYTES,
@@ -161,6 +161,10 @@ test('a non-JSON content type is refused with 415 and zero side effects', async 
   assert.equal(response.status, 415)
   assert.deepEqual(await json(response), { schema: 1, error: 'ACP_INVALID_REQUEST' })
   assert.deepEqual(calls.enabled, [])
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(response.headers.get('content-type'), 'application/json')
 })
 
 test('malformed JSON, unknown fields and unknown ops are refused with 400', async () => {
@@ -190,14 +194,7 @@ test('an oversized body is refused before any business side effect', async () =>
   assert.deepEqual(calls.enabled, [])
 })
 
-test('every error response carries the fixed no-store/referrer/nosniff headers', async () => {
-  const { service } = serviceOf()
-  const response = await handlerOf(service)(requestOf({ contentType: 'text/plain', body: postBody() }))
-  assert.equal(response.headers.get('cache-control'), 'no-store')
-  assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
-  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
-  assert.equal(response.headers.get('content-type'), 'application/json')
-})
+
 
 test('parseLocalAcpControlReply accepts all exact success and error shapes', () => {
   for (const state of ['enabled', 'disabled', 'changing', 'unavailable'] as const) {

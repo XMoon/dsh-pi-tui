@@ -6,11 +6,11 @@
  * Host process are proven by the selectable packed split-process case, never
  * inferred from these tests.
  *
- * @module @xmoon76/dsh-pi-tui/local-web-control-route.test
+ * @module @xmoon76/dsh-pi-tui/local-web-control-route.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   createLocalWebControlHandler,
   LOCAL_WEB_CONTROL_MAX_REQUEST_BYTES,
@@ -150,6 +150,10 @@ test('a non-JSON content type is refused with 415 and zero side effects', async 
   assert.equal(response.status, 415)
   assert.deepEqual(await json(response), { schema: 1, error: 'WEB_INVALID_REQUEST' })
   assert.deepEqual(calls.enabled, [])
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+  assert.equal(response.headers.get('content-type'), 'application/json')
 })
 
 test('malformed JSON, unknown fields and unknown ops are refused with 400', async () => {
@@ -216,14 +220,7 @@ test('POST url maps a URL-method throw to WEB_CLI_UNAVAILABLE with no message', 
   assert.doesNotMatch(text, /secret|token/u)
 })
 
-test('every error response carries the fixed no-store/referrer/nosniff headers', async () => {
-  const { service } = serviceOf()
-  const response = await handlerOf(service)(requestOf({ contentType: 'text/plain', body: postBody() }))
-  assert.equal(response.headers.get('cache-control'), 'no-store')
-  assert.equal(response.headers.get('referrer-policy'), 'no-referrer')
-  assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
-  assert.equal(response.headers.get('content-type'), 'application/json')
-})
+
 
 test('parseLocalWebControlReply accepts all exact success and error shapes', () => {
   assert.deepEqual(parseLocalWebControlReply(JSON.stringify({ schema: 1, instanceId: INSTANCE, state: 'changing' })),

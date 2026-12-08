@@ -7,22 +7,21 @@
  * the real libproc kernel identity plus a controlled authenticated Host
  * observation; they prove the classifier CONTRACT and fail-closed mapping.
  * The real Owner-only route over the installed Host/Client wire is the packed
- * macOS L6 smoke's evidence, never this unit contract.
+ * macOS installed-process suite's evidence, never this classifier test.
  *
  * NOTE: a true cross-mount-namespace fixture (the same pathname resolving to
  * different directory objects in two REAL namespaces) is the packed OS lane's
- * evidence, not this unit contract.
+ * evidence, not this classifier test.
  *
- * @module @xmoon76/dsh-pi-tui/remote-process-local-workspace-equivalence.test
+ * @module @xmoon76/dsh-pi-tui/remote-process-local-workspace-equivalence.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { before, type TestContext } from 'node:test'
+import { test, beforeAll, type TestContext } from 'vitest'
 import { mkdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   classifyLaunchWorkspace,
-  readProcessStarttimeAt,
   type DirectoryObject,
   type LaunchWorkspaceTransport,
 } from '../../src/app/remote-process/local-workspace-equivalence.ts'
@@ -42,12 +41,21 @@ import {
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { installDarwinKoffiFixture } from '../support/darwin-koffi-fixture.ts'
 
-before(t => {
-  installDarwinKoffiFixture(t as TestContext)
+beforeAll(() => {
+  if (process.platform !== 'darwin') return
+  let cleanup: (() => void | Promise<void>) | undefined
+  installDarwinKoffiFixture({ after: dispose => { cleanup = dispose } })
+  return cleanup
 })
 
-const LINUX_ONLY = { skip: process.platform !== 'linux' ? 'the Linux classifier reads the real /proc root view' : false }
-const DARWIN_ONLY = { skip: process.platform !== 'darwin' ? 'the macOS classifier requires the real libproc identity' : false }
+const linux = (name: string, fn: (t: TestContext) => unknown) => test(name, t => {
+  if (process.platform !== 'linux') t.skip('the Linux classifier reads the real /proc root view')
+  return fn(t)
+})
+const darwin = (name: string, fn: (t: TestContext) => unknown) => test(name, t => {
+  if (process.platform !== 'darwin') t.skip('the macOS classifier requires the real libproc identity')
+  return fn(t)
+})
 
 /** The `(dev, ino)` a caller would capture at CLIENT LAUNCH for this path. */
 function launchObjectOf(path: string): DirectoryObject {
@@ -134,9 +142,9 @@ function scopeOf(record: LocalInstanceRecord): LocalScope {
   } as unknown as LocalScope
 }
 
-test('the REAL Linux /proc proves the Client launch directory is the Host directory', LINUX_ONLY, async t => {
-  const life: TestLifecycle = testLifecycle(t)
-  const root = life.tempDir('dsh-f5b-equivalence-')
+linux('the REAL Linux /proc proves the Client launch directory is the Host directory', async t => {
+  const life: TestLifecycle = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-launch-equivalence-')
   const launchCwd = realpathSync(root)
   const launchObject = launchObjectOf(launchCwd)
   const verdict = await classifyLaunchWorkspace(linuxIdentity(), launchCwd, { launchObject })
@@ -144,13 +152,19 @@ test('the REAL Linux /proc proves the Client launch directory is the Host direct
   if (verdict.kind !== 'verified') return
   assert.equal(verdict.launchCwd, launchCwd)
   assert.equal(verdict.hostPid, process.pid)
-  assert.match(verdict.device, /^\d+$/u)
-  assert.match(verdict.inode, /^\d+$/u)
+  assert.equal(verdict.device, launchObject.device)
+  assert.equal(verdict.inode, launchObject.inode)
   assert.equal(await verdict.revalidate(), true, 'the same live evidence revalidates')
+  const dir = join(root, 'real')
+  mkdirSync(dir)
+  const alias = join(root, 'alias')
+  symlinkSync(dir, alias, 'dir')
+  const aliasVerdict = await classifyLaunchWorkspace(linuxIdentity(), alias, { launchObject: launchObjectOf(dir) })
+  assert.equal(aliasVerdict.kind, 'verified', 'a symlink spelling still names the captured directory object')
 })
 
-test('a mismatched Host starttime is unverified (PID reuse is never evidence)', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('a mismatched Host starttime is unverified (PID reuse is never evidence)', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const launchCwd = realpathSync(root)
   const verdict = await classifyLaunchWorkspace(
     linuxIdentity({ hostStarttime: '1' }),
@@ -161,8 +175,8 @@ test('a mismatched Host starttime is unverified (PID reuse is never evidence)', 
   assert.match(verdict.kind === 'unverified' ? verdict.reason : '', /starttime/u)
 })
 
-test('an unreadable /proc/<pid>/stat is unverified, never a guess', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('an unreadable /proc/<pid>/stat is unverified, never a guess', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const launchCwd = realpathSync(root)
   const verdict = await classifyLaunchWorkspace(
     linuxIdentity({ hostPid: 999_999_999, hostStarttime: '12345' }),
@@ -173,8 +187,8 @@ test('an unreadable /proc/<pid>/stat is unverified, never a guess', LINUX_ONLY, 
   assert.match(verdict.kind === 'unverified' ? verdict.reason : '', /not readable/u)
 })
 
-test('the same pathname under a DIFFERENT Host root object is unverified', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('the same pathname under a DIFFERENT Host root object is unverified', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const identity = linuxIdentity()
   const launchCwd = `${root}/work`
   mkdirSync(launchCwd)
@@ -195,28 +209,15 @@ test('the same pathname under a DIFFERENT Host root object is unverified', LINUX
   assert.match(verdict.kind === 'unverified' ? verdict.reason : '', /different directory objects/u)
 })
 
-test('a launch cwd that is not a directory is unverified', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('a launch cwd that is not a directory is unverified', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const file = join(root, 'not-a-dir.txt')
   writeFileSync(file, 'x')
   assert.equal((await classifyLaunchWorkspace(linuxIdentity(), file, { launchObject: launchObjectOf(file) })).kind, 'unverified')
 })
 
-test('a symlinked Client view resolves to the SAME object on this same-root Host', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
-  const real = join(root, 'real')
-  mkdirSync(real)
-  const link = join(root, 'link')
-  symlinkSync(real, link)
-  const realPath = realpathSync(real)
-  assert.equal((await classifyLaunchWorkspace(linuxIdentity(), realPath, { launchObject: launchObjectOf(realPath) })).kind, 'verified')
-  // `stat` follows the link, so on a same-root Host the link is the SAME
-  // directory object — the (dev, ino) comparison, not the spelling, decides.
-  assert.equal((await classifyLaunchWorkspace(linuxIdentity(), link, { launchObject: launchObjectOf(link) })).kind, 'verified')
-})
-
-test('a Linux launch proof is unverified on the macOS platform branch', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('a Linux launch proof is unverified on the macOS platform branch', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const launchCwd = realpathSync(root)
   const verdict = await classifyLaunchWorkspace(linuxIdentity(), launchCwd, {
     platform: 'darwin',
@@ -226,19 +227,14 @@ test('a Linux launch proof is unverified on the macOS platform branch', LINUX_ON
   assert.match(verdict.kind === 'unverified' ? verdict.reason : '', /schema 2/u)
 })
 
-test('a missing authenticated Host identity is unverified', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('a missing authenticated Host identity is unverified', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const launchCwd = realpathSync(root)
   assert.equal((await classifyLaunchWorkspace(undefined, launchCwd, { launchObject: launchObjectOf(launchCwd) })).kind, 'unverified')
 })
 
-test('the shared official parser reads a real /proc/<pid>/stat and rejects a fabricated one', LINUX_ONLY, () => {
-  assert.equal(readProcessStarttimeAt(process.pid), readProcessStarttime(process.pid))
-  assert.equal(readProcessStarttimeAt(999_999_999), undefined)
-})
-
-test('revalidate fails closed when the Host identity changes INSIDE its observation window', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('revalidate fails closed when the Host identity changes INSIDE its observation window', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const identity = linuxIdentity()
   const launchCwd = realpathSync(root)
   // The injected reader replays the exact race: classify's two reads match,
@@ -261,16 +257,8 @@ test('revalidate fails closed when the Host identity changes INSIDE its observat
     'a Host restart inside the revalidation window revokes the proof')
 })
 
-test('revalidate still proves unchanged identity across its full window', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
-  const launchCwd = realpathSync(root)
-  const verdict = await classifyLaunchWorkspace(linuxIdentity(), launchCwd, { launchObject: launchObjectOf(launchCwd) })
-  assert.equal(verdict.kind, 'verified')
-  assert.equal(verdict.kind === 'verified' ? await verdict.revalidate() : false, true)
-})
-
-test('a rename-and-recreate of the launch path is NOT the launch directory (real OS negative)', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('a rename-and-recreate of the launch path is NOT the launch directory (real OS negative)', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   writeFileSync(join(work, 'real.txt'), 'x')
@@ -294,8 +282,8 @@ test('a rename-and-recreate of the launch path is NOT the launch directory (real
   assert.equal((await classifyLaunchWorkspace(linuxIdentity(), stable, { launchObject: launchObjectOf(stable) })).kind, 'verified')
 })
 
-test('revalidate also refuses a launch path replaced after the first classification', LINUX_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+linux('revalidate also refuses a launch path replaced after the first classification', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   const startup = launchObjectOf(work)
@@ -335,8 +323,8 @@ function win32Identity(overrides: Partial<Win32LocalInstanceRecord> = {}): Win32
   }
 }
 
-test('macOS verifies the launch directory through the authenticated Host object route', DARWIN_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+darwin('macOS verifies the launch directory through the authenticated Host object route', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const record = darwinIdentity()
   const launchObject = launchObjectOf(root)
   const transport = transportOf(() => launchObject)
@@ -346,7 +334,6 @@ test('macOS verifies the launch directory through the authenticated Host object 
     transport,
     scope,
     readRecord: () => record,
-    readKernel: () => ({ kind: 'alive', identity: record.hostKernelIdentity }),
   })
   assert.equal(verdict.kind, 'verified', JSON.stringify(verdict))
   if (verdict.kind !== 'verified') return
@@ -360,8 +347,8 @@ test('macOS verifies the launch directory through the authenticated Host object 
   assert.equal((transport.calls[0].body as { readonly path?: string }).path, root)
 })
 
-test('macOS is unverified for a different Host object, missing generation or changed publication', DARWIN_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+darwin('macOS is unverified for a different Host object, missing generation or changed publication', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const record = darwinIdentity()
   const launchObject = launchObjectOf(root)
   const readKernel = (): KernelObservation => ({ kind: 'alive', identity: record.hostKernelIdentity })
@@ -400,8 +387,8 @@ test('macOS is unverified for a different Host object, missing generation or cha
   assert.match(changed.kind === 'unverified' ? changed.reason : '', /current Host publication/u)
 })
 
-test('macOS revalidate revokes on a renamed launch path, generation rollover or kernel change', DARWIN_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+darwin('macOS revalidate revokes on a renamed launch path, generation rollover or kernel change', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   const record = darwinIdentity()
@@ -435,8 +422,8 @@ test('macOS revalidate revokes on a renamed launch path, generation rollover or 
   assert.equal(await verdict.revalidate(), false, 'a recreated launch path revokes the proof')
 })
 
-test('macOS rejects a Host object response whose launch path changed while the response was in flight', DARWIN_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+darwin('macOS rejects a Host object response whose launch path changed while the response was in flight', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   const record = darwinIdentity()
@@ -474,8 +461,8 @@ test('macOS rejects a Host object response whose launch path changed while the r
   assert.match(verdict.kind === 'unverified' ? verdict.reason : '', /changed while the Host object was observed/u)
 })
 
-test('macOS revalidate rejects a late Host observation after the launch path was recreated', DARWIN_ONLY, async t => {
-  const root = testLifecycle(t).tempDir('dsh-f5b-equivalence-')
+darwin('macOS revalidate rejects a late Host observation after the launch path was recreated', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   const record = darwinIdentity()
@@ -517,8 +504,8 @@ test('macOS revalidate rejects a late Host observation after the launch path was
     'a Host observation that names the pre-rename object is stale once the launch path was recreated')
 })
 
-test('Windows verifies the launch directory through the authenticated Host object route', async t => {
-  const root = testLifecycle(t).tempDir('dsh-win-f5b-equivalence-')
+test('the Windows classifier accepts matching captured objects through the Host route', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-win-launch-equivalence-')
   const record = win32Identity()
   const launchObject = launchObjectOf(root)
   const transport = transportOf(() => launchObject)
@@ -544,7 +531,7 @@ test('Windows verifies the launch directory through the authenticated Host objec
 })
 
 test('Windows without the launch capture stays unverified and dispatches nothing', async t => {
-  const root = testLifecycle(t).tempDir('dsh-win-f5b-equivalence-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-win-launch-equivalence-')
   const record = win32Identity()
   const transport = transportOf(() => ({ device: '1', inode: '2' }))
   const verdict = await classifyLaunchWorkspace(record, root, {
@@ -561,7 +548,7 @@ test('Windows without the launch capture stays unverified and dispatches nothing
 })
 
 test('Windows refuses an unsupported path before any Host observation', async t => {
-  const root = testLifecycle(t).tempDir('dsh-win-f5b-equivalence-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-win-launch-equivalence-')
   const record = win32Identity()
   const launchObject = launchObjectOf(root)
   const transport = transportOf(() => launchObject)
@@ -580,7 +567,7 @@ test('Windows refuses an unsupported path before any Host observation', async t 
 })
 
 test('Windows refuses a non-schema-3 Host publication and a renamed launch path', async t => {
-  const root = testLifecycle(t).tempDir('dsh-win-f5b-equivalence-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-win-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   const record = win32Identity()
@@ -615,7 +602,7 @@ test('Windows refuses a non-schema-3 Host publication and a renamed launch path'
 })
 
 test('Windows revalidate revokes on a generation rollover, Host identity change or unsupported path', async t => {
-  const root = testLifecycle(t).tempDir('dsh-win-f5b-equivalence-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-win-launch-equivalence-')
   const work = join(root, 'project')
   mkdirSync(work)
   const record = win32Identity()

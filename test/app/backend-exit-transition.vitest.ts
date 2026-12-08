@@ -6,12 +6,12 @@
  * the daemon backend, cleared by a verified reverse save, and never faked by a
  * same-value confirm, a failed/unknown outcome, or a Direct-process save. The
  * full source→decision→sink chain (Settings verified write → intent → exit
- * owner ask) is exercised by `test/app/lifecycle.test.ts`.
- * @module @xmoon76/dsh-pi-tui/backend-exit-transition.test
+ * owner ask) is exercised by `test/app/lifecycle.vitest.ts`.
+ * @module @xmoon76/dsh-pi-tui/backend-exit-transition.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { classifyBackendExitTransition } from '../../src/tui/commands/settings.ts'
 
 test('a verified daemon→direct save by the running Daemon Client grants the intent', () => {
@@ -29,12 +29,7 @@ test('a verified direct→daemon reverse save clears the intent', () => {
 
 test('a same-value confirm never changes the intent', () => {
   assert.equal(classifyBackendExitTransition('daemon', 'daemon', 'remote'), 'none')
+  // An env-override Daemon with an already-Direct Profile is not a conversion.
   assert.equal(classifyBackendExitTransition('direct', 'direct', 'remote'), 'none')
   assert.equal(classifyBackendExitTransition('direct', 'direct', 'direct'), 'none')
-})
-
-test('an env-override Daemon launch with an already-Direct Profile is not a conversion', () => {
-  // The Profile reads `direct`; a `DSH_PI_TUI_BACKEND=daemon` launch never
-  // writes it, so no verified daemon→direct save ever happened here.
-  assert.equal(classifyBackendExitTransition('direct', 'direct', 'remote'), 'none')
 })

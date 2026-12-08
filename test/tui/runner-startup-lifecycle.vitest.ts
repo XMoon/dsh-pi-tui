@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
@@ -45,7 +45,7 @@ async function waitForStartup(label: string, settled: () => boolean, timeoutMs =
 }
 
 test('the Loader barrier shows Starting DSH… then clears; explicit cold resume continues with the resume status', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-startup-status-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -205,7 +205,7 @@ test('the Loader barrier shows Starting DSH… then clears; explicit cold resume
 })
 
 test('disposing before explicit resume publication cancels startup without mounting a fallback surface', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-startup-cancel-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -269,7 +269,7 @@ test('disposing before explicit resume publication cancels startup without mount
   await fiber.dispose()
   fiber = undefined
   assert.equal(capturedSignal.aborted, true, 'fiber disposal must abort the pending resume')
-  await settle()
+  await settle() // negative observation after aborting the pending resume
 
   assert.equal(probe.apps.length, 0, 'cancelled startup must not mount a TUI')
   assert.equal(harness.createdSessions.length, 0, 'cancelled startup must not fall back to a fresh session')
@@ -283,7 +283,7 @@ test('disposing before explicit resume publication cancels startup without mount
 })
 
 test('the Preparing status stays on screen through the catalog ready barrier', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-catalog-barrier-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -332,20 +332,10 @@ test('the Preparing status stays on screen through the catalog ready barrier', a
     .map(write => write.slice('stdout:'.length))
   // Wait until the Preparing stage is on screen — the barrier is still
   // pending (its slow skills read has not settled yet).
-  const deadline = Date.now() + 5000
-  let observed = false
-  while (Date.now() < deadline) {
-    const writes = statusWrites()
-    if (writes.some(write => write.includes('Preparing conversation'))) {
-      const last = writes[writes.length - 1]!
-      assert.ok(last.includes('Preparing conversation'),
-        `the status must STAY on screen through the catalog barrier (last write: ${JSON.stringify(last)}): ${JSON.stringify(writes)}`)
-      observed = true
-      break
-    }
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
-  assert.ok(observed, 'the Preparing stage must appear while the barrier is pending')
+  await waitForStartup('the Preparing stage', () => statusWrites().some(write => write.includes('Preparing conversation')))
+  assert.ok(statusWrites().at(-1)?.includes('Preparing conversation'),
+    'the status must stay on screen while the catalog is held')
+  assert.equal(probe.apps.length, 0)
   // Observed: release the held catalog read. Everything below is then the REAL
   // completion path (the barrier resolves, the status clears, the TUI mounts).
   releaseSkills()
@@ -355,68 +345,15 @@ test('the Preparing status stays on screen through the catalog ready barrier', a
   // barrier completes: wait for the runner to actually reach the
   // mount-time clear — the barrier resolved and the TUI is about to
   // mount.
-  const deadline2 = Date.now() + 5000
-  while (Date.now() < deadline2) {
-    const writes = statusWrites()
-    if (writes[writes.length - 1] === '\r\x1b[2K') break
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
+  await waitForStartup('the mounted TUI', () => probe.apps.length === 1)
   const writes = statusWrites()
   const last = writes[writes.length - 1]!
   assert.equal(last, '\r\x1b[2K',
     `the status must be cleared before mount: ${JSON.stringify(writes)}`)
-  // The startup IIFE is fire-and-forget, so the status clear is not the end of
-  // the background work: the TUI's own mount is. Waiting for it is the startup
-  // owner's completion fact — a 200ms guess could dispose the context while the
-  // post-mount wiring was still running.
-  await waitForStartup('the mounted TUI', () => probe.apps.length === 1)
-})
-
-test('a fresh start with a FAILING preset resolution shows only the Loader barrier status', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-fresh-preset-fail-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  const orderedLog: string[] = []
-  const statusOutput = {
-    isTTY: true,
-    write: (text: string) => {
-      orderedLog.push(`stdout:${text}`)
-    },
-  }
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  // Deferred start (no sessionId) with a BROKEN agentPresets roster:
-  // every compose throws (the launch-preset fallback AND the default
-  // fallback), so the catalog block's catch runs. The failure path
-  // must NOT re-arm the startup status: the Loader barrier line was
-  // already cleared, and no resume/preparing stage may appear.
-  const harness = makeHarness(home)
-  context = new Context()
-  context.provide('agentPresets', {
-    defaultId: 'standard',
-    resolve: async () => { throw new Error('roster broken') },
-  } as never)
-  fiber = await mountRunner(context, home, harness, {}, { startupStatusOutput: statusOutput })
-  assert.ok(orderedLog.some(write => write === 'stdout:\r\x1b[2KStarting DSH…'),
-    `the Loader barrier status is shown once on this path too: ${JSON.stringify(orderedLog)}`)
-  assert.ok(!orderedLog.some(write => write.includes('Resuming session') || write.includes('Preparing conversation')),
-    `a fresh start with a failing preset must not show the resume/preparing stages: ${JSON.stringify(orderedLog)}`)
-  // The TUI still mounts (degraded — the failure is a one-shot warn).
-  const app = probe.apps.at(-1)
-  assert.ok(app, 'the production runner must still create a TuiApp')
 })
 
 test('a stalled Host Loader keeps Starting DSH… on screen with no surface and no Agent', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-loader-barrier-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -476,7 +413,7 @@ test('a stalled Host Loader keeps Starting DSH… on screen with no surface and 
 
   // The Loader settles: the line clears and the ordinary startup continues.
   releaseLoader()
-  await settle()
+  await waitForStartup('the mounted TUI', () => probe.apps.length === 1)
   assert.equal(orderedLog[0], 'stdout:\r\x1b[2KStarting DSH…')
   assert.equal(orderedLog[1], 'stdout:\r\x1b[2K', 'the barrier line must clear as soon as the Loader settles')
   assert.equal(harness.resumeSignals.length, 1, 'the resume must proceed after the Loader settles')
@@ -484,7 +421,7 @@ test('a stalled Host Loader keeps Starting DSH… on screen with no surface and 
 })
 
 test('an abort while the Host Loader is still pending clears the barrier status and never mounts', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-loader-abort-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -539,14 +476,14 @@ test('an abort while the Host Loader is still pending clears the barrier status 
   // Release the parked barrier so the startup root observes the abort and
   // returns without mounting anything.
   releaseLoader()
-  await settle()
+  await settle() // negative observation after releasing the cancelled Loader
   assert.equal(probe.apps.length, 0, 'an aborted startup must not mount a TUI')
   assert.equal(harness.resumeSignals.length, 0, 'an aborted startup must not resume an Agent')
   assert.equal(harness.createdSessions.length, 0, 'an aborted startup must not create an Agent')
 })
 
 test('a rejecting Host Loader clears the barrier status before the fatal log and never mounts', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-loader-reject-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -599,7 +536,7 @@ test('a rejecting Host Loader clears the barrier status before the fatal log and
     appExit,
     loader,
   )
-  await settle()
+  await waitForStartup('fatal exit', () => exitCodes.length === 1)
 
   const shownIndex = orderedLog.findIndex(write => write === 'stdout:\r\x1b[2KStarting DSH…')
   const clearIndex = orderedLog.findIndex((write, index) => index > shownIndex && write === 'stdout:\r\x1b[2K')
@@ -616,7 +553,7 @@ test('a rejecting Host Loader clears the barrier status before the fatal log and
 })
 
 test('a throwing status clear cannot block the fatal teardown or exit(1)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-loader-reject-throw-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -677,7 +614,7 @@ test('a throwing status clear cannot block the fatal teardown or exit(1)', async
     appExit,
     loader,
   )
-  await settle()
+  await waitForStartup('fatal exit', () => exitCodes.length === 1)
 
   assert.ok(orderedLog.some(write => write === 'stdout:\r\x1b[2KStarting DSH…'),
     `the barrier status must still be shown: ${JSON.stringify(orderedLog)}`)
@@ -690,7 +627,7 @@ test('a throwing status clear cannot block the fatal teardown or exit(1)', async
 })
 
 test('a transiently failing status erase is retried before the fatal log', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-loader-reject-retry-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -745,7 +682,7 @@ test('a transiently failing status erase is retried before the fatal log', async
     appExit,
     loader,
   )
-  await settle()
+  await waitForStartup('fatal exit', () => exitCodes.length === 1)
 
   const logIndex = orderedLog.findIndex(write => write.startsWith('log:') && write.includes('tui-runner'))
   const lastEraseIndex = orderedLog.map((write, index) => write === 'stdout:\r\x1b[2K' ? index : -1).filter(index => index >= 0).at(-1)
@@ -758,7 +695,7 @@ test('a transiently failing status erase is retried before the fatal log', async
 })
 
 test('a one-off erase failure on the resume-failure path is retried before the warning', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-resume-fail-retry-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -820,7 +757,7 @@ test('a one-off erase failure on the resume-failure path is retried before the w
   })
   await exporterFiber
   fiber = await mountRunner(context, home, harness, { sessionId: failed.id }, { sessionId: failed.id, startupStatusOutput: statusOutput })
-  await settle()
+  await waitForStartup('the degraded mount', () => probe.apps.length === 1)
 
   const warnIndex = orderedLog.findIndex(write => write.startsWith('log:') && write.includes('resume') && write.includes('failed'))
   const landedEraseIndex = orderedLog
@@ -834,7 +771,7 @@ test('a one-off erase failure on the resume-failure path is retried before the w
 })
 
 test('a fresh-start preset failure never re-touches the status row the barrier released', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-preset-fail-row-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -872,14 +809,14 @@ test('a fresh-start preset failure never re-touches the status row the barrier r
     resolve: async () => { throw new Error('roster broken') },
   } as never)
   fiber = await mountRunner(context, home, harness, {}, { startupStatusOutput: statusOutput })
-  await settle()
+  await waitForStartup('the degraded mount', () => probe.apps.length === 1)
   assert.ok(probe.apps.at(-1), 'a degraded-but-mounted surface is expected on this path')
   assert.deepEqual(statusWrites, ['\r\x1b[2KStarting DSH…', '\r\x1b[2K'],
     `the barrier owns the row and the failure paths must not touch it: ${JSON.stringify(orderedLog)}`)
 })
 
 test('the exit resume hint names the Host profileContext profile, not the argv fallback', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-resume-profile-hint-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -921,7 +858,7 @@ test('the exit resume hint names the Host profileContext profile, not the argv f
   assert.ok(app, 'the production runner must create a TuiApp')
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  await settle()
+  await waitForStartup('the exit resume hint', () => hintWrites.length > 0)
   const hint = hintWrites.join('')
   assert.ok(hint.includes('dsh --profile tui-custom --session resume-profile-hint-session'),
     `the hint must name the Host profile: ${JSON.stringify(hintWrites)}`)
@@ -930,7 +867,7 @@ test('the exit resume hint names the Host profileContext profile, not the argv f
 })
 
 test('an invalid --preset on a healthy resumed session never degrades the resume', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-resume-invalid-preset-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -974,7 +911,7 @@ test('an invalid --preset on a healthy resumed session never degrades the resume
 })
 
 test('deferred-start exit retires nothing and disposes the surface only', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-deferred-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home

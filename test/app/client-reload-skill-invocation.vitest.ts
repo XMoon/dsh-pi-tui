@@ -19,12 +19,12 @@
  * reload accepted), plus every terminal path (stale, superseded, prepare
  * error, prompt error, cancellation).
  *
- * @module @xmoon76/dsh-pi-tui/client-reload-skill-invocation.test
+ * @module @xmoon76/dsh-pi-tui/client-reload-skill-invocation.vitest
  */
 
 import assert from 'node:assert/strict'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
@@ -63,7 +63,6 @@ interface Harness {
   rejectPrepare(error: unknown): void
   abort(): void
   disposeApp(): void
-  drain(): Promise<void>
   reload(): Promise<{ readonly kind: string; readonly text?: string }>
 }
 
@@ -84,7 +83,6 @@ function setup(mode: Mode): Harness {
     resolvePrepare = resolve
     rejectPrepareGate = reject
   })
-  const prepareStarted = (): void => {}
   const abortController = new AbortController()
   let promptGate: Promise<void> = Promise.resolve()
   let stale = mode === 'stale'
@@ -170,7 +168,6 @@ function setup(mode: Mode): Harness {
     insertIntoEditor: (text: string) => app.insertIntoEditor(text),
     prepareDraftMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     prepareTransportMessage: async (line: string) => {
-      prepareStarted()
       await prepareGate
       if (mode === 'prepare-error') throw new Error('prepare failed')
       return line as never
@@ -253,11 +250,6 @@ function setup(mode: Mode): Harness {
       startedApps.delete(app)
       if (!app.isDisposed()) app.dispose()
     },
-    drain: async () => {
-      for (let index = 0; index < 300; index += 1) await Promise.resolve()
-      await new Promise(resolve => setImmediate(resolve))
-      for (let index = 0; index < 300; index += 1) await Promise.resolve()
-    },
     reload: async () => {
       const result = await (reloadCommand.handler as unknown as (i: Invocation) => { kind: string; text?: string })({ commandId: 'cmd-reload', rawInput: '', signal: abortController.signal })
       return result
@@ -287,8 +279,7 @@ test('the typed explicit skill invocation holds the reload gate through LoadSkil
   harness.releasePrepare()
   const settled = await pending as { kind: string; text?: string }
   assert.deepEqual(settled, { kind: 'success', text: 'skill demo loaded' })
-  await waitFor(() => harness.prompts.length === 1)
-  await waitFor(() => !harness.controller.hasUnsettledClientWrite())
+  assert.equal(harness.controller.hasUnsettledClientWrite(), false)
   assert.deepEqual(harness.prompts, [{ line: '/demo', mode: 'queue' }])
 
   const accepted = await harness.reload()
@@ -303,7 +294,7 @@ test('every explicit skill terminal path releases the accepted-write lifetime', 
     if (mode === 'abort') harness.abort()
     const pending = harness.skillHandler({ commandId: `cmd-skill-${mode}`, rawInput: 'demo', signal: harness.runner.signal }) as Promise<{ kind: string; text?: string }>
     if (mode === 'prepare-error') {
-      await waitFor(() => harness.prompts.length === 0)
+      assert.equal(harness.prompts.length, 0)
       harness.rejectPrepare(new Error('prepare failed'))
     } else {
       harness.releasePrepare()
@@ -311,8 +302,7 @@ test('every explicit skill terminal path releases the accepted-write lifetime', 
     const settled = await pending.then(() => 'fulfilled' as const, () => 'rejected' as const)
     assert.equal(settled, mode === 'prepare-error' || mode === 'prompt-error' || mode === 'abort' ? 'rejected' : 'fulfilled',
       `${mode}: the handler settles its own outcome`)
-    await harness.drain()
-    await waitFor(() => !harness.controller.hasUnsettledClientWrite())
+    assert.equal(harness.controller.hasUnsettledClientWrite(), false)
     const accepted = await harness.reload()
     assert.equal(accepted.kind, 'success', `${mode}: no leaked lifetime`)
     assert.equal(harness.controller.hasUnsettledClientWrite(), false, `${mode}: released exactly once`)

@@ -22,11 +22,11 @@
  * path (undefined, throw, abort, superseded, fork error) releases; picker
  * cancellation registers NOTHING.
  *
- * @module @xmoon76/dsh-pi-tui/client-reload-rewind-picker.test
+ * @module @xmoon76/dsh-pi-tui/client-reload-rewind-picker.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
@@ -224,7 +224,6 @@ function setup(mode: TerminalMode): Harness {
     }),
     drain: async (): Promise<void> => {
       for (const task of owned) await task
-      for (let index = 0; index < 200; index += 1) await Promise.resolve()
     },
   }
 }
@@ -262,7 +261,8 @@ test('the rewind selection holds the reload gate from loadThrough through the fo
   assert.equal(harness.requests, 0)
 
   harness.resolveFork({ kind: 'success', adoptedNavigation: { sessionId: 'session-a', navigationEpoch: 1 } })
-  await waitFor(() => !harness.controller.hasUnsettledClientWrite())
+  await harness.drain()
+  assert.equal(harness.controller.hasUnsettledClientWrite(), false)
   assert.equal(harness.draft.value, 'B', 'the adoption restored the exact prompt')
   assert.equal(harness.forkCalls.value, 1, 'no duplicate fork')
   assert.equal(harness.notices.some(notice => notice.text === 'rewound to turn 2'), true)
@@ -300,7 +300,7 @@ test('every rewind terminal path releases the lifetime; picker cancellation regi
       harness.resolveFork({ kind: 'error', reason: 'fork-failed' as never, text: 'fork failed', notificationNavigation: { sessionId: 'session-a', navigationEpoch: 0 } })
     }
     await harness.drain()
-    await waitFor(() => !harness.controller.hasUnsettledClientWrite())
+    assert.equal(harness.controller.hasUnsettledClientWrite(), false)
     const accepted = await harness.reload()
     assert.equal(accepted.kind, 'success', `${mode}: no leaked lifetime`)
     assert.equal(harness.forkCalls.value <= 1, true, `${mode}: never repeats the fork`)
