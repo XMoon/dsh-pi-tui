@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import WebSocket from 'ws'
 import {
   closeRemainingSockets,
@@ -69,7 +69,7 @@ function fakeSocket(close: 'async' | 'never'): WebSocket {
   return socket as unknown as WebSocket
 }
 
-test('B3-U1: a socket that closes early leaves NO referenced 2s deadline', async () => {
+test('a socket that closes early leaves NO referenced 2s deadline', async () => {
   const timers = trackTimers()
   const diag = recordingDiag()
   try {
@@ -82,7 +82,7 @@ test('B3-U1: a socket that closes early leaves NO referenced 2s deadline', async
   }
 })
 
-test('B3-U1-NEG: a genuinely hung socket close is still bounded and reports the timeout duration', async () => {
+test('a genuinely hung socket close is still bounded and reports the timeout duration', async () => {
   const timers = trackTimers()
   const diag = recordingDiag()
   try {
@@ -98,7 +98,7 @@ test('B3-U1-NEG: a genuinely hung socket close is still bounded and reports the 
   }
 })
 
-test('B3-U2: an early Fiber disposal owns no referenced 5s deadline', async () => {
+test('an early Fiber disposal owns no referenced 5s deadline', async () => {
   const timers = trackTimers()
   const diag = recordingDiag()
   try {
@@ -110,7 +110,7 @@ test('B3-U2: an early Fiber disposal owns no referenced 5s deadline', async () =
   }
 })
 
-test('B3-U2-ERR: a rejected Fiber disposal preserves the error and cancels the deadline', async () => {
+test('a rejected Fiber disposal preserves the error and cancels the deadline', async () => {
   const timers = trackTimers()
   const diag = recordingDiag()
   const failure = new Error('fiber dispose failed')
@@ -126,7 +126,7 @@ test('B3-U2-ERR: a rejected Fiber disposal preserves the error and cancels the d
   }
 })
 
-test('B3-U2-TIMEOUT: a hung Fiber still fails with the ORIGINAL timeout error after the deadline', async () => {
+test('a hung Fiber still fails with the ORIGINAL timeout error after the deadline', async () => {
   const timers = trackTimers()
   const diag = recordingDiag()
   try {

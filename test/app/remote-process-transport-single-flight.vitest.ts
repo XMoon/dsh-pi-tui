@@ -21,7 +21,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 
 import { installLocalTransport } from '../../src/app/remote-process/local-transport.ts'
@@ -88,31 +88,22 @@ async function installTransport(failingDiag: boolean) {
   return { handle, context }
 }
 
-test('a later dispose observes the SAME cleanup failure as the early release', async () => {
+test('concurrent and later disposal callers observe the same cleanup failure', async ({ onTestFinished }) => {
   const { handle, context } = await installTransport(true)
-  const first = await handle.dispose().then(() => undefined, error => error as Error & { cleanupFailed?: boolean })
-  assert.ok(first instanceof Error, 'the early release (exit root) must surface the unwind failure')
-  assert.equal(first.cleanupFailed, true)
-  const second = await handle.dispose().then(() => undefined, error => error as Error)
-  assert.ok(second instanceof Error, 'the later process-root teardown must not report success over that failure')
-  assert.equal(second, first, 'both callers observe the identical rejection')
-  await context.fiber.dispose()
-})
-
-test('concurrent callers of the same disposal settle on one shared outcome', async () => {
-  const { handle, context } = await installTransport(true)
+  onTestFinished(() => context.fiber.dispose())
   const [early, teardown] = await Promise.all([
-    handle.dispose().then(() => undefined, error => error as Error),
+    handle.dispose().then(() => undefined, error => error as Error & { cleanupFailed?: boolean }),
     handle.dispose().then(() => undefined, error => error as Error),
   ])
   assert.ok(early instanceof Error && teardown instanceof Error)
-  assert.equal(early, teardown, 'the disposal is one shared settlement, not first-wins')
-  await context.fiber.dispose()
+  assert.equal(early.cleanupFailed, true)
+  assert.equal(early, teardown)
+  await assert.rejects(handle.dispose(), error => error === early)
 })
 
-test('a clean disposal is shared too, and stays success on every later call', async () => {
+test('a clean disposal is shared too, and stays success on every later call', async ({ onTestFinished }) => {
   const { handle, context } = await installTransport(false)
-  await assert.doesNotReject(handle.dispose())
-  await assert.doesNotReject(handle.dispose())
-  await context.fiber.dispose()
+  onTestFinished(() => context.fiber.dispose())
+  await Promise.all([handle.dispose(), handle.dispose()])
+  await handle.dispose()
 })
