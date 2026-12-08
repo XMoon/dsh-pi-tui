@@ -1,27 +1,11 @@
-/**
- * M6-1/F5-B: the sessionless create gate around the ONE Workspace next-intent
- * owner. These cases pin the Host-request boundary the plan fixes:
- *
- * - UNSELECTED is a real state: the preflight and the first-session create
- *   dispatch ZERO Host calls, route the user to the existing Browser and keep
- *   the draft with the submission owner.
- * - an AUTO Client launch-cwd proposal is re-proved before the Host sees it and
- *   again before its WorkspaceId is adopted; revocation leaves the surface
- *   UNselected instead of adopting a stale local proof.
- * - a MANUAL confirmed Workspace survives `consumeAfterCommittedCreate`.
- *
- * @module @xmoon76/dsh-pi-tui/session-workspace-selection-gate.test
- */
-
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { bindSessionRuntime } from '../../src/app/session/runtime.ts'
-import type { SessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
+import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
 import type { SessionRuntimeDeps, SessionRuntimeSurface } from '../../src/app/session/runtime.ts'
-import { SessionOperationBarrier } from '../../src/app/session/operation-barrier.ts'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import type { SessionLifecycle, ResolvedWorkspaceSelection } from '../../src/runtime/session-lifecycle-port.ts'
-import { WorkspaceSelectionError } from '../../src/runtime/session-lifecycle-port.ts'
+import { LifecycleError, WorkspaceSelectionError } from '../../src/runtime/session-lifecycle-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 
 interface SampledSurface {
@@ -82,24 +66,24 @@ function surface(options: {
 
 interface HostTape {
   readonly lifecycle: SessionLifecycle
-  readonly resolves: Array<{ readonly kind: string; readonly path?: string }>
+  readonly resolves: Array<{ readonly kind: string; readonly path?: string; readonly workspaceId?: string }>
   readonly creates: unknown[]
 }
 
 function lifecycle(options: {
-  readonly resolve?: (intent: { readonly kind: string; readonly path?: string }) => Promise<ResolvedWorkspaceSelection>
+  readonly resolve?: (intent: { readonly kind: string; readonly path?: string; readonly workspaceId?: string }) => Promise<ResolvedWorkspaceSelection>
 } = {}): HostTape {
-  const resolves: Array<{ readonly kind: string; readonly path?: string }> = []
+  const resolves: Array<{ readonly kind: string; readonly path?: string; readonly workspaceId?: string }> = []
   const creates: unknown[] = []
   const value = {
-    resolveWorkspace: async (intent: { readonly kind: string; readonly path?: string }) => {
-      resolves.push({ kind: intent.kind, ...(intent.path === undefined ? {} : { path: intent.path }) })
+    resolveWorkspace: async (intent: { readonly kind: string; readonly path?: string; readonly workspaceId?: string }) => {
+      resolves.push({ ...intent })
       if (options.resolve !== undefined) return await options.resolve(intent)
       return { workspaceId: 'workspace-host', path: '/host/root' }
     },
     create: async (request: unknown) => {
       creates.push(request)
-      return { ok: true }
+      return { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'test-refusal', message: 'controlled Host refusal' } } }
     },
   } as unknown as SessionLifecycle
   return { lifecycle: value, resolves, creates }
@@ -111,7 +95,7 @@ function bind(input: {
   readonly autoWorkspaceRevalidate?: (signal?: AbortSignal) => Promise<boolean>
   readonly host?: HostTape
   readonly sampled?: SampledSurface
-  readonly resolve?: (intent: { readonly kind: string; readonly path?: string }) => Promise<ResolvedWorkspaceSelection>
+  readonly resolve?: (intent: { readonly kind: string; readonly path?: string; readonly workspaceId?: string }) => Promise<ResolvedWorkspaceSelection>
   readonly awaitPendingDefaultWrite?: () => Promise<void>
   readonly lifecycleSignal?: AbortSignal
 }): {
@@ -125,11 +109,10 @@ function bind(input: {
   const sampled = input.sampled ?? surface({
     ...(input.awaitPendingDefaultWrite === undefined ? {} : { awaitPendingDefaultWrite: input.awaitPendingDefaultWrite }),
   })
-  const core = {
-    owner: () => undefined,
-    gate: { run: <T>(task: () => Promise<T>) => task() },
-    barrier: new SessionOperationBarrier(),
-  } as unknown as SessionOwnershipCore
+  const core = createSessionOwnershipCore({
+    isSurfaceDisposed: () => false,
+    resetForGeneration: () => {},
+  })
   const deps = {
     owners: {} as never,
     retirement: {} as never,
@@ -145,14 +128,6 @@ function bind(input: {
   } as unknown as SessionRuntimeDeps
   return { runtime: bindSessionRuntime(core, deps), owner, host, sampled }
 }
-
-test('an UNSELECTED preflight dispatches ZERO Host calls', async () => {
-  const { runtime, owner, host } = bind({ launchCwd: undefined })
-  await runtime.preflightWorkspace()
-  assert.deepEqual(host.resolves, [], 'no workspace resolution without a legal target')
-  assert.equal(owner.snapshot().status, 'unselected')
-  assert.equal(owner.capture(), undefined)
-})
 
 test('an AUTO proposal whose local evidence is revoked before the Host call resolves nothing', async () => {
   const { runtime, owner, host, sampled } = bind({ launchCwd: '/client/cwd', provenance: 'auto', autoWorkspaceRevalidate: async () => false })
@@ -196,7 +171,10 @@ test('an AUTO proposal keeps its provenance through the verified adoption', asyn
 })
 
 test('an UNSELECTED first-session create refuses before any Host write and opens the existing Browser once', async () => {
-  const { runtime, host, sampled } = bind({ launchCwd: undefined })
+  const { runtime, owner, host, sampled } = bind({ launchCwd: undefined })
+  await runtime.preflightWorkspace()
+  assert.equal(owner.snapshot().status, 'unselected')
+  assert.equal(owner.capture(), undefined)
   await assert.rejects(runtime.ensureSession(), (error: unknown) =>
     error instanceof WorkspaceSelectionError && error.code === 'workspace/not-selected')
   assert.deepEqual(host.resolves, [], 'no Host workspace resolution')
@@ -205,15 +183,15 @@ test('an UNSELECTED first-session create refuses before any Host write and opens
   assert.equal(sampled.prompts, 1, 'the EXISTING Workspace Browser is opened once')
 })
 
-test('a LAUNCH proposal keeps the historical Direct first-session flow', async () => {
+test('a LAUNCH proposal keeps the Direct launch provenance', async () => {
   const { runtime, owner } = bind({ launchCwd: '/launch' })
   await runtime.preflightWorkspace()
   assert.equal(owner.snapshot().status, 'confirmed')
   assert.equal(owner.snapshot().provenance, 'launch')
 })
 
-test('review P1: a refused Add leaves the confirmed target intact for the first-session boundary', async () => {
-  const { runtime, owner, host } = bind({ launchCwd: undefined })
+test('a refused Add leaves the confirmed target intact for the first-session boundary', async () => {
+  const { runtime, owner, host } = bind({ launchCwd: undefined, autoWorkspaceRevalidate: async () => false })
   owner.setResolvedWorkspace('workspace-a', '/host/a')
   // A DIFFERENT directory verifies and is REFUSED (the real Add entry's
   // `beginPathVerification` → `rejectPathVerification` pair).
@@ -229,14 +207,14 @@ test('review P1: a refused Add leaves the confirmed target intact for the first-
   await runtime.preflightWorkspace()
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-a' })
   assert.deepEqual(host.resolves, [], 'a confirmed target needs no preflight resolution')
-  await runtime.ensureSession().catch(() => {})
-  assert.deepEqual(host.resolves, [{ kind: 'workspace-id' }],
+  await assert.rejects(runtime.ensureSession(), (error: unknown) => error instanceof LifecycleError && error.settlement === 'rejected')
+  assert.deepEqual(host.resolves, [{ kind: 'workspace-id', workspaceId: 'workspace-a' }],
     'the first create consumes the confirmed WorkspaceId; the refused B path was never proposed')
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-a' },
     'the refused verification did not replace the target')
 })
 
-test('review P2: a preflight-confirmed AUTO candidate is re-proved at the consumption boundary', async () => {
+test('a preflight-confirmed AUTO candidate is re-proved at the consumption boundary', async () => {
   let current = true
   const { runtime, owner, host } = bind({
     launchCwd: '/client/cwd',
@@ -263,25 +241,7 @@ test('review P2: a preflight-confirmed AUTO candidate is re-proved at the consum
     'the revoked window adds NO second Host resolution')
 })
 
-test('review P2: an explicit MANUAL selection needs no Client proof at the consumption boundary', async () => {
-  const resolveCalls: Array<{ readonly kind: string; readonly workspaceId?: string }> = []
-  const { runtime, owner } = bind({
-    launchCwd: undefined,
-    resolve: async (intent) => {
-      const record = intent as { kind: string; workspaceId?: string }
-      resolveCalls.push({ kind: record.kind, ...(record.workspaceId === undefined ? {} : { workspaceId: record.workspaceId }) })
-      // Stop at the resolve boundary: the consumption GATE is the fact under
-      // test, not the full create commit (owned by the runner suites).
-      throw new WorkspaceSelectionError('refused', 'stopped for the gate test', 'workspace/invalid-path')
-    },
-  })
-  owner.setResolvedWorkspace('workspace-manual', '/host/manual')
-  await runtime.ensureSession().catch(() => {})
-  assert.deepEqual(resolveCalls, [{ kind: 'workspace-id', workspaceId: 'workspace-manual' }],
-    'a manual workspace-id reaches the create boundary WITHOUT any Client-cwd proof')
-})
-
-test('review EXT-P2 (final window): a mount-view change during the LAST default-write wait cancels the create dispatch', async () => {
+test('a mount-view change during the LAST default-write wait cancels the create dispatch', async () => {
   let current = true
   let release!: () => void
   const hold = new Promise<void>(resolve => { release = resolve })
@@ -333,48 +293,37 @@ test('a late revoked AUTO proof never clears a manual target chosen while the ad
   assert.deepEqual(host.resolves, [], 'the revoked auto candidate never reaches the Host')
 })
 
-test('awaitWorkspacePreflight joins the in-flight auto proof instead of resolving early', async () => {
-  let release!: (value: boolean) => void
-  const proof = new Promise<boolean>(resolve => { release = resolve })
+test('input and preflight observers join one Host path resolution before the first create', async () => {
+  const proof = Promise.withResolvers<boolean>()
   const { runtime, owner, host } = bind({
     launchCwd: '/client/cwd',
     provenance: 'auto',
-    autoWorkspaceRevalidate: () => proof,
+    autoWorkspaceRevalidate: () => proof.promise,
     resolve: async () => ({ workspaceId: 'workspace-auto', path: '/host/cwd' }),
   })
   const pending = runtime.preflightWorkspace()
   let joined = false
   const waiting = runtime.awaitWorkspacePreflight().then(() => { joined = true })
-  await Promise.resolve()
-  assert.equal(joined, false,
-    'awaitWorkspacePreflight must observe the in-flight proof, not a resolved placeholder')
-  release(true)
-  await pending
-  await waiting
-  assert.equal(joined, true)
-  assert.deepEqual(host.resolves, [{ kind: 'host-path', path: '/client/cwd' }],
-    'exactly ONE official path resolution is dispatched')
-  assert.equal(owner.snapshot().status, 'confirmed')
-})
-
-test('ensureSession shares the in-flight preflight and never dispatches a second path resolution', async () => {
-  let release!: (value: boolean) => void
-  const proof = new Promise<boolean>(resolve => { release = resolve })
-  const { runtime, host } = bind({
-    launchCwd: '/client/cwd',
-    provenance: 'auto',
-    autoWorkspaceRevalidate: () => proof,
-    resolve: async () => ({ workspaceId: 'workspace-auto', path: '/host/cwd' }),
-  })
-  const pending = runtime.preflightWorkspace()
-  const session = runtime.ensureSession().catch(() => undefined)
-  await Promise.resolve()
-  release(true)
-  await pending
+  const session = assert.rejects(runtime.ensureSession(), (error: unknown) =>
+    error instanceof LifecycleError && error.settlement === 'rejected')
+  try {
+    await Promise.resolve()
+    assert.equal(joined, false)
+    assert.deepEqual(host.resolves, [])
+    assert.deepEqual(host.creates, [])
+  } finally {
+    proof.resolve(true)
+    await Promise.allSettled([pending, waiting, session])
+  }
   await session
-  assert.deepEqual(host.resolves.map(intent => intent.kind), ['host-path', 'workspace-id'],
-    'the create waits for the preflight and then adopts the confirmed id — no duplicate path resolution')
-  assert.equal(host.resolves.filter(intent => intent.kind === 'host-path').length, 1)
+  assert.equal(joined, true)
+  assert.equal(owner.snapshot().status, 'confirmed')
+  assert.deepEqual(host.resolves, [
+    { kind: 'host-path', path: '/client/cwd' },
+    { kind: 'workspace-id', workspaceId: 'workspace-auto' },
+  ])
+  assert.equal(host.creates.length, 1)
+  assert.equal((host.creates[0] as { workspaceId: string }).workspaceId, 'workspace-auto')
 })
 
 test('a late revoked AUTO proof during the first-create consumption gate supersedes without clearing the newer manual target', async () => {
@@ -410,8 +359,6 @@ test('a late revoked AUTO proof during the first-create consumption gate superse
     'no second Host path resolution after the superseded proof')
   assert.deepEqual(host.creates, [], 'no Session create after the superseded proof')
 })
-
-// ── SB-5: a really removed Workspace during the first-create path verification ──
 
 test('a Workspace removed while the Remote first activation resolves its path supersedes without a create', async () => {
   let entered!: () => void
