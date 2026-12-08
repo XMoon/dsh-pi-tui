@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 
 test('an unselected owner has NO capture and no Host-resolvable intent', () => {
@@ -52,6 +52,8 @@ test('path verification fences in-flight creates without replacing the last conf
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-a' })
   assert.equal(owner.snapshot().status, 'rejected')
   assert.equal(owner.snapshot().displayPath, '/client/new')
+  assert.equal(owner.snapshot().error, 'unavailable on Host')
+  assert.equal(verification.isCurrent(), false, 'a rejected verification cannot commit later')
 })
 
 test('a newer directory intent fences an older path verification and create settlement', () => {
@@ -66,17 +68,6 @@ test('a newer directory intent fences an older path verification and create sett
 
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-b' })
   assert.equal(owner.snapshot().displayPath, '/host/b')
-})
-
-test('a rejected path verification preserves the prior create intent and exposes its reason', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
-  owner.setResolvedWorkspace('workspace-a', '/host/a')
-  const verification = owner.beginPathVerification()
-  owner.rejectPathVerification(verification, 'Directory unavailable on Host')
-
-  assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-a' })
-  assert.equal(owner.snapshot().status, 'rejected')
-  assert.equal(owner.snapshot().error, 'Directory unavailable on Host')
 })
 
 test('a committed launch-cwd create resets to the launch proposal', () => {

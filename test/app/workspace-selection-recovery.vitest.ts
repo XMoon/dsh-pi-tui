@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { recoverableWorkspaceSelection } from '../../src/app/session/workspace-selection-recovery.ts'
 import { LifecycleError, WorkspaceSelectionError } from '../../src/runtime/session-lifecycle-port.ts'
