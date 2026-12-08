@@ -20,7 +20,7 @@
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -35,7 +35,7 @@ interface JsonlHandle {
 
 interface JsonlPersistence {
   create(header: unknown, options?: unknown): Promise<JsonlHandle>
-  open(id: string, access: string): Promise<unknown>
+  open(id: string, access: string): Promise<{ close(): Promise<void>; read(): Promise<unknown> }>
   list(): Promise<ReadonlyArray<{ header: { id: string } }>>
 }
 
@@ -55,7 +55,7 @@ const header = (root: string, id: string): unknown => ({
 })
 
 test('a flush issued while the handle is open is REJECTED by a concurrent close (real DSH settlement)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-flush-close-race-')
   const { ctx, persistence } = await mountPersistence(root)
   life.defer(() => disposeContext(ctx))
@@ -78,7 +78,7 @@ test('a flush issued while the handle is open is REJECTED by a concurrent close 
 })
 
 test('close() does NOT materialize a never-appended empty session (it only drains)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-close-empty-')
   const { ctx, persistence } = await mountPersistence(root)
   life.defer(() => disposeContext(ctx))
@@ -105,24 +105,11 @@ test('close() does NOT materialize a never-appended empty session (it only drain
     'an explicit flush materializes the empty session, which is the checkpoint contract')
   const reopened = await persistence.open(flushedId, 'read')
   assert.ok(reopened !== undefined, 'the checkpointed empty session must be reopenable (resumable)')
-})
-
-test('a flush issued while the handle is open still SUCCEEDS when no close intervenes', async (t) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('dsh-flush-open-')
-  const { ctx, persistence } = await mountPersistence(root)
-  life.defer(() => disposeContext(ctx))
-  const id = 'session-flush-open'
-  const handle = await persistence.create(header(root, id))
-  await handle.flush()
-  await handle.close()
-  const listed = await persistence.list()
-  assert.equal(listed.some(snapshot => snapshot.header.id === id), true,
-    'the ordering claim must not degrade the ordinary live case')
+  await reopened.close()
 })
 
 test('appended events survive close() even when an in-flight flush is rejected', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-close-drains-')
   const { ctx, persistence } = await mountPersistence(root)
   life.defer(() => disposeContext(ctx))
@@ -135,9 +122,16 @@ test('appended events survive close() even when an in-flight flush is rejected',
   await handle.append([event('session/end-seed', {}, 0)])
   const flush = handle.flush()
   const close = handle.close()
-  await assert.rejects(flush, () => true, 'the flush still loses the race')
+  await assert.rejects(flush, error => (error as Error).constructor.name === 'SessionHandleClosedError', 'the flush still loses the race')
   await close
   const listed = await persistence.list()
   assert.equal(listed.some(snapshot => snapshot.header.id === id), true,
     'a materialized session stays durable through close')
+  const reopened = await persistence.open(id, 'read')
+  try {
+    const result = await reopened.read()
+    assert.match(JSON.stringify(result), /session\/end-seed/, 'the appended event itself survives the close')
+  } finally {
+    await reopened.close()
+  }
 })

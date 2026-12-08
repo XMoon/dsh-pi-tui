@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   retireDirectOwnedSession,
   type DirectOwnedSessionRetirementDeps,
@@ -82,46 +82,6 @@ test('the shutdown retirement order is cancel → idle → descendants → dispo
   assert.deepEqual(report.failures, [], 'a clean retirement reports no failures')
 })
 
-test('a throwing cancel is recorded and the remaining phases still run (transition)', async () => {
-  const { deps, events } = retirementHarness({ cancelError: new Error('cancel exploded') })
-  const report = await retireDirectOwnedSession(deps)
-  assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'flush', 'dispose'])
-  assert.deepEqual(report.failures, [{ phase: 'cancel', error: 'cancel exploded' }])
-})
-
-test('a throwing cancel is recorded and the remaining phases still run (shutdown)', async () => {
-  const { deps, events } = retirementHarness({ mode: 'shutdown', cancelError: new Error('cancel exploded') })
-  const report = await retireDirectOwnedSession(deps)
-  assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'dispose'])
-  assert.deepEqual(report.failures, [{ phase: 'cancel', error: 'cancel exploded' }])
-})
-
-test('a rejecting whenIdle is recorded and the remaining phases still run (both modes)', async () => {
-  for (const mode of ['transition', 'shutdown'] as const) {
-    const { deps, events } = retirementHarness({ mode, idleError: new Error('idle exploded') })
-    const report = await retireDirectOwnedSession(deps)
-    const expected = mode === 'transition'
-      ? ['cancel', 'idle', 'descendants', 'flush', 'dispose']
-      : ['cancel', 'idle', 'descendants', 'dispose']
-    assert.deepEqual(events, expected)
-    assert.deepEqual(report.failures, [{ phase: 'idle', error: 'idle exploded' }])
-  }
-})
-
-test('a rejecting drain is recorded and flush/dispose still run (transition)', async () => {
-  const { deps, events } = retirementHarness({ drainError: new Error('drain exploded') })
-  const report = await retireDirectOwnedSession(deps)
-  assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'flush', 'dispose'])
-  assert.deepEqual(report.failures, [{ phase: 'descendants', error: 'drain exploded' }])
-})
-
-test('a rejecting drain is recorded and dispose still runs (shutdown)', async () => {
-  const { deps, events } = retirementHarness({ mode: 'shutdown', drainError: new Error('drain exploded') })
-  const report = await retireDirectOwnedSession(deps)
-  assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'dispose'])
-  assert.deepEqual(report.failures, [{ phase: 'descendants', error: 'drain exploded' }])
-})
-
 test('a rejecting flush is recorded and dispose still runs (no handle leak)', async () => {
   const { deps, events } = retirementHarness({ flushError: new Error('flush exploded') })
   const report = await retireDirectOwnedSession(deps)
@@ -149,9 +109,10 @@ test('a rejecting dispose is the shutdown durability failure (durability unconfi
     'the shutdown durability failure is the dispose failure')
 })
 
-test('shutdown with idle+descendants+dispose failures: every phase runs, failures keep order and identity', async () => {
+test('shutdown contains every failed phase and keeps dispose as the durability failure', async () => {
   const { deps, events } = retirementHarness({
     mode: 'shutdown',
+    cancelError: new Error('cancel exploded'),
     idleError: new Error('idle exploded'),
     drainError: new Error('drain exploded'),
     disposeError: new Error('dispose exploded'),
@@ -159,6 +120,7 @@ test('shutdown with idle+descendants+dispose failures: every phase runs, failure
   const report = await retireDirectOwnedSession(deps)
   assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'dispose'])
   assert.deepEqual(report.failures, [
+    { phase: 'cancel', error: 'cancel exploded' },
     { phase: 'idle', error: 'idle exploded' },
     { phase: 'descendants', error: 'drain exploded' },
     { phase: 'dispose', error: 'dispose exploded' },
@@ -179,8 +141,9 @@ test('shutdown idle/drain failures with a successful dispose report NO durabilit
   assert.equal(report.failures.length, 2)
 })
 
-test('transition with idle+drain+flush+dispose failures all recorded, never aggregated into a throw', async () => {
+test('transition contains every failed phase and keeps flush as the durability failure', async () => {
   const { deps, events } = retirementHarness({
+    cancelError: new Error('cancel exploded'),
     idleError: new Error('idle exploded'),
     drainError: new Error('drain exploded'),
     flushError: new Error('flush exploded'),
@@ -189,6 +152,7 @@ test('transition with idle+drain+flush+dispose failures all recorded, never aggr
   const report = await retireDirectOwnedSession(deps)
   assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'flush', 'dispose'])
   assert.deepEqual(report.failures, [
+    { phase: 'cancel', error: 'cancel exploded' },
     { phase: 'idle', error: 'idle exploded' },
     { phase: 'descendants', error: 'drain exploded' },
     { phase: 'flush', error: 'flush exploded' },
@@ -196,16 +160,6 @@ test('transition with idle+drain+flush+dispose failures all recorded, never aggr
   ])
   assert.equal(report.durabilityFailure?.phase, 'flush',
     'the transition durability failure stays the flush failure')
-})
-
-test('a transition whose live-Host regime ENDED before the flush phase runs NO flush and maps durability to dispose', async () => {
-  const { deps, events } = retirementHarness({ regimeEnded: true })
-  const report = await retireDirectOwnedSession(deps)
-  assert.deepEqual(events, ['cancel', 'idle', 'descendants', 'dispose'],
-    'the exit began during the retirement: DSH close owns durability, no explicit flush may run')
-  assert.deepEqual(report.failures, [])
-  assert.equal(report.durabilityFailure, undefined,
-    'a clean dispose confirmed the durable close')
 })
 
 test('a transition whose live-Host regime ENDED reports a dispose failure as the durability failure', async () => {
@@ -252,7 +206,7 @@ test('a hostile thrown value is contained by safeErrorMessage', async () => {
   assert.equal(report.failures[0]?.error, '<unprintable error>')
 })
 
-test('a flush failure that was ACTUALLY issued owns durability even after the live-Host regime ends (T1)', async () => {
+test('a flush failure that was ACTUALLY issued owns durability even after the live-Host regime ends', async () => {
   const events: string[] = []
   let live = true
   const report = await retireDirectOwnedSession({
@@ -280,7 +234,7 @@ test('a flush failure that was ACTUALLY issued owns durability even after the li
     'an issued-and-failed flush must own durability even if the Host later shut down')
 })
 
-test('a flush failure and a dispose failure are BOTH kept, and durability is never washed by the abort (T2)', async () => {
+test('a flush failure and a dispose failure are BOTH kept, and durability is never washed by the abort', async () => {
   const events: string[] = []
   let live = true
   const report = await retireDirectOwnedSession({
@@ -309,16 +263,4 @@ test('a flush failure and a dispose failure are BOTH kept, and durability is nev
   ], 'both original failures are kept verbatim')
   assert.equal(report.durabilityFailure?.phase, 'flush',
     'the issued-and-failed flush owns durability; a later close failure cannot wash it')
-})
-
-test('a shutdown retirement keeps a dispose failure as its durability fact (T2 complement)', async () => {
-  const report = await retireDirectOwnedSession({
-    mode: 'shutdown',
-    cancel: () => {},
-    whenIdle: async () => {},
-    drainDescendants: async () => {},
-    disposeOwner: async () => { throw new Error('close failed') },
-  })
-  assert.deepEqual(report.failures, [{ phase: 'dispose', error: 'close failed' }])
-  assert.equal(report.durabilityFailure?.phase, 'dispose')
 })
