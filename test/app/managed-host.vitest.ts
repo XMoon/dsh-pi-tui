@@ -19,7 +19,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { LocalScopeError, scopeFromInstalledProfile, type LocalScope } from '../../src/app/remote-process/local-scope.ts'
 import {
@@ -149,7 +149,7 @@ test('the real systemd parser accepts the rendered unit with space, percent, dol
     t.skip('systemd-analyze is unavailable on this host')
     return
   }
-  const root = testLifecycle(t).tempDir('m62b-verify-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-verify-')
   const entry = join(root, 'local-host.mjs')
   writeFileSync(entry, 'process.exit(0)\n')
   const anchor = join(root, 'dsh-package.json')
@@ -198,7 +198,7 @@ test('the node interpreter is trusted by executability, not by uid ownership', t
     return
   }
   assert.doesNotThrow(() => inspectTrustedExecutable(candidate, 'node executable'), 'a root-owned executable must be accepted')
-  const dir = testLifecycle(t).tempDir('m62b-trust-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-trust-')
   const nonExec = join(dir, 'plain-file')
   writeFileSync(nonExec, 'x')
   assert.equal(lstatSync(nonExec).mode & 0o111, 0, 'the probe file must not be executable')
@@ -218,7 +218,7 @@ test('the DSH install anchor is trusted by identity/version, not by uid or writa
     }
   })
   if (rootOwned !== undefined) assert.doesNotThrow(() => inspectTrustedDshAnchor(rootOwned), 'a root-owned DSH anchor must be accepted')
-  const dir = testLifecycle(t).tempDir('m62b-dsh-anchor-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-dsh-anchor-')
   const good = join(dir, 'anchor.json')
   writeFileSync(good, JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION }), { mode: 0o644 })
   assert.doesNotThrow(() => inspectTrustedDshAnchor(good))
@@ -233,7 +233,7 @@ test('the DSH install anchor is trusted by identity/version, not by uid or writa
 })
 
 test('the user unit directory chain accepts existing 0755/0775 dirs and symlinks without chmodding', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const good = life.tempDir('m62b-home-good-')
   assert.doesNotThrow(() => ensureOwnedUnitDir(good))
   assert.equal(lstatSync(join(good, '.config')).mode & 0o777, 0o700, 'a missing component must be created 0700')
@@ -259,7 +259,7 @@ test('the user unit directory chain accepts existing 0755/0775 dirs and symlinks
 // ── Atomic owner-checked installation ───────────────────────────────────────
 
 function unitDirFor(t: TestContext): string {
-  return testLifecycle(t).tempDir('m62b-unit-')
+  return testLifecycle({ after: t.onTestFinished }).tempDir('m62b-unit-')
 }
 
 test('a first install creates a 0600 unit and an identical second install converges', t => {
@@ -341,7 +341,7 @@ interface ManagedFixture {
 }
 
 function managedFixture(t: TestContext): ManagedFixture {
-  const root = testLifecycle(t).tempDir('m62b-managed-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-managed-')
   const home = join(root, 'dsh-home')
   const profile = join(root, 'profiles', 'pi-tui')
   const packageRoot = join(root, 'package')
@@ -459,9 +459,11 @@ function freshUnitInputs(fx: ManagedFixture, overrides: { hostEntryPath?: string
   })
 }
 
-test('install accepts a reachable manager that omits the still-empty target directory from UnitPath', LINUX_MANAGER_ONLY, async t => {
+test('install accepts a reachable manager that omits the still-empty target directory from UnitPath', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const root = testLifecycle(t).tempDir('m62b-install-empty-unitpath-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-empty-unitpath-')
   const unitDir = join(root, '.config', 'systemd', 'user')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   // systemd omits still-empty directories from `show -p UnitPath --value`, so an
@@ -475,9 +477,11 @@ test('install accepts a reachable manager that omits the still-empty target dire
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('install refuses an unusable user manager instead of writing or falling back', LINUX_MANAGER_ONLY, async t => {
+test('install refuses an unusable user manager instead of writing or falling back', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-nomanager-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-nomanager-')
   const systemctl = fakeManager({
     finalPath: join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId)),
     unitPathResult: exited(1, '', 'Failed to connect to bus: No such file or directory'),
@@ -489,9 +493,11 @@ test('install refuses an unusable user manager instead of writing or falling bac
   assert.deepEqual(readdirSync(unitDir), [])
 })
 
-test('install queries the real manager BEFORE creating a missing user unit directory', LINUX_MANAGER_ONLY, async t => {
+test('install queries the real manager BEFORE creating a missing user unit directory', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const root = testLifecycle(t).tempDir('m62b-install-order-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-order-')
   const unitDir = join(root, 'nested', 'user')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const base = fakeManager({ finalPath: join(unitDir, unitName), unitPath: unitDir })
@@ -524,9 +530,11 @@ test('install queries the real manager BEFORE creating a missing user unit direc
   assert.equal(existsSync(unitDir), true)
 })
 
-test('install creates one unit with the stable Profile entry, reloads once and never starts or enables it', LINUX_MANAGER_ONLY, async t => {
+test('install creates one unit with the stable Profile entry, reloads once and never starts or enables it', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-fresh-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-fresh-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   const systemctl = fakeManager({ finalPath, unitPath: unitDir })
@@ -553,7 +561,7 @@ test('install creates one unit with the stable Profile entry, reloads once and n
 test('the stable Profile entry must resolve to the current installed package entry', t => {
   const fx = managedFixture(t)
   assert.equal(resolveStableProfileHostEntry(fx.scope, fx.entry), fx.stableEntry)
-  const otherRoot = join(testLifecycle(t).tempDir('m62b-other-package-'), 'package')
+  const otherRoot = join(testLifecycle({ after: t.onTestFinished }).tempDir('m62b-other-package-'), 'package')
   mkdirSync(join(otherRoot, 'dist'), { recursive: true })
   writeFileSync(join(otherRoot, 'package.json'), `${JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.7' })}\n`)
   writeFileSync(join(otherRoot, 'dist', 'local-host.mjs'), 'process.exit(0)\n')
@@ -567,9 +575,11 @@ test('the stable Profile entry must resolve to the current installed package ent
   )
 })
 
-test('install reloads a freshly created unit even when the manager still reports a cached loaded definition', LINUX_MANAGER_ONLY, async t => {
+test('install reloads a freshly created unit even when the manager still reports a cached loaded definition', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-stale-cache-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-stale-cache-')
   const finalPath = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
   // systemd may still cache a previously removed unit at the SAME FragmentPath.
   // The file does not exist yet, but `show` already reports it loaded.
@@ -580,9 +590,11 @@ test('install reloads a freshly created unit even when the manager still reports
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('repeat install is fully idempotent once the manager has loaded the unit', LINUX_MANAGER_ONLY, async t => {
+test('repeat install is fully idempotent once the manager has loaded the unit', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-repeat-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-repeat-')
   const finalPath = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
   const systemctl = fakeManager({ finalPath, unitPath: unitDir })
   let freshCalls = 0
@@ -600,9 +612,11 @@ test('repeat install is fully idempotent once the manager has loaded the unit', 
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('a freshly created unit reloads before verifying a cached different FragmentPath', LINUX_MANAGER_ONLY, async t => {
+test('a freshly created unit reloads before verifying a cached different FragmentPath', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-old-fragment-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-old-fragment-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   let reloaded = false
@@ -630,9 +644,11 @@ test('a freshly created unit reloads before verifying a cached different Fragmen
   assert.equal(calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('install refuses to shadow a manager-loaded foreign unit of the same name before any write', LINUX_MANAGER_ONLY, async t => {
+test('install refuses to shadow a manager-loaded foreign unit of the same name before any write', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-shadow-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-shadow-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const foreignSource = join(unitDir, 'foreign-source.service')
   writeFileSync(foreignSource, '[Unit]\nDescription=foreign loaded service\n', { mode: 0o644 })
@@ -661,9 +677,11 @@ test('install refuses to shadow a manager-loaded foreign unit of the same name b
   assert.equal(readFileSync(foreignSource, 'utf8').startsWith('[Unit]'), true, 'the foreign loaded definition must be untouched')
 })
 
-test('a running foreign unit whose source file is gone is not shadowed', LINUX_MANAGER_ONLY, async t => {
+test('a running foreign unit whose source file is gone is not shadowed', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-active-gone-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-active-gone-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   let reloads = 0
@@ -690,9 +708,11 @@ test('a running foreign unit whose source file is gone is not shadowed', LINUX_M
   assert.equal(existsSync(finalPath), false, 'a running foreign unit must not be shadowed')
 })
 
-test('a not-found unit still reported active is not treated as unused', LINUX_MANAGER_ONLY, async t => {
+test('a not-found unit still reported active is not treated as unused', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-notfound-active-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-notfound-active-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   let reloads = 0
@@ -719,9 +739,11 @@ test('a not-found unit still reported active is not treated as unused', LINUX_MA
   assert.equal(existsSync(finalPath), false, 'an active not-found name must not be shadowed')
 })
 
-test('install still recovers when the manager only caches a removed same-name unit', LINUX_MANAGER_ONLY, async t => {
+test('install still recovers when the manager only caches a removed same-name unit', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-stale-only-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-stale-only-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   // The cached FragmentPath no longer exists: only a stale cache, safe to
@@ -749,9 +771,11 @@ test('install still recovers when the manager only caches a removed same-name un
   assert.equal(existsSync(finalPath), true)
 })
 
-test('a failed reload of a fresh unit is rolled back so a retry reloads again', LINUX_MANAGER_ONLY, async t => {
+test('a failed reload of a fresh unit is rolled back so a retry reloads again', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-retry-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-retry-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   const failing = fakeManager({ finalPath, unitPath: unitDir, reloadResult: exited(1, '', 'reload failed') })
@@ -769,9 +793,11 @@ test('a failed reload of a fresh unit is rolled back so a retry reloads again', 
   assert.equal(stale.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('install preserves an existing same-identity customized unit and never rewrites it', LINUX_MANAGER_ONLY, async t => {
+test('install preserves an existing same-identity customized unit and never rewrites it', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-existing-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-existing-')
   const path = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
   const customized = renderUnitContent({
     dshHome: fx.scope.dshHome,
@@ -795,9 +821,11 @@ test('install preserves an existing same-identity customized unit and never rewr
   assert.equal(readFileSync(path, 'utf8'), customized, 'user runtime directives must stay byte-for-byte intact')
 })
 
-test('install explicitly reloads an existing but not-loaded unit and verifies FragmentPath', LINUX_MANAGER_ONLY, async t => {
+test('install explicitly reloads an existing but not-loaded unit and verifies FragmentPath', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-notloaded-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-notloaded-')
   const unit = writeUnit(fx, unitDir)
   const systemctl = fakeManager({ finalPath: unit.path, unitPath: unitDir, loaded: false })
   const result = await installProfileHostUnit(
@@ -810,9 +838,11 @@ test('install explicitly reloads an existing but not-loaded unit and verifies Fr
   assert.equal(systemctl.calls.filter(args => args.includes('daemon-reload')).length, 1)
 })
 
-test('install refuses a foreign unit and a wrong DSH anchor without writing', LINUX_MANAGER_ONLY, async t => {
+test('install refuses a foreign unit and a wrong DSH anchor without writing', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const foreignDir = testLifecycle(t).tempDir('m62b-install-foreign-')
+  const foreignDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-foreign-')
   const foreign = writeUnit(fx, foreignDir, renderUnitContent({
     dshHome: fx.scope.dshHome, profileRealpath: fx.scope.profileRealpath, profile: 'pi-tui', scopeId: fx.scope.scopeId,
     nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
@@ -826,7 +856,7 @@ test('install refuses a foreign unit and a wrong DSH anchor without writing', LI
   )
   assert.equal(readFileSync(foreign.path, 'utf8'), foreign.content)
 
-  const wrongDir = testLifecycle(t).tempDir('m62b-install-wronganchor-')
+  const wrongDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-wronganchor-')
   const wrongAnchor = join(dirname(fx.anchor), 'wrong.json')
   writeFileSync(wrongAnchor, `${JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.1-rc.4' })}\n`, { mode: 0o644 })
   await assert.rejects(
@@ -839,9 +869,11 @@ test('install refuses a foreign unit and a wrong DSH anchor without writing', LI
   assert.deepEqual(readdirSync(wrongDir), [])
 })
 
-test('a reachable manager that never loads the fresh unit rolls the file back and leaves the basic daemon free', LINUX_MANAGER_ONLY, async t => {
+test('a reachable manager that never loads the fresh unit rolls the file back and leaves the basic daemon free', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-neverloaded-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-neverloaded-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   // Reload succeeds but the manager's real search path does not include the
@@ -864,9 +896,11 @@ test('a reachable manager that never loads the fresh unit rolls the file back an
   assert.deepEqual(startCalls, [], 'the recovered basic start must not query the manager at all')
 })
 
-test('a post-reload FragmentPath mismatch rolls the fresh file back after a real reload', LINUX_MANAGER_ONLY, async t => {
+test('a post-reload FragmentPath mismatch rolls the fresh file back after a real reload', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-wrong-fragment-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-wrong-fragment-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   const elsewhere = join(unitDir, 'elsewhere.service')
@@ -898,9 +932,11 @@ test('a post-reload FragmentPath mismatch rolls the fresh file back after a real
   assert.equal(readFileSync(elsewhere, 'utf8'), '[Unit]\n', 'the manager-loaded definition is never modified')
 })
 
-test('an unresolvable loaded source other than a missing file stays refused', LINUX_MANAGER_ONLY, async t => {
+test('an unresolvable loaded source other than a missing file stays refused', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-eloop-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-eloop-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   const looping = join(unitDir, 'loop.service')
@@ -936,9 +972,11 @@ test('an unresolvable loaded source other than a missing file stays refused', LI
   assert.equal(existsSync(finalPath), false, 'no unit file may be written')
 })
 
-test('a post-reload query failure rolls the fresh file back instead of leaving it', LINUX_MANAGER_ONLY, async t => {
+test('a post-reload query failure rolls the fresh file back instead of leaving it', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-queryfail-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-queryfail-')
   const unitName = buildUnitName('pi-tui', fx.scope.scopeId)
   const finalPath = join(unitDir, unitName)
   let reloaded = false
@@ -959,9 +997,11 @@ test('a post-reload query failure rolls the fresh file back instead of leaving i
   assert.equal(existsSync(finalPath), false, 'an unverifiable fresh unit must be rolled back')
 })
 
-test('install reports a failed daemon-reload instead of claiming the unit is loaded', LINUX_MANAGER_ONLY, async t => {
+test('install reports a failed daemon-reload instead of claiming the unit is loaded', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-install-reloadfail-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-reloadfail-')
   const finalPath = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
   const systemctl = fakeManager({ finalPath, unitPath: unitDir, reloadResult: exited(1, '', 'reload failed') })
   await assert.rejects(
@@ -971,9 +1011,11 @@ test('install reports a failed daemon-reload instead of claiming the unit is loa
   assert.equal(existsSync(finalPath), false, 'the failed fresh install must remove its unverified unit file')
 })
 
-test('a public start with no installed unit spawns detached without any systemctl call', LINUX_MANAGER_ONLY, async t => {
+test('a public start with no installed unit spawns detached without any systemctl call', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const emptyUnitDir = testLifecycle(t).tempDir('m62b-no-unit-')
+  const emptyUnitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-no-unit-')
   const systemctl = fakeManager({ finalPath: join(emptyUnitDir, 'unused.service'), unitPath: emptyUnitDir, unitPathResult: exited(1, '', 'no manager') })
   const observation = await startPublicHostCandidate(hostOptions(fx), { unitDir: () => emptyUnitDir, systemctl: systemctl.run })
   assert.equal(observation(), undefined)
@@ -986,9 +1028,11 @@ test('a public start with no installed unit spawns detached without any systemct
   assert.deepEqual(readdirSync(emptyUnitDir), [], 'a public start must never create a unit')
 })
 
-test('a public start with an installed unit starts it once through systemd and never rewrites it', LINUX_MANAGER_ONLY, async t => {
+test('a public start with an installed unit starts it once through systemd and never rewrites it', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-start-unit-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-start-unit-')
   const unit = writeUnit(fx, unitDir)
   const systemctl = fakeManager({ finalPath: unit.path, unitPath: unitDir, loaded: true })
   const observation = await startPublicHostCandidate(hostOptions(fx), { unitDir: () => unitDir, systemctl: systemctl.run })
@@ -999,9 +1043,11 @@ test('a public start with an installed unit starts it once through systemd and n
   assert.equal(flattened.some(call => call.includes('daemon-reload')), false, 'a loaded unit is not reloaded by start')
 })
 
-test('a public start with a different FragmentPath refuses to start and never falls back', LINUX_MANAGER_ONLY, async t => {
+test('a public start with a different FragmentPath refuses to start and never falls back', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-start-fragment-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-start-fragment-')
   const unit = writeUnit(fx, unitDir)
   const systemctl = fakeManager({ finalPath: unit.path, unitPath: unitDir, loaded: true, fragmentPath: fx.anchor })
   await assert.rejects(
@@ -1011,9 +1057,11 @@ test('a public start with a different FragmentPath refuses to start and never fa
   assert.equal(systemctl.calls.some(args => args.includes('start')), false, 'a conflicting unit is never started')
 })
 
-test('a public start with a broken manager or an unloaded unit never falls back to a process', LINUX_MANAGER_ONLY, async t => {
+test('a public start with a broken manager or an unloaded unit never falls back to a process', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const brokenDir = testLifecycle(t).tempDir('m62b-start-broken-')
+  const brokenDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-start-broken-')
   const brokenUnit = writeUnit(fx, brokenDir)
   const broken = fakeManager({ finalPath: brokenUnit.path, unitPath: brokenDir, loaded: true })
   const brokenRun = async (args: readonly string[]): Promise<SystemctlResult> => {
@@ -1026,7 +1074,7 @@ test('a public start with a broken manager or an unloaded unit never falls back 
   )
   assert.equal(existsSync(fx.markerPath), false, 'a manager failure must never spawn a detached Host')
 
-  const unloadedDir = testLifecycle(t).tempDir('m62b-start-unloaded-')
+  const unloadedDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-start-unloaded-')
   const unloadedUnit = writeUnit(fx, unloadedDir)
   const unloaded = fakeManager({ finalPath: unloadedUnit.path, unitPath: unloadedDir, loaded: false })
   await assert.rejects(
@@ -1036,9 +1084,11 @@ test('a public start with a broken manager or an unloaded unit never falls back 
   assert.equal(existsSync(fx.markerPath), false)
 })
 
-test('a public start accepts arbitrary retired metadata on an owned unit and never rewrites it', LINUX_MANAGER_ONLY, async t => {
+test('a public start accepts arbitrary retired metadata on an owned unit and never rewrites it', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-start-old-format-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-start-old-format-')
   const unit = writeUnit(fx, unitDir, `${renderUnitContent({
     dshHome: fx.scope.dshHome, profileRealpath: fx.scope.profileRealpath, profile: 'pi-tui', scopeId: fx.scope.scopeId,
     nodePath: process.execPath, hostEntryPath: fx.entry, dshAnchor: fx.anchor,
@@ -1052,7 +1102,7 @@ test('a public start accepts arbitrary retired metadata on an owned unit and nev
 })
 
 test('a detached Host entry under an external dist symlink locates its package root', async t => {
-  const root = testLifecycle(t).tempDir('m62b-host-symlink-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-host-symlink-')
   const home = join(root, 'dsh-home')
   const profileDir = join(root, 'profiles', 'pi-tui')
   const packageRoot = join(root, 'package')
@@ -1106,7 +1156,9 @@ test('a detached Host entry under an external dist symlink locates its package r
   assert.equal(realpathSync(proof.root), realpathSync(packageRoot), 'the Host must locate THIS package root')
 })
 
-test('macOS public-managed start uses the detached fallback without a user manager', { skip: process.platform !== 'darwin' ? 'the real Darwin detached fallback requires macOS' : false }, async t => {
+test('macOS public-managed start uses the detached fallback without a user manager', async t => {
+  const reason = process.platform !== 'darwin' ? 'the real Darwin detached fallback requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = managedFixture(t)
   const forbidden = (): never => { throw new Error('macOS must not consult a systemd unit directory or systemctl') }
   const observation = await startManagedHostCandidate(
@@ -1131,7 +1183,7 @@ interface ControlUnitFixture extends ManagedFixture {
 
 function controlledUnitFixture(t: TestContext): ControlUnitFixture {
   const fx = managedFixture(t)
-  const unitDir = testLifecycle(t).tempDir('m62b-control-unit-')
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-control-unit-')
   const content = renderUnitContent({
     dshHome: fx.scope.dshHome,
     profileRealpath: fx.scope.profileRealpath,
@@ -1161,7 +1213,7 @@ function managerState(path: string, activeState: string, mainPid: number) {
 
 test('inspectOwnedProfileUnit reports none for an empty unit directory without creating anything', t => {
   const fx = controlledUnitFixture(t)
-  const emptyDir = testLifecycle(t).tempDir('m62b-empty-units-')
+  const emptyDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-empty-units-')
   const result = inspectOwnedProfileUnit(fx.scope, 'pi-tui', emptyDir)
   assert.deepEqual(result, { kind: 'none' })
   assert.equal(existsSync(emptyDir), true)
@@ -1324,7 +1376,9 @@ test('a stop that never leaves the active state is HOST_STOP_TIMEOUT, never succ
   await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, fake.run, 50, () => async () => {}), error => isCode(error, 'HOST_STOP_TIMEOUT'))
 })
 
-test('a public start with requiredNativeTarget refuses a removed or replaced unit without detached fallback', LINUX_MANAGER_ONLY, async t => {
+test('a public start with requiredNativeTarget refuses a removed or replaced unit without detached fallback', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
   const fx = controlledUnitFixture(t)
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (unit.kind !== 'owned') return assert.fail('expected owned unit')

@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { describe, test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   bindDarwinKernelSeat,
@@ -100,7 +100,7 @@ interface Fixture {
 }
 
 function fixture(t: TestContext): Fixture {
-  const root = testLifecycle(t).tempDir('m62c-control-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62c-control-')
   const home = join(root, 'dsh-home')
   const profileDir = join(root, 'profiles', 'pi-tui')
   const packageRoot = join(root, 'package')
@@ -789,7 +789,9 @@ test('status treats a unit file the manager has not loaded as an installed but u
   assert.equal(existsSync(unit.path), true)
 })
 
-test('status reports an authenticated Host under a deactivating unit as uncertain while warm start still reuses it', { skip: process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false }, async t => {
+test('status reports an authenticated Host under a deactivating unit as uncertain while warm start still reuses it', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -835,7 +837,9 @@ test('status reports an activating unit with no registry as starting, never stop
   assert.match(result.stdout, /^manager=unmanaged$/mu)
 })
 
-test('restart stops and replaces an activating unit that has not published a Host', { skip: process.platform !== 'linux' }, async t => {
+test('restart stops and replaces an activating unit that has not published a Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const newRecord = recordOf(fx.scope, { instanceId: '44444444-4444-4444-8444-444444444444', hostPid: 6464 })
@@ -867,7 +871,9 @@ test('restart stops and replaces an activating unit that has not published a Hos
   assert.match(result.stdout, /^instance=44444444$/mu)
 })
 
-test('restart never starts after an activating unit stop fails', { skip: process.platform !== 'linux' }, async t => {
+test('restart never starts after an activating unit stop fails', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'activating', mainPid: 0, stopResult: exited(1) })
@@ -892,7 +898,9 @@ test('status reports an unconfirmed transitional unit state as unknown and nonze
   assert.match(result.stdout, /^manager=unmanaged$/mu)
 })
 
-test('an activating unit that supervises the authenticated Host is verified systemd supervision', { skip: process.platform !== 'linux' }, async t => {
+test('an activating unit that supervises the authenticated Host is verified systemd supervision', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -910,7 +918,9 @@ test('an activating unit that supervises the authenticated Host is verified syst
   assert.match(result.stdout, /^manager=systemd$/mu)
 })
 
-test('an activating unit without a matching MainPID cannot claim the authenticated Host', { skip: process.platform !== 'linux' }, async t => {
+test('an activating unit without a matching MainPID cannot claim the authenticated Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -930,7 +940,9 @@ test('an activating unit without a matching MainPID cannot claim the authenticat
   }
 })
 
-test('a reloading unit or an unrecognized ActiveState stays uncertain beside a live Host', { skip: process.platform !== 'linux' }, async t => {
+test('a reloading unit or an unrecognized ActiveState stays uncertain beside a live Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -948,7 +960,9 @@ test('a reloading unit or an unrecognized ActiveState stays uncertain beside a l
   }
 })
 
-test('a unit file the manager has not loaded cannot claim a healthy live Host', { skip: process.platform !== 'linux' }, async t => {
+test('a unit file the manager has not loaded cannot claim a healthy live Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -977,8 +991,10 @@ test('a unit file the manager has not loaded cannot claim a healthy live Host', 
   assert.equal(existsSync(unit.path), true, 'the unowned-by-manager file must stay untouched')
 })
 
-test('explicit stop, restart and uninstall manage a deactivating or reloading unit with delayed kernel terminal', { skip: process.platform !== 'linux' }, async t => {
-  await t.test('reloading stop', async t => {
+describe('explicit stop, restart and uninstall manage a deactivating or reloading unit with delayed kernel terminal', () => {
+  test('reloading stop', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const systemctl = unitSystemctl(unit.path, { activeState: 'reloading', mainPid: 4242 })
@@ -998,7 +1014,9 @@ test('explicit stop, restart and uninstall manage a deactivating or reloading un
     assert.equal(systemctl.calls.some(args => args.includes('stop')), true)
   })
 
-  await t.test('deactivating restart waits for delayed kernel terminal after manager settles before ensureHost', async t => {
+  test('deactivating restart waits for delayed kernel terminal after manager settles before ensureHost', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const newRecord = recordOf(fx.scope, { instanceId: '66666666-6666-4666-8666-666666666666', hostPid: 6666 })
@@ -1048,7 +1066,9 @@ test('explicit stop, restart and uninstall manage a deactivating or reloading un
     assert.match(result.stdout, /^manager=systemd$/mu)
   })
 
-  await t.test('reloading uninstall awaits kernel terminal before removing unit', async t => {
+  test('reloading uninstall awaits kernel terminal before removing unit', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const systemctl = unitSystemctl(unit.path, { activeState: 'reloading', mainPid: 4242 })
@@ -1081,8 +1101,10 @@ test('explicit stop, restart and uninstall manage a deactivating or reloading un
   })
 })
 
-test('linux no-record native capture refuses changed PID/birth, allows stop before uncertain unknown-birth refusal, and accepts delayed same-birth zombie terminal', { skip: process.platform !== 'linux' }, async t => {
-  await t.test('refuses changed final MainPID with zero systemctl stop', async t => {
+describe('linux no-record native capture refuses changed PID/birth, allows stop before uncertain unknown-birth refusal, and accepts delayed same-birth zombie terminal', () => {
+  test('refuses changed final MainPID with zero systemctl stop', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const base = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -1103,7 +1125,9 @@ test('linux no-record native capture refuses changed PID/birth, allows stop befo
     assert.equal(base.calls.some(args => args.includes('stop')), false)
   })
 
-  await t.test('refuses changed kernel startTicks on same numeric MainPID with zero systemctl stop', async t => {
+  test('refuses changed kernel startTicks on same numeric MainPID with zero systemctl stop', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -1119,7 +1143,9 @@ test('linux no-record native capture refuses changed PID/birth, allows stop befo
     assert.equal(systemctl.calls.some(args => args.includes('stop')), false)
   })
 
-  await t.test('issues verified native stop once then refuses restart as uncertain when both-unknown birth leaves process unproven', async t => {
+  test('issues verified native stop once then refuses restart as uncertain when both-unknown birth leaves process unproven', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -1137,7 +1163,9 @@ test('linux no-record native capture refuses changed PID/birth, allows stop befo
     assert.equal(ensures, 0)
   })
 
-  await t.test('captures final MainPID from activating PID=0 and accepts delayed same-birth Linux zombie as terminal before start', async t => {
+  test('captures final MainPID from activating PID=0 and accepts delayed same-birth Linux zombie as terminal before start', async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const newRecord = recordOf(fx.scope, { instanceId: '77777777-7777-4777-8777-777777777777', hostPid: 7777 })
@@ -1193,7 +1221,9 @@ test('linux no-record native capture refuses changed PID/birth, allows stop befo
   })
 })
 
-test('a rejected systemctl stop is not reported as a committed action', { skip: process.platform !== 'linux' }, async t => {
+test('a rejected systemctl stop is not reported as a committed action', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242, stopResult: exited(1, '', 'rejected') })
@@ -1207,7 +1237,9 @@ test('a rejected systemctl stop is not reported as a committed action', { skip: 
   assert.equal(existsSync(unit.path), true)
 })
 
-test('an active unit that accepts stop but misses its deadline reports committed-but-unconfirmed', { skip: process.platform !== 'linux' }, async t => {
+test('an active unit that accepts stop but misses its deadline reports committed-but-unconfirmed', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const activeState = 'active'
@@ -1235,7 +1267,9 @@ test('an active unit that accepts stop but misses its deadline reports committed
   assert.equal(stopCalls, 1, 'systemd accepted the stop request before the confirmation timeout')
 })
 
-test('post-stop manager query failure retains ownership refusal and recovery guidance', { skip: process.platform !== 'linux' }, async t => {
+test('post-stop manager query failure retains ownership refusal and recovery guidance', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const fake = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -1257,9 +1291,11 @@ test('post-stop manager query failure retains ownership refusal and recovery gui
   assert.equal(existsSync(unit.path), true)
 })
 
-test('completed start and restart requests report an unconfirmed expected result without retrying', { skip: process.platform !== 'linux' }, async t => {
+describe('completed start and restart requests report an unconfirmed expected result without retrying', () => {
   for (const verb of ['start', 'restart'] as const) {
-    await t.test(verb, async t => {
+    test(verb, async t => {
+      const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+      if (reason) t.skip(reason)
       const fx = fixture(t)
       const old = recordOf(fx.scope)
       let oldAlive = verb === 'restart'
@@ -1287,7 +1323,9 @@ test('completed start and restart requests report an unconfirmed expected result
   }
 })
 
-test('an inactive owned unit with no Host is stopped without scanning a damaged install', { skip: process.platform !== 'linux' }, async t => {
+test('an inactive owned unit with no Host is stopped without scanning a damaged install', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   writeFileSync(unit.path, withRetiredUnitMetadata(unit.content), { mode: 0o600 })
@@ -1324,7 +1362,9 @@ test('a live Host that fails the authenticated handshake is unresponsive with un
   assert.doesNotMatch(result.stdout, /^host=stopped$/mu)
 })
 
-test('stop acts on a verified unit without Host authentication, metadata reads, or a PID signal', { skip: process.platform !== 'linux' }, async t => {
+test('stop acts on a verified unit without Host authentication, metadata reads, or a PID signal', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -1357,7 +1397,9 @@ test('stop acts on a verified unit without Host authentication, metadata reads, 
   assert.equal(existsSync(unit.path), true, 'stop must not remove the unit file')
 })
 
-test('stop refuses a mismatched unit MainPID even when the conflicting live record publishes during initial manager query', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses a mismatched unit MainPID even when the conflicting live record publishes during initial manager query', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -1384,7 +1426,9 @@ test('stop refuses a mismatched unit MainPID even when the conflicting live reco
   assert.equal(signals, 0, 'a mismatched target is never PID-signalled')
 })
 
-test('stop acts on a verified unit when the live Host protocol is incompatible', { skip: process.platform !== 'linux' }, async t => {
+test('stop acts on a verified unit when the live Host protocol is incompatible', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
@@ -1410,7 +1454,9 @@ test('stop acts on a verified unit when the live Host protocol is incompatible',
   assert.equal(signals, 0, 'incompatible supervision is never a PID signal')
 })
 
-test('stop refuses an incompatible Host whose unit MainPID differs', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses an incompatible Host whose unit MainPID differs', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
@@ -1425,7 +1471,9 @@ test('stop refuses an incompatible Host whose unit MainPID differs', { skip: pro
   assert.equal(systemctl.calls.some(args => args.includes('stop')), false)
 })
 
-test('restart replaces a verified incompatible Host after stopping its unit', { skip: process.platform !== 'linux' }, async t => {
+test('restart replaces a verified incompatible Host after stopping its unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const oldRecord = recordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
@@ -1460,7 +1508,9 @@ test('restart replaces a verified incompatible Host after stopping its unit', { 
   assert.match(result.stdout, /^instance=55555555$/mu)
 })
 
-test('uninstall removes a verified incompatible Host unit', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall removes a verified incompatible Host unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
@@ -1669,7 +1719,9 @@ test('win32 plain install refuses before scope or manager IO and points to --aut
 
 // ── darwin (macOS): process-only management ─────────────────────────────────
 
-test('darwin status with no Host reports the fixed no-unit facts without touching the filesystem', { skip: DARWIN_SKIP }, async t => {
+test('darwin status with no Host reports the fixed no-unit facts without touching the filesystem', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const systemctlCalls: string[][] = []
   const result = await runDaemonControl({ verb: 'status' }, fx.profile, darwinDepsOf(fx, {
@@ -1688,7 +1740,9 @@ test('darwin status with no Host reports the fixed no-unit facts without touchin
   assert.equal(existsSync(join(fx.accountHome, '.dsh-pi-tui')), false, 'status must never create the Darwin seat chain')
 })
 
-test('darwin status never inspects an installed systemd unit file', { skip: DARWIN_SKIP }, async t => {
+test('darwin status never inspects an installed systemd unit file', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedUnit(fx)
   const systemctlCalls: string[][] = []
@@ -1703,7 +1757,9 @@ test('darwin status never inspects an installed systemd unit file', { skip: DARW
   assert.deepEqual(systemctlCalls, [], 'a Linux unit file is not a macOS unit fact')
 })
 
-test('darwin status reports an authenticated Host as process-supervised with no unit facts', { skip: DARWIN_SKIP }, async t => {
+test('darwin status reports an authenticated Host as process-supervised with no unit facts', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   const result = await runDaemonControl({ verb: 'status' }, fx.profile, darwinDepsOf(fx, {
@@ -1722,7 +1778,9 @@ test('darwin status reports an authenticated Host as process-supervised with no 
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
-test('darwin logs reads actual fixed files and keeps content when another fixed source fails', { skip: DARWIN_SKIP }, async t => {
+test('darwin logs reads actual fixed files and keeps content when another fixed source fails', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const fixed = launchdLogPaths(fx.scope.dir)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
@@ -1747,7 +1805,9 @@ test('darwin logs reads actual fixed files and keeps content when another fixed 
   assert.match(result.stderr, /launchd stderr unavailable/u)
 })
 
-test('darwin install writes one owned LaunchAgent without observing or controlling a Host', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install writes one owned LaunchAgent without observing or controlling a Host', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchd(fx, { loaded: false })
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, darwinDepsOf(fx, {
@@ -1768,7 +1828,9 @@ test('darwin install writes one owned LaunchAgent without observing or controlli
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'macOS must not write a systemd unit')
 })
 
-test('darwin install --autostart prepares the private scope and both default log sinks before the plist', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install --autostart prepares the private scope and both default log sinks before the plist', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchd(fx, { loaded: false })
   const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, darwinDepsOf(fx, {
@@ -1798,7 +1860,9 @@ test('darwin install --autostart prepares the private scope and both default log
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'macOS must not write a systemd unit')
 })
 
-test('darwin install --autostart refuses an unprepared log sink and publishes no plist', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install --autostart refuses an unprepared log sink and publishes no plist', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   // A directory where the fixed private sink must be a regular 0600 file.
@@ -1837,7 +1901,9 @@ test('daemon install --autostart is refused on Linux before any scope or manager
   assert.equal(existsSync(launchdLogPaths(fx.scope.dir).stdout), false)
 })
 
-test('darwin install is idempotent and refuses a same-label job from another source', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install is idempotent and refuses a same-label job from another source', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchd(fx, { loaded: false })
   const deps = darwinDepsOf(fx, {
@@ -1882,7 +1948,9 @@ test('darwin install is idempotent and refuses a same-label job from another sou
   assert.equal(existsSync(launchdPlistPathOf(foreignFx)), false, 'no plist is written while a foreign job owns the label')
 })
 
-test('darwin status claims launchd only when the real job PID is the authenticated Host', { skip: DARWIN_SKIP }, async t => {
+test('darwin status claims launchd only when the real job PID is the authenticated Host', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const record = darwinRecordOf(fx.scope)
@@ -1902,7 +1970,9 @@ test('darwin status claims launchd only when the real job PID is the authenticat
   assert.match(result.stdout, /^pid=4242$/mu)
 })
 
-test('darwin status refuses a launchd PID that is not the authenticated Host without claiming launchd', { skip: DARWIN_SKIP }, async t => {
+test('darwin status refuses a launchd PID that is not the authenticated Host without claiming launchd', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const record = darwinRecordOf(fx.scope)
@@ -1919,7 +1989,9 @@ test('darwin status refuses a launchd PID that is not the authenticated Host wit
   assert.doesNotMatch(result.stdout, /^manager=(?:launchd|process)$/mu)
 })
 
-test('darwin status reports a loaded not-running job as stopped and never as launchd supervision', { skip: DARWIN_SKIP }, async t => {
+test('darwin status reports a loaded not-running job as stopped and never as launchd supervision', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running' })
@@ -1932,7 +2004,9 @@ test('darwin status reports a loaded not-running job as stopped and never as lau
   assert.match(result.stdout, new RegExp(`^unit=${buildLaunchdLabel(fx.scope.scopeId)}$`, 'mu'))
 })
 
-test('darwin status fails closed when the loaded job does not match the installed plist', { skip: DARWIN_SKIP }, async t => {
+test('darwin status fails closed when the loaded job does not match the installed plist', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const record = darwinRecordOf(fx.scope)
@@ -1953,7 +2027,9 @@ test('darwin status fails closed when the loaded job does not match the installe
   assert.match(result.stdout, /^host=ready$/mu)
 })
 
-test('darwin warm start reuses an authenticated Host beside a foreign definition with zero manager calls', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin warm start reuses an authenticated Host beside a foreign definition with zero manager calls', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const owned = writeOwnedLaunchd(fx)
   writeFileSync(owned.path, owned.content.replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'), { mode: 0o600 })
@@ -1975,7 +2051,9 @@ test('darwin warm start reuses an authenticated Host beside a foreign definition
   assert.match(readFileSync(owned.path, 'utf8'), /<string>someone-else<\/string>/u, 'the foreign definition is untouched')
 })
 
-test('darwin stop boots out only the verified job and proves the old kernel identity gone', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin stop boots out only the verified job and proves the old kernel identity gone', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const record = darwinRecordOf(fx.scope)
@@ -2013,7 +2091,9 @@ test('darwin stop boots out only the verified job and proves the old kernel iden
   assert.ok(kernelReads >= 1, 'the recorded kernel identity must be observed after bootout')
 })
 
-test('darwin stop boots out a loaded job with no live Host and never signals', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin stop boots out a loaded job with no live Host and never signals', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running' })
@@ -2030,7 +2110,9 @@ test('darwin stop boots out a loaded job with no live Host and never signals', {
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
 })
 
-test('darwin stop refuses a launchd PID when a conflicting live record publishes during initial launchctl print with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin stop refuses a launchd PID when a conflicting live record publishes during initial launchctl print with zero bootout', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const record = darwinRecordOf(fx.scope)
@@ -2053,8 +2135,10 @@ test('darwin stop refuses a launchd PID when a conflicting live record publishes
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'a mismatched job is never booted out')
 })
 
-test('darwin stop and restart manage a running LaunchAgent with no Host registry using captured kernel terminal', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  await t.test('stop', async t => {
+describe('darwin stop and restart manage a running LaunchAgent with no Host registry using captured kernel terminal', () => {
+  test('stop', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     let alive = true
@@ -2072,7 +2156,9 @@ test('darwin stop and restart manage a running LaunchAgent with no Host registry
     assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
   })
 
-  await t.test('restart waits for old kernel terminal before ensureHost and preserves LaunchAgent route', async t => {
+  test('restart waits for old kernel terminal before ensureHost and preserves LaunchAgent route', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const oldPid = 4242
@@ -2121,8 +2207,10 @@ test('darwin stop and restart manage a running LaunchAgent with no Host registry
   })
 })
 
-test('darwin stop, restart and uninstall cancel a PID-less spawn-scheduled LaunchAgent without a Host registry', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  await t.test('stop', async t => {
+describe('darwin stop, restart and uninstall cancel a PID-less spawn-scheduled LaunchAgent without a Host registry', () => {
+  test('stop', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'spawn scheduled', pid: undefined })
@@ -2136,7 +2224,9 @@ test('darwin stop, restart and uninstall cancel a PID-less spawn-scheduled Launc
     assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
   })
 
-  await t.test('restart', async t => {
+  test('restart', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const newRecord = darwinRecordOf(fx.scope, { instanceId: '77777777-7777-4777-8777-777777777777', hostPid: 7777 })
@@ -2167,7 +2257,9 @@ test('darwin stop, restart and uninstall cancel a PID-less spawn-scheduled Launc
     assert.match(result.stdout, /^instance=77777777$/mu)
   })
 
-  await t.test('uninstall removes plist without interrupted-session notice after cancelling PID-less scheduled job', async t => {
+  test('uninstall removes plist without interrupted-session notice after cancelling PID-less scheduled job', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'spawn scheduled', pid: undefined })
@@ -2189,8 +2281,10 @@ test('darwin stop, restart and uninstall cancel a PID-less spawn-scheduled Launc
   })
 })
 
-test('darwin stop refuses changed PID, changed kernel identity or unknown kernel on a no-record job with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  await t.test('changed numeric PID before bootout', async t => {
+describe('darwin stop refuses changed PID, changed kernel identity or unknown kernel on a no-record job with zero bootout', () => {
+  test('changed numeric PID before bootout', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
@@ -2210,7 +2304,9 @@ test('darwin stop refuses changed PID, changed kernel identity or unknown kernel
     assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false)
   })
 
-  await t.test('changed kernel identity on same numeric PID', async t => {
+  test('changed kernel identity on same numeric PID', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
@@ -2226,7 +2322,9 @@ test('darwin stop refuses changed PID, changed kernel identity or unknown kernel
     assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false)
   })
 
-  await t.test('unknown kernel identity at final capture', async t => {
+  test('unknown kernel identity at final capture', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
@@ -2245,8 +2343,10 @@ test('darwin stop refuses changed PID, changed kernel identity or unknown kernel
   })
 })
 
-test('darwin uninstall captures an idle-to-running job with no record, proves terminal before unlinking, and keeps plist on terminal timeout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  await t.test('captures final running PID, awaits terminal before unlink, zero auth dependency', async t => {
+describe('darwin uninstall captures an idle-to-running job with no record, proves terminal before unlinking, and keeps plist on terminal timeout', () => {
+  test('captures final running PID, awaits terminal before unlink, zero auth dependency', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
@@ -2291,7 +2391,9 @@ test('darwin uninstall captures an idle-to-running job with no record, proves te
     assert.match(result.stderr, /may interrupt a running Session/u)
   })
 
-  await t.test('keeps plist on terminal wait timeout after bootout', async t => {
+  test('keeps plist on terminal wait timeout after bootout', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
@@ -2311,7 +2413,9 @@ test('darwin uninstall captures an idle-to-running job with no record, proves te
   })
 })
 
-test('darwin uninstall refuses a job that starts with another PID after the snapshot with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall refuses a job that starts with another PID after the snapshot with zero bootout', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   writeOwnedLaunchd(fx)
@@ -2341,7 +2445,9 @@ test('darwin uninstall refuses a job that starts with another PID after the snap
   assert.equal(existsSync(launchdPlistPathOf(fx)), true, 'a refused uninstall keeps the owned plist')
 })
 
-test('darwin uninstall refuses a job that enters spawn scheduled without a PID after the snapshot with zero bootout', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall refuses a job that enters spawn scheduled without a PID after the snapshot with zero bootout', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   writeOwnedLaunchd(fx)
@@ -2373,7 +2479,9 @@ test('darwin uninstall refuses a job that enters spawn scheduled without a PID a
 
 // (Covered positively by 'darwin uninstall captures an idle-to-running job' and 'darwin stop and restart manage a running LaunchAgent with no Host registry' above.)
 
-test('darwin uninstall removes a loaded not-running job with no authenticated Host record', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall removes a loaded not-running job with no authenticated Host record', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const launchctl = fakeLaunchd(fx, { loaded: true, state: 'not running', pid: undefined })
@@ -2389,7 +2497,9 @@ test('darwin uninstall removes a loaded not-running job with no authenticated Ho
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), true)
 })
 
-test('darwin restart replaces an old-format owned job without rewriting its plist', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin restart replaces an old-format owned job without rewriting its plist', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const owned = writeOwnedLaunchd(fx)
   const oldContent = withRetiredPlistMetadata(owned.content)
@@ -2437,7 +2547,9 @@ test('darwin restart replaces an old-format owned job without rewriting its plis
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootstrap').length, 1)
 })
 
-test('darwin install reuses an old-format owned plist byte-for-byte without observing an unauthenticable Host or metadata', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install reuses an old-format owned plist byte-for-byte without observing an unauthenticable Host or metadata', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
@@ -2464,7 +2576,9 @@ test('darwin install reuses an old-format owned plist byte-for-byte without obse
     'install never starts or stops the job')
 })
 
-test('darwin install succeeds when an unrelated Host exits during native adapter work', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin install succeeds when an unrelated Host exits during native adapter work', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
@@ -2490,7 +2604,9 @@ test('darwin install succeeds when an unrelated Host exits during native adapter
   assert.equal(hostReads, 0, 'that exit is never observed and cannot fail the install')
 })
 
-test('darwin cold start reloads a loaded-but-idle old-format plist without rewriting it', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin cold start reloads a loaded-but-idle old-format plist without rewriting it', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const owned = writeOwnedLaunchd(fx)
   const oldContent = withRetiredPlistMetadata(owned.content)
@@ -2528,7 +2644,9 @@ test('darwin cold start reloads a loaded-but-idle old-format plist without rewri
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
-test('darwin restart accepts a new authenticated compatible Host from a custom LaunchAgent', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin restart accepts a new authenticated compatible Host from a custom LaunchAgent', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const oldRecord = darwinRecordOf(fx.scope)
@@ -2569,8 +2687,10 @@ test('darwin restart accepts a new authenticated compatible Host from a custom L
   assert.doesNotMatch(result.stderr, /running build differs|fingerprint unavailable/u)
 })
 
-test('darwin restart refuses when the post-Ready Host is not supervised by the LaunchAgent or when a successor blocks start', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
-  await t.test('post-Ready Host running unmanaged instead of LaunchAgent', async t => {
+describe('darwin restart refuses when the post-Ready Host is not supervised by the LaunchAgent or when a successor blocks start', () => {
+  test('post-Ready Host running unmanaged instead of LaunchAgent', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const oldRecord = darwinRecordOf(fx.scope)
@@ -2598,7 +2718,9 @@ test('darwin restart refuses when the post-Ready Host is not supervised by the L
     assert.match(result.stderr, /Host restart may already be committed/u)
   })
 
-  await t.test('live successor appears after native stop before ensureHost', async t => {
+  test('live successor appears after native stop before ensureHost', async t => {
+    const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     writeOwnedLaunchd(fx)
     const oldRecord = darwinRecordOf(fx.scope)
@@ -2624,7 +2746,9 @@ test('darwin restart refuses when the post-Ready Host is not supervised by the L
   })
 })
 
-test('darwin LaunchAgent installed with an old DSH anchor stays manageable across status, stop, restart and uninstall', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin LaunchAgent installed with an old DSH anchor stays manageable across status, stop, restart and uninstall', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   const oldAnchor = join(fx.profile.home, 'old-dsh', 'package.json')
@@ -2702,7 +2826,9 @@ test('darwin LaunchAgent installed with an old DSH anchor stays manageable acros
   assert.equal(existsSync(plistPath), false)
 })
 
-test('darwin restart refuses before stop when the old job identity is unmatched, leaving the plist untouched', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin restart refuses before stop when the old job identity is unmatched, leaving the plist untouched', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
@@ -2722,7 +2848,9 @@ test('darwin restart refuses before stop when the old job identity is unmatched,
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout' || args[0] === 'bootstrap' || args[0] === 'kickstart'), false)
 })
 
-test('darwin uninstall removes an old-format owned plist and keeps logs, sessions and credentials', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall removes an old-format owned plist and keeps logs, sessions and credentials', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const facts = launchdFactsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
@@ -2739,7 +2867,9 @@ test('darwin uninstall removes an old-format owned plist and keeps logs, session
   assert.equal(readFileSync(logs.stderr, 'utf8'), 'retained err\n')
 })
 
-test('darwin logs never discovers configured custom sinks', { skip: DARWIN_SKIP }, async t => {
+test('darwin logs never discovers configured custom sinks', async t => {
+  const reason = DARWIN_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const customOut = join(fx.profile.home, 'custom.out.log')
@@ -2764,7 +2894,9 @@ test('darwin logs never discovers configured custom sinks', { skip: DARWIN_SKIP 
   assert.deepEqual(launchctl.calls, [], 'logs must not query launchctl or discover configured sinks')
 })
 
-test('darwin uninstall removes only the verified job and plist, keeps the logs and never signals', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall removes only the verified job and plist, keeps the logs and never signals', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   const facts = launchdFactsOf(fx)
@@ -2805,7 +2937,9 @@ test('darwin uninstall removes only the verified job and plist, keeps the logs a
   assert.equal(launchctl.calls.filter(args => args[0] === 'bootout').length, 1)
 })
 
-test('darwin uninstall with no plist is an idempotent no-op without Host, manager, or metadata IO', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin uninstall with no plist is an idempotent no-op without Host, manager, or metadata IO', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const liveRecord = darwinRecordOf(fx.scope)
   const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin no-plist uninstall' })
@@ -2838,7 +2972,9 @@ test('darwin uninstall with no plist is an idempotent no-op without Host, manage
   assert.equal(result.stderr, '')
 })
 
-test('darwin stop signals the kernel-verified Host exactly once without reading metadata and waits for its identity to go', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin stop signals the kernel-verified Host exactly once without reading metadata and waits for its identity to go', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   const meta = trackedBrokenMetadataProfile(fx, { label: 'darwin independent stop' })
@@ -2860,7 +2996,9 @@ test('darwin stop signals the kernel-verified Host exactly once without reading 
   assert.match(result.stdout, /^host=stopped$/mu)
 })
 
-test('darwin stop refuses a kernel identity that changed before the signal with zero signal', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin stop refuses a kernel identity that changed before the signal with zero signal', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   let signals = 0
@@ -2875,7 +3013,9 @@ test('darwin stop refuses a kernel identity that changed before the signal with 
   assert.equal(signals, 0, 'a changed identity is never signalled')
 })
 
-test('darwin stop refuses an unreadable kernel identity with zero signal', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin stop refuses an unreadable kernel identity with zero signal', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   let signals = 0
@@ -2890,7 +3030,9 @@ test('darwin stop refuses an unreadable kernel identity with zero signal', { ski
   assert.equal(signals, 0, 'an unreadable identity is not a kill permit')
 })
 
-test('darwin stop reports a committed-but-unconfirmed stop without a second signal', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin stop reports a committed-but-unconfirmed stop without a second signal', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = darwinRecordOf(fx.scope)
   let now = 0
@@ -2910,7 +3052,9 @@ test('darwin stop reports a committed-but-unconfirmed stop without a second sign
   assert.deepEqual(signals, ['SIGTERM'], 'the timeout never sends a second signal or SIGKILL')
 })
 
-test('darwin start cold-starts through the shared public ensure and a warm start reuses the same instance', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin start cold-starts through the shared public ensure and a warm start reuses the same instance', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   let current: LocalInstanceRecord | undefined
   let ensured = 0
@@ -2949,7 +3093,9 @@ test('darwin start cold-starts through the shared public ensure and a warm start
   assert.deepEqual(managerCalls, [], 'a warm start never reads a foreign definition or queries launchd')
 })
 
-test('darwin restart proves the old kernel identity gone and returns a new instance', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin restart proves the old kernel identity gone and returns a new instance', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const oldRecord = darwinRecordOf(fx.scope)
   const newRecord = darwinRecordOf(fx.scope, {
@@ -2991,7 +3137,9 @@ test('darwin restart proves the old kernel identity gone and returns a new insta
   assert.equal(stopped, true)
 })
 
-test('darwin status and stop/restart refuse a contradictory not-running job carrying a PID', { skip: process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false }, async t => {
+test('darwin status and stop/restart refuse a contradictory not-running job carrying a PID', async t => {
+  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedLaunchd(fx)
   for (const protocol of [undefined, 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL] as const) {
@@ -3036,7 +3184,9 @@ test('darwin status and stop/restart refuse a contradictory not-running job carr
   }
 })
 
-test('darwin restart manages an authenticated incompatible independent Host through kernel identity', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin restart manages an authenticated incompatible independent Host through kernel identity', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const oldRecord = darwinRecordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
   const newRecord = darwinRecordOf(fx.scope, {
@@ -3080,11 +3230,13 @@ test('darwin restart manages an authenticated incompatible independent Host thro
   assert.match(restartResult.stdout, /^instance=55555555$/mu)
 })
 
-test('darwin mutating verbs take the admin seat and another profile keeps its own seat', { skip: process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false }, async t => {
+test('darwin mutating verbs take the admin seat and another profile keeps its own seat', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin kernel seats require macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const dir = darwinHostProfileSeatDir(fx.scope.scopeId, fx.accountHome)
   const seat = await bindDarwinKernelSeat(dir, fx.scope.scopeId, 'admin', 'DAEMON_CONTROL_BUSY')
-  t.after(async () => { await seat.close() })
+  t.onTestFinished(async () => { await seat.close() })
   const busy = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx))
   assertCode(busy, 5, /DAEMON_CONTROL_BUSY/u)
 
@@ -3106,7 +3258,9 @@ test('darwin mutating verbs take the admin seat and another profile keeps its ow
 
 // ── stop: explicit supervision only ─────────────────────────────────────────
 
-test('restart refuses a broken current build before signalling or replacing the live Host', { skip: process.platform !== 'linux' }, async t => {
+test('restart refuses a broken current build before signalling or replacing the live Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
@@ -3128,7 +3282,9 @@ test('restart refuses a broken current build before signalling or replacing the 
   assert.equal(ensured, 0, 'a failed strict preflight must not start a replacement')
 })
 
-test('stop with no live Host and no owned unit is an idempotent no-op without metadata IO', { skip: process.platform !== 'linux' }, async t => {
+test('stop with no live Host and no owned unit is an idempotent no-op without metadata IO', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName), { loadState: 'not-found' })
   const meta = trackedBrokenMetadataProfile(fx, { label: 'stopped stop' })
@@ -3140,7 +3296,9 @@ test('stop with no live Host and no owned unit is an idempotent no-op without me
   assert.equal(meta.dshReads(), 0)
 })
 
-test('stop uses the unit of an activating supervisor that owns the Host', { skip: process.platform !== 'linux' }, async t => {
+test('stop uses the unit of an activating supervisor that owns the Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -3166,7 +3324,9 @@ test('stop uses the unit of an activating supervisor that owns the Host', { skip
   assert.equal(signals, 0, 'a unit-supervised Host is never PID-signalled')
 })
 
-test('stop signals an authenticated independent Host when its installed build entry and metadata are unavailable', { skip: process.platform !== 'linux' }, async t => {
+test('stop signals an authenticated independent Host when its installed build entry and metadata are unavailable', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const sourceStat = readFileSync('/proc/self/stat', 'utf8')
   const parsed = parseProcessStat(sourceStat)
@@ -3204,7 +3364,9 @@ test('stop signals an authenticated independent Host when its installed build en
   assert.doesNotMatch(result.stderr, /fingerprint unavailable/u, 'stop has no diagnostic comparison target after the Host is gone')
 })
 
-test('stop refuses a live Host whose manager state cannot be confirmed', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses a live Host whose manager state cannot be confirmed', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -3223,7 +3385,9 @@ test('stop refuses a live Host whose manager state cannot be confirmed', { skip:
   assert.equal(existsSync(unit.path), true)
 })
 
-test('the process identity check reads a real procfs cmdline despite st_size=0', { skip: process.platform !== 'linux' }, async t => {
+test('the process identity check reads a real procfs cmdline despite st_size=0', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   // The production default reads THIS process's real /proc/<pid>/cmdline, which
@@ -3246,7 +3410,9 @@ test('the process identity check reads a real procfs cmdline despite st_size=0',
   assertCode(result, 3, /is not the product Host entry/u)
 })
 
-test('stop refuses a non-Host command line and never signals it', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses a non-Host command line and never signals it', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   let signals = 0
@@ -3261,7 +3427,9 @@ test('stop refuses a non-Host command line and never signals it', { skip: proces
   assert.equal(signals, 0)
 })
 
-test('stop refuses when the kernel starttime changed before the signal', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses when the kernel starttime changed before the signal', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   let signals = 0
@@ -3277,7 +3445,9 @@ test('stop refuses when the kernel starttime changed before the signal', { skip:
   assert.equal(signals, 0)
 })
 
-test('stop signals an independent Host beside a loaded inactive unit and leaves the unit file', { skip: process.platform !== 'linux' }, async t => {
+test('stop signals an independent Host beside a loaded inactive unit and leaves the unit file', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { hostPid: 7777 })
@@ -3301,7 +3471,9 @@ test('stop signals an independent Host beside a loaded inactive unit and leaves 
   assert.equal(existsSync(unit.path), true, 'stop must never remove the unit file')
 })
 
-test('a stop that cannot confirm the Host exit is TRANSITION_UNCERTAIN, not stopped', { skip: process.platform !== 'linux' }, async t => {
+test('a stop that cannot confirm the Host exit is TRANSITION_UNCERTAIN, not stopped', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   let now = 0
@@ -3329,7 +3501,9 @@ async function waitUntil(predicate: () => boolean): Promise<void> {
   }
 }
 
-test('an abort during the pre-flight snapshot starts no Host and creates no scope', { skip: process.platform !== 'linux' }, async t => {
+test('an abort during the pre-flight snapshot starts no Host and creates no scope', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedUnit(fx)
   const controller = new AbortController()
@@ -3366,7 +3540,9 @@ test('an abort during the pre-flight snapshot starts no Host and creates no scop
   assert.equal(existsSync(fx.scope.dir), false, 'an aborted pre-flight must not create the run directory')
 })
 
-test('an abort during the restart pre-flight commits no stop, reload or start', { skip: process.platform !== 'linux' }, async t => {
+test('an abort during the restart pre-flight commits no stop, reload or start', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
@@ -3397,18 +3573,22 @@ test('an abort during the restart pre-flight commits no stop, reload or start', 
   assert.equal(existsSync(unit.path), true, 'the owned unit file must be untouched')
 })
 
-test('a second concurrent management operation is DAEMON_CONTROL_BUSY', { skip: process.platform !== 'linux' }, async t => {
+test('a second concurrent management operation is DAEMON_CONTROL_BUSY', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const { bindProcessSeat } = await import('../../src/app/remote-process/local-scope.ts')
   const seat = await bindProcessSeat(`\0dsh-pi-tui-admin-${fx.scope.scopeId.slice(0, 40)}`, 'DAEMON_CONTROL_BUSY')
-  t.after(async () => { await seat.close() })
+  t.onTestFinished(async () => { await seat.close() })
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx))
   assertCode(result, 5, /DAEMON_CONTROL_BUSY/u)
 })
 
 // ── start / restart ─────────────────────────────────────────────────────────
 
-test('warm start prints sanitized five-line Host facts beside the exact foreign unit, broken payload and manager error', { skip: process.platform !== 'linux' }, async t => {
+test('warm start prints sanitized five-line Host facts beside the exact foreign unit, broken payload and manager error', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   const profile = { ...fx.profile, name: 'pi-tui\nignored' }
@@ -3443,7 +3623,9 @@ test('warm start prints sanitized five-line Host facts beside the exact foreign 
   assert.deepEqual(managerCalls, [], 'a warm start never reads the exact foreign definition or queries the manager')
 })
 
-test('start refuses an incompatible live Host without starting another one', { skip: process.platform !== 'linux' }, async t => {
+test('start refuses an incompatible live Host without starting another one', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope, { protocol: 'dsh-pi-tui/local/0' as typeof LOCAL_PROTOCOL })
   let ensured = 0
@@ -3456,7 +3638,9 @@ test('start refuses an incompatible live Host without starting another one', { s
   assert.equal(ensured, 0)
 })
 
-test('start refuses a live Host that fails authentication and never starts a replacement', { skip: process.platform !== 'linux' }, async t => {
+test('start refuses a live Host that fails authentication and never starts a replacement', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   let ensured = 0
@@ -3470,7 +3654,9 @@ test('start refuses a live Host that fails authentication and never starts a rep
   assert.equal(ensured, 0)
 })
 
-test('start refuses an unreadable Host registry and never starts a replacement', { skip: process.platform !== 'linux' }, async t => {
+test('start refuses an unreadable Host registry and never starts a replacement', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   let ensured = 0
   const result = await runDaemonControl({ verb: 'start' }, fx.profile, depsOf(fx, {
@@ -3482,7 +3668,9 @@ test('start refuses an unreadable Host registry and never starts a replacement',
   assert.equal(ensured, 0)
 })
 
-test('warm start with an installed definition never invokes an erroring manager', { skip: process.platform !== 'linux' }, async t => {
+test('warm start with an installed definition never invokes an erroring manager', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -3504,7 +3692,9 @@ test('warm start with an installed definition never invokes an erroring manager'
   assert.deepEqual(systemctlCalls, [], 'the installed definition is neither read nor queried on a warm start')
 })
 
-test('status combines manager failure with one authenticated ACP observation', { skip: process.platform !== 'linux' }, async t => {
+test('status combines manager failure with one authenticated ACP observation', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -3530,7 +3720,9 @@ test('status combines manager failure with one authenticated ACP observation', {
   assert.equal(acpObservations, 1)
 })
 
-test('start reports a manager error for an installed unit without falling back to a process Host', { skip: process.platform !== 'linux' }, async t => {
+test('start reports a manager error for an installed unit without falling back to a process Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   writeOwnedUnit(fx)
   let ensured = 0
@@ -3543,7 +3735,9 @@ test('start reports a manager error for an installed unit without falling back t
   assert.equal(ensured, 0)
 })
 
-test('start with no installed unit never depends on the user manager and avoids duplicate post-ensure auth', { skip: process.platform !== 'linux' }, async t => {
+test('start with no installed unit never depends on the user manager and avoids duplicate post-ensure auth', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   let ensured = 0
   let authCalls = 0
@@ -3566,7 +3760,9 @@ test('start with no installed unit never depends on the user manager and avoids 
   assert.match(result.stdout, /^manager=process$/mu)
 })
 
-test('restart refuses to start when the old Host exit is unconfirmed', { skip: process.platform !== 'linux' }, async t => {
+test('restart refuses to start when the old Host exit is unconfirmed', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope)
   let ensured = 0
@@ -3587,7 +3783,9 @@ test('restart refuses to start when the old Host exit is unconfirmed', { skip: p
   assert.equal(ensured, 0, 'a stop that did not settle must never be followed by a start')
 })
 
-test('a failed native unit start has no detached restart fallback', { skip: process.platform !== 'linux' }, async t => {
+test('a failed native unit start has no detached restart fallback', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, {
@@ -3614,7 +3812,9 @@ test('a failed native unit start has no detached restart fallback', { skip: proc
   assert.equal(readFileSync(unit.path, 'utf8'), unit.content)
 })
 
-test('managed restart executes an old-format owned unit byte-for-byte without preflighting the current package', { skip: process.platform !== 'linux' }, async t => {
+test('managed restart executes an old-format owned unit byte-for-byte without preflighting the current package', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
@@ -3671,7 +3871,9 @@ test('managed restart executes an old-format owned unit byte-for-byte without pr
   assert.match(result.stderr, /may interrupt a running Session/u)
 })
 
-test('restart recovers a verified unit without authenticating the old Host or extra post-ensure auth', { skip: process.platform !== 'linux' }, async t => {
+test('restart recovers a verified unit without authenticating the old Host or extra post-ensure auth', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const oldRecord = recordOf(fx.scope)
@@ -3707,7 +3909,9 @@ test('restart recovers a verified unit without authenticating the old Host or ex
   assert.match(result.stdout, /^instance=33333333$/mu)
 })
 
-test('restart refuses an unmatched live Host even when authentication failed', { skip: process.platform !== 'linux' }, async t => {
+test('restart refuses an unmatched live Host even when authentication failed', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const oldRecord = recordOf(fx.scope)
@@ -3727,7 +3931,9 @@ test('restart refuses an unmatched live Host even when authentication failed', {
   assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'an unmatched unit is not stopped as the old Host')
 })
 
-test('restart starts a fresh authenticated instance after the old Host stopped with zero extra post-ensure HTTP auth', { skip: process.platform !== 'linux' }, async t => {
+test('restart starts a fresh authenticated instance after the old Host stopped with zero extra post-ensure HTTP auth', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const oldRecord = recordOf(fx.scope)
   const newRecord = recordOf(fx.scope, { instanceId: '22222222-2222-4222-8222-222222222222', hostPid: 5252 })
@@ -3761,7 +3967,9 @@ test('restart starts a fresh authenticated instance after the old Host stopped w
 const HOST_ENTRY = (fx: Fixture): string => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`
 
 for (const [kind, overrides] of INCOMPATIBLE_HOSTS) {
-  test(`stop signals the exact authenticated independent Host with a different ${kind} once`, { skip: process.platform !== 'linux' }, async t => {
+  test(`stop signals the exact authenticated independent Host with a different ${kind} once`, async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const record = recordOf(fx.scope, { hostPid: 7777, ...overrides })
     let alive = true
@@ -3782,7 +3990,9 @@ for (const [kind, overrides] of INCOMPATIBLE_HOSTS) {
   })
 }
 
-test('restart of an authenticated incompatible independent Host starts a compatible instance only after the old one is terminal', { skip: process.platform !== 'linux' }, async t => {
+test('restart of an authenticated incompatible independent Host starts a compatible instance only after the old one is terminal', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const oldRecord = recordOf(fx.scope, { dshVersion: '0.1.0' })
   const newRecord = recordOf(fx.scope, { instanceId: '44444444-4444-4444-8444-444444444444', hostPid: 4444 })
@@ -3810,7 +4020,9 @@ test('restart of an authenticated incompatible independent Host starts a compati
 })
 
 for (const verb of ['stop', 'restart'] as const) {
-  test(`${verb} refuses an incompatible independent Host that cannot prove its identity, even beside an idle verified unit`, { skip: process.platform !== 'linux' }, async t => {
+  test(`${verb} refuses an incompatible independent Host that cannot prove its identity, even beside an idle verified unit`, async t => {
+    const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     const unit = writeOwnedUnit(fx)
     const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
@@ -3830,7 +4042,9 @@ for (const verb of ['stop', 'restart'] as const) {
   })
 }
 
-test('stop refuses and signals nothing when the registry names another instance after the fresh authentication', { skip: process.platform !== 'linux' }, async t => {
+test('stop refuses and signals nothing when the registry names another instance after the fresh authentication', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
   const replacement = recordOf(fx.scope, { instanceId: '66666666-6666-4666-8666-666666666666' })
@@ -3846,7 +4060,9 @@ test('stop refuses and signals nothing when the registry names another instance 
   assertCode(result, 3, /registry changed before the stop dispatch/u)
 })
 
-test('restart does not start a Host when a live successor appears after the old instance stopped', { skip: process.platform !== 'linux' }, async t => {
+test('restart does not start a Host when a live successor appears after the old instance stopped', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const oldRecord = recordOf(fx.scope, { dshVersion: '0.1.0' })
   const successor = recordOf(fx.scope, { instanceId: '88888888-8888-4888-8888-888888888888', hostPid: 8888 })
@@ -3866,7 +4082,9 @@ test('restart does not start a Host when a live successor appears after the old 
   assert.match(result.stderr, /Host restart may already be committed/u)
 })
 
-test('start and the ACP stdio target never authenticate or replace an incompatible live Host', { skip: process.platform !== 'linux' }, async t => {
+test('start and the ACP stdio target never authenticate or replace an incompatible live Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
   let authentications = 0
@@ -3886,7 +4104,9 @@ test('start and the ACP stdio target never authenticate or replace an incompatib
   assert.equal(acpObservations, 0)
 })
 
-test('restart of an incompatible independent Host refuses to start when the old instance does not terminate', { skip: process.platform !== 'linux' }, async t => {
+test('restart of an incompatible independent Host refuses to start when the old instance does not terminate', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const oldRecord = recordOf(fx.scope, { dshVersion: '0.1.0' })
   let ensured = 0
@@ -3908,7 +4128,9 @@ test('restart of an incompatible independent Host refuses to start when the old 
   assert.equal(ensured, 0)
 })
 
-test('supervision failures take precedence over an authenticatable incompatible Host without signalling or ensuring', { skip: process.platform !== 'linux' }, async t => {
+test('supervision failures take precedence over an authenticatable incompatible Host without signalling or ensuring', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { dshVersion: '0.1.0' })
@@ -3986,7 +4208,9 @@ test('logs reads the deterministic user-unit journal and fixed file independentl
   assert.match(result.stderr, /best-effort sanitized/u)
 })
 
-test('logs sanitizes bounded raw samples before applying per-source display limits', { skip: process.platform === 'win32' ? 'POSIX fixed-file acquisition test' : false }, async t => {
+test('logs sanitizes bounded raw samples before applying per-source display limits', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX fixed-file acquisition test' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const raw = 'earlier-real-diagnostic\n\u001b]0;title\ninside\u0007\n'
@@ -4257,7 +4481,9 @@ test('sanitizeLogText redacts credentials and removes residual terminal controls
   assert.match(out, /normal line/u)
 })
 
-test('logs reads a real bounded regular file without modifying it', { skip: process.platform === 'win32' ? 'POSIX regular-file reader test' : false }, async t => {
+test('logs reads a real bounded regular file without modifying it', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX regular-file reader test' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const path = join(fx.scope.dir, 'host.log')
@@ -4276,7 +4502,9 @@ test('logs reads a real bounded regular file without modifying it', { skip: proc
   assert.equal(readFileSync(path, 'utf8'), content, 'reading logs never rewrites the source')
 })
 
-test('logs refuses a real final symlink without reading its target', { skip: process.platform === 'win32' ? 'POSIX final-symlink reader test' : false }, async t => {
+test('logs refuses a real final symlink without reading its target', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX final-symlink reader test' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const target = join(fx.profile.home, 'private-sentinel.log')
@@ -4289,7 +4517,9 @@ test('logs refuses a real final symlink without reading its target', { skip: pro
   assert.doesNotMatch(result.stderr, /SYMLINK_TARGET_SECRET/u)
 })
 
-test('logs refuses a real writerless FIFO promptly in a bounded child process', { skip: process.platform === 'win32' ? 'POSIX FIFO reader test' : false }, async t => {
+test('logs refuses a real writerless FIFO promptly in a bounded child process', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX FIFO reader test' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const path = join(fx.scope.dir, 'host.log')
@@ -4321,7 +4551,9 @@ test('logs refuses a real writerless FIFO promptly in a bounded child process', 
 
 // ── install ─────────────────────────────────────────────────────────────────
 
-test('install writes this profile unit through the native adapter without observing or controlling a Host', { skip: process.platform !== 'linux' }, async t => {
+test('install writes this profile unit through the native adapter without observing or controlling a Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const systemctl = unitSystemctl(join(fx.unitDir, fx.unitName), {
     loadState: 'not-found',
@@ -4349,7 +4581,9 @@ test('install writes this profile unit through the native adapter without observ
   assert.equal(existsSync(fx.scope.dir), false, 'install must not create the runtime scope directory')
 })
 
-test('a repeat install of the same unit is idempotent', { skip: process.platform !== 'linux' }, async t => {
+test('a repeat install of the same unit is idempotent', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
     if (args.includes('UnitPath')) return exited(0, fx.unitDir)
@@ -4374,7 +4608,9 @@ test('a repeat install of the same unit is idempotent', { skip: process.platform
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), true)
 })
 
-test('fresh install succeeds when only an unrelated payload is broken', { skip: process.platform !== 'linux' }, async t => {
+test('fresh install succeeds when only an unrelated payload is broken', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   symlinkSync(join(fx.profile.home, 'missing-payload.mjs'), join(fx.profile.packageRoot, 'dist', 'broken.mjs'))
   const path = join(fx.unitDir, fx.unitName)
@@ -4393,7 +4629,9 @@ test('fresh install succeeds when only an unrelated payload is broken', { skip: 
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), true)
 })
 
-test('install reuses a verified old-format unit without observing the running Host or reading metadata', { skip: process.platform !== 'linux' }, async t => {
+test('install reuses a verified old-format unit without observing the running Host or reading metadata', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
@@ -4428,7 +4666,9 @@ test('install reuses a verified old-format unit without observing the running Ho
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false, 'an already loaded unit needs no reload')
 })
 
-test('install succeeds when an unrelated Host exits during native adapter work', { skip: process.platform !== 'linux' }, async t => {
+test('install succeeds when an unrelated Host exits during native adapter work', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -4451,7 +4691,9 @@ test('install succeeds when an unrelated Host exits during native adapter work',
   assert.equal(hostReads, 0, 'that exit is never observed and cannot fail the install')
 })
 
-test('install refuses a foreign unit without overwriting it', { skip: process.platform !== 'linux' }, async t => {
+test('install refuses a foreign unit without overwriting it', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   writeFileSync(unit.path, unit.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
@@ -4462,7 +4704,9 @@ test('install refuses a foreign unit without overwriting it', { skip: process.pl
   assert.match(readFileSync(unit.path, 'utf8'), /X-DshPiTuiOwner=someone-else/u, 'a foreign unit is never overwritten')
 })
 
-test('install refuses an unusable user manager instead of writing a unit', { skip: process.platform !== 'linux' }, async t => {
+test('install refuses an unusable user manager instead of writing a unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
     systemctl: async args => args.includes('UnitPath') ? exited(1, '', 'Failed to connect to bus: No such file or directory') : exited(0),
@@ -4473,7 +4717,9 @@ test('install refuses an unusable user manager instead of writing a unit', { ski
 
 // ── uninstall ───────────────────────────────────────────────────────────────
 
-test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and reports honest unknown Host facts', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and reports honest unknown Host facts', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const liveRecord = recordOf(fx.scope)
   let signals = 0
@@ -4507,7 +4753,9 @@ test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and rep
   assert.doesNotMatch(result.stdout, /^(?:pid|instance|acp)=/mu)
 })
 
-test('uninstall removes an inactive owned unit without killing an unrelated independent Host', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall removes an inactive owned unit without killing an unrelated independent Host', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope, { hostPid: 7777 })
@@ -4528,7 +4776,9 @@ test('uninstall removes an inactive owned unit without killing an unrelated inde
   assert.equal(result.stderr, '', 'removing an inactive unit must not claim an interrupted Session')
 })
 
-test('uninstall stops and removes only the verified profile unit, then reloads', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall stops and removes only the verified profile unit, then reloads', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -4553,7 +4803,9 @@ test('uninstall stops and removes only the verified profile unit, then reloads',
   assert.equal(existsSync(join(fx.scope.dir, 'instance.json')), false)
 })
 
-test('uninstall removes a verified unit without Host authentication, metadata reads, or a PID signal', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall removes a verified unit without Host authentication, metadata reads, or a PID signal', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -4590,7 +4842,9 @@ test('uninstall removes a verified unit without Host authentication, metadata re
   assert.match(result.stdout, /^unit=none$/mu)
 })
 
-test('uninstall still refuses an unverified unit when Host authentication fails', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall still refuses an unverified unit when Host authentication fails', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   writeFileSync(unit.path, unit.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o600 })
@@ -4604,7 +4858,9 @@ test('uninstall still refuses an unverified unit when Host authentication fails'
   assert.equal(existsSync(unit.path), true, 'an unverified unit is never removed')
 })
 
-test('uninstall refuses a live Host whose verified unit MainPID differs', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall refuses a live Host whose verified unit MainPID differs', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -4623,7 +4879,9 @@ test('uninstall refuses a live Host whose verified unit MainPID differs', { skip
   assert.equal(existsSync(unit.path), true, 'a mismatched unit path must remain')
 })
 
-test('uninstall removes an owner-verified old-format unit and keeps its source link', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall removes an owner-verified old-format unit and keeps its source link', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
@@ -4647,7 +4905,9 @@ test('uninstall removes an owner-verified old-format unit and keeps its source l
   assert.equal(readFileSync(source, 'utf8'), content, 'the configuration source is never removed or rewritten')
 })
 
-test('cold start executes a stopped old-format owned unit without rewriting it', { skip: process.platform !== 'linux' }, async t => {
+test('cold start executes a stopped old-format owned unit without rewriting it', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const content = withRetiredUnitMetadata(renderUnitContent({
     dshHome: fx.scope.dshHome,
@@ -4691,7 +4951,9 @@ test('cold start executes a stopped old-format owned unit without rewriting it',
   assert.equal(systemctl.calls.some(args => args.includes('daemon-reload')), false)
 })
 
-test('start does not report success when the new Host fails the post-snapshot ownership check', { skip: process.platform !== 'linux' }, async t => {
+test('start does not report success when the new Host fails the post-snapshot ownership check', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const record = recordOf(fx.scope)
@@ -4729,7 +4991,9 @@ test('start does not report success when the new Host fails the post-snapshot ow
   assert.doesNotMatch(result.stdout, /^host=ready$/mu)
 })
 
-test('stop reports committed-but-unconfirmed when the post-snapshot manager query fails', { skip: process.platform !== 'linux' }, async t => {
+test('stop reports committed-but-unconfirmed when the post-snapshot manager query fails', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -4754,7 +5018,9 @@ test('stop reports committed-but-unconfirmed when the post-snapshot manager quer
   assert.equal(existsSync(unit.path), true, 'stop must never remove the owned unit')
 })
 
-test('uninstall verifies the unit file is gone without querying the manager again', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall verifies the unit file is gone without querying the manager again', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   // After the verified unit file is removed there is no installed unit left, so
   // the post-verification must NOT issue another manager query: the removal fact
   // is checked directly on the verified path.
@@ -4786,8 +5052,8 @@ test('uninstall verifies the unit file is gone without querying the manager agai
   assert.equal(showAfterReload, false, 'post-removal verification must not query the manager again')
 })
 
-test('verified native authority, unreadable vs unverifiable records, final contradictory state, win32 restart, and cold restart reuse', async t => {
-  await t.test('win32 live restart authenticates incompatible Host and enters win32 stop route without POSIX SIGTERM', async t => {
+describe('verified native authority, unreadable vs unverifiable records, final contradictory state, win32 restart, and cold restart reuse', () => {
+  test('win32 live restart authenticates incompatible Host and enters win32 stop route without POSIX SIGTERM', async t => {
     const fx = fixture(t)
     const oldRecord: LocalInstanceRecord = {
       schema: 3,
@@ -4819,7 +5085,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
     assert.doesNotMatch(result.stderr, /command line is unavailable/u)
   })
 
-  await t.test('genuine cold restart with no old Host reuses an appearing compatible Host via ensure', async t => {
+  test('genuine cold restart with no old Host reuses an appearing compatible Host via ensure', async t => {
     const fx = fixture(t)
     const appeared = recordOf(fx.scope, { instanceId: '88888888-8888-4888-8888-888888888888', hostPid: 8888 })
     let readCalls = 0
@@ -4847,7 +5113,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
   })
 
   if (process.platform === 'linux') {
-    await t.test('linux unreadable readRecord stops verified active and loaded-idle-becoming-active units without SIGTERM, keeps post-unknown nonzero/no-ensure, and uninstalls cleanly', async t => {
+    test('linux unreadable readRecord stops verified active and loaded-idle-becoming-active units without SIGTERM, keeps post-unknown nonzero/no-ensure, and uninstalls cleanly', async t => {
       const fx = fixture(t)
       const unit = writeOwnedUnit(fx)
       const signals: NodeJS.Signals[] = []
@@ -4926,7 +5192,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
       assert.equal(signals.length, 0)
     })
 
-    await t.test('linux known record with failed inspectProcess refuses active stop and ended-becoming-active uninstall with zero stop/unlink', async t => {
+    test('linux known record with failed inspectProcess refuses active stop and ended-becoming-active uninstall with zero stop/unlink', async t => {
       const fx = fixture(t)
       const unit = writeOwnedUnit(fx)
       const known = recordOf(fx.scope)
@@ -4959,7 +5225,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
       assert.equal(existsSync(unit.path), true)
     })
 
-    await t.test('linux final query returning parsed contradictory state exits 5 without stop', async t => {
+    test('linux final query returning parsed contradictory state exits 5 without stop', async t => {
       const fx = fixture(t)
       const unit = writeOwnedUnit(fx)
       const base = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
@@ -4981,7 +5247,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
   }
 
   if (process.platform === 'darwin') {
-    await t.test('darwin unreadable readRecord still executes verified launchd bootout/uninstall without SIGTERM, keeps post-unknown nonzero, and removes plist on uninstall', async t => {
+    test('darwin unreadable readRecord still executes verified launchd bootout/uninstall without SIGTERM, keeps post-unknown nonzero, and removes plist on uninstall', async t => {
       const fx = fixture(t)
       writeOwnedLaunchd(fx)
       const signals: NodeJS.Signals[] = []
@@ -5030,7 +5296,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
       assert.equal(signals.length, 0)
     })
 
-    await t.test('darwin known record with failed inspectProcess refuses active stop and ended-becoming-active uninstall with zero bootout/unlink', async t => {
+    test('darwin known record with failed inspectProcess refuses active stop and ended-becoming-active uninstall with zero bootout/unlink', async t => {
       const fx = fixture(t)
       writeOwnedLaunchd(fx)
       const known = darwinRecordOf(fx.scope)
@@ -5065,7 +5331,7 @@ test('verified native authority, unreadable vs unverifiable records, final contr
       assert.equal(existsSync(launchdPlistPathOf(fx)), true)
     })
 
-    await t.test('darwin final query returning parsed contradictory running-without-PID exits 5 without bootout', async t => {
+    test('darwin final query returning parsed contradictory running-without-PID exits 5 without bootout', async t => {
       const fx = fixture(t)
       writeOwnedLaunchd(fx)
       const lc = fakeLaunchd(fx, { loaded: true, state: 'running', pid: 4242 })
@@ -5086,7 +5352,9 @@ test('verified native authority, unreadable vs unverifiable records, final contr
   }
 })
 
-test('uninstall reports a failed daemon-reload instead of claiming completion', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall reports a failed daemon-reload instead of claiming completion', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, reloadResult: exited(1, '', 'reload failed') })
@@ -5099,7 +5367,9 @@ test('uninstall reports a failed daemon-reload instead of claiming completion', 
 
 // ── native enablement ────────────────────────────────────────────────────────
 
-test('enable submits one native request and reports the actual enabled state without touching the Host or metadata', { skip: process.platform !== 'linux' }, async t => {
+test('enable submits one native request and reports the actual enabled state without touching the Host or metadata', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'disabled' })
@@ -5128,7 +5398,9 @@ test('enable submits one native request and reports the actual enabled state wit
   assert.equal(existsSync(unit.path), true, 'enable never rewrites or removes the definition')
 })
 
-test('disable leaves a live Host running and reports the native disabled state without reading metadata', { skip: process.platform !== 'linux' }, async t => {
+test('disable leaves a live Host running and reports the native disabled state without reading metadata', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242, unitFileState: 'enabled' })
@@ -5151,7 +5423,9 @@ test('disable leaves a live Host running and reports the native disabled state w
   assert.equal(existsSync(unit.path), true)
 })
 
-test('enable and disable refuse before manager IO when this profile has no owned unit', { skip: process.platform !== 'linux' }, async t => {
+test('enable and disable refuse before manager IO when this profile has no owned unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   for (const verb of ['enable', 'disable'] as const) {
     const calls: string[][] = []
@@ -5162,9 +5436,7 @@ test('enable and disable refuse before manager IO when this profile has no owned
     assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
     assert.match(result.stderr, /daemon install/u)
     assert.deepEqual(calls, [], `${verb} with no unit must issue no manager call`)
-    await t.test(`${verb} with no unit creates no scope`, () => {
-      assert.equal(existsSync(fx.scope.dir), false)
-    })
+    assert.equal(existsSync(fx.scope.dir), false, `${verb} with no unit creates no scope`)
   }
 })
 
@@ -5184,7 +5456,9 @@ test('enable and disable refuse unsupported platforms before scope or manager IO
   assert.equal(existsSync(fx.scope.dir), false)
 })
 
-test('a native enable failure is reported as uncertain with no automatic rollback', { skip: process.platform !== 'linux' }, async t => {
+test('a native enable failure is reported as uncertain with no automatic rollback', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, {
@@ -5200,7 +5474,9 @@ test('a native enable failure is reported as uncertain with no automatic rollbac
   assert.equal(existsSync(unit.path), true, 'a failed native call never removes the definition')
 })
 
-test('a committed native enable with an unreadable result is TRANSITION_UNCERTAIN, not a retry', { skip: process.platform !== 'linux' }, async t => {
+test('a committed native enable with an unreadable result is TRANSITION_UNCERTAIN, not a retry', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const fake = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
@@ -5223,7 +5499,9 @@ test('a committed native enable with an unreadable result is TRANSITION_UNCERTAI
   assert.equal(enableCalls.length, 1, 'an unconfirmed native call is never retried')
 })
 
-test('a committed native enable that reports no unit-file-state is TRANSITION_UNCERTAIN, not exit 0', { skip: process.platform !== 'linux' }, async t => {
+test('a committed native enable that reports no unit-file-state is TRANSITION_UNCERTAIN, not exit 0', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   let shows = 0
@@ -5243,7 +5521,9 @@ test('a committed native enable that reports no unit-file-state is TRANSITION_UN
   assert.match(result.stderr, /daemon status/u)
 })
 
-test('an ownership refusal observed after a native enable is committed uncertainty, not pre-dispatch refusal', { skip: process.platform !== 'linux' }, async t => {
+test('an ownership refusal observed after a native enable is committed uncertainty, not pre-dispatch refusal', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const result = await runDaemonControl({ verb: 'enable' }, fx.profile, depsOf(fx, {
@@ -5265,7 +5545,9 @@ test('an ownership refusal observed after a native enable is committed uncertain
   assert.match(result.stderr, /daemon status/u)
 })
 
-test('an unloaded owned unit is not given a native enablement mutation', { skip: process.platform !== 'linux' }, async t => {
+test('an unloaded owned unit is not given a native enablement mutation', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, {
@@ -5276,7 +5558,9 @@ test('an unloaded owned unit is not given a native enablement mutation', { skip:
   assert.equal(systemctl.calls.some(args => args.includes('enable') || args.includes('disable')), false)
 })
 
-test('a native static state is reported truthfully with a legacy install hint', { skip: process.platform !== 'linux' }, async t => {
+test('a native static state is reported truthfully with a legacy install hint', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = {
@@ -5297,7 +5581,9 @@ test('a native static state is reported truthfully with a legacy install hint', 
   assert.match(result.stderr, /WantedBy=default\.target/u)
 })
 
-test('Linger no and an unreadable Linger are hints only and never change the enable outcome', { skip: process.platform !== 'linux' }, async t => {
+test('Linger no and an unreadable Linger are hints only and never change the enable outcome', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   for (const [linger, pattern] of [
     ['no', /loginctl enable-linger/u],
@@ -5338,7 +5624,9 @@ test('status projects the native unit file state and reports unknown when the ma
   assert.match(absent.stdout, /^unit-file-state=not-found$/mu)
 })
 
-test('uninstall disables natively before removal and skips unlink and reload when systemd removed the link', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall disables natively before removal and skips unlink and reload when systemd removed the link', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const fake = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
@@ -5360,7 +5648,9 @@ test('uninstall disables natively before removal and skips unlink and reload whe
   assert.match(result.stdout, /^unit=none$/mu)
 })
 
-test('uninstall refuses to delete the definition when native disable fails', { skip: process.platform !== 'linux' }, async t => {
+test('uninstall refuses to delete the definition when native disable fails', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   const systemctl = unitSystemctl(unit.path, {
@@ -5407,7 +5697,9 @@ function trackedBrokenMetadataProfile(
   }
 }
 
-test('owned native unit/plist cold start and restart succeed even when caller packageRoot is broken and dist/local-host.mjs is absent', { skip: process.platform === 'win32' }, async t => {
+test('owned native unit/plist cold start and restart succeed even when caller packageRoot is broken and dist/local-host.mjs is absent', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX native manager test' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const meta = trackedBrokenMetadataProfile(fx, { allowDshVersion: true, label: 'native start/restart' })
 
@@ -5537,7 +5829,9 @@ test('owned native unit/plist cold start and restart succeed even when caller pa
   assert.match(restartRes.stdout, /^instance=55555555$/mu)
 })
 
-test('detached restart fails before stopping the live Host or creating scope when dist/local-host.mjs is missing even with hashable dist files', { skip: process.platform === 'win32' }, async t => {
+test('detached restart fails before stopping the live Host or creating scope when dist/local-host.mjs is missing even with hashable dist files', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX native manager test' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   unlinkSync(join(fx.profile.packageRoot, 'dist', 'local-host.mjs'))
   assert.equal(existsSync(join(fx.profile.packageRoot, 'dist', 'index.mjs')), true)
@@ -5563,8 +5857,10 @@ test('detached restart fails before stopping the live Host or creating scope whe
   assert.equal(existsSync(fx.scope.dir), false, 'failed detached preflight must not create scope dir')
 })
 
-test('post-ensure and post-stop re-observe native definitions created after initial preflight', { skip: process.platform === 'win32' }, async t => {
-  await t.test('cold start reports native manager when an owned definition is installed and activated during ensure', async t => {
+describe('post-ensure and post-stop re-observe native definitions created after initial preflight', () => {
+  test('cold start reports native manager when an owned definition is installed and activated during ensure', async t => {
+    const reason = process.platform === 'win32' ? 'POSIX native manager test' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     if (process.platform === 'darwin') {
       const record = darwinRecordOf(fx.scope)
@@ -5604,7 +5900,9 @@ test('post-ensure and post-stop re-observe native definitions created after init
     assert.match(startRes.stdout, new RegExp(`^unit=${fx.unitName}$`, 'mu'))
   })
 
-  await t.test('stop refuses to report stopped when an active native definition appears during stop confirmation', async t => {
+  test('stop refuses to report stopped when an active native definition appears during stop confirmation', async t => {
+    const reason = process.platform === 'win32' ? 'POSIX native manager test' : false
+    if (reason) t.skip(reason)
     const fx = fixture(t)
     let unitWritten = false
     if (process.platform === 'darwin') {

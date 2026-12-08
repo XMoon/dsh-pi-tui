@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -81,7 +81,7 @@ test('the PRODUCTION run seam passes the bound Profile into the real control pla
   // identities — if the seam bound the WRONG profile the two would coincide
   // and this test fails. `readRecord` observes the REAL scope the control
   // plane derived, not the port's own declaration.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const accountHome = life.tempDir('m62c-acct-')
   const mkProfile = (name: string): DaemonControlProfile => {
     // Build a real installed-profile layout and resolve the identity through
@@ -186,7 +186,7 @@ test('the port performs NO manager IO at construction and while idle', async () 
 // ── the run seam is a lazy wrapper over runDaemonControl ────────────────────
 
 test('the run seam reaches the existing control plane with the bound Profile and stable failure classes', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('m62c-admin-')
   const profile = {
     name: 'pi-tui',
@@ -200,37 +200,17 @@ test('the run seam reaches the existing control plane with the bound Profile and
   mkdirSync(join(root, 'anchor'), { recursive: true })
   writeFileSync(join(root, 'anchor', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
   const run = profileDaemonAdminRun(profile, { platform: 'aix' })
-  const result = await run('install')
-  assert.equal(result.code, 3, 'the stable unsupported-platform class is preserved')
-  assert.match(result.stderr, /UNSUPPORTED_PLATFORM/u, 'the stable reason reaches the caller unchanged')
-})
-
-test('the run seam keeps an unsupported platform refusal without taking a caller signal', async t => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('m62c-abort-')
-  const profile = {
-    name: 'pi-tui',
-    dir: join(root, 'profiles', 'pi-tui'),
-    home: root,
-    installAnchor: join(root, 'anchor', 'package.json'),
-    packageRoot: root,
-    dshVersion: '0.2.2-rc.5',
+  for (const verb of ['install', 'stop'] as const) {
+    const result = await run(verb)
+    assert.equal(result.code, 3, 'the stable unsupported-platform class is preserved')
+    assert.match(result.stderr, /UNSUPPORTED_PLATFORM/u, 'the stable reason reaches the caller unchanged')
   }
-  mkdirSync(profile.dir, { recursive: true })
-  mkdirSync(join(root, 'anchor'), { recursive: true })
-  writeFileSync(join(root, 'anchor', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
-  // The controller owns the admin lifetime: the surface abort signal must not
-  // cancel an already-committed Host stop, so the run seam takes no signal.
-  const run = profileDaemonAdminRun(profile, { platform: 'aix' })
-  const result = await run('stop')
-  assert.equal(result.code, 3)
-  assert.match(result.stderr, /UNSUPPORTED_PLATFORM/u)
 })
 
 // ── Direct-side identity resolution reuses the official rules ──────────────
 
 test('resolveDirectDaemonAdminProfile reuses the official package-root resolution', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('m62c-direct-')
   const profile = directProfileFixture(root, '@xmoon76/dsh-pi-tui')
   const resolved = resolveDirectDaemonAdminProfile(profile.context)
@@ -243,7 +223,7 @@ test('resolveDirectDaemonAdminProfile reuses the official package-root resolutio
 })
 
 test('a Direct profile that cannot resolve the installed bundle fails closed with the official error', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('m62c-missing-')
   const profileDir = join(root, 'profiles', 'pi-tui')
   mkdirSync(profileDir, { recursive: true })
@@ -261,7 +241,7 @@ test('a Direct profile that cannot resolve the installed bundle fails closed wit
 })
 
 test('an installed manifest with a foreign package name fails closed', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('m62c-foreign-')
   const profile = directProfileFixture(root, 'someone-else')
   assert.throws(
@@ -301,7 +281,7 @@ test('the composition-bound admin port installs a verified definition and preser
   // The SAME Direct resolver and production admin binding used by the
   // composition drive the real control plane. Install evidence is the native
   // adapter's verified definition; stop keeps its original registry observation.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const accountHome = life.tempDir('f1-acct-')
   const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
   const unitDir = join(accountHome, '.config', 'systemd', 'user')

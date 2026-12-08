@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { inspectProfileScope, type ProfileScopeIdentity } from '../../src/app/remote-process/local-scope.ts'
 import {
@@ -43,7 +43,7 @@ interface Fixture {
 }
 
 function fixture(t: TestContext): Fixture {
-  const root = testLifecycle(t).tempDir('ds08-winlogin-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('ds08-winlogin-')
   const home = join(root, 'dsh-home')
   const profileDir = join(root, 'profiles', 'pi-tui')
   const anchorDir = join(root, 'dsh')

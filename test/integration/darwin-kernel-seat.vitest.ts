@@ -34,7 +34,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   bindDarwinKernelSeat,
@@ -105,7 +105,7 @@ function startWorker(t: TestContext, dir: string, id: string, kind: ProcessSeatK
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
     child.once('exit', (code, signal) => resolve({ code, signal }))
   })
-  t.after(async () => {
+  t.onTestFinished(async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     await exited
   })
@@ -161,8 +161,10 @@ function assertRejected(promise: Promise<unknown>, code: string): Promise<void> 
   return assert.rejects(promise, (error: unknown) => error instanceof LocalScopeError && error.code === code)
 }
 
-test('two independent processes race one seat: one wins, close and SIGKILL release it', { skip: DARWIN_ONLY, timeout: 60_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('two independent processes race one seat: one wins, close and SIGKILL release it', { timeout: 60_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('darwin-seat-race-')
   const id = scopeId('a')
   const first = await holdSeat(t, dir, id, 'host')
@@ -183,8 +185,10 @@ test('two independent processes race one seat: one wins, close and SIGKILL relea
   assert.equal(afterKill['event'], 'held', `a SIGKILLed holder must not block the next owner: ${JSON.stringify(afterKill)}`)
 })
 
-test('the three seat purposes and two profiles never conflict', { skip: DARWIN_ONLY, timeout: 60_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('the three seat purposes and two profiles never conflict', { timeout: 60_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const firstDir = life.tempDir('darwin-seat-profile-a-')
   const secondDir = life.tempDir('darwin-seat-profile-b-')
   const id = scopeId('b')
@@ -202,8 +206,10 @@ test('the three seat purposes and two profiles never conflict', { skip: DARWIN_O
   }
 })
 
-test('existing unsafe seat files and directories are refused, never repaired', { skip: DARWIN_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('existing unsafe seat files and directories are refused, never repaired', { timeout: 30_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('darwin-seat-unsafe-')
   const id = scopeId('d')
   const path = processSeatPath(dir, id, 'host')
@@ -242,8 +248,10 @@ test('existing unsafe seat files and directories are refused, never repaired', {
   await assertRejected(bindDarwinKernelSeat(join(dir, 'missing'), id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
 })
 
-test('the holder refuses a path whose inode was replaced (no double-owner Ready)', { skip: DARWIN_ONLY, timeout: 60_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('the holder refuses a path whose inode was replaced (no double-owner Ready)', { timeout: 60_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('darwin-seat-inode-')
   const id = scopeId('e')
   const path = processSeatPath(dir, id, 'host')
@@ -268,8 +276,10 @@ test('the holder refuses a path whose inode was replaced (no double-owner Ready)
   await holder.exit()
 })
 
-test('the holder refuses a replaced scope directory', { skip: DARWIN_ONLY, timeout: 60_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('the holder refuses a replaced scope directory', { timeout: 60_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('darwin-seat-dirswap-')
   const id = scopeId('f')
   const holder = await holdSeat(t, dir, id, 'host')
@@ -283,8 +293,10 @@ test('the holder refuses a replaced scope directory', { skip: DARWIN_ONLY, timeo
   await holder.exit()
 })
 
-test('close is idempotent, never unlinks the seat file, and the FD is close-on-exec', { skip: DARWIN_ONLY, timeout: 60_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('close is idempotent, never unlinks the seat file, and the FD is close-on-exec', { timeout: 60_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('darwin-seat-close-')
   const id = scopeId('g')
   const path = processSeatPath(dir, id, 'host')

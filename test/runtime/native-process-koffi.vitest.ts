@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { copyKoffiPackage } from '../support/darwin-koffi-fixture.ts'
 import { resolveDshKoffi } from '../../src/runtime/native-process/darwin.ts'
@@ -67,7 +67,7 @@ function wrapFixtureKoffi(nodeModules: string, marker: string): void {
 
 function fixture(t: TestContext, options: { subprocess?: boolean; koffi?: boolean; wrapped?: boolean; declaredVersion?: string } = {}): Fixture {
   const { subprocess = true, koffi = true, wrapped = false, declaredVersion = KOFFI_VERSION } = options
-  const root = testLifecycle(t).tempDir('dsh-koffi-test-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-koffi-test-')
   const nodeModules = join(root, 'node_modules')
   const dshDir = join(nodeModules, '@deepseek-ai', 'dsh')
   writeDsh(dshDir)
@@ -84,7 +84,7 @@ function fixture(t: TestContext, options: { subprocess?: boolean; koffi?: boolea
 /** A DSH package nested below another module root, with its dependency either
  * in the SAME nested node_modules or in a polluted outer node_modules. */
 function nestedFixture(t: TestContext, { pollutedAncestor = false } = {}): Fixture {
-  const root = testLifecycle(t).tempDir('dsh-koffi-nested-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-koffi-nested-')
   const outerModules = join(root, 'node_modules')
   const nestedModules = join(outerModules, 'outer', 'node_modules')
   const dshDir = join(nestedModules, '@deepseek-ai', 'dsh')
@@ -102,7 +102,7 @@ function nestedFixture(t: TestContext, { pollutedAncestor = false } = {}): Fixtu
 /** A pnpm-style virtual store: packages sit in separate `<name>@<version>`
  * directories under one `.mise` store, with a shared hoisted `node_modules`. */
 function pnpmFixture(t: TestContext): Fixture {
-  const root = testLifecycle(t).tempDir('dsh-koffi-pnpm-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-koffi-pnpm-')
   const store = join(root, 'node_modules', '.mise')
   const dshDir = join(store, '@deepseek-ai+dsh@0.2.2-rc.5_a', 'node_modules', '@deepseek-ai', 'dsh')
   const subprocessDir = join(store, '@deepseek-ai+dsh-subprocess-local@0.2.2-rc.5_a', 'node_modules', '@deepseek-ai', 'dsh-subprocess-local')
@@ -143,7 +143,9 @@ test('the owner version string is not a runtime Koffi version gate', t => {
   assert.equal(koffiPackageName(resolveDshKoffi(value.anchor)), 'koffi')
 })
 
-test('a changed owner Koffi version string does not block the real bridge', { skip: DARWIN_ONLY, timeout: 60_000 }, t => {
+test('a changed owner Koffi version string does not block the real bridge', { timeout: 60_000 }, t => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
   const value = fixture(t, { wrapped: true, declaredVersion: '^999.0.0' })
   const read = runNativeRead({ SPLIT_PROCESS_DSH_ANCHOR: value.anchor, NODE_PATH: '' })
   assert.equal(read.status, 0, read.stderr)
@@ -181,7 +183,9 @@ test('a pnpm virtual-store DSH closure resolves through its .mise store', t => {
   assert.ok(realpathSync(entry).includes(`${join('node_modules', '.mise')}`))
 })
 
-test('the real Darwin bridge reads through the fixture anchor, never a polluted NODE_PATH', { skip: DARWIN_ONLY, timeout: 60_000 }, t => {
+test('the real Darwin bridge reads through the fixture anchor, never a polluted NODE_PATH', { timeout: 60_000 }, t => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
   const value = fixture(t, { wrapped: true })
   const cleanMarker = value.marker
   assert.ok(cleanMarker !== undefined, 'the wrapped fixture must expose its load marker')
@@ -214,7 +218,9 @@ test('the real Darwin bridge reads through the fixture anchor, never a polluted 
   assert.ok(existsSync(cleanMarker), 'the fixture Koffi wrapper must still be the loaded module under pollution')
 })
 
-test('explicit Darwin installation anchors reject unavailable Koffi and recover within the same process', { skip: DARWIN_ONLY, timeout: 60_000 }, t => {
+test('explicit Darwin installation anchors reject unavailable Koffi and recover within the same process', { timeout: 60_000 }, t => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
   const available = fixture(t, { wrapped: true })
   const unavailable = fixture(t, { koffi: false })
   const identity = pathToFileURL(join(ROOT, 'src', 'runtime', 'native-process', 'identity.ts')).href
@@ -239,7 +245,9 @@ test('explicit Darwin installation anchors reject unavailable Koffi and recover 
   assert.equal(result.status, 0, result.stderr)
 })
 
-test('a Direct launcher entry wins over an inherited Split anchor', { skip: DARWIN_ONLY, timeout: 60_000 }, t => {
+test('a Direct launcher entry wins over an inherited Split anchor', { timeout: 60_000 }, t => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
   const inherited = fixture(t, { wrapped: true })
   const direct = fixture(t, { wrapped: true })
   const entry = join(direct.root, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
@@ -265,7 +273,9 @@ test('a Direct launcher entry wins over an inherited Split anchor', { skip: DARW
 const NATIVE_NAMING_ONLY = process.platform !== 'darwin' && process.platform !== 'win32'
   ? 'native thread naming requires macOS or Windows' : false
 
-test('names the calling native thread through the installed DSH Koffi owner', { skip: NATIVE_NAMING_ONLY, timeout: 60_000 }, t => {
+test('names the calling native thread through the installed DSH Koffi owner', { timeout: 60_000 }, t => {
+  const reason = NATIVE_NAMING_ONLY
+  if (reason) t.skip(reason)
   const value = fixture(t, { wrapped: true })
   const naming = pathToFileURL(join(ROOT, 'src', 'runtime', 'process', 'thread-name.ts')).href
   const resolver = pathToFileURL(join(ROOT, 'src', 'runtime', 'native-process', 'installed-dsh.ts')).href
@@ -322,7 +332,9 @@ test('names the calling native thread through the installed DSH Koffi owner', { 
   assert.equal(result.status, 0, result.stderr)
 })
 
-test('missing native naming dependency reports unavailability without throwing', { skip: NATIVE_NAMING_ONLY }, t => {
+test('missing native naming dependency reports unavailability without throwing', t => {
+  const reason = NATIVE_NAMING_ONLY
+  if (reason) t.skip(reason)
   const value = fixture(t, { koffi: false })
   const warnings: unknown[] = []
   assert.doesNotThrow(() => nameMainThread('xmdsh-host', value.anchor, {

@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import {
   assertLaunchdProfileBinding,
@@ -64,7 +64,7 @@ interface Fixture {
 }
 
 function fixture(t: TestContext): Fixture {
-  const lifecycle = testLifecycle(t)
+  const lifecycle = testLifecycle({ after: t.onTestFinished })
   const root = lifecycle.tempDir('launchd-adapter-')
   const accountHome = join(root, 'account-home')
   const dshHome = join(root, 'dsh-home')
@@ -368,7 +368,9 @@ test('launchctl print parsing accepts no program/arguments and arbitrary user cw
   assert.equal((withExtra as LaunchdLoadedService).environment.MY_FLAG, '1')
 })
 
-test('service matching requires the same loaded source and core profile anchors, never the default template', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+test('service matching requires the same loaded source and core profile anchors, never the default template', t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const deps = depsOf(fx)
   assert.equal(inspectOwnedLaunchdUnit(fx.facts, deps).kind, 'none')
@@ -416,7 +418,9 @@ test('inspect with no LaunchAgents chain is a side-effect-free none', t => {
   assert.equal(existsSync(join(fx.accountHome, 'Library')), false, 'inspection must not create directories')
 })
 
-test('owned plist inspection refuses a wrong label, owner or full scope', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+test('owned plist inspection refuses a wrong label, owner or full scope', t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
   const canonical = renderLaunchdPlist(fx.facts)
@@ -433,7 +437,9 @@ test('owned plist inspection refuses a wrong label, owner or full scope', { skip
   }
 })
 
-test('install writes one 0600 plist with the stable named entry and no bootstrap, kickstart or bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install writes one 0600 plist with the stable named entry and no bootstrap, kickstart or bootout', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const result = await installLaunchdUnit(fx.facts, depsOf(fx, { launchctl: launchctl.run }))
@@ -451,7 +457,9 @@ test('install writes one 0600 plist with the stable named entry and no bootstrap
   ], 'install checks the domain and same-label source but never starts/stops a job')
 })
 
-test('install is idempotent and never rewrites a same-identity user plist', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install is idempotent and never rewrites a same-identity user plist', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -464,7 +472,9 @@ test('install is idempotent and never rewrites a same-identity user plist', { sk
   assert.equal(readFileSync(first.filePath, 'utf8'), edited, 'an existing same-owner plist is never rewritten')
 })
 
-test('install refuses a foreign file and a symlink without overwriting', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install refuses a foreign file and a symlink without overwriting', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const dir = join(fx.accountHome, 'Library', 'LaunchAgents')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -486,7 +496,9 @@ test('install refuses a foreign file and a symlink without overwriting', { skip:
   unlinkSync(path)
 })
 
-test('install reuses an owned old-format plist byte-for-byte without bootstrap or kickstart', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install reuses an owned old-format plist byte-for-byte without bootstrap or kickstart', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const dir = join(fx.accountHome, 'Library', 'LaunchAgents')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -506,7 +518,9 @@ test('install reuses an owned old-format plist byte-for-byte without bootstrap o
     'a repeated install never starts or stops the job')
 })
 
-test('install refuses a same-label job loaded from another source and writes nothing', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install refuses a same-label job loaded from another source and writes nothing', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const foreignPath = join(fx.root, 'foreign', 'foreign.plist')
   mkdirSync(join(fx.root, 'foreign'), { recursive: true, mode: 0o700 })
@@ -519,7 +533,9 @@ test('install refuses a same-label job loaded from another source and writes not
   assert.equal(existsSync(plistPathOf(fx)), false, 'no plist may be written while a foreign job owns the label')
 })
 
-test('install refuses a same-path loaded job when the owned plist is absent', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install refuses a same-path loaded job when the owned plist is absent', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: true })
   await assert.rejects(
@@ -529,7 +545,9 @@ test('install refuses a same-path loaded job when the owned plist is absent', { 
   assert.equal(existsSync(plistPathOf(fx)), false, 'a loaded job whose source file is gone must not receive a new unproven plist')
 })
 
-test('install fails closed when the user GUI domain is unavailable', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install fails closed when the user GUI domain is unavailable', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const run: LaunchctlRunner = async args => {
     if (args[0] === 'print' && args[1] === `gui/${String(UID)}`) return exited(112, '', 'Could not find domain')
@@ -544,7 +562,9 @@ test('install fails closed when the user GUI domain is unavailable', { skip: NAT
 
 // ── start / stop / uninstall ownership ─────────────────────────────────────
 
-test('install rolls back its own new plist when post-install verification fails', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install rolls back its own new plist when post-install verification fails', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const deps = depsOf(fx, {
     verifyInstalledUnit: () => {
@@ -558,7 +578,9 @@ test('install rolls back its own new plist when post-install verification fails'
   assert.equal(existsSync(plistPathOf(fx)), false, 'a failed new install must not leave an unverified plist behind')
 })
 
-test('install preserves a changed replacement when post-install verification fails', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('install preserves a changed replacement when post-install verification fails', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const path = plistPathOf(fx)
   const deps = depsOf(fx, {
@@ -574,7 +596,9 @@ test('install preserves a changed replacement when post-install verification fai
   assert.equal(readFileSync(path, 'utf8'), 'foreign replacement\n', 'a changed replacement is never unlinked')
 })
 
-test('existing FIFO log sinks are refused promptly with bounded evidence', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+test('existing FIFO log sinks are refused promptly with bounded evidence', t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const moduleUrl = new URL('../../src/app/remote-process/local-host-launchd.ts', import.meta.url).href
   const probe = (path: string): { readonly status: number | null; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean } => {
     const script = [
@@ -614,7 +638,9 @@ test('existing FIFO log sinks are refused promptly with bounded evidence', { ski
   assert.equal(readFileSync(regular.stdout, 'utf8'), 'keep me\n', 'an existing regular log is never truncated')
 })
 
-test('start bootstraps then kickstarts exactly once and prepares private 0600 logs', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start bootstraps then kickstarts exactly once and prepares private 0600 logs', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const logs = launchdLogPaths(fx.facts.scopeDir)
   writeFileSync(logs.stdout, 'previous stdout\n', { mode: 0o600 })
@@ -635,7 +661,9 @@ test('start bootstraps then kickstarts exactly once and prepares private 0600 lo
   assert.equal(readFileSync(logs.stdout, 'utf8'), 'previous stdout\n', 'starting never truncates existing private logs')
 })
 
-test('start reuses a running job without bootstrap or kickstart', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start reuses a running job without bootstrap or kickstart', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -649,7 +677,9 @@ test('start reuses a running job without bootstrap or kickstart', { skip: NATIVE
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]])
 })
 
-test('start reloads a loaded idle job from the edited on-disk plist before kickstart', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start reloads a loaded idle job from the edited on-disk plist before kickstart', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -678,7 +708,9 @@ test('start reloads a loaded idle job from the edited on-disk plist before kicks
   assert.equal(readFileSync(installed.filePath, 'utf8'), edited, 'reloading never rewrites the user plist')
 })
 
-test('start submits one request for an already spawn-scheduled job without reloading or kickstarting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start submits one request for an already spawn-scheduled job without reloading or kickstarting it', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -694,7 +726,9 @@ test('start submits one request for an already spawn-scheduled job without reloa
     'a launchd-confirmed spawn request is left to the authenticated readiness wait')
 })
 
-test('start accepts a spawn-scheduled job reported right after its own bootstrap without kickstarting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start accepts a spawn-scheduled job reported right after its own bootstrap without kickstarting it', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false }, { afterBootstrap: 'spawn scheduled' })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -709,7 +743,9 @@ test('start accepts a spawn-scheduled job reported right after its own bootstrap
   ], 'an accepted bootstrap must not be followed by a second destructive transition')
 })
 
-test('start accepts the same-source spawn-scheduled job that won a bootstrap race without kickstarting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start accepts the same-source spawn-scheduled job that won a bootstrap race without kickstarting it', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false }, { afterBootstrap: 'spawn scheduled', bootstrapFailure: true })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -724,7 +760,9 @@ test('start accepts the same-source spawn-scheduled job that won a bootstrap rac
   ], 'a concurrent same-source bootstrap is reused instead of being kickstarted again')
 })
 
-test('start refuses an unrecognizable loaded job state without touching the job', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start refuses an unrecognizable loaded job state without touching the job', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -750,7 +788,9 @@ test('start refuses an unrecognizable loaded job state without touching the job'
   assert.deepEqual(base.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'an unclassifiable job is never booted out or kickstarted')
 })
 
-test('start refuses a loaded job from a foreign source plist even with matching anchors', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start refuses a loaded job from a foreign source plist even with matching anchors', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -768,7 +808,9 @@ test('start refuses a loaded job from a foreign source plist even with matching 
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'a foreign loaded source is never kickstarted')
 })
 
-test('start reuses a loaded job whose program was customized but whose source and anchors match', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start reuses a loaded job whose program was customized but whose source and anchors match', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -784,7 +826,9 @@ test('start reuses a loaded job whose program was customized but whose source an
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'a user-customized running job is reused, not treated as foreign')
 })
 
-test('start re-proves the plist identity after the async inspection and before bootstrap', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start re-proves the plist identity after the async inspection and before bootstrap', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -808,7 +852,9 @@ test('start re-proves the plist identity after the async inspection and before b
   assert.equal(base.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart'), false, 'a plist changed after inspection is never bootstrapped')
 })
 
-test('start allows a comment-only plist edit and never rewrites the user bytes', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start allows a comment-only plist edit and never rewrites the user bytes', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -827,7 +873,9 @@ test('start allows a comment-only plist edit and never rewrites the user bytes',
   assert.equal(readFileSync(installed.filePath, 'utf8'), edited, 'starting never rewrites the user file')
 })
 
-test('start executes a legal RunAtLoad=true user edit through launchd instead of rejecting it', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start executes a legal RunAtLoad=true user edit through launchd instead of rejecting it', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -848,7 +896,9 @@ test('start executes a legal RunAtLoad=true user edit through launchd instead of
   assert.equal(readFileSync(installed.filePath, 'utf8'), changed, 'starting never rewrites the user plist')
 })
 
-test('start executes a user-customized ProgramArguments/cwd/log sinks through launchd', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('start executes a user-customized ProgramArguments/cwd/log sinks through launchd', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -869,7 +919,9 @@ test('start executes a user-customized ProgramArguments/cwd/log sinks through la
   assert.equal(readFileSync(installed.filePath, 'utf8'), changed, 'the user plist bytes are preserved')
 })
 
-test('the profile-binding reader keeps harmless edits and rejects only wrong identity bindings', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+test('the profile-binding reader keeps harmless edits and rejects only wrong identity bindings', t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const canonical = renderLaunchdPlist({ ...fx.facts, hostEntryPath: namedEntryOf(fx) })
   assert.doesNotThrow(() => assertLaunchdProfileBinding(fx.facts, `${canonical}\n<!-- comment -->\n`))
@@ -905,7 +957,9 @@ test('the profile-binding reader keeps harmless edits and rejects only wrong ide
   )
 })
 
-test('owner metadata in XML comments does not make a plist owned', { skip: NATIVE_PLIST_DECODER_SKIP }, t => {
+test('owner metadata in XML comments does not make a plist owned', t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const deps = depsOf(fx)
   mkdirSync(join(fx.accountHome, 'Library', 'LaunchAgents'), { recursive: true, mode: 0o700 })
@@ -923,7 +977,9 @@ test('owner metadata in XML comments does not make a plist owned', { skip: NATIV
   )
 })
 
-test('stop boots out only a matched job, verifies removal and never signals twice', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('stop boots out only a matched job, verifies removal and never signals twice', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -963,7 +1019,9 @@ test('stop boots out only a matched job, verifies removal and never signals twic
   assert.deepEqual(launchctl.calls, [['print', `gui/${String(UID)}/${unit.label}`]], 'an already removed job is an idempotent no-op')
 })
 
-test('stop refuses to boot out a foreign or mismatched loaded job', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('stop refuses to boot out a foreign or mismatched loaded job', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -981,7 +1039,9 @@ test('stop refuses to boot out a foreign or mismatched loaded job', { skip: NATI
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false, 'a mismatched job is never booted out')
 })
 
-test('ordinary idle reload refuses a job that becomes running during reload without an explicit capture', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('ordinary idle reload refuses a job that becomes running during reload without an explicit capture', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1010,7 +1070,9 @@ test('ordinary idle reload refuses a job that becomes running during reload with
   assert.equal(base.calls.some(args => args[0] === 'kickstart'), false, 'a refused idle reload must never kickstart')
 })
 
-test('ordinary idle reload refuses a job that enters spawn scheduled during reload without an explicit capture', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('ordinary idle reload refuses a job that enters spawn scheduled during reload without an explicit capture', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1039,7 +1101,9 @@ test('ordinary idle reload refuses a job that enters spawn scheduled during relo
   assert.equal(base.calls.some(args => args[0] === 'kickstart'), false, 'a refused idle reload must never kickstart')
 })
 
-test('stop re-proves the plist identity after the async inspection and before bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('stop re-proves the plist identity after the async inspection and before bootout', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1066,7 +1130,9 @@ test('stop re-proves the plist identity after the async inspection and before bo
   assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a plist changed after inspection is never booted out')
 })
 
-test('uninstall awaits capture terminal proof before unlinking plist and keeps plist on terminal failure', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('uninstall awaits capture terminal proof before unlinking plist and keeps plist on terminal failure', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1115,7 +1181,9 @@ test('uninstall awaits capture terminal proof before unlinking plist and keeps p
   assert.equal(existsSync(installed2.filePath), true, 'terminal verification failure must preserve the plist')
 })
 
-test('uninstall refuses a plist whose captured identity changed and keeps the file', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('uninstall refuses a plist whose captured identity changed and keeps the file', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1129,7 +1197,9 @@ test('uninstall refuses a plist whose captured identity changed and keeps the fi
   assert.equal(existsSync(installed.filePath), true, 'a changed plist is never removed')
 })
 
-test('uninstall re-proves the plist identity after inspection and before any bootout', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('uninstall re-proves the plist identity after inspection and before any bootout', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const base = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: base.run })
@@ -1160,7 +1230,9 @@ test('uninstall re-proves the plist identity after inspection and before any boo
 
 // ── the public-start wiring ────────────────────────────────────────────────
 
-test('a public managed start uses the installed LaunchAgent instead of the detached process', { skip: process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false }, async t => {
+test('a public managed start uses the installed LaunchAgent instead of the detached process', async t => {
+  const reason = process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1188,7 +1260,9 @@ test('a public managed start uses the installed LaunchAgent instead of the detac
   assert.equal(existsSync(join(fx.scope.dir, 'host.log')), false, 'the managed public start must never spawn the detached Host fallback')
 })
 
-test('a public managed start with requiredNativeTarget refuses a removed LaunchAgent plist without detached fallback', { skip: process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false }, async t => {
+test('a public managed start with requiredNativeTarget refuses a removed LaunchAgent plist without detached fallback', async t => {
+  const reason = process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1211,7 +1285,9 @@ test('a public managed start with requiredNativeTarget refuses a removed LaunchA
   assert.equal(existsSync(join(fx.scope.dir, 'host.log')), false, 'removed LaunchAgent requiredNativeTarget must never fall back to detached spawn')
 })
 
-test('the public managed start reloads an edited idle LaunchAgent before starting', { skip: process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false }, async t => {
+test('the public managed start reloads an edited idle LaunchAgent before starting', async t => {
+  const reason = process.platform !== 'darwin' ? 'the launchd public-start route requires macOS' : false
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1290,7 +1366,9 @@ function nativeDomainAvailable(): boolean {
   return outcome.status === 0
 }
 
-test('native test cleanup refuses a loaded job whose PID is not the captured child', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('native test cleanup refuses a loaded job whose PID is not the captured child', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1306,7 +1384,9 @@ test('native test cleanup refuses a loaded job whose PID is not the captured chi
   assert.equal(existsSync(plistPathOf(fx)), true, 'the plist is preserved when cleanup cannot prove the PID')
 })
 
-test('native test cleanup refuses a running job without a captured PID', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('native test cleanup refuses a running job without a captured PID', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run })
@@ -1321,7 +1401,9 @@ test('native test cleanup refuses a running job without a captured PID', { skip:
   assert.equal(launchctl.calls.some(args => args[0] === 'bootout'), false)
 })
 
-test('native test cleanup bootouts the exact captured PID and removes its plist', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('native test cleanup bootouts the exact captured PID and removes its plist', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run, sleep: async () => {}, now: () => 0 })
@@ -1334,7 +1416,9 @@ test('native test cleanup bootouts the exact captured PID and removes its plist'
   assert.equal(existsSync(plistPathOf(fx)), false)
 })
 
-test('native test cleanup preserves the plist when bootout fails', { skip: NATIVE_PLIST_DECODER_SKIP }, async t => {
+test('native test cleanup preserves the plist when bootout fails', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   const launchctl = fakeLaunchctl(fx, { loaded: false })
   const deps = depsOf(fx, { launchctl: launchctl.run, sleep: async () => {}, now: () => 0 })
@@ -1354,7 +1438,9 @@ test('native test cleanup preserves the plist when bootout fails', { skip: NATIV
   assert.equal(existsSync(plistPathOf(fx)), true, 'a failed bootout preserves the job definition')
 })
 
-test('native launchd bootstrap/kickstart/bootout runs the real foreground entry', { skip: process.platform !== 'darwin' ? 'the native launchd lifecycle requires macOS' : (nativeDomainAvailable() ? false : 'BLOCKED_ENV: the user GUI launchd domain is unavailable') }, async t => {
+test('native launchd bootstrap/kickstart/bootout runs the real foreground entry', { timeout: 60_000 }, async t => {
+  const reason = process.platform !== 'darwin' ? 'the native launchd lifecycle requires macOS' : (nativeDomainAvailable() ? false : 'BLOCKED_ENV: the user GUI launchd domain is unavailable')
+  if (reason) t.skip(reason)
   const fx = fixture(t)
   fx.lifecycle.retainOnCleanupFailure()
   const marker = join(fx.root, 'native-child.marker')
@@ -1385,7 +1471,7 @@ test('native launchd bootstrap/kickstart/bootout runs the real foreground entry'
     try {
       await cleanupNativeLaunchdTest(facts, deps, cleanupPid)
     } catch (error) {
-      t.diagnostic(`native launchd cleanup did not quiesce: ${error instanceof Error ? error.message : String(error)}`)
+      console.warn(`native launchd cleanup did not quiesce: ${error instanceof Error ? error.message : String(error)}`)
       throw error
     }
   })

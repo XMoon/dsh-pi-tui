@@ -18,7 +18,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import test, { before, type TestContext } from 'node:test'
+import { test, beforeAll, type TestContext } from 'vitest'
 import type { AddressInfo } from 'node:net'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { installDarwinKoffiFixture } from '../support/darwin-koffi-fixture.ts'
@@ -78,8 +78,10 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 // The real Darwin identity is verified through the same explicit DSH anchor
 // seam the Split launcher uses; never through an ambient module path.
-before(t => {
-  installDarwinKoffiFixture(t as TestContext)
+beforeAll(() => {
+  let cleanup: (() => void | Promise<void>) | undefined
+  installDarwinKoffiFixture({ after: dispose => { cleanup = dispose } })
+  return cleanup
 })
 
 /** Facts whose owner is the Linux /proc + abstract-socket implementation. */
@@ -96,7 +98,7 @@ interface Fixture {
 
 /** One installed-package + profile fixture under a fresh 0700 temp root. */
 function fixture(t: TestContext, version = '0.5.4', dshVersion = '0.2.1-rc.4'): Fixture {
-  const root = testLifecycle(t).tempDir('dsh-m4-b1-test-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-m4-b1-test-')
   const home = join(root, 'dsh-home')
   const profile = join(root, 'profiles', 'pi-tui')
   const packageRoot = join(root, 'package')
@@ -256,7 +258,7 @@ test('one canonical profile yields one scope across DSH homes, symlinked spellin
 
     // Compare against metadata-free inspectProfileScope under damaged package / runtime inputs:
     // scope identity derives purely from dshHome + canonical profileRealpath.
-    const damagedRoot = testLifecycle(t).tempDir('dsh-m4-b1-damaged-meta-')
+    const damagedRoot = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-m4-b1-damaged-meta-')
     const damagedHome = join(damagedRoot, 'dsh-home')
     const missingPackageRoot = join(damagedRoot, 'missing-package')
     mkdirSync(damagedHome, { recursive: true, mode: 0o700 })
@@ -448,7 +450,9 @@ test('a final registry symlink is rejected while each platform enforces its run-
   }
 })
 
-test('Linux process starttime identifies the live Host and rejects PID reuse', { skip: process.platform !== 'linux' ? 'Linux /proc starttime is the frozen Linux-only contract' : false }, t => {
+test('Linux process starttime identifies the live Host and rejects PID reuse', t => {
+  const reason = process.platform !== 'linux' ? 'Linux /proc starttime is the frozen Linux-only contract' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -654,7 +658,9 @@ test('registry token injection, wrong origin and a launch naming another instanc
   }
 })
 
-test('an existing 0755/0775 run chain is accepted without chmodding and new components are 0700', LINUX_ONLY, t => {
+test('an existing 0755/0775 run chain is accepted without chmodding and new components are 0700', t => {
+  const reason = LINUX_ONLY.skip
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const runRoot = join(value.home, 'run')
@@ -684,7 +690,9 @@ test('an existing 0755/0775 run chain is accepted without chmodding and new comp
   }
 })
 
-test('foreign-owned official homes and profiles are accepted for read-only POSIX inspection', { skip: process.platform === 'win32' ? 'POSIX scope inspection requires Linux or macOS' : false }, t => {
+test('foreign-owned official homes and profiles are accepted for read-only POSIX inspection', t => {
+  const reason = process.platform === 'win32' ? 'POSIX scope inspection requires Linux or macOS' : false
+  if (reason) t.skip(reason)
   const foreignDirectory = process.platform === 'linux' ? '/tmp' : '/System'
   const foreignInfo = lstatSync(foreignDirectory)
   const uid = process.getuid?.()
@@ -818,7 +826,9 @@ test('readKernelProcess returns the current platform identity and a definitive a
   assert.deepEqual(members, [])
 })
 
-test('a definite missing PID is dead, while unreadable or malformed proc data is unavailable', { skip: process.platform !== 'linux' ? 'Linux /proc classification requires Linux' : false }, t => {
+test('a definite missing PID is dead, while unreadable or malformed proc data is unavailable', t => {
+  const reason = process.platform !== 'linux' ? 'Linux /proc classification requires Linux' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -861,7 +871,9 @@ test('a definite missing PID is dead, while unreadable or malformed proc data is
   }
 })
 
-test('a real unreaped child zombie is dead and the kernel Host seat is claimable', { skip: process.platform !== 'linux' ? 'Linux /proc zombie and abstract-seat contract requires Linux' : false }, async t => {
+test('a real unreaped child zombie is dead and the kernel Host seat is claimable', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux /proc zombie and abstract-seat contract requires Linux' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -913,7 +925,7 @@ test('a real unreaped child zombie is dead and the kernel Host seat is claimable
 })
 
 test('scratch removal is containment-scoped', t => {
-  const root = testLifecycle(t).tempDir('dsh-m4-b1-scratch-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-m4-b1-scratch-')
   const scopeDir = join(root, 'scope')
   mkdirSync(scopeDir, { mode: 0o700 })
   const owned = join(scopeDir, 'host-scratch-owned')
@@ -1359,7 +1371,9 @@ test('expected-instance handoff attaches only the exact authenticated Host and n
   }
 })
 
-test('macOS publishes and re-proves the complete schema 2 kernel identity', { skip: process.platform !== 'darwin' ? 'Darwin libproc identity requires macOS' : false }, t => {
+test('macOS publishes and re-proves the complete schema 2 kernel identity', t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin libproc identity requires macOS' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -1458,7 +1472,9 @@ test('macOS publishes and re-proves the complete schema 2 kernel identity', { sk
   }
 })
 
-test('macOS dispatches one exclusive kernel seat per profile scope', { skip: process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false }, async t => {
+test('macOS dispatches one exclusive kernel seat per profile scope', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false
+  if (reason) t.skip(reason)
   const first = fixture(t)
   const second = fixture(t)
   try {
@@ -1640,7 +1656,9 @@ test('sameKernelProcess distinguishes Win32 SID and creation FILETIME exactly', 
   assert.equal(sameKernelProcess(identity, { kind: 'unknown', code: 'ACCESS_DENIED' }), 'unknown')
 })
 
-test('the schema 1 registry persists the frozen key order', { skip: process.platform !== 'linux' ? 'Linux schema 1 is the frozen Linux-only bytes contract' : false }, t => {
+test('the schema 1 registry persists the frozen key order', t => {
+  const reason = process.platform !== 'linux' ? 'Linux schema 1 is the frozen Linux-only bytes contract' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -1675,7 +1693,9 @@ test('the schema 1 registry persists the frozen key order', { skip: process.plat
   }
 })
 
-test('the schema 2 publication keeps the canonical Darwin key order', { skip: process.platform !== 'darwin' ? 'Darwin schema 2 requires the real libproc identity' : false }, t => {
+test('the schema 2 publication keeps the canonical Darwin key order', t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin schema 2 requires the real libproc identity' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -1715,8 +1735,10 @@ test('the schema 2 publication keeps the canonical Darwin key order', { skip: pr
   }
 })
 
-test('two DSH homes aliasing one canonical profile share ONE global Darwin Host seat', { skip: process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false }, async t => {
-  const root = testLifecycle(t).tempDir('dsh-cross-home-')
+test('two DSH homes aliasing one canonical profile share ONE global Darwin Host seat', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false
+  if (reason) t.skip(reason)
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-cross-home-')
   const packageRoot = join(root, 'package')
   mkdirSync(join(packageRoot, 'dist'), { recursive: true, mode: 0o700 })
   writeFileSync(join(packageRoot, 'package.json'), `${JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.7' })}\n`)
@@ -1761,7 +1783,9 @@ test('two DSH homes aliasing one canonical profile share ONE global Darwin Host 
   await afterRelease.close()
 })
 
-test('the global Darwin Host seat refuses unsafe account-home chains', { skip: process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false }, async t => {
+test('the global Darwin Host seat refuses unsafe account-home chains', async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -1795,7 +1819,9 @@ test('the global Darwin Host seat refuses unsafe account-home chains', { skip: p
   }
 })
 
-test('a SIGKILLed global Darwin Host-seat holder releases the kernel claim', { skip: process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false, timeout: 60_000 }, async t => {
+test('a SIGKILLed global Darwin Host-seat holder releases the kernel claim', { timeout: 60_000 }, async t => {
+  const reason = process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false
+  if (reason) t.skip(reason)
   const value = fixture(t)
   const accountHome = join(value.root, 'account-home')
   mkdirSync(accountHome, { mode: 0o700 })

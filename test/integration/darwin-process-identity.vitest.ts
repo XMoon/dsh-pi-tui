@@ -19,7 +19,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
-import test, { before, type TestContext } from 'node:test'
+import { test, beforeAll, type TestContext } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { installDarwinKoffiFixture } from '../support/darwin-koffi-fixture.ts'
@@ -36,8 +36,10 @@ const DUMP_SOURCE = fileURLToPath(new URL('../fixtures/darwin-identity/pid_ident
 
 // The real libproc bridge resolves Koffi through the installed DSH anchor.
 // A top-level hook installs an explicit fixture anchor before any test reads.
-before(t => {
-  installDarwinKoffiFixture(t as TestContext)
+beforeAll(() => {
+  let cleanup: (() => void | Promise<void>) | undefined
+  installDarwinKoffiFixture({ after: dispose => { cleanup = dispose } })
+  return cleanup
 })
 
 /** Poll `check` until it returns a non-undefined value or the deadline expires. */
@@ -77,8 +79,10 @@ function darwinIdentity(pid: number): DarwinKernelProcessIdentity {
   return observation.identity as DarwinKernelProcessIdentity
 }
 
-test('the TypeScript bridge agrees with an independent C libproc reader', { skip: DARWIN_ONLY, timeout: 60_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('the TypeScript bridge agrees with an independent C libproc reader', { timeout: 60_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('darwin-identity-c-')
   const binary = join(dir, 'pid_identity_dump')
   const compiled = spawnSync('cc', ['-O0', '-o', binary, DUMP_SOURCE], { encoding: 'utf8' })
@@ -118,8 +122,10 @@ test('the TypeScript bridge agrees with an independent C libproc reader', { skip
   }
 })
 
-test('a live child identity is bracketed, stable and distinct; a reaped child reads as gone', { skip: DARWIN_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('a live child identity is bracketed, stable and distinct; a reaped child reads as gone', { timeout: 30_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   life.tempDir('darwin-identity-live-')
   const child = startDetached('/bin/sh', ['-c', 'sleep 60'])
   const pid = pidOf(child)
@@ -147,8 +153,10 @@ test('a live child identity is bracketed, stable and distinct; a reaped child re
   }, 5_000, `reaped pid ${pid}`)
 })
 
-test('permission, absence and out-of-group negatives are classified, never guessed', { skip: DARWIN_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('permission, absence and out-of-group negatives are classified, never guessed', { timeout: 30_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   life.tempDir('darwin-identity-neg-')
   // pid 1 exists but this user may not inspect it: `unknown/ACCESS_DENIED`
   // must never be treated as dead or as an identity.
@@ -160,8 +168,10 @@ test('permission, absence and out-of-group negatives are classified, never guess
   assert.deepEqual(listKernelGroupMembers(4_194_304), [])
 })
 
-test('group membership is bracketed by pgid and sid and disappears with the group', { skip: DARWIN_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('group membership is bracketed by pgid and sid and disappears with the group', { timeout: 30_000 }, async (t) => {
+  const reason = DARWIN_ONLY
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
   life.tempDir('darwin-identity-group-')
   // The leader is the session/group leader; both descendants stay in it.
   const child = startDetached('/bin/sh', ['-c', 'sleep 60 & sleep 60 & wait'])

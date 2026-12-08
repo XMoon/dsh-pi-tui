@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import {
   INVALID_HOST_PATH_MODE,
   resolveHostPath,
@@ -24,7 +24,7 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 /** One run-owned real directory. */
 function tempRoot(t: TestContext): string {
-  return testLifecycle(t).tempDir('dsh-pi-tui-host-environment-')
+  return testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pi-tui-host-environment-')
 }
 
 /** Create and return one real directory. */
@@ -335,8 +335,7 @@ test('real filesystem entries: dangling links and regular files are absent, a di
   assert.equal(regularFile.skippedInaccessibleCount, 0)
 })
 
-test('inherit leaves every PATH shape untouched and consults neither home nor the filesystem', t => {
-  const root = tempRoot(t)
+test('inherit leaves every PATH shape untouched and consults neither home nor the filesystem', () => {
   const untouched = [
     resolveHostPath({
       env: { PATH: undefined, DSH_PI_TUI_HOST_PATH_MODE: 'inherit' },
