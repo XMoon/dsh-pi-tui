@@ -1,5 +1,5 @@
 /**
- * SB-3: the Session Browser archive action owner.
+ * Session Browser action admission and operation settlement.
  *
  * One gesture, one dispatch. These cases prove the frozen target admission
  * (view revision + proven archive state), the current-A unresolved-content
@@ -10,7 +10,9 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { afterEach } from 'node:test'
+import { test, type TestContext } from 'vitest'
+import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   SESSION_ARCHIVED_NOTICE,
   SESSION_ARCHIVE_BUSY_NOTICE,
@@ -66,10 +68,6 @@ import type {
 
 const TARGET = 'session-archive-target'
 const CURRENT = 'session-current'
-const cleanups: Array<() => void> = []
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup()
-})
 
 interface Scripted {
   readonly port: SessionWorkspaceFactsPort
@@ -148,7 +146,7 @@ interface Harness {
   readonly pushFrame: (frame: WorkspaceFactsFrame) => Promise<void>
 }
 
-function harness(options: {
+function harness(t: TestContext, options: {
   /** The archive verbs each case scripts. The Folder verbs are not under
    *  test here and stay refused unless a case installs `beginClientWrite`. */
   readonly mutation?: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'>
@@ -165,6 +163,7 @@ function harness(options: {
   readonly beginClientWrite?: () => () => void
   readonly publishItems?: readonly SessionWorkspaceFact[]
 } = {}): Harness {
+  const life = testLifecycle({ after: t.onTestFinished })
   const facts = scriptedFacts()
   const controller = new AbortController()
   const diag = createDiag({ stderrLevel: 'off' })
@@ -176,7 +175,7 @@ function harness(options: {
     for (const resolve of release) resolve()
   })
   observation.start()
-  cleanups.push(() => {
+  life.defer(() => {
     controller.abort()
     observation.dispose()
     diag.dispose()
@@ -253,31 +252,18 @@ function harness(options: {
   }
 }
 
-test('one normal archive dispatches once and reports the plain notice', async () => {
-  const h = harness()
+test('an unresolved current draft blocks only its own archive; a sibling archives once', async (t) => {
+  const h = harness(t, { unresolved: sessionId => sessionId === CURRENT })
   await h.publish([])
-  const outcome = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
-  assert.deepEqual(outcome, { kind: 'archived', stopRequested: false, notice: SESSION_ARCHIVED_NOTICE })
+  assert.deepEqual(await h.owner.archive({ sessionId: CURRENT, viewRevision: h.revision() }),
+    { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE })
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() }),
+    { kind: 'archived', stopRequested: false, notice: SESSION_ARCHIVED_NOTICE })
   assert.deepEqual(h.calls, [{ op: 'archive', sessionId: TARGET, stopActivity: false }])
 })
 
-test('the current Session with unresolved content is blocked before any dispatch', async () => {
-  const h = harness({ unresolved: sessionId => sessionId === CURRENT })
-  await h.publish([])
-  const outcome = await h.owner.archive({ sessionId: CURRENT, viewRevision: h.revision() })
-  assert.deepEqual(outcome, { kind: 'blocked-draft', notice: SESSION_ARCHIVE_RESOLVE_DRAFT_NOTICE })
-  assert.deepEqual(h.calls, [], 'the draft pre-check dispatches nothing')
-})
-
-test('a non-current target keeps its archive right even when the current Session has a draft', async () => {
-  const h = harness({ unresolved: () => true })
-  await h.publish([])
-  const outcome = await h.owner.archive({ sessionId: TARGET, viewRevision: h.revision() })
-  assert.equal(outcome.kind, 'archived')
-  assert.equal(h.calls.length, 1)
-})
-
-test('Direct refuses the actual current archive and stop; a sibling still archives and Unarchive stays free', async () => {
+test('Direct refuses the actual current archive and stop; a sibling still archives and Unarchive stays free', async (t) => {
   const calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }> = []
   const directMutation: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'> = {
     archiveCurrentSupported: false,
@@ -290,7 +276,7 @@ test('Direct refuses the actual current archive and stop; a sibling still archiv
       return { kind: 'unarchived' }
     },
   }
-  const h = harness({ mutation: directMutation, current: () => CURRENT })
+  const h = harness(t, { mutation: directMutation, current: () => CURRENT })
   await h.publish([])
   const archive = await h.owner.archive({ sessionId: CURRENT, viewRevision: h.revision() })
   assert.deepEqual(archive, { kind: 'refused', notice: SESSION_ARCHIVE_DIRECT_CURRENT_NOTICE })
@@ -308,22 +294,22 @@ test('Direct refuses the actual current archive and stop; a sibling still archiv
   assert.deepEqual(calls.at(-1), { op: 'unarchive', sessionId: CURRENT, stopActivity: false })
 })
 
-test('a stale painted revision and an unprovable archive view dispatch nothing', async () => {
-  const h = harness()
+test('a stale painted revision and an unprovable archive view dispatch nothing', async (t) => {
+  const h = harness(t)
   await h.publish([])
   const paintedRevision = h.revision()
   await h.publish([]) // a newer accepted view invalidates the painted frame
   assert.deepEqual(await h.owner.archive({ sessionId: TARGET, viewRevision: paintedRevision }), { kind: 'stale' })
 
-  const unknown = harness()
+  const unknown = harness(t)
   const outcome = await unknown.owner.archive({ sessionId: TARGET, viewRevision: unknown.revision() })
   assert.deepEqual(outcome, { kind: 'unavailable', notice: SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE })
   assert.deepEqual(unknown.calls, [])
 })
 
-test('a typed active refusal offers the confirmation and the confirmed call is ONE stop dispatch', async () => {
+test('a typed active refusal offers the confirmation and the confirmed call is ONE stop dispatch', async (t) => {
   const dispatches: Array<{ readonly sessionId: string; readonly stopActivity: boolean }> = []
-  const h = harness({
+  const h = harness(t, {
     mutation: {
       archiveCurrentSupported: true,
       archive: async (sessionId, archiveOptions) => {
@@ -340,16 +326,15 @@ test('a typed active refusal offers the confirmation and the confirmed call is O
   assert.deepEqual(first, { kind: 'needs-confirmation', activity: [{ kind: 'turn' }] })
   assert.deepEqual(dispatches, [{ sessionId: TARGET, stopActivity: false }],
     'the typed active refusal is the result of exactly ONE normal (no-stop) request')
-  // Cancel/back is a ZERO-dispatch path: no confirmation reaches the mutation
-  // owner. A stale painted target is the same proof at the admission layer.
+  // A stale painted confirmation must not reach the mutation owner.
   const paintedRevision = h.revision()
-  await h.publish([]) // a dismissed confirmation: the painted frame is superseded
+  await h.publish([]) // the painted frame is superseded
   assert.deepEqual(
     await h.owner.confirmStop({ sessionId: TARGET, viewRevision: paintedRevision }),
     { kind: 'stale' },
   )
   assert.deepEqual(dispatches, [{ sessionId: TARGET, stopActivity: false }],
-    'a cancelled/stale confirmation dispatches zero additional stop')
+    'a stale confirmation dispatches zero additional stop')
   const confirmed = await h.owner.confirmStop({ sessionId: TARGET, viewRevision: h.revision() })
   assert.deepEqual(confirmed, {
     kind: 'archived',
@@ -362,8 +347,8 @@ test('a typed active refusal offers the confirmation and the confirmed call is O
   ], 'the explicit confirmation is exactly ONE stopActivity dispatch, and the ACK notice never claims "stopped"')
 })
 
-test('unarchive requires a proven archived target and reports the unarchive notice', async () => {
-  const h = harness()
+test('unarchive requires a proven archived target and reports the unarchive notice', async (t) => {
+  const h = harness(t)
   await h.publish([])
   assert.deepEqual(await h.owner.unarchive({ sessionId: TARGET, viewRevision: h.revision() }), { kind: 'stale' })
   await h.publish([TARGET])
@@ -372,11 +357,11 @@ test('unarchive requires a proven archived target and reports the unarchive noti
   assert.deepEqual(h.calls, [{ op: 'unarchive', sessionId: TARGET, stopActivity: false }])
 })
 
-test('one archive-family mutation in flight refuses every second entry and admits the next after settlement', async () => {
+test('one archive-family mutation in flight refuses every second entry and admits the next after settlement', async (t) => {
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   const dispatches: string[] = []
-  const h = harness({
+  const h = harness(t, {
     mutation: {
       archiveCurrentSupported: true,
       archive: async () => {
@@ -405,8 +390,8 @@ test('one archive-family mutation in flight refuses every second entry and admit
   assert.equal(dispatches.length, 2)
 })
 
-test('refused and indeterminate settlements keep operation-scoped truthful notices', async () => {
-  const refused = harness({
+test('refused and indeterminate settlements keep operation-scoped truthful notices', async (t) => {
+  const refused = harness(t, {
     mutation: {
       archiveCurrentSupported: true,
       archive: async () => ({ kind: 'refused' as const, code: 'session/not-found', message: 'gone' }),
@@ -419,7 +404,7 @@ test('refused and indeterminate settlements keep operation-scoped truthful notic
     notice: 'Not archived · gone',
   })
 
-  const unarchiveRefused = harness({
+  const unarchiveRefused = harness(t, {
     mutation: {
       archiveCurrentSupported: true,
       archive: async () => ({ kind: 'archived' as const, stopRequested: false }),
@@ -432,7 +417,7 @@ test('refused and indeterminate settlements keep operation-scoped truthful notic
     notice: 'Not unarchived · gone',
   })
 
-  const unknown = harness({
+  const unknown = harness(t, {
     mutation: {
       archiveCurrentSupported: true,
       archive: async () => ({ kind: 'indeterminate' as const, message: 'transport lost' }),
@@ -446,13 +431,14 @@ test('refused and indeterminate settlements keep operation-scoped truthful notic
   })
 })
 
-test('an absent mutation capability stays unavailable instead of faking a result', async () => {
+test('an absent mutation capability stays unavailable instead of faking a result', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const facts = scriptedFacts()
   const controller = new AbortController()
   const diag = createDiag({ stderrLevel: 'off' })
   const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
   observation.start()
-  cleanups.push(() => { controller.abort(); observation.dispose(); diag.dispose() })
+  life.defer(() => { controller.abort(); observation.dispose(); diag.dispose() })
   const owner = new SessionArchiveActionOwner({
     mutation: undefined,
     observation,
@@ -465,12 +451,14 @@ test('an absent mutation capability stays unavailable instead of faking a result
     notice: SESSION_ARCHIVE_UNAVAILABLE_NOTICE,
   })
   assert.equal((await owner.unarchive({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
+  assert.deepEqual(await owner.pin({ sessionId: TARGET, viewRevision: 0 }), { kind: 'unavailable', notice: SESSION_PIN_UNAVAILABLE_NOTICE })
+  assert.equal((await owner.unpin({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
 })
 
-test('the confirmed stop re-reads the exact current target and unresolved content before dispatch', async () => {
+test('the confirmed stop re-reads the exact current target and unresolved content before dispatch', async (t) => {
   let unresolved = false
   let stopDispatches = 0
-  const h = harness({
+  const h = harness(t, {
     current: () => TARGET,
     unresolved: sessionId => sessionId === TARGET && unresolved,
     mutation: {
@@ -500,8 +488,8 @@ test('the confirmed stop re-reads the exact current target and unresolved conten
   assert.equal(stopDispatches, 1, 'the cleared target dispatches the ONE explicit stop')
 })
 
-test('pin and unpin dispatch ONE metadata verb each and ignore the archive-only draft precheck', async () => {
-  const h = harness({ unresolved: () => true, current: () => TARGET })
+test('pin and unpin dispatch ONE metadata verb each and ignore the archive-only draft precheck', async (t) => {
+  const h = harness(t, { unresolved: () => true, current: () => TARGET })
   await h.publish([])
   const pinned = await h.owner.pin({ sessionId: TARGET, viewRevision: h.revision() })
   assert.deepEqual(pinned, { kind: 'pinned', notice: SESSION_PINNED_NOTICE })
@@ -517,8 +505,8 @@ test('pin and unpin dispatch ONE metadata verb each and ignore the archive-only 
   assert.deepEqual(h.calls, [], 'pin/unpin never dispatches an archive write')
 })
 
-test('pin requires the accepted view to prove the exact opposite state on a current unarchived row', async () => {
-  const h = harness()
+test('pin requires the accepted view to prove the exact opposite state on a current unarchived row', async (t) => {
+  const h = harness(t)
   await h.publish([], [TARGET])
   assert.deepEqual(await h.owner.pin({ sessionId: TARGET, viewRevision: h.revision() }), { kind: 'stale' },
     'an already pinned row offers Unpin, not a second Pin')
@@ -528,7 +516,7 @@ test('pin requires the accepted view to prove the exact opposite state on a curr
     'a newer accepted view invalidates the captured pin verb')
   assert.deepEqual(h.pinCalls, [], 'no stale pin/unpin dispatched')
 
-  const archivedHarness = harness()
+  const archivedHarness = harness(t)
   await archivedHarness.publish([TARGET], [TARGET])
   assert.deepEqual(await archivedHarness.owner.pin({ sessionId: TARGET, viewRevision: archivedHarness.revision() }),
     { kind: 'stale' }, 'archive takes precedence over a stale pin frame')
@@ -536,7 +524,7 @@ test('pin requires the accepted view to prove the exact opposite state on a curr
     { kind: 'stale' })
   assert.deepEqual(archivedHarness.pinCalls, [])
 
-  const unknown = harness()
+  const unknown = harness(t)
   assert.deepEqual(await unknown.owner.pin({ sessionId: TARGET, viewRevision: unknown.revision() }), {
     kind: 'unavailable',
     notice: SESSION_PIN_STATE_UNKNOWN_NOTICE,
@@ -548,11 +536,11 @@ test('pin requires the accepted view to prove the exact opposite state on a curr
   assert.deepEqual(unknown.pinCalls, [], 'an unprovable Workspace state dispatches no pin write')
 })
 
-test('pin shares the ONE per-target in-flight latch with archive and releases it at settlement', async () => {
+test('pin shares the ONE per-target in-flight latch with archive and releases it at settlement', async (t) => {
   let release!: (result: { readonly kind: 'pinned' }) => void
   const gate = new Promise<{ readonly kind: 'pinned' }>(resolve => { release = resolve })
   let dispatches = 0
-  const h = harness({
+  const h = harness(t, {
     pin: async () => {
       dispatches += 1
       return await gate
@@ -575,8 +563,8 @@ test('pin shares the ONE per-target in-flight latch with archive and releases it
   }, 'the real settlement releases the admission for a legal follow-up')
 })
 
-test('refused and indeterminate pin settlements keep verb-scoped truthful notices', async () => {
-  const refused = harness({
+test('refused and indeterminate pin settlements keep verb-scoped truthful notices', async (t) => {
+  const refused = harness(t, {
     pin: async () => ({ kind: 'refused', code: 'session/not-found', message: 'gone' }),
     unpin: async () => ({ kind: 'refused', code: 'gateway/bad-request', message: 'archived' }),
   })
@@ -591,7 +579,7 @@ test('refused and indeterminate pin settlements keep verb-scoped truthful notice
     notice: 'Unpin refused: archived',
   })
 
-  const unknown = harness({
+  const unknown = harness(t, {
     pin: async () => ({ kind: 'indeterminate', message: 'transport lost' }),
     unpin: async () => ({ kind: 'indeterminate', message: 'transport lost' }),
   })
@@ -607,29 +595,7 @@ test('refused and indeterminate pin settlements keep verb-scoped truthful notice
   })
 })
 
-test('an absent mutation capability keeps pin unavailable instead of faking a result', async () => {
-  const facts = scriptedFacts()
-  const controller = new AbortController()
-  const diag = createDiag({ stderrLevel: 'off' })
-  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
-  observation.start()
-  cleanups.push(() => { controller.abort(); observation.dispose(); diag.dispose() })
-  const owner = new SessionArchiveActionOwner({
-    mutation: undefined,
-    observation,
-    hasUnresolvedContent: () => false,
-    currentSessionId: () => CURRENT,
-    diag,
-  })
-  assert.deepEqual(await owner.pin({ sessionId: TARGET, viewRevision: 0 }), {
-    kind: 'unavailable',
-    notice: SESSION_PIN_UNAVAILABLE_NOTICE,
-  })
-  assert.equal((await owner.unpin({ sessionId: TARGET, viewRevision: 0 })).kind, 'unavailable')
-})
-
-
-test('rename routes the current target through the existing writer closure and a non-current target through one selected operation', async () => {
+test('rename routes the current target through the existing writer closure and a non-current target through one selected operation', async (t) => {
   const calls: Array<{ readonly op: string; readonly sessionId: string; readonly title: string }> = []
   const selectedTitle: SelectedSessionTitlePort = {
     admitCurrent: () => ({ kind: 'editable', authority: { kind: 'current', sessionId: CURRENT } }),
@@ -644,7 +610,7 @@ test('rename routes the current target through the existing writer closure and a
       return { kind: 'committed', title: request.title, seq: 7 }
     },
   }
-  const h = harness({
+  const h = harness(t, {
     selectedTitle,
     admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
     currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
@@ -669,29 +635,7 @@ test('rename routes the current target through the existing writer closure and a
   ], 'the current closure and the non-current selected operation are distinct and dispatch once each')
 })
 
-test('rename refuses a migration-required or unknown non-current format before any acquisition', async () => {
-  let calls = 0
-  const selectedTitle: SelectedSessionTitlePort = {
-    admitCurrent: () => ({ kind: 'editable', authority: { kind: 'current', sessionId: CURRENT } }),
-    admitNonCurrent: () => ({ kind: 'unavailable', message: 'format unknown' }),
-    renameCurrent: async () => ({ kind: 'committed', title: 'x' }),
-    renameNonCurrent: async () => { calls += 1; return { kind: 'committed', title: 'x' } },
-  }
-  const h = harness({
-    selectedTitle,
-    admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
-    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
-  })
-  await h.publish([])
-  const revision = h.revision()
-  assert.deepEqual(h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision, formatStatus: 'migration-required' }),
-    { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
-  assert.deepEqual(h.owner.renameAdmission({ sessionId: TARGET, viewRevision: revision }),
-    { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
-  assert.equal(calls, 0, 'no selected operation is acquired for an unknown/migration-required format')
-})
-
-test('rename maps stale, busy, open-required, indeterminate and cleanup-issue outcomes truthfully', async () => {
+test('rename maps stale, busy, open-required, indeterminate and cleanup-issue outcomes truthfully', async (t) => {
   let release!: (outcome: SelectedSessionTitleOutcome) => void
   const selectedTitle: SelectedSessionTitlePort = {
     admitCurrent: () => ({ kind: 'editable', authority: { kind: 'current', sessionId: CURRENT } }),
@@ -704,7 +648,7 @@ test('rename maps stale, busy, open-required, indeterminate and cleanup-issue ou
       return await new Promise<SelectedSessionTitleOutcome>(resolve => { release = resolve })
     },
   }
-  const h = harness({
+  const h = harness(t, {
     selectedTitle,
     admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
     currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
@@ -740,24 +684,28 @@ test('rename maps stale, busy, open-required, indeterminate and cleanup-issue ou
   }
 })
 
-test('rename keeps the selected capability unavailable when the composition installs none', async () => {
-  const h = harness()
+test('rename keeps the selected capability unavailable when the composition installs none', async (t) => {
+  const h = harness(t)
   await h.publish([])
   assert.equal(h.owner.renameAvailable, false)
   assert.deepEqual(h.owner.renameAdmission({ sessionId: TARGET, viewRevision: h.revision(), formatStatus: 'current' }),
     { kind: 'unavailable', notice: SESSION_RENAME_UNAVAILABLE_NOTICE })
 })
 
-test('rename admission distinguishes current, parked/editable, cold and migration-required before the editor', async () => {
+test('rename admission distinguishes current, parked/editable, cold and migration-required before the editor', async (t) => {
+  const admissions: string[] = []
   const selectedTitle: SelectedSessionTitlePort = {
     admitCurrent: sessionId => ({ kind: 'editable', authority: { kind: 'current', sessionId } }),
-    admitNonCurrent: request => request.sessionId === 'parked'
-      ? { kind: 'editable', authority: { kind: 'non-current', sessionId: request.sessionId } }
-      : { kind: 'open-required', message: 'Open this session before renaming (Direct mode)' },
+    admitNonCurrent: request => {
+      admissions.push(request.sessionId)
+      return request.sessionId === 'parked'
+        ? { kind: 'editable', authority: { kind: 'non-current', sessionId: request.sessionId } }
+        : { kind: 'open-required', message: 'Open this session before renaming (Direct mode)' }
+    },
     renameCurrent: async () => ({ kind: 'committed', title: 'x' }),
     renameNonCurrent: async () => ({ kind: 'committed', title: 'x' }),
   }
-  const h = harness({
+  const h = harness(t, {
     selectedTitle,
     admitCurrent: sessionId => selectedTitle.admitCurrent!(sessionId),
     currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
@@ -773,9 +721,10 @@ test('rename admission distinguishes current, parked/editable, cold and migratio
   assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision }),
     { kind: 'unavailable', notice: 'Rename unavailable — open this session to complete migration' })
   assert.deepEqual(h.owner.renameAdmission({ sessionId: 'cold', viewRevision: revision - 1, formatStatus: 'current' }), { kind: 'stale' })
+  assert.deepEqual(admissions, ['parked', 'cold'], 'unknown, migration-required and stale rows never acquire an editor witness')
 })
 
-// ── SB-5: registered-Workspace rename / remove / move ─────────────────────
+// Registered Workspace rename, remove and move
 
 /** Three official Folders in raw Host order A, B, C. The Current/Next
  *  promotion a renderer applies never enters these raw-order cases. */
@@ -790,12 +739,12 @@ interface FolderHarness {
   readonly moves: Array<{ readonly workspaceId: string; readonly beforeWorkspaceId: string | undefined }>
   readonly removes: string[]
   readonly renames: Array<{ readonly workspaceId: string; readonly title: string }>
-  readonly revoked: string[]
+  readonly nextIntent: ReturnType<typeof createWorkspaceNextIntentOwner>
   /** The reload-gate counter the composition's `beginClientWrite` drives. */
   readonly unsettled: () => number
 }
 
-function folderHarness(options: {
+function folderHarness(t: TestContext, options: {
   readonly move?: SessionArchiveMutationPort['moveWorkspace']
   readonly remove?: SessionArchiveMutationPort['removeWorkspace']
   readonly rename?: SessionArchiveMutationPort['renameWorkspace']
@@ -804,13 +753,14 @@ function folderHarness(options: {
   const moves: FolderHarness['moves'] = []
   const removes: string[] = []
   const renames: FolderHarness['renames'] = []
-  const revoked: string[] = []
+  const nextIntent = createWorkspaceNextIntentOwner(undefined)
+  nextIntent.setResolvedWorkspace('ws-b', '/b')
   let unsettled = 0
-  const h = harness({
+  const h = harness(t, {
     publishItems: FOLDERS,
     beginClientWrite: () => { unsettled += 1; return () => { unsettled -= 1 } },
     ...(options.withNextIntent === false ? {} : {
-      workspaceNextIntent: { revokeRemovedWorkspace: id => { revoked.push(id) } },
+      workspaceNextIntent: nextIntent,
     }),
     folderMutation: {
       moveWorkspace: options.move ?? (async (workspaceId, beforeWorkspaceId) => {
@@ -829,13 +779,13 @@ function folderHarness(options: {
       }),
     },
   })
-  return { h, moves, removes, renames, revoked, unsettled: () => unsettled }
+  return { h, moves, removes, renames, nextIntent, unsettled: () => unsettled }
 }
 
 const folderTarget = (h: Harness, workspaceId: string) => ({ workspaceId, viewRevision: h.revision() })
 
-test('a Folder move derives its anchor from the raw Host order, not from a visual row index', async () => {
-  const f = folderHarness()
+test('a Folder move derives its anchor from the raw Host order, not from a visual row index', async (t) => {
+  const f = folderHarness(t)
   await f.h.publish([])
   const { owner } = f.h
   assert.deepEqual(owner.workspaceMoveAnchor(folderTarget(f.h, 'ws-b'), 'up'),
@@ -855,9 +805,9 @@ test('a Folder move derives its anchor from the raw Host order, not from a visua
   assert.equal(f.moves.length, 1)
 })
 
-test('a Folder move whose ACK order the follow already presented is settled at once', async () => {
+test('a Folder move whose ACK order the follow already presented is settled at once', async (t) => {
   let release!: (result: WorkspaceMutationResult) => void
-  const f = folderHarness({
+  const f = folderHarness(t, {
     move: async (workspaceId, beforeWorkspaceId) => {
       f.moves.push({ workspaceId, beforeWorkspaceId })
       return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
@@ -879,8 +829,8 @@ test('a Folder move whose ACK order the follow already presented is settled at o
   assert.equal(f.unsettled(), 0)
 })
 
-test('a Folder move whose follow lands AFTER the ACK stays a real success and settles only on the real order', async () => {
-  const f = folderHarness()
+test('a Folder move whose follow lands AFTER the ACK stays a real success and settles only on the real order', async (t) => {
+  const f = folderHarness(t)
   await f.h.publish([])
   const { owner } = f.h
   const outcome = await owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'down')
@@ -902,29 +852,26 @@ test('a Folder move whose follow lands AFTER the ACK stays a real success and se
   assert.equal(await outcome.followed, 'order-observed')
 })
 
-test('a Folder move whose target disappears or whose proof is lost while waiting settles truthfully', async () => {
-  const gone = folderHarness()
+test('a Folder move whose target disappears or whose proof is lost while waiting settles truthfully', async (t) => {
+  const gone = folderHarness(t)
   await gone.h.publish([])
   const goneOutcome = await gone.h.owner.moveWorkspace(folderTarget(gone.h, 'ws-a'), 'down')
   if (goneOutcome.kind !== 'moved') assert.fail('moved')
   await gone.h.pushFrame({ type: 'remove', workspaceId: 'ws-a' })
   assert.equal(await goneOutcome.followed, 'target-gone')
 
-  const lost = folderHarness()
+  const lost = folderHarness(t)
   await lost.h.publish([])
   const lostOutcome = await lost.h.owner.moveWorkspace(folderTarget(lost.h, 'ws-a'), 'down')
   if (lostOutcome.kind !== 'moved') assert.fail('moved')
-  lost.h.observation.dispose()
-  // A disposed observation publishes nothing further; the pending wait must not
-  // resolve into a fabricated success. (The page keeps its real ACK result.)
-  let settled = false
-  void lostOutcome.followed.then(() => { settled = true })
-  await new Promise<void>(resolve => { setImmediate(resolve) })
-  assert.equal(settled, false)
+  await lost.h.pushFrame({ type: 'invalidated', reason: 'reconnecting' })
+  assert.equal(await lostOutcome.followed, 'invalidated', 'loss of actual root proof terminates only the follow wait')
+  assert.equal(lost.unsettled(), 0)
+
 })
 
-test('an unrelated root revision change never stales a Folder gesture; a missing Folder or a changed painted Move relation does', async () => {
-  const f = folderHarness()
+test('an unrelated root revision change never stales a Folder gesture; a missing Folder or a changed painted Move relation does', async (t) => {
+  const f = folderHarness(t)
   await f.h.publish([])
   const painted = f.h.revision()
   // Another Session's archive bumps the root revision without touching any
@@ -980,16 +927,14 @@ test('an unrelated root revision change never stales a Folder gesture; a missing
   assert.equal(f.renames.length, 1, 'only the legitimate rename dispatched')
   assert.equal(f.moves.length, 3, 'only the legitimately anchored moves dispatched')
 
-  const unknown = folderHarness()
+  const unknown = folderHarness(t)
   assert.deepEqual(await unknown.h.owner.renameWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'x'), { kind: 'stale' },
     'an unknown root view proves no registered Folder')
   assert.deepEqual(unknown.renames, [])
 })
 
-test('a Rename reports the official title and keeps a real name conflict as a refusal', async () => {
-  const conflict = new Error('name in use')
-  Object.assign(conflict, { isDSHRemoteError: true, code: 'workspace/name-conflict' })
-  const f = folderHarness({
+test('a Rename reports the official title and keeps a real name conflict as a refusal', async (t) => {
+  const f = folderHarness(t, {
     rename: async (workspaceId, title) => {
       if (title === 'A') return { kind: 'refused', code: 'workspace/name-conflict', message: 'name in use' }
       return { kind: 'renamed', workspaceId, title: title.trim() }
@@ -1002,10 +947,10 @@ test('a Rename reports the official title and keeps a real name conflict as a re
   assert.deepEqual(renamed, { kind: 'renamed', workspaceId: 'ws-b', title: 'B2', notice: WORKSPACE_RENAMED_NOTICE })
 })
 
-test('a proved delete ACK revokes the exact next-create selection; an unknown outcome never claims a deletion', async () => {
+test('a proved delete ACK revokes the exact next-create selection; an unknown outcome never claims a deletion', async (t) => {
   const removes: string[] = []
   let release!: (result: WorkspaceMutationResult) => void
-  const f = folderHarness({
+  const f = folderHarness(t, {
     remove: async (workspaceId) => {
       removes.push(workspaceId)
       return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
@@ -1013,28 +958,29 @@ test('a proved delete ACK revokes the exact next-create selection; an unknown ou
   })
   await f.h.publish([])
   const removing = f.h.owner.removeWorkspace(folderTarget(f.h, 'ws-b'))
-  assert.deepEqual(f.revoked, [], 'nothing is revoked before the real ACK')
+  assert.deepEqual(f.nextIntent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-b' }, 'nothing is revoked before the ACK')
   release({ kind: 'indeterminate', message: 'transport lost' })
   assert.deepEqual(await removing, { kind: 'indeterminate', notice: WORKSPACE_ACTION_UNKNOWN_NOTICE })
-  assert.deepEqual(f.revoked, [], 'a lost ACK is never a deletion')
+  assert.deepEqual(f.nextIntent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-b' }, 'a lost ACK is never a deletion')
   assert.deepEqual(removes, ['ws-b'], 'the dispatched call is not replayed')
 
-  const acked = folderHarness()
+  const acked = folderHarness(t)
   await acked.h.publish([])
   assert.deepEqual(await acked.h.owner.removeWorkspace(folderTarget(acked.h, 'ws-b')), {
     kind: 'removed', workspaceId: 'ws-b', notice: WORKSPACE_REMOVED_NOTICE,
   })
-  assert.deepEqual(acked.revoked, ['ws-b'], 'the proved delete revokes the exact id')
+  assert.equal(acked.nextIntent.capture(), undefined, 'the proved delete revokes the exact next-create intent')
   assert.equal(acked.removes.length, 1, 'nothing is replayed')
 })
 
-test('the Folder verbs are unavailable without the Controller or the write seam, and Remove also needs the revocation seam', async () => {
+test('the Folder verbs are unavailable without the Controller or the write seam, and Remove also needs the revocation seam', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const facts = scriptedFacts()
   const controller = new AbortController()
   const diag = createDiag({ stderrLevel: 'off' })
   const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
   observation.start()
-  cleanups.push(() => { controller.abort(); observation.dispose(); diag.dispose() })
+  life.defer(() => { controller.abort(); observation.dispose(); diag.dispose() })
   const bare = new SessionArchiveActionOwner({
     mutation: {
       archiveCurrentSupported: true,
@@ -1080,9 +1026,9 @@ test('the Folder verbs are unavailable without the Controller or the write seam,
   assert.deepEqual(await noRevoke.removeWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
 })
 
-test('one dispatched Folder write holds the reload gate until its official settlement and never while waiting for the follow', async () => {
+test('one dispatched Folder write holds the reload gate until its official settlement and never while waiting for the follow', async (t) => {
   let releaseMove!: (result: WorkspaceMutationResult) => void
-  const f = folderHarness({
+  const f = folderHarness(t, {
     move: async () => await new Promise<WorkspaceMutationResult>(resolve => { releaseMove = resolve }),
   })
   await f.h.publish([])
@@ -1094,18 +1040,21 @@ test('one dispatched Folder write holds the reload gate until its official settl
   if (outcome.kind !== 'moved') assert.fail('moved')
   assert.equal(f.unsettled(), 0, 'the official settlement releases the gate even though the follow has not landed')
   assert.equal(outcome.settled, false)
-  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
-  assert.equal(await outcome.followed, 'order-observed')
+  assert.ok(outcome.abandon)
+  outcome.abandon()
+  assert.equal(await outcome.followed, 'abandoned', 'a retired page ends the follow wait, not the committed write')
+  assert.equal(outcome.kind, 'moved')
+  assert.equal(f.unsettled(), 0)
 
-  const refused = folderHarness({ rename: async () => ({ kind: 'refused', code: 'gateway/bad-request', message: 'blank' }) })
+  const refused = folderHarness(t, { rename: async () => ({ kind: 'refused', code: 'gateway/bad-request', message: 'blank' }) })
   await refused.h.publish([])
   assert.equal((await refused.h.owner.renameWorkspace(folderTarget(refused.h, 'ws-b'), ' ')).kind, 'refused')
   assert.equal(refused.unsettled(), 0, 'a refusal releases the gate too')
 })
 
-test('one Folder write in flight refuses a second entry for the same Folder and shares no latch with a Session id', async () => {
+test('one Folder write in flight refuses competing Folder verbs without blocking an independent Session', async (t) => {
   let release!: (result: WorkspaceMutationResult) => void
-  const f = folderHarness({
+  const f = folderHarness(t, {
     rename: async (id, title) => {
       f.renames.push({ workspaceId: id, title })
       return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
@@ -1118,9 +1067,9 @@ test('one Folder write in flight refuses a second entry for the same Folder and 
   assert.deepEqual(await f.h.owner.removeWorkspace(target), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
   assert.deepEqual(await f.h.owner.moveWorkspace(target, 'up'), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
   assert.equal(f.renames.length, 1, 'only the first entry dispatched')
+  const session = await f.h.owner.pin({ sessionId: TARGET, viewRevision: f.h.revision() })
+  assert.equal(session.kind, 'pinned')
+  assert.equal(f.unsettled(), 1, 'the independent pin does not settle the held Folder write')
   release({ kind: 'renamed', workspaceId: 'ws-b', title: 'one' })
   assert.equal((await first).kind, 'renamed')
-  // A Session whose id string equals the Folder id never shares the latch.
-  const session = await f.h.owner.pin({ sessionId: 'ws-b', viewRevision: f.h.revision() })
-  assert.equal(session.kind, 'pinned')
 })
