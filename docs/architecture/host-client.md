@@ -2614,7 +2614,7 @@ Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
 `test/app/remote-semantics-smoke.test.ts`, `test/app/export-command.test.ts`,
 `test/extension/runner-remote-command-plane.test.ts`,
 `test/tui/session-workspace-panel.test.ts` and
-`test/app/session-workspace-lifecycle.test.ts`.
+`test/app/session-workspace-lifecycle.vitest.ts`.
 
 ## Host Schedule management
 

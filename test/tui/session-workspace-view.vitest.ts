@@ -6,7 +6,7 @@
  * (and when it is only `unverified`), official Workspace membership, grouping
  * and ordering. Rendering, focus, mouse and
  * lifecycle live in `session-workspace-panel.test.ts` /
- * `session-workspace-lifecycle.test.ts` and fail for different reasons on
+ * `session-workspace-lifecycle.vitest.ts` and fail for different reasons on
  * purpose.
  * @module @xmoon76/dsh-pi-tui/session-workspace-view.vitest
  */

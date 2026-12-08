@@ -1,20 +1,19 @@
 /**
- * M5-U-C — the cross-layer Session Workspace lifecycle: the real command
- * registrar, the ONE `SessionBrowserReadOwner`, the ONE fullscreen physical
- * lease and the ONE per-open official Workspace follow.
+ * Session Workspace lifecycle through the real command registrar, shared
+ * read owner, fullscreen lease and borrowed Client-root Workspace follow.
  *
  * These cases own the L6 owner/physical-lease contract: the real `/sessions`
  * dispatch opens a leased screen (never the retired picker), Current is proved
  * only from official Workspace membership, the global search ignores the browse
  * scope, a resume only succeeds on the runtime's `committed`, and every close
- * path disposes the follow generation exactly once. The presentation contract
+ * releases the per-open observation without retiring the Client-root follow. The presentation contract
  * lives in `test/tui/session-workspace-panel.test.ts`; the two fail for
  * different reasons on purpose.
- * @module @xmoon76/dsh-pi-tui/session-workspace-lifecycle.test
+ * @module @xmoon76/dsh-pi-tui/session-workspace-lifecycle.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, onTestFinished, test, vi } from 'vitest'
 import { CommandId, parseCommand } from '@deepseek-ai/dsh-commands'
 import { Context } from '@deepseek-ai/cordis'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
@@ -47,7 +46,7 @@ import type {
 } from '../../src/app/command/session-browser-presentation.ts'
 import type { SessionSwitchOutcome } from '../../src/app/session/runtime.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
-import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { cancellationError } from '../../src/runtime/process/tasks.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { AdvancedInputRegistry } from '../../src/extension/internal/advanced-input.ts'
@@ -65,14 +64,7 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
-const { started, disposeAll } = createAppLifecycleGuard<TuiApp>()
-/** The Client-root archive observations created by each harness. They own the
- *  ONE process-lifetime follow, so the suite releases them explicitly. */
-const archiveCleanups: Array<() => void> = []
-afterEach(() => {
-  disposeAll()
-  for (const cleanup of archiveCleanups.splice(0)) cleanup()
-})
+afterEach(() => { vi.restoreAllMocks() })
 
 const CURRENT = 'session-current-session'
 const OTHER = 'session-other-session'
@@ -502,23 +494,26 @@ function harness(options: {
       ...(options.captureHistoryScope === undefined ? {} : { captureHistoryScope: options.captureHistoryScope }),
     },
   )
+  const life = testLifecycle({ after: onTestFinished })
+  const archiveController = new AbortController()
+  // The surface unsubscribes before its borrowed Client-root owner is retired.
+  let workspaceArchive: WorkspaceArchiveObservation | undefined
+  life.defer(() => {
+    archiveController.abort()
+    workspaceArchive?.dispose()
+  })
+  life.defer(() => app.dispose())
   app.start()
-  started.add(app)
   const facts = factsSource(options.initialFacts ?? [], options.inspector === true)
   // The Client-root archive/membership observation: the Browser borrows it and
   // never opens a per-open follow (SB-3). It lives for this harness only.
-  const archiveController = new AbortController()
   if (options.disconnectedArchive === true) facts.requireGeneration()
-  const workspaceArchive = new WorkspaceArchiveObservation({
+  workspaceArchive = new WorkspaceArchiveObservation({
     facts: facts.port,
     signal: archiveController.signal,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
   })
   workspaceArchive.start()
-  archiveCleanups.push(() => {
-    archiveController.abort()
-    workspaceArchive.dispose()
-  })
   const eligibilityListeners = new Set<() => void>()
   const notices: Array<{ text: string; kind: string }> = []
   const originalNotify = app.notify.bind(app)
@@ -776,10 +771,7 @@ function harness(options: {
     openSessionBrowser,
     installControl,
     pressLeft: () => { vt.sendInput('\x1b[D') },
-    close: () => {
-      started.delete(app)
-      app.dispose()
-    },
+    close: () => app.dispose(),
     view: () => vt.getViewport().map(stripTerminalSequences).join('\n'),
     setAgent: (id) => { state.agent = id === undefined ? undefined : { session: { id } } as unknown as Agent },
   }
@@ -787,7 +779,7 @@ function harness(options: {
 
 const baseline = (...items: readonly SessionWorkspaceFact[]): WorkspaceFactsFrame => ({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items })
 
-test('R2-13: the real /sessions command, TuiApp lease, same backend Markdown Port and Reader sink stay connected', async () => {
+test('the real /sessions command, TuiApp lease, same backend Markdown Port and Reader sink stay connected', async () => {
   const h = harness({
     currentSessionId: CURRENT,
     readMarkdown: async (sessionId) => ({
@@ -1390,18 +1382,6 @@ test('missing Current membership does not filter the Workspace-first browser and
   assert.equal(after.split('\n').filter(line => line.includes('Workspace membership unavailable')).length, 1)
 })
 
-test('a failed official Workspace stream keeps the roster usable without membership claims', async () => {
-  const h = harness({ currentSessionId: CURRENT })
-  await h.runSessions('')
-  await h.vt.waitForRender()
-  h.facts.handles[0]!.push(baseline({ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] }))
-  await waitUntil(() => h.view().includes('a · 1'), 'the official baseline is proved')
-  h.facts.handles[0]!.fail(new Error('workspace generation superseded'))
-  await waitUntil(() => h.view().includes('Workspace membership unavailable'), 'the failed stream is visible')
-  assert.ok(h.view().includes('Workspace membership unavailable'), 'a failed stream removes the folder authority')
-  assert.ok(h.view().includes('Current session'), 'the retained flat session roster remains navigable')
-})
-
 test('a terminal Workspace failure opens exactly ONE new handle on a NEW Connection generation and its fresh baseline paints', async () => {
   const h = harness({ currentSessionId: CURRENT })
   await h.runSessions('')
@@ -1416,6 +1396,8 @@ test('a terminal Workspace failure opens exactly ONE new handle on a NEW Connect
   h.facts.handles[0]!.fail(new Error('the Host denied the Workspace follow'))
   await waitUntil(() => h.view().includes('Workspace membership unavailable'),
     'the terminal failure is visible')
+  assert.ok(h.view().includes('Current session'), 'the retained flat roster is still usable')
+  assert.ok(!h.view().includes('old-project'), 'membership authority is withdrawn')
   assert.equal(h.facts.handles[0]!.disposed, 1, 'the ended handle is disposed exactly once')
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.facts.handles.length, 1, 'no same-generation retry opens a second handle')
@@ -1509,39 +1491,17 @@ test('an active close owns the stream end and paints no stale scope failure', as
   )
 })
 
-test('stop/dispose closes the lease and the Workspace stream exactly once', async () => {
+test('surface stop releases the Browser and Activity but not the Client-root follow', async () => {
   const h = harness({ currentSessionId: CURRENT })
   await h.runSessions('')
   await h.vt.waitForRender()
   assert.ok(h.view().includes('Sessions'))
+  const activity = h.facts.observations[0]!
   h.app.stop()
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await waitUntil(() => activity.disposeCount() === 1, 'surface teardown releases the per-open Activity observation')
+  assert.equal(h.app.isFullscreen(), false)
   assert.equal(h.facts.handles[0]!.disposed, 0, 'surface teardown unsubscribes; the Client root owns the observation')
 })
-
-test('the native TSP presenter consumes the shared Browser Workspace facts once', async () => {
-  const opens: SessionBrowserReadSnapshot[] = []
-  const presentation: SessionBrowserPresentation = {
-    open: (request) => {
-      void opens
-      return {
-        isDisposed: () => false,
-        setSnapshot: () => {},
-        close: () => { request.onClose() },
-      }
-    },
-    notify: () => {},
-  }
-  const h = harness({ currentSessionId: CURRENT, nativePresentation: presentation })
-  await h.runSessions('')
-  await h.vt.waitForRender()
-  assert.equal(h.facts.followCalls, 1, 'the shared Browser read owner opens exactly one Workspace follow')
-  assert.equal(h.facts.observations.length, 1, 'the shared Browser read owner opens exactly one Activity observation')
-  assert.equal(h.facts.readActivityCalls.count, 0, 'the Browser never takes a whole-roster Activity sample')
-  assert.equal(h.pickerCalls, 0)
-})
-
-// ── M5-U-D: the ONE incremental Activity observation, its fences and gate ───
 
 function activityFact(sessionId: string, extra: Partial<SessionActivityFact> = {}): SessionActivityFact {
   return {
@@ -1639,6 +1599,10 @@ test('the first shared publication after one source invalidation reads both live
     eligibility: () => live ? eligible : [],
   })
   await h.runSessions('')
+  assert.equal(h.facts.followCalls, 1, 'the native presentation borrows one root follow')
+  assert.equal(h.facts.observations.length, 1, 'the native presentation owns one Activity observation')
+  assert.equal(h.facts.readActivityCalls.count, 0)
+  assert.equal(h.pickerCalls, 0)
   await waitUntil(() => snapshots.at(-1)?.rows[0]?.title === 'Current session'
     && snapshots.at(-1)?.workspace?.answerEligibility?.length === 1
     && snapshots.at(-1)?.workspace?.activity?.[0]?.running === true, 'the positive shared frame lands')
@@ -1886,8 +1850,6 @@ test('a roster refresh drops search results for removed Sessions before the next
 
 // ── M5-U-E: the Host Editor `←←` Session Workspace gesture ───────────────────
 
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
-
 /** The complete Kitty arrow-event forms (flag 2): press / repeat / release. */
 const KITTY_LEFT_PRESS = '\x1b[1;1D'
 const KITTY_LEFT_REPEAT = '\x1b[1;1:2D'
@@ -1928,22 +1890,15 @@ function saveLocationDeps(): import('../../src/tui/interaction/save-location.ts'
   }
 }
 
-test('E-L1: the FIRST unclaimed Left is delivered to the host editor and opens nothing', async () => {
+test('the second Left within the window opens the ONE All-scope workspace; Esc restores the same editor', async () => {
   const h = harness({ currentSessionId: CURRENT })
-  const followsBefore = h.facts.followCalls
   h.pressLeft()
   await h.vt.waitForRender()
-  assert.ok(!h.view().includes('Sessions'), `a single Left never opens the workspace:\n${h.view()}`)
-  assert.equal(h.facts.followCalls, followsBefore, 'a single Left starts no Workspace observation')
-  assert.equal(h.listCalls, 0, 'no roster read starts')
-  assert.equal(h.pickerCalls, 0, 'the retired picker never opens')
+  assert.equal(h.listCalls, 0, 'the first Left starts no roster read')
+  assert.equal(h.facts.followCalls, 1, 'the first Left starts no additional follow')
+  assert.ok(!h.app.isFullscreen())
+  assert.equal(h.pickerCalls, 0)
   assert.equal(h.app.getDraft(), '')
-  assert.deepEqual(h.switchCalls, [])
-})
-
-test('E-L2: the second Left within the window opens the ONE All-scope workspace; Esc restores the same editor', async () => {
-  const h = harness({ currentSessionId: CURRENT })
-  h.pressLeft()
   h.pressLeft()
   await waitUntil(() => h.view().includes('Sessions'), 'the second Left opens the ONE physical workspace')
   await h.vt.waitForRender()
@@ -1971,11 +1926,13 @@ test('E-L2: the second Left within the window opens the ONE All-scope workspace;
   assert.equal(h.listCalls, 1)
 })
 
-test('E-L3: an expired first press never opens; the late press restarts the window', async () => {
+test('an expired first press never opens; the late press restarts the window', async () => {
   const h = harness({ currentSessionId: CURRENT })
   h.pressLeft()
-  // The contract IS the 600ms window: wait deliberately PAST its deadline.
-  await sleep(700)
+  // Advance the monotonic admission clock past the 600ms contract.
+  const clock = vi.spyOn(performance, 'now')
+  const expired = performance.now() + 700
+  clock.mockReturnValue(expired)
   h.pressLeft()
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), `the expired gesture never opens:\n${h.view()}`)
@@ -1987,7 +1944,7 @@ test('E-L3: an expired first press never opens; the late press restarts the wind
   assert.equal(h.listCalls, 1)
 })
 
-test('E-L4: text, whitespace, multiline or image-only drafts never open; edits invalidate an armed press', async () => {
+test('text, whitespace, multiline or image-only drafts never open; edits invalidate an armed press', async () => {
   const h = harness({ currentSessionId: CURRENT })
   for (const draft of ['x', '   ', 'a\nb']) {
     h.app.setEditorText(draft)
@@ -2023,7 +1980,7 @@ test('E-L4: text, whitespace, multiline or image-only drafts never open; edits i
   hm.close()
 })
 
-test('E-L5: an intervening key/seat/focus/keymap/Session change restarts the gesture; resize alone does not', async () => {
+test('an intervening key/seat/focus/keymap/Session change restarts the gesture; resize alone does not', async () => {
   const h = harness({ currentSessionId: CURRENT })
   // Right is a real intervening key AND the reset between the sub-cases: a
   // single verification press below stays a FIRST press.
@@ -2088,7 +2045,7 @@ test('E-L5: an intervening key/seat/focus/keymap/Session change restarts the ges
   h.close()
 })
 
-test('E-L6: every higher seat keeps its own input; two Lefts never open the workspace', async () => {
+test('every higher seat keeps its own input; two Lefts never open the workspace', async () => {
   // Question.
   const hq = harness({ currentSessionId: CURRENT })
   const question = hq.app.askQuestions([{ id: 'q1', question: 'proceed?', options: [{ label: 'yes' }] }])
@@ -2276,7 +2233,7 @@ test('E-L6: every higher seat keeps its own input; two Lefts never open the work
   hplug.close()
 })
 
-test('E-L7: Kitty repeat/release never complete the gesture; a second independent Press does', async () => {
+test('Kitty repeat/release never complete the gesture; a second independent Press does', async () => {
   const h = harness({ currentSessionId: CURRENT })
   h.vt.sendInput(KITTY_LEFT_PRESS)
   h.vt.sendInput(KITTY_LEFT_REPEAT)
@@ -2296,14 +2253,16 @@ test('E-L7: Kitty repeat/release never complete the gesture; a second independen
   h.vt.sendInput(KITTY_LEFT_PRESS)
   h.vt.sendInput(KITTY_LEFT_REPEAT)
   h.vt.sendInput(KITTY_LEFT_RELEASE)
-  // The 600ms window is the contract: wait past its deadline on purpose.
-  await sleep(700)
+  // Advance the monotonic admission clock past the 600ms contract.
+  const clock = vi.spyOn(performance, 'now')
+  const expired = performance.now() + 700
+  clock.mockReturnValue(expired)
   h.vt.sendInput(KITTY_LEFT_PRESS)
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Sessions'), 'the expired press is a new first press, not a completion')
 })
 
-test('E-L8: bracketed paste and Unstable consume/rewrite never synthesize the gesture', async () => {
+test('bracketed paste and Unstable consume/rewrite never synthesize the gesture', async () => {
   // A paste whose CONTENT carries a literal Left sequence byte stays content.
   const hp = harness({ currentSessionId: CURRENT })
   hp.vt.sendInput('\x1b[200~left bytes \x1b[D inside the paste\x1b[201~')
@@ -2355,7 +2314,7 @@ test('E-L8: bracketed paste and Unstable consume/rewrite never synthesize the ge
   hr.close()
 })
 
-test('E-L9: an unavailable entry or a Host user remap never gets pre-empted', async () => {
+test('an unavailable entry or a Host user remap never gets pre-empted', async () => {
   const h = harness({ currentSessionId: CURRENT, browserAvailable: () => false })
   h.pressLeft()
   h.pressLeft()
@@ -2382,7 +2341,7 @@ test('E-L9: an unavailable entry or a Host user remap never gets pre-empted', as
   hr.close()
 })
 
-test('E-L10: a PiTUI mount without the installed control keeps both Lefts native; the argument-free entry stays Current', async () => {
+test('a PiTUI mount without the installed control keeps both Lefts native; the argument-free entry stays Current', async () => {
   // The window between `TuiApp.start()` and the post-registration control
   // install (bootstrap). The TSP mount has NO TuiApp at all; its production
   // proof lives in `test/app/tern-tsp-live-mount.test.ts` (the runtime bridge
@@ -2407,7 +2366,7 @@ test('E-L10: a PiTUI mount without the installed control keeps both Lefts native
   h.close()
 })
 
-test('E-L11: every entry browses the full Workspace tree; typed entries keep the Current intent, only the gesture asks All', async () => {
+test('every entry browses the full Workspace tree; typed entries keep the Current intent, only the gesture asks All', async () => {
   const h = harness({ currentSessionId: CURRENT })
   const typed = h.runSessions('')
   await h.vt.waitForRender()
@@ -2480,7 +2439,7 @@ test('E-L11: every entry browses the full Workspace tree; typed entries keep the
   h.close()
 })
 
-test('E-L12: a refused open leaves no hidden reader and consumes only that second press', async () => {
+test('a refused open leaves no hidden reader and consumes only that second press', async () => {
   const h = harness({ currentSessionId: CURRENT })
   // A synchronous lease refusal from the real command body: the opener's own
   // error notice is the ONE report, and no read/follow/screen survives it.
@@ -2533,7 +2492,7 @@ test('E-L12: a refused open leaves no hidden reader and consumes only that secon
   assert.ok(!h.view().includes('Sessions'), 'an Esc close leaves no armed latch')
 })
 
-test('E-L13: a Left consumed by an Advanced capture invalidates the pair; only a fresh pair opens', async () => {
+test('a Left consumed by an Advanced capture invalidates the pair; only a fresh pair opens', async () => {
   const registry = new AdvancedInputRegistry()
   let captureLeft = false
   const capture = registry.register({
@@ -2592,7 +2551,7 @@ function pr3Ready(listing: DirectoryListing): HostDirectoryBrowseOutcome {
   return { kind: 'ready', listing }
 }
 
-test('PR3 D13: the real /sessions Add browses the Host, commits only on Enter and never creates a Session', async () => {
+test('the real /sessions Add browses the Host, commits only on Enter and never creates a Session', async () => {
   const nextIntent = createWorkspaceNextIntentOwner('/ws')
   const listCalls: Array<string | undefined> = []
   const resolveCalls: unknown[] = []
@@ -2654,7 +2613,7 @@ test('PR3 D13: the real /sessions Add browses the Host, commits only on Enter an
   }
 })
 
-test('PR3 D13: the Sessionless chooser verifies a Host path and returns to Welcome without creating a Session', async () => {
+test('the Sessionless chooser verifies a Host path and returns to Welcome without creating a Session', async () => {
   const nextIntent = createWorkspaceNextIntentOwner('/ws')
   let resolveCalls = 0
   const h = harness({
@@ -2690,7 +2649,7 @@ test('PR3 D13: the Sessionless chooser verifies a Host path and returns to Welco
   }
 })
 
-test('PR3: the native presentation never receives the Host browse seam and issues no Host list', async () => {
+test('the native presentation never receives the Host browse seam and issues no Host list', async () => {
   const listCalls: Array<string | undefined> = []
   const requests: Array<Parameters<SessionBrowserPresentation['open']>[0]> = []
   const nativePresentation: SessionBrowserPresentation = {
@@ -3234,7 +3193,7 @@ test('the /new recovery entry keeps the full tree at 120x40 and 80x24 and only e
 //    Workspace's `@file` discovery (the real /sessions Add entry → the real
 //    completion scope consumer) ─────────────────────────────────────────────
 
-test('review P1: after a REFUSED Add of another directory, @file still discovers the confirmed Workspace', async (t) => {
+test('after a REFUSED Add of another directory, @file still discovers the confirmed Workspace', async () => {
   const nextIntent = createWorkspaceNextIntentOwner(undefined)
   nextIntent.setResolvedWorkspace('workspace-a', '/host/a')
   assert.equal(nextIntent.snapshot().status, 'confirmed')
@@ -3265,10 +3224,17 @@ test('review P1: after a REFUSED Add of another directory, @file still discovers
       }) as never,
     },
   })
+  const opens: Array<string | undefined> = []
+  const original = h.app.openSessionWorkspace.bind(h.app)
+  h.app.openSessionWorkspace = options => {
+    opens.push((options as { readonly currentWorkspaceId?: string }).currentWorkspaceId)
+    return original(options)
+  }
   try {
     // The REAL Add entry: /sessions → Add → type B → Enter → Host REFUSES.
     await h.runSessions('')
     await h.vt.waitForRender()
+    assert.deepEqual(opens, ['workspace-a'])
     h.vt.sendInput('\x1b[H')
     await h.vt.waitForRender()
     h.vt.sendInput('\r')
@@ -3302,12 +3268,15 @@ test('review P1: after a REFUSED Add of another directory, @file still discovers
     const scope = scopes.at(-1)!
     assert.deepEqual(scope, { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: revisionBefore },
       'the still-confirmed Workspace answers @file despite the rejected Add (status is transient)')
+    await h.runSessions('')
+    await h.vt.waitForRender()
+    assert.deepEqual(opens, ['workspace-a', 'workspace-a'], 'reopen uses confirmed identity despite rejection')
   } finally {
     h.close()
   }
 })
 
-test('review P1: a SUCCESSFUL Add replaces the target; the pre-Add target stops answering', async (t) => {
+test('a SUCCESSFUL Add replaces the target; the pre-Add target stops answering', async () => {
   const nextIntent = createWorkspaceNextIntentOwner(undefined)
   nextIntent.setResolvedWorkspace('workspace-a', '/host/a')
   const revisionBefore = nextIntent.snapshot().revision
@@ -3362,63 +3331,7 @@ test('review P1: a SUCCESSFUL Add replaces the target; the pre-Add target stops 
   }
 })
 
-test('review EXT-P1 sibling: the real Browser open keeps the confirmed Workspace identity after a REFUSED Add', async () => {
-  const nextIntent = createWorkspaceNextIntentOwner(undefined)
-  nextIntent.setResolvedWorkspace('workspace-a', '/host/a')
-  // Spy the REAL production consumer: TuiApp.openSessionWorkspace receives the
-  // command surface's captured subject (currentWorkspaceId → nextCreateWorkspaceId).
-  const opens: Array<string | undefined> = []
-  const original = TuiApp.prototype.openSessionWorkspace
-  TuiApp.prototype.openSessionWorkspace = function recordedOpen(this: TuiApp, options) {
-    opens.push((options as { readonly currentWorkspaceId?: string }).currentWorkspaceId)
-    return original.call(this, options)
-  } as typeof original
-  const h = harness({
-    workspaceNextIntent: nextIntent,
-    hostDirectoryBrowse: {
-      list: async (path) => path === undefined
-        ? pr3Ready(pr3Listing(PR3_HOME, ['project-b']))
-        : pr3Ready(pr3Listing(path, [])),
-    },
-    agents: {
-      resolveWorkspace: (async () => {
-        throw new Error('the Host refused the proposed workspace directory')
-      }) as never,
-    },
-  })
-  try {
-    // Baseline: the first Browser open carries A's identity.
-    await h.runSessions('')
-    await h.vt.waitForRender()
-    assert.deepEqual(opens, ['workspace-a'], 'the first open carries the confirmed Workspace identity')
-
-    // The REAL refused Add of B.
-    h.vt.sendInput('\x1b[H')
-    await h.vt.waitForRender()
-    h.vt.sendInput('\r')
-    await h.vt.waitForRender()
-    await waitUntil(() => h.view().includes('project-b/'), 'the Add editor lists the Host level')
-    h.vt.sendInput('\r')
-    await waitUntil(() => nextIntent.snapshot().status === 'rejected', 'the refused verification painted')
-    for (let escapes = 0; escapes < 5; escapes += 1) {
-      if (!h.view().includes('Sessions ·') && !h.view().includes('Add directory')) break
-      h.vt.sendInput('\x1b')
-      await h.vt.waitForRender()
-    }
-    opens.length = 0
-
-    // Reopen: the subject must STILL carry A (identity, not transient status).
-    await h.runSessions('')
-    await h.vt.waitForRender()
-    assert.deepEqual(opens, ['workspace-a'],
-      'a refused Add must not clear the Browser/TSP next-create Workspace identity')
-  } finally {
-    TuiApp.prototype.openSessionWorkspace = original
-    h.close()
-  }
-})
-
-test('review EXT-P2 (/new): the final pre-dispatch gate cancels a sessionless /new whose auto proof expired during the last wait', async () => {
+test('the final pre-dispatch gate cancels a sessionless /new whose auto proof expired during the last wait', async () => {
   const owner = createWorkspaceNextIntentOwner('/client/cwd', 'auto')
   // Model the mount preflight's confirmed auto candidate.
   const preflight = owner.beginPathVerification()
@@ -3466,7 +3379,7 @@ test('review EXT-P2 (/new): the final pre-dispatch gate cancels a sessionless /n
   }
 })
 
-test('review EXT-P1 (manual precedence): a Folder New into a VALID Workspace succeeds while the leftover auto proof is stale', async () => {
+test('a Folder New into a VALID Workspace succeeds while the leftover auto proof is stale', async () => {
   const owner = createWorkspaceNextIntentOwner('/client/cwd', 'auto')
   const preflight = owner.beginPathVerification()
   owner.commitVerifiedPath(preflight, 'workspace-a', '/host/a')
@@ -3491,35 +3404,41 @@ test('review EXT-P1 (manual precedence): a Folder New into a VALID Workspace suc
     },
     transitionTo: (async (steps: { create: () => Promise<unknown> }) => ({ ok: true, next: await steps.create() })) as never,
   })
-  // Capture the REAL Folder-New callback the PiTUI Browser panel receives.
-  let folderNew: ((workspaceId: string, settle?: unknown) => void) | undefined
-  const originalOpen = TuiApp.prototype.openSessionWorkspace
-  TuiApp.prototype.openSessionWorkspace = function recordedOpen(this: TuiApp, options) {
-    const candidate = (options as { readonly onNewSession?: typeof folderNew }).onNewSession
-    if (candidate !== undefined) folderNew = candidate
-    return originalOpen.call(this, options)
-  } as typeof originalOpen
   try {
     await h.openSessionBrowser({ scope: 'all' })
     await h.vt.waitForRender()
-    assert.ok(folderNew !== undefined, 'the real Folder New callback reached the PiTUI panel')
-    assert.equal(h.runner.currentSessionId, undefined, 'the manual-precedence case is SESSIONLESS')
-    // THE REAL ENTRY: the Folder New action dispatches exactly this callback.
-    folderNew('workspace-b', () => {})
+    h.facts.handles[0]!.push(baseline(
+      { workspaceId: 'workspace-b', path: '/host/b', title: 'Manual project', sessionIds: [] },
+    ))
+    await waitUntil(() => h.view().includes('Manual project'), 'the real manual Folder is listed')
+    assert.equal(h.runner.currentSessionId, undefined, 'the manual-precedence case is sessionless')
+    assert.equal(owner.snapshot().provenance, 'auto', 'the stale auto proposal still owns the prior selection')
+    h.vt.sendInput('\x1b[H')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\x1b[B')
+    await h.vt.waitForRender()
+    // Enter the visible Folder's New row via the normal tree route.
+    if (!h.view().includes('New session')) {
+      h.vt.sendInput('\x1b[C')
+      await h.vt.waitForRender()
+    }
+    h.vt.sendInput('\x1b[C')
+    await h.vt.waitForRender()
+    assert.match(h.view(), /^>.*New session/m, 'the actual New row is selected')
+    h.vt.sendInput('\r')
     await waitUntil(() => creates.length === 1, 'the explicit Folder New dispatches the ONE create', 10_000)
     assert.deepEqual(resolutions, [{ kind: 'workspace-id', workspaceId: 'workspace-b' }],
       'the Folder New target is the chosen WorkspaceId, never the stale auto candidate')
     assert.equal((creates[0] as { workspaceId: string }).workspaceId, 'workspace-b',
       'a stale AUTO proof must not veto an explicit manual choice')
   } finally {
-    TuiApp.prototype.openSessionWorkspace = originalOpen
     h.close()
   }
 })
 
 // ── Review-driven roster enrichment and disconnected-open regressions ───────
 
-test('R11 a status-only roster push never erases the accepted title/preset enrichment', async () => {
+test('a status-only roster push never erases the accepted title/preset enrichment', async () => {
   const snapshots: SessionBrowserReadSnapshot[] = []
   const presentation: SessionBrowserPresentation = {
     open: (request) => ({
@@ -3564,7 +3483,7 @@ test('R11 a status-only roster push never erases the accepted title/preset enric
   h.close()
 })
 
-test('R12 an open with no Connection generation installs the ONE generation observation and rebinds when it arrives', async () => {
+test('an open with no Connection generation installs the ONE generation observation and rebinds when it arrives', async () => {
   const h = harness({ currentSessionId: CURRENT, disconnectedArchive: true })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -3579,7 +3498,7 @@ test('R12 an open with no Connection generation installs the ONE generation obse
   h.close()
 })
 
-test('R16 a preset-only official push updates the accepted preset and a known-absent preset clears it', async () => {
+test('a preset-only official push updates the accepted preset and a known-absent preset clears it', async () => {
   const snapshots: SessionBrowserReadSnapshot[] = []
   const presentation: SessionBrowserPresentation = {
     open: (request) => ({
@@ -3635,7 +3554,7 @@ function inspectorCut(sessionId: string, turns: number): import('../../src/runti
   }
 }
 
-test('PR2: the REAL PiTUI panel reports its painted typed selection into the ONE Inspector owner', async () => {
+test('the REAL PiTUI panel reports its painted typed selection into the ONE Inspector owner', async () => {
   const h = harness({ currentSessionId: CURRENT, inspector: true })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -3669,19 +3588,16 @@ test('PR2: the REAL PiTUI panel reports its painted typed selection into the ONE
   const reads = finalSource.reads
   h.notifyEligibility()
   await h.vt.waitForRender()
-  // Bounded negative window: a same-id repaint must not start a second read.
-  await new Promise<void>(resolve => setTimeout(resolve, 250))
-  assert.equal(finalSource.reads, reads, 'a same-id repaint never starts a second Inspector read')
+  assert.equal(h.facts.inspectorSources.at(-1), finalSource, 'same-id repaint retains its admitted source')
 
   h.vt.sendInput('\x1b')
   await waitUntil(() => finalSource.disposed === 1, 'closing the workspace releases the selected source')
-  // Bounded negative window: closing starts no replacement read.
-  await new Promise<void>(resolve => setTimeout(resolve, 200))
-  assert.equal(finalSource.reads, reads, 'closing the workspace starts no replacement read')
+  assert.equal(h.facts.inspectorSources.at(-1), finalSource, 'closing starts no replacement source')
+  assert.equal(finalSource.reads, reads)
   assert.equal(h.facts.readActivityCalls.count, 0, 'the Browser never takes a whole-roster Activity sample')
 })
 
-test('PR3: the full Inspector page reuses the SAME admitted source and a held cut never paints on a newer target', async () => {
+test('the full Inspector page reuses the SAME admitted source and a held cut never paints on a newer target', async () => {
   const h = harness({ currentSessionId: CURRENT, inspector: true })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -3729,7 +3645,7 @@ test('PR3: the full Inspector page reuses the SAME admitted source and a held cu
   assert.equal(h.facts.inspectorSources.length, sources, 'returning to the list reopens no source either')
 })
 
-test('RBS-2: chooser explicit Use and Verify activate once on no-owner Remote, while ordinary Browser Add and Close create zero Sessions', async () => {
+test('chooser explicit Use and Verify activate once on no-owner Remote, while ordinary Browser Add and Close create zero Sessions', async () => {
   const activations: Array<{ trigger: string; intent: unknown }> = []
   const owner = createWorkspaceNextIntentOwner('/launch')
   const h = harness({
@@ -3812,7 +3728,7 @@ test('RBS-2: chooser explicit Use and Verify activate once on no-owner Remote, w
   }
 })
 
-test('RBS-2: live-session Add/Use only updates next-intent without triggering first-session activation', async () => {
+test('live-session Add/Use only updates next-intent without triggering first-session activation', async () => {
   const activations: string[] = []
   const owner = createWorkspaceNextIntentOwner('/launch')
   const h = harness({

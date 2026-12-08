@@ -8,7 +8,7 @@
  * global editor (one-shot seed, user edit wins), the safe two-Enter resume,
  * the Esc ladder, the responsive width matrix and the untrusted-text
  * projection. The cross-layer owner/lifecycle contract lives in
- * `test/app/session-workspace-lifecycle.test.ts`; the two fail for different
+ * `test/app/session-workspace-lifecycle.vitest.ts`; the two fail for different
  * reasons on purpose.
  * @module @xmoon76/dsh-pi-tui/session-workspace-panel.test
  */
