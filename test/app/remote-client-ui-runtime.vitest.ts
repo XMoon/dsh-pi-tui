@@ -31,7 +31,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context, symbols, type Fiber } from '@deepseek-ai/cordis'
@@ -62,15 +62,15 @@ function serviceLedger(context: Context): LedgerView | undefined {
   return service?._ledger()
 }
 
-test('A. the runtime resolves exactly the Client Context\'s own extension service', async (t) => {
-  const life = testLifecycle(t)
+test('the runtime resolves its own Client extension service and mounts builtins', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const context = new Context()
   life.defer(() => context.fiber.dispose())
   const runtime = await createRemoteClientUiRuntime({
     context,
     startup: {},
   })
-  life.defer(() => runtime.dispose().catch(() => {}))
+  life.defer(() => runtime.dispose())
   assert.equal(unwrapService(runtime.extensionService),
     unwrapService(context.get(PI_TUI_EXTENSIONS_SERVICE)),
     'runtime.extensionService unwraps to the same implementation as the Client Context service')
@@ -79,10 +79,14 @@ test('A. the runtime resolves exactly the Client Context\'s own extension servic
   const viaGet = context.get(PI_TUI_EXTENSIONS_SERVICE) as LedgeredService
   const ids = viaGet._ledger().snapshot('chrome.header.badge').records.map(record => record.id)
   assert.ok(ids.includes('builtin-version'), 'the Context face observes the same live ledger')
+  const ledger = serviceLedger(context)
+  assert.ok(ledger !== undefined, 'the extension service (and its ledger) exists')
+  const dockIds = ledger.snapshot('input.dock.item').records.map(record => record.id)
+  assert.ok(dockIds.includes('builtin-todo-summary'))
 })
 
 test('B. the Client tuiStartup facts are detached, frozen and callback-free', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const context = new Context()
   life.defer(() => context.fiber.dispose())
   const source: {
@@ -90,7 +94,7 @@ test('B. the Client tuiStartup facts are detached, frozen and callback-free', as
     presetId?: string
   } & Record<string, unknown> = { sessionId: 'client-ui-s', presetId: 'minimal' }
   const runtime = await createRemoteClientUiRuntime({ context, startup: source })
-  life.defer(() => runtime.dispose().catch(() => {}))
+  life.defer(() => runtime.dispose())
 
   const startup = context.get(TUI_STARTUP_SERVICE) as TuiStartupValues | undefined
   assert.ok(startup !== undefined, 'the Client tuiStartup facts are provided')
@@ -110,23 +114,6 @@ test('B. the Client tuiStartup facts are detached, frozen and callback-free', as
     'fields added to the caller object after construction never leak in')
 })
 
-test('C. the first-party builtins register on the Client service', async (t) => {
-  const life = testLifecycle(t)
-  const context = new Context()
-  life.defer(() => context.fiber.dispose())
-  const runtime = await createRemoteClientUiRuntime({ context, startup: {} })
-  life.defer(() => runtime.dispose().catch(() => {}))
-
-  const ledger = serviceLedger(context)
-  assert.ok(ledger !== undefined, 'the extension service (and its ledger) exists')
-  const badgeIds = ledger.snapshot('chrome.header.badge').records.map(record => record.id)
-  const dockIds = ledger.snapshot('input.dock.item').records.map(record => record.id)
-  assert.ok(badgeIds.includes('builtin-version'),
-    `the builtin version badge registered on the Client service: ${JSON.stringify(badgeIds)}`)
-  assert.ok(dockIds.includes('builtin-todo-summary'),
-    `the builtin todo dock item registered on the Client service: ${JSON.stringify(dockIds)}`)
-})
-
 /** The exact painted header text of the builtin version badge. */
 function headerBadgeText(context: Context): string | undefined {
   const record = serviceLedger(context)?.snapshot('chrome.header.badge').records
@@ -135,7 +122,7 @@ function headerBadgeText(context: Context): string | undefined {
 }
 
 test('F. the Client builtins read the injected DSH install anchor and degrade to TUI-only without it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('remote-client-ui-dsh-anchor-')
   mkdirSync(root, { recursive: true })
   const anchor = join(root, 'package.json')
@@ -154,7 +141,7 @@ test('F. the Client builtins read the injected DSH install anchor and degrade to
   const withAnchorContext = new Context()
   life.defer(() => withAnchorContext.fiber.dispose())
   const withAnchor = await createRemoteClientUiRuntime({ context: withAnchorContext, startup: {} })
-  life.defer(() => withAnchor.dispose().catch(() => {}))
+  life.defer(() => withAnchor.dispose())
   assert.equal(headerBadgeText(withAnchorContext),
     `dsh-0.2.2-anchor-b · tui-v${bundleVersion()}`,
     'the real Client builtins ledger paints the INJECTED DSH runtime version beside the true TUI version')
@@ -163,13 +150,13 @@ test('F. the Client builtins read the injected DSH install anchor and degrade to
   const noAnchorContext = new Context()
   life.defer(() => noAnchorContext.fiber.dispose())
   const noAnchor = await createRemoteClientUiRuntime({ context: noAnchorContext, startup: {} })
-  life.defer(() => noAnchor.dispose().catch(() => {}))
+  life.defer(() => noAnchor.dispose())
   assert.equal(headerBadgeText(noAnchorContext), `tui-v${bundleVersion()}`,
     'without an install anchor the surface Client paints the TUI-only badge and never fabricates a DSH version')
 })
 
-test('D. subtree dispose removes both services exactly and is idempotent', async (t) => {
-  const life = testLifecycle(t)
+test('subtree disposal is idempotent, removes its own services and leaves the Client root live', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const context = new Context()
   life.defer(() => context.fiber.dispose())
   const runtime = await createRemoteClientUiRuntime({ context, startup: {} })
@@ -180,15 +167,6 @@ test('D. subtree dispose removes both services exactly and is idempotent', async
   assert.equal(context.get(TUI_STARTUP_SERVICE), undefined,
     'the Client tuiStartup facts are gone after the subtree disposal')
   // Idempotent: a second dispose must not throw.
-  await runtime.dispose()
-})
-
-test('E. subtree disposal leaves the Client root Context itself usable', async (t) => {
-  const life = testLifecycle(t)
-  const context = new Context()
-  life.defer(() => context.fiber.dispose())
-  const runtime = await createRemoteClientUiRuntime({ context, startup: {} })
-
   await runtime.dispose()
   // The subtree disposer must NOT have disposed the supplied Context root:
   // a fresh, independent service/fiber still mounts on it afterwards. This
@@ -254,7 +232,7 @@ function instrumentContext(
 }
 
 test('a synchronous mount throw leaves the stage fiber unassigned: the unwind skips it and keeps the ORIGINAL error primary with no phantom causes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const context = new Context()
   life.defer(() => context.fiber.dispose())
   const disposeOrder: string[] = []
@@ -279,7 +257,7 @@ test('a synchronous mount throw leaves the stage fiber unassigned: the unwind sk
 })
 
 test('a rejected plugin STARTUP still owns its fiber: the unwind disposes it at its own position, original error primary', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const context = new Context()
   life.defer(() => context.fiber.dispose())
   const disposeOrder: string[] = []
@@ -296,7 +274,7 @@ test('a rejected plugin STARTUP still owns its fiber: the unwind disposes it at 
 })
 
 test('a REAL cleanup failure rides the cause chain beside the original error (never replaces it, cleanup continues)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const context = new Context()
   life.defer(() => context.fiber.dispose())
   const disposeOrder: string[] = []

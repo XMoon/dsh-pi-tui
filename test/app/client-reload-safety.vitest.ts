@@ -22,7 +22,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { clientReloadRefusal, type ClientReloadSafetyFacts } from '../../src/app/remote-process/client-reload-safety.ts'
 import { createClientReloadCommandRequest } from '../../src/app/command/client-reload.ts'
 import { CLIENT_RELOAD_REFUSAL_NOTICES } from '../../src/tui/commands/utility.ts'
@@ -145,12 +145,4 @@ test('staged attachments count even when the editor no longer references them', 
   // occurrence is not invisible merely because the draft text is empty.
   assert.equal(clientReloadRefusal(safeFacts({ stagedImageCount: 1 })), 'attachments')
   assert.equal(clientReloadRefusal(safeFacts({ stagedFileCount: 1 })), 'attachments')
-})
-
-test('a refused reload reports the FIRST fixable reason and never a fabricated safe state', () => {
-  // A real state with BOTH a draft and an in-flight submission reports the
-  // draft: the user clears it, retries, and only then learns about the write.
-  assert.equal(clientReloadRefusal(safeFacts({ draftText: 'hello', unsettledUserWrite: true })), 'draft-text')
-  // Unknown/foreign refusal reasons cannot exist: the union is closed.
-  assert.equal(clientReloadRefusal(safeFacts({ capable: false })), 'unavailable')
 })

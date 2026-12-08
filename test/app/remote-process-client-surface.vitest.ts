@@ -24,7 +24,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { applyRunnerWithRuntime } from '../../src/app/bootstrap.ts'
 import { Config as TuiConfigSchema } from '../../src/app/config/schema.ts'
@@ -139,7 +139,7 @@ test('surface mode rejects every missing composition input before mounting any g
   }
 })
 
-test('the runner startup-settlement split keeps Direct pending but fails a split-Client override without tuiStartup', () => {
+test('the runner startup-settlement split keeps Direct pending but fails a split-Client override without tuiStartup', async () => {
   const context = new Context()
   context.provide('appExit', () => {})
   try {
@@ -165,10 +165,10 @@ test('the runner startup-settlement split keeps Direct pending but fails a split
         /must provide ctx.appExit/u,
       )
     } finally {
-      void withoutExit.fiber.dispose()
+      await withoutExit.fiber.dispose()
     }
   } finally {
-    void context.fiber.dispose()
+    await context.fiber.dispose()
   }
 })
 
@@ -198,13 +198,16 @@ test('surface revision tasks run strictly serially and a stop waits for the acti
     order.push('second:start')
     order.push('second:end')
   })
-  await new Promise(resolve => setTimeout(resolve, 0))
+  let drained = false
+  const drain = slot.drain().then(() => { drained = true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(drained, false, 'stop must wait for the active revision')
   assert.deepEqual(order, ['first:start'], 'a second revision task overlapped the active one')
   releaseFirst?.()
   await Promise.all([first, second])
   assert.deepEqual(order, ['first:start', 'first:end', 'second:start', 'second:end'])
-  const settled = slot.drain()
-  assert.equal(await Promise.resolve(settled).then(() => true), true, 'settle did not resolve after the tail')
+  await drain
+  assert.equal(drained, true)
 })
 
 test('a failed surface revision task does not poison the serial slot', async () => {

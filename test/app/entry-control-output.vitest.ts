@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { writeEntryRecord } from '../../src/app/remote-process/entry-control.ts'
@@ -78,16 +78,12 @@ test('the default Host output is concise production text without qualification J
     'dsh-pi-tui host: cleanup failed [step=scratch-remove]: cleanup failed',
     'dsh-pi-tui host: warn: warning for user',
   ])
+  assert.deepEqual(runDefaultSink('0'), { stdout, stderr })
+  assert.deepEqual(runDefaultSink('true'), { stdout, stderr })
   const combined = `${stdout}${stderr}`
   for (const leaked of ['"m4a0"', 'services', 'ownerEntries', 'secret-inventory', 'test-only', 'host-rpc-proof', 'stack must not leak']) {
     assert.ok(!combined.includes(leaked), `the default output must not leak ${leaked}`)
   }
-})
-
-test('0 and true keep the same concise production output as unset', () => {
-  const baseline = runDefaultSink()
-  assert.deepEqual(runDefaultSink('0'), baseline)
-  assert.deepEqual(runDefaultSink('true'), baseline)
 })
 
 test('the JSONL opt-in preserves every record on stdout in call order', () => {

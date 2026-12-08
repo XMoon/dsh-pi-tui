@@ -1010,7 +1010,8 @@ test('concurrent first scope creation converges without an unsafe-directory refu
   }
 })
 
-test('the kernel seat is exclusive and becomes reusable after close', { skip: process.platform !== 'linux' ? 'Linux abstract seats require Linux; the macOS file seat has its own dispatch test' : false }, async () => {
+test('the kernel seat is exclusive and becomes reusable after close', async t => {
+  if (process.platform !== 'linux') t.skip('Linux abstract seats require Linux; the macOS file seat has its own dispatch test')
   const name = `\0dsh-m4-b1-test-${String(process.pid)}-${randomUUID()}`
   const first = await bindProcessSeat(name, 'HOST_ALREADY_OWNED')
   try {
