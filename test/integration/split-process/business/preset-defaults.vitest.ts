@@ -197,12 +197,10 @@ test('persists the preset default, updates the current blank session, and reads 
     expect(rowWith(baselineFrame, TARGET_ROW, 'preset baseline target row')).not.toContain('[default]')
     expect(baselineFrame).not.toContain('[current]')
     expect(baselineFrame).not.toContain('[next session]')
-    await closeCatalog(client, 'preset baseline')
 
     // ── Sessionless `Use next` stages a run-local pending preset ────────────
     // The default row may still be chosen for the NEXT session: that is the
     // run-local pending authority, not the persisted default.
-    await openCatalog(client, 'sessionless Use next')
     await client.type('standard')
     await waitForFrame(client, 'Standard mode (standard)', 'sessionless Use next target filter')
     await client.press('Tab')
@@ -219,14 +217,12 @@ test('persists the preset default, updates the current blank session, and reads 
     expect(pendingStandardRow).toContain('[default]')
     expect(pendingStandardRow).toContain('[next session]')
     expect(pendingFrame).not.toContain('[current]')
-    await closeCatalog(client, 'sessionless pending readback')
     expect(await scene.sessionIds()).toEqual([...idsBefore])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
 
     // ── Sessionless `Set default` persists a DIFFERENT saved default ────────
     // Two authorities cannot swap: `ptc` becomes [default] while the pending
     // `standard` stays [next session], and no Session/log is created.
-    await openCatalog(client, 'sessionless Set default')
     await client.type('(ptc)')
     await waitForFrame(client, '(ptc)', 'sessionless Set default target filter')
     await client.press('Tab')
@@ -283,23 +279,21 @@ test('persists the preset default, updates the current blank session, and reads 
     expect(currentPtcRow).toContain('[default]')
     expect(currentPtcRow).not.toContain('[current]')
     expect(currentFrame).not.toContain('[next session]')
-    await closeCatalog(client, 'preset current authority')
     expect(await scene.sessionIds()).toEqual(idsAfterNew)
 
     // The real `Set default` path: picker → target → two real Tab steps →
     // the CURRENT painted `Set default [Enter]` focus → one Enter.
-    await openCatalog(client, 'preset set default')
     await waitForFrame(client, 'Use session', 'set default live action label')
     await client.type(TARGET_PRESET)
     await waitForFrame(client, TARGET_ROW, 'set default target filter')
     await client.press('Tab')
     await waitForFrame(client, 'Use session [Enter]', 'the current Use session action focus')
     await client.press('Tab')
-    const focusFrame = await waitForFrame(client, 'Set default [Enter]', 'the current Set default action focus')
-      .catch(async () => await waitForFrame(client, 'Set [Enter]', 'the current compact Set action focus'))
-    if (!focusFrame.includes('Set default [Enter]') && !focusFrame.includes('Set [Enter]')) {
-      throw new Error(`preset set default: the current action focus is not Set default; frame=${JSON.stringify(focusFrame.slice(-2000))}`)
-    }
+    await waitForFrameMatch(
+      client,
+      frame => frame.includes('Set default [Enter]') || frame.includes('Set [Enter]'),
+      'the current Set default action focus',
+    )
     await client.press('Enter')
     await waitForFrameGone(client, 'Agent presets', 'preset catalog closed after the real write')
     await waitForNotice(client, 'current blank session switched to minimal', 'preset set default notice')
