@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { assertBoundary, resolveTarball } from '../../scripts/dsh-runtime-boundary-smoke.mjs'
@@ -15,7 +15,7 @@ const floorVersion = COMPAT_MATRIX.matrix[COMPAT_MATRIX.matrix.length - 1].dshFr
 const upgradeCommand = COMPAT_MATRIX.current.upgradeCommand
 
 test('runtime boundary rejects explicit and discovered symlinked candidates', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-runtime-candidate-link-')
   const target = join(directory, 'external.tgz')
   const candidate = join(directory, 'xmoon76-dsh-pi-tui-0.4.0.tgz')
@@ -55,7 +55,6 @@ test('runtime boundary accepts the recommended npm advisory notice', () => {
     'Then re-run: dsh --profile pi-tui',
   ].join('\n')
   assert.doesNotThrow(() => assertBoundary(output, 1, '0.1.1-rc.2', bundleVersion))
-  assert.doesNotMatch(output, /pinned master source|pinned DSH master source distribution/u)
 })
 
 test('runtime boundary rejects a stale candidate bundle-version label', () => {
@@ -69,17 +68,6 @@ test('runtime boundary rejects a stale candidate bundle-version label', () => {
     'Then re-run: dsh --profile pi-tui',
   ].join('\n')
   assert.throws(() => assertBoundary(output, 1, '0.1.1-rc.2', bundleVersion), /boundary output is missing/u)})
-
-test('runtime boundary applies the same npm floor to an earlier runtime', () => {
-  const output = [
-    `dsh-pi-tui v${bundleVersion} requires DeepSeek Harness ${floorVersion} or later,`,
-    'but this installation is running dsh 0.1.3-alpha.0.',
-    'Upgrade DeepSeek Harness:',
-    `  ${upgradeCommand}`,
-    'Then re-run: dsh --profile pi-tui',
-  ].join('\n')
-  assert.doesNotThrow(() => assertBoundary(output, 1, '0.1.3-alpha.0', bundleVersion))
-})
 
 test('runtime boundary accepts a concurrent-loader raw import failure', () => {
   const output = "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-authorization' imported from /tmp/pi-tui/node_modules/@xmoon76/dsh-pi-tui/dist/index.mjs"

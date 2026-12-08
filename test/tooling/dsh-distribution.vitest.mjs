@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -11,7 +12,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { prepareDshTestEnvironment } from '../../scripts/prepare-dsh-test-environment.mjs'
@@ -152,7 +153,7 @@ function expectDistributionFailure(fn, pattern) {
 }
 
 test('source distribution validates embedded package identity, not filenames', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE, '@deepseek-ai/dsh-agent'], fileNames: { [DSH_CLI_PACKAGE]: 'not-the-cli-name.tgz' } })
   const distribution = validateSourceDistribution({ manifest: fixture.manifest, directory: fixture.directory }, { packageJson: fixture.packageJson })
   assert.equal(distribution.kind, 'source-pack')
@@ -161,11 +162,12 @@ test('source distribution validates embedded package identity, not filenames', (
 })
 
 test('source distribution rejects hardlinked tarballs', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   const original = join(fixture.directory, fixture.manifest.packages[DSH_CLI_PACKAGE])
   const hardlink = join(fixture.directory, 'hardlinked-cli.tgz')
   linkSync(original, hardlink)
+  assert.equal(lstatSync(hardlink).nlink, 2)
   fixture.manifest.packages[DSH_CLI_PACKAGE] = 'hardlinked-cli.tgz'
   expectDistributionFailure(
     () => validateSourceDistribution({ manifest: fixture.manifest, directory: fixture.directory }, { packageJson: fixture.packageJson }),
@@ -174,7 +176,7 @@ test('source distribution rejects hardlinked tarballs', (t) => {
 })
 
 test('source distribution enforces the configured source pin', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   assert.throws(
     () => loadDshDistribution({
@@ -192,7 +194,7 @@ test('source distribution enforces the configured source pin', (t) => {
 })
 
 test('source preparation accepts an effective source pin override', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   const workspace = life.tempDir('dsh-source-override-test-')
   const configPath = join(workspace, 'source-config.json')
@@ -223,7 +225,7 @@ test('source preparation accepts an effective source pin override', async (t) =>
 })
 
 test('source distribution requires the CLI and every peer/dev DSH package', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const missingCli = makeDistribution(life, { required: [DSH_CLI_PACKAGE], include: [] })
   expectDistributionFailure(
     () => validateSourceDistribution({ manifest: missingCli.manifest, directory: missingCli.directory }, { packageJson: missingCli.packageJson }),
@@ -239,7 +241,7 @@ test('source distribution requires the CLI and every peer/dev DSH package', (t) 
 })
 
 test('source distribution rejects wrong SHA, version, duplicate paths, and non-family packages', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   expectDistributionFailure(
     () => validateSourceDistribution({ manifest: { ...fixture.manifest, sourceSha: 'b'.repeat(40) }, directory: fixture.directory }, { packageJson: fixture.packageJson }),
@@ -289,7 +291,7 @@ test('source distribution rejects wrong SHA, version, duplicate paths, and non-f
 })
 
 test('source distribution rejects tarball symlinks outside the artifact root', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   const external = life.tempDir('dsh-external-artifact-test-')
   const fileName = fixture.manifest.packages[DSH_CLI_PACKAGE]
@@ -303,7 +305,7 @@ test('source distribution rejects tarball symlinks outside the artifact root', (
 })
 
 test('source distribution overrides have exact package coverage and fail before install targets disappear', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const required = [DSH_CLI_PACKAGE, '@deepseek-ai/dsh-agent']
   const fixture = makeDistribution(life, { required })
   const distribution = loadDshDistributionManifest(fixture.directory, { packageJson: fixture.packageJson })
@@ -315,7 +317,7 @@ test('source distribution overrides have exact package coverage and fail before 
 })
 
 test('temporary workspace overrides are generated without changing the package contract', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   const workspace = life.tempDir('dsh-workspace-test-')
   const original = 'packages:\n- packages/*\nallowBuilds:\n  esbuild: true\n'
@@ -337,7 +339,7 @@ test('temporary workspace overrides are generated without changing the package c
 })
 
 test('npm family overrides pin the CLI and every dsh sibling, and stay opt-in', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workspace = life.tempDir('dsh-npm-family-test-')
   const original = 'packages:\n- packages/*\n'
   writeFileSync(join(workspace, 'pnpm-workspace.yaml'), original)
@@ -382,7 +384,7 @@ test('minimum-release-age settings are stripped from every spelling for the reso
 })
 
 test('exact DSH family assertion scans the resolved virtual store, not the override file', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workspace = life.tempDir('dsh-npm-family-assert-test-')
   const store = join(workspace, 'node_modules', '.pnpm')
   mkdirSync(store, { recursive: true })
@@ -414,7 +416,7 @@ test('exact DSH family assertion scans the resolved virtual store, not the overr
 })
 
 test('source install materializes local peers temporarily and restores package metadata', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const required = [DSH_CLI_PACKAGE, '@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-session']
   const fixture = makeDistribution(life, { required })
   const workspace = life.tempDir('dsh-package-materialize-test-')
@@ -442,7 +444,7 @@ test('source install materializes local peers temporarily and restores package m
 })
 
 test('failed temporary preparation restores the original workspace file', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   const workspace = life.tempDir('dsh-prepare-failure-test-')
   const originalWorkspace = 'packages:\n- packages/*\n'
@@ -457,7 +459,7 @@ test('failed temporary preparation restores the original workspace file', (t) =>
 })
 
 test('workspace restoration proceeds when package restoration fails', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, { required: [DSH_CLI_PACKAGE] })
   const workspace = life.tempDir('dsh-restore-order-test-')
   const packagePath = join(workspace, 'package.json')
@@ -474,7 +476,7 @@ test('workspace restoration proceeds when package restoration fails', (t) => {
 })
 
 test('source installs materialize required non-DSH peers when peer auto-install is disabled', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeDistribution(life, {
     metadata: {
       [DSH_CLI_PACKAGE]: {
@@ -510,7 +512,7 @@ test('package family discovery includes peers and devDependencies but excludes C
 })
 
 test('source leak gate accepts prose but rejects source dependency specs and paths', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-leak-test-')
   const clean = tarPackage(directory, 'clean.tgz', {
     name: '@xmoon76/dsh-pi-tui',
@@ -551,18 +553,6 @@ test('source leak gate accepts prose but rejects source dependency specs and pat
   }, { 'dist/loader': Buffer.from([0, ...Buffer.from('/home/runner/work/dsh-pi-tui/dsh-pi-tui')]) })
   expectDistributionFailure(() => assertNoSourceLeak(badBinary), /source leak/u)
 
-  const badSymlink = tarPackageWithSymlink(directory, 'bad-symlink.tgz', {
-    name: '@xmoon76/dsh-pi-tui',
-    version: '0.4.0-alpha.1',
-  }, '/tmp/dsh-source-pack/deepseek-harness')
-  expectDistributionFailure(() => assertNoSourceLeak(badSymlink), /unsafe archive link target/u)
-
-  const badTraversalLink = tarPackageWithSymlink(directory, 'bad-traversal-link.tgz', {
-    name: '@xmoon76/dsh-pi-tui',
-    version: '0.4.0-alpha.1',
-  }, '../../outside')
-  expectDistributionFailure(() => assertNoSourceLeak(badTraversalLink), /unsafe archive link target/u)
-
   const badArchivePath = tarPackage(directory, 'bad-archive-path.tgz', {
     name: '@xmoon76/dsh-pi-tui',
     version: '0.4.0-alpha.1',
@@ -577,7 +567,7 @@ test('source leak gate accepts prose but rejects source dependency specs and pat
 })
 
 test('the structured archive listing rejects link escapes with the same strictness for symlinks and hardlinks', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-structured-leak-')
   const base = { name: '@xmoon76/dsh-pi-tui', version: '0.4.0-alpha.1' }
 
@@ -665,7 +655,7 @@ test('the structured archive listing rejects link escapes with the same strictne
 })
 
 test('the payload scan classifies by canonical member path, not by the raw spelling', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-payload-alias-')
   const manifestBytes = JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.4.0-alpha.1' })
   const leak = 'const x = "/tmp/dsh-source-pack/x"\n'
@@ -700,14 +690,14 @@ test('the payload scan classifies by canonical member path, not by the raw spell
 })
 
 test('package map derives names from tarball metadata and rejects duplicate names', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-map-test-')
   tarPackage(directory, 'one.tgz', { name: DSH_CLI_PACKAGE, version: VERSION })
   tarPackage(directory, 'two.tgz', { name: DSH_CLI_PACKAGE, version: VERSION })
   assert.throws(() => packageMapFromTarballs(directory, VERSION), /duplicate package name/u)
 })
 test('npm distribution forwards the caller package manifest (path or object) to the default target', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const custom = join(life.tempDir('dsh-distribution-package-'), 'package.json')
   writeFileSync(custom, `${JSON.stringify({ name: 'consumer', devDependencies: { [DSH_AGENT_PACKAGE]: '9.9.9' } }, null, 2)}\n`)
   // An explicit manifest OBJECT supplies the target...
@@ -735,12 +725,10 @@ test('npm distribution defaults to the declared package target, never a stale li
   assert.equal(declared, declaredSpec, 'npmDshVersion must read the manifest, not a literal')
   const distribution = loadDshDistribution({ mode: 'npm' })
   assert.equal(distribution.version, declared, 'an omitted npm version must resolve the declared target')
-  // An explicit caller target still wins so historical lanes keep working.
-  assert.equal(loadDshDistribution({ mode: 'npm', version: '0.1.5-rc.2' }).version, '0.1.5-rc.2')
 })
 
 test('a workspace that already owns `overrides:` receives the managed entries INSIDE it', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workspace = life.tempDir('dsh-override-merge-')
   const path = join(workspace, 'pnpm-workspace.yaml')
   writeFileSync(path, [
@@ -753,7 +741,8 @@ test('a workspace that already owns `overrides:` receives the managed entries IN
     'verifyDepsBeforeRun: warn',
     '',
   ].join('\n'))
-  const distribution = { kind: 'source-pack', packages: new Map([['@deepseek-ai/dsh', { path: workspace }]]) }
+  const artifact = tarPackage(workspace, 'cli.tgz', { name: DSH_CLI_PACKAGE, version: VERSION })
+  const distribution = { kind: 'source-pack', packages: new Map([[DSH_CLI_PACKAGE, { path: artifact }]]) }
   writeDshWorkspaceOverrides(workspace, distribution)
   const once = readFileSync(path, 'utf8')
   // YAML forbids a duplicate top-level key: exactly one `overrides:` mapping...

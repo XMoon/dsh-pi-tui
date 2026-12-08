@@ -369,11 +369,6 @@ async function main() {
   }
 }
 
-export const _test = {
-  cleanPackOutput,
-  sourcePackStaging,
-}
-
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(error => {
     console.error(`DSH_SOURCE_PACK_FAILURE: ${error instanceof Error ? error.message : String(error)}`)

@@ -26,8 +26,6 @@ import { assertNoSourceLeak, assertSourcePackageResolution, validateSourceDistri
 import {
   assertSourceIdentityUnchanged,
   officialCommandEnvironment,
-  validateSourcePackOutput,
-  _test as sourcePackTest,
 } from '../../scripts/dsh-source-pack.mjs'
 
 const SHA = 'a'.repeat(40)
@@ -637,43 +635,6 @@ test('source pack rejects source identity changes after the build', () => {
   const after = { ...before, dirty: true, reproducible: false }
   assert.throws(() => assertSourceIdentityUnchanged(before, after), /identity changed/u)
   assert.equal(assertSourceIdentityUnchanged(before, before), before)
-})
-
-test('source pack staging is created beside the final output', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const parent = life.tempDir('dsh-source-stage-test-')
-  const staging = sourcePackTest.sourcePackStaging(parent)
-  assert.equal(dirname(staging), parent)
-})
-
-test('source pack output keeps known auxiliary files and rejects unknown entries', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const parent = life.tempDir('dsh-source-output-test-')
-  const allowed = join(parent, 'allowed')
-  mkdirSync(allowed)
-  writeFileSync(join(allowed, 'publish-order.txt'), 'dsh\n')
-  writeFileSync(join(allowed, 'package.tgz'), 'tarball\n')
-  sourcePackTest.cleanPackOutput(allowed)
-  assert.equal(existsSync(join(allowed, 'publish-order.txt')), false)
-  assert.equal(existsSync(join(allowed, 'package.tgz')), true)
-
-  const unknown = join(parent, 'unknown')
-  mkdirSync(unknown)
-  writeFileSync(join(unknown, 'unexpected.log'), 'unexpected\n')
-  assert.throws(() => sourcePackTest.cleanPackOutput(unknown), /unknown entry/u)
-})
-
-test('source pack refuses to overwrite an existing final output', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const source = fixture(life)
-  const parent = life.tempDir('dsh-source-final-test-')
-  const output = join(parent, 'pack')
-  mkdirSync(output)
-  assert.throws(() => validateSourcePackOutput(output, source), /already exists/u)
-
-  const dangling = join(parent, 'dangling-pack')
-  symlinkSync(join(parent, 'missing-pack'), dangling, 'dir')
-  assert.throws(() => validateSourcePackOutput(dangling, source), /already exists/u)
 })
 
 test('source pack cache rejects a dangling symlink as an existing cache path', (t) => {

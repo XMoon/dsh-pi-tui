@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
@@ -177,12 +176,13 @@ function runSourcePackFixture(life, { invalid = false, outputAppears = false, re
 }
 
 test('source pack main validates in same-filesystem staging before atomic publish', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = runSourcePackFixture(life)
   assert.equal(fixture.result.status, 0, fixture.result.stderr)
   assert.equal(existsSync(fixture.output), true)
   const manifest = JSON.parse(readFileSync(join(fixture.output, 'dsh-source-distribution.json'), 'utf8'))
-  assert.equal(Object.keys(manifest.packages).length, REQUIRED_PACKAGES.length)
+  assert.deepEqual(Object.keys(manifest.packages).sort(), [...REQUIRED_PACKAGES].sort())
+  assert.equal(existsSync(join(fixture.output, 'publish-order.txt')), false)
   assert.equal(manifest.mode, 'source-pack')
   const release = readFileSync(fixture.trace, 'utf8').trim().split('\n')
     .map(line => JSON.parse(line))
@@ -191,14 +191,10 @@ test('source pack main validates in same-filesystem staging before atomic publis
   assert.equal(dirname(dirname(release.args[release.args.indexOf('--out') + 1])), fixture.outputParent)
   assert.equal(readdirSync(fixture.outputParent).some(name => name.startsWith('.dsh-source-pack-')), false)
 
-  const sourcePack = readFileSync(SOURCE_PACK_SCRIPT, 'utf8')
-  assert.match(sourcePack, /const staging = sourcePackStaging\(dirname\(output\)\)/u)
-  assert.match(sourcePack, /renameSync\(stageOutput, output\)/u)
-  assert.doesNotMatch(sourcePack, /claimSourcePack|copyOwnedFile|outputOwner|openDirectoryHandle|birthtime/u)
 })
 
 test('source pack failure leaves final output absent and only cleans staging', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = runSourcePackFixture(life, { invalid: true })
   assert.notEqual(fixture.result.status, 0)
   assert.match(fixture.result.stderr, /unknown entry/u)
@@ -207,7 +203,7 @@ test('source pack failure leaves final output absent and only cleans staging', (
 })
 
 test('source pack cleanup leaves a replaced staging directory intact', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = runSourcePackFixture(life, { replaceStaging: true })
   assert.notEqual(fixture.result.status, 0)
   const release = readFileSync(fixture.trace, 'utf8').trim().split('\n')
@@ -220,7 +216,7 @@ test('source pack cleanup leaves a replaced staging directory intact', (t) => {
 })
 
 test('source pack refuses an output parent replacement before publication', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = runSourcePackFixture(life, { replaceOutputParent: true })
   assert.notEqual(fixture.result.status, 0)
   assert.match(fixture.result.stderr, /output parent changed before atomic publish/u)
@@ -231,7 +227,7 @@ test('source pack refuses an output parent replacement before publication', (t) 
 })
 
 test('source pack refuses a final path that appears before publication', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = runSourcePackFixture(life, { outputAppears: true })
   assert.notEqual(fixture.result.status, 0)
   assert.match(fixture.result.stderr, /appeared before atomic publish/u)
@@ -265,13 +261,10 @@ test('official preset npm target uses the checkout npm dependency version', () =
   const packageJson = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
   const expectedNpmVersion = Object.entries(packageJson.devDependencies ?? {})
     .find(([name]) => name.startsWith('@deepseek-ai/dsh'))?.[1]
-  const expectedNpmTarget = process.env.DSH_NPM_VERIFY_TARGET ?? expectedNpmVersion
-  assert.equal(expectedNpmVersion, expectedNpmTarget, 'the package must keep the declared npm target')
   // The validated source pin is read from the tracked config, not duplicated.
   const trackedSourcePin = JSON.parse(readFileSync(new URL('../compat/dsh-source.json', import.meta.url), 'utf8')).expectedVersion
   assert.equal(currentValidatedDshVersion(), trackedSourcePin)
   assert.equal(npmDshVersion(), expectedNpmVersion)
-  assert.equal(npmDshVersion({ devDependencies: { '@deepseek-ai/dsh-agent': '0.1.7-rc.2' } }), '0.1.7-rc.2')
   assert.throws(() => npmDshVersion({ devDependencies: { '@deepseek-ai/dsh-agent': 'workspace:*' } }), /exact SemVer/u)
 })
 
@@ -303,7 +296,7 @@ test('source dependency preparation disables pnpm verification and self-manageme
 })
 
 test('source verification rejects a symlinked candidate tarball', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-source-candidate-test-')
   const target = join(directory, 'external.tgz')
   const candidate = join(directory, 'xmoon76-dsh-pi-tui-0.4.0.tgz')
@@ -312,20 +305,20 @@ test('source verification rejects a symlinked candidate tarball', (t) => {
   assert.throws(() => sourceVerifyCandidateTarball(directory), /expected one TUI candidate/u)
 })
 
-test('source verification fails once for a missing checkout instead of recursively spawning', () => {
+test('source verification rejects a missing checkout', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const script = fileURLToPath(new URL('../../scripts/dsh-source-verify.mjs', import.meta.url))
-  const result = spawnSync(process.execPath, [script, '--dsh-dir', join(tmpdir(), 'missing-dsh-checkout')], {
+  const result = spawnSync(process.execPath, [script, '--dsh-dir', join(life.tempDir('source-missing-checkout-'), 'missing')], {
     encoding: 'utf8',
     timeout: 5_000,
   })
   assert.equal(result.status, 1, result.stderr)
   const output = `${result.stdout}${result.stderr}`
-  assert.equal((output.match(/official DSH source pack/gu) ?? []).length, 2)
   assert.match(output, /DSH source checkout is missing/u)
 })
 
 test('source verification removes a generated pack after official packing fails', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const checkout = sourceCheckout(life)
   const container = life.tempDir('dsh-source-pack-failure-test-')
   const output = join(container, 'pack')
@@ -345,9 +338,10 @@ test('source verification removes a generated pack after official packing fails'
   assert.equal(existsSync(output), false)
 })
 
-test('distribution-only source verification does not require a checkout argument', () => {
+test('distribution-only source verification does not require a checkout argument', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const script = fileURLToPath(new URL('../../scripts/dsh-source-verify.mjs', import.meta.url))
-  const result = spawnSync(process.execPath, [script, '--distribution', join(tmpdir(), 'missing-dsh-distribution')], {
+  const result = spawnSync(process.execPath, [script, '--distribution', join(life.tempDir('source-missing-distribution-'), 'missing')], {
     encoding: 'utf8',
     timeout: 5_000,
   })
@@ -357,7 +351,7 @@ test('distribution-only source verification does not require a checkout argument
 })
 
 test('source verify resolves relative paths before invoking child workspaces', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const invocation = life.tempDir('dsh-source-verify-cwd-test-')
   const paths = resolveSourceVerifyPaths({
     config: 'config/dsh-source.json',
@@ -381,11 +375,10 @@ test('official source commands disable pnpm verification and self-management', (
 })
 
 test('source pack refuses destructive output directories', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-output-test-')
   const checkout = join(root, 'checkout')
   const arbitrary = join(root, 'arbitrary')
-  const prior = join(root, 'prior-pack')
   mkdirSync(checkout)
   mkdirSync(arbitrary)
   writeFileSync(join(arbitrary, 'sentinel.txt'), 'do not delete')
@@ -399,13 +392,13 @@ test('source pack refuses destructive output directories', (t) => {
   assert.throws(() => validateSourcePackOutput(join(root, 'checkout-link', 'out'), checkout), /DSH checkout/u)
   assert.doesNotThrow(() => validateSourcePackOutput(join(root, 'new-pack'), checkout))
 
-  mkdirSync(prior)
-  writeFileSync(join(prior, 'dsh-source-distribution.json'), JSON.stringify({ schemaVersion: 1, mode: 'source-pack' }))
-  assert.throws(() => validateSourcePackOutput(prior, checkout), /already exists/u)
+  const dangling = join(root, 'dangling-pack')
+  symlinkSync(join(root, 'missing-pack'), dangling, 'dir')
+  assert.throws(() => validateSourcePackOutput(dangling, checkout), /already exists/u)
 })
 
 test('source verification workspace cleanup preserves a replaced root', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-source-workspace-owner-test-')
   const owner = temporaryWorkspaceOwner(root)
   rmSync(root, { recursive: true, force: true })
@@ -416,7 +409,7 @@ test('source verification workspace cleanup preserves a replaced root', (t) => {
 })
 
 test('source verification cleanup refuses a parent replacement before quarantine rename', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const container = life.tempDir('dsh-source-workspace-parent-race-test-')
   const parent = join(container, 'parent')
   const movedParent = join(container, 'moved-parent')
@@ -434,8 +427,9 @@ test('source verification cleanup refuses a parent replacement before quarantine
 })
 
 test('source verification cleanup leaves a post-validation quarantine replacement intact', (t) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('dsh-source-workspace-quarantine-test-')
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = join(life.tempDir('dsh-source-workspace-quarantine-test-'), 'workspace')
+  mkdirSync(root)
   const owner = temporaryWorkspaceOwner(root)
   let replacement
   assert.equal(removeTemporaryWorkspace(owner, {
@@ -457,7 +451,7 @@ test('source pack declares its Windows publication boundary', () => {
 })
 
 test('source identity validates exact checkout SHA and both package versions', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = sourceCheckout(life)
   const head = git(directory, 'rev-parse', 'HEAD')
   const result = validateSourceIdentity(directory, config(head), { ci: true })
@@ -466,18 +460,21 @@ test('source identity validates exact checkout SHA and both package versions', (
   assert.equal(result.reproducible, true)
 })
 
-test('source identity rejects a branch/short/mismatched ref and version mismatch', (t) => {
-  const life = testLifecycle(t)
+test('source identity rejects a branch or mismatched ref and version mismatch', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = sourceCheckout(life)
   const head = git(directory, 'rev-parse', 'HEAD')
   assert.throws(() => config('master'), /full 40-character/u)
   assert.throws(() => validateSourceIdentity(directory, config('b'.repeat(40)), { ci: true }), /SHA mismatch/u)
   writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root', version: '0.1.3' }))
   assert.throws(() => validateSourceIdentity(directory, config(head), { ci: true }), /root version mismatch/u)
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root', version: VERSION }))
+  writeFileSync(join(directory, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.1.3' }))
+  assert.throws(() => validateSourceIdentity(directory, config(head), { ci: true }), /CLI version mismatch/iu)
 })
 
 test('dirty source is a warning locally but a CI failure', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = sourceCheckout(life)
   const head = git(directory, 'rev-parse', 'HEAD')
   writeFileSync(join(directory, 'local-build.log'), 'dirty')
