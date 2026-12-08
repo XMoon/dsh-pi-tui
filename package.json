@@ -381,7 +381,6 @@
     "smoke:remote-surface-authority-parity": "node --import tsx/esm scripts/dsh-remote-surface-authority-parity-smoke.mjs",
     "smoke:remote-task-read-parity": "node --import tsx/esm scripts/dsh-remote-task-read-parity-smoke.mjs",
     "smoke:remote-presentation-parity": "node --import tsx/esm scripts/dsh-remote-presentation-parity-smoke.mjs",
-    "smoke:remote-read-capability-closure": "node --import tsx/esm scripts/dsh-remote-read-capability-closure-smoke.mjs",
     "smoke:remote-fork-rewind-parity": "node --import tsx/esm scripts/dsh-remote-fork-rewind-parity-smoke.mjs",
     "smoke:remote-session-lifecycle-parity": "node scripts/dsh-remote-session-lifecycle-parity-smoke.mjs",
     "smoke:boundary": "node scripts/dsh-runtime-boundary-smoke.mjs",

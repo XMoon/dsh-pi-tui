@@ -261,13 +261,7 @@ async function main() {
     assert.equal(outcome.status, 'compared')
     assert.equal(outcome.report.comparable, true)
     assert.deepEqual(outcome.report.mismatches, [])
-    assert.ok(outcome.report.skipped.some(field => field.field === 'createdAt'))
-    assert.ok(outcome.report.skipped.some(field => field.field === 'live'))
-    // M3-3A retired the measureContext skip: the official contextPressure
-    // semantic now compares (both backends read unmeasured here — the
-    // fixture reports no provider usage — and that EQUALITY is the parity).
-    assert.ok(!outcome.report.skipped.some(field => field.field === 'measureContext'))
-    assert.ok(!outcome.report.mismatches.some(mismatch => mismatch.field === 'measureContext'))
+    assert.deepEqual(outcome.report.skipped.map(field => field.field).sort(), ['createdAt', 'live'])
     assert.equal(sessions.list.getSnapshot().ids.includes('parity-session'), true)
     await assertExpectedReaderState(direct, 'parity needle', 'Same Host parity', 'fixture-preset')
     await assertExpectedReaderState(remote, 'parity needle', 'Same Host parity', 'fixture-preset')
