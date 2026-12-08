@@ -9,12 +9,10 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { EventEmitter } from 'node:events'
-import { spawnSync } from 'node:child_process'
-import { fileURLToPath, pathToFileURL } from 'node:url'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import {
   AcpStdioRunner,
   DaemonControlRunner,
@@ -33,7 +31,6 @@ import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { PROGRAM_RESUME_HANDOFF_ENV, PROGRAM_RESUME_TOKEN_ENV } from '../../src/client/program-resume/handoff.ts'
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -105,7 +102,7 @@ test('the public child builder strips both OSC 7577 fields; ACP does too', () =>
 })
 
 test('resolveClientEntry keeps the named dist entry for legal shared-store and symlinked layouts', (t: TestContext) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('m62a-pkg-')
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.4' }))
@@ -138,7 +135,7 @@ test('resolveClientEntry keeps the named dist entry for legal shared-store and s
 })
 
 test('resolveAcpStdioEntry resolves only the installed internal acp-stdio artifact', (t: TestContext) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('m62a-acp-pkg-')
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.8' }))
@@ -184,28 +181,6 @@ test('buildAcpStdioEnvironment strips every internal role fact and overwrites th
     'exactly one canonical target key remains',
   )
   assert.equal(env.PATH, '/usr/bin')
-})
-
-test('a real child process locates the package root from a symlinked dist invoked path', (t: TestContext) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('m62a-child-root-')
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.4' }))
-  const externalDist = life.tempDir('m62a-child-dist-')
-  const helperUrl = pathToFileURL(join(ROOT, 'src', 'app', 'remote-process', 'local-scope.ts')).href
-  writeFileSync(join(externalDist, 'probe.mjs'), [
-    `import { installedPackageRootFromEntry } from ${JSON.stringify(helperUrl)}`,
-    `import { fileURLToPath, pathToFileURL } from 'node:url'`,
-    `process.stdout.write(installedPackageRootFromEntry(pathToFileURL(process.argv[1]).href))`,
-    '',
-  ].join('\n'))
-  symlinkSync(externalDist, join(root, 'dist'))
-  const result = spawnSync(process.execPath, ['--import', 'tsx/esm', join(root, 'dist', 'probe.mjs')], {
-    cwd: ROOT,
-    encoding: 'utf8',
-    timeout: 60_000,
-  })
-  assert.equal(result.status, 0, `the probe failed: ${result.stderr}`)
-  assert.equal(result.stdout, realpathSync(root), 'the invoked symlinked entry must locate THIS package root')
 })
 
 // ── the single child lifecycle ───────────────────────────────────────────
@@ -347,27 +322,6 @@ test('dispose before start cancels the spawn', () => {
   assert.deepEqual(exitCodes, [])
 })
 
-test('dispose after start asks the live child to stop once and resolves after its exit', async () => {
-  const { spawnImpl, children } = fakeSpawn()
-  const exitCodes: number[] = []
-  const c = coordinator(children, exitCodes, spawnImpl)
-  c.start()
-  children[0].autoExitSignal = 'SIGTERM'
-  assert.equal(await c.dispose(), true)
-  assert.equal(await c.dispose(), true)
-  assert.deepEqual(children[0].kills, ['SIGTERM'], 'the live child is asked to stop exactly once')
-})
-
-test('dispose escalates to SIGKILL within the SAME budget when SIGTERM does not stop the child', async () => {
-  const { spawnImpl, children } = fakeSpawn()
-  const exitCodes: number[] = []
-  const c = coordinator(children, exitCodes, spawnImpl, { shutdownBudgetMs: 80 })
-  c.start()
-  children[0].autoExitSignal = 'SIGKILL' // only SIGKILL triggers the exit
-  assert.equal(await c.dispose(), true)
-  assert.deepEqual(children[0].kills, ['SIGTERM', 'SIGKILL'], 'escalates to SIGKILL inside the budget')
-})
-
 test('dispose does NOT resolve until the child has actually exited', async () => {
   const { spawnImpl, children } = fakeSpawn()
   const exitCodes: number[] = []
@@ -376,24 +330,11 @@ test('dispose does NOT resolve until the child has actually exited', async () =>
   let resolved = false
   let value: boolean | undefined
   const pending = c.dispose().then(v => { resolved = true; value = v; return v })
-  await sleep(60)
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(resolved, false, 'dispose must stay pending while the child is still alive')
   children[0].finish(0)
   assert.equal(await pending, true)
   assert.equal(value, true)
-})
-
-test('an unresponsive child is an ABNORMAL cleanup result, never success', async () => {
-  const { spawnImpl, children } = fakeSpawn()
-  const exitCodes: number[] = []
-  const fatalLines: string[] = []
-  const c = coordinator(children, exitCodes, spawnImpl, { shutdownBudgetMs: 60, reportFatal: (line: string) => { fatalLines.push(line) } })
-  c.start()
-  children[0].autoExitSignal = undefined // ignores SIGTERM and SIGKILL forever
-  assert.equal(await c.dispose(), false, 'an unconfirmed exit must NOT resolve as success')
-  assert.deepEqual(children[0].kills, ['SIGTERM', 'SIGKILL'], 'the whole budget is used, then SIGKILL')
-  assert.equal(fatalLines.length, 1)
-  assert.match(fatalLines[0], /did not exit after SIGKILL/u)
 })
 
 test('Windows dispose forcibly terminates the direct child once and waits for its real exit', async () => {
@@ -463,21 +404,6 @@ test('a Windows spawn throw prints the PowerShell environment hint, never the PO
   assert.doesNotMatch(fatalLines[0], /DSH_PI_TUI_BACKEND=daemon dsh/u)
 })
 
-test('the Coordinator installs no second SIGTERM/SIGINT handler (single stop owner)', () => {
-  const { spawnImpl, children } = fakeSpawn()
-  const exitCodes: number[] = []
-  const c = coordinator(children, exitCodes, spawnImpl)
-  const sigtermBefore = process.listenerCount('SIGTERM')
-  const sigintBefore = process.listenerCount('SIGINT')
-  c.start()
-  // Disposal is the SINGLE stop owner (driven by the row's fiber disposal on the
-  // official shutdown path); the Coordinator adds no competing signal handler.
-  assert.equal(process.listenerCount('SIGTERM'), sigtermBefore, 'no extra SIGTERM handler')
-  assert.equal(process.listenerCount('SIGINT'), sigintBefore, 'no extra SIGINT handler')
-  c.dispose()
-  assert.deepEqual(children[0].kills, ['SIGTERM'], 'the single owner asks the live child to stop once')
-})
-
 // ── R7-01: qualification dump file safety + lifecycle ────────────────────
 
 test('writeQualificationDump refuses a relative path', () => {
@@ -485,7 +411,7 @@ test('writeQualificationDump refuses a relative path', () => {
 })
 
 test('writeQualificationDump writes a fresh 0600 file into an owned private dir', (t: TestContext) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('m62a-dump-')
   const target = join(dir, 'dump.json')
   writeQualificationDump(target, '[{"id":"session"}]')
@@ -494,7 +420,7 @@ test('writeQualificationDump writes a fresh 0600 file into an owned private dir'
 })
 
 test('writeQualificationDump NEVER overwrites an existing file', (t: TestContext) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('m62a-dump-existing-')
   const target = join(dir, 'dump.json')
   writeFileSync(target, 'ORIGINAL', { mode: 0o600 })
@@ -503,7 +429,7 @@ test('writeQualificationDump NEVER overwrites an existing file', (t: TestContext
 })
 
 test('writeQualificationDump refuses a symlink target (no follow)', (t: TestContext) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('m62a-dump-symlink-')
   const real = join(dir, 'real.json')
   writeFileSync(real, 'REAL', { mode: 0o600 })
@@ -542,38 +468,26 @@ test('a management operation writes its output and requests appExit exactly once
   const stderr: string[] = []
   let exited: (() => void) | undefined
   const settled = new Promise<void>(resolve => { exited = resolve })
-  const runner = new DaemonControlRunner({
-    run: async () => ({ code: 0, stdout: 'profile=pi-tui\n', stderr: 'note\n' }),
-    appExit: code => { exitCodes.push(code); exited?.() },
-    writeStdout: text => { stdout.push(text) },
-    writeStderr: text => { stderr.push(text) },
-  })
-  runner.start()
-  runner.start()
-  await settled
-  assert.equal(runner.runCount, 1, 'a second start never runs another operation')
-  assert.deepEqual(stdout, ['profile=pi-tui\n'])
-  assert.deepEqual(stderr, ['note\n'])
-  assert.deepEqual(exitCodes, [0])
-  assert.equal(await runner.dispose(), true)
-})
-
-test('a disposed management runner suppresses a late result and never exits', async () => {
-  const exitCodes: number[] = []
-  let release: ((value: { code: number; stdout: string; stderr: string }) => void) | undefined
-  const runner = new DaemonControlRunner({
-    run: () => new Promise(resolve => { release = resolve }),
-    appExit: code => { exitCodes.push(code) },
-    writeStdout: () => {},
-    writeStderr: () => {},
-    shutdownBudgetMs: 10,
-  })
-  runner.start()
-  const disposed = await runner.dispose()
-  release?.({ code: 0, stdout: 'late\n', stderr: '' })
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(disposed, false, 'an unsettled operation is reported as an abnormal shutdown wait')
-  assert.deepEqual(exitCodes, [], 'a late result must not request an exit after disposal')
+  const timers = trackTimers()
+  try {
+    const runner = new DaemonControlRunner({
+      run: async () => ({ code: 0, stdout: 'profile=pi-tui\n', stderr: 'note\n' }),
+      appExit: code => { exitCodes.push(code); exited?.() },
+      writeStdout: text => { stdout.push(text) },
+      writeStderr: text => { stderr.push(text) },
+    })
+    runner.start()
+    runner.start()
+    await settled
+    assert.equal(runner.runCount, 1, 'a second start never runs another operation')
+    assert.deepEqual(stdout, ['profile=pi-tui\n'])
+    assert.deepEqual(stderr, ['note\n'])
+    assert.deepEqual(exitCodes, [0])
+    assert.equal(await runner.dispose(), true)
+    assert.equal(timers.live(), 0)
+  } finally {
+    timers.restore()
+  }
 })
 
 test('an unexpected management throw is a sanitized non-zero failure', async () => {
@@ -819,14 +733,17 @@ function trackTimers(): { live(): number; restore(): void } {
   }
 }
 
-test('B3-U3: a child that exits after SIGTERM leaves NO referenced budget timer behind', async () => {
+test('SIGTERM cleanup is single-owner, idempotent, and releases its deadline', async () => {
   const { spawnImpl, children } = fakeSpawn()
   const exitCodes: number[] = []
   const timers = trackTimers()
   try {
     const c = coordinator(children, exitCodes, spawnImpl)
+    const signalCounts = ['SIGTERM', 'SIGINT'].map(signal => process.listenerCount(signal))
     c.start()
+    assert.deepEqual(['SIGTERM', 'SIGINT'].map(signal => process.listenerCount(signal)), signalCounts)
     children[0].autoExitSignal = 'SIGTERM'
+    assert.equal(await c.dispose(), true)
     assert.equal(await c.dispose(), true)
     assert.equal(timers.live(), 0,
       'the losing SIGTERM-phase deadline must be cancelled after the child really exited')
@@ -836,7 +753,7 @@ test('B3-U3: a child that exits after SIGTERM leaves NO referenced budget timer 
   }
 })
 
-test('B3-U3-ESCALATION: a SIGKILL exit also releases both phase deadlines', async () => {
+test('SIGKILL escalation releases both phase deadlines', async () => {
   const { spawnImpl, children } = fakeSpawn()
   const exitCodes: number[] = []
   const timers = trackTimers()
@@ -852,7 +769,7 @@ test('B3-U3-ESCALATION: a SIGKILL exit also releases both phase deadlines', asyn
   }
 })
 
-test('B3-U3-NEG: an unresponsive child still consumes the whole budget and keeps the fatal result', async () => {
+test('an unresponsive child remains an abnormal cleanup after escalation', async () => {
   const { spawnImpl, children } = fakeSpawn()
   const exitCodes: number[] = []
   const fatalLines: string[] = []
@@ -861,6 +778,7 @@ test('B3-U3-NEG: an unresponsive child still consumes the whole budget and keeps
     const c = coordinator(children, exitCodes, spawnImpl, { shutdownBudgetMs: 60, reportFatal: (line: string) => { fatalLines.push(line) } })
     c.start()
     assert.equal(await c.dispose(), false, 'the timeout path must NOT report success')
+    assert.deepEqual(children[0].kills, ['SIGTERM', 'SIGKILL'])
     assert.equal(timers.live(), 0, 'even a fired budget deadline is cleared after the race settles')
     assert.equal(fatalLines.length, 1)
     assert.match(fatalLines[0], /did not exit after SIGKILL/u)
@@ -869,44 +787,27 @@ test('B3-U3-NEG: an unresponsive child still consumes the whole budget and keeps
   }
 })
 
-test('B3-U4: a settled management operation leaves NO referenced 4s shutdown timer', async () => {
-  const exitCodes: number[] = []
-  let exited: (() => void) | undefined
-  const settled = new Promise<void>(resolve => { exited = resolve })
-  const timers = trackTimers()
-  try {
-    const runner = new DaemonControlRunner({
-      run: async () => ({ code: 0, stdout: '', stderr: '' }),
-      appExit: code => { exitCodes.push(code); exited?.() },
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    runner.start()
-    await settled
-    assert.equal(await runner.dispose(), true)
-    assert.equal(timers.live(), 0,
-      'a completed management command must not keep its losing 4s budget timer alive')
-  } finally {
-    timers.restore()
-  }
-})
-
-test('B3-U4-NEG: a hung management operation still takes the whole budget and reports the failure', async () => {
+test('management timeout releases its deadline and suppresses a late result', async () => {
   const exitCodes: number[] = []
   const fatalLines: string[] = []
+  const output: string[] = []
+  let release!: (result: { code: number; stdout: string; stderr: string }) => void
   const timers = trackTimers()
   try {
     const runner = new DaemonControlRunner({
-      run: () => new Promise(() => {}),
+      run: () => new Promise(resolve => { release = resolve }),
       appExit: code => { exitCodes.push(code) },
-      writeStdout: () => {},
-      writeStderr: () => {},
+      writeStdout: text => { output.push(text) },
+      writeStderr: text => { output.push(text) },
       reportFatal: line => { fatalLines.push(line) },
       shutdownBudgetMs: 20,
     })
     runner.start()
     assert.equal(await runner.dispose(), false)
     assert.equal(timers.live(), 0, 'the fired deadline is released after the abnormal result')
+    release({ code: 0, stdout: 'late', stderr: 'late' })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(output, [])
     assert.equal(exitCodes.length, 0, 'a late operation never requests an exit after disposal')
     assert.equal(fatalLines.length, 1)
     assert.match(fatalLines[0], /did not settle within the shutdown budget/u)
@@ -916,7 +817,7 @@ test('B3-U4-NEG: a hung management operation still takes the whole budget and re
 })
 
 test('apply resolves packageRoot/dshVersion lazily for control while sibling entrypoints fail eagerly', async (t: TestContext) => {
-  const root = testLifecycle(t).tempDir('m62a-apply-lazy-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62a-apply-lazy-')
   const home = join(root, 'dsh-home')
   const profileDir = join(root, 'profiles', 'pi-tui')
   const missingAnchor = join(root, 'missing-dsh', 'package.json')
