@@ -293,7 +293,7 @@ async function main() {
     return 2
   }
   const env = sanitizeTestEnvironment(process.env)
-  if (laneName === 'tmux' || laneName === 'tooling') {
+  if (laneName === 'tmux' || laneName === 'tooling' || laneName === 'product') {
     // tmux's Unix socket lives in the owned root. Use the system short
     // base, not an arbitrary ambient path that can overflow sun_path.
     const tempBase = laneName === 'tmux' && process.platform !== 'win32' ? '/tmp' : undefined
@@ -304,6 +304,9 @@ async function main() {
     const nativeEnv = { ...env }
     delete nativeEnv.DSH_TEST_JSONL
     delete nativeEnv.DSH_TEST_EFFECTIVE_JSON
+    if (laneName === 'product' && env.DSH_ACCEPTED_SKIPS_FILE) {
+      spawnArgs.push('--reporter=default', '--reporter=./scripts/product-skip-reporter.mjs')
+    }
     if (shard !== undefined) spawnArgs.push(`--shard=${shard}`)
     if (concurrency !== undefined) {
       delete nativeEnv.VITEST_MAX_WORKERS

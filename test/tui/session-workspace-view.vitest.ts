@@ -1,18 +1,18 @@
 /**
- * M5-U-D — the ONE pure Session Workspace projection, tested on its own.
+ * The shared pure Session Workspace projection.
  *
  * These cases own the CLASSIFICATION contract only: which single group a
  * listed main Session belongs to, when a pending candidate is a proved need
- * (and when it is only `unverified`), the official Workspace membership and the
- * header's outside-attention truthfulness. Rendering, focus, mouse and
+ * (and when it is only `unverified`), official Workspace membership, grouping
+ * and ordering. Rendering, focus, mouse and
  * lifecycle live in `session-workspace-panel.test.ts` /
  * `session-workspace-lifecycle.test.ts` and fail for different reasons on
  * purpose.
- * @module @xmoon76/dsh-pi-tui/session-workspace-view.test
+ * @module @xmoon76/dsh-pi-tui/session-workspace-view.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type {
   SessionBrowserAnswerEligibility,
   SessionBrowserArchiveFilter,

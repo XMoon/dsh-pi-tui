@@ -683,6 +683,8 @@ jobs:
         run: node scripts/build-digest.mjs --verify build-digest.json
 
       - name: Run this shard
+        env:
+          DSH_ACCEPTED_SKIPS_FILE: scripts/ci-accepted-skips.txt
         run: |
           set -euo pipefail
           mkdir -p diagnostics
@@ -731,8 +733,8 @@ jobs:
           retention-days: 3
 
   # ---------------------------------------------------------------------------
-  # THE AGGREGATE: the proof that the shards are the whole lane, and that each
-  # one ran the shard it claims.
+  # THE AGGREGATE: the proof that the shards cover the residual Node cohort,
+  # and that each ran the shard it claims.
   #
   # `if: always()` so a FAILED or CANCELLED shard still produces a report — the
   # report then says why the set is invalid, instead of the aggregate being
@@ -772,13 +774,14 @@ jobs:
           set -euo pipefail
           # A green aggregate must never hide a failed shard. The matrix
           # result is the authority for "the job ran and passed"; the record
-          # checks below are the authority for "it covered its files".
+          # checks below prove the residual Node partition. Native Product uses the
+          # native shard exit and skip policy in the same matrix job.
           if [ "$SHARD_RESULT" != "success" ]; then
             echo "the product shard matrix result is '$SHARD_RESULT', not 'success'" >&2
             exit 1
           fi
 
-      - name: Prove the shards are the whole lane
+      - name: Prove the residual Node Product partition
         env:
           DSH_EXPECTED_RUN_ID: ${{ github.run_id }}
           DSH_EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -796,7 +799,7 @@ jobs:
         run: |
           set -euo pipefail
           # What this proves, unconditionally: the shards are a PARTITION of
-          # the lane (every file exactly once, no file twice), every case's
+          # the residual Node cohort (every file exactly once, no file twice), every case's
           # outcome is one the qualification accepts, zero cases failed or
           # were cancelled, every reported file contributed cases, and the
           # identity and applied parameters are THIS run's.

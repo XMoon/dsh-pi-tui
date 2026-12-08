@@ -1,5 +1,5 @@
 /**
- * The PR2 CLI Session launch at the REAL Direct runner composition: the
+ * CLI Session launch through the Direct runner composition: the
  * official `SessionReader` roster and Workspace registry stand-ins feed the
  * one runner-local launch admission, which then publishes the existing
  * pre-mount `SessionLifecycle.open` owner. This suite covers the canonical full
@@ -15,11 +15,11 @@
  * DELIBERATELY ABSENT: a paid provider, a physical terminal and the Remote
  * transport (covered by the preselected-Remote suite).
  *
- * @module @xmoon76/dsh-pi-tui/session-cli-launch.test
+ * @module @xmoon76/dsh-pi-tui/session-cli-launch.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
@@ -109,6 +109,7 @@ async function mountCli(
     let open!: () => void
     const gate = new Promise<void>(resolve => { open = resolve })
     releaseList = () => { open() }
+    life.defer(releaseList)
     query.listSessions = async (...args: never[]) => {
       listCalls += 1
       await gate
@@ -148,7 +149,7 @@ async function mountCli(
 // ── `--session` lookup ──────────────────────────────────────────────────────
 
 test('a canonical full id resumes pre-mount WITHOUT a roster read', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const id = `session-${'a1'.repeat(16)}`
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', id, 1_700_000_000_000)],
@@ -162,7 +163,7 @@ test('a canonical full id resumes pre-mount WITHOUT a roster read', async (t) =>
 })
 
 test('a unique listed prefix resumes through the Browser\'s existing guarded Resume after the roster lands', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const target = `session-${'abcdef12'}${'0'.repeat(24)}`
   const other = `session-${'fedcba98'}${'0'.repeat(24)}`
   const fixture = await mountCli(life, {
@@ -178,7 +179,7 @@ test('a unique listed prefix resumes through the Browser\'s existing guarded Res
 })
 
 test('an ambiguous prefix opens the SAME Browser with the query and never auto-resumes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountCli(life, {
     sessions: [
       listedSession('/placeholder', `session-${'abcd1111'}${'0'.repeat(24)}`, 2_000),
@@ -202,7 +203,7 @@ test('an ambiguous prefix opens the SAME Browser with the query and never auto-r
 })
 
 test('a word-like query searches even when a listed id starts with it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', 'session-mysql-0001', 2_000)],
     launch: { kind: 'lookup', query: 'mysql' },
@@ -217,7 +218,7 @@ test('a word-like query searches even when a listed id starts with it', async (t
 })
 
 test('a keyword Browser opens, stays operable and Escapes while the roster read pends forever', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', 'session-mysql-0001', 2_000)],
     launch: { kind: 'lookup', query: 'mysql' },
@@ -243,7 +244,7 @@ test('a keyword Browser opens, stays operable and Escapes while the roster read 
 })
 
 test('a user edit during the pending roster cancels the startup direct match', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const target = `session-${'abcdef12'}${'0'.repeat(24)}`
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', target, 2_000)],
@@ -263,7 +264,7 @@ test('a user edit during the pending roster cancels the startup direct match', a
 })
 
 test('a bare --session opens Browse All and starts no Session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', 'session-alpha', 2_000)],
     launch: { kind: 'browse' },
@@ -279,7 +280,7 @@ test('a bare --session opens Browse All and starts no Session', async (t) => {
 // ── `-c, --continue` ────────────────────────────────────────────────────────
 
 test('-c chooses the newest readable member of the CONFIRMED Host Workspace, not the global newest', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { registry } = createFakeHostWorkspaceRegistry()
   const workspace = await registry.create(process.cwd())
   workspace.sessionIds.push('s-old', 's-new')
@@ -300,7 +301,7 @@ test('-c chooses the newest readable member of the CONFIRMED Host Workspace, not
 })
 
 test('-c with no readable workspace member stays sessionless with ONE notice', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { registry } = createFakeHostWorkspaceRegistry()
   await registry.create(process.cwd())
   const fixture = await mountCli(life, {
@@ -315,7 +316,7 @@ test('-c with no readable workspace member stays sessionless with ONE notice', a
 })
 
 test('-c fails closed with one notice when the Host Workspace authority refuses the launch', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry: FakeHostWorkspaceRegistry = {
     create: async () => { throw new Error('workspace/path-invalid') },
     get: () => undefined,
@@ -339,7 +340,7 @@ test('-c fails closed with one notice when the Host Workspace authority refuses 
 })
 
 test('-c keeps the ONE genuine Open failure and never retries or opens a Browser', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { registry } = createFakeHostWorkspaceRegistry()
   const workspace = await registry.create(process.cwd())
   workspace.sessionIds.push('s-new')
@@ -356,11 +357,11 @@ test('-c keeps the ONE genuine Open failure and never retries or opens a Browser
 })
 
 test('an exact configured session and a CLI launch intent refuse to start together', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-cli-launch-conflict-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
-  t.after(() => {
+  life.defer(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
   })
@@ -378,7 +379,7 @@ test('an exact configured session and a CLI launch intent refuse to start togeth
 })
 
 test('a failed --session open keeps the Host error visible after the recovery Browser opens', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const id = `session-${'b2'.repeat(16)}`
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', id, 1_000)],
@@ -395,7 +396,7 @@ test('a failed --session open keeps the Host error visible after the recovery Br
 })
 
 test('a failed post-mount unique-prefix resume reports once and never retries', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const target = `session-${'cafe1234'}${'0'.repeat(24)}`
   const fixture = await mountCli(life, {
     sessions: [listedSession('/placeholder', target, 2_000)],

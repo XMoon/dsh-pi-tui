@@ -1,14 +1,9 @@
 /**
- * M5-U-D — the ONE pure projection of the fullscreen PiTUI Session Workspace.
+ * The shared pure projection of the Session Workspace.
  *
- * This module is UI-only: it imports no backend, adapter, Agent or transport,
- * performs no IO and holds no state. It answers three questions for the ONE
- * panel that paints them, from facts the panel already received:
- *
- * 1. which single group each listed main Session belongs to
- *    (`Needs attention` → `Working` → `Recent`),
- * 2. which Sessions the current Workspace scope really lists,
- * 3. what the header may truthfully say about attention OUTSIDE that scope.
+ * This module imports no backend, adapter, Agent or transport, performs no IO
+ * and holds no state. It classifies the complete eligible roster into official
+ * Workspace membership, Activity priorities and the requested grouping/order.
  *
  * Authority chain (all read-only, all already sampled by their owner):
  * `SessionReader.list()` is the ONLY roster; `SessionWorkspaceFactsPort.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The SHARD AGGREGATE PROOF: the shards together are the whole lane.
+ * The residual Node Product shard proof: the shards together cover the Node cohort.
  *
  * Splitting a lane across runners is only safe if the shards are exactly a
  * partition of it. Three things can go wrong, and all three are silent in
@@ -41,6 +41,7 @@ import { fileURLToPath } from 'node:url'
 
 import { resolveLane } from './test-discovery.mjs'
 import { LANES } from './test-lanes.mjs'
+import { acceptedSkipPatterns } from './lib/accepted-test-skips.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const TEST_ROOT = join(ROOT, 'test')
@@ -175,35 +176,6 @@ function parseRunAttempt(value) {
 function toTestRootPath(path) {
   const normalized = path.split('\\').join('/')
   return normalized.startsWith('test/') ? normalized.slice('test/'.length) : normalized
-}
-
-/**
- * The skip REASONS this qualification accepts, as regular expressions.
- *
- * A skip is not a pass and it is not a failure: it is a case that did not
- * run. Accepting it requires knowing WHY, so the accepted reasons are a
- * committed POLICY rather than a tolerance for "some skips". The policy is
- * independent of any count — it says which reasons are legitimate in this
- * environment, not how many skips may occur.
- *
- * @returns {RegExp[]|null} the accepted patterns, or null when the caller
- *   does not classify skips.
- */
-function acceptedSkipPatterns() {
-  const file = process.env.DSH_ACCEPTED_SKIPS_FILE
-  if (file === undefined || file === '') return null
-  if (!existsSync(file)) {
-    throw new Error(`the accepted-skip policy ${file} is missing: an absent policy must not disable the check`)
-  }
-  const patterns = readFileSync(file, 'utf8')
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line !== '' && !line.startsWith('#'))
-    .map(line => new RegExp(line, 'u'))
-  if (patterns.length === 0) {
-    throw new Error(`the accepted-skip policy ${file} states no reason: that would accept no skip at all, which is not a policy`)
-  }
-  return patterns
 }
 
 /**
@@ -680,7 +652,7 @@ function report(aggregate, outIndex, outPath) {
     for (const failure of aggregate.failures) console.error(`  - ${failure}`)
     process.exit(1)
   }
-  console.log('\nthe shard aggregate is the whole lane')
+  console.log('\nthe shard aggregate covers the residual Node Product cohort')
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

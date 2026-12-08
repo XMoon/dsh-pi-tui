@@ -1,12 +1,12 @@
 /**
- * The CLI Session-launch policy (PR2): pure classification over the official
+ * The CLI Session-launch policy: pure classification over the official
  * main roster and Workspace membership. These tests protect the exact/unique
  * prefix/`-c` decision rules without constructing a runner.
- * @module @xmoon76/dsh-pi-tui/session-launch-intent.test
+ * @module @xmoon76/dsh-pi-tui/session-launch-intent.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   allContinueCandidatesArchived,
   canonicalFullSessionId,
