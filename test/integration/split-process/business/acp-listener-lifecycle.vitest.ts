@@ -231,82 +231,12 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
   }
 })
 
-test('a SIGKILL leaves the stale endpoint inode and the next cold Host reclaims it', async () => {
+test('refuses foreign ACP occupants, retires the live listener and reclaims its stale inode after SIGKILL', async () => {
   const scene = await createSplitProcessScene()
   let peer: QualificationClientHandle | undefined
   let primary: unknown
   try {
     const host = await scene.startHost({ acpCrash: true, crashSignal: 'SIGKILL' })
-    peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
-    const initialFacts = await scene.acpEndpointFacts(host)
-    const endpoint = initialFacts.endpoint
-    expect(await scene.acpAutoStart(peer, true), 'the next-start preference is written On').toMatchObject({
-      ok: true,
-      autoStart: true,
-      readBack: true,
-    })
-    expect(await scene.acpAccess(peer, true), 'the live listener is enabled').toMatchObject({ ok: true, status: 'enabled' })
-    await waitForPresent(endpoint, 'the enabled endpoint')
-    const raw = new AcpRawPeer(await scene.openAcpRaw(host))
-    expect((await raw.initialize()).result?.protocolVersion, 'the live endpoint serves ACP v1').toBe(1)
-    await raw.close()
-    await scene.finishEntry(peer)
-    peer = undefined
-    const before = await scene.acpEndpointFacts(host)
-    expect(before.socket.isSocket, 'the enabled endpoint is a socket').toBe(true)
-
-    await scene.signalEntry(host, 'SIGKILL')
-    const crashed = await scene.finishEntry(host)
-    expect(crashed.exit, 'the exact declared Host crash is SIGKILL').toEqual({ code: null, signal: 'SIGKILL' })
-    expect(crashed.readyEmitted, 'the crashed Host had reached Ready').toBe(true)
-    const stale = await scene.acpEndpointFacts(host)
-    expect(stale.socket.dev, 'SIGKILL leaves the same socket device inode').toBe(before.socket.dev)
-    expect(stale.socket.ino, 'SIGKILL leaves the same stale socket inode').toBe(before.socket.ino)
-    const staleProbe = await scene.probeAcpConnect(host)
-    expect(staleProbe.connected, 'the stale endpoint really refuses a connection').toBe(false)
-    expect(staleProbe.code, 'the stale endpoint refuses with ECONNREFUSED').toBe('ECONNREFUSED')
-
-    // The next cold Host applies its On preference and reclaims the stale
-    // inode before Ready; a fresh raw peer proves the new listener serves.
-    const cold = await scene.startHost()
-    await waitForPresent(endpoint, 'the reclaimed endpoint')
-    const reclaimed = await scene.acpEndpointFacts(cold)
-    expect(reclaimed.endpoint, 'the cold Host reuses the exact profile endpoint').toBe(endpoint)
-    expect(reclaimed.socket.isSocket, 'the reclaimed endpoint is a socket').toBe(true)
-    const reclaimedSameInode = reclaimed.socket.dev === stale.socket.dev
-      && reclaimed.socket.ino === stale.socket.ino
-    expect(reclaimedSameInode && reclaimed.socket.ctimeMs === stale.socket.ctimeMs,
-      'the cold Host bound a fresh endpoint object, not the stale one').toBe(false)
-    expect(cold.ready.localHost?.hostPid, 'the old Host PID never resurrects').not.toBe(crashed.hostPid)
-    const fresh = new AcpRawPeer(await scene.openAcpRaw(cold))
-    expect((await fresh.initialize()).result?.protocolVersion, 'the reclaimed endpoint serves ACP v1').toBe(1)
-    await fresh.close()
-    await scene.stopHost(cold)
-    await scene.assertEntrySeatsFree()
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    if (peer !== undefined) {
-      try { await scene.finishEntry(peer) } catch { /* the Scene backstop owns the refuse path */ }
-    }
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) {
-        throw new AggregateError([primary, cleanupError], 'ACP stale endpoint: test failure and Scene cleanup failure')
-      }
-      throw cleanupError
-    }
-  }
-})
-
-test('an unsafe file or live foreign listener refuses ACP enable without deletion and still recovers', async () => {
-  const scene = await createSplitProcessScene()
-  let peer: QualificationClientHandle | undefined
-  let primary: unknown
-  try {
-    const host = await scene.startHost()
     peer = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
     const hostBefore = await scene.hostStatus(host)
     const initial = await scene.acpEndpointFacts(host)
@@ -398,9 +328,51 @@ test('an unsafe file or live foreign listener refuses ACP enable without deletio
     expect(hostAfter.localHost?.hostPid, 'every refusal and recovery keeps the same Host PID').toBe(hostBefore.localHost?.hostPid)
     expect(hostAfter.localHost?.instanceId, 'every refusal and recovery keeps the same Host instance').toBe(hostBefore.localHost?.instanceId)
 
+    // Re-enable the same Host for the independent stale-inode crash boundary.
+    const initialFacts = await scene.acpEndpointFacts(host)
+    const endpoint = initialFacts.endpoint
+    expect(await scene.acpAutoStart(peer, true), 'the next-start preference is written On').toMatchObject({
+      ok: true,
+      autoStart: true,
+      readBack: true,
+    })
+    expect(await scene.acpAccess(peer, true), 'the live listener is enabled').toMatchObject({ ok: true, status: 'enabled' })
+    await waitForPresent(endpoint, 'the enabled endpoint')
+    const raw = new AcpRawPeer(await scene.openAcpRaw(host))
+    expect((await raw.initialize()).result?.protocolVersion, 'the live endpoint serves ACP v1').toBe(1)
+    await raw.close()
     await scene.finishEntry(peer)
     peer = undefined
-    await scene.stopHost(host)
+    const before = await scene.acpEndpointFacts(host)
+    expect(before.socket.isSocket, 'the enabled endpoint is a socket').toBe(true)
+
+    await scene.signalEntry(host, 'SIGKILL')
+    const crashed = await scene.finishEntry(host)
+    expect(crashed.exit, 'the exact declared Host crash is SIGKILL').toEqual({ code: null, signal: 'SIGKILL' })
+    expect(crashed.readyEmitted, 'the crashed Host had reached Ready').toBe(true)
+    const stale = await scene.acpEndpointFacts(host)
+    expect(stale.socket.dev, 'SIGKILL leaves the same socket device inode').toBe(before.socket.dev)
+    expect(stale.socket.ino, 'SIGKILL leaves the same stale socket inode').toBe(before.socket.ino)
+    const staleProbe = await scene.probeAcpConnect(host)
+    expect(staleProbe.connected, 'the stale endpoint really refuses a connection').toBe(false)
+    expect(staleProbe.code, 'the stale endpoint refuses with ECONNREFUSED').toBe('ECONNREFUSED')
+
+    // The next cold Host applies its On preference and reclaims the stale
+    // inode before Ready; a fresh raw peer proves the new listener serves.
+    const cold = await scene.startHost()
+    await waitForPresent(endpoint, 'the reclaimed endpoint')
+    const reclaimed = await scene.acpEndpointFacts(cold)
+    expect(reclaimed.endpoint, 'the cold Host reuses the exact profile endpoint').toBe(endpoint)
+    expect(reclaimed.socket.isSocket, 'the reclaimed endpoint is a socket').toBe(true)
+    const reclaimedSameInode = reclaimed.socket.dev === stale.socket.dev
+      && reclaimed.socket.ino === stale.socket.ino
+    expect(reclaimedSameInode && reclaimed.socket.ctimeMs === stale.socket.ctimeMs,
+      'the cold Host bound a fresh endpoint object, not the stale one').toBe(false)
+    expect(cold.ready.localHost?.hostPid, 'the old Host PID never resurrects').not.toBe(crashed.hostPid)
+    const fresh = new AcpRawPeer(await scene.openAcpRaw(cold))
+    expect((await fresh.initialize()).result?.protocolVersion, 'the reclaimed endpoint serves ACP v1').toBe(1)
+    await fresh.close()
+    await scene.stopHost(cold)
     await scene.assertEntrySeatsFree()
   } catch (error) {
     primary = error
@@ -413,7 +385,7 @@ test('an unsafe file or live foreign listener refuses ACP enable without deletio
       await scene.dispose()
     } catch (cleanupError) {
       if (primary !== undefined) {
-        throw new AggregateError([primary, cleanupError], 'ACP foreign occupant: test failure and Scene cleanup failure')
+        throw new AggregateError([primary, cleanupError], 'ACP stale endpoint: test failure and Scene cleanup failure')
       }
       throw cleanupError
     }
