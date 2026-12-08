@@ -6,12 +6,12 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { checkDocsTree } from '../../scripts/docs-gate.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 function fixture(t) {
-  const root = testLifecycle(t).tempDir('docs-gate-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('docs-gate-')
   mkdirSync(join(root, 'docs/guides'), { recursive: true })
   const tick = String.fromCharCode(96)
   writeFileSync(join(root, 'docs/README.md'),

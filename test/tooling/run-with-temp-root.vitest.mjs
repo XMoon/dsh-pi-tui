@@ -4,11 +4,11 @@
  * spawned without a shell), keep-mode, root removal, and the POSIX signal
  * teardown that must reach a TERM-ignoring descendant before it deletes the
  * root that descendant is using.
- * @module @xmoon76/dsh-pi-tui/run-with-temp-root.test
+ * @module @xmoon76/dsh-pi-tui/run-with-temp-root.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
@@ -140,22 +140,26 @@ function run(args, options = {}) {
 }
 
 test('the runner passes the child exit code through and removes its root', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The runner's TMPDIR is isolated for THIS case. A global count of
   // `dsh-pi-tui-test-run-*` roots would race with every other runner a
   // PARALLEL test file starts (the lane runner uses the same prefix), and the
   // assertion must name this run's own evidence, not shared global state.
   const isolatedTmp = life.tempDir('dsh-runner-exit-')
   const env = { ...process.env, TMPDIR: isolatedTmp, TMP: isolatedTmp, TEMP: isolatedTmp }
-  const ok = run(['node', '-e', 'process.exit(0)'], { env })
+  const ok = run(['node', '-e', 'console.log(JSON.stringify([process.env.TMPDIR, process.env.TMP, process.env.TEMP]))'], { env })
   assert.equal(ok.status, 0)
+  const [root, tmp, temp] = JSON.parse(ok.stdout)
+  assert.match(root, /dsh-pi-tui-test-run-/u)
+  assert.equal(tmp, root)
+  assert.equal(temp, root)
   const failed = run(['node', '-e', 'process.exit(5)'], { env })
   assert.equal(failed.status, 5)
   assert.deepEqual(readdirSync(isolatedTmp), [], 'a normal run must not leave a runner root behind')
 })
 
 test('the runner preserves a caller anchor for its child and never leaks its own tool fixture', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const isolatedTmp = life.tempDir('dsh-runner-anchor-')
   const base = { ...process.env, TMPDIR: isolatedTmp, TMP: isolatedTmp, TEMP: isolatedTmp }
   const external = { ...base, SPLIT_PROCESS_DSH_ANCHOR: '/caller/preserved/dsh/package.json' }
@@ -170,8 +174,9 @@ test('the runner preserves a caller anchor for its child and never leaks its own
   assert.equal(clean.stdout, '', 'the runner must not leak its own test fixture anchor into the child')
 })
 
-test('a tool anchor preparation failure exits before starting the child', { skip: process.platform !== 'darwin' ? 'the tool anchor fixture is Darwin-only' : false }, (t) => {
-  const life = testLifecycle(t)
+test('a tool anchor preparation failure exits before starting the child', (t) => {
+  if (process.platform !== 'darwin') t.skip('the tool anchor fixture is Darwin-only')
+  const life = testLifecycle({ after: t.onTestFinished })
   const isolatedTmp = life.tempDir('dsh-runner-anchor-fail-')
   const marker = join(isolatedTmp, 'child-started.txt')
   const env = {
@@ -189,7 +194,7 @@ test('a tool anchor preparation failure exits before starting the child', { skip
 })
 
 test('checkout-local TMPDIR and its symlink do not contaminate the command runner', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const checkout = realpathSync(fileURLToPath(new URL('../../', import.meta.url)))
   const checkoutTemp = join(checkout, 'temp')
   mkdirSync(checkoutTemp, { recursive: true })
@@ -221,7 +226,7 @@ test('a child killed by a signal maps to 128+signo', () => {
 // Both interruption signals run the same contract: the wrapper forwards the
 // signal it RECEIVED to the tree, and the root outlives the tree.
 async function assertSignalReachesDescendant(t, signal) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-runner-descendants-')
   const marker = join(dir, 'evidence.log')
   // The runner's DIRECT child is a holder that starts a descendant which
@@ -234,7 +239,7 @@ async function assertSignalReachesDescendant(t, signal) {
   })
   const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
   const closed = new Promise((resolve) => child.once('close', resolve))
-  // The test's OWN cleanup runs in `t.after`, i.e. only AFTER its assertions;
+  // The test's OWN cleanup runs in `onTestFinished`, i.e. only AFTER its assertions;
   // it is registered before the readiness wait so an early failure still stops
   // what this run started. The holder fixture spawns a descendant, so an
   // ambiguous spawn window must fail rather than pass as "nothing started".
@@ -265,7 +270,8 @@ async function assertSignalReachesDescendant(t, signal) {
 }
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
-  test(`a ${signal} reaches a TERM-ignoring descendant, and the root outlives it`, { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+  test(`a ${signal} reaches a TERM-ignoring descendant, and the root outlives it`, { timeout: 30_000 }, async (t) => {
+    if (POSIX_ONLY) t.skip(POSIX_ONLY)
     await assertSignalReachesDescendant(t, signal)
   })
 }
@@ -273,8 +279,9 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
 // A child that handles the interruption itself and exits 0 must not turn the
 // run into a success: the first received signal owns the wrapper's status.
 for (const signal of ['SIGTERM', 'SIGINT']) {
-  test(`a child that handles ${signal} and exits 0 still yields the interruption status`, { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-    const life = testLifecycle(t)
+  test(`a child that handles ${signal} and exits 0 still yields the interruption status`, { timeout: 30_000 }, async (t) => {
+    if (POSIX_ONLY) t.skip(POSIX_ONLY)
+    const life = testLifecycle({ after: t.onTestFinished })
     const dir = life.tempDir('dsh-runner-handled-')
     const marker = join(dir, 'evidence.log')
     const child = spawn(process.execPath, [RUNNER, process.execPath, EXIT_ZERO_HOLDER], {
@@ -302,8 +309,9 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
   })
 }
 
-test('a direct child that exits normally leaves the root to a live descendant', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('a direct child that exits normally leaves the root to a live descendant', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-runner-lingering-')
   const marker = join(dir, 'evidence.log')
   // The leader exits 0 ON ITS OWN while the descendant it started keeps
@@ -336,7 +344,7 @@ test('a direct child that exits normally leaves the root to a live descendant', 
 })
 
 test('a command that does not exist reports the spawn failure and removes its root', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const isolatedTmp = life.tempDir('dsh-runner-spawn-fail-')
   const result = run(['definitely-not-a-command-xyz'], {
     env: { ...process.env, TMPDIR: isolatedTmp, TMP: isolatedTmp, TEMP: isolatedTmp },
@@ -346,17 +354,8 @@ test('a command that does not exist reports the spawn failure and removes its ro
   assert.deepEqual(readdirSync(isolatedTmp), [], 'a failed spawn must not leave its root behind')
 })
 
-test('the child sees TMPDIR/TMP/TEMP pointed at the disposable root', () => {
-  const result = run(['node', '-e', "console.log(process.env.TMPDIR + '|' + process.env.TMP + '|' + process.env.TEMP)"])
-  assert.equal(result.status, 0)
-  const [tmpdirValue, tmpValue, tempValue] = result.stdout.trim().split('|')
-  assert.match(tmpdirValue, /dsh-pi-tui-test-run-/u)
-  assert.equal(tmpValue, tmpdirValue)
-  assert.equal(tempValue, tmpdirValue)
-})
-
 test('glob arguments are expanded by the runner (no shell involved)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-runner-glob-')
   writeFileSync(join(dir, 'a.test.ts'), '')
   writeFileSync(join(dir, 'b.test.ts'), '')
@@ -369,7 +368,7 @@ test('glob arguments are expanded by the runner (no shell involved)', async (t) 
 })
 
 test('a glob with no matches passes through literally for the command to report', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-runner-nomatch-')
   const pattern = join(dir, '*.missing')
   const result = run(['node', '-e', 'console.log(JSON.stringify(process.argv.slice(1)))', pattern])
@@ -378,7 +377,7 @@ test('a glob with no matches passes through literally for the command to report'
 })
 
 test('DSH_TEST_KEEP_TMP=1 keeps and prints the run root', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const result = run(['node', '-e', 'process.exit(0)'], { env: { ...process.env, DSH_TEST_KEEP_TMP: '1' } })
   assert.equal(result.status, 0)
   const match = result.stderr.match(/keeping (\S+) \(DSH_TEST_KEEP_TMP=1\)/u)
@@ -399,7 +398,7 @@ test('buildSpawnPlan runs commands directly on POSIX', () => {
 })
 
 test('buildSpawnPlan delegates a resolved .cmd shim to cmd.exe with a cmd-safe quoted line', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const tools = life.tempDir('dsh-runner-win-')
   // A path WITH SPACES: cmd /d /s /c strips the first and last quote of
   // the command line, so the line must carry an outer quote pair for the
@@ -424,7 +423,7 @@ test('buildSpawnPlan delegates a resolved .cmd shim to cmd.exe with a cmd-safe q
 })
 
 test('buildSpawnPlan quotes embedded double quotes with cmd doubling', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const tools = life.tempDir('dsh-runner-winquote-')
   writeFileSync(join(tools, 'pnpm.cmd'), '@echo off\r\n')
   const plan = buildSpawnPlan(['pnpm', 'a"b'], { ...WIN, pathEnv: `${tools};C:\\Windows\\System32` })
@@ -434,7 +433,7 @@ test('buildSpawnPlan quotes embedded double quotes with cmd doubling', async (t)
 })
 
 test('buildSpawnPlan runs a resolved real executable directly on Windows', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const tools = life.tempDir('dsh-runner-winexe-')
   writeFileSync(join(tools, 'node.exe'), 'MZ')
   const plan = buildSpawnPlan(['node', '--version'], { ...WIN, pathEnv: `${tools};C:\\Windows\\System32` })
@@ -449,7 +448,7 @@ test('buildSpawnPlan passes an unresolvable command through on Windows', () => {
 })
 
 test('buildSpawnPlan honors an empty PATH entry as the current directory', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-runner-winpath-')
   writeFileSync(join(cwd, 'pnpm.cmd'), '@echo off\r\n')
   // PATH starts with an empty component (current directory on Windows).

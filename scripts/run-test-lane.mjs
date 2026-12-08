@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Ordinary lane entry: native Vitest for tmux, Node for residual lanes.
+/** Ordinary lane entry: native Vitest and residual Node cohorts.
  * Shared containment owns each direct child with raw argv.
  */
 import { execFileSync } from 'node:child_process'
@@ -293,28 +293,34 @@ async function main() {
     return 2
   }
   const env = sanitizeTestEnvironment(process.env)
-  let spawnArgs
-  let tempBase
-  if (laneName === 'tmux') {
+  if (laneName === 'tmux' || laneName === 'tooling') {
     // tmux's Unix socket lives in the owned root. Use the system short
     // base, not an arbitrary ambient path that can overflow sun_path.
-    if (process.platform !== 'win32') tempBase = '/tmp'
+    const tempBase = laneName === 'tmux' && process.platform !== 'win32' ? '/tmp' : undefined
     const bin = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
     const shard = parseShard(args)
     const concurrency = parseConcurrency(args)
-    spawnArgs = [bin, 'run', '--config', 'vitest.config.ts', '--project', 'tmux', '--passWithNoTests=false']
+    const spawnArgs = [bin, 'run', '--config', 'vitest.config.ts', '--project', laneName, '--passWithNoTests=false']
+    const nativeEnv = { ...env }
+    delete nativeEnv.DSH_TEST_JSONL
+    delete nativeEnv.DSH_TEST_EFFECTIVE_JSON
     if (shard !== undefined) spawnArgs.push(`--shard=${shard}`)
     if (concurrency !== undefined) {
-      delete env.VITEST_MAX_WORKERS
+      delete nativeEnv.VITEST_MAX_WORKERS
       spawnArgs.push(`--maxWorkers=${concurrency.slice('--test-concurrency='.length)}`)
     }
-  } else if (Object.hasOwn(LANES, laneName)) {
-    spawnArgs = [fileURLToPath(import.meta.url), '--lane-child', laneName, ...args]
-  } else {
+    const status = await runWithTempRoot(
+      { command: process.execPath, args: spawnArgs, shell: false },
+      { cwd: ROOT, env: nativeEnv, tempBase },
+    )
+    if (status !== 0 || laneName === 'tmux') return status
+  }
+  if (!Object.hasOwn(LANES, laneName)) {
     console.error(`unknown test lane: ${laneName}\nlanes: ${lanes}`)
     return 2
   }
-  return runWithTempRoot({ command: process.execPath, args: spawnArgs, shell: false }, { cwd: ROOT, env, tempBase })
+  const spawnArgs = [fileURLToPath(import.meta.url), '--lane-child', laneName, ...args]
+  return runWithTempRoot({ command: process.execPath, args: spawnArgs, shell: false }, { cwd: ROOT, env })
 }
 
 /**

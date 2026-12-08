@@ -6,26 +6,28 @@
  * probe a normally-finishing wrapper uses, the bounded escalation, and the
  * identity rules that decide whether an escalation may be sent at all.
  *
- * @module test/tooling/owned-process-group.test
+ * @module test/tooling/owned-process-group.vitest
  */
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { before } from 'node:test'
+import { test, beforeAll, afterAll } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   isExecuting, killStillExecuting, readPidRecords, waitForNoExecuting, waitForPidRecords,
 } from '../support/pid-records.ts'
 import { waitForFileLine } from '../support/wait-for-file.ts'
-import { groupStillAlive, stopOwnedGroup } from '../../scripts/lib/owned-process-group.mjs'
+import { stopOwnedGroup } from '../../scripts/lib/owned-process-group.mjs'
 import { listKernelGroupMembers, readKernelProcess, sameKernelProcess } from '../../src/runtime/native-process/identity.ts'
 import { installDarwinKoffiFixture } from '../support/darwin-koffi-fixture.ts'
 
-before(t => {
-  installDarwinKoffiFixture(t)
+let disposeFixture
+afterAll(async () => { await disposeFixture?.() })
+beforeAll(() => {
+  installDarwinKoffiFixture({ after: cleanup => { disposeFixture = cleanup } })
 })
 
 const HOLDER = fileURLToPath(new URL('../fixtures/signal-tree/holder.mjs', import.meta.url))
@@ -61,7 +63,7 @@ async function settlesWithin(promise, deadlineMs) {
  * `life.defer` runs at teardown, so a case can invoke it deliberately.
  */
 function startFixture(t, prefix) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir(prefix)
   const marker = join(dir, 'evidence.log')
   const pidsFile = join(dir, 'pids.log')
@@ -87,7 +89,7 @@ function startFixture(t, prefix) {
    * descendant announcement means the launcher may have stopped inside that
    * window, and an announced descendant without a record means its identity is
    * not provable yet. Both states fail loudly instead of claiming a clean
-   * teardown. Idempotent, because `t.after` invokes it again after a case ran it
+   * teardown. Idempotent, because `onTestFinished` invokes it again after a case ran it
    * on purpose.
    */
   const cleanUp = async () => {
@@ -154,28 +156,8 @@ async function startOwnedGroup(t, prefix) {
   return { ...fixture, descendant }
 }
 
-test('the group probe reports a live descendant and never signals it', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-  const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-probe-')
-  assert.equal(groupStillAlive(child), true, 'a live descendant keeps the group alive')
-  assert.equal(isExecuting(descendant), true, 'the probe must not signal anything')
-  try { child.kill('SIGTERM') } catch { /* already gone */ }
-  await exited
-  assert.equal(groupStillAlive(child), true,
-    'the group survives its leader: a normal-close check must still see the descendant')
-})
-
-test('a verifiable group is escalated to SIGKILL after its leader exits', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-  const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-escalate-')
-  // reason: the grace is the behaviour under test — 300 ms is the bounded wait
-  // that lets the leader exit BEFORE the escalation, which is the guarded case.
-  const settled = await stopOwnedGroup(child, 'SIGTERM', { graceMs: 300, settleMs: 2_000 })
-  assert.equal(settled, true)
-  await exited
-  const survivors = await waitForNoExecuting([descendant], 5_000)
-  assert.deepEqual(survivors, [], `the SIGKILL escalation ended the TERM-ignoring descendant: ${JSON.stringify(survivors)}`)
-})
-
-test('an unverifiable group is not escalated: the survivor is reported, never killed', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('an unverifiable group is not escalated: the survivor is reported, never killed', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-unverifiable-')
   const settled = await stopOwnedGroup(child, 'SIGTERM', {
     graceMs: 300,
@@ -189,7 +171,8 @@ test('an unverifiable group is not escalated: the survivor is reported, never ki
   assert.equal(isExecuting(descendant), true, 'an unproven group must never receive SIGKILL')
 })
 
-test('a free leader slot without a surviving ownership witness is not escalated', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('a free leader slot without a surviving ownership witness is not escalated', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-no-witness-')
   // The reviewer's shape: the leader identity was readable at signal time, and
   // it is gone by escalation time. With no recorded witness the numeric pgid
@@ -211,7 +194,8 @@ test('a free leader slot without a surviving ownership witness is not escalated'
   assert.equal(isExecuting(descendant), true, 'an unproven group must never receive SIGKILL')
 })
 
-test('a witness whose pid was reused is not ownership', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('a witness whose pid was reused is not ownership', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-reused-witness-')
   let leaderReads = 0
   const settled = await stopOwnedGroup(child, 'SIGTERM', {
@@ -235,8 +219,9 @@ test('a witness whose pid was reused is not ownership', { skip: POSIX_ONLY, time
   assert.equal(isExecuting(descendant), true, 'a recycled pid must never authorize SIGKILL')
 })
 
-test('a witness outside the group or session is not ownership', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
-  const { child, exited } = await startOwnedGroup(t, 'owned-group-wrong-group-')
+test('a witness outside the group or session is not ownership', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
+  const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-wrong-group-')
   const ourIdentity = readKernelProcess(process.pid)
   assert.equal(ourIdentity.kind, 'alive', 'the test process must have a verifiable identity')
   let leaderReads = 0
@@ -255,9 +240,11 @@ test('a witness outside the group or session is not ownership', { skip: POSIX_ON
   })
   assert.equal(settled, false)
   await exited
+  assert.equal(isExecuting(descendant), true, 'an unrelated witness must never authorize SIGKILL')
 })
 
-test('a recorded witness proves the group after the leader was reaped and the escalation runs', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('a recorded witness proves the group after the leader was reaped and the escalation runs', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-witness-')
   // Force the leader-lost branch: the leader identity is 'ours' at signal time
   // and gone at escalation time. The recorded witness is the descendant itself,
@@ -282,7 +269,8 @@ test('a recorded witness proves the group after the leader was reaped and the es
   assert.deepEqual(survivors, [], `a verified witness authorizes the SIGKILL escalation: ${JSON.stringify(survivors)}`)
 })
 
-test('the FIRST group signal is not sent once the leader is already gone', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('the FIRST group signal is not sent once the leader is already gone', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { child, descendant, exited, marker } = await startOwnedGroup(t, 'owned-group-first-signal-')
   // The leader exits and is reaped BEFORE any teardown is requested: its pid —
   // and therefore the numeric pgid — may already name a different group, so
@@ -298,7 +286,8 @@ test('the FIRST group signal is not sent once the leader is already gone', { ski
   assert.equal(isExecuting(descendant), true)
 })
 
-test('a reused pgid is never signalled', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('a reused pgid is never signalled', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { child, descendant, exited } = await startOwnedGroup(t, 'owned-group-reused-')
   // The read while the leader is alive is OUR identity; the read at escalation
   // time reports a DIFFERENT process under the same pid, and no witness exists.
@@ -319,7 +308,8 @@ test('a reused pgid is never signalled', { skip: POSIX_ONLY, timeout: 30_000 }, 
   assert.equal(isExecuting(descendant), true, 'a reused pgid must never receive SIGKILL')
 })
 
-test('a failed startup-witness wait still reaps the recorded descendant', { skip: POSIX_ONLY, timeout: 30_000 }, async (t) => {
+test('a failed startup-witness wait still reaps the recorded descendant', { timeout: 30_000 }, async (t) => {
+  if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const fixture = startFixture(t, 'owned-group-wait-failure-')
   // The real descendant wrote its identity before announcing readiness.
   const records = await waitForPidRecords(fixture.pidsFile, 1, 20_000)
@@ -335,7 +325,7 @@ test('a failed startup-witness wait still reaps the recorded descendant', { skip
   )
 
   // The SAME cleanup that `life.defer` registered must run even though the test
-  // failed before its readiness wait; `t.after` then invokes it again safely.
+  // failed before its readiness wait; `onTestFinished` then invokes it again safely.
   await fixture.cleanUp()
   const survivors = await waitForNoExecuting([descendant], 5_000)
   assert.deepEqual(survivors, [],

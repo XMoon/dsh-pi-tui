@@ -109,7 +109,7 @@ end state. A test that observes only the final state cannot distinguish
 
 ### 4. Minimal Test Infrastructure
 
-Prefer an existing narrow fixture and Node's own test runner. Avoid:
+Prefer an existing narrow fixture and the lane's native test runner. Avoid:
 
 - a universal fake or a universal fixture builder;
 - re-implementing production logic inside the test;
@@ -879,8 +879,8 @@ test worthiness and assertion quality remain review judgements:
 |---|---|---|
 | 6 — Discoverability | every residual Node test file belongs to exactly one Node lane; ordinary static scanning also includes migrated files | `test/tooling/test-discovery.test.mjs` |
 | 6 — Discoverability (the rule itself) | the discovery rule finds the root level and every nested level, never finds the infrastructure directories, never double-discovers, and fails closed on an empty lane | `test/tooling/test-discovery.test.mjs` |
-| 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.test.mjs` |
-| 6 — Discoverability (placement) | a new Domain, Integration or Tooling test lands in the right lane and reaches the right verification entry point | `test/tooling/new-test-policy.test.mjs` |
+| 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.vitest.mjs` |
+| 6 — Discoverability (placement) | a new residual Node test lands in the right lane and reaches the right verification entry point | `test/tooling/new-test-policy.vitest.mjs` |
 | 6 — Discoverability (execution) | the residual Node lane resolves its file list in its child and passes it in memory to Node's native test API, never on the process command line; native Vitest projects use their own discovery and sharding | `test/tooling/test-lane-runner.test.mjs` (residual Node) |
 | 1 — Ownership First (the read side) | every production file a test reads by path EXISTS: a renamed or moved production module can never leave a source lock silently pointing at a different file | `mise exec -- pnpm gate:production-reads` |
 

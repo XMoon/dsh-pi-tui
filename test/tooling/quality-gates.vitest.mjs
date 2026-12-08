@@ -5,13 +5,13 @@
  * successful execution and argument passing, a real child failure with
  * fail-fast, a real spawn failure, and the release-only skip policy. They do
  * not re-test any atomic gate's own rules and do not parse CI/package text.
- * @module quality-gates.test
+ * @module quality-gates.vitest
  */
 
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { localPreflightGates, runQualityGates } from '../../scripts/run-quality-gates.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -23,7 +23,7 @@ function gateScript(directory, name, source) {
 }
 
 test('runs each gate through a real child and passes its arguments', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('quality-gates-')
   const marker = join(directory, 'marker.log')
   const gate = gateScript(directory, 'gate.mjs',
@@ -41,7 +41,7 @@ test('runs each gate through a real child and passes its arguments', (t) => {
 })
 
 test('propagates a real child failure and stops the chain', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('quality-gates-')
   const marker = join(directory, 'ran.log')
   const failing = gateScript(directory, 'fail.mjs', 'process.exit(7)\n')
@@ -62,7 +62,7 @@ test('propagates a real child failure and stops the chain', (t) => {
 })
 
 test('reports a real spawn failure as a failure', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('quality-gates-')
   const previous = process.env.PNPM_EXECUTABLE
   process.env.PNPM_EXECUTABLE = join(directory, 'missing-pnpm')
@@ -81,7 +81,7 @@ test('reports a real spawn failure as a failure', (t) => {
 })
 
 test('skips only the release-covered product gate', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('quality-gates-')
   const marker = join(directory, 'ran.log')
   const gate = gateScript(directory, 'gate.mjs',

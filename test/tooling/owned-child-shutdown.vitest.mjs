@@ -11,12 +11,12 @@
  * end-to-end signal paths are covered in `tern-gui-drive.test.mjs` and
  * `tern-pane-drive.test.mjs`.
  *
- * @module test/tooling/owned-child-shutdown.test
+ * @module test/tooling/owned-child-shutdown.vitest
  */
 
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { ownChild, stopOwnedChildren } from '../../scripts/lib/owned-child-shutdown.mjs'
 

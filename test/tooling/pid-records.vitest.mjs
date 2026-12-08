@@ -13,13 +13,13 @@
  * registration" window has no deterministic external trigger; it is closed by
  * the post-registration re-read in `pid-records.ts` and reviewed there.
  *
- * @module @xmoon76/dsh-pi-tui/test/tooling/pid-records.test
+ * @module @xmoon76/dsh-pi-tui/test/tooling/pid-records.vitest
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { pathToFileURL } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { waitForPidRecords } from '../support/pid-records.ts'
@@ -50,7 +50,7 @@ try {
 `
 
 function tempDir(t) {
-  return testLifecycle(t).tempDir('pid-records-')
+  return testLifecycle({ after: t.onTestFinished }).tempDir('pid-records-')
 }
 
 test('records that already exist settle without waiting for a file event', async (t) => {

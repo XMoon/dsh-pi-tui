@@ -6,11 +6,11 @@
  * DIFFERENT file, so every form the tree uses is proved here — and a form
  * that cannot be resolved must be REPORTED, never silently ignored.
  *
- * @module @xmoon76/dsh-pi-tui/test/tooling/production-reads.test
+ * @module @xmoon76/dsh-pi-tui/test/tooling/production-reads.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { productionReads, productionReferences } from '../../scripts/production-reads.mjs'
 
