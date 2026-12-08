@@ -6,7 +6,7 @@
  * The repository's test tree is organised by PRODUCTION OWNERSHIP
  * (`test/<owner>/…`), so discovery must be RECURSIVE: a flat `test/*.test.ts`
  * glob would silently stop finding a test the moment it moved into a
- * subdirectory. This module is the single place that decides that membership.
+ * subdirectory. This module decides residual Node membership and ordinary static scan scope.
  *
  * The rules it enforces:
  *
@@ -74,6 +74,13 @@ export function discoverTestFiles(testRoot, suffixes = TEST_FILE_SUFFIXES) {
     }
   }
   return [...found].sort()
+}
+
+/** Static-policy consumers cover ordinary Node and native tests, not the
+ * separate Split Vitest suites. This is not native execution discovery. */
+export function discoverOrdinaryTestFiles(testRoot) {
+  return discoverTestFiles(testRoot, [...TEST_FILE_SUFFIXES, '.vitest.ts', '.vitest.mjs'])
+    .filter(rel => !/^integration\/split-(?:process|upgrade)\/.*\.vitest\.(?:ts|mjs)$/u.test(rel))
 }
 
 /**

@@ -30,7 +30,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { discoverTestFiles, resolveLane } from '../../scripts/test-discovery.mjs'
+import { discoverOrdinaryTestFiles, discoverTestFiles, resolveLane } from '../../scripts/test-discovery.mjs'
 import { fixedWaitHelpers, fixedWaitsOf } from '../../scripts/fixed-wait-helpers.mjs'
 import { LANES } from '../../scripts/test-lanes.mjs'
 
@@ -57,7 +57,7 @@ test('a fixed wait in a NEW test carries a stated reason', () => {
   // Derive their names once rather than parsing the same support tree for
   // every discovered test file.
   const helpers = fixedWaitHelpers(join(TEST_ROOT, 'support'))
-  for (const rel of discoverTestFiles(TEST_ROOT, ['.test.ts', '.test.mjs'])) {
+  for (const rel of discoverOrdinaryTestFiles(TEST_ROOT)) {
     const waits = fixedWaitsOf(rel, TEST_ROOT, helpers)
     const allowed = baseline[rel] ?? 0
     if (waits.length > allowed) {

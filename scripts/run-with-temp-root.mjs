@@ -111,29 +111,25 @@ export function buildSpawnPlan(argv, { platform = process.platform, comspec = pr
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 
-function main() {
-  const command = process.argv.slice(2)
-  if (command.length === 0) {
-    console.error(usage)
-    process.exit(2)
-  }
-
+/** Run one resolved child plan. The caller owns argv selection; this function
+ * owns the child, its temp root and terminal status. */
+export async function runWithTempRoot(plan, { cwd = process.cwd(), env = process.env, tempBase } = {}) {
   // Keep the runner's temp root outside the checkout, even when its ambient
   // TMPDIR is checkout-local. The chosen path is canonical on macOS too.
   prepareDarwinKoffiTestAnchor()
-  const root = createTestTempRoot(ROOT)
-  const keep = process.env.DSH_TEST_KEEP_TMP === '1'
+  const root = createTestTempRoot(ROOT, tempBase)
+  const keep = env.DSH_TEST_KEEP_TMP === '1'
   // POSIX only: the direct child leads its own process group, which is what a
   // forwarded signal can address as a TREE. Windows has no group id, so it
   // keeps the previous direct-child forwarding.
   const ownsGroup = process.platform !== 'win32'
 
-  const plan = buildSpawnPlan(command.flatMap(expandGlob))
   const child = spawn(plan.command, plan.args, {
+    cwd,
     stdio: 'inherit',
     shell: plan.shell,
     detached: ownsGroup,
-    env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root },
+    env: { ...env, TMPDIR: root, TMP: root, TEMP: root },
   })
   // Activate the tool-only anchor only AFTER the child inherited its environment:
   // a real DSH Direct child must keep its own argv identity and never receive
@@ -144,6 +140,8 @@ function main() {
   let resolveClosed
   /** Resolves on the direct child's `close`, never on a group fact. */
   const closed = new Promise((resolve) => { resolveClosed = resolve })
+  let resolveResult
+  const result = new Promise(resolve => { resolveResult = resolve })
   let finished = false
   let teardownStarted = false
 
@@ -192,7 +190,7 @@ function main() {
     // A cleanup that cannot be proven is NOT a pass: the run gets a non-zero
     // status and the child's own result stays diagnostic. The interruption
     // signal already makes the status non-zero on its own path.
-    process.exitCode = settled || receivedSignal !== undefined ? exitCodeOf() : 1
+    resolveResult(settled || receivedSignal !== undefined ? exitCodeOf() : 1)
   }
 
   child.on('error', (error) => {
@@ -202,7 +200,7 @@ function main() {
     finished = true
     disposeRoot()
     console.error(`[run-with-temp-root] failed to spawn ${plan.command}: ${error.message}`)
-    process.exitCode = 1
+    resolveResult(receivedSignal === undefined ? 1 : exitCodeOf())
   })
 
   child.on('close', (code, signal) => {
@@ -242,9 +240,14 @@ function main() {
       finish(true)
     })()
   }
-  process.on('SIGINT', () => onSignal('SIGINT'))
-  process.on('SIGTERM', () => onSignal('SIGTERM'))
-  process.on('SIGHUP', () => onSignal('SIGHUP'))
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
+  const handlers = signals.map(signal => () => onSignal(signal))
+  signals.forEach((signal, index) => process.on(signal, handlers[index]))
+  try {
+    return await result
+  } finally {
+    signals.forEach((signal, index) => process.off(signal, handlers[index]))
+  }
 }
 
 /**
@@ -264,5 +267,11 @@ function isMainModule(scriptPath) {
 }
 
 if (isMainModule(SCRIPT_PATH)) {
-  main()
+  const command = process.argv.slice(2)
+  if (command.length === 0) {
+    console.error(usage)
+    process.exitCode = 2
+  } else {
+    process.exitCode = await runWithTempRoot(buildSpawnPlan(command.flatMap(expandGlob)))
+  }
 }

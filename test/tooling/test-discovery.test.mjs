@@ -22,6 +22,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import {
+  discoverOrdinaryTestFiles,
   discoverTestFiles,
   isInfrastructurePath,
   matchesPattern,
@@ -58,6 +59,20 @@ test('discovery finds the root level and every nested level', (t) => {
     ['app/session/a.test.ts', 'root.test.ts', 'tui/b.test.ts'],
     'the discovery must reach the root level AND the nested levels',
   )
+})
+
+test('ordinary static scanning includes migrated tests without importing Split or infrastructure scope', (t) => {
+  const root = syntheticTree(testLifecycle(t))
+  for (const dir of ['tmux', 'integration/split-process', 'integration/split-upgrade']) {
+    mkdirSync(join(root, dir), { recursive: true })
+    writeFileSync(join(root, dir, 'case.vitest.mjs'), '')
+  }
+  writeFileSync(join(root, 'app', 'case.vitest.ts'), '')
+  writeFileSync(join(root, 'support', 'case.vitest.mjs'), '')
+  assert.deepEqual(discoverOrdinaryTestFiles(root), [
+    'app/case.vitest.ts', 'app/session/a.test.ts', 'root.test.ts',
+    'tmux/case.vitest.mjs', 'tui/b.test.ts',
+  ])
 })
 
 test('discovery never treats the infrastructure directories as test files', (t) => {
