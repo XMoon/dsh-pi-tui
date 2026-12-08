@@ -1083,14 +1083,18 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
       if (entry === undefined) return unknown('ENTRY_UNREADABLE', { argv: parsed.argv })
       return { kind: 'ok', entry, argv: parsed.argv }
     }
-    let cmdline
+    let parsed
     try {
-      cmdline = readFileSync(`/proc/${String(pid)}/cmdline`)
+      parsed = parseLinuxCommandLine(readFileSync(`/proc/${String(pid)}/cmdline`))
     } catch {
-      return unknown('ARGV_UNREADABLE')
+      parsed = unknown('ARGV_UNREADABLE')
     }
-    const parsed = parseLinuxCommandLine(cmdline)
-    if (parsed.kind !== 'ok') return parsed
+    if (parsed.kind !== 'ok') {
+      // An exiting process can lose its argv before the numeric PID vanishes.
+      // Only a fresh kernel liveness observation proves it is gone; a live
+      // or unverifiable process with unreadable argv remains unknown.
+      return kernelState(pid).state === 'gone' ? gone() : parsed
+    }
     if (!Array.isArray(parsed.argv) || parsed.argv.length < 2
       || typeof parsed.argv[1] !== 'string' || parsed.argv[1] === ''
       || !isAbsolute(parsed.argv[1])) {

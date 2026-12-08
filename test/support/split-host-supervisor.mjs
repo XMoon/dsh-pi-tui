@@ -16277,6 +16277,7 @@ async function handlePublicAuthorityControl(message) {
     await new Promise(resolve => gone.once('exit', resolve))
     await sleep(30)
     facts.negative.goneChild = obs.observeFull(gone.pid).kind
+    facts.negative.goneArgv = obs.argvEntry(gone.pid).kind
     const foreign = obs.observeFull(1)
     facts.negative.unknownRead = foreign.kind === 'alive' ? 'alive' : `${foreign.kind}/${String(foreign.code)}`
 

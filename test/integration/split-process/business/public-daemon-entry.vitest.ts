@@ -679,6 +679,7 @@ test.skipIf(process.env.SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL !== '1')(
       expect(facts.negative.duplicateEnv).toBe('DUPLICATE_ENV_KEY')
       expect(facts.negative.malformedEnv).toBe('MALFORMED_ENV_ITEM')
       expect(facts.negative.goneChild).toBe('gone')
+      expect(facts.negative.goneArgv).toBe('gone')
       expect(facts.negative.unknownRead).toMatch(/unknown/iu)
       expect(facts.registry.present).toBe('present')
       expect(facts.registry.absent).toBe('absent')

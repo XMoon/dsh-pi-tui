@@ -27,7 +27,7 @@ on:
         type: boolean
         default: false
       split_process_test_file:
-        description: Optional Split Vitest file (empty runs the two release cases)
+        description: Optional Split Vitest file (empty runs the full release qualification)
         required: false
         type: string
         default: ''
@@ -1187,210 +1187,263 @@ jobs:
   # ---------------------------------------------------------------------------
   # THE PACKED SPLIT QUALIFICATION, as its own job.
   #
-  # Two native Vitest Release cases against the ONE downloaded candidate:
-  # the installed public CLI multi-Client/durable-Session journey and the
-  # installed Web composition with a real Chromium. It only needs the
-  # candidate artifact, so it runs in parallel with `qualify` and the product
-  # shards. `qualified` still refuses publication unless this job succeeded on
-  # a release tag, and the digest is re-proven after the run so the probe can
-  # never qualify a tarball other than the one every other gate saw.
-  #
-  # The qualification is npm-only and required on release tags. Any npm-mode
-  # refs/heads/... branch may run the same candidate-backed proof through
-  # workflow_dispatch when the explicit boolean input is enabled; ordinary
-  # pushes, PRs and Source Mode skip it. An empty file selector runs the two
-  # fixed Release cases; a non-empty selector runs ONE whole
-  # business/optional/browser Vitest file of that project.
-  # ---------------------------------------------------------------------------
-  split-process:
-    name: Host/Client packed Split qualification
+  # Build only the genuinely distinct OLD inputs required by the full
+  # Split qualification. The candidate job remains the sole NEW producer.
+  split-upgrade-inputs:
+    name: Prepare Split upgrade inputs
     needs:
       - dsh-context
       - candidate
-    # `always()` suppresses the implicit all-needs success check: npm mode
-    # skips the transitive source-pack need. Tags always run the proof; a manual
-    # run is allowed on any npm-mode refs/heads/... branch with the explicit
-    # boolean input. The verdict receives the same event/input facts and
-    # requires success when requested.
-    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) }}
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process && inputs.split_process_test_file == '')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
-      SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
-      # The ONE pinned Playwright version of the product Browser qualification.
-      # It is a qualification tool only: never a product dependency.
-      PLAYWRIGHT_VERSION: 1.65.1
-
+    timeout-minutes: 30
+    outputs:
+      compatible: ${{ steps.pairs.outputs.compatible }}
+      mixed: ${{ steps.pairs.outputs.mixed }}
+      active: ${{ steps.pairs.outputs.active }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-
+          fetch-depth: 0
       - name: Setup pnpm and Node.js
         uses: pnpm/setup@v2
         with:
           runtime: node@24
           cache: true
           install: false
-
-      - name: Prepare DSH dependency environment
-        env:
-          DSH_MODE_RESOLVED: ${{ needs.dsh-context.outputs.mode }}
-        run: |
-          set -euo pipefail
-          node scripts/ci-deps.mjs \
-            --mode "$DSH_MODE_RESOLVED" \
-            --distribution "$RUNNER_TEMP/dsh-source-pack" \
-            --workspace "$GITHUB_WORKSPACE"
-
-      # The A14 Settings scene drives the real public CLI through a normal tmux
-      # terminal because the raw `script` PTY splits a legacy arrow. This is
-      # a qualification prerequisite only; tmux never enters the product tarball or
-      # the runtime dependency graph.
-      - name: Install tmux for the normal-terminal Settings driver
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y tmux
-
-      # The product Browser x real Split TUI qualification runs on the SAME
-      # release-tag job as the packed smoke, against the SAME downloaded
-      # candidate. Playwright Chromium lives in an isolated tools directory and
-      # never enters the product tarball or the runtime dependency graph.
-      - name: Install the isolated Playwright Chromium qualification tools
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '' || startsWith(inputs.split_process_test_file, 'test/integration/split-process/browser/') }}
-        run: |
-          set -euo pipefail
-          TOOLS="$RUNNER_TEMP/split-browser-tools"
-          npm install --prefix "$TOOLS" --no-save --no-audit --no-fund --ignore-scripts "playwright@$PLAYWRIGHT_VERSION"
-          PLAYWRIGHT_BROWSERS_PATH="$TOOLS/browsers" "$TOOLS/node_modules/.bin/playwright" install --with-deps chromium
-          node -e "console.log('qualified Playwright ' + require(process.argv[1] + '/node_modules/playwright/package.json').version)" "$TOOLS"
-          {
-            echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$TOOLS"
-            echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$TOOLS/browsers"
-          } >> "$GITHUB_ENV"
-
       - name: Download the candidate
         uses: actions/download-artifact@v8
         with:
           name: dsh-pi-tui-candidate
-          path: ${{ runner.temp }}/split-candidate
-
-      - name: Prove the candidate is the tarball the pack job produced
+          path: ${{ runner.temp }}/split-new
+      - name: Build distinct upgrade inputs
+        id: pairs
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
           EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
         run: |
           set -euo pipefail
-          mapfile -t TARBALLS < <(find "$RUNNER_TEMP/split-candidate" -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort)
-          if [ "${#TARBALLS[@]}" -ne 1 ]; then
-            echo "Expected exactly one downloaded tarball, found ${#TARBALLS[@]}" >&2
-            exit 1
-          fi
-          ACTUAL="$(sha256sum "${TARBALLS[0]}" | cut -d' ' -f1)"
-          if [ "$ACTUAL" != "$EXPECTED_SHA256" ]; then
-            echo "the downloaded tarball is $ACTUAL, not the produced $EXPECTED_SHA256" >&2
-            exit 1
-          fi
-          if [ "$(basename "${TARBALLS[0]}")" != "$EXPECTED_TARBALL" ]; then
-            echo "the downloaded tarball is $(basename "${TARBALLS[0]}"), not $EXPECTED_TARBALL" >&2
-            exit 1
-          fi
-          chmod 0444 "${TARBALLS[0]}"
-          echo "CANDIDATE=${TARBALLS[0]}" >> "$GITHUB_ENV"
-          echo "SPLIT_VITEST_CANDIDATE_TGZ=${TARBALLS[0]}" >> "$GITHUB_ENV"
-          echo "SPLIT_VITEST_TMP_BASE=$(mktemp -d "$RUNNER_TEMP/split-scenes.XXXXXXXX")" >> "$GITHUB_ENV"
-          echo "the candidate is the produced tarball ($ACTUAL)"
+          NEW="$RUNNER_TEMP/split-new/$EXPECTED_TARBALL"
+          echo "$EXPECTED_SHA256  $NEW" | sha256sum -c -
+          chmod 0444 "$NEW"
+          inputs="$(mktemp -d "$RUNNER_TEMP/split-upgrade-inputs.XXXXXXXX")"
+          echo "SPLIT_UPGRADE_INPUTS=$inputs" >> "$GITHUB_ENV"
+          build_old() {
+            local role="$1" ref="$2"
+            local tree="$inputs/worktree-$role"
+            git worktree add --detach "$tree" "$ref"
+            (
+              cd "$tree"
+              node scripts/ci-deps.mjs --mode npm --workspace "$PWD"
+              if [[ "$role" == active ]]; then
+                # Real loaded module changes in a non-publishable build of
+                # the current source, not a product runtime test switch.
+                for file in src/app/host/pi-tui-host-runtime-owner.ts src/app/config/preferences.ts; do
+                  printf '\nexport const qualificationBuildMarker = "b6-g-u-old"\n' >> "$file"
+                done
+              fi
+              pnpm build
+              pnpm pack:artifact
+              tarballs=(xmoon76-dsh-pi-tui-*.tgz)
+              test "${#tarballs[@]}" = 1
+              mv "${tarballs[0]}" "$inputs/$role.tgz"
+            )
+            git worktree remove --force "$tree"
+            chmod 0444 "$inputs/$role.tgz"
+            digest="$(sha256sum "$inputs/$role.tgz" | cut -d' ' -f1)"
+            echo "$role $ref $digest"
+            echo "$role=$digest" >> "$GITHUB_OUTPUT"
+          }
+          # Select real historical inputs for the current 0.5.9 / rc.5 /
+          # local/3 contract. Re-evaluate these roles on version/pin/wire changes.
+          build_old compatible 94abd03ef2481513052b901909bea8e379927dd3
+          build_old mixed 03affb36b25f82a9c81f1b2c7ad9a7cb36528373
+          build_old active "$(git rev-parse HEAD)"
+          python3 - "$inputs/active.tgz" "$NEW" <<'PY'
+          import sys, tarfile
+          with tarfile.open(sys.argv[1]) as old, tarfile.open(sys.argv[2]) as new:
+              assert old.extractfile('package/package.json').read() == new.extractfile('package/package.json').read(), 'INPUT_UNQUALIFIED: active pair manifest'
+              for name in ('host-runtime-owner.mjs', 'preferences.mjs'):
+                  a = old.extractfile('package/dist/' + name).read()
+                  b = new.extractfile('package/dist/' + name).read()
+                  assert a != b and b'b6-g-u-old' in a and b'b6-g-u-old' not in b, 'INPUT_UNQUALIFIED: loaded module ' + name
+          PY
+      - name: Upload compatible OLD
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-compatible-old
+          path: ${{ env.SPLIT_UPGRADE_INPUTS }}/compatible.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - name: Upload mixed OLD
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-mixed-old
+          path: ${{ env.SPLIT_UPGRADE_INPUTS }}/mixed.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - name: Upload active OLD
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-active-old
+          path: ${{ env.SPLIT_UPGRADE_INPUTS }}/active.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
-      # The ONE execution step: the native Vitest CLI runs the two fixed Release
-      # cases or one manual file. Vitest's default reporter streams its own
-      # output and errors to the job log; the JSON report each run writes is
-      # checked for the exact selected file/target afterwards.
-      - name: Run packed Split qualification
-        id: split_qualification
+  # The required Release gate uses native project discovery and sharding;
+  # a manual nonempty selector proves only its one discovered file.
+  split-process:
+    name: Host/Client packed Split (${{ matrix.lane }})
+    needs:
+      - dsh-context
+      - candidate
+      - split-upgrade-inputs
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) && ((github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && needs['split-upgrade-inputs'].result == 'skipped') || ((github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '') && needs['split-upgrade-inputs'].result == 'success')) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && '{"include":[{"lane":"selected","os":"ubuntu-latest"}]}' || '{"include":[{"lane":"business-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"business-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"business-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"optional","os":"ubuntu-latest"},{"lane":"browser","os":"ubuntu-latest"},{"lane":"systemd","os":"ubuntu-latest","compatible":true},{"lane":"upgrade","os":"ubuntu-latest","compatible":true,"mixed":true},{"lane":"active-upgrade","os":"ubuntu-latest","active":true},{"lane":"darwin-business","os":"macos-latest"},{"lane":"darwin-optional","os":"macos-latest"},{"lane":"darwin-browser","os":"macos-latest"},{"lane":"launchd","os":"macos-latest","compatible":true},{"lane":"darwin-cross","os":"macos-latest","compatible":true}]}') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
+      SPLIT_LANE: ${{ matrix.lane }}
+      SPLIT_SHARD: ${{ matrix.shard }}
+      SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
+      PLAYWRIGHT_VERSION: 1.65.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+      - name: Prepare DSH dependency environment
+        run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Allocate private qualification directories
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/split-results"
-          run_case() {
-            local project="$1" file="$2" report="$3" title="${4:-}"
-            local args=(run --config vitest.split.config.ts --project "$project" "$file"
-              --reporter=default --reporter=json --outputFile="$report")
-            if [ -n "$title" ]; then args+=(--testNamePattern "^${title}$"); fi
-            pnpm exec vitest "${args[@]}"
-            node --input-type=module - "$report" "$file" "$title" <<'JS'
-          import { readFileSync } from 'node:fs'
-          import { relative } from 'node:path'
-          const [report, file, title] = process.argv.slice(2)
-          const { testResults: results } = JSON.parse(readFileSync(report, 'utf8'))
-          if (results.length !== 1 || relative(process.cwd(), results[0].name) !== file) {
-            throw new Error(`Expected exactly the selected Vitest file: ${file}`)
-          }
-          const tests = results[0].assertionResults
-          const passed = tests.filter(test => test.status === 'passed')
-          if (title) {
-            const matches = tests.filter(test => test.title === title)
-            if (matches.length !== 1 || matches[0].status !== 'passed' || passed.length !== 1) {
-              throw new Error(`Selected Release case did not execute successfully: ${title}`)
-            }
-          } else if (passed.length === 0) {
-            throw new Error(`No tests passed in selected file: ${file}`)
-          }
-          JS
-          }
-          file="${SPLIT_PROCESS_TEST_FILE:-}"
-          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ -z "$file" ]; then
-            run_case split-process-business \
-              test/integration/split-process/business/session-write-recovery.vitest.ts \
-              "$RUNNER_TEMP/split-results/session-write.json" \
-              'public Clients keep private launch workspaces and one resumed writer appends exactly once'
-            run_case split-process-browser \
-              test/integration/split-process/browser/web-composition.vitest.ts \
-              "$RUNNER_TEMP/split-results/web-composition.json" \
-              'a disabled web frontend serves no browser application until explicitly enabled'
-          else
-            case "$file" in
-              test/integration/split-process/business/*.vitest.ts) project=split-process-business ;;
-              test/integration/split-process/browser/*.vitest.ts) project=split-process-browser ;;
-              test/integration/split-process/optional/*.vitest.ts) project=split-process-optional ;;
-              *) echo "Select a business, browser or optional Vitest file" >&2; exit 1 ;;
-            esac
-            pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
-              --filesOnly --json="$RUNNER_TEMP/split-selection.json" "$file"
-            node --input-type=module - "$RUNNER_TEMP/split-selection.json" "$project" "$file" <<'JS'
-          import { readFileSync } from 'node:fs'
-          import { relative } from 'node:path'
-          const [report, project, file] = process.argv.slice(2)
-          const files = JSON.parse(readFileSync(report, 'utf8'))
-          if (files.length !== 1 || files[0].projectName !== project ||
-              relative(process.cwd(), files[0].file) !== file) {
-            throw new Error(`Expected exactly one discovered file in ${project}: ${file}`)
-          }
-          JS
-            run_case "$project" "$file" "$RUNNER_TEMP/split-results/selected.json"
+          test "$(id -u)" != 0
+          root="$(mktemp -d "$HOME/.split.XXXXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          mkdir -m 700 "$root"/{inputs,scenes,cache,reports,tools}
+          {
+            echo "SPLIT_ROOT=$root"
+            echo "SPLIT_VITEST_PNPM_CACHE_ROOT=$root/cache"
+          } >> "$GITHUB_ENV"
+      - name: Install real terminal prerequisites
+        run: |
+          set -euo pipefail
+          command -v lsof
+          if ! command -v tmux; then
+            if [[ "$RUNNER_OS" == macOS ]]; then brew install tmux
+            else sudo apt-get update && sudo apt-get install -y tmux; fi
           fi
-
+          tmux -V
+      - name: Resolve the real Darwin DSH anchor
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          pin="$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")"
+          npm install --prefix "$SPLIT_ROOT/tools/dsh" --no-audit --no-fund --loglevel=error "@deepseek-ai/dsh@$pin"
+          anchor="$(node -p "require('node:fs').realpathSync(process.argv[1])" "$SPLIT_ROOT/tools/dsh/node_modules/@deepseek-ai/dsh/package.json")"
+          test "$(node -p 'require(process.argv[1]).version' "$anchor")" = "$pin"
+          export SPLIT_PROCESS_DSH_ANCHOR="$anchor"
+          node --input-type=module -e '
+            import { resolveDshKoffi } from "./src/runtime/native-process/installed-dsh.ts";
+            import { readKernelProcess } from "./src/runtime/native-process/identity.ts";
+            resolveDshKoffi(process.env.SPLIT_PROCESS_DSH_ANCHOR);
+            if (readKernelProcess(process.pid).kind !== "alive") throw Error("NOT_VERIFIED_DARWIN_KERNEL");
+          '
+          echo "SPLIT_PROCESS_DSH_ANCHOR=$anchor" >> "$GITHUB_ENV"
+      - name: Install isolated Playwright Chromium qualification tools
+        if: matrix.lane == 'browser' || matrix.lane == 'darwin-browser' || (matrix.lane == 'selected' && startsWith(inputs.split_process_test_file, 'test/integration/split-process/browser/'))
+        run: |
+          set -euo pipefail
+          tools="$SPLIT_ROOT/tools/browser"
+          npm install --prefix "$tools" --no-save --no-audit --no-fund --ignore-scripts "playwright@$PLAYWRIGHT_VERSION"
+          export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers"
+          if [[ "$RUNNER_OS" == macOS ]]; then "$tools/node_modules/.bin/playwright" install chromium
+          else "$tools/node_modules/.bin/playwright" install --with-deps chromium; fi
+          {
+            echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$tools"
+            echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$tools/browsers"
+          } >> "$GITHUB_ENV"
+      - name: Download the candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: dsh-pi-tui-candidate
+          path: ${{ env.SPLIT_ROOT }}/inputs/new
+      - name: Download compatible OLD
+        if: matrix.compatible
+        uses: actions/download-artifact@v8
+        with:
+          name: split-compatible-old
+          path: ${{ env.SPLIT_ROOT }}/inputs
+      - name: Download mixed OLD
+        if: matrix.mixed
+        uses: actions/download-artifact@v8
+        with:
+          name: split-mixed-old
+          path: ${{ env.SPLIT_ROOT }}/inputs
+      - name: Download active OLD
+        if: matrix.active
+        uses: actions/download-artifact@v8
+        with:
+          name: split-active-old
+          path: ${{ env.SPLIT_ROOT }}/inputs
+      - name: Prove immutable qualification inputs
+        env:
+          EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+          EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
+          COMPATIBLE_SHA: ${{ needs['split-upgrade-inputs'].outputs.compatible }}
+          MIXED_SHA: ${{ needs['split-upgrade-inputs'].outputs.mixed }}
+          ACTIVE_SHA: ${{ needs['split-upgrade-inputs'].outputs.active }}
+          NEED_COMPATIBLE: ${{ matrix.compatible }}
+          NEED_MIXED: ${{ matrix.mixed }}
+          NEED_ACTIVE: ${{ matrix.active }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=("$SPLIT_ROOT/inputs/new/"xmoon76-dsh-pi-tui-*.tgz)
+          test "${#tarballs[@]}" = 1
+          test "$(basename "${tarballs[0]}")" = "$EXPECTED_TARBALL"
+          echo "$EXPECTED_SHA256  ${tarballs[0]}" | shasum -a 256 -c -
+          chmod 0444 "${tarballs[0]}"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=${tarballs[0]}" >> "$GITHUB_ENV"
+          verify_old() {
+            local role="$1" required="$2" digest="$3"
+            if [[ "$required" == true ]]; then
+              echo "$digest  $SPLIT_ROOT/inputs/$role.tgz" | shasum -a 256 -c -
+              chmod 0444 "$SPLIT_ROOT/inputs/$role.tgz"
+            fi
+          }
+          verify_old compatible "$NEED_COMPATIBLE" "$COMPATIBLE_SHA"
+          verify_old mixed "$NEED_MIXED" "$MIXED_SHA"
+          verify_old active "$NEED_ACTIVE" "$ACTIVE_SHA"
+      - name: Run packed Split qualification
+        run: bash scripts/ci-split-qualification.sh
       - name: Upload the Split qualification failure reports
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: split-process-failure
-          path: ${{ runner.temp }}/split-results/*.json
+          name: split-process-failure-${{ matrix.lane }}
+          path: ${{ env.SPLIT_ROOT }}/reports/*.json
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
-
       - name: Re-prove the candidate was not replaced during qualification
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          ACTUAL="$(sha256sum "$CANDIDATE" | cut -d' ' -f1)"
-          if [ "$ACTUAL" != "$EXPECTED_SHA256" ]; then
-            echo "the candidate changed during qualification: $ACTUAL, not $EXPECTED_SHA256" >&2
-            exit 1
-          fi
+        run: echo "$EXPECTED_SHA256  $SPLIT_VITEST_CANDIDATE_TGZ" | shasum -a 256 -c -
 
   # ---------------------------------------------------------------------------
   # THE QUALIFIED ARTIFACT.
