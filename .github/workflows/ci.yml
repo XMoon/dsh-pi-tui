@@ -987,8 +987,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update
-            sudo apt-get install -y tmux
+            if ! command -v tmux >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y tmux
+            fi
           else
             command -v tmux >/dev/null 2>&1 || brew install tmux
           fi
@@ -1980,8 +1982,10 @@ jobs:
 
       - name: Install tmux
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
 
       - name: Run official preset assembly smoke
         shell: bash
