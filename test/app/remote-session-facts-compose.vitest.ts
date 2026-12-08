@@ -10,19 +10,12 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   composeRemoteLastAssistantText,
   composeRemoteSessionStats,
-  type RemoteFactsReader,
 } from '../../src/app/remote/session-facts-compose.ts'
 import type { PresentationReadSnapshot } from '../../src/runtime/presentation-read-port.ts'
-
-/** One window event builder (durable entries only). */
-function events(...specs: Array<[string, unknown]>): Array<Record<string, unknown> & { type: string; seq: number; time: number }> {
-  let seq = 0
-  return specs.map(([type, data]) => ({ type, seq: seq++, time: 1_700_000_000_000 + seq, data }))
-}
 
 function assistantMessage(seq: number, text: string) {
   return {
@@ -33,24 +26,7 @@ function assistantMessage(seq: number, text: string) {
   }
 }
 
-test('stats: lifetime totals come from the projections, not the window', async () => {
-  // The window carries only ONE old turn; the projections report THREE.
-  const window: PresentationReadSnapshot = {
-    sessionId: 's',
-    durableEvents: events(
-      ['turn/start', { turn: 1 }],
-      ['step/start', { turn: 1, step: 1 }],
-      ['assistant/message', { message: { content: [] } }],
-      ['step/end', { turn: 1, step: 1 }],
-      ['turn/end', { reason: { kind: 'completed' } }],
-    ) as never,
-    liveInputs: [],
-    revision: 1,
-    coverage: 'full',
-    hasMore: false,
-    loadingOlder: false,
-    openState: 'open',
-  }
+test('stats: authoritative projection groups retain their measured totals', async () => {
   const stats = await composeRemoteSessionStats({
     sessionId: 's',
     fence: { isCurrent: () => true },
@@ -118,7 +94,7 @@ test('lastAssistantText: newest message inside the window returns verbatim', asy
   }
   const text = await composeRemoteLastAssistantText({
     sessionId: 's',
-    reader: { read: async () => window, loadOlder: async () => window },
+    reader: { read: async () => window, loadOlder: async () => assert.fail('a present reply must not page') },
     fence: { isCurrent: () => true },
   })
   assert.equal(text, 'newest reply')
@@ -174,7 +150,8 @@ test('lastAssistantText: history start reached with no assistant message is unde
 })
 
 test('lastAssistantText: a superseded paging result is dropped (undefined)', async () => {
-  let reads = 0
+  let current = true
+  let pagingCalls = 0
   const page: PresentationReadSnapshot = {
     sessionId: 's', durableEvents: [] as never, liveInputs: [], revision: 1,
     coverage: 'bounded', hasMore: true, loadingOlder: false, openState: 'open',
@@ -187,25 +164,20 @@ test('lastAssistantText: a superseded paging result is dropped (undefined)', asy
   const text = await composeRemoteLastAssistantText({
     sessionId: 's',
     reader: {
-      read: async () => { reads += 1; return page },
-      loadOlder: async () => older,
+      read: async () => page,
+      loadOlder: async () => { pagingCalls += 1; current = false; return older },
     },
     // The transport flips DURING the loadOlder await: the fence check after
     // the page settles must drop the paged result.
-    fence: { isCurrent: () => reads < 1 },
+    fence: { isCurrent: () => current },
   })
+  assert.equal(pagingCalls, 1, 'the paging request must actually dispatch before supersession')
   assert.equal(text, undefined, 'a stale paging settle never presents its page')
 })
 
 /* ── PR5 v2 §1B-2: unknown stays unknown (never `?? 0`) ─────────────────── */
 
 test('absent projections stay absent groups never fabricated zeros', async () => {
-  const window: PresentationReadSnapshot = {
-    sessionId: 's', durableEvents: [] as never, liveInputs: [], revision: 1,
-    coverage: 'full', hasMore: false, loadingOlder: false, openState: 'open',
-  }
-  // EVERY authoritative source absent, including this Session's Host
-  // performance projection.
   const facts = await composeRemoteSessionStats({
     sessionId: 's',
     fence: { isCurrent: () => true },
@@ -220,10 +192,6 @@ test('absent projections stay absent groups never fabricated zeros', async () =>
 })
 
 test('a present Host projection renders its measured zero; a sample-less scope stays ABSENT', async () => {
-  const window: PresentationReadSnapshot = {
-    sessionId: 's', durableEvents: [] as never, liveInputs: [], revision: 1,
-    coverage: 'full', hasMore: false, loadingOlder: false, openState: 'open',
-  }
   const facts = await composeRemoteSessionStats({
     sessionId: 's',
     fence: { isCurrent: () => true },
@@ -247,12 +215,6 @@ test('a present Host projection renders its measured zero; a sample-less scope s
   assert.equal(facts!.sessionPerformance, undefined, 'a sample-less All scope answers nothing')
 })
 
-// QUALIFICATION LABEL (whole-PR F5): this case pages a NEVER-satisfied window
-// to the HISTORY START, where the fold becomes authoritative and the recent
-// group is PRESENT. It is therefore NOT a bounded-window ABSENT proof — that
-// absence is encoded by the presentation-layer availability bit (Batch 1B,
-// `recent-performance-availability.test.ts`), not here.
-
 test('lastAssistantText: Remote keeps the official marker bytes (no Direct display-copy rewrite)', async () => {
   const ref = `sv2_${'a'.repeat(20)}`
   const body = `Before.\n\n[dsh-visual-${ref}]: <#>\n\nAfter.`
@@ -270,7 +232,7 @@ test('lastAssistantText: Remote keeps the official marker bytes (no Direct displ
   }
   const text = await composeRemoteLastAssistantText({
     sessionId: 's',
-    reader: { read: async () => window, loadOlder: async () => window },
+    reader: { read: async () => window, loadOlder: async () => assert.fail('a present reply must not page') },
     fence: { isCurrent: () => true },
   })
   assert.equal(text, body, 'the Remote last-assistant read is not the Direct display projection')

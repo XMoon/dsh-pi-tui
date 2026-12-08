@@ -4,7 +4,7 @@
  *  writes through the official title service. No TUI runner or second Direct
  *  runtime is mounted; no fake Map/Agent constructs ownership. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import { createDirectApplicationRuntime, type DirectApplicationRuntime } from '../../src/app/direct/runtime.ts'
@@ -26,8 +26,8 @@ function editable(admission: SelectedSessionTitleAdmission): Extract<SelectedSes
   return admission
 }
 
-test('a real parked Direct owner feeds the selected title adapter and its official sink', async (t) => {
-  const life = testLifecycle(t)
+test('Direct selected title writes borrow the real parked and current owner without reacquisition', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'sb4b-parked-owner')
   const ctx = host.ctx as unknown as { get(name: string): unknown }
   const persistence = ctx.get('sessionPersistence') as unknown as {
@@ -67,6 +67,7 @@ test('a real parked Direct owner feeds the selected title adapter and its offici
   } as never)
   const diag = createDiag({ stderrLevel: 'off' })
   let runtime: DirectApplicationRuntime | undefined
+  let currentOwner: ReturnType<DirectApplicationRuntime['owners']['fromHandle']> | undefined
   let parkedHandle: AgentHandle | undefined
   let foreignHandle: AgentHandle | undefined
   let parkedOwner: ReturnType<DirectApplicationRuntime['owners']['fromHandle']> | undefined
@@ -80,7 +81,7 @@ test('a real parked Direct owner feeds the selected title adapter and its offici
       tuiSettings: undefined,
       sessionCwd: () => host.workRoot,
       waitForRelease: async () => {},
-      currentOwner: () => undefined,
+      currentOwner: () => currentOwner,
       isLifecycleAborted: () => false,
       archiveEligibility: () => 'current',
       compose: (async () => { throw new Error('composition is not used by the parked-owner evidence') }) as never,
@@ -160,6 +161,20 @@ test('a real parked Direct owner feeds the selected title adapter and its offici
     assert.equal(resumeCalls, 0, 'normal Open never reacquires the Host Agent')
     assert.equal(parkedDisposeCalls, 0, 'normal Open does not dispose the claimed handle')
     assert.equal(runtime.hasParkedOwners(), false, 'the claim consumes the one parked owner')
+    currentOwner = parkedOwner
+    const currentAdmission = editable(adapter.admitCurrent(parkedId))
+    assert.equal((await adapter.renameCurrent(parkedId, '  current title  ', currentAdmission.authority)).kind, 'committed')
+    await sessions.flush(parkedAgent.session)
+    const currentRead = await persistence.open(parkedId as never, 'read')
+    try {
+      const titles = (await currentRead.read()).events.filter(event => event.type === 'session/title'
+        && (event.data as { source?: { kind?: string } }).source?.kind === 'user')
+      assert.deepEqual(titles.map(event => (event.data as { title?: string }).title),
+        ['parked owner title', 'current title'])
+    } finally { await currentRead.close() }
+    assert.equal(resumeCalls, 0)
+    assert.equal(parkedDisposeCalls, 0)
+    currentOwner = undefined
     await runtime.retirement.retire(parkedOwner, 'shutdown')
     parkedOwner = undefined
     parkedRetired = true

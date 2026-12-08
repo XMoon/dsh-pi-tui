@@ -1,6 +1,6 @@
 /** SB-4B: the Direct selected-title adapter's exact borrow/refusal taxonomy. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectSelectedSessionTitle } from '../../../src/runtime/direct/selected-session-title-direct.ts'
 import type { SelectedSessionTitleAdmission } from '../../../src/runtime/selected-session-title-port.ts'
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
@@ -36,20 +36,6 @@ function editable(admission: SelectedSessionTitleAdmission): Extract<SelectedSes
   return admission
 }
 
-test('Direct current and exact parked borrows re-prove the admitted witness and call the sink once', async () => {
-  const a: Agent = { session: { id: 'a' } }
-  const b: Agent = { session: { id: 'b' } }
-  const h = harness({ agents: new Map([['a', a], ['b', b]]) })
-  const aAuthority = editable(h.adapter.admitCurrent('a')).authority
-  const bAdmission = editable(h.adapter.admitNonCurrent({ sessionId: 'b', formatStatus: 'current' }))
-  assert.deepEqual(await h.adapter.renameCurrent('a', ' current ', aAuthority),
-    { kind: 'committed', title: ' current ', seq: 3 })
-  assert.deepEqual(await h.adapter.renameNonCurrent(
-    { sessionId: 'b', title: 'parked', formatStatus: 'current' }, bAdmission.authority,
-  ), { kind: 'committed', title: 'parked', seq: 3 })
-  assert.deepEqual(h.calls.map(call => call.session), [a.session, b.session], 'the exact Agent/Session receivers are used')
-})
-
 test('Direct cold/migration/admission failures never dispatch', async () => {
   const a: Agent = { session: { id: 'a' } }
   const h = harness({ agents: new Map([['a', a]]) })
@@ -69,6 +55,7 @@ test('Direct cold/migration/admission failures never dispatch', async () => {
   const oldAuthority = editable(mismatched.adapter.admitCurrent('a')).authority
   mismatched.agents.set('a', { session: { id: 'a' } })
   assert.deepEqual(await mismatched.adapter.renameCurrent('a', 'x', oldAuthority), { kind: 'stale' })
+  assert.deepEqual(mismatched.calls, [])
 
   let archive: 'current' | 'archived' | 'unknown' = 'current'
   const archived = harness({ agents: new Map([['a', a]]), archive: () => archive })
@@ -79,6 +66,7 @@ test('Direct cold/migration/admission failures never dispatch', async () => {
   archive = 'unknown'
   assert.deepEqual(await archived.adapter.renameCurrent('a', 'x', archivedAuthority),
     { kind: 'unavailable', message: 'Session archive state is unavailable' })
+  assert.deepEqual(archived.calls, [])
 })
 
 test('Direct typed title-invalid is a refusal; another post-dispatch throw is indeterminate', async () => {
