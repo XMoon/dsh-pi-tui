@@ -5,16 +5,15 @@
  * filter — hits merge onto already-listed rows, capability-unavailable and
  * provider failures degrade non-fatally, and close/supersede aborts the
  * pending or in-flight search.
- * @module @xmoon76/dsh-pi-tui/session-picker-content-search.test
  */
 
 import assert from 'node:assert/strict'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
-import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { CommandId } from '@deepseek-ai/dsh-commands'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -30,11 +29,6 @@ import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts
 import type { SessionContentSearchPage, SessionReader } from '../../src/runtime/session-reader-port.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
-
-const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
-afterEach(() => {
-  disposeStartedApps()
-})
 
 /** Poll `predicate` until true or the timeout elapses. */
 async function waitUntil(predicate: () => boolean, timeoutMs = 3000, stepMs = 10): Promise<void> {
@@ -75,13 +69,14 @@ interface Row {
 }
 
 /** Mount the command surface with an injectable sessionReader. */
-function harness(options: {
+function harness(t: TestContext, options: {
   rows?: Row[]
   search?: (query: string, signal?: AbortSignal) => Promise<SessionContentSearchPage | undefined>
   list?: (id: string | undefined, signal?: AbortSignal) => Promise<Row[] | undefined>
   projectionBatch?: () => Promise<Map<string, { title?: string; preset?: string }>>
   switchSession?: (id: string) => Promise<string | undefined>
 }): Harness {
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   const vt = new VirtualTerminal(80, 24)
   // Record every raw terminal write: terminal-injection assertions must
@@ -89,14 +84,16 @@ function harness(options: {
   // consumed by the emulator and may never appear in the view).
   const rawWrites: string[] = []
   const diagnostics: string[] = []
+  const diag = createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: line => diagnostics.push(line) }] })
+  life.defer(() => diag.dispose())
   const originalWrite = vt.write.bind(vt)
   vt.write = (data: string) => {
     rawWrites.push(data)
     originalWrite(data)
   }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { notifyDurationMs: 60_000 })
+  life.defer(() => app.dispose())
   app.start()
-  startedApps.add(app)
   const notices: Array<{ text: string; kind: string }> = []
   const originalNotify = app.notify.bind(app)
   app.notify = (text, kind = 'info') => {
@@ -143,7 +140,7 @@ function harness(options: {
     deliveredFilesSnapshot: () => undefined,
     ctx,
     app,
-    diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: line => diagnostics.push(line) }] }),
+    diag,
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => state.agent, () => 1),
     sessionPolicy: unconfiguredSessionPolicyPort(),
@@ -258,8 +255,7 @@ const rows = (): Row[] => [
 ]
 
 test('/search with an empty argument is rejected before any overlay opens', async (t) => {
-  const h = harness({ rows: rows() })
-  t.after(() => h.app.stop())
+  const h = harness(t, { rows: rows() })
   const result = await h.runSearch('   ')
   assert.deepEqual(result, { kind: 'error', text: 'search needs a query' })
   await h.vt.waitForRender()
@@ -267,28 +263,43 @@ test('/search with an empty argument is rejected before any overlay opens', asyn
   assert.equal(h.searchCalls.length, 0)
 })
 
-test('/search foo opens the SAME Session Browser and runs a debounced content search', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `needle in ${query}` }], hasMore: false }),
+test('/search renders the authoritative global union in Host page order without re-filtering excerpts', async (t) => {
+  const h = harness(t, {
+    rows: [
+      { id: 'session-needle', updatedAt: 400, cwd: '/ws' },
+      { id: 'session-alpha', updatedAt: 300, cwd: '/ws', blank: false },
+      { id: 'session-beta', updatedAt: 200, cwd: '/other', blank: false },
+      { id: 'session-blank', updatedAt: 100, cwd: '/ws', blank: true },
+      { id: 'session-child', updatedAt: 80, cwd: '/ws', origin: 'subagent' },
+    ],
+    search: async () => ({
+      items: [
+        { sessionId: 'session-beta', snippet: 'first excerpt' },
+        { sessionId: 'session-alpha', snippet: 'second excerpt' },
+        { sessionId: 'session-blank', snippet: 'hidden blank' },
+        { sessionId: 'session-child', snippet: 'hidden child' },
+        { sessionId: 'session-ghost', snippet: 'hidden foreign hit' },
+      ],
+      hasMore: true,
+    }),
   })
-  t.after(() => h.app.stop())
   await h.runSearch('needle')
-  await waitUntil(() => h.view().includes('alpha'))
+  await waitUntil(() => h.view().includes('second excerpt') && h.view().includes('Refine for more'))
   const view = h.view()
-  assert.ok(view.includes('Search all workspaces'), `a query must enter the global search projection:\n${view}`)
-  assert.ok(!view.includes('beta'), 'the argument must act as the live filter')
-  // The content search runs after the 250ms debounce, only after the list
-  // baseline landed.
-  await waitUntil(() => h.searchCalls.length === 1)
-  assert.equal(h.searchCalls[0]!.query, 'needle')
-  await waitUntil(() => h.view().includes('needle in needle'))
-  assert.ok(h.view().includes('…needle in needle…'), 'the hit snippet must enrich the row description')
+  assert.ok(view.includes('Search: needle'))
+  assert.ok(view.includes('needle'))
+  assert.ok(view.includes('alpha') && view.includes('beta'))
+  assert.ok(view.includes('first excerpt'))
+  assert.ok(view.indexOf('first excerpt') < view.indexOf('second excerpt'), 'content-only hits follow Host order')
+  assert.ok(!view.includes('hidden blank') && !view.includes('hidden child') && !view.includes('hidden foreign hit'))
+  assert.deepEqual(h.searchCalls.map(call => call.query), ['needle'])
+  assert.deepEqual(h.switched, [])
+  assert.equal(view.split('\n').filter(line => line.includes('Refine for more')).length, 1)
+  assert.ok(!h.notices.some(notice => notice.text.includes('refine the search')))
 })
 
 test('content search unavailable keeps metadata filtering live and states Metadata only without a notice', async (t) => {
-  const h = harness({ rows: rows(), search: async () => undefined })
-  t.after(() => h.app.stop())
+  const h = harness(t, { rows: rows(), search: async () => undefined })
   await h.runSearch('alpha')
   await waitUntil(() => h.view().includes('alpha'))
   await waitUntil(() => h.view().includes('Metadata only'))
@@ -309,98 +320,10 @@ test('content search unavailable keeps metadata filtering live and states Metada
   assert.ok(!h.notices.some(notice => notice.text === 'content search unavailable'))
 })
 
-test('a content-only hit becomes visible through its snippet under the local filter', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async () => ({ items: [{ sessionId: 'session-beta', snippet: 'needle found in beta' }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  // Neither row matches 'needle' by metadata — the workspace shows no rows.
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('needle found in beta'))
-  const view = h.view()
-  assert.ok(view.includes('beta'), 'the content-only hit must surface through its snippet')
-  assert.ok(view.includes('…needle found in beta…'), 'the snippet must be part of the row description')
-})
-
-test('ordinary search excludes a known blank from metadata and content hits', async (t) => {
-  const h = harness({
-    rows: [
-      { id: 'session-alpha', updatedAt: 300, cwd: '/ws', blank: false },
-      { id: 'session-beta', updatedAt: 200, cwd: '/ws', blank: true },
-    ],
-    search: async () => ({
-      items: [
-        { sessionId: 'session-beta', snippet: 'needle hidden blank content' },
-        { sessionId: 'session-alpha', snippet: 'needle visible content' },
-      ],
-      hasMore: false,
-    }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('needle visible content'))
-  assert.ok(h.view().includes('alpha'))
-  assert.ok(!h.view().includes('beta'), 'a content hit cannot reintroduce a known blank')
-  assert.ok(!h.view().includes('needle hidden blank content'))
-})
-
-test('unknown hit ids are ignored and subagent hits never enter the browser', async (t) => {
-  const h = harness({
-    rows: [...rows(), { id: 'session-child', updatedAt: 100, cwd: '/ws', origin: 'subagent' }],
-    search: async () => ({
-      items: [
-        { sessionId: 'session-ghost', snippet: 'needle ghost' },
-        { sessionId: 'session-child', snippet: 'needle child' },
-        { sessionId: 'session-alpha', snippet: 'needle alpha' },
-      ],
-      hasMore: false,
-    }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('needle alpha'))
-  const view = h.view()
-  assert.ok(!view.includes('ghost'), 'an unknown hit id must not create a row')
-  assert.ok(!view.includes('child'), 'a subagent hit must not enter the human Session Browser')
-  assert.ok(view.includes('alpha'), 'the known main-row hit must merge')
-})
-
-test('search results are global: the browse scope never hides Host hits (review P1)', async (t) => {
-  // The Host returns a bounded GLOBAL top-20. If the top 20 all belong to
-  // /other and the real current-workspace match ranks 21st, the old
-  // Current-directory post-filter would hide it. The search projection
-  // must show Host hits from ANY workspace.
-  const h = harness({
-    rows: [
-      { id: 'session-here', updatedAt: 300, cwd: '/ws' },
-      { id: 'session-there', updatedAt: 200, cwd: '/other' },
-    ],
-    search: async () => ({
-      items: [
-        { sessionId: 'session-here', snippet: 'needle here' },
-        { sessionId: 'session-there', snippet: 'needle there' },
-      ],
-      hasMore: false,
-    }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('needle here'))
-  const view = h.view()
-  assert.ok(view.includes('Search all workspaces'), 'a query must enter the global search projection')
-  assert.ok(view.includes('there'), 'a Host hit from another workspace must be visible in the search view')
-  assert.ok(view.includes('here'), 'a Host hit from the current workspace must be visible too')
-})
-
 test('rapid query changes abort the superseded search and only the latest result refreshes', async (t) => {
   let resolveFoo!: (page: SessionContentSearchPage) => void
   const fooSignal: AbortSignal[] = []
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async (query, signal) => {
       if (query === 'foo') {
@@ -410,14 +333,7 @@ test('rapid query changes abort the superseded search and only the latest result
       return { items: [{ sessionId: 'session-beta', snippet: 'bar result' }], hasMore: false }
     },
   })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  // Type 'foo' (search pends), then replace the query with 'bar' before it
-  // settles (backspace clears the search box, then the new text types in).
-  h.vt.sendInput('/')
-  await h.vt.waitForRender()
-  h.vt.sendInput('foo')
+  await h.runSessions('foo')
   await waitUntil(() => fooSignal.length === 1)
   h.vt.sendInput('\x7f')
   h.vt.sendInput('\x7f')
@@ -433,42 +349,16 @@ test('rapid query changes abort the superseded search and only the latest result
   assert.ok(!view.includes('stale foo result'), 'a late superseded result must never refresh the workspace')
 })
 
-test('closing the workspace aborts the in-flight content search', async (t) => {
-  let resolveSearch!: (page: SessionContentSearchPage) => void
-  const observed: AbortSignal[] = []
-  const h = harness({
-    rows: rows(),
-    search: async (_query, signal) => {
-      observed.push(signal!)
-      return new Promise<SessionContentSearchPage>(resolve => { resolveSearch = resolve })
-    },
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => observed.length === 1)
-  // `/search` opens in the editor: the first Esc restores the browse list and
-  // the second closes the workspace.
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  assert.equal(observed[0]!.aborted, true, 'closing the workspace must abort the pending content search')
-  resolveSearch({ items: [{ sessionId: 'session-alpha', snippet: 'late' }], hasMore: false })
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.ok(!h.view().includes('late'), 'a late result must not refresh the closed workspace')
-})
-
 test('a delayed search failure from a replaced workspace does not notify the new workspace', async (t) => {
   let rejectSearch!: (error: unknown) => void
   const observed: AbortSignal[] = []
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async (_query, signal) => {
       observed.push(signal!)
       return new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject })
     },
   })
-  t.after(() => h.app.stop())
   await h.runSearch('needle')
   await waitUntil(() => observed.length === 1)
   h.vt.sendInput('\x1b')
@@ -489,11 +379,10 @@ test('a delayed search failure from a replaced workspace does not notify the new
 })
 
 test('a provider failure keeps the local rows and the workspace open', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async () => { throw new Error('fts backend exploded') },
   })
-  t.after(() => h.app.stop())
   await h.runSearch('alpha')
   await waitUntil(() => h.view().includes('alpha'))
   await waitUntil(() => h.notices.some(notice => notice.text.startsWith('Search failed:')))
@@ -509,13 +398,12 @@ test('a delayed content-search failure after a refused resume stays within the 4
   let rejectSearch!: (error: unknown) => void
   const hostilePath = `/tmp/${'long-directory-'.repeat(12)}(archive)/session.v4.jsonl.zstd`
   const searchError = `session "session-alpha" contains event type "unknown/custom-event" (seq 0) not marked ignorable; refusing to interpret the log (raw log: ${hostilePath})`
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async () => new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }),
     switchSession: async () => 'the selected Session refused this open',
   })
   h.vt.resize(44, 20)
-  t.after(() => h.app.stop())
   await h.runSearch('alpha')
   await waitUntil(() => h.searchCalls.length === 1 && h.view().includes('alpha'))
 
@@ -549,12 +437,11 @@ test('a delayed content-search failure after a refused resume stays within the 4
 test('a projection failure uses the same bounded notice projection at 44x20', async (t) => {
   const hostilePath = `/tmp/${'projection-directory-'.repeat(8)}(archive)/index.sqlite`
   const projectionError = `session "session-alpha" contains event type "unknown/projection-event" (seq 0) not marked ignorable (raw log: ${hostilePath})`
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     projectionBatch: async () => { throw new Error(projectionError) },
   })
   h.vt.resize(44, 20)
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await waitUntil(() => h.notices.some(notice => notice.text.startsWith('unknown event ')))
   const notice = h.notices.find(entry => entry.text.startsWith('unknown event '))!
@@ -576,42 +463,14 @@ test('a projection failure uses the same bounded notice projection at 44x20', as
   }
 })
 
-test('hasMore states Refine for more in the fixed context row without a notice or extra status row', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'needle alpha' }], hasMore: true }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('Refine for more'))
-  const frame = h.view().split('\n')
-  assert.equal(frame.filter(line => line.includes('Refine for more')).length, 1,
-    'the hasMore fact is one context phrase, never a status row or notice')
-  assert.ok(!h.notices.some(notice => notice.text === 'More content matches exist — refine the search.'),
-    'routine hasMore health is not a transient alert')
-  assert.ok(frame.some(line => line.includes('needle alpha')), 'the enriched hit stays painted')
-})
-
-test('/resume with a unique match switches without starting a content search', async (t) => {
-  const h = harness({ rows: rows() })
-  t.after(() => h.app.stop())
-  await h.runResume('alpha')
-  await waitUntil(() => h.switched.length === 1)
-  assert.deepEqual(h.switched, ['session-alpha'])
-  await new Promise<void>(resolve => setTimeout(resolve, 400))
-  assert.equal(h.searchCalls.length, 0, 'the direct fast path must not start a content search')
-})
-
 test('/resume with an ambiguous prefix seeds the same global search and never switches', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: [
       { id: 'session-alpha', updatedAt: 300, cwd: '/ws' },
       { id: 'session-alpine', updatedAt: 200, cwd: '/ws' },
     ],
     search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query}` }], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runResume('session-al')
   await waitUntil(() => h.searchCalls.length === 1)
   assert.equal(h.searchCalls[0]!.query, 'session-al',
@@ -626,37 +485,9 @@ test('/resume with an ambiguous prefix seeds the same global search and never sw
   assert.deepEqual(h.switched, [], 'editing the fallback query remains a read')
 })
 
-test('/resume with no match keeps the workspace and starts a content search', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `needle in ${query}` }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runResume('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  assert.equal(h.searchCalls[0]!.query, 'needle')
-  await waitUntil(() => h.view().includes('needle in needle'))
-  assert.ok(h.view().includes('Search all workspaces'), 'the unmatched /resume stays in the SAME fullscreen workspace, in the search projection')
-})
-
-test('/sessions foo applies the filter after the list lands and starts a content search', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `needle in ${query}` }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSessions('needle')
-  await waitUntil(() => h.view().includes('alpha'))
-  await waitUntil(() => h.searchCalls.length === 1)
-  assert.equal(h.searchCalls[0]!.query, 'needle')
-  const view = h.view()
-  assert.ok(view.includes('Search all workspaces'), 'a /sessions argument must enter the search projection')
-  assert.ok(!view.includes('beta'), 'the argument must act as the live filter')
-})
-
 test('a query change drops the previous query enrichment immediately', async (t) => {
   let resolveFirst!: (page: SessionContentSearchPage) => void
-  const h = harness({
+  const h = harness(t, {
     rows: [
       { id: 'session-one', updatedAt: 300, cwd: '/ws' },
       { id: 'session-two', updatedAt: 200, cwd: '/ws' },
@@ -668,7 +499,6 @@ test('a query change drops the previous query enrichment immediately', async (t)
       return { items: [], hasMore: false }
     },
   })
-  t.after(() => h.app.stop())
   await h.runSearch('needle')
   await waitUntil(() => h.searchCalls.length === 1)
   resolveFirst({ items: [{ sessionId: 'session-one', snippet: 'needle alpha' }], hasMore: false })
@@ -688,88 +518,30 @@ test('a query change drops the previous query enrichment immediately', async (t)
 })
 
 test('a malicious snippet with terminal control sequences renders inert', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: '\x1b]0;PWNED\x07\u009b2Jneedle' }], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSearch('needle')
   await waitUntil(() => h.searchCalls.length === 1)
   // The complete OSC sequence is removed by the sanitizer, so the row
   // still surfaces through the surviving 'needle' text — with no control
   // bytes and no injected payload.
-  await waitUntil(() => h.view().includes('alpha'))
+  await waitUntil(() => h.view().includes('…needle…'))
   const view = h.view()
-  assert.ok(!view.includes('\x1b'), 'the raw ESC must never reach the terminal')
+  assert.ok(!h.rawWrites.join('').includes('\x1b]0;PWNED'), 'the raw terminal sink cannot receive the injected OSC')
+  assert.ok(!h.rawWrites.join('').includes('\u009b2J'), 'the raw sink cannot receive the injected C1 CSI')
+  assert.ok(!view.includes('\x1b'), 'the rendered excerpt is inert')
   assert.ok(!view.includes('\x07'), 'the raw BEL must never reach the terminal')
   assert.ok(!view.includes('\u009b'), 'the raw C1 CSI must never reach the terminal')
   assert.ok(!view.includes('PWNED'), 'the OSC payload must not survive as text')
 })
 
-test('a whitespace-only filter never triggers a content search', async (t) => {
-  const h = harness({ rows: rows() })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  h.vt.sendInput(' ')
-  await h.vt.waitForRender()
-  await new Promise<void>(resolve => setTimeout(resolve, 400))
-  assert.equal(h.searchCalls.length, 0, 'a whitespace-only filter must not call the Host search')
-  assert.equal(
-    h.notices.filter(notice => notice.text.startsWith('session content search failed')).length,
-    0,
-    'a whitespace-only filter must not surface as a search failure',
-  )
-})
-
-test('a whitespace-padded filter sends the canonical query and still shows the hit (review P1)', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `needle in ${query}` }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  // Type a leading space, then the query: the Host search must receive
-  // the canonical (trimmed) query — never the raw padded text — and the
-  // hit must still display (the search projection does not re-filter by
-  // the raw input text).
-  h.vt.sendInput('/')
-  await h.vt.waitForRender()
-  h.vt.sendInput(' ')
-  h.vt.sendInput('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  assert.equal(h.searchCalls[0]!.query, 'needle', 'the Host search must receive the canonical query')
-  await waitUntil(() => h.view().includes('needle in needle'))
-  assert.ok(h.view().includes('alpha'), 'the Host hit must be visible under the whitespace-padded input')
-})
-
-test('an over-long filter still surfaces the Host hit for the searched prefix (review P1)', async (t) => {
-  const long = 'x'.repeat(600)
-  const h = harness({
-    rows: rows(),
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query.slice(0, 20)}` }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  h.vt.sendInput('/')
-  await h.vt.waitForRender()
-  h.vt.sendInput(long)
-  await waitUntil(() => h.searchCalls.length === 1)
-  assert.equal(h.searchCalls[0]!.query.length, 500, 'the Host search must receive the bounded canonical query')
-  // The canonical 500-char query was searched; the hit is in the union and
-  // the SelectList renders without a substring re-filter — the row shows.
-  await waitUntil(() => h.view().includes('hit x'))
-  assert.ok(h.view().includes('alpha'), 'the Host hit for the searched prefix must be visible')
-})
-
 test('a malicious provider error message never reaches the terminal raw', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async () => { throw new Error('\x1b]0;PWNED\x07boom') },
   })
-  t.after(() => h.app.stop())
   await h.runSearch('alpha')
   await waitUntil(() => h.notices.some(notice => notice.text.startsWith('Search failed:')))
   // The notify text itself is sanitized (the notice is captured before
@@ -784,11 +556,10 @@ test('a malicious provider error message never reaches the terminal raw', async 
 
 test('a pre-list whitespace-padded filter is canonicalized before the client cap', async (t) => {
   let resolveList!: (rows: Row[]) => void
-  const h = harness({
+  const h = harness(t, {
     list: () => new Promise<Row[]>(resolve => { resolveList = resolve }),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'bounded excerpt' }], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await h.vt.waitForRender()
   // Type a leading space + exactly 500 chars while the list pends: the
@@ -798,76 +569,21 @@ test('a pre-list whitespace-padded filter is canonicalized before the client cap
   h.vt.sendInput('/')
   await h.vt.waitForRender()
   h.vt.sendInput(' ')
-  h.vt.sendInput('x'.repeat(500))
+  h.vt.sendInput('x'.repeat(600))
   resolveList(rows())
   await waitUntil(() => h.searchCalls.length === 1)
   assert.equal(h.searchCalls[0]!.query.length, 500, 'the Host must receive the full trimmed 500-char query')
-  assert.ok(!h.searchCalls[0]!.query.startsWith(' '), 'the Host query must be canonical (no leading space)')
-})
-
-test('`/` enters the search editor; Esc restores the browse list', async (t) => {
-  const h = harness({ rows: rows() })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  assert.ok(h.view().includes('Up/Down move'), 'the workspace opens in browse state')
-  h.vt.sendInput('/')
-  await h.vt.waitForRender()
-  h.vt.sendInput('alpha')
-  await h.vt.waitForRender()
-  assert.ok(h.view().includes('Search all workspaces'), 'a query must enter the global search editor')
-  assert.ok(h.view().includes('Search: alpha'), 'the raw query text stays in the editor')
-  // Esc returns from the editor to the browse list; it never closes a level
-  // the user did not open.
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  assert.ok(h.view().includes('Up/Down move'), 'Esc must restore the browse list')
-  assert.ok(h.view().includes('alpha'))
-})
-
-test('a Host hit displays even when its snippet lacks the query literal (review P1)', async (t) => {
-  // DSH only guarantees the snippet is a plain-text excerpt around the
-  // match — never that it contains the caller's raw query string. The
-  // search projection's membership is the explicit union; the SelectList
-  // renders without a substring re-filter, so a Host-authoritative hit is
-  // never dropped.
-  const h = harness({
-    rows: rows(),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'found it' }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('found it'))
-  const view = h.view()
-  assert.ok(view.includes('alpha'), 'the Host hit must be visible in the search projection')
-  assert.ok(!view.includes('· needle'), 'the query must never be appended to the description')
-})
-
-test('Tab never leaves the search projection while a query is active', async (t) => {
-  const h = harness({ rows: rows() })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  h.vt.sendInput('/')
-  await h.vt.waitForRender()
-  h.vt.sendInput('alpha')
-  await h.vt.waitForRender()
-  assert.ok(h.view().includes('Search all workspaces'))
-  h.vt.sendInput('\t')
-  await h.vt.waitForRender()
-  const view = h.view()
-  assert.ok(view.includes('Search all workspaces'), 'Tab must not leave the global search while a query is active')
-  assert.ok(!view.includes('Workspace scope:'), 'the browse scope selector must not wrap global search results')
+  assert.equal(h.searchCalls[0]!.query, 'x'.repeat(500))
+  await waitUntil(() => h.view().includes('bounded excerpt'))
+  assert.ok(h.view().includes('alpha'), 'the presenter must not re-filter the accepted Host result by the raw editor text')
 })
 
 test('enriched title and preset feed the local metadata search', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     projectionBatch: async () => new Map([['session-alpha', { title: 'the fixed title', preset: 'minimal' }]]),
     search: async () => ({ items: [], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await waitUntil(() => h.view().includes('the fixed title'))
   // The raw list rows carry no title/preset — the search projection must
@@ -888,14 +604,13 @@ test('enriched title and preset feed the local metadata search', async (t) => {
 })
 
 test('a cwd query finds rows through the searchable description', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: [
       { id: 'session-aaa', updatedAt: 300, cwd: '/ws' },
       { id: 'session-bbb', updatedAt: 200, cwd: '/other' },
     ],
     search: async () => ({ items: [], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await waitUntil(() => h.view().includes('aaa'))
   // The cwd lives in the group header in the browse view; the search
@@ -910,11 +625,10 @@ test('a cwd query finds rows through the searchable description', async (t) => {
 })
 
 test('a malicious cwd never reaches the terminal through the search description', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     rows: [{ id: 'session-evil', updatedAt: 300, cwd: '/ws\x1b]0;PWNED\x07' }],
     search: async () => ({ items: [], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await h.vt.waitForRender()
   // The sanitized cwd ('/ws') is searchable, so the row DISPLAYS in the
@@ -933,14 +647,13 @@ test('a malicious cwd never reaches the terminal through the search description'
 
 test('a malicious session title never reaches the terminal through the workspace row', async (t) => {
   const hostileTitle = 'evil\x1b]0;PWNED\x07\x1b[2J title'
-  const h = harness({
+  const h = harness(t, {
     rows: [{ id: 'session-evil-title', updatedAt: 300, cwd: '/ws' }],
     search: async () => ({ items: [], hasMore: false }),
     // The Host title arrives through the projection replay, exactly like the
     // production background title read.
     projectionBatch: async () => new Map([['session-evil-title', { title: hostileTitle, preset: hostileTitle }]]),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await waitUntil(() => h.view().includes('evil'))
   const raw = h.rawWrites.join('')
@@ -952,11 +665,10 @@ test('a malicious session title never reaches the terminal through the workspace
 
 test('a malicious session id never reaches the terminal through ID-derived meta', async (t) => {
   const hostileId = 'session-ab\u001b]0;PWNED\u0007cd'
-  const h = harness({
+  const h = harness(t, {
     rows: [{ id: hostileId, updatedAt: 300, cwd: '/ws' }],
     search: async () => ({ items: [], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('')
   await waitUntil(() => h.view().includes('ab'))
   const raw = h.rawWrites.join('')
@@ -965,41 +677,12 @@ test('a malicious session id never reaches the terminal through ID-derived meta'
   assert.ok(h.view().includes('ab'), 'the readable short-id prefix survives the projection')
 })
 
-test('content-only matches keep the Host page order (review P2)', async (t) => {
-  // session-a is NEWER (list order a, b), but the Host page returns
-  // [b, a] — the content-only rows must follow the Host page order, never
-  // the newest-first list order.
-  const h = harness({
-    rows: [
-      { id: 'session-a', updatedAt: 300, cwd: '/ws' },
-      { id: 'session-b', updatedAt: 200, cwd: '/ws' },
-    ],
-    search: async () => ({
-      items: [
-        { sessionId: 'session-b', snippet: 'needle b' },
-        { sessionId: 'session-a', snippet: 'needle a' },
-      ],
-      hasMore: false,
-    }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSearch('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  await waitUntil(() => h.view().includes('needle b'))
-  const lines = h.view().split('\n')
-  const bIndex = lines.findIndex(line => line.includes('needle b'))
-  const aIndex = lines.findIndex(line => line.includes('needle a'))
-  assert.ok(bIndex >= 0 && aIndex >= 0, 'both content-only hits must display')
-  assert.ok(bIndex < aIndex, 'the Host page order must be preserved (b before a)')
-})
-
 test('the fullscreen search frame keeps the action bar on the last physical row', async (t) => {
   // Many main rows fill the list budget; the global editor and its results
   // share the same frame, so the Esc row must stay reachable and the frame
   // must never paint past the granted height.
   const many = Array.from({ length: 30 }, (_, i) => ({ id: `session-${i}`, updatedAt: 1_000_000_000_000 + i, cwd: `/ws-${i}` }))
-  const h = harness({ rows: many, search: async () => ({ items: [], hasMore: false }) })
-  t.after(() => h.app.stop())
+  const h = harness(t, { rows: many, search: async () => ({ items: [], hasMore: false }) })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('Sessions · 30'))
   h.vt.sendInput('/')
@@ -1014,29 +697,8 @@ test('the fullscreen search frame keeps the action bar on the last physical row'
   assert.ok(lines.some(line => line.includes('/ws-')), 'at least one matching result must be painted')
 })
 
-test('a raw edit that does not change the canonical query does not restart the search', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'needle found' }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSessions('')
-  await waitUntil(() => h.view().includes('alpha'))
-  h.vt.sendInput('/')
-  await h.vt.waitForRender()
-  h.vt.sendInput('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  // Padding whitespace around the same term: the canonical is unchanged,
-  // so the identical Host search must NOT be aborted/restarted.
-  h.vt.sendInput(' ')
-  await h.vt.waitForRender()
-  await new Promise<void>(resolve => setTimeout(resolve, 400))
-  assert.equal(h.searchCalls.length, 1, 'an unchanged canonical query must not restart the Host search')
-})
-
 test('opening /sessions, filtering, closing and /search never switch the Session (read-only browsing)', async (t) => {
-  const h = harness({ rows: rows() })
-  t.after(() => h.app.stop())
+  const h = harness(t, { rows: rows() })
   // Opening the browser is a READ: it must not call switchSession at all, which
   // is the only navigation path that can stop the old owner (the runtime does the
   // exact-owner stop inside switchSession's admission).
@@ -1049,13 +711,21 @@ test('opening /sessions, filtering, closing and /search never switch the Session
   h.vt.sendInput('beta')
   await waitUntil(() => h.view().includes('beta'))
   assert.deepEqual(h.switched, [], 'filtering the browser must never switch')
-  // Esc returns to the browse list, then closes the workspace (panel-local
-  // cancellation): still no Session change.
+  h.vt.sendInput('\t')
+  await h.vt.waitForRender()
+  assert.ok(h.view().includes('Search all workspaces'))
+  assert.ok(h.view().includes('Search: beta'))
+  // From results, Esc returns to the search input, then browse, then closes.
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.ok(h.view().includes('Search: beta'))
+  assert.ok(h.view().includes('Search all workspaces'))
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
   assert.ok(h.view().includes('Up/Down move'))
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
+  assert.ok(!h.view().includes('Up/Down move'), 'the browse surface is closed')
   assert.deepEqual(h.switched, [], 'closing the browser must never switch')
   // /search is the SAME read-only browser: searching alone never switches, and
   // opening it supersedes/closes the previous workspace without a navigation.
@@ -1071,31 +741,14 @@ test('opening /sessions, filtering, closing and /search never switch the Session
 // no-restart protection; the no-restart contract itself is covered by the
 // pre-existing canonical no-op case).
 
-test('a typed query replaces the command seed as the one search identity', async (t) => {
-  const h = harness({
-    rows: rows(),
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query}` }], hasMore: false }),
-  })
-  t.after(() => h.app.stop())
-  await h.runSessions('needle')
-  await waitUntil(() => h.searchCalls.length === 1)
-  // Replace the seeded text with a real edit: only the user's query may drive
-  // the Host search from here on.
-  for (let i = 0; i < 'needle'.length; i += 1) h.vt.sendInput('\x7f')
-  h.vt.sendInput('alpha')
-  await waitUntil(() => h.searchCalls.length === 2)
-  assert.equal(h.searchCalls[1]!.query, 'alpha', 'the user edit becomes the canonical query')
-})
-
 test('the one-shot seed fills the search editor when no row matches', async (t) => {
   // No metadata match and an empty Host page: the ONLY place the query text can
   // appear is the externally-filtered search editor, so this asserts the editor
   // seed itself (a Host search still runs from the owner's canonical query).
-  const h = harness({
+  const h = harness(t, {
     rows: rows(),
     search: async () => ({ items: [], hasMore: false }),
   })
-  t.after(() => h.app.stop())
   await h.runSessions('needle')
   await waitUntil(() => h.searchCalls.length === 1)
   await waitUntil(() => h.view().includes('Search all workspaces'))

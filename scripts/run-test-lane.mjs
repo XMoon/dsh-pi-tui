@@ -175,7 +175,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['tui/transcript-search-interaction.test.ts', 11.1],
   ['integration/kitty-tmux-product.test.ts', 11.1],
   ['tui/model-picker.test.ts', 10.7],
-  ['app/session-picker-content-search.test.ts', 10.4],
   ['extension/advanced-interactive.test.ts', 10.4],
   ['app/task-quick-interaction.test.ts', 10.3],
   ['tui/transcript-search-runner.test.ts', 10.3],

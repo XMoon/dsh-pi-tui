@@ -52,7 +52,7 @@ import { createFakeHostWorkspaceRegistry, provideFakeHostWorkspaceRegistry } fro
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 /** Bounded wait on a REAL state (the precedent in
- *  `test/app/session-picker-loading.test.ts`): the workspace opens immediately and
+ *  `test/app/session-picker-loading.vitest.ts`): the workspace opens immediately and
  *  loads its roster asynchronously, so one painted frame or a fixed sleep
  *  cannot prove the listing committed. */
 async function waitUntil(

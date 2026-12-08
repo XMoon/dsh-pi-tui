@@ -34,7 +34,6 @@
     "app/runner-session-retirement.test.ts": 19,
     "app/auto-review.test.ts": 21,
     "app/bundle-boundaries.test.ts": 20,
-    "app/session-picker-content-search.test.ts": 3,
     "app/session-picker-real-refusal.test.ts": 4,
     "app/settings-web-provider.test.ts": 1,
     "app/settings-workspace-visual.test.ts": 3,

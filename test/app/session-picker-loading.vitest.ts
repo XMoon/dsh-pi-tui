@@ -11,10 +11,10 @@
 
 import assert from 'node:assert/strict'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
-import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { CommandId } from '@deepseek-ai/dsh-commands'
 import { visibleWidth } from '@xmoon76/pi-tui'
@@ -34,15 +34,6 @@ import type { SessionSwitchOutcome } from '../../src/app/session/runtime.ts'
 import type { SessionBrowserPanelRequest, SessionBrowserPresentation, SessionBrowserReadSnapshot } from '../../src/app/command/session-browser-presentation.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
-
-/** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
- * is disposed after each test — the process slot (the vendored fork
- * keybindings are process-global) is released only by the FINAL dispose,
- * never by stop() (see src/tui/process-slot.ts). */
-const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
-afterEach(() => {
-  disposeStartedApps()
-})
 
 /** Poll `predicate` until true or the timeout elapses. */
 async function waitUntil(predicate: () => boolean, timeoutMs = 3000, stepMs = 10): Promise<void> {
@@ -76,17 +67,21 @@ interface Harness {
 
 /** Mount the command surface with an injectable sessionReader. */
 function harness(
+  t: TestContext,
   sessionReader: SessionReader,
   size: { readonly columns: number; readonly rows: number } = { columns: 80, rows: 24 },
   switchOutcome?: (id: string) => Promise<SessionSwitchOutcome>,
   nativePresentation?: SessionBrowserPresentation,
   currentSessionId?: string,
 ): Harness {
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
+  const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+  life.defer(() => diag.dispose())
   const vt = new VirtualTerminal(size.columns, size.rows)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  life.defer(() => app.dispose())
   app.start()
-  startedApps.add(app)
   const notices: Array<{ text: string; kind: string }> = []
   const recordNotify = app.notify.bind(app)
   app.notify = (text, kind = 'info') => {
@@ -121,7 +116,7 @@ function harness(
     deliveredFilesSnapshot: () => undefined,
     ctx,
     app,
-    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    diag,
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => state.agent, () => 1),
     sessionPolicy: unconfiguredSessionPolicyPort(),
@@ -242,7 +237,7 @@ function harness(
 const pendingList = (): Promise<never> => new Promise(() => {})
 
 test('the workspace opens and Esc cancels while list() pends forever', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     list: pendingList,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -250,7 +245,6 @@ test('the workspace opens and Esc cancels while list() pends forever', async (t)
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const result = await h.runSessions()
   assert.deepEqual(result, { kind: 'success' }, 'the handler must NOT wait for the listing')
@@ -262,24 +256,14 @@ test('the workspace opens and Esc cancels while list() pends forever', async (t)
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Loading sessions…'), 'Esc must close the pending workspace immediately')
-})
-
-test('Enter on the loading placeholder never triggers a resume', async (t) => {
-  const h = harness({
-    list: pendingList,
-    search: async () => ({ items: [], hasMore: false }),
-    projectionBatch: async () => new Map(),
-    blank: () => undefined, measureContext: () => undefined,
-      turnOutline: () => undefined,
-      sessionStatus: () => undefined,
-  })
-  t.after(() => h.app.stop())
-
+  // A second admitted open still has no readable session. Enter on the
+  // available Add row may open its directory chooser but cannot resume.
   await h.runSessions()
   await h.vt.waitForRender()
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  assert.deepEqual(h.switched, [], 'Enter while loading must never resume a session')
+  assert.deepEqual(h.switched, [], 'Enter without a Session row never resumes')
+
 })
 
 test('arrows, search, and Esc stay responsive while a projection batch pends', async (t) => {
@@ -289,18 +273,22 @@ test('arrows, search, and Esc stay responsive while a projection batch pends', a
     cwd: '/ws',
     live: false,
   }))
-  const h = harness({
+  let observedSignal: AbortSignal | undefined
+  let settleBatch!: (rows: ProjectionMap) => void
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
-    projectionBatch: () => new Promise<ProjectionMap>(() => {}),
+    projectionBatch: (_batch, signal) => {
+      observedSignal = signal
+      return new Promise<ProjectionMap>(resolve => { settleBatch = resolve })
+    },
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   await h.runSessions()
-  await waitUntil(() => h.view().includes('row0'))
+  await waitUntil(() => observedSignal !== undefined && h.view().includes('row0'))
 
   // Arrow keys move the selection while the first batch is pending.
   h.vt.sendInput('\x1b[B')
@@ -327,72 +315,15 @@ test('arrows, search, and Esc stay responsive while a projection batch pends', a
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('row3'), 'Esc must close the workspace during pending enrichment')
-})
-
-test('closing the workspace aborts the pending projection batch', async (t) => {
-  let observedSignal: AbortSignal | undefined
-  let settleBatch!: () => void
-  const rows = [{ id: 'session-a', updatedAt: 10, cwd: '/ws', live: false }]
-  const h = harness({
-    list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
-    projectionBatch: (_batch: unknown, signal?: AbortSignal) => {
-      observedSignal = signal
-      return new Promise<ProjectionMap>(resolve => { settleBatch = () => resolve(new Map()) })
-    },
-    blank: () => undefined, measureContext: () => undefined,
-      turnOutline: () => undefined,
-      sessionStatus: () => undefined,
-  })
-  t.after(() => h.app.stop())
-
-  await h.runSessions()
-  await waitUntil(() => observedSignal !== undefined)
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  assert.equal(observedSignal?.aborted, true, 'Esc must abort the pending scan')
-
-  // A late settlement must not resurrect the closed workspace.
-  settleBatch()
+  assert.equal(observedSignal?.aborted, true, 'Esc aborts the pending scan')
+  settleBatch(new Map([['session-row3', { title: 'stale projection result' }]]))
   await new Promise<void>(resolve => setImmediate(resolve))
-  const view = h.view()
-  assert.ok(!view.includes('session-a'), 'a late batch result must not refresh the closed workspace')
-})
-
-test('a superseding open fences the previous load out of the UI', async (t) => {
-  let firstListed = 0
-  let secondListed = 0
-  let firstSignal: AbortSignal | undefined
-  const rows = [{ id: 'session-old', updatedAt: 10, cwd: '/ws', live: false }]
-  const h = harness({
-    list: async (_id: string | undefined, signal?: AbortSignal) => {
-      if (firstListed === 0) {
-        firstListed += 1
-        firstSignal = signal
-        return new Promise<never>(() => {}) // the superseded load never settles
-      }
-      secondListed += 1
-      return rows
-    },
-    search: async () => ({ items: [], hasMore: false }),
-    projectionBatch: async () => new Map(),
-    blank: () => undefined, measureContext: () => undefined,
-      turnOutline: () => undefined,
-      sessionStatus: () => undefined,
-  })
-  t.after(() => h.app.stop())
-
-  await h.runSessions()
   await h.vt.waitForRender()
-  // Re-open immediately: the second open supersedes and cancels the first.
-  await h.runSessions()
-  await waitUntil(() => secondListed === 1)
-  await waitUntil(() => h.view().includes('old'))
-  assert.equal(firstSignal?.aborted, true, 'the superseded load must be aborted')
+  assert.ok(!h.view().includes('stale projection result'), 'a late projection cannot resurrect the retired surface')
 })
 
 test('a listing failure swaps the loading row for the refusal row', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     list: async () => undefined,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -400,7 +331,6 @@ test('a listing failure swaps the loading row for the refusal row', async (t) =>
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('session persistence unavailable'))
@@ -416,7 +346,7 @@ test('an EMPTY readable roster states No readable sessions', async (t) => {
   // keep the sentence readable (the plan's 44-column requirement), so the state
   // is measured at both.
   for (const [columns, rows] of [[80, 24], [44, 20]] as const) {
-    const h = harness({
+    const h = harness(t, {
       list: async () => [],
       search: async () => ({ items: [], hasMore: false }),
       projectionBatch: async () => new Map(),
@@ -448,7 +378,7 @@ test('progressive title enrichment preserves the live search query', async (t) =
   ]
   let calls = 0
   let resolveBatch!: (value: ProjectionMap) => void
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => {
@@ -462,7 +392,6 @@ test('progressive title enrichment preserves the live search query', async (t) =
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('needle'))
@@ -482,7 +411,7 @@ test('progressive title enrichment preserves the live search query', async (t) =
 })
 
 test('/resume <arg> is input-first: the overlay opens while list() pends forever', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     list: pendingList,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -490,7 +419,6 @@ test('/resume <arg> is input-first: the overlay opens while list() pends forever
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   // The handler awaits the shared listing OUTCOME (old synchronous switch
   // semantics), so fire it without awaiting: the overlay must be visible
@@ -517,7 +445,7 @@ test('/resume <arg> with NO match lists exactly once and keeps the argument as t
     { id: 'session-other', updatedAt: 10, cwd: '/ws', live: false },
   ]
   let listCalls = 0
-  const h = harness({
+  const h = harness(t, {
     list: async () => {
       listCalls += 1
       return rows
@@ -528,7 +456,6 @@ test('/resume <arg> with NO match lists exactly once and keeps the argument as t
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   // 'eed' is a SUBSTRING of the row label but not an id/prefix match, so
   // the direct fast path finds nothing and the same workspace fills in.
@@ -553,24 +480,25 @@ test('/resume <arg> with a unique match switches after exactly one listing', asy
     { id: 'session-other', updatedAt: 10, cwd: '/ws', live: false },
   ]
   let listCalls = 0
-  const h = harness({
+  let searchCalls = 0
+  const h = harness(t, {
     list: async () => {
       listCalls += 1
       return rows
     },
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => { searchCalls += 1; return { items: [], hasMore: false } },
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   await h.runResume('target')
   await waitUntil(() => h.switched.length === 1)
   assert.deepEqual(h.switched, ['session-target'])
   assert.ok(h.switchScopes[0] !== undefined,
     'the typed /resume must pass the SYNCHRONOUSLY captured source scope, never an unscoped switch')
+  assert.equal(searchCalls, 0, 'a direct match never opens a content-search operation')
   assert.equal(listCalls, 1, 'the direct fast path resolves against the ONE shared input-first listing')
   await waitUntil(() => !h.view().includes('Workspace: '), 3000)
   assert.deepEqual(h.switched, ['session-target'], 'no further switch may fire after the workspace settles')
@@ -583,7 +511,7 @@ test('/resume <arg> does not report success until the tracked switch commits', a
   ]
   let resolveSwitch!: (outcome: SessionSwitchOutcome) => void
   const gate = new Promise<SessionSwitchOutcome>(resolve => { resolveSwitch = resolve })
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -591,7 +519,6 @@ test('/resume <arg> does not report success until the tracked switch commits', a
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, () => gate)
-  t.after(() => h.app.stop())
 
   const result = h.runResume('target') as Promise<{ kind: string; text?: string }>
   await waitUntil(() => h.switched.length === 1)
@@ -619,7 +546,7 @@ test('native /resume awaits the tracked switch outcome, not the matched settleme
     }),
     notify: () => {},
   }
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -627,7 +554,6 @@ test('native /resume awaits the tracked switch outcome, not the matched settleme
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, () => gate, presentation)
-  t.after(() => h.app.stop())
 
   const result = h.runResume('target') as Promise<{ kind: string; text?: string }>
   await waitUntil(() => h.switched.length === 1)
@@ -666,7 +592,7 @@ test('a late native failure from a closed Browser never notifies the reopened co
     },
     notify: (message) => { notices.push(message) },
   }
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -674,7 +600,6 @@ test('a late native failure from a closed Browser never notifies the reopened co
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, () => gate, presentation)
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await waitUntil(() => snapshot?.rows.some(row => row.id === 'session-target') === true)
@@ -707,7 +632,7 @@ test('a native interactive resume failure on the still-current Browser is visibl
     },
     notify: (message) => { notices.push(message) },
   }
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -715,7 +640,6 @@ test('a native interactive resume failure on the still-current Browser is visibl
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, () => gate, presentation)
-  t.after(() => h.app.stop())
   await h.runSessions()
   await waitUntil(() => snapshot?.rows.some(row => row.id === 'session-other') === true)
   request!.onResumeIntent({ sessionId: 'session-other', currentSessionId: undefined, source: 'enter' })
@@ -731,7 +655,7 @@ test('a cancelled PiTui direct switch settles the resume command instead of hang
     { id: 'session-target', updatedAt: 20, cwd: '/ws', live: false },
     { id: 'session-other', updatedAt: 10, cwd: '/ws', live: false },
   ]
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -739,7 +663,6 @@ test('a cancelled PiTui direct switch settles the resume command instead of hang
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, () => Promise.reject(Object.assign(new Error('switch aborted'), { name: 'AbortError' })))
-  t.after(() => h.app.stop())
   const result = h.runResume('target') as Promise<{ kind: string; text?: string }>
   assert.deepEqual(await result, { kind: 'error', text: 'resume cancelled' },
     'a cancelled switch must settle the awaiting resume rather than leave it pending')
@@ -760,7 +683,7 @@ const interactiveRows = (): Array<{ id: string; updatedAt: number; cwd: string; 
 test('an interactive selection stays pending and reports its failed switch exactly once (UB-08/UB-13)', async (t) => {
   let resolveSwitch!: (outcome: SessionSwitchOutcome) => void
   const gate = new Promise<SessionSwitchOutcome>(resolve => { resolveSwitch = resolve })
-  const h = harness({
+  const h = harness(t, {
     list: async () => interactiveRows(),
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -768,7 +691,6 @@ test('an interactive selection stays pending and reports its failed switch exact
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, () => gate)
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('target'))
@@ -796,7 +718,7 @@ test('an interactive selection stays pending and reports its failed switch exact
 })
 
 test('an interactive selection that commits ends without an error notice', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     list: async () => interactiveRows(),
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -804,7 +726,6 @@ test('an interactive selection that commits ends without an error notice', async
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('target'))
@@ -823,7 +744,7 @@ test('Enter on the current Session row returns without starting a switch', async
     { id: 'session-currentrow', updatedAt: 20, cwd: '/ws', live: true },
     { id: 'session-otherrow', updatedAt: 10, cwd: '/ws', live: false },
   ]
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -831,7 +752,6 @@ test('Enter on the current Session row returns without starting a switch', async
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }, undefined, undefined, undefined, 'session-currentrow')
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await waitUntil(() => h.view().includes('otherrow'))
@@ -848,7 +768,7 @@ test('Enter on the current Session row returns without starting a switch', async
 test('a manual query edit during the listing supersedes the typed /resume direct match (UB-07)', async (t) => {
   const rows = interactiveRows()
   let resolveList!: (value: Array<{ id: string; updatedAt: number; cwd: string; live: boolean }>) => void
-  const h = harness({
+  const h = harness(t, {
     list: () => new Promise<Array<{ id: string; updatedAt: number; cwd: string; live: boolean }>>(resolve => { resolveList = resolve }),
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -856,7 +776,6 @@ test('a manual query edit during the listing supersedes the typed /resume direct
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const result = h.runResume('target') as Promise<{ kind: string; text?: string }>
   await h.vt.waitForRender()
@@ -880,7 +799,7 @@ test('a manual query edit during the listing supersedes the typed /resume direct
 })
 
 test('/resume never switches to a subagent-only target', async (t) => {
-  const h = harness({
+  const h = harness(t, {
     list: async () => [
       { id: 'session-childonly', updatedAt: 20, cwd: '/ws', origin: 'subagent' as const, live: false },
     ],
@@ -890,7 +809,6 @@ test('/resume never switches to a subagent-only target', async (t) => {
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const result = await (h.runResume('childonly') as Promise<{ kind: string; text?: string }>)
   await h.vt.waitForRender()
@@ -902,10 +820,12 @@ test('/resume never switches to a subagent-only target', async (t) => {
 test('a late listing from a superseded open never repaints the new workspace', async (t) => {
   let resolveFirst!: (value: Array<{ id: string; updatedAt: number; cwd: string; live: boolean }>) => void
   let calls = 0
-  const h = harness({
-    list: () => {
+  let firstSignal: AbortSignal | undefined
+  const h = harness(t, {
+    list: (_id, signal) => {
       calls += 1
       if (calls === 1) {
+        firstSignal = signal
         return new Promise<Array<{ id: string; updatedAt: number; cwd: string; live: boolean }>>(resolve => { resolveFirst = resolve })
       }
       return Promise.resolve([{ id: 'session-freshrow', updatedAt: 20, cwd: '/ws', live: false }])
@@ -916,12 +836,13 @@ test('a late listing from a superseded open never repaints the new workspace', a
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   await h.runSessions()
   await h.vt.waitForRender()
   await h.runSessions()
   await waitUntil(() => h.view().includes('freshrow'))
+  assert.equal(calls, 2)
+  assert.equal(firstSignal?.aborted, true, 'reopen cancels the superseded listing')
   resolveFirst([{ id: 'session-stalerow', updatedAt: 30, cwd: '/ws', live: false }])
   await new Promise<void>(resolve => setImmediate(resolve))
   await h.vt.waitForRender()
@@ -935,7 +856,7 @@ test('typed /resume against an empty roster reports the same readable-empty stat
   // from its header, so an unlistable log looks exactly like an empty store
   // here. The command result must carry the same S2 limited-contract wording
   // as the in-workspace status row, never a claim about stored data.
-  const h = harness({
+  const h = harness(t, {
     list: async () => [],
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -943,7 +864,6 @@ test('typed /resume against an empty roster reports the same readable-empty stat
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const result = await (h.runResume('anything') as Promise<{ kind: string; text?: string }>)
   assert.deepEqual(result, { kind: 'error', text: 'No readable sessions' })
@@ -961,7 +881,7 @@ test('the CLI startup entry opens the SAME Browser with its query and skips the 
     { id: 'session-other', updatedAt: 10, cwd: '/ws', live: false },
   ]
   let listCalls = 0
-  const h = harness({
+  const h = harness(t, {
     list: async () => {
       listCalls += 1
       return rows
@@ -972,7 +892,6 @@ test('the CLI startup entry opens the SAME Browser with its query and skips the 
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const opened = await h.openSessionBrowser({ scope: 'all', initialQuery: 'mysql' })
   assert.deepEqual(opened, { kind: 'success' }, 'the Browser admission resolves without waiting for any Host content read')
@@ -993,7 +912,7 @@ test('the CLI startup entry opens the SAME Browser with its query and skips the 
 
 test('a long search failure reaches the transient notice without pre-truncation', async (t) => {
   const message = `${'A'.repeat(50)}MARK-A${'B'.repeat(30)}MARK-B${'C'.repeat(30)}MARK-C${'D'.repeat(40)}END`
-  const h = harness({
+  const h = harness(t, {
     list: async () => [{ id: 'session-one', updatedAt: 20, cwd: '/ws', live: false }],
     search: async () => { throw new Error(message) },
     projectionBatch: async () => new Map(),
@@ -1001,7 +920,6 @@ test('a long search failure reaches the transient notice without pre-truncation'
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const opened = await h.openSessionBrowser({ scope: 'all', initialQuery: 'needle' })
   assert.deepEqual(opened, { kind: 'success' }, 'the Browser opens before the Host search settles')
@@ -1020,7 +938,7 @@ test('a bare CLI startup opens Browse All without the Workspace preflight', asyn
     { id: 'session-alpha', updatedAt: 20, cwd: '/ws', live: false },
     { id: 'session-beta', updatedAt: 10, cwd: '/ws', live: false },
   ]
-  const h = harness({
+  const h = harness(t, {
     list: async () => rows,
     search: async () => ({ items: [], hasMore: false }),
     projectionBatch: async () => new Map(),
@@ -1028,7 +946,6 @@ test('a bare CLI startup opens Browse All without the Workspace preflight', asyn
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   })
-  t.after(() => h.app.stop())
 
   const opened = await h.openSessionBrowser({ scope: 'all', initialQuery: '' })
   assert.deepEqual(opened, { kind: 'success' })

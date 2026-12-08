@@ -422,10 +422,9 @@ node --import tsx/esm --test --test-concurrency=1 \
   test/app/tern-tsp-session-browser.test.ts \
   test/app/tern-tsp-session-browser-direct.test.ts \
   test/extension/runner-remote-command-plane.test.ts \
-  test/app/session-picker-content-search.test.ts \
   test/integration/tern-tsp-runner-interactive.test.ts \
   test/tui/sessions.test.ts
-node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product test/app/session-runtime-remote-owner-handoff.vitest.ts test/app/session-browser-read-owner.vitest.ts
+node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product test/app/session-runtime-remote-owner-handoff.vitest.ts test/app/session-browser-read-owner.vitest.ts test/app/session-picker-content-search.vitest.ts test/app/session-picker-loading.vitest.ts
 node --import tsx/esm --test --test-name-pattern='^A-07' test/app/tern-tsp-live-mount.test.ts
 ```
 
