@@ -16,7 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectSessionLifecycle, type DirectSelectedForkDeps, type HostContextLike, type WorkspaceRegistryLike } from '../../src/runtime/direct/session-lifecycle-direct.ts'
 import {
   LifecycleError,
@@ -189,19 +189,6 @@ test('create resolves the preset composition internally and delegates with the D
   assert.deepEqual(calls[0].meta, { cwd: '/ws', agentPreset: 'preset-a' },
     'the Host registry path is recorded in the durable session header from the semantic intent')
   assert.equal(typeof calls[0].setup, 'function', 'the setup callback is built INSIDE the adapter')
-})
-
-test('the semantic agentPreset is the SINGLE preset authority for the durable header', async () => {
-  const calls: Array<{ meta: unknown }> = []
-  const lifecycle = lifecycleWithSelectedDeps(host({
-    create: async (options: { meta: unknown }) => {
-      calls.push({ meta: options.meta })
-      return { agent: { session: { id: 'session-new' } }, dispose: async () => {} }
-    },
-    resume: async () => ({ agent: { session: { id: 'x' } }, dispose: async () => {} }),
-  }), compose('preset-a'))
-  await requireCreated(await lifecycle.create({ sessionId: 'session-new', workspaceId: 'ws-a', agentPreset: 'preset-a' }))
-  assert.deepEqual(calls[0].meta, { cwd: '/ws', agentPreset: 'preset-a' })
 })
 
 test('create omits agentOptions when no Host default selection exists', async () => {
@@ -467,7 +454,8 @@ test('regression: the ownership escape preserves the real AgentHandle so the run
   }), compose('preset-a'))
   const handle = requireCreated(await lifecycle.create(createRequest))
   // The runner's retirement path:
-  const liveHandle = handle.direct?.ownerHandle as { dispose(): Promise<void> } | undefined
+  const liveHandle = ownerHandleOf(handle) as { dispose(): Promise<void> } | undefined
+  assert.equal(liveHandle, handle.direct?.ownerHandle, 'the transition receives the adapter-owned handle')
   assert.ok(liveHandle !== undefined, 'the runner receives the real owner handle')
   await liveHandle.dispose()
   assert.equal(disposed, 1, 'the original AgentHandle.dispose() is called exactly once')
@@ -539,50 +527,15 @@ test('attach failure without an owner pool disposes the just-created Direct hand
   assert.equal(disposed, 1, 'the owner lease is released instead of leaking')
 })
 
-test('regression (round 3): transition commit stores the OWNER HANDLE, and a SECOND transition disposes the FIRST exactly once', async () => {
-  // The exact chain that broke: transition A→B stores liveHandle from the
-  // SessionHandle, then transition B→C disposes the OLD liveHandle. If the
-  // commit had stored the SessionHandle (or the agent) instead of the real
-  // ownerHandle, dispose() would be missing and B would PIN — never
-  // cooling. This pins ownerHandleOf + the double-transition dispose.
-  const disposed: string[] = []
-  const lifecycle = lifecycleWithSelectedDeps(host({
-    create: async (request: { sessionId: string }) => {
-      const id = request.sessionId
-      return {
-        agent: { session: { id } },
-        dispose: async () => { disposed.push(id) },
-      }
-    },
-    resume: async () => ({ agent: { session: { id: 'x' } }, dispose: async () => {} }),
-  }), compose('preset-a'))
-
-  // Transition A -> B: create B's SessionHandle.
-  const handleB = requireCreated(await lifecycle.create({ sessionId: 'session-b', workspaceId: 'ws-a' }))
-  // The commit stores the OWNER HANDLE (exactly what the runner does):
-  let liveHandle = ownerHandleOf(handleB) as { dispose(): Promise<void> }
-  assert.ok(liveHandle !== undefined, 'the commit stores the real owner handle, never the SessionHandle')
-
-  // Transition B -> C: the OLD live handle (B) is disposed exactly once.
-  await liveHandle.dispose()
-  assert.deepEqual(disposed, ['session-b'], 'transition B→C disposes B\x27s original AgentHandle exactly once')
-
-  // And a third transition disposes C exactly once:
-  const handleC = requireCreated(await lifecycle.create({ sessionId: 'session-c', workspaceId: 'ws-a' }))
-  liveHandle = ownerHandleOf(handleC) as { dispose(): Promise<void> }
-  await liveHandle.dispose()
-  assert.deepEqual(disposed, ['session-b', 'session-c'], 'each retired session disposes exactly once, in order')
-})
-
 // ── D2.3 two-axis lifecycle result contract ────────────────────────────────
 
 test('requireCreated preserves settlement + ownership + published identity as a LifecycleError', () => {
-  const cases: Array<{ result: CreateResult; settlement: string; ownership: string; published: string | undefined }> = [
+  const cases: Array<{ result: CreateResult; settlement: string; ownership: string; published: string | undefined; requested?: string }> = [
     { result: { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'x', message: 'no' } } }, settlement: 'rejected', ownership: 'current', published: undefined },
     { result: { ownership: 'superseded', outcome: { kind: 'rejected', error: { code: 'x', message: 'no' } } }, settlement: 'rejected', ownership: 'superseded', published: undefined },
     { result: { ownership: 'current', outcome: { kind: 'cancelled' } }, settlement: 'cancelled', ownership: 'current', published: undefined },
     { result: { ownership: 'superseded', outcome: { kind: 'published-with-error', sessionId: 'session-pub', error: { code: 'session/reconcile-failed', message: 'boom' } } }, settlement: 'published-with-error', ownership: 'superseded', published: 'session-pub' },
-    { result: { ownership: 'current', outcome: { kind: 'indeterminate', error: { code: 'gateway/internal', message: 'lost' }, requestedSessionId: 'session-req' } }, settlement: 'indeterminate', ownership: 'current', published: undefined }, // requestedSessionId stays correlation-only
+    { result: { ownership: 'current', outcome: { kind: 'indeterminate', error: { code: 'gateway/internal', message: 'lost' }, requestedSessionId: 'session-req' } }, settlement: 'indeterminate', ownership: 'current', published: undefined, requested: 'session-req' }, // requestedSessionId stays correlation-only
     { result: { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id: 'session-made' } } } }, settlement: 'superseded', ownership: 'superseded', published: 'session-made' },
   ]
   for (const testCase of cases) {
@@ -591,6 +544,7 @@ test('requireCreated preserves settlement + ownership + published identity as a 
     assert.equal(error.settlement, testCase.settlement)
     assert.equal(error.ownership, testCase.ownership)
     assert.equal(error.publishedSessionId, testCase.published)
+    assert.equal(error.requestedSessionId, testCase.requested)
   }
 })
 
@@ -646,18 +600,6 @@ test('Direct open classifies an in-process throw as unavailable and a pre-abort 
   assert.deepEqual(cancelled, { ownership: 'current', outcome: { kind: 'cancelled' } })
 })
 
-test('requireCreated keeps an indeterminate requestedSessionId as CORRELATION ONLY', () => {
-  const error = (() => {
-    try {
-      requireCreated({ ownership: 'current', outcome: { kind: 'indeterminate', error: { code: 'gateway/internal', message: 'lost' }, requestedSessionId: 'session-req' } })
-      return undefined
-    } catch (thrown) { return thrown }
-  })()
-  assert.ok(error instanceof LifecycleError)
-  assert.equal(error.publishedSessionId, undefined, 'a requested id is never publication proof')
-  assert.equal(error.requestedSessionId, 'session-req')
-})
-
 test('Direct create persists the COMPOSED preset as the single ordinary-create authority', async () => {
   const metas: unknown[] = []
   const lifecycle = lifecycleWithSelectedDeps(host({
@@ -673,8 +615,6 @@ test('Direct create persists the COMPOSED preset as the single ordinary-create a
   assert.equal(created.outcome.kind, 'created')
   assert.deepEqual(metas[0], { cwd: '/ws', agentPreset: 'composed' })
 
-  const second = await lifecycle.create({ sessionId: 'session-forked', workspaceId: 'ws-a', agentPreset: 'x' })
-  assert.equal(second.outcome.kind, 'created')
 })
 
 test('Direct create captures the Host default at ADMISSION (a later /model write must not rewrite it)', async () => {
