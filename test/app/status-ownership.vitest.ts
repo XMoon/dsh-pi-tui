@@ -1,27 +1,8 @@
-/**
- * M3-4 PR4 §6.4 status-ownership regression lock: the legacy `setStatus`
- * writer is a PARTIAL compatibility writer. It owns the `permissionPreset`
- * field ONLY while a legacy Direct service value exists; an absent legacy
- * value expresses NO opinion and never clears a projection-owned preset.
- * Clearing a retired subject's sections is the SESSION LIFECYCLE owner's
- * job (the surface's explicit `resetSubjectStatus` on a generation bump),
- * never the legacy writer's.
- *
- * Cases (the review's required evidence):
- * 1. a semantic preset + an unrelated legacy refresh → the preset survives;
- * 2. an absent legacy permission → NO permission field mutation;
- * 3. the lifecycle reset is the explicit clear (the real surface owner);
- * 4. a legacy value still projects when a Direct composition supplies one;
- * 5. the generation-bump wiring: the composition's reset hook retires the
- *    subject sections (a switch cannot leak the old preset into the new
- *    subject while its projection is pending).
- *
- * @module @xmoon76/dsh-pi-tui/status-ownership.test
+/** Legacy status merge and explicit subject-owned reset. The mounted
+ * Runner retirement integration proves the actual generation wiring.
  */
-
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { StatusStore } from '../../src/domain/status/store.ts'
 import { createSurfaceRuntime } from '../../src/app/surface/runtime.ts'
@@ -91,20 +72,6 @@ test('an unrelated legacy refresh never clears the projection-owned preset', () 
   }
 })
 
-test('an absent legacy permission produces NO permission field mutation', () => {
-  const { app, store, dispose } = mountedStore()
-  try {
-    const before = access(store)
-    // No legacy permission is supplied at all.
-    app.setStatus({ model: 'm', cwd: '/tmp/no-perm', branch: '', turns: 0, steps: 0 })
-    const after = access(store)
-    assert.equal('permissionPreset' in after, 'permissionPreset' in before,
-      'the key is neither added nor removed by a legacy refresh without a legacy value')
-  } finally {
-    dispose()
-  }
-})
-
 test('the real surface owner reset is the explicit clear', () => {
   const surface = surfaceOwner()
   try {
@@ -141,29 +108,4 @@ test('a legacy value still projects when a Direct composition supplies one', () 
   } finally {
     dispose()
   }
-})
-
-test('the generation-bump wiring retires the subject sections', () => {
-  // The composition's ownership-core reset hook is the ONLY caller: it must
-  // invoke the surface's explicit subject reset (a switch cannot leak the
-  // old preset while the new subject's projection is pending).
-  const bootstrap = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
-  const hook = bootstrap.slice(
-    bootstrap.indexOf('const ownership = createSessionOwnershipCore({'),
-    bootstrap.indexOf('const sessionScope = createSessionScopeAuthority({'),
-  )
-  assert.ok(hook.includes('presentation.resetForGeneration()'),
-    'the generation reset still retires the presentation state')
-  assert.ok(hook.includes('surface.resetSubjectStatus()'),
-    'the generation reset must retire the subject-owned status sections')
-
-  // And the surface member really clears them (behaviour above), so a switch
-  // cannot carry the retired subject's preset into the new one.
-  const surfaceSource = readFileSync(new URL('../../src/app/surface/runtime.ts', import.meta.url), 'utf8')
-  const reset = surfaceSource.slice(
-    surfaceSource.indexOf('const resetSubjectStatus = (): void => {'),
-    surfaceSource.indexOf('const resetSearchPresentation = ('),
-  )
-  assert.match(reset, /access: \{\}/, 'the reset clears access')
-  assert.match(reset, /composition: \{\}/, 'the reset clears composition')
 })

@@ -1340,6 +1340,11 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
+  // A real legacy Direct status update supplies the outgoing subject's
+  // permission/model. The live runner has not yet published a new subject.
+  const status = (app as unknown as { statusStore: import('../../src/domain/status/store.ts').StatusStore }).statusStore
+  app.setStatus({ model: 'old-subject-model', permission: 'old-subject-permission', cwd: home, branch: '', turns: 0, steps: 0 })
+  assert.equal(status.snapshot().access.permissionPreset?.id, 'old-subject-permission')
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
   // A failed assertion must never leave the parked drain holding the file.
@@ -1350,6 +1355,8 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   await retirementDrain
   const created = harness.createdSessions.at(-1)
   assert.ok(created, 'the transition commits a child before the old retirement')
+  assert.equal(status.snapshot().access.permissionPreset, undefined,
+    'the new owner publication must clear the old permission before its own hydration')
   const flushesBeforeExit = [...flushCalls]
   assert.deepEqual(flushesBeforeExit, ['midflight-abort-old', created.id],
     `the pre-commit old-owner flush and the child checkpoint precede the exit: ${JSON.stringify(flushesBeforeExit)}`)

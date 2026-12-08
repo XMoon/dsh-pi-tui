@@ -16,6 +16,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
+import { sessionEvents } from '../support/runner-harness.ts'
 import { createSessionPresentation, type SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
 import { createEventRouting } from '../../src/app/surface/event-routing.ts'
@@ -633,9 +634,12 @@ test('read A already in flight → window B commits → A settles last and write
     ),
     readGate: () => (gateA === undefined ? undefined : gateA),
   })
-  h.setWindow([], false, 41)
+  h.setWindow(sessionEvents('initial window answer'), false, 41)
   await h.coldHydrate()
   const before = h.presentation.mainFolder()
+  assert.ok(before.messages().some(message => message.kind === 'assistant' && message.text === 'initial window answer'))
+  assert.equal(h.presentation.mainStats().snapshot().inputTokens, 10)
+  assert.equal(h.presentation.mainStats().snapshot().outputTokens, 2)
   // Read A STARTS while the official window is 41; it is held.
   gateA = new Promise<void>(resolve => { releaseA = resolve })
   // AGENTS.local: a held gate always has a fallback release, so a failing
@@ -645,7 +649,9 @@ test('read A already in flight → window B commits → A settles last and write
   // The official window advances and B commits while A is still in flight.
   officialRevision = 42
   gateA = undefined
-  h.setWindow([], false, 42)
+  const replacement = sessionEvents('replacement window answer')
+  replacement.push({ type: 'request/context', seq: 6, time: 1_700_000_007_000, data: { provider: 'p', model: 'm', contextWindow: 1000 } } as never)
+  h.setWindow(replacement, false, 42)
   const proofB = await h.rehydrate()
   assert.notEqual(proofB, undefined, 'B (the current revision) commits')
   const afterB = h.presentation.mainFolder()
@@ -654,6 +660,12 @@ test('read A already in flight → window B commits → A settles last and write
   releaseA?.()
   assert.equal(await aInFlight, undefined, 'A cannot commit after B')
   assert.ok(Object.is(h.presentation.mainFolder(), afterB), 'A wrote nothing; B remains visible')
+  assert.ok(afterB.messages().some(message => message.kind === 'assistant' && message.text === 'replacement window answer'))
+  assert.ok(!afterB.messages().some(message => message.kind === 'assistant' && message.text === 'initial window answer'))
+  const stats = h.presentation.mainStats().snapshot()
+  assert.equal(stats.inputTokens, 10)
+  assert.equal(stats.outputTokens, 2)
+  assert.equal(stats.contextWindow, 1000, 'the same committed replacement window owns both projections')
 })
 
 test('the generation reset NEVER drops the active draft (the drop moved to the committed switch)', async () => {
