@@ -6,7 +6,7 @@
  * reach the processes that child started — `node --test` workers, a shell's
  * command, pnpm's script processes — and the leader can exit while they keep
  * running (MEASURED: both `test/tooling/test-lane-runner.test.mjs` and
- * `test/tooling/run-with-temp-root.test.mjs` reproduce a TERM-ignoring
+ * `test/tooling/run-with-temp-root.vitest.mjs` reproduce a TERM-ignoring
  * descendant surviving the wrapper, with the wrapper's disposable temp root —
  * its TMPDIR — deleted underneath it).
  *

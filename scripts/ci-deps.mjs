@@ -100,7 +100,7 @@ export function depsPlan({ mode, distribution, workspace }) {
  * @param {NodeJS.ProcessEnv} base - the inherited environment.
  * @returns {NodeJS.ProcessEnv} the child environment.
  */
-export function planEnvironment(plan, base = process.env) {
+function planEnvironment(plan, base = process.env) {
   return { ...base, ...plan.env }
 }
 

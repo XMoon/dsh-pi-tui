@@ -17,7 +17,6 @@
 import { cpSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import type { TestContext } from 'node:test'
 import { testLifecycle } from './temp-lifecycle.ts'
 
 let fixtureRoot: string | undefined
@@ -42,7 +41,7 @@ export function copyKoffiPackage(nodeModules: string): string {
 /** Install (once per process) and activate the test-owned DSH anchor. Call it
  * from a top-level `before` hook so the fixture outlives every case in the
  * file. */
-export function installDarwinKoffiFixture(t: TestContext): string {
+export function installDarwinKoffiFixture(t: Parameters<typeof testLifecycle>[0]): string {
   if (fixtureRoot !== undefined) return fixtureRoot
   const root = testLifecycle(t).tempDir('dsh-koffi-anchor-')
   const dshDir = join(root, 'node_modules', '@deepseek-ai', 'dsh')

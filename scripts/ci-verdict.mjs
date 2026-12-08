@@ -121,7 +121,7 @@ export function isReleaseTagRef(ref) {
  * The refs this pipeline is defined for. A missing or malformed ref must fail
  * instead of silently becoming "an ordinary branch, so skipped is fine".
  */
-export function isSupportedRef(ref) {
+function isSupportedRef(ref) {
   if (!isValidGitRef(ref)) return false
   return /^refs\/heads\//u.test(ref)
     || /^refs\/tags\//u.test(ref)

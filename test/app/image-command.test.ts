@@ -1439,3 +1439,35 @@ test('a transition already pending REFUSES before any file read (entry fence)', 
   assert.deepEqual(h.composer.notices, [{ text: 'a session transition is in progress — try again in a moment', kind: 'error' }],
     'exactly the entry-fence explanation, published once')
 })
+
+test('a transition started during an image read refuses staging even on the same seat', async t => {
+  const life = testLifecycle(t)
+  const dir = life.tempDir('dsh-intake-post-read-fence-')
+  const file = join(dir, 'shot.png')
+  writeFileSync(file, pngBytes())
+  const options = { cwd: dir, transitionPending: false }
+  const h = mountedHarness(options)
+  let entered = false
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  setImageReadForTest(async (...args) => {
+    entered = true
+    await hold
+    return readImageFileUninjected(...args)
+  })
+  life.defer(() => setImageReadForTest(undefined))
+  life.defer(release)
+  try {
+    assert.deepEqual((await h.execute(`/image ${file}`))?.result, { kind: 'success' })
+    await waitFor(() => entered)
+    options.transitionPending = true
+  } finally {
+    release()
+  }
+  await waitFor(() => h.composer.notices.length === 1)
+  assert.equal(h.imageStore.size(), 0)
+  assert.equal(h.composer.getDraft(), '')
+  assert.deepEqual(h.composer.notices, [{
+    text: 'a session transition is in progress while reading the image — try again', kind: 'error',
+  }])
+})

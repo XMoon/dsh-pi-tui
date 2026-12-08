@@ -492,10 +492,6 @@ export function officialPresetStatusCommand() {
   return '/preset status'
 }
 
-export function officialPresetStatusVisible(presetId, pane) {
-  return pane.includes(`preset: ${presetId} ·`)
-}
-
 export function officialPresetStatusResultMatches(presetId, text) {
   return typeof text === 'string'
     && text.startsWith(`preset: ${presetId} · default: `)

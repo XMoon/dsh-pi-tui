@@ -44,7 +44,7 @@ test('the TUI checkout carries no copied official preset root', () => {
 test('the TUI overlay supplies preset-required Host services', () => {
   const patch = readFileSync(join(REPO_ROOT, 'cordis.patch.yml'), 'utf8')
   // `authorization` is NOT here: the 0.2.1-rc.1 base owns that row, and the overlay
-  // only keeps its explicit `tui-app` inject (see runtime-hardening-profile.test.mjs).
+  // only keeps its explicit `tui-app` inject (see runtime-hardening-profile.vitest.mjs).
   for (const [id, packageName] of [
     ['agent-preset-registry', '@deepseek-ai/dsh-agent-preset-registry'],
     ['subagent-model-selection-settings', '@deepseek-ai/dsh-tool-subagent/model-selection-settings'],

@@ -35,7 +35,7 @@ const BASELINE_PATH = join(ROOT, 'scripts', 'client-boundary-baseline.json')
 
 // Host services the migration must isolate. Keep in sync with
 // docs/architecture/host-client.md.
-export const HOST_SERVICES = [
+const HOST_SERVICES = [
   'agents',
   'sessions',
   'subagents',

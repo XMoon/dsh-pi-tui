@@ -94,7 +94,7 @@ The lane's first real run (client `tern 0.9.5 (2863c37)`, a WSLg X display at
 
 The GUI driver is a **research-lane driver**: it is not part of `pnpm test` and
 not in CI, because it needs a display. Its own contract is covered by
-`test/tooling/tern-gui-drive.test.mjs`, which drives it against a fake Tern CLI
+`test/tooling/tern-gui-drive.vitest.mjs`, which drives it against a fake Tern CLI
 and needs no display.
 
 ## The flow and the subject
@@ -380,14 +380,14 @@ The lane's own pieces:
 | `scripts/tern-gui-drive.mjs` | the GUI driver (the window, the control channel, the control-injected input, the run directory) |
 | `test/tooling/tern-gui-smoke.mjs` | the committed smoke flow — the worked example, and the end-to-end check of the lane |
 | `test/support/tern-driver-smoke-subject.mts` | the shared smoke subject; the headless smoke drives the SAME program |
-| `test/tooling/tern-gui-drive.test.mjs` | the driver's own contract: isolation, one-input-once, the size clamp, the PNG copy — against a fake CLI, so it needs **no display** |
+| `test/tooling/tern-gui-drive.vitest.mjs` | the driver's own contract: isolation, one-input-once, the size clamp, the PNG copy — against a fake CLI, so it needs **no display** |
 
 ```sh
 # the lane's positive control
 DISPLAY=:0 node scripts/tern-gui-drive.mjs test/tooling/tern-gui-smoke.mjs
 
 # the driver's own tests (no display needed)
-node --test test/tooling/tern-gui-drive.test.mjs
+pnpm exec vitest run --project tooling test/tooling/tern-gui-drive.vitest.mjs
 ```
 
 The run's artifacts land in `temp/tern-gui-XXXXXX/`: `assertions.json`,

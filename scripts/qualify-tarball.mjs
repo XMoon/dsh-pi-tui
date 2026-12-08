@@ -27,7 +27,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TARBALL_NAME = /^xmoon76-dsh-pi-tui-.+\.tgz$/u
 
 /** The fixed smoke order, matching the long-standing packed-artifact gate. */
-export const SMOKE_SCRIPTS = [
+const SMOKE_SCRIPTS = [
   'scripts/tarball-smoke.mjs',
   'scripts/extension-fixture-smoke.mjs',
   'scripts/advanced-plugin-smoke.mjs',

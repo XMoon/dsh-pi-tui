@@ -23,7 +23,46 @@ import test from 'node:test'
 import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { TaskBrowserRuntime, type TaskBrowserRuntimeHooks, type TaskBrowserSummary } from '../../src/app/surface/task-browser-runtime.ts'
+import { createTaskSource } from '../../src/app/bootstrap/task-source.ts'
 import { AGENT_ROW_PREFIX, type TaskBrowserJobInput, type TaskBrowserRow } from '../../src/domain/task/browser.ts'
+
+test('the Remote Task source keys reads by live owner generation and session', async () => {
+  let id: string | undefined = 'same'
+  let generation = 1
+  let cleaned = false
+  const reads: string[] = []
+  const { taskRead } = createTaskSource({
+    remoteSources: {
+      task: { readDescendants: async (sessionId: string) => { reads.push(sessionId); return undefined } },
+    } as never,
+    subagents: undefined, jobs: undefined,
+    agents: { get: () => undefined },
+    currentSessionId: () => id,
+    generation: () => generation,
+    isCleanedUp: () => cleaned,
+    currentDirectSessionId: () => undefined,
+  })
+  assert.ok(taskRead)
+  const first = taskRead.currentKey()
+  assert.ok(first)
+  generation += 1
+  const second = taskRead.currentKey()
+  assert.ok(second)
+  assert.notEqual(second, first, 'same-id owner replacement invalidates the prior read')
+  assert.equal(taskRead.currentSessionId(), 'same')
+  await taskRead.readTask()
+  id = 'other'
+  assert.notEqual(taskRead.currentKey(), second)
+  assert.equal(taskRead.currentSessionId(), 'other')
+  await taskRead.readTask()
+  id = undefined
+  assert.equal(taskRead.currentKey(), undefined)
+  assert.equal(await taskRead.readTask(), undefined)
+  assert.deepEqual(reads, ['same', 'other'])
+  id = 'other'
+  cleaned = true
+  assert.equal(taskRead.currentKey(), undefined)
+})
 
 const child = (overrides: Partial<SubagentDescendantListEntry> = {}): SubagentDescendantListEntry => ({
   kind: 'child',

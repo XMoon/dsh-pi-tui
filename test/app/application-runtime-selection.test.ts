@@ -146,7 +146,7 @@ test('the production src graph can no longer reach the retired M3 in-process com
   assert.ok(!/from '\.\.\/app\/remote\//.test(selectionSource) && !/from '\.\.\/runtime\/remote\//.test(selectionSource),
     'the selection seam holds no static Remote composition edge of its own')
   // The retired modules' ABSENCE is asserted by the architecture gate's own
-  // real-tree scan (`test/architecture/application-architecture-gate.test.mjs`),
+  // real-tree scan (`test/architecture/application-architecture-gate.vitest.mjs`),
   // which lists the scanned tree instead of reading a file that must not exist.
   const entrySource = readFileSync(new URL('../../src/app/remote/runtime.ts', import.meta.url), 'utf8')
   assert.ok(!entrySource.includes('createRemoteApplicationRuntime'),

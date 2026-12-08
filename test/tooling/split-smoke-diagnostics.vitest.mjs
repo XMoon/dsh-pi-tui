@@ -1,0 +1,152 @@
+/**
+ * Split input qualification and failure classification guard for the packed
+ * Split qualification, the Vitest Upgrade scenes and the shared support.
+ *
+ * Every packaged input must declare the ONE exact DSH runtime this checkout
+ * pins: the production Client reexec preflight refuses a mismatched target, so
+ * an invalid pairing would otherwise surface as a product-looking timeout.
+ *
+ * @module @xmoon76/dsh-pi-tui/test/tooling/split-smoke-diagnostics.vitest
+ */
+
+import assert from 'node:assert/strict'
+import { test } from 'vitest'
+import { npmDshVersion } from '../../scripts/lib/dsh-distribution.mjs'
+import {
+  classifyHandoffRejection,
+  classifyReloadNoticeLine,
+  classifyReloadNotices,
+  requireExactSmokeDshPin,
+  SplitSmokeInputError,
+  SplitSmokeWaitError,
+} from '../../scripts/lib/split-smoke-diagnostics.mjs'
+import { waitForHostSessionEventAfter } from '../../scripts/lib/split-smoke-sessions.mjs'
+import { waitForC1WorkEvent } from '../../scripts/lib/split-smoke-fixtures.mjs'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
+
+const PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
+const DSH_AGENT = '@deepseek-ai/dsh-agent'
+const TARGET_PIN = npmDshVersion()
+/** Synthetic exact pin deliberately distinct from the target. */
+const OTHER_PIN = TARGET_PIN === '0.0.0' ? '0.0.1' : '0.0.0'
+
+function manifestOf(version, pin) {
+  const manifest = { name: PACKAGE_NAME, version, devDependencies: {} }
+  if (pin !== undefined) manifest.devDependencies[DSH_AGENT] = pin
+  return manifest
+}
+
+test('the exact-pin guard accepts only the lane target pin for every role', () => {
+  for (const role of ['candidate', 'old', 'new']) {
+    assert.equal(requireExactSmokeDshPin(role, manifestOf('1.2.3', TARGET_PIN), TARGET_PIN), TARGET_PIN)
+  }
+  // No range and no "compatible enough" reading: a caret/tilde/range form (or a
+  // non-string) is not an exact pin, whatever the runtime would resolve.
+  for (const pin of ['^0.2.1-rc.5', '>=0.2.1-rc.2', '', '   ', null, undefined, 42]) {
+    assert.throws(
+      () => requireExactSmokeDshPin('old', manifestOf('1.2.3', pin), TARGET_PIN),
+      error => error.code === 'INPUT_DSH_PIN_MISSING_OR_INVALID' && error.role === 'old',
+    )
+  }
+  assert.throws(() => requireExactSmokeDshPin('ancient', manifestOf('1.2.3', TARGET_PIN), TARGET_PIN), TypeError)
+  assert.throws(() => requireExactSmokeDshPin('old', manifestOf('1.2.3', TARGET_PIN), '>=0.2.1'), TypeError)
+})
+
+test('a differently pinned artifact is an INPUT_UNQUALIFIED mismatch, never a product claim', () => {
+  for (const role of ['candidate', 'old', 'new']) {
+    let caught
+    try {
+      requireExactSmokeDshPin(role, manifestOf('1.2.3', OTHER_PIN), TARGET_PIN)
+    } catch (error) {
+      caught = error
+    }
+    assert.ok(caught instanceof SplitSmokeInputError, 'the mismatch must be the dedicated input error')
+    assert.equal(caught.code, 'INPUT_DSH_PIN_MISMATCH')
+    assert.equal(caught.role, role)
+    assert.equal(caught.artifactPin, OTHER_PIN)
+    assert.equal(caught.targetDshVersion, TARGET_PIN)
+    assert.match(caught.message, /INPUT_UNQUALIFIED/u)
+    assert.equal(caught.category, 'INPUT_UNQUALIFIED')
+    assert.ok(caught.message.includes(OTHER_PIN) && caught.message.includes(TARGET_PIN),
+      'the message must state both exact versions so the operator can rebuild the right artifact')
+  }
+})
+
+test('the guard never echoes an arbitrary manifest value', () => {
+  const sentinel = 'COOKIE_SENTINEL https://secret.invalid/x ./evil-target.sh'
+  for (const pin of [sentinel, `${sentinel}\n`]) {
+    const thrown = (() => {
+      try {
+        requireExactSmokeDshPin('old', manifestOf('1.2.3', pin), TARGET_PIN)
+      } catch (error) {
+        return error
+      }
+      assert.fail(`an invalid pin must be refused: ${String(pin)}`)
+    })()
+    assert.equal(thrown.code, 'INPUT_DSH_PIN_MISSING_OR_INVALID')
+    assert.doesNotMatch(thrown.message, /COOKIE_SENTINEL|secret\.invalid|evil-target/u)
+  }
+})
+
+test('the reload notice and rejection classifiers only ever return fixed enums', () => {
+  // A painted notice row is recognised only in the product's fixed shape.
+  assert.equal(classifyReloadNoticeLine('✗ Client reload skipped: this Client already runs the installed build.'), 'ALREADY_CURRENT')
+  assert.equal(classifyReloadNoticeLine('ℹ Client reload blocked: remove or submit the staged attachments first.'), 'ATTACHMENTS')
+  assert.equal(classifyReloadNoticeLine('✗ Client reload failed: the installed replacement Client is unavailable or incompatible.'), 'TARGET_INVALID')
+  // Anything else — including the same words inside user text — is NOT a notice.
+  for (const line of [
+    '❯ Client reload skipped: this Client already runs the installed build.',
+    '✗ please run Client reload skipped: this Client already runs the installed build.',
+    '✗ Client reload skipped: this Client already runs the installed build, plus COOKIE_SENTINEL',
+    'https://secret.invalid/mux?token=TOKEN_SENTINEL',
+    '',
+  ]) {
+    assert.equal(classifyReloadNoticeLine(line), undefined, `${line} must not classify`)
+  }
+  assert.deepEqual(
+    classifyReloadNotices([
+      '',
+      '✗ Client reload skipped: this Client already runs the installed build.',
+      '❯ Client reload skipped: this Client already runs the installed build.',
+      '✗ Client reload skipped: this Client already runs the installed build.',
+    ]),
+    ['ALREADY_CURRENT'],
+    'only fixed notice rows count, and each type is named once',
+  )
+  // The internal rejection field maps to a diagnostic enum and never echoes.
+  assert.equal(classifyHandoffRejection('local client reexec: the target package is pinned to a different DSH runtime'),
+    'TARGET_INVALID_DSH_PIN_MISMATCH')
+  assert.equal(classifyHandoffRejection('local client reexec: the installed Client already runs this build'), 'ALREADY_CURRENT')
+  assert.equal(classifyHandoffRejection('some arbitrary failure containing COOKIE_SENTINEL'), 'TARGET_INVALID_UNCLASSIFIED')
+  assert.equal(classifyHandoffRejection(undefined), 'TARGET_INVALID_UNCLASSIFIED')
+})
+
+test('the fixture and session waits classify their timeout instead of INFRA_FAILURE', async (t) => {
+  // An empty work root: the wait can only time out, which is the point.
+  const life = testLifecycle({ after: t.onTestFinished })
+  const empty = life.tempDir('split-smoke-wait-')
+  let workProof
+  try {
+    await waitForC1WorkEvent(empty, () => false, 'a fixture proof', 120)
+    assert.fail('the fixture wait must fail')
+  } catch (caught) {
+    workProof = caught
+  }
+  assert.ok(workProof instanceof SplitSmokeWaitError)
+  assert.equal(workProof.category, 'WAIT_TIMEOUT')
+  assert.equal(workProof.code, 'WORK_PROOF_WAIT_TIMEOUT')
+  assert.equal(workProof.waitLabel, 'a fixture proof')
+  assert.ok(workProof.elapsedMs >= 120, `the timeout reports the real elapsed time, got ${String(workProof.elapsedMs)}`)
+  let session
+  try {
+    await waitForHostSessionEventAfter(empty, 'session-x', 0, () => false, 'a Session event', 120)
+    assert.fail('the session wait must fail')
+  } catch (caught) {
+    session = caught
+  }
+  assert.ok(session instanceof SplitSmokeWaitError)
+  assert.equal(session.category, 'WAIT_TIMEOUT')
+  assert.equal(session.code, 'SESSION_EVENT_WAIT_TIMEOUT')
+  assert.equal(session.waitLabel, 'a Session event')
+  assert.ok(session.elapsedMs >= 120)
+})
