@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
 import { DirectSessionLifecycle, increasedForkTitle, type DirectSelectedForkDeps } from '../../../src/runtime/direct/session-lifecycle-direct.ts'
@@ -36,11 +36,13 @@ const T0 = 1_700_000_000_000
 /** A minimal observation source. Untyped on purpose: the Direct adapter
  * consumes it structurally through the untyped Host context stub. */
 function observation(overrides: Record<string, unknown> = {}) {
+  let disposals = 0
   return {
     header: { id: 'session-source' },
     events: [],
     projections: { values: {} },
-    [Symbol.dispose]: () => {},
+    [Symbol.dispose]: () => { disposals += 1 },
+    get disposals() { return disposals },
     ...overrides,
   }
 }
@@ -104,6 +106,7 @@ test('Direct exact turn/end cut uses the official buildForkSeed and Host metadat
 
   const result = await lifecycle.fork({ sourceSessionId: 'session-source', atSeq: 2 })
   assert.equal(result.outcome.kind, 'forked')
+  assert.equal(source.disposals, 1, 'the source observation is released exactly once')
   assert.equal(calls.length, 1)
   // The seed is the OFFICIAL helper output for the same boundary, never a
   // TUI-side reconstruction: inherited prefix + child-owned end-seed marker.
@@ -309,6 +312,7 @@ test('Direct nonexistent explicit seq rejects with no flooring and no latest fal
 
   const result = await lifecycle.fork({ sourceSessionId: 'session-source', atSeq: 100 })
   assert.equal(result.outcome.kind, 'rejected')
+  assert.equal(source.disposals, 1, 'the source observation is released exactly once')
   if (result.outcome.kind === 'rejected') {
     assert.equal(result.outcome.error.code, 'session/fork-unavailable')
     assert.match(result.outcome.error.message, /event 100 does not exist/u)
@@ -421,87 +425,6 @@ test('Direct rejects non-canonical fork cuts before Host observation', async () 
   assert.equal(observed, false)
 })
 
-test('Direct fork does not copy origin, delegationDepth or parentSession onto the ordinary child', async () => {
-  const source = observation({
-    header: { id: 'session-subagent-source', origin: 'subagent', delegationDepth: 1 },
-    events: [
-      { type: 'turn/start', seq: 0, time: T0, data: { turn: 1 } },
-      { type: 'turn/end', seq: 1, time: T0, data: { turn: 1, reason: { kind: 'completed' } } },
-    ],
-  })
-  const { lifecycle, calls } = directLifecycle(source)
-
-  const result = await lifecycle.fork({ sourceSessionId: 'session-subagent-source' })
-  assert.equal(result.outcome.kind, 'forked')
-  // rc.1 ordinary fork children are INDEPENDENT Sessions: the source may be a
-  // subagent, but the child header carries neither ancestry nor its depth.
-  assert.deepEqual(calls[0]?.meta, {
-    isSeeded: true,
-  })
-})
-
-test('Direct disposes the source observation on every settlement path', async () => {
-  const completedEvents = [
-    { type: 'turn/start', seq: 0, time: T0, data: { turn: 1 } },
-    { type: 'turn/end', seq: 1, time: T0, data: { turn: 1, reason: { kind: 'completed' } } },
-  ]
-  const countingSource = (events: Array<Record<string, unknown>> = completedEvents) => {
-    let disposed = 0
-    const base = observation({
-      events,
-      [Symbol.dispose]: () => { disposed += 1 },
-    })
-    return { source: base, disposedCount: () => disposed }
-  }
-
-  // Success path.
-  {
-    const { source, disposedCount } = countingSource()
-    const { lifecycle } = directLifecycle(source)
-    const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
-    assert.equal(result.outcome.kind, 'forked')
-    assert.equal(disposedCount(), 1)
-  }
-  // Boundary rejection path.
-  {
-    const { source, disposedCount } = countingSource()
-    const { lifecycle } = directLifecycle(source)
-    const result = await lifecycle.fork({ sourceSessionId: 'session-source', atSeq: 9 })
-    assert.equal(result.outcome.kind, 'rejected')
-    assert.equal(disposedCount(), 1)
-  }
-  // Composition failure path.
-  {
-    const { source, disposedCount } = countingSource()
-    const { lifecycle } = directLifecycle(source, { compose: async () => { throw new Error('preset unavailable') } })
-    const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
-    assert.equal(result.outcome.kind, 'rejected')
-    assert.equal(disposedCount(), 1)
-  }
-  // agents.create failure path.
-  {
-    const { source, disposedCount } = countingSource()
-    const { lifecycle } = directLifecycle(source, { create: async () => { throw new Error('activation exploded') } })
-    const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
-    assert.equal(result.outcome.kind, 'rejected')
-    assert.equal(disposedCount(), 1)
-  }
-  // Workspace attach failure path (published-with-error still settles).
-  {
-    const { source, disposedCount } = countingSource()
-    const { lifecycle } = directLifecycle(source, {
-      services: {
-        workspaceRegistry: {
-          list: () => [{ id: 'workspace-a', sessionIds: ['session-source'], attachSession: async () => { throw new Error('attach failed') } }],
-        },
-      },
-    })
-    const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
-    assert.equal(result.outcome.kind, 'published-with-error')
-    assert.equal(disposedCount(), 1)
-  }
-})
-
 test('Direct preserves the official not-found code for a missing fork source', async () => {
   const lifecycle = lifecycleWithSelectedDeps({
     get: name => name === 'sessionQuery'
@@ -559,6 +482,7 @@ test('Direct preserves a published child owner when workspace attach fails', asy
 
   const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
   assert.equal(result.outcome.kind, 'published-with-error')
+  assert.equal(source.disposals, 1, 'the source observation is released exactly once')
   if (result.outcome.kind === 'published-with-error') {
     assert.equal(result.outcome.sessionId, 'session-child')
     assert.equal(result.outcome.handle?.direct?.ownerHandle, childHandle)
@@ -570,27 +494,27 @@ test('Direct preserves a published child owner when workspace attach fails', asy
 test('Direct subagent fork inherits the nearest ancestor workspace', async () => {
   let attached: string | undefined
   const source = observation({
-    header: { id: 'session-subagent', origin: 'subagent' },
+    header: { id: 'session-subagent', origin: 'subagent', delegationDepth: 1, parentSession: 'session-parent' },
     events: [
       { type: 'turn/start', seq: 0, time: T0, data: { turn: 1 } },
       { type: 'turn/end', seq: 1, time: T0, data: { turn: 1, reason: { kind: 'completed' } } },
     ],
   })
-  const { lifecycle } = directLifecycle(source, {
+  const { lifecycle, calls } = directLifecycle(source, {
     services: {
       sessionQuery: {
-        traceSession: async () => ({ ancestors: [{ header: { id: 'session-parent' } }] }),
+        traceSession: async () => ({ ancestors: [{ header: { id: 'session-parent' } }, { header: { id: 'session-root' } }] }),
       },
       workspaceRegistry: {
-        list: () => [{ id: 'workspace-parent', sessionIds: ['session-parent'], attachSession: async (id: unknown) => { attached = String(id) } }],
+        list: () => [{ id: 'workspace-root', sessionIds: ['session-root'], attachSession: async () => { assert.fail('must use nearest ancestor') } }, { id: 'workspace-parent', sessionIds: ['session-parent'], attachSession: async (id: unknown) => { attached = String(id) } }],
       },
     },
   })
 
   const result = await lifecycle.fork({ sourceSessionId: 'session-subagent' })
   assert.equal(result.outcome.kind, 'forked')
-  assert.ok(attached !== undefined && attached.startsWith('session-') && attached !== 'session-subagent',
-    'the child attaches through the ancestor workspace, never its own absent membership')
+  assert.equal(attached, calls[0]?.sessionId, 'the exact child attaches to the nearest ancestor workspace')
+  assert.deepEqual(calls[0]?.meta, { isSeeded: true }, 'the child does not inherit subagent ancestry')
 })
 
 test('Direct maps a fork composition failure to gateway/internal, never fork-unavailable', async () => {
@@ -601,6 +525,7 @@ test('Direct maps a fork composition failure to gateway/internal, never fork-una
 
   const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
   assert.equal(result.outcome.kind, 'rejected')
+  assert.equal(source.disposals, 1, 'the source observation is released exactly once')
   if (result.outcome.kind === 'rejected') {
     assert.equal(result.outcome.error.code, 'gateway/internal')
     assert.match(result.outcome.error.message, /compose/u)
@@ -615,6 +540,7 @@ test('Direct maps an agents.create failure to gateway/internal, never session/fo
 
   const result = await lifecycle.fork({ sourceSessionId: 'session-source' })
   assert.equal(result.outcome.kind, 'rejected')
+  assert.equal(source.disposals, 1, 'the source observation is released exactly once')
   if (result.outcome.kind === 'rejected') {
     assert.equal(result.outcome.error.code, 'gateway/internal')
     assert.match(result.outcome.error.message, /activation exploded/u)
@@ -660,40 +586,9 @@ test('Direct maps a missing Host fork service to gateway/internal', async () => 
   if (result.outcome.kind === 'rejected') assert.equal(result.outcome.error.code, 'gateway/internal')
 })
 
-test('Direct open waits for a pending owner release before resuming', async () => {
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const waits: string[] = []
-  const resumed: string[] = []
-  const lifecycle = lifecycleWithSelectedDeps({
-    get: name => name === 'agents'
-      ? {
-          create: async () => { throw new Error('create should not run') },
-          resume: async ({ resumeSessionId }: { resumeSessionId: unknown }) => {
-            resumed.push(String(resumeSessionId))
-            return { agent: { session: { id: resumeSessionId } }, dispose: async () => {} }
-          },
-        }
-      : undefined,
-  }, async () => ({ setup: () => {} }), {
-    claim: () => undefined,
-    park: () => { throw new Error('park should not run') },
-    waitForRelease: async (sessionId: string) => { waits.push(sessionId); await gate },
-  })
-
-  const opening = lifecycle.open({ sessionId: 'session-source' })
-  await new Promise(resolve => { setTimeout(resolve, 0) })
-  assert.deepEqual(waits, ['session-source'], 'open must wait for the pending owner release')
-  assert.deepEqual(resumed, [], 'the source must not be resumed while its release is pending')
-  release()
-  const result = await opening
-  assert.equal(result.outcome.kind, 'opened')
-  assert.deepEqual(resumed, ['session-source'])
-})
-
 test('Direct open cancels while waiting for a pending owner release', async () => {
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+  const { promise: entered, resolve: enter } = Promise.withResolvers<string>()
   const controller = new AbortController()
   const resumed: string[] = []
   const lifecycle = lifecycleWithSelectedDeps({
@@ -709,20 +604,26 @@ test('Direct open cancels while waiting for a pending owner release', async () =
   }, async () => ({ setup: () => {} }), {
     claim: () => undefined,
     park: () => {},
-    waitForRelease: async () => { await gate },
+    waitForRelease: async id => { enter(id); await gate },
   })
 
   const opening = lifecycle.open({ sessionId: 'session-source', signal: controller.signal })
-  controller.abort()
-  const result = await opening
-  assert.equal(result.outcome.kind, 'cancelled', 'an aborted open must not stay pending behind the release')
-  assert.deepEqual(resumed, [], 'an aborted open must never resume the source')
-  release()
+  try {
+    assert.equal(await entered, 'session-source')
+    assert.deepEqual(resumed, [])
+    controller.abort()
+    const result = await opening
+    assert.equal(result.outcome.kind, 'cancelled', 'an aborted open must not stay pending behind the release')
+    assert.deepEqual(resumed, [], 'an aborted open must never resume the source')
+  } finally {
+    release()
+    await opening
+  }
 })
 
 test('Direct open freezes the activation fallback before waiting for a release', async () => {
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+  const { promise: entered, resolve: enter } = Promise.withResolvers<string>()
   let defaultSelection = { provider: 'p1', model: 'm1' }
   const resumedOptions: unknown[] = []
   const lifecycle = lifecycleWithSelectedDeps({
@@ -742,14 +643,19 @@ test('Direct open freezes the activation fallback before waiting for a release',
   }, async () => ({ setup: () => {} }), {
     claim: () => undefined,
     park: () => {},
-    waitForRelease: async () => { await gate },
+    waitForRelease: async id => { enter(id); await gate },
   })
 
   const opening = lifecycle.open({ sessionId: 'session-source' })
   // A global `/model` default change WHILE this open waits must not leak into it:
   // the activation fallback is frozen at admission (v2 §0.8.3).
-  defaultSelection = { provider: 'p2', model: 'm2' }
-  release()
+  try {
+    assert.equal(await entered, 'session-source')
+    assert.deepEqual(resumedOptions, [], 'resume cannot start before release')
+    defaultSelection = { provider: 'p2', model: 'm2' }
+  } finally {
+    release()
+  }
   const result = await opening
   assert.equal(result.outcome.kind, 'opened')
   assert.deepEqual(resumedOptions[0], { provider: 'p1', model: 'm1' })
@@ -793,7 +699,7 @@ function selectedSource(title?: string) {
   })
 }
 
-test('selected fork title increment mirrors the official ASCII/full-width/BigInt/taken rule', () => {
+test('selected fork title increment mirrors the official ASCII/full-width/taken rule', () => {
   const cases: ReadonlyArray<readonly [string, readonly string[], string]> = [
     ['Topic', [], 'Topic (1)'],
     ['Topic (1)', [], 'Topic (2)'],
