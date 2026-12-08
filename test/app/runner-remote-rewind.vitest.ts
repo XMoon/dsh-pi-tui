@@ -19,11 +19,13 @@
  * DELIBERATELY ABSENT: none — this is the plan's mandatory Remote /rewind
  * positive (stale-picker counterfactuals live in the navigation suites).
  *
- * @module @xmoon76/dsh-pi-tui/runner-remote-rewind.test
+ * @module @xmoon76/dsh-pi-tui/runner-remote-rewind.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
@@ -66,7 +68,7 @@ async function mountPr4Host(life: TestLifecycle, presetId: string) {
 }
 
 test('Remote rewind refuses a goal-only turn and restores the full prompt of an older unloaded turn', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-rewind'
   const presetId = 'm3-4-pr4-preset'
   const host = await mountPr4Host(life, presetId)
@@ -276,7 +278,7 @@ test('stale rewind: select A\'s old turn → switch away mid-loadThrough → the
   // official loadThrough jump, the surface switches to B while it is in
   // flight, and the release must NOT fork anything — no child session on
   // the Host, no draft install, and the truthful "session changed" notice.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const sessionA = 'm3-4-pr4-rewind-stale-a'
   const sessionB = 'm3-4-pr4-rewind-stale-b'
   const presetId = 'm3-4-pr4-preset'
@@ -315,6 +317,7 @@ test('stale rewind: select A\'s old turn → switch away mid-loadThrough → the
   // production object, wrapped so the original still runs inside).
   let releaseLoad: (() => void) | undefined
   const loadGate = new Promise<void>(resolve => { releaseLoad = resolve })
+  life.defer(() => { releaseLoad?.() })
   const reader = aggregate.presentation.presentationReader as {
     loadThrough(sessionId: string, seq: number, signal?: AbortSignal): Promise<unknown>
   }
@@ -385,7 +388,7 @@ test('stale rewind: select A\'s old turn → switch away mid-loadThrough → the
   app.submitDraft()
   await waitFor('picker open', () => vt.getViewport().join('').includes('Rewind conversation'), 15_000)
   for (let i = 0; i < 4; i += 1) app.tui.handleTerminalInput('\x1b[B')
-  await new Promise(resolve => setTimeout(resolve, 100))
+  await vt.waitForRender()
   app.tui.handleTerminalInput('\r')
   await waitFor('the gated loadThrough started', () => gatedLoads === 1, 10_000)
 
@@ -406,7 +409,7 @@ test('stale rewind: select A\'s old turn → switch away mid-loadThrough → the
   releaseLoad?.()
   await waitFor('the truthful stale notice rendered', () =>
     vt.getViewport().join('').includes('the session changed while rewinding'), 15_000)
-  await new Promise(resolve => setTimeout(resolve, 300))
+  await vt.waitForRender()
   assert.deepEqual(host.ctx.sessions.list().map(session => String(session.id)).filter(id => !hostIdsBefore.has(id)), [],
     'the stale selection never forked a replacement session (zero children)')
   assert.equal(app.getDraft(), '', 'the stale selection never installed its editor text')
@@ -420,7 +423,7 @@ test('a rewind pre-admission LOAD failure follows the PICKER identity (Remote as
   // here) — belongs to the PICKER identity: superseded => suppressed, current =>
   // published. Both halves run against ONE mounted surface so the only
   // difference is the navigation.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-rewind-load'
   const targetId = 'm3-4-pr4-rewind-load-target'
   const presetId = 'm3-4-pr4-preset'
@@ -444,6 +447,16 @@ test('a rewind pre-admission LOAD failure follows the PICKER identity (Remote as
   }
   seed(mainId, 'load')
   seed(targetId, 'target')
+
+  // The real owned-task error diagnostic is the settlement witness for
+  // the stale failure, which deliberately has no visible notification.
+  const errorLog = join(host.workRoot, 'rewind-error.log')
+  const previousLog = process.env.DSH_PI_TUI_LOG
+  process.env.DSH_PI_TUI_LOG = errorLog
+  life.defer(() => {
+    if (previousLog === undefined) delete process.env.DSH_PI_TUI_LOG
+    else process.env.DSH_PI_TUI_LOG = previousLog
+  })
 
   const aggregate = await createRemoteApplicationRuntime({
     hostContext: host.ctx,
@@ -517,9 +530,14 @@ test('a rewind pre-admission LOAD failure follows the PICKER identity (Remote as
   await waitFor('the parked load read was entered (phase 1)', () => parked, 10_000)
   app.setDraft(`/resume ${targetId}`)
   app.submitDraft()
-  await new Promise(resolve => setTimeout(resolve, 400))
+  await waitFor('the replacement session has hydrated', () =>
+    vt.getViewport().join('').includes('target prompt 2')
+      || vt.getViewport().join('').includes('answer 2') && vt.getViewport().join('').includes('target prompt 1'), 20_000)
   releaseLoad?.()
-  await new Promise(resolve => setTimeout(resolve, 800))
+  await waitFor('the stale read failure reached the owned-task error handler', () =>
+    existsSync(errorLog) && readFileSync(errorLog, 'utf8').split('\n').some(line =>
+      line.includes('conversation rewind') && line.includes('rewind load failed (fixture)')), 10_000)
+  await vt.waitForRender()
   assert.equal(vt.getViewport().join('').includes('rewind load failed (fixture)'), false,
     'a superseded pre-admission load failure must not be published to the replacement surface')
 
