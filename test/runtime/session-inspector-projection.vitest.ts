@@ -8,11 +8,10 @@
  * their "missing is not zero / malformed is not a value" boundaries. They do
  * not exercise a backend adapter or a real Client/Host wire.
  *
- * @module @xmoon76/dsh-pi-tui/session-inspector-projection.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   detachSessionInspector,
   INSPECTOR_PROJECTION_KEYS,
@@ -48,7 +47,7 @@ function fixture(overrides: Readonly<Record<string, unknown>> = {}): Record<stri
     agentPreset: 'reviewer',
     title: 'Inspector fixture',
     workingDirectory: '/host/project',
-    goal: { goal: { objective: 'finish PR2', phase: 'active' } },
+    goal: { goal: { objective: 'finish selected work', phase: 'active' } },
     todos: [
       { content: 'one', status: 'pending' },
       { content: 'two', status: 'in_progress' },
@@ -59,7 +58,7 @@ function fixture(overrides: Readonly<Record<string, unknown>> = {}): Record<stri
   }
 }
 
-test('INSPECTOR-01 the full legal cut maps every fixed Inspector field with its exact derived semantics', () => {
+test('the full legal cut maps every fixed Inspector field with its exact derived semantics', () => {
   const data = detachSessionInspector(SESSION, 42, fixture())
   assert.deepEqual(data, {
     sessionId: SESSION,
@@ -86,7 +85,7 @@ test('INSPECTOR-01 the full legal cut maps every fixed Inspector field with its 
     title: 'Inspector fixture',
     titleKnown: true,
     effectiveCwd: '/host/project',
-    goal: { objective: 'finish PR2', phase: 'active' },
+    goal: { objective: 'finish selected work', phase: 'active' },
     todos: { pending: 2, inProgress: 1, completed: 1 },
   } satisfies SessionInspectorData)
   assert.deepEqual([...INSPECTOR_PROJECTION_KEYS], [
@@ -102,7 +101,7 @@ test('INSPECTOR-01 the full legal cut maps every fixed Inspector field with its 
   ], 'the ONE fixed Inspector key list is the official projection request set')
 })
 
-test('INSPECTOR-02 an authoritative zero is kept and a missing denominator omits only its derived value', () => {
+test('an authoritative zero is kept and a missing denominator omits only its derived value', () => {
   const data = detachSessionInspector(SESSION, -1, fixture({
     sessionStats: {
       turns: 0,
@@ -136,7 +135,7 @@ test('INSPECTOR-02 an authoritative zero is kept and a missing denominator omits
     'a non-positive window is not a capacity; the legal zero numerator still crosses')
 })
 
-test('INSPECTOR-03 a missing/malformed unit omits its own group without losing the other legal groups', () => {
+test('a missing/malformed unit omits its own group without losing the other legal groups', () => {
   const missing = detachSessionInspector(SESSION, 0, {
     tokenUsage: fullUsage,
     contextPressure: { projectedTokens: 10, contextWindow: 100 },
@@ -153,11 +152,13 @@ test('INSPECTOR-03 a missing/malformed unit omits its own group without losing t
   assert.deepEqual(missing.context, { usedTokens: 10, windowTokens: 100, percent: 10, approximate: true })
   assert.equal(missing.sessionId, SESSION)
 
-  const malformedStats = detachSessionInspector(SESSION, 0, fixture({
-    sessionStats: { ...fullStats, turns: 2.5, toolMs: -1 },
-  }))
-  assert.equal(malformedStats.stats, undefined, 'a non-integer count or negative wall time invalidates the unit')
-  assert.ok(malformedStats.usage !== undefined, 'the usage group still crosses')
+  for (const invalid of [{ turns: 2.5 }, { toolMs: -1 }]) {
+    const malformedStats = detachSessionInspector(SESSION, 0, fixture({
+      sessionStats: { ...fullStats, ...invalid },
+    }))
+    assert.equal(malformedStats.stats, undefined, 'each invalid count or duration invalidates the unit')
+    assert.ok(malformedStats.usage !== undefined, 'the usage group still crosses')
+  }
 
   const malformedUsage = detachSessionInspector(SESSION, 0, fixture({
     tokenUsage: { ...fullUsage, outputTokens: '40' },
@@ -176,7 +177,7 @@ test('INSPECTOR-03 a missing/malformed unit omits its own group without losing t
   assert.equal(overflowing.usage, undefined, 'a non-finite total is omitted, never emitted as Infinity')
 })
 
-test('INSPECTOR-04 the context numerator never falls back from a present-but-illegal preferred field', () => {
+test('the context numerator never falls back from a present-but-illegal preferred field', () => {
   const badPreferred = detachSessionInspector(SESSION, 0, {
     contextPressure: { projectedTokens: -1, pressureTokens: 50, contextWindow: 100 },
   })
@@ -199,7 +200,7 @@ test('INSPECTOR-04 the context numerator never falls back from a present-but-ill
   assert.equal(noContext.context, undefined, 'no legal numerator or window means no context group')
 })
 
-test('INSPECTOR-05 the existing detached status fields keep null/absent/unknown distinct', () => {
+test('the existing detached status fields keep null/absent/unknown distinct', () => {
   const explicitEmpty = detachSessionInspector(SESSION, 0, fixture({
     goal: null,
     todos: null,

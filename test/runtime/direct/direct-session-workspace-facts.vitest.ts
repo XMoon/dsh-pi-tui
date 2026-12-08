@@ -1,18 +1,11 @@
 /**
- * L2 contract tests for the M5-U-A Direct read-authority adapter.
- *
- * The tests prove the Direct parity that U-A claims: `running` from the exact
- * live Agent status (and NEVER from the old `live` attachment bit), no
- * fabricated cross-Session pending fact, and the official `workspaceRegistry`
- * baseline plus `domain/changed` re-read (no second Workspace table). They use
- * a structural Host fake: this is Adapter semantics (L2), not a real Host
- * composition.
- *
- * @module @xmoon76/dsh-pi-tui/direct-session-workspace-facts.test
+ * Direct Workspace facts against the Host registry and live Agent faces,
+ * including exact Inspector reads and lifecycle invalidation.
+ * Structural authority doubles; no installed Host/Client wire is claimed.
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   DirectSessionWorkspaceFacts,
   createDirectSessionBrowserStatus,
@@ -227,33 +220,23 @@ test('Direct child running uses the exact registered child Agent and official ca
   }
 })
 
-test('UA-08 Direct running comes from the exact live Agent status, never from the old live bit', async () => {
+test('Direct explicit activity preserves main-row order, exact running and unknown pending', async () => {
   const h = directHarness({
     agents: {
       running: { status: 'running' },
       idle: { status: 'idle' },
+      child: { status: 'running' },
     },
   })
   const facts = await h.facts.readActivity([
     row('running', { live: false }),
+    row('child', { origin: 'subagent' }),
     row('idle', { live: true }),
     row('unmounted', { live: true }),
   ])
+  assert.deepEqual(facts.map(fact => fact.sessionId), ['running', 'idle', 'unmounted'])
   assert.deepEqual(facts.map(fact => fact.running), [true, false, undefined],
-    'a missing live Agent is unknown, and the stale `live` bit never supplies running')
-})
-
-test('UA-08 an unrecognized Agent status is unknown, never idle', () => {
-  assert.equal(directRunningOf('running'), true)
-  assert.equal(directRunningOf('idle'), false)
-  assert.equal(directRunningOf('stopping'), undefined)
-  assert.equal(directRunningOf(undefined), undefined)
-})
-
-test('UA-08 Direct never fabricates a cross-Session pending fact', async () => {
-  const h = directHarness({ agents: { x: { status: 'running' } } })
-  const facts = await h.facts.readActivity([row('x'), row('child', { origin: 'subagent' })])
-  assert.deepEqual(facts.map(fact => fact.sessionId), ['x'], 'a subagent child never enters the facts')
+    'a missing live Agent is unknown, and the stale live bit never supplies running')
   for (const fact of facts) {
     assert.equal(fact.pendingKinds, undefined)
     assert.equal(fact.continuedQuestionCallIds, undefined)
@@ -262,7 +245,7 @@ test('UA-08 Direct never fabricates a cross-Session pending fact', async () => {
   }
 })
 
-test('UA-07 the Direct Workspace baseline is the official registry list', async () => {
+test('the Direct Workspace baseline is the official registry list', async () => {
   const h = directHarness({
     workspaces: [
       { id: 'ws-a', path: '/host/a', title: 'A', sessionIds: ['s1'] },
@@ -290,7 +273,7 @@ test('UA-07 the Direct Workspace baseline is the official registry list', async 
   assert.equal(h.offCount(), 1, 'the domain subscription is released exactly once')
 })
 
-test('UA-07 a committed registry write folds its payload, never the stale getters', async () => {
+test('a committed registry write folds its payload, never the stale getters', async () => {
   const h = directHarness({
     workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }],
     archivedSessionIds: ['s-old'],
@@ -373,12 +356,12 @@ test('a singleton order with no official entity stays failing closed', async () 
   assert.equal(handle.isCurrent(), false, 'an unresolvable order ends the generation as unknown')
 })
 
-test('UA-09 an unavailable Host Workspace registry fails instead of publishing an empty set', () => {
+test('an unavailable Host Workspace registry fails instead of publishing an empty set', () => {
   const h = directHarness({ registry: false })
   assert.throws(() => h.facts.followWorkspaces(), /Workspace registry is unavailable/u)
 })
 
-test('UA-10 an already-aborted signal never opens a Direct Workspace generation', () => {
+test('an already-aborted signal never opens a Direct Workspace generation', () => {
   const h = directHarness({ workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }] })
   const controller = new AbortController()
   controller.abort()
@@ -387,7 +370,7 @@ test('UA-10 an already-aborted signal never opens a Direct Workspace generation'
   assert.equal(h.offCount(), 0, 'no domain subscription is installed for an aborted open')
 })
 
-test('UA-09 dispose drops queued Workspace frames with the subscription', async () => {
+test('dispose drops queued Workspace frames with the subscription', async () => {
   const h = directHarness({ workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }] })
   const handle = h.facts.followWorkspaces()
   const iterator = handle[Symbol.asyncIterator]()
@@ -399,7 +382,7 @@ test('UA-09 dispose drops queued Workspace frames with the subscription', async 
   assert.equal(h.offCount(), 1)
 })
 
-test('UA-10 the caller abort ends the Direct Workspace generation and releases the subscription', async () => {
+test('the caller abort ends the Direct Workspace generation and releases the subscription', async () => {
   const h = directHarness({ workspaces: [{ id: 'ws-a', path: '/host/a', title: 'A', sessionIds: [] }] })
   const controller = new AbortController()
   const handle = h.facts.followWorkspaces(controller.signal)
@@ -413,7 +396,7 @@ test('UA-10 the caller abort ends the Direct Workspace generation and releases t
 
 // ── L2: the per-open incremental Direct observation ─────────────────────────
 
-test('UA-11 Direct publishes the exact live Agent running state for every main row, synchronously', () => {
+test('Direct publishes the exact live Agent running state for every main row, synchronously', () => {
   const h = directHarness({
     agents: { running: { status: 'running' }, idle: { status: 'idle' }, broken: { status: 'compacting' } },
   })
@@ -438,7 +421,7 @@ test('UA-11 Direct publishes the exact live Agent running state for every main r
   controller.abort()
 })
 
-test('UA-11 an official Agent lifecycle event invalidates ONLY the exact changed row', () => {
+test('an official Agent lifecycle event invalidates ONLY the exact changed row', () => {
   const h = directHarness({ agents: { a: { status: 'idle' }, b: { status: 'idle' } } })
   const controller = new AbortController()
   const observation = h.facts.observeActivity(controller.signal)
@@ -460,7 +443,7 @@ test('UA-11 an official Agent lifecycle event invalidates ONLY the exact changed
   controller.abort()
 })
 
-test('UA-11 a disposed Direct observation removes its official listeners exactly once', () => {
+test('a disposed Direct observation removes its official listeners exactly once', () => {
   const h = directHarness({ agents: { a: { status: 'idle' } } })
   const controller = new AbortController()
   const observation = h.facts.observeActivity(controller.signal)
@@ -606,7 +589,7 @@ const legalStats = {
   decodeTokens: 120,
 }
 
-test('INSP-D1 an attached Session reads ONE exact official projection cut and calls no persistence/query read', async () => {
+test('an attached Session reads ONE exact official projection cut and calls no persistence/query read', async () => {
   const h = inspectorHarness({
     attached: true,
     snapshot: {
@@ -632,7 +615,7 @@ test('INSP-D1 an attached Session reads ONE exact official projection cut and ca
   assert.equal(h.disposedObservations(), 0)
 })
 
-test('INSP-D2 a cold Session stats first, observes exactly once and disposes the lease exactly once', async () => {
+test('a cold Session stats first, observes exactly once and disposes the lease exactly once', async () => {
   const h = inspectorHarness({
     stat: { formatStatus: 'current' },
     observation: {
@@ -661,7 +644,7 @@ test('INSP-D2 a cold Session stats first, observes exactly once and disposes the
   assert.equal(h.disposedObservations(), 1, 'the caller-owned observation lease is released exactly once')
 })
 
-test('INSP-D3 migration-required and not-found refuse WITHOUT opening a cold observation', async () => {
+test('migration-required and not-found refuse WITHOUT opening a cold observation', async () => {
   const migration = inspectorHarness({
     stat: { formatStatus: 'migration-required' },
     observation: { header: { id: INSPECTOR_SESSION } },
@@ -678,7 +661,7 @@ test('INSP-D3 migration-required and not-found refuse WITHOUT opening a cold obs
   assert.equal(absent.calls.observe, 0, 'a not-found cold Session opens no observation')
 })
 
-test('INSP-D4 a missing capability is a truthful unavailable, never a fallback read', async () => {
+test('a missing capability is a truthful unavailable, never a fallback read', async () => {
   const noProjections = inspectorHarness({ attached: true, withProjections: false })
   assert.equal((await noProjections.source(() => {}).read(new AbortController().signal)).kind, 'unavailable')
   assert.equal(noProjections.calls.snapshot, 0)
@@ -692,7 +675,7 @@ test('INSP-D4 a missing capability is a truthful unavailable, never a fallback r
   assert.equal(noQuery.calls.observe, 0)
 })
 
-test('INSP-D5 a cold result whose Session attached meanwhile is superseded and its lease disposed', async () => {
+test('a cold result whose Session attached meanwhile is superseded and its lease disposed', async () => {
   const gate = deferred()
   const h = inspectorHarness({
     stat: { formatStatus: 'current' },
@@ -707,7 +690,7 @@ test('INSP-D5 a cold result whose Session attached meanwhile is superseded and i
   assert.equal(h.disposedObservations(), 1, 'the superseded cold lease is still released')
 })
 
-test('INSP-D6 a caller abort during the cold observation disposes the lease and rejects as cancellation', async () => {
+test('a caller abort during the cold observation disposes the lease and rejects as cancellation', async () => {
   const gate = deferred()
   const h = inspectorHarness({
     stat: { formatStatus: 'current' },
@@ -723,7 +706,7 @@ test('INSP-D6 a caller abort during the cold observation disposes the lease and 
   assert.equal(h.disposedObservations(), 1, 'the aborted cold lease is released exactly once')
 })
 
-test('INSP-D7 a broken persistence/observation read propagates and never fabricates data', async () => {
+test('a broken persistence/observation read propagates and never fabricates data', async () => {
   const statFailure = inspectorHarness({ stat: new Error('stat exploded') })
   await assert.rejects(statFailure.source(() => {}).read(new AbortController().signal), /stat exploded/u)
   assert.equal(statFailure.calls.observe, 0, 'a failed stat never reaches observeSession')
@@ -736,7 +719,7 @@ test('INSP-D7 a broken persistence/observation read propagates and never fabrica
   assert.equal(observationFailure.disposedObservations(), 0, 'a failed observation has no lease to release')
 })
 
-test('INSP-D8 only the selected Session relevant keys invalidate; identity/lifecycle dispose releases every watch', () => {
+test('only the selected Session relevant keys invalidate; identity/lifecycle dispose releases every watch', () => {
   const reasons: Array<'changed' | 'source-replaced'> = []
   const h = inspectorHarness({ attached: true, withPersistence: false, withQuery: false })
   const source = h.source(reason => { reasons.push(reason) })
@@ -760,7 +743,7 @@ test('INSP-D8 only the selected Session relevant keys invalidate; identity/lifec
   assert.equal(reasons.length, 3, 'a disposed source never publishes a later callback')
 })
 
-test('INSP-D9 a malformed attached cut is unavailable, never a partial ready DTO', async () => {
+test('a malformed attached cut is unavailable, never a partial ready DTO', async () => {
   const badCut = inspectorHarness({
     attached: true,
     snapshot: { asOfSeq: 1.5, values: { sessionStats: legalStats } },

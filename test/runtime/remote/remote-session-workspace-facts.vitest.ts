@@ -1,18 +1,11 @@
 /**
- * L1/L3 contract tests for the M5-U-A Remote read-authority adapter.
- *
- * The tests prove the FIXED U-A classification (never a union/guess), the
- * per-row Unknown/Denied retention, the caller-owned roster, the generation
- * fence, the bounded passive-read concurrency and the per-open Workspace
- * stream's baseline/increment/dispose semantics. They use a structural fake of
- * the official Client faces: this is Adapter semantics (L3), not a real
- * Client/Host wire (L5) and not a real OS qualification.
- *
- * @module @xmoon76/dsh-pi-tui/remote-session-workspace-facts.test
+ * Remote Workspace facts against controlled official Client faces, including
+ * classification, explicit and incremental reads, Workspace follow and Inspector.
+ * Structural authority doubles; no installed Host/Client wire is claimed.
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import {
   ACTIVITY_READ_CAPACITY,
   WORKSPACE_RESUME_TIMEOUT_MS,
@@ -46,13 +39,13 @@ import {
 
 const KNOWN_IDLE = { kind: 'known' as const, running: false, pendingKinds: [] as readonly SessionPendingKind[] }
 
-test('UA-02 an approval pending input classifies as approval', () => {
+test('an approval pending input classifies as approval', () => {
   const facts = deriveAttention({ kind: 'known', running: true, pendingKinds: ['approval'] }, { kind: 'unknown' })
   assert.equal(facts.attention, 'approval')
   assert.equal(facts.attentionSourceState, 'known')
 })
 
-test('UA-06 plan-review comes ONLY from the official AskUserQuestionItem intent', () => {
+test('plan-review comes ONLY from the official AskUserQuestionItem intent', () => {
   const review = readQuestionProjection({
     kind: 'sequenced',
     values: {
@@ -122,20 +115,20 @@ test('UA-06 plan-review comes ONLY from the official AskUserQuestionItem intent'
   assert.equal(deriveAttention({ kind: 'known', running: true, pendingKinds: ['question'] }, textOnly).attention, 'question')
 })
 
-test('UA-02 an unknown pending kind is never guessed as question or approval', () => {
+test('an unknown pending kind is never guessed as question or approval', () => {
   const facts = deriveAttention({ kind: 'known', running: true, pendingKinds: ['other'] }, { kind: 'unknown' })
   assert.equal(facts.attention, 'unknown')
   assert.equal(facts.attentionSourceState, 'unknown')
 })
 
-test('UA-02 a pending question without a readable projection stays a question', () => {
+test('a pending question without a readable projection stays a question', () => {
   const facts = deriveAttention({ kind: 'known', running: true, pendingKinds: ['question'] }, { kind: 'unknown' })
   assert.equal(facts.attention, 'question')
   assert.equal(facts.attentionSourceState, 'known')
   assert.equal(facts.continuedQuestionCallIds, undefined)
 })
 
-test('UA-05 none requires BOTH official sources to be readable and empty', () => {
+test('none requires BOTH official sources to be readable and empty', () => {
   const empty = readQuestionProjection({
     kind: 'sequenced',
     values: { userQuestions: { active: [], settled: [] }, inbox: { 'next-step': [], 'next-turn': [] } },
@@ -154,7 +147,7 @@ test('UA-05 none requires BOTH official sources to be readable and empty', () =>
   assert.equal(deriveAttention(KNOWN_IDLE, noInbox).continuedQuestionCallIds, undefined)
 })
 
-test('UA-05 a continued call is a late-answer candidate unless its reply is already queued', () => {
+test('a continued call is a late-answer candidate unless its reply is already queued', () => {
   const continued = readQuestionProjection({
     kind: 'sequenced',
     values: {
@@ -185,7 +178,7 @@ test('UA-05 a continued call is a late-answer candidate unless its reply is alre
     'mixed continued intents are not guessed as plan-review')
 })
 
-test('UA-02/UA-05 an open timed call with no Gateway pending input fails closed to unknown', () => {
+test('an open timed call with no Gateway pending input fails closed to unknown', () => {
   const open = readQuestionProjection({
     kind: 'sequenced',
     values: {
@@ -196,7 +189,7 @@ test('UA-02/UA-05 an open timed call with no Gateway pending input fails closed 
   assert.equal(deriveAttention(KNOWN_IDLE, open).attention, 'unknown')
 })
 
-test('UA-02 a malformed state/projection shape is unknown, never an empty fact', () => {
+test('a malformed state/projection shape is unknown, never an empty fact', () => {
   assert.equal(readPending(undefined).kind, 'unknown')
   assert.equal(readPending({ running: 'yes', pendingInput: [] }).kind, 'unknown')
   assert.equal(readPending({ running: true, pendingInput: ['approval-like'] }).kind, 'unknown')
@@ -399,9 +392,9 @@ function harness(options: {
 const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummary =>
   ({ id, updatedAt: 1, live: false, ...overrides })
 
-test('UA-01 readActivity keeps the caller roster/order and never enumerates another corpus', async () => {
+test('readActivity keeps the caller roster/order and never enumerates another corpus', async () => {
   const h = harness({
-    listed: [row('x'), row('y'), row('child', { origin: 'subagent' })],
+    listed: [row('y'), row('not-requested'), row('x'), row('child', { origin: 'subagent' })],
     listedRunning: { x: true, y: false },
     states: {
       x: { result: { running: true, pendingInput: ['question'] } },
@@ -414,7 +407,7 @@ test('UA-01 readActivity keeps the caller roster/order and never enumerates anot
   })
   // The roster rows carry the OPPOSITE `live` bits: `running` must come from the
   // official list row, never the old attachment bit.
-  const facts = await h.facts.readActivity([row('x', { live: false }), row('y', { live: true }), row('child', { origin: 'subagent' })])
+  const facts = await h.facts.readActivity([row('x', { live: false }), row('child', { origin: 'subagent' }), row('y', { live: true })])
   assert.deepEqual(facts.map(fact => fact.sessionId), ['x', 'y'], 'subagent rows never enter the facts and no id is added')
   assert.equal(facts[0].running, true, 'the official list-row running is true despite live:false')
   assert.equal(facts[1].running, false, 'the official list-row running is false despite live:true')
@@ -424,9 +417,10 @@ test('UA-01 readActivity keeps the caller roster/order and never enumerates anot
   assert.deepEqual(h.otherCalls, [], 'readActivity never refreshes, retains or binds a Session')
   // The caller roster is the only corpus: a listed-but-unpassed row is not read.
   assert.deepEqual(h.stateCalls.sort(), ['x', 'y'])
+  assert.deepEqual(h.projectionCalls.sort(), ['x', 'y'])
 })
 
-test('UA-01 a row read failure keeps an in-row Unknown/Denied and does not clear the other rows', async () => {
+test('a row read failure keeps an in-row Unknown/Denied and does not clear the other rows', async () => {
   const h = harness({
     listed: [row('denied'), row('unavailable'), row('broken')],
     listedRunning: { denied: true, unavailable: true, broken: false },
@@ -449,7 +443,7 @@ test('UA-01 a row read failure keeps an in-row Unknown/Denied and does not clear
   assert.deepEqual(facts.map(fact => fact.running), [true, true, false])
 })
 
-test('UA-01 the official list row owns normal running; the passive state only answers without a list row', async () => {
+test('the official list row owns normal running; the passive state only answers without a list row', async () => {
   const h = harness({
     listed: [row('list-running'), row('agree-idle'), row('state-only')],
     listedRunning: { 'list-running': true, 'agree-idle': false, 'state-only': false },
@@ -461,21 +455,25 @@ test('UA-01 the official list row owns normal running; the passive state only an
       'agree-idle': { result: { running: false, pendingInput: [] } },
       'no-list-row': { result: { running: true, pendingInput: [] } },
       'state-only': { failure: { code: 'gateway/internal' } },
+      'unproved': { failure: { code: 'gateway/internal' } },
     },
     projections: {},
   })
-  const facts = await h.facts.readActivity([row('list-running'), row('agree-idle'), row('state-only'), row('no-list-row')])
+  const facts = await h.facts.readActivity([row('list-running'), row('agree-idle'), row('state-only'), row('no-list-row'), row('unproved', { live: true })])
   assert.equal(facts[0].running, true, 'the list row is the normal running authority')
   assert.equal(facts[1].running, false)
+  assert.equal(facts[1].attention, 'unknown', 'idle state with no readable projection does not prove empty pending')
+  assert.equal(facts[1].attentionSourceState, 'unknown')
   // A listed row whose list entry exists keeps the list answer even when the
   // passive state failed: the two sources are never compared.
   assert.equal(facts[2].running, false, 'a failed passive state never overrides the list row')
   // An id with NO list row answers from the passive state (the pending list
   // phase case); the roster alone is not a running authority.
   assert.equal(facts[3].running, true, 'without a list row the passive state answers')
+  assert.equal(facts[4].running, undefined, 'without either authority even a live hint is unknown')
 })
 
-test('UA-01 a pending list phase is not an idle claim: running comes from the passive state', async () => {
+test('a pending list phase is not an idle claim: running comes from the passive state', async () => {
   const h = harness({
     listed: [row('x'), row('broken')],
     listPhase: 'pending',
@@ -492,12 +490,12 @@ test('UA-01 a pending list phase is not an idle claim: running comes from the pa
   assert.equal(facts[1].attentionSourceState, 'unknown')
 })
 
-test('UA-10 no current generation rejects the sample instead of reporting zero facts', async () => {
+test('no current generation rejects the sample instead of reporting zero facts', async () => {
   const h = harness({ noGeneration: true })
   await assert.rejects(() => h.facts.readActivity([row('x')]), SupersededReadError)
 })
 
-test('UA-10 a generation replacement during the read discards the WHOLE sample', async () => {
+test('a generation replacement during the read discards the WHOLE sample', async () => {
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   const h = harness({
@@ -510,7 +508,7 @@ test('UA-10 a generation replacement during the read discards the WHOLE sample',
   await assert.rejects(() => pending, SupersededReadError)
 })
 
-test('UA-10 an abort rejects the sample instead of publishing it', async () => {
+test('an abort rejects the sample instead of publishing it', async () => {
   const controller = new AbortController()
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
@@ -524,7 +522,7 @@ test('UA-10 an abort rejects the sample instead of publishing it', async () => {
   await assert.rejects(() => pending, (error: unknown) => (error as Error).name === 'AbortError')
 })
 
-test('UA-09 the passive read batch is bounded by the fixed concurrency', async () => {
+test('the passive read batch is bounded by the fixed concurrency', async () => {
   const ids = Array.from({ length: SESSION_FACTS_READ_CONCURRENCY * 2 }, (_, index) => `s${index}`)
   let inFlight = 0
   let peak = 0
@@ -540,12 +538,16 @@ test('UA-09 the passive read batch is bounded by the fixed concurrency', async (
     },
   })
   const pending = h.facts.readActivity(ids.map(id => row(id)))
-  while (peak < SESSION_FACTS_READ_CONCURRENCY) await new Promise<void>(resolve => setTimeout(resolve, 1))
-  assert.equal(peak, SESSION_FACTS_READ_CONCURRENCY)
-  release()
+  try {
+    await waitForActivity(() => peak >= SESSION_FACTS_READ_CONCURRENCY, 'the passive read batch reaches its capacity')
+    assert.equal(peak, SESSION_FACTS_READ_CONCURRENCY)
+  } finally {
+    release()
+    await pending
+  }
   const facts = await pending
-  assert.equal(facts.length, ids.length, 'the concurrency bound never truncates the roster')
-  assert.deepEqual(facts.map(fact => fact.sessionId), ids)
+  assert.equal(peak, SESSION_FACTS_READ_CONCURRENCY, 'later work never exceeds the same capacity')
+  assert.deepEqual(facts.map(fact => fact.sessionId), ids, 'the concurrency bound never truncates or reorders the roster')
 })
 
 // ── L3: the per-open Workspace stream ────────────────────────────────────────
@@ -611,11 +613,11 @@ const withCompleteSets = (frame: Record<string, unknown>): Record<string, unknow
   }
 }
 
-test('UA-07 the Workspace stream forwards baseline + every official increment including the archive/pin sets', async () => {
+test('the Workspace stream forwards baseline + every official increment including the archive/pin sets', async () => {
   const workspace = workspaceNamespace([
-    { type: 'baseline', value: { items: [workspaceView('a', ['s1'])] } },
+    { type: 'baseline', value: { items: [workspaceView('a', ['s1']), workspaceView('spare')] } },
     { type: 'upsert', workspace: workspaceView('b') },
-    { type: 'order', workspaceIds: ['b', 'a'] },
+    { type: 'order', workspaceIds: ['b', 'a', 'spare'] },
     { type: 'archived', archivedSessionIds: ['s9'] },
     { type: 'pinned', pinnedSessionIds: ['s1'] },
     { type: 'remove', workspaceId: 'a' },
@@ -626,9 +628,9 @@ test('UA-07 the Workspace stream forwards baseline + every official increment in
   const got: unknown[] = []
   for await (const frame of handle) got.push(frame)
   assert.deepEqual(got, [
-    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'] }] },
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'] }, { workspaceId: 'spare', path: '/host/spare', title: 'Workspace spare', sessionIds: [] }] },
     { type: 'upsert', workspace: { workspaceId: 'b', path: '/host/b', title: 'Workspace b', sessionIds: [] } },
-    { type: 'order', workspaceIds: ['b', 'a'] },
+    { type: 'order', workspaceIds: ['b', 'a', 'spare'] },
     { type: 'archived', archivedSessionIds: ['s9'] },
     { type: 'pinned', pinnedSessionIds: ['s1'] },
     { type: 'remove', workspaceId: 'a' },
@@ -641,7 +643,7 @@ test('UA-07 the Workspace stream forwards baseline + every official increment in
   assert.equal(workspace.disposed(), 1)
 })
 
-test('UA-07 a raw baseline without complete archive/pin sets is rejected, never an empty ready state', async () => {
+test('a raw baseline without complete archive/pin sets is rejected, never an empty ready state', async () => {
   const workspace = workspaceNamespace([
     { type: 'baseline', value: { items: [workspaceView('a', ['s1'])] } },
   ], false)
@@ -652,7 +654,7 @@ test('UA-07 a raw baseline without complete archive/pin sets is rejected, never 
   assert.equal(workspace.disposed(), 1, 'the raw incomplete baseline disposes the stream')
 })
 
-test('UA-07 a stream without a baseline is an unknown Workspace state, never an empty one', async () => {
+test('a stream without a baseline is an unknown Workspace state, never an empty one', async () => {
   const workspace = workspaceNamespace([{ type: 'upsert', workspace: workspaceView('a') }])
   const h = harness({ workspace: workspace.namespace })
   const handle = h.facts.followWorkspaces()
@@ -661,7 +663,7 @@ test('UA-07 a stream without a baseline is an unknown Workspace state, never an 
   assert.equal(workspace.disposed(), 1)
 })
 
-test('UA-07 a stream that ends before its baseline publishes nothing', async () => {
+test('a stream that ends before its baseline publishes nothing', async () => {
   const workspace = workspaceNamespace([])
   const h = harness({ workspace: workspace.namespace })
   const handle = h.facts.followWorkspaces()
@@ -669,7 +671,7 @@ test('UA-07 a stream that ends before its baseline publishes nothing', async () 
     /ended before its baseline/u)
 })
 
-test('UA-10 a generation replacement ends the open Workspace stream', async () => {
+test('a generation replacement ends the open Workspace stream', async () => {
   const workspace = workspaceNamespace([
     { type: 'baseline', value: { items: [] } },
     { type: 'upsert', workspace: workspaceView('late') },
@@ -684,7 +686,7 @@ test('UA-10 a generation replacement ends the open Workspace stream', async () =
   assert.equal(workspace.disposed(), 1)
 })
 
-test('UA-10 the open Workspace handle becomes non-current after a generation replacement', () => {
+test('the open Workspace handle becomes non-current after a generation replacement', () => {
   const workspace = workspaceNamespace([{ type: 'baseline', value: { items: [] } }])
   const h = harness({ workspace: workspace.namespace })
   const handle = h.facts.followWorkspaces()
@@ -695,7 +697,7 @@ test('UA-10 the open Workspace handle becomes non-current after a generation rep
   handle.dispose()
 })
 
-test('UA-10 a disposed Workspace handle is never current', () => {
+test('a disposed Workspace handle is never current', () => {
   const workspace = workspaceNamespace([{ type: 'baseline', value: { items: [] } }])
   const h = harness({ workspace: workspace.namespace })
   const handle = h.facts.followWorkspaces()
@@ -703,7 +705,7 @@ test('UA-10 a disposed Workspace handle is never current', () => {
   assert.equal(handle.isCurrent(), false)
 })
 
-test('UA-10 an already-aborted signal never opens a Workspace stream', () => {
+test('an already-aborted signal never opens a Workspace stream', () => {
   const controller = new AbortController()
   controller.abort()
   const workspace = workspaceNamespace([{ type: 'baseline', value: { items: [] } }])
@@ -713,7 +715,7 @@ test('UA-10 an already-aborted signal never opens a Workspace stream', () => {
   assert.equal(workspace.follows(), 0, 'no official stream is opened for an aborted generation')
 })
 
-test('UA-09 a Workspace stream cannot be opened without a current generation', () => {
+test('a Workspace stream cannot be opened without a current generation', () => {
   const h = harness({ noGeneration: true })
   assert.throws(() => h.facts.followWorkspaces(), SupersededReadError)
 })
@@ -862,7 +864,8 @@ function faceBinding(questions: unknown, inbox: unknown) {
 }
 
 test('cold ordinary rows dispatch no Activity unary or retain while one real binding remains a positive control', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+  vi.useFakeTimers({ toFake: ['setTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
   const cold = Array.from({ length: 500 }, (_, index) => activityRow(`cold-${index}`))
   const faces = faceBinding(continuedQuestions.values.userQuestions, continuedQuestions.values.inbox)
   const h = harness({
@@ -876,9 +879,9 @@ test('cold ordinary rows dispatch no Activity unary or retain while one real bin
     assert.deepEqual(h.projectionCalls, ['bound'])
     assert.deepEqual(h.stateCalls, [])
     assert.equal(h.otherCalls.filter(call => call === 'binding').length, 501, 'binding lookup borrows every authorized row without retaining it')
-    t.mock.timers.tick(60_000)
+    vi.advanceTimersByTime(60_000)
     await new Promise<void>(resolve => setImmediate(resolve))
-    t.mock.timers.tick(60_000)
+    vi.advanceTimersByTime(60_000)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.deepEqual(h.projectionCalls, ['bound'], 'no periodic cold discovery exists')
     assert.deepEqual(h.stateCalls, [], 'no periodic cold state scan exists')
@@ -1291,7 +1294,7 @@ function scriptedWorkspaceStream(
   }
 }
 
-test('UA-12 a recovering follow invalidates membership on a carrier failure and restores a fresh baseline in the SAME handle', async () => {
+test('a recovering follow invalidates membership on a carrier failure and restores a fresh baseline in the SAME handle', async () => {
   const stream = scriptedWorkspaceStream(() => [
     { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')], archivedSessionIds: [], pinnedSessionIds: [] } } },
     { generation: 2, frame: { type: 'baseline', value: { items: [workspaceView('new')], archivedSessionIds: [], pinnedSessionIds: [] } } },
@@ -1327,7 +1330,7 @@ test('UA-12 a recovering follow invalidates membership on a carrier failure and 
   assert.deepEqual(stream.accepted, [1, 2], 'each physical generation accepts exactly ONE opening baseline')
 })
 
-test('UA-12 the recovering ended() classification uses the SAME carrier-error constructor for an accepted generation', async () => {
+test('the recovering ended() classification uses the SAME carrier-error constructor for an accepted generation', async () => {
   const stream = scriptedWorkspaceStream(() => [])
   const h = harness({ workspaceStream: stream.source })
   const handle = h.facts.followWorkspaces(undefined, 'recovering')
@@ -1345,7 +1348,7 @@ test('UA-12 the recovering ended() classification uses the SAME carrier-error co
   await pending
 })
 
-test('UA-12 a terminal recovering failure ends the handle truthfully and never retries the same generation', async () => {
+test('a terminal recovering failure ends the handle truthfully and never retries the same generation', async () => {
   let streams = 0
   const h = harness({
     workspaceStream: {
@@ -1371,7 +1374,7 @@ test('UA-12 a terminal recovering failure ends the handle truthfully and never r
   assert.equal(streams, 1, 'no same-generation retry and no duplicate logical stream')
 })
 
-test('UA-12 the one-shot follow never consumes the reconnecting stream source', async () => {
+test('the one-shot follow never consumes the reconnecting stream source', async () => {
   let streams = 0
   const workspace = workspaceNamespace([{ type: 'baseline', value: { items: [workspaceView('only')] } }])
   const h = harness({
@@ -1427,7 +1430,7 @@ const inspectorSequenced = (values: Readonly<Record<string, unknown>>, asOfSeq =
   result: { kind: 'sequenced', asOfSeq, values },
 })
 
-test('INS-R1 ONE exact unary targets the selected Session and maps the sequenced envelope', async () => {
+test('ONE exact unary targets the selected Session and maps the sequenced envelope', async () => {
   const h = harness({
     listed: [row(INSPECTOR_SESSION)],
     projections: {
@@ -1453,7 +1456,7 @@ test('INS-R1 ONE exact unary targets the selected Session and maps the sequenced
   source.dispose()
 })
 
-test('INS-R2 migration/cache/absent/denied/unavailable/error envelopes never become statistics', async () => {
+test('migration/cache/absent/denied/unavailable/error envelopes never become statistics', async () => {
   const migration = harness({
     listed: [row(INSPECTOR_SESSION)],
     projections: {
@@ -1522,7 +1525,7 @@ test('INS-R2 migration/cache/absent/denied/unavailable/error envelopes never bec
   assert.deepEqual(subagentTarget.projectionCalls, [], 'a subagent child is never an Inspector target')
 })
 
-test('INS-R3 generation/binding/removal changes during the unary supersede the result', async () => {
+test('generation/binding/removal changes during the unary supersede the result', async () => {
   const cases: Array<{
     readonly label: string
     readonly mutate: (h: Harness) => void
@@ -1549,7 +1552,7 @@ test('INS-R3 generation/binding/removal changes during the unary supersede the r
   }
 })
 
-test('INS-R4 only the selected relevant witness change/identity replacement notifies', () => {
+test('only the selected relevant witness change/identity replacement notifies', () => {
   const reasons: Array<'changed' | 'source-replaced'> = []
   const h = harness({
     listed: [row(INSPECTOR_SESSION), row(INSPECTOR_OTHER)],
@@ -1598,7 +1601,7 @@ test('INS-R4 only the selected relevant witness change/identity replacement noti
   assert.equal(reasons.length, 5, 'a disposed source never publishes a later callback')
 })
 
-test('INS-R5 a missing generation reads unavailable and a real arrival re-proves the same target', async () => {
+test('a missing generation reads unavailable and a real arrival re-proves the same target', async () => {
   const reasons: Array<'changed' | 'source-replaced'> = []
   const h = harness({
     noGeneration: true,
@@ -1616,7 +1619,7 @@ test('INS-R5 a missing generation reads unavailable and a real arrival re-proves
   source.dispose()
 })
 
-test('INS-R6 a transport cancellation during the unary rejects as a superseded read, never as a statistic', async () => {
+test('a transport cancellation during the unary rejects as a superseded read, never as a statistic', async () => {
   const h = harness({
     listed: [row(INSPECTOR_SESSION)],
     projections: { [INSPECTOR_SESSION]: { failure: { code: 'gateway/cancelled' } } },

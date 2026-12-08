@@ -1,5 +1,5 @@
 /**
- * L5/L4: the real Session Inspector exact read over the OFFICIAL Host/Client
+ * The real Session Inspector exact read over the OFFICIAL Host/Client
  * wire.
  *
  * ```text
@@ -37,13 +37,12 @@
  *
  * DELIBERATELY ABSENT
  * - No real OS split Client/Host process (that is the split-process lane).
- * - No Inspector visual paint (PR3 owns the UI).
+ * - No Inspector visual paint (covered by actual presenter tests).
  *
- * @module @xmoon76/dsh-pi-tui/session-inspector-data-l5.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -116,8 +115,8 @@ async function appendClosedTurn(session: Session, turn: number, outputTokens: nu
   session.append('turn/end', { turn, reason: { kind: 'completed' } })
 }
 
-test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and reconnects in the same owner', async (t) => {
-  const life = testLifecycle(t)
+test('the exact Inspector read is cold, non-activating, retained-safe and reconnects in the same owner', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'session-inspector-l5')
 
   // The real Host services the standard profile mounts through its bundle rows;
@@ -175,30 +174,17 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
     agentOptions: { provider: 'smoke', model: 'smoke' },
     meta: { cwd: host.anchorDir },
   })
+  life.defer(() => yHandle.dispose())
   const ySession = host.ctx.sessions.get(SessionId(Y))
   assert.ok(ySession !== undefined, 'the fixture must own the seeded Host Session Y')
   await appendClosedTurn(ySession, 1, 40)
 
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  life.defer(() => client.dispose())
   const yReference = client.sessions.retain(SessionId(Y), { source: 'tuiMainView' })
-  const remoteFacts = new RemoteSessionWorkspaceFacts({
-    sessions: client.sessions,
-    remote: { session: client.remote.session, workspace: client.remote.workspace },
-    connection: { generation: client.connection.generation },
-    events: {
-      onSessionStatus: listener => client.remote.$on.bind(client.remote)('api-session/status', listener),
-    },
-    workspaceStream: client.workspaceStream,
-    initialGeneration: client.initialGeneration,
-  })
-  t.after(async () => {
-    yReference.release()
-    await client.dispose()
-    await hostRuntime.dispose()
-    await yHandle.dispose().catch(() => {})
-    await host.dispose()
-  })
+  life.defer(() => yReference.release())
   await yReference.ready
   await waitFor('the real Client list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await waitFor('the cold and live Sessions are listed', () => {
@@ -228,8 +214,7 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
   )
   const xRetainBefore = client.sessions.retainInfo(SessionId(X)).getSnapshot()
   const directSource = directFacts.openInspector(X, () => {})
-  const directResult = await directSource.read(new AbortController().signal)
-  directSource.dispose()
+  const directResult = await directSource.read(new AbortController().signal).finally(() => directSource.dispose())
   assert.equal(directResult.kind, 'ready')
   if (directResult.kind === 'ready') {
     assert.deepEqual(directResult.data, expected,
@@ -256,8 +241,7 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
     initialGeneration: client.initialGeneration,
   })
   const remoteSource = countingFacts.openInspector(X, () => {})
-  const remoteResult = await remoteSource.read(new AbortController().signal)
-  remoteSource.dispose()
+  const remoteResult = await remoteSource.read(new AbortController().signal).finally(() => remoteSource.dispose())
   assert.equal(remoteResult.kind, 'ready')
   if (remoteResult.kind === 'ready') {
     assert.deepEqual(remoteResult.data, expected,
@@ -289,6 +273,7 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
   }
   const presentation = new ProbePresentation()
   const diag = createDiag({ stderrLevel: 'off' })
+  life.defer(() => diag.dispose())
   const owner = createSessionBrowserReadOwner({
     reader: new RemoteSessionReader(client.sessions, client.connection.generation),
     presentation,
@@ -300,7 +285,7 @@ test('L5/L4: the exact Inspector read is cold, non-activating, retained-safe and
     sessionId: () => Y,
     sessionWorkspaceFacts: ownerFacts,
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  life.defer(() => owner.dispose())
   owner.open()
   await waitFor('the real owner roster lists Y', () =>
     presentation.latest()?.rows.some(entry => entry.id === Y) === true)
