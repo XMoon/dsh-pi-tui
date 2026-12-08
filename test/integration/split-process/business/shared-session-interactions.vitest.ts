@@ -664,132 +664,135 @@ test('recalls accepted Session input without importing legacy history or modifyi
   }
 })
 
-async function runApprovalCase(outcome: 'allowed-once' | 'rejected'): Promise<void> {
+async function runApprovalCase(
+  scene: SplitProcessScene,
+  host: SplitProcessHostHandle,
+  outcome: 'allowed-once' | 'rejected',
+): Promise<void> {
+  const allow = outcome === 'allowed-once'
+  const clientA = await scene.startClient({ label: `approval-${outcome}-a`, ...clientDirectories(scene, `approval-${outcome}-a`) })
+  const before = new Set(await scene.sessionIds())
+  const aOpenBoundary = recordCount(clientA)
+  await clientA.submit('/new')
+  await clientA.submit(`/title approval-${outcome}`)
+  const sessionId = await scene.waitForNewSessionId(before, `${outcome}: empty Session materialization`)
+  const clientB = await scene.startClient({
+    label: `approval-${outcome}-b`,
+    ...clientDirectories(scene, `approval-${outcome}-b`),
+    sessionId,
+  })
+  const aOpen = await waitForSurfaceStatusAfter(clientA, aOpenBoundary,
+    record => record.sessionOpen === true && record.openSessionId === sessionId
+      && record.transport === 'connected' && record.surfaceMounted === true,
+    `${outcome}: A opened exact Session`)
+  expect(aOpen.openSessionId, 'A and B do not share one Session').toBe(sessionId)
+  expect(clientB.ready.openSessionId, 'B attached to another Session').toBe(sessionId)
+  const quiet = scene.sessionEvents(sessionId) ?? []
+  expect(quiet.some(event => event.type === 'turn/start' || event.type === 'tool/call' || event.type === 'approval/asked'),
+    `${outcome}: Host activity existed before the trigger`).toBe(false)
+  expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).every(event =>
+    event.sessionId !== sessionId || (event.kind !== 'approval-request' && event.kind !== 'question-request')),
+  `${outcome}: fixture interaction existed before the trigger`).toBe(true)
+
+  const triggerBoundary = quiet.length
+  await clientA.submit(`approval-${outcome}-trigger`)
+  const call = await scene.waitForSessionEvent(sessionId, triggerBoundary,
+    event => event.type === 'tool/call' && event.data?.name === 'bash', `${outcome}: bash tool/call`)
+  const toolCallId = call.data?.callId
+  expect(toolCallId, `${outcome}: tool call identity`).toBeTypeOf('string')
+  const asked = await scene.waitForSessionEvent(sessionId, triggerBoundary,
+    event => event.type === 'approval/asked', `${outcome}: approval/asked`)
+  const requestId = asked.data?.id
+  expect(requestId, `${outcome}: approval request identity`).toBeTypeOf('string')
+  expect(asked.data?.callId === undefined || asked.data.callId === toolCallId,
+    `${outcome}: approval/tool correlation`).toBe(true)
+  const request = await waitForWork(host,
+    event => event.kind === 'approval-request' && event.sessionId === sessionId,
+    `${outcome}: fixture observed the official request`)
+  expect(request.callId, `${outcome}: fixture call correlation`).toBe(toolCallId)
+
+  await waitFrame(clientA, '[y] Allow once', `${outcome}: A approval sheet`)
+  await waitFrame(clientB, '[y] Allow once', `${outcome}: B approval sheet`)
+  await waitFrame(clientA, '[n] Reject', `${outcome}: A reject affordance`)
+  await waitFrame(clientB, '[n] Reject', `${outcome}: B reject affordance`)
+  const decisionBoundary = scene.sessionEvents(sessionId)?.length ?? 0
+  const winner = allow ? clientA : clientB
+  const loser = allow ? clientB : clientA
+  await winner.press(allow ? 'y' : 'n')
+  const decided = await scene.waitForSessionEvent(sessionId, decisionBoundary,
+    event => event.type === 'approval/decided' && event.data?.id === requestId && event.data?.outcome === outcome,
+    `${outcome}: exact approval decision`)
+  expect(decided.data?.id, `${outcome}: decision identity`).toBe(requestId)
+  const settled = await waitForWork(host,
+    event => event.kind === 'approval-settled' && event.callId === toolCallId && event.outcome === outcome,
+    `${outcome}: official fixture settlement`)
+  expect(settled.callId, `${outcome}: settlement call identity`).toBe(toolCallId)
+  const toolResult = await scene.waitForSessionEvent(sessionId, decisionBoundary,
+    event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === toolCallId,
+    `${outcome}: exact tool/result`)
+  expect(Boolean(toolResult.data?.message?.isError), `${outcome}: tool error flag`).toBe(!allow)
+  const approvalTurn = call.data?.turn
+  expect(approvalTurn, `${outcome}: tool/call carries no authoritative Turn identity`).toBeTypeOf('number')
+  await waitForTurnEnd(scene, sessionId, decisionBoundary,
+    approvalTurn as number, `${outcome}: approval Turn end`)
+  await waitFrame(winner, 'approval settled', `${outcome}: winner sheet settled`)
+  await waitFrameGone(loser, '[y] Allow once', `${outcome}: loser sheet withdrawn`)
+
+  const lateBoundary = scene.sessionEvents(sessionId)?.length ?? 0
+  const lateKey = allow ? 'n' : 'y'
+  await loser.press(lateKey)
+  await loser.type('-late-editor')
+  await waitFrame(loser, `${lateKey}-late-editor`, `${outcome}: loser key became ordinary editor input`)
+  await loser.press('Ctrl+U')
+  await waitFrameGone(loser, `${lateKey}-late-editor`, `${outcome}: late editor draft cleared`)
+  const afterLate = scene.sessionEvents(sessionId) ?? []
+  expect(afterLate.slice(lateBoundary).some(event => event.type === 'approval/asked' || event.type === 'approval/decided'),
+    `${outcome}: late loser key produced another approval`).toBe(false)
+  expect(afterLate.slice(lateBoundary).some(event => event.type === 'tool/result'
+    && String(event.data?.message?.toolCallId) === toolCallId),
+  `${outcome}: late loser key produced another tool result`).toBe(false)
+
+  const marker = join(host.workloadRoot!, 'approval-allow.marker')
+  expect(existsSync(marker), `${outcome}: allow marker presence`).toBe(allow)
+  if (allow) expect(readFileSync(marker, 'utf8'), 'allow marker content').toBe('c1-approval-allow')
+  await exitClient(loser, `${outcome} loser`)
+  await expectHostIdentity(scene, host, `${outcome} Host after loser exit`)
+  expect(winner.closed, `${outcome}: winner exited with loser`).toBe(false)
+  await waitFrame(winner, `approval-${outcome}-trigger`, `${outcome}: winner kept its Session`)
+
+  const finalEvents = scene.sessionEvents(sessionId) ?? []
+  expect(finalEvents.filter(event => event.type === 'approval/asked' && event.data?.id === requestId),
+    `${outcome}: asked count`).toHaveLength(1)
+  expect(finalEvents.filter(event => event.type === 'approval/decided' && event.data?.id === requestId),
+    `${outcome}: decision count`).toHaveLength(1)
+  expect(finalEvents.filter(event => event.type === 'tool/result'
+    && String(event.data?.message?.toolCallId) === toolCallId),
+  `${outcome}: tool result count`).toHaveLength(1)
+  const proofs = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+  expect(proofs.filter(event => event.kind === 'approval-settled' && event.callId === toolCallId),
+    `${outcome}: fixture settlement count`).toHaveLength(1)
+  expect(proofs.filter(event => event.kind === 'approval-failed' && event.callId === toolCallId),
+    `${outcome}: fixture failure count`).toHaveLength(0)
+
+  await exitClient(winner, `${outcome} winner`)
+}
+
+test('settles shared Approval once in both directions and withdraws the losing Client sheet', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
-  const allow = outcome === 'allowed-once'
   try {
     const host = await scene.startHost({ scenario: 'approval-allow' })
-    const clientA = await scene.startClient({ label: `approval-${outcome}-a`, ...clientDirectories(scene, `approval-${outcome}-a`) })
-    const before = new Set(await scene.sessionIds())
-    const aOpenBoundary = recordCount(clientA)
-    await clientA.submit('/new')
-    await clientA.submit(`/title approval-${outcome}`)
-    const sessionId = await scene.waitForNewSessionId(before, `${outcome}: empty Session materialization`)
-    const clientB = await scene.startClient({
-      label: `approval-${outcome}-b`,
-      ...clientDirectories(scene, `approval-${outcome}-b`),
-      sessionId,
-    })
-    const aOpen = await waitForSurfaceStatusAfter(clientA, aOpenBoundary,
-      record => record.sessionOpen === true && record.openSessionId === sessionId
-        && record.transport === 'connected' && record.surfaceMounted === true,
-      `${outcome}: A opened exact Session`)
-    expect(aOpen.openSessionId, 'A and B do not share one Session').toBe(sessionId)
-    expect(clientB.ready.openSessionId, 'B attached to another Session').toBe(sessionId)
-    const quiet = scene.sessionEvents(sessionId) ?? []
-    expect(quiet.some(event => event.type === 'turn/start' || event.type === 'tool/call' || event.type === 'approval/asked'),
-      `${outcome}: Host activity existed before the trigger`).toBe(false)
-    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).every(event =>
-      event.kind !== 'approval-request' && event.kind !== 'question-request'),
-    `${outcome}: fixture interaction existed before the trigger`).toBe(true)
-
-    const triggerBoundary = quiet.length
-    await clientA.submit(`approval-${outcome}-trigger`)
-    const call = await scene.waitForSessionEvent(sessionId, triggerBoundary,
-      event => event.type === 'tool/call' && event.data?.name === 'bash', `${outcome}: bash tool/call`)
-    const toolCallId = call.data?.callId
-    expect(toolCallId, `${outcome}: tool call identity`).toBeTypeOf('string')
-    const asked = await scene.waitForSessionEvent(sessionId, triggerBoundary,
-      event => event.type === 'approval/asked', `${outcome}: approval/asked`)
-    const requestId = asked.data?.id
-    expect(requestId, `${outcome}: approval request identity`).toBeTypeOf('string')
-    expect(asked.data?.callId === undefined || asked.data.callId === toolCallId,
-      `${outcome}: approval/tool correlation`).toBe(true)
-    const request = await waitForWork(host,
-      event => event.kind === 'approval-request' && event.sessionId === sessionId,
-      `${outcome}: fixture observed the official request`)
-    expect(request.callId, `${outcome}: fixture call correlation`).toBe(toolCallId)
-
-    await waitFrame(clientA, '[y] Allow once', `${outcome}: A approval sheet`)
-    await waitFrame(clientB, '[y] Allow once', `${outcome}: B approval sheet`)
-    await waitFrame(clientA, '[n] Reject', `${outcome}: A reject affordance`)
-    await waitFrame(clientB, '[n] Reject', `${outcome}: B reject affordance`)
-    const decisionBoundary = scene.sessionEvents(sessionId)?.length ?? 0
-    const winner = allow ? clientA : clientB
-    const loser = allow ? clientB : clientA
-    await winner.press(allow ? 'y' : 'n')
-    const decided = await scene.waitForSessionEvent(sessionId, decisionBoundary,
-      event => event.type === 'approval/decided' && event.data?.id === requestId && event.data?.outcome === outcome,
-      `${outcome}: exact approval decision`)
-    expect(decided.data?.id, `${outcome}: decision identity`).toBe(requestId)
-    const settled = await waitForWork(host,
-      event => event.kind === 'approval-settled' && event.callId === toolCallId && event.outcome === outcome,
-      `${outcome}: official fixture settlement`)
-    expect(settled.callId, `${outcome}: settlement call identity`).toBe(toolCallId)
-    const toolResult = await scene.waitForSessionEvent(sessionId, decisionBoundary,
-      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === toolCallId,
-      `${outcome}: exact tool/result`)
-    expect(Boolean(toolResult.data?.message?.isError), `${outcome}: tool error flag`).toBe(!allow)
-    const approvalTurn = call.data?.turn
-    expect(approvalTurn, `${outcome}: tool/call carries no authoritative Turn identity`).toBeTypeOf('number')
-    await waitForTurnEnd(scene, sessionId, decisionBoundary,
-      approvalTurn as number, `${outcome}: approval Turn end`)
-    await waitFrame(winner, 'approval settled', `${outcome}: winner sheet settled`)
-    await waitFrameGone(loser, '[y] Allow once', `${outcome}: loser sheet withdrawn`)
-
-    const lateBoundary = scene.sessionEvents(sessionId)?.length ?? 0
-    const lateKey = allow ? 'n' : 'y'
-    await loser.press(lateKey)
-    await loser.type('-late-editor')
-    await waitFrame(loser, `${lateKey}-late-editor`, `${outcome}: loser key became ordinary editor input`)
-    await loser.press('Ctrl+U')
-    await waitFrameGone(loser, `${lateKey}-late-editor`, `${outcome}: late editor draft cleared`)
-    const afterLate = scene.sessionEvents(sessionId) ?? []
-    expect(afterLate.slice(lateBoundary).some(event => event.type === 'approval/asked' || event.type === 'approval/decided'),
-      `${outcome}: late loser key produced another approval`).toBe(false)
-    expect(afterLate.slice(lateBoundary).some(event => event.type === 'tool/result'
-      && String(event.data?.message?.toolCallId) === toolCallId),
-    `${outcome}: late loser key produced another tool result`).toBe(false)
-
-    const marker = join(host.workloadRoot!, 'approval-allow.marker')
-    expect(existsSync(marker), `${outcome}: allow marker presence`).toBe(allow)
-    if (allow) expect(readFileSync(marker, 'utf8'), 'allow marker content').toBe('c1-approval-allow')
-    await exitClient(loser, `${outcome} loser`)
-    await expectHostIdentity(scene, host, `${outcome} Host after loser exit`)
-    expect(winner.closed, `${outcome}: winner exited with loser`).toBe(false)
-    await waitFrame(winner, `approval-${outcome}-trigger`, `${outcome}: winner kept its Session`)
-
-    const finalEvents = scene.sessionEvents(sessionId) ?? []
-    expect(finalEvents.filter(event => event.type === 'approval/asked' && event.data?.id === requestId),
-      `${outcome}: asked count`).toHaveLength(1)
-    expect(finalEvents.filter(event => event.type === 'approval/decided' && event.data?.id === requestId),
-      `${outcome}: decision count`).toHaveLength(1)
-    expect(finalEvents.filter(event => event.type === 'tool/result'
-      && String(event.data?.message?.toolCallId) === toolCallId),
-    `${outcome}: tool result count`).toHaveLength(1)
-    const proofs = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
-    expect(proofs.filter(event => event.kind === 'approval-settled' && event.callId === toolCallId),
-      `${outcome}: fixture settlement count`).toHaveLength(1)
-    expect(proofs.filter(event => event.kind === 'approval-failed' && event.callId === toolCallId),
-      `${outcome}: fixture failure count`).toHaveLength(0)
-
-    await exitClient(winner, `${outcome} winner`)
+    // Reject first so the harmless marker cannot survive from an earlier allow.
+    // Each outcome still owns a new Session and two real Client lifetimes.
+    await runApprovalCase(scene, host, 'rejected')
+    await runApprovalCase(scene, host, 'allowed-once')
     await scene.stopHost(host)
   } catch (error) {
     primary = error
     throw error
   } finally {
-    await disposeScene(scene, primary, `approval ${outcome}`)
+    await disposeScene(scene, primary, 'shared Approval')
   }
-}
-
-test('allows one shared approval and ignores the loser late reject', async () => {
-  await runApprovalCase('allowed-once')
-})
-
-test('rejects one shared approval and ignores the loser late allow', async () => {
-  await runApprovalCase('rejected')
 })
 
 test('edits and removes exact queued occurrences without claiming the cancelled draft or removed message', async () => {
