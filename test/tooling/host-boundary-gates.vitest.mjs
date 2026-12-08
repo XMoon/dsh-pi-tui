@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, sep } from 'node:path'
 import { test } from 'vitest'
 import { fileURLToPath } from 'node:url'
+import { parse as parseYaml } from 'yaml'
 
 import {
   classifyDeprecatedReaders,
@@ -97,17 +98,13 @@ test('Source Mode parity smokes build the vendored pi-tui dist first', () => {
   assert.ok(firstSmoke > build, 'the vendored pi-tui build must precede every Remote smoke')
 })
 
-test('task, presentation, and closure smokes are Source Mode gates', () => {
-  const workflow = readFileSync(CI_WORKFLOW, 'utf8')
-  assert.match(
-    workflow,
-    /- name: D2 closure smoke\n\s+if: env\.DSH_MODE == 'source'\n\s+run: pnpm smoke:remote-fork-rewind-closure/u,
-    'the D2 closure must stay an independent Source Mode gate',
-  )
-  // D2 stays an INDEPENDENT qualification: it must not be folded into the D1
-  // closure, and the D2 closure keeps its own separate step.
-  assert.doesNotMatch(workflow, /fork-rewind-closure[\s\S]*?read-capability-closure/u,
-    'the D2 closure must stay a separate step from the D1 closure')
+test('Source Mode independently runs bounded fork/rewind parity', () => {
+  const { jobs } = parseYaml(readFileSync(CI_WORKFLOW, 'utf8'))
+  const steps = jobs['source-checks'].steps.filter(step =>
+    step.run === 'pnpm smoke:remote-fork-rewind-parity')
+  assert.equal(steps.length, 1)
+  assert.equal(steps[0].if, "env.DSH_MODE == 'source'")
+  assert.equal(steps[0]['timeout-minutes'], 2)
 })
 
 // ── deprecated synchronous Session history reader freeze (WP2) ─────────────

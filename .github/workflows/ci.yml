@@ -407,9 +407,10 @@ jobs:
         if: env.DSH_MODE == 'source'
         run: pnpm smoke:remote-read-capability-closure
 
-      - name: D2 closure smoke
+      - name: Fork/rewind parity smoke
         if: env.DSH_MODE == 'source'
-        run: pnpm smoke:remote-fork-rewind-closure
+        timeout-minutes: 2
+        run: pnpm smoke:remote-fork-rewind-parity
 
       # The tmux terminal-tooling suite. The lane was historically named
       # `test:docs`, but it never tested `docs/**`: it proves the tmux
