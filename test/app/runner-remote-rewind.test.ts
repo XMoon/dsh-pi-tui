@@ -65,7 +65,7 @@ async function mountPr4Host(life: TestLifecycle, presetId: string) {
   return base
 }
 
-test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThrough + fork restores the FULL prompt', async (t) => {
+test('Remote rewind refuses an injected-only turn and restores the full prompt of a valid selection', async (t) => {
   const life = testLifecycle(t)
   const mainId = 'm3-4-pr4-rewind'
   const presetId = 'm3-4-pr4-preset'
@@ -83,7 +83,8 @@ test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThro
     session.append('turn/start', { turn })
     session.append('step/start', { turn, step: 1 })
     session.append('user/message', {
-      id: `u-pr4-${turn}`, role: 'user', content: [{ type: 'text', text: prompt }], source: { kind: 'user' },
+      id: `u-pr4-${turn}`, role: 'user', content: [{ type: 'text', text: prompt }],
+      source: turn === 11 ? { kind: 'plugin', plugin: 'session-reminder' } : { kind: 'user' },
     }, { surfaceOp: 'append' })
     session.append('assistant/message', {
       turn, step: 1,
@@ -158,18 +159,57 @@ test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThro
     throw new Error('the mounted app never exposed the draft surface')
   })()
 
+  // Observe the actual read by the mounted owner, not a second read or an
+  // independently reconstructed picker target.
+  const reader = aggregate.presentation.presentationReader
+  const originalLoadThrough = reader.loadThrough
+  const detailReads: Array<{ sessionId: string; seq: number }> = []
+  reader.loadThrough = function (sessionId, seq, signal) {
+    detailReads.push({ sessionId, seq })
+    return originalLoadThrough.call(this, sessionId, seq, signal)
+  }
+  life.defer(() => { reader.loadThrough = originalLoadThrough })
+
   // The official whole-log outline sees every turn — including the oldest
   // rewindable one (turn 2) whose events sit far outside the initial
   // presentation window.
+  let injectedTurnSeq: number | undefined
   await waitFor('outline projection served', () => {
     const binding = aggregate.wire.client.sessions.binding(SessionId(mainId) as never) as {
       session: { projections: { faceOf(key: string): { getSnapshot(): unknown } } }
     } | undefined
     const outline = binding?.session.projections.faceOf('turnOutline').getSnapshot() as
-      Array<{ turn: number }> | undefined
-    return Array.isArray(outline) && outline.length >= 12
+      Array<{ turn: number; seq: number; prompt: string }> | undefined
+    if (!Array.isArray(outline) || outline.length !== 12) return false
+    const injected = outline.find(entry => entry.turn === 11)
+    if (injected?.prompt !== '' || outline.at(-1)?.prompt !== 'pr4 prompt 12') return false
+    injectedTurnSeq = injected.seq
+    return true
   }, 20_000)
 
+  // Turn 11 has no human prompt. The official outline still exposes its
+  // identity, immediately followed in durable history by a human turn.
+  assert.notEqual(injectedTurnSeq, undefined)
+  const hostIdsBefore = host.ctx.sessions.list().map(session => String(session.id))
+  app.setDraft('/rewind')
+  app.submitDraft()
+  await waitFor('the injected-only turn is offered by the picker', () => {
+    const view = vt.getViewport().join('')
+    return view.includes('Rewind conversation') && view.includes('turn 11 · (no text prompt)')
+  }, 15_000)
+  app.tui.handleTerminalInput('\x1b[B')
+  await vt.waitForRender()
+  app.tui.handleTerminalInput('\r')
+  await waitFor('the injected-only selection settles', () =>
+    vt.getViewport().join('').includes('the selected turn could not be resolved')
+    || host.ctx.sessions.list().some(session => !hostIdsBefore.includes(String(session.id))), 15_000)
+  assert.deepEqual(detailReads, [{ sessionId: mainId, seq: injectedTurnSeq }])
+  assert.deepEqual(host.ctx.sessions.list().map(session => String(session.id)), hostIdsBefore,
+    'an injected-only turn never publishes a child using a later human prompt')
+  assert.equal(app.getDraft(), '')
+  assert.ok(vt.getViewport().join('').includes('the selected turn could not be resolved'))
+
+  // A subsequent valid selection remains available on the same surface.
   // Open the picker through the REAL /rewind submit gesture. The row
   // for the out-of-window turn 2 must appear from the WHOLE-LOG outline —
   // before any history paging (the initial window cannot cover 12 turns).
@@ -182,19 +222,18 @@ test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThro
   // (12 seeded turns - 1 excluded first entry = 11 rows), so the cursor
   // target is fixed: 10 down-arrow presses from the first row.
   for (let i = 0; i < 10; i += 1) app.tui.handleTerminalInput('\x1b[B')
-  await new Promise(resolve => setTimeout(resolve, 100))
+  await vt.waitForRender()
   app.tui.handleTerminalInput('\r')
 
   // The fork must create a child on the Host and adopt it; the editor gets
   // the FULL prompt of turn 2.
-  const hostIdsBefore = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   await waitFor('forked child created on the Host', () => {
-    return host.ctx.sessions.list().some(session => !hostIdsBefore.has(String(session.id)))
+    return host.ctx.sessions.list().some(session => !hostIdsBefore.includes(String(session.id)))
   }, 20_000)
   await waitFor('editor restored the FULL prompt', () => app.getDraft() === longPrompt, 20_000)
   const childId = host.ctx.sessions.list()
     .map(session => String(session.id))
-    .find(id => !hostIdsBefore.has(id))!
+    .find(id => !hostIdsBefore.includes(id))!
   // The child carries the exact predecessor boundary prefix (turn 1
   // complete; the turn-2 events are NOT in the child — they were rewound).
   const child = host.ctx.sessions.get(SessionId(childId)) as unknown as {
