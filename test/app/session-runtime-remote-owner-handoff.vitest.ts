@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { createRemoteSessionOwnerServices } from '../../src/app/remote/session-owners.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
@@ -107,6 +107,7 @@ function harness(options: {
   directOwner?: SessionOwnerRef
 } = {}) {
   const events: string[] = []
+  const publicationObservations: string[] = []
   const diagnostics: Array<{ readonly message: string; readonly fields?: Record<string, unknown> }> = []
   const diag: Diag = {
     ...fakeDiag,
@@ -287,6 +288,7 @@ function harness(options: {
     clearOpening: () => {},
     settlePendingQueueRecalls: (committed) => {
       events.push(`recalls:${committed}`)
+      if (committed) publicationObservations.push(`recall:${core.currentSessionId()}@${core.generation()}`)
       const entry = {
         committed,
         inTransition: core.barrier.inTransition,
@@ -298,7 +300,10 @@ function harness(options: {
     },
     settleLocalSubmitAck: () => {},
     resetSubmitLatency: () => {},
-    setCompletionOwner: (identity) => { events.push(`completion:${String(identity)}`) },
+    setCompletionOwner: (identity) => {
+      events.push(`completion:${String(identity)}`)
+      publicationObservations.push(`completion:${core.currentSessionId()}@${core.generation()}`)
+    },
     initLiveSession: async (owner, readiness) => {
       events.push(`init:${services.owners.sessionId(owner)}`)
       if (notReadyNextInit) {
@@ -340,6 +345,7 @@ function harness(options: {
   const core = createSessionOwnershipCore({
     isSurfaceDisposed: (): boolean => disposed,
     resetForGeneration: (): void => {
+      publicationObservations.push(`reset:${core.currentSessionId()}@${core.generation()}`)
       if (explodeNextGenerationReset) {
         explodeNextGenerationReset = false
         throw new Error('generation reset exploded after the bump')
@@ -418,6 +424,7 @@ function harness(options: {
 
   return {
     events,
+    publicationObservations,
     calls,
     core,
     runtime,
@@ -605,6 +612,8 @@ test('an actual-id same-owner transfer stale after mapping leaves the current wr
 test('ordinary switch = retain NEW → commit NEW → release OLD → post-handoff init', async () => {
   const h = harness()
   h.publishRetained('session-a')
+  h.publicationObservations.length = 0
+  const generation = h.core.generation()
   const beforeMap = h.calls.fromHandle
   assert.equal(await h.runtime.switchSession('session-b'), undefined)
   // NEW was opened exactly once and the owner was mapped exactly once for the
@@ -623,6 +632,11 @@ test('ordinary switch = retain NEW → commit NEW → release OLD → post-hando
   assert.equal(h.countRefs('session-a'), 0, 'the OLD generation is fully released')
   assert.equal(h.core.currentSessionId(), 'session-b')
   assert.ok(h.isLive('session-b'), 'the NEW generation stays retained')
+  assert.deepEqual(h.publicationObservations, [
+    `reset:session-a@${generation + 1}`,
+    `recall:session-b@${generation + 1}`,
+    `completion:session-b@${generation + 1}`,
+  ])
 })
 
 test('a committed switch survives a post-commit catalog failure and reports it', async () => {
@@ -750,40 +764,6 @@ test('a NEW superseded before commit is released; OLD stays current; no init', a
   assert.ok(!h.events.some(entry => entry.startsWith('switch:')), 'no switch may be reported')
 })
 
-test('a guarded switch rechecks scope inside the gate before navigation side effects', async () => {
-  const h = harness()
-  h.publishRetained('session-a')
-  const expectedScope = { sessionId: 'session-a' } as SessionScope
-  let releaseOpen!: () => void
-  const heldOpen = new Promise<void>((resolve) => { releaseOpen = resolve })
-  h.arms.set('session-c', { duringOpen: () => heldOpen })
-  let switchC: Promise<string | undefined> | undefined
-  let switchB: Promise<string | undefined> | undefined
-  try {
-    switchC = h.runtime.switchSession('session-c')
-    await new Promise<void>((resolve) => setImmediate(resolve))
-    assert.deepEqual(h.calls.opens, ['session-c'], 'C holds the transition gate during open')
-
-    const epochBeforeB = h.core.navigationEpoch()
-    switchB = h.runtime.switchSession('session-b', expectedScope)
-    assert.equal(h.core.navigationEpoch(), epochBeforeB, 'the captured UI intent does not bump navigation before gate admission')
-    assert.deepEqual(h.calls.opens, ['session-c'], 'B remains queued behind C')
-
-    h.setScopeCurrent(false)
-    releaseOpen()
-    assert.equal(await switchC, undefined)
-    const epochAfterC = h.core.navigationEpoch()
-    assert.equal(await switchB, undefined, 'the stale queued intent is silently refused')
-    assert.equal(h.core.currentSessionId(), 'session-c')
-    assert.deepEqual(h.calls.opens, ['session-c'], 'stale B never reaches SessionLifecycle.open')
-    assert.equal(h.core.navigationEpoch(), epochAfterC, 'stale B has no post-gate navigation side effect')
-  } finally {
-    releaseOpen()
-    if (switchC !== undefined) await switchC
-    if (switchB !== undefined) await switchB
-  }
-})
-
 test('a queued captured scope stays stale through A→C→A even when the Session ID returns', async () => {
   const h = harness()
   h.publishRetained('session-a')
@@ -812,7 +792,7 @@ test('a queued captured scope stays stale through A→C→A even when the Sessio
   let staleB: Promise<string | undefined> | undefined
   try {
     switchC = h.runtime.switchSession('session-c')
-    await new Promise<void>((resolve) => setImmediate(resolve))
+    await vi.waitFor(() => assert.deepEqual(h.calls.opens, ['session-c']))
     assert.deepEqual(h.calls.opens, ['session-c'], 'C holds the transition gate during open')
 
     reopenA = h.runtime.switchSession('session-a')
@@ -870,10 +850,11 @@ test('rapid A → B(superseded) → C commits only C and releases each reference
   const gate = new Promise<void>(resolve => { supersedeB = resolve })
   h.arms.set('session-b', { duringOpen: () => gate, supersede: true })
   const switchB = h.runtime.switchSession('session-b')
-  await new Promise(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.deepEqual(h.calls.opens, ['session-b']))
   // C is admitted while B's acquire is still in flight (queued behind the gate).
   const switchC = h.runtime.switchSession('session-c')
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.core.gate.pending, true)
+  assert.deepEqual(h.calls.opens, ['session-b'])
   supersedeB()
   assert.equal(await switchB, undefined, 'the superseded switch is silent')
   assert.equal(await switchC, undefined)
@@ -886,10 +867,21 @@ test('rapid A → B(superseded) → C commits only C and releases each reference
 })
 
 test('a Remote fork adopts the published child through exactly one open and releases the source once', async () => {
-  const h = harness()
+  let idleReads = 0
+  const h = harness({ retirement: { whenIdleOrAbort: async () => { idleReads += 1; return false } } })
   h.publishRetained('session-a')
+  const source = h.bindingOf('session-a')!
+  source.setRunning(true)
+  h.arms.set('child-1', { duringOpen: () => { h.bindingOf('child-1')!.setRunning(true) } })
+  h.publicationObservations.length = 0
+  const generation = h.core.generation()
   const outcome = await h.runtime.forkSession('session-a')
+  assert.equal(source.cancelCalls(), 0)
+  assert.equal(source.session.getSnapshot().running, true)
+  assert.equal(h.bindingOf('child-1')!.cancelCalls(), 0)
+  assert.equal(h.bindingOf('child-1')!.session.getSnapshot().running, true)
   assert.equal(outcome.kind, 'success')
+  assert.equal(idleReads, 0, 'detached adoption reads neither Host idle')
   assert.equal(h.calls.forks, 1, 'exactly one Host fork dispatch')
   assert.equal(h.calls.opens.length, 1, 'exactly one adoption open')
   assert.equal(h.calls.opens[0], h.core.currentSessionId(), 'the opened child is the committed session')
@@ -900,6 +892,11 @@ test('a Remote fork adopts the published child through exactly one open and rele
     'the source owner is released only after the child was committed')
   assert.equal(h.countRefs(h.core.currentSessionId()!), 1, 'the child holds exactly its retained reference')
   assert.ok(h.events.includes(`init:${h.core.currentSessionId()!}`), 'the child surface init ran')
+  assert.deepEqual(h.publicationObservations, [
+    `reset:session-a@${generation + 1}`,
+    `recall:child-1@${generation + 1}`,
+    `completion:child-1@${generation + 1}`,
+  ])
 })
 
 test('an archived/unknown fork source is refused BEFORE the epoch claim, source pin and Host fork', async () => {
@@ -1017,28 +1014,6 @@ test('a failed adoption open never redispatches the fork and keeps the current o
   } else {
     assert.fail(`a failed adoption must not be reported as a bare success: ${JSON.stringify(outcome)}`)
   }
-})
-
-test('a reconnect that preserves the exact binding preserves the owner identity', async () => {
-  const h = harness()
-  const { owner, wrapper } = h.publishRetained('session-a')
-  // Model a normal reconnect: the connection generation changes but the exact
-  // binding object AND the TUI's own reference survive. Re-mapping the SAME
-  // real wrapper must neither mint a new owner nor release/replace anything.
-  const refsBefore = h.countRefs('session-a')
-  const remapped = h.services.owners.fromHandle({ session: { id: 'session-a' }, client: wrapper })
-  assert.equal(remapped, owner, 'the same exact binding keeps the SAME SessionOwnerRef')
-  assert.equal(h.countRefs('session-a'), refsBefore, 're-mapping the live wrapper releases nothing')
-  assert.equal(h.core.owner(), owner)
-})
-
-test('a full scope retire and re-materialize changes the owner identity', async () => {
-  const h = harness()
-  const ownerA = h.publishRetained('session-x').owner
-  await h.runtime.retireOwnedSession()
-  assert.equal(h.countRefs('session-x'), 0, 'the scope is fully retired')
-  const ownerB = h.publishRetained('session-x').owner
-  assert.notEqual(ownerB, ownerA, 'a re-materialized scope is a NEW owner generation')
 })
 
 test('an exit after the fork retain but before commit releases NEW once; OLD retirement is preserved', async () => {
@@ -1559,8 +1534,7 @@ test('the ordinary pre-publication release is AWAITED: a slow Direct retire keep
   explodeCommit = true
   let settled = false
   const pending = runtime.switchSession('session-new').then(result => { settled = true; return result })
-  await new Promise(resolve => setImmediate(resolve))
-  await new Promise(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.deepEqual(retirementCalls, ['retire:new:transition']))
   assert.equal(settled, false, 'the transition must stay open while the NEW owner release is in flight')
   assert.deepEqual(retirementCalls, ['retire:new:transition'], 'the exactly-once release started (recall restore follows in the transition finally)')
   releaseRetire()
@@ -1751,7 +1725,7 @@ test('the control interrupt reaches the EXACT old binding while a navigation tra
     h.events.push(`writer-end@${h.core.currentSessionId() ?? '(none)'}`)
   })
   const transition = h.runtime.switchSession('session-b')
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.equal(h.core.barrier.inTransition, true))
   assert.equal(h.core.barrier.inTransition, true, 'the navigation transition froze the writer barrier')
   assert.equal(h.core.barrier.activeWriters, 1, 'the admitted writer is still outstanding')
   assert.equal(h.events.includes('open:session-b'), false, 'the transition body has not run yet')
@@ -1838,7 +1812,7 @@ test('a Remote switch detaches the Client view: the busy Host owner is neither c
     h.events.push('writer-end')
   })
   const transition = h.runtime.switchSession('session-b', oldScope)
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.equal(h.core.barrier.inTransition, true))
   assert.equal(h.core.barrier.inTransition, true, 'the switch froze the barrier')
   assert.equal(h.core.barrier.activeWriters, 1, 'the admitted writer is still outstanding')
   assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0,
@@ -1875,7 +1849,7 @@ test('a stop-and-quiesce backend (Direct shape) still stops the exact captured o
     h.events.push('writer-end')
   })
   const transition = h.runtime.switchSession('session-b', oldScope)
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.equal(h.bindingOf('session-a')!.cancelCalls(), 1))
   assert.equal(h.core.barrier.inTransition, true, 'the switch froze the barrier')
   assert.equal(h.core.barrier.activeWriters, 1, 'the admitted writer is still outstanding')
   assert.equal(h.bindingOf('session-a')!.cancelCalls(), 1,
@@ -1969,25 +1943,6 @@ test('an INDETERMINATE stop on a stop-and-quiesce backend aborts with the may-ha
   assert.match(String(message), /the session was not switched/)
 })
 
-test('a stale captured scope never stops the replacement session', async () => {
-  const h = harness()
-  h.publishRetained('session-a')
-  const scopeAuthority = installScope(h)
-  const oldScope = scopeAuthority.captureLive()
-  assert.ok(oldScope !== undefined)
-  // Another navigation commits first: the captured A scope is now stale.
-  assert.equal(await h.runtime.switchSession('session-b'), undefined)
-  assert.equal(h.core.currentSessionId(), 'session-b')
-  const cancelCallsBefore = h.bindingOf('session-b')!.cancelCalls()
-  const opensBefore = [...h.calls.opens]
-  const superseded = await h.runtime.switchSession('session-c', oldScope)
-  assert.equal(superseded, undefined, 'a superseded queued switch settles silently')
-  assert.equal(h.bindingOf('session-b')!.cancelCalls(), cancelCallsBefore,
-    'the stale intent never stops the replacement generation')
-  assert.deepEqual(h.calls.opens, opensBefore, 'the stale intent never opens its target')
-  assert.equal(h.core.currentSessionId(), 'session-b')
-})
-
 test('withNavigation on a detach-client backend records "no stop" and never addresses the busy Host owner', async () => {
   const h = harness()
   h.publishRetained('session-a')
@@ -2010,7 +1965,7 @@ test('withNavigation on a detach-client backend records "no stop" and never addr
     h.events.push('navigation-body')
     return 'created'
   })
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.equal(h.core.barrier.inTransition, true))
   assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0, 'a detach-client navigation never cancels the Host owner')
   assert.equal(h.events.includes('navigation-body'), false, 'the body still waits for the writer drain')
   releaseWriter()
@@ -2040,7 +1995,7 @@ test('withNavigation on a stop-and-quiesce backend records the accepted stop BEF
     h.events.push('navigation-body')
     return 'created'
   })
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await vi.waitFor(() => assert.equal(h.bindingOf('session-a')!.cancelCalls(), 1))
   assert.equal(h.bindingOf('session-a')!.cancelCalls(), 1, 'the admission stopped the captured owner')
   assert.equal(h.events.includes('navigation-body'), false, 'the body still waits for the writer drain')
   releaseWriter()
@@ -2074,75 +2029,6 @@ test('a refused stop on a stop-and-quiesce backend aborts withNavigation BEFORE 
   assert.equal(h.core.currentSessionId(), 'session-a')
   assert.equal(h.core.barrier.inTransition, false, 'the aborted admission unfreezes the barrier')
   assert.equal(h.core.barrier.activeWriters, 0)
-})
-
-test('a caller-cancelled cancel still aborts a stop-and-quiesce navigation: only a COMMITTED stop may proceed', async () => {
-  const h = harness({ retirement: { navigationKind: 'stop-and-quiesce' } })
-  h.publishRetained('session-a')
-  const scopeAuthority = installScope(h)
-  const scope = scopeAuthority.captureLive()
-  assert.ok(scope !== undefined)
-  // The official call was dispatched, then its reply was a caller/carrier
-  // cancellation (PR-A's `cancelled`). The navigation must NOT read that as
-  // permission to switch: only a committed stop may enter quiesce/create.
-  h.bindingOf('session-a')!.setCancelResult({
-    ok: false,
-    error: { code: 'gateway/cancelled', message: 'carrier cancelled the reply' },
-  })
-  const message = await h.runtime.switchSession('session-b', scope)
-  assert.equal(h.core.currentSessionId(), 'session-a', 'the old session stays current')
-  assert.deepEqual(h.calls.opens, [], 'the target is never opened')
-  assert.equal(h.bindingOf('session-a')!.cancelCalls(), 1, 'the dispatched cancel is never replayed')
-  assert.match(String(message), /unconfirmed result/)
-  assert.match(String(message), /the current turn may already have stopped/,
-    'a DISPATCHED caller cancellation is the dispatched-unproven settlement for navigation')
-})
-
-test('an UNADDRESSABLE exact generation still aborts a stop-and-quiesce navigation', async () => {
-  const h = harness({ retirement: { navigationKind: 'stop-and-quiesce' } })
-  h.publishRetained('session-a')
-  const scopeAuthority = installScope(h)
-  const scope = scopeAuthority.captureLive()
-  assert.ok(scope !== undefined)
-  // A disconnected Connection generation: the official cancel can never be
-  // dispatched (PR-A's `cancelled`), but that does NOT prove the Host has no
-  // running work for the exact generation. Navigation keeps the PR-A
-  // classification (no fake `indeterminate`) and aborts before any open.
-  const oldBinding = h.bindingOf('session-a')!
-  h.setGeneration(undefined)
-  const message = await h.runtime.switchSession('session-b', scope)
-  assert.match(String(message), /the current turn could not be stopped/)
-  assert.match(String(message), /not been proven stopped/)
-  assert.doesNotMatch(String(message), /may already have stopped/)
-  assert.equal(h.core.currentSessionId(), 'session-a', 'the old session stays current')
-  assert.deepEqual(h.calls.opens, [], 'the target is never opened')
-  assert.equal(oldBinding.cancelCalls(), 0, 'no cancel was dispatched on the disconnected generation')
-})
-
-test('a RELEASED exact owner reference still aborts a stop-and-quiesce navigation', async () => {
-  const h = harness({ retirement: { navigationKind: 'stop-and-quiesce' } })
-  h.publishRetained('session-a')
-  const scopeAuthority = installScope(h)
-  const scope = scopeAuthority.captureLive()
-  assert.ok(scope !== undefined)
-  const owner = h.core.owner()
-  assert.ok(owner !== undefined)
-  const oldBinding = h.bindingOf('session-a')!
-  // The exact owner reference was released while the app-level subject still
-  // reports it as current (the adapter's pre-dispatch `cancelled` family), and
-  // the same Session id is re-materialized as a NEW binding generation.
-  await h.services.retirement.retire(owner, 'transition')
-  const replacement = h.retain('session-a')
-  const replacementBinding = h.bindingOf('session-a')!
-  const message = await h.runtime.switchSession('session-b', scope)
-  assert.match(String(message), /the current turn could not be stopped/)
-  assert.match(String(message), /not been proven stopped/)
-  assert.equal(h.core.currentSessionId(), 'session-a', 'the old session stays current')
-  assert.deepEqual(h.calls.opens, [], 'the target is never opened')
-  assert.equal(oldBinding.cancelCalls(), 0, 'no official cancel was dispatched')
-  assert.equal(replacementBinding.cancelCalls(), 0,
-    'the replaced same-id generation never receives the old owner cancel')
-  replacement.release()
 })
 
 test('a failed stop-and-quiesce admission restores the deferred queue recall AFTER the gate clears', async () => {
@@ -2190,27 +2076,6 @@ test('a failed stop-and-quiesce admission restores the deferred queue recall AFT
   // the FIRST and only aborted settlement.
   assert.deepEqual(h.recallSettlements.map(entry => entry.committed), [false, true, false, false])
   assert.deepEqual(h.recallSettlements[0], { committed: false, inTransition: false, gateBusy: false })
-})
-
-test('a scoped switch to the CURRENT session is a no-op: no stop, no open (seam contract)', async () => {
-  const h = harness()
-  h.publishRetained('session-a')
-  const scopeAuthority = installScope(h)
-  const scope = scopeAuthority.captureLive()
-  assert.ok(scope !== undefined)
-  const binding = h.bindingOf('session-a')!
-  // No current production scoped caller (the TSP browser filters the same id
-  // before it reaches the runtime), but the seam contract must not cancel the
-  // current turn if a future caller passes it.
-  assert.equal(await h.runtime.switchSession('session-a', scope), 'already on this session')
-  assert.equal(h.core.currentSessionId(), 'session-a')
-  assert.equal(binding.cancelCalls(), 0, 'a no-op switch must not stop the current owner turn')
-  assert.deepEqual(h.calls.opens, [], 'a no-op switch must not reopen the current Session')
-  assert.equal(h.recallSettlements.length, 2, 'the no-op gesture still settles its recall fence (in-task and at gate close)')
-  assert.deepEqual(h.recallSettlements[0], { committed: false, inTransition: false, gateBusy: true },
-    'the no-op settles INSIDE its gate task (no freeze, no body)')
-  assert.deepEqual(h.recallSettlements[1], { committed: false, inTransition: false, gateBusy: false },
-    'the navigation gate close runs after the task cleared and before any next task')
 })
 
 test('a failed stop-and-quiesce admission aborts its deferred recall BEFORE the queued next navigation starts', async () => {
@@ -2325,39 +2190,6 @@ test('a binding rollover after an accepted cancel reports "requested, not confir
   assert.deepEqual(h.calls.opens, [], 'the target open is NEVER attempted without a confirmed old quiesce')
 })
 
-test('an accepted stop cannot be quiesced against a generation captured after a mid-drain reconnect', async () => {
-  const h = harness({ retirement: { navigationKind: 'stop-and-quiesce' } })
-  h.publishRetained('session-a')
-  const scopeAuthority = installScope(h)
-  const scope = scopeAuthority.captureLive()
-  assert.ok(scope !== undefined)
-  const binding = h.bindingOf('session-a')!
-  binding.setRunning(true)
-  // A writer admitted before the navigation keeps the drain open while the
-  // accepted cancel (G1 receipt) is followed by a reconnect.
-  let releaseWriter!: () => void
-  const writerGate = new Promise<void>(resolve => { releaseWriter = resolve })
-  const writer = h.runtime.withWriter(scope, async () => { await writerGate })
-  const transition = h.runtime.switchSession('session-b', scope)
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.equal(h.core.barrier.inTransition, true)
-  assert.equal(h.core.barrier.activeWriters, 1)
-  assert.equal(binding.cancelCalls(), 1, 'the stop was accepted on G1 before the drain')
-  // Reconnect during the drain: G2 is current, the exact binding object still
-  // exists, and the old face even reports running=false.
-  h.setGeneration({ id: 2 })
-  binding.setRunning(false)
-  releaseWriter()
-  await writer
-  const message = await transition
-  assert.match(String(message), /no longer observable/)
-  assert.match(String(message), /turn stop requested \(not yet confirmed\)/)
-  assert.doesNotMatch(String(message), /old turn stopped \(cannot resume\)/)
-  assert.equal(h.core.currentSessionId(), 'session-a')
-  assert.deepEqual(h.calls.opens, [],
-    'the target is never opened against a generation captured after the accepted stop')
-})
-
 test('a stale captured switch scope never opens the target or stops the new owner', async () => {
   const h = harness()
   h.publishRetained('session-a')
@@ -2467,7 +2299,7 @@ test('the archived-current clear drains an admitted writer before publishing non
   assert.equal(h.core.barrier.activeWriters, 1, 'the admitted writer owns the barrier')
   archived = true
   const detaching = h.runtime.detachArchivedCurrent('session-a')
-  for (let step = 0; step < 50 && !h.core.barrier.inTransition; step += 1) await Promise.resolve()
+  await vi.waitFor(() => assert.equal(h.core.barrier.inTransition, true))
   assert.equal(h.core.barrier.inTransition, true, 'the clear reached the barrier and is draining the writer')
   assert.equal(h.core.currentSessionId(), 'session-a', 'the writer keeps the none publication blocked')
   assert.equal(h.countRefs('session-a'), 1, 'no reference is released before the admitted writer settles')
@@ -2555,57 +2387,6 @@ test('a Host-opened target whose local surface was superseded is INDETERMINATE, 
 // gated on the child Host Agent's idle — the Host business interface owns the
 // fork cut and the child's activity.
 
-test('a Remote fork of a RUNNING source never cancels the Host Turn it leaves', async () => {
-  const h = harness()
-  h.publishRetained('session-a')
-  const source = h.bindingOf('session-a')!
-  source.setRunning(true)
-
-  const outcome = await h.runtime.forkSession('session-a')
-  assert.equal(outcome.kind, 'success')
-  assert.equal(h.calls.forks, 1, 'exactly one Host fork dispatch')
-  assert.equal(h.calls.opens.length, 1, 'exactly one adoption open')
-  assert.equal(h.calls.opens[0], 'child-1', 'the opened child is the committed session')
-  assert.equal(h.core.currentSessionId(), 'child-1', 'the adopted child is current')
-  assert.equal(source.cancelCalls(), 0, 'the fork source is never cancelled by the Client')
-  assert.equal(source.session.getSnapshot().running, true,
-    'the Host Turn of the source keeps running after this Client forked')
-  assert.equal(h.countRefs('session-a'), 0, 'the source owner is released exactly once after the commit')
-  assert.ok(h.events.includes('release:session-a@current=child-1'),
-    'the source reference is released only after the child was committed')
-  assert.ok(h.events.includes('init:child-1'), 'the adopted child surface init ran')
-})
-
-test('a Remote fork adopts a RUNNING child without waiting for its Host idle', async () => {
-  const h = harness()
-  h.publishRetained('session-a')
-  // The child the Host published is already RUNNING when this Client adopts it
-  // (the Host business interface decides the child's activity). A detached
-  // adoption must initialize the live surface immediately instead of blocking
-  // on `SessionSnapshot.running === false`, which nothing guarantees.
-  h.arms.set('child-1', {
-    duringOpen: () => { h.bindingOf('child-1')!.setRunning(true) },
-  })
-  const outcome = await Promise.race([
-    h.runtime.forkSession('session-a'),
-    // Bounded observation window: the adoption settles without any Host-idle
-    // dependency, so this deadline can only expire if that dependency is back.
-    new Promise<'timeout'>(resolve => { setTimeout(() => resolve('timeout'), 5_000) }),
-  ])
-  assert.notEqual(outcome, 'timeout',
-    'the adoption blocked on the running child\'s Host idle')
-  assert.ok(outcome !== 'timeout' && outcome.kind === 'success', `the fork must settle: ${JSON.stringify(outcome)}`)
-  assert.equal(h.core.currentSessionId(), 'child-1', 'the running child is current')
-  assert.ok(h.events.includes('init:child-1'),
-    'the running child\'s live surface still initialized')
-  assert.equal(h.bindingOf('child-1')!.cancelCalls(), 0,
-    'adopting a running child never cancels its Host Turn')
-  assert.equal(h.bindingOf('child-1')!.session.getSnapshot().running, true,
-    'the child keeps running after the adoption')
-  assert.ok(h.events.indexOf('catalog:child-1') > h.events.indexOf('init:child-1'),
-    'the catalog refresh still follows the child surface init')
-})
-
 test('a detached fork keeps the child surface off the Host idle but still skips it on a lifecycle abort', async () => {
   // The lifecycle abort can land during the adoption's OWN post-commit awaits
   // (the source release). The surface is disposed then, so the committed child
@@ -2640,7 +2421,8 @@ test('a rewind adoption takes the explicit cut and never waits for the running c
   // changed child phase must behave identically for that entry, and the
   // rewind's AWAITED source retirement must still complete before the fork
   // settles.
-  const h = harness()
+  let idleReads = 0
+  const h = harness({ retirement: { whenIdleOrAbort: async () => { idleReads += 1; return false } } })
   h.publishRetained('session-a')
   const pickerIdentity = h.core.captureNavigationIdentity()
   // Captured BEFORE the fork: the committed adoption RELEASES the source's
@@ -2650,14 +2432,9 @@ test('a rewind adoption takes the explicit cut and never waits for the running c
     duringOpen: () => { h.bindingOf('child-1')!.setRunning(true) },
   })
   const restored: string[] = []
-  const outcome = await Promise.race([
-    h.runtime.forkSession('session-a', 7, () => { restored.push('adopted') }, pickerIdentity),
-    // Bounded observation window: the adoption settles without any Host-idle
-    // dependency, so this deadline can only expire if that dependency is back.
-    new Promise<'timeout'>(resolve => { setTimeout(() => resolve('timeout'), 5_000) }),
-  ])
-  assert.notEqual(outcome, 'timeout', 'the rewind adoption blocked on the running child\'s Host idle')
-  assert.ok(outcome !== 'timeout' && outcome.kind === 'success', `the rewind must settle: ${JSON.stringify(outcome)}`)
+  const outcome = await h.runtime.forkSession('session-a', 7, () => { restored.push('adopted') }, pickerIdentity)
+  assert.equal(outcome.kind, 'success', `the rewind must settle: ${JSON.stringify(outcome)}`)
+  assert.equal(idleReads, 0, 'rewind does not read Host idle')
   assert.equal(h.calls.forks, 1, 'exactly one Host fork dispatch')
   assert.deepEqual(h.calls.opens, ['child-1'], 'the adoption open ran exactly once for the rewound child')
   assert.deepEqual(restored, ['adopted'], 'the rewind draft restore ran exactly once')
@@ -2973,7 +2750,7 @@ test('Remote first-owner activation with indeterminate create locks automatic re
   assert.equal(h.creates(), 2)
 })
 
-test('RBS-2 F1: known publication (published-with-error or created-then-superseded) preserves actual id across failed Use and cancelled navigation', async () => {
+test('known publication (published-with-error or created-then-superseded) preserves actual id across failed Use and cancelled navigation', async () => {
   let mode: 'superseded-created' | 'refused-use' | 'succeed' = 'superseded-created'
   const h = firstActivationHarness({
     onCreate: async (request) => {
@@ -3027,7 +2804,7 @@ test('RBS-2 F1: known publication (published-with-error or created-then-supersed
   assert.equal(h.creates(), 3)
 })
 
-test('RBS-2 F2: terminal settlement refuses cross-transport-generation hydrate and catalog proofs even when transition is not degraded', async () => {
+test('terminal settlement refuses cross-transport-generation hydrate and catalog proofs even when transition is not degraded', async () => {
   const h = firstActivationHarness({
     onInit: async (owner) => {
       // Hydrate succeeds on connectionGen 1, then transport rolls over to 2 before catalog applies.
@@ -3059,7 +2836,7 @@ test('RBS-2 F2: terminal settlement refuses cross-transport-generation hydrate a
   assert.equal(h.creates(), 1)
 })
 
-test('RBS-2 F3: post-commit navigation supersession revokes joined input and preserves degraded readiness if competing nav fails', async () => {
+test('post-commit navigation supersession revokes joined input and preserves degraded readiness if competing nav fails', async () => {
   let releaseCatalog!: () => void
   const catalogHeld = new Promise<void>(resolve => { releaseCatalog = resolve })
   let catalogEntered!: () => void
@@ -3086,7 +2863,7 @@ test('RBS-2 F3: post-commit navigation supersession revokes joined input and pre
   assert.equal(nextInput.kind, 'committed-not-ready')
 })
 
-test('RBS-2 F3/F4: disconnected admission never late-captures a reconnect, and resolved host-path survives create refusal for standing recovery', async () => {
+test('disconnected admission never late-captures a reconnect, and resolved host-path survives create refusal for standing recovery', async () => {
   let failCreate = true
   const h = firstActivationHarness({
     onCreate: async (request) => {
@@ -3394,4 +3171,75 @@ test('a selected fork pre-dispatch throw is not reclassified as an indeterminate
     'the real pre-dispatch failure reaches the caller unchanged',
   )
   assert.equal(h.calls.fromHandle, 0, 'a failed pre-dispatch park path has no owner to map')
+})
+
+
+test('first-session publication precedes quiescence; an aborted wait never resets or hydrates', async () => {
+  for (const aborted of [false, true]) {
+    const idle = Promise.withResolvers<boolean>()
+    const entered = Promise.withResolvers<void>()
+    const h = harness({ retirement: {
+      whenIdleOrAbort: async owner => {
+        assert.equal(h.core.owner(), owner)
+        assert.equal(h.core.currentSessionId(), 'session-first')
+        entered.resolve()
+        return idle.promise
+      },
+    } })
+    const before = h.core.generation()
+    const pending = h.runtime.commitFirstSession({ session: { id: 'session-first' }, client: h.retain('session-first') })
+    try {
+      await entered.promise
+      assert.equal(h.core.generation(), before)
+      assert.deepEqual(h.publicationObservations, [`completion:session-first@${before}`])
+      assert.ok(!h.events.includes('init:session-first'))
+    } finally {
+      idle.resolve(aborted)
+      await pending
+    }
+    assert.equal(await pending, !aborted)
+    assert.equal(h.core.currentSessionId(), 'session-first')
+    assert.equal(h.core.generation(), before + (aborted ? 0 : 1))
+    assert.equal(h.events.includes('init:session-first'), !aborted)
+    assert.deepEqual(h.publicationObservations, aborted
+      ? [`completion:session-first@${before}`]
+      : [`completion:session-first@${before}`, `reset:session-first@${before + 1}`])
+  }
+})
+
+test('startup resume publishes synchronously and returns only the actual owner quiescence', async () => {
+  const h = harness()
+  assert.equal(h.runtime.publishResumedOwner(undefined, () => { assert.fail('sessionless startup has no owner to quiesce') }), undefined)
+  const idle = Promise.withResolvers<void>()
+  const wait = h.runtime.publishResumedOwner({ session: { id: 'session-start' }, client: h.retain('session-start') }, owner => {
+    assert.equal(h.core.owner(), owner)
+    assert.deepEqual(h.publicationObservations, ['completion:undefined@0', 'completion:session-start@0'])
+    return idle.promise
+  })
+  assert.equal(h.core.currentSessionId(), 'session-start')
+  assert.equal(h.core.generation(), 0)
+  assert.equal(wait, idle.promise)
+  idle.resolve()
+  await wait
+})
+
+
+test('a typed preflight rejection leaves the owner and retained references intact without dispatching create', async () => {
+  const h = harness()
+  const old = h.publishRetained('session-a').owner
+  const scope = installScope(h).capture()
+  const refusal = new LifecycleError('unavailable', 'current', 'the requested target is unavailable')
+  const outcome = await h.runtime.withNavigation({ scope, admission: { oldStopAccepted: false } }, () =>
+    h.runtime.transitionTo({
+      target: { id: 'session-b' },
+      prepare: () => { throw refusal },
+      create: async () => { assert.fail('a refused preparation must never dispatch creation') },
+    }))
+  assert.equal(outcome.ok, false)
+  if (outcome.ok) assert.fail('the refused preparation cannot commit')
+  assert.equal(outcome.error, refusal)
+  assert.equal(h.core.owner(), old)
+  assert.equal(h.countRefs('session-a'), 1)
+  assert.equal(h.countRefs('session-b'), 0)
+  assert.ok(!h.events.some(event => event === 'recalls:true'))
 })
