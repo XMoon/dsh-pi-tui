@@ -26,9 +26,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { Context } from '@deepseek-ai/cordis'
@@ -44,7 +43,6 @@ import {
   disposeContext,
   installVirtualProcessTerminal,
   makeHarness,
-  settle,
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -97,16 +95,10 @@ function placeArtifact(path: string, plainJsonl: string): void {
   writeFileSync(path, Buffer.concat([head, rest]))
 }
 
-/**
- * The frozen sizes with the fragments the MEASURED frames actually paint: the
- * 80x10 viewport scrolls the transcript to the refusal's tail (so its card is
- * above the viewport while the tail fragment is on screen), while 120/44 keep
- * the beginning of the official sentence and the Session card.
- */
 const SIZES = [
-  { columns: 120, rows: 40, cardVisible: true, fragments: ['transition failed', 'contains event type', 'refusing to interpret the log'] },
-  { columns: 80, rows: 10, cardVisible: false, fragments: ['not marked ignorable', 'refusing to interpret the log'] },
-  { columns: 44, rows: 20, cardVisible: true, fragments: ['transition failed', 'contains event type', '"totally/unknown-event"', 'this harness', 'refusing to interpret the log'] },
+  { columns: 120, rows: 40, cardVisible: true },
+  { columns: 80, rows: 10, cardVisible: false },
+  { columns: 44, rows: 20, cardVisible: true },
 ] as const
 
 for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Workspace excludes an unlistable log and surfaces a refused body at ${columns}x${rows}`, async t => {
@@ -115,7 +107,7 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
   // storage directory must not truncate the raw-log suffix removal and leave a
   // path fragment that scrolls the Session card out.
   const previousTmp = process.env.TMPDIR
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // A UNIQUE lifecycle-owned root (never a fixed shared path): two test
   // processes must not share a temp directory, or one process's cleanup could
   // delete the other's real Session artifacts. The prefix keeps the legal
@@ -236,11 +228,7 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
   const view = (): string => vt.getViewport().map(line => line.replace(/\u001b\[[0-9;]*m/g, '')).join('\n')
   // The REAL agent loop resumes the stored Session: wait (bounded) for the
   // runner's first painted frame instead of assuming a fixed number of ticks.
-  for (let attempt = 0; attempt < 80 && !view().includes('dsh-pi-tui'); attempt += 1) {
-    await settle()
-    await new Promise(resolve => setTimeout(resolve, 25))
-    await vt.waitForRender()
-  }
+  await waitUntil(() => view().includes('dsh-pi-tui'), 'the resumed runner is painted')
   assert.match(view(), /dsh-pi-tui/u, `the real runner painted:\n${view()}`)
 
   // ── The SOURCE fact: the same tree, opened by id ──
@@ -254,11 +242,8 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
 
   // ── The real workspace: the excluded log is NEVER presented, the refused body IS ──
   vt.sendInput('/sessions')
-  await settle()
   await vt.waitForRender()
   vt.sendInput('\r')
-  await settle()
-  await vt.waitForRender()
   // `waitForRender()` proves a FRAME, not that the async Session listing
   // committed: the workspace opens immediately and `Loading sessions…` is a
   // legitimate intermediate state. Wait for the FINAL roster before judging it.
@@ -292,7 +277,6 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
   vt.sendInput('\r')
   await vt.waitForRender()
   vt.sendInput('\r')
-  await settle()
   // The refusal arrives through the production notice slot; a fixed 60 ms is
   // not a guarantee under CI load. Wait for the OFFICIAL message itself.
   const currentNoticeText = (): string | undefined =>
@@ -327,10 +311,8 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
   assert.ok(after.includes('refusedx'), 'the refused row is the one this Enter selected')
   assert.doesNotMatch(after, /type a message to start a session/u,
     'a refused log is never presented as an empty Session')
-  if (columns >= 120) {
-    assert.ok(after.includes('transition failed') && after.includes('totally/unknown-event'),
-      `the painted workspace carries the official refusal at ${columns} columns:\n${after}`)
-  }
+  assert.ok(after.includes('transition failed'), `the painted workspace carries the refusal at ${columns} columns:\n${after}`)
+  if (columns >= 120) assert.ok(after.includes(UNKNOWN_EVENT))
 
   // ── The artifacts are never rewritten by listing or by a refused open ──
   for (const [path, before] of bytesBefore) {
