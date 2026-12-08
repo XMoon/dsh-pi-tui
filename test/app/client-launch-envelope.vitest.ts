@@ -7,11 +7,11 @@
  * Evidence level: structural. These exercise the pure boundary functions of
  * the real Client entry (no process/Host is started); the real public `dsh`
  * path is the packed smoke's job.
- * @module @xmoon76/dsh-pi-tui/m6-2a-public-client-launch.test
+ * @module @xmoon76/dsh-pi-tui/client-launch-envelope.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   decodeClientLaunchEnvelope,
   surfaceStartupFacts,
@@ -151,16 +151,12 @@ test('rejects an illegal backendSource value or source', () => {
 
 // ── surface failure sanitization (R2-02) ─────────────────────────────────
 
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import {
   handoffStartupFailureLine,
-  reportSurfaceClientFatal,
   surfaceStartupFailureLine,
   sanitizeSurfaceText,
 } from '../../src/app/remote-process/local-client-entry.ts'
 import { LocalScopeError } from '../../src/app/remote-process/local-scope.ts'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 test('surface failure line strips paths, URLs and control characters from an entry error', () => {
   const error = new Error('local client entry: could not open /home/user/.dsh/profiles/pi-tui/x at http://127.0.0.1:9999/launch\u001b[31mBOOM')
@@ -259,22 +255,4 @@ test('terminal failure summaries survive a hostile thrown proxy', () => {
   })
   assert.doesNotThrow(() => surfaceStartupFailureLine(hostile, 'pi-tui'))
   assert.doesNotThrow(() => handoffStartupFailureLine(hostile))
-})
-
-test('reportSurfaceClientFatal writes the private file and appends its safe locator', t => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-surface-fatal-')
-  const line = reportSurfaceClientFatal(
-    Object.assign(new Error("Cannot find package '@deepseek-ai/dsh-client-store'"), { code: 'ERR_MODULE_NOT_FOUND' }),
-    'pi-tui',
-    'client-assembly',
-    false,
-    { DSH_HOME: home },
-  )
-  assert.match(line, /CLIENT_MODULE_MISSING/u)
-  assert.match(line, /Client diagnostics: \$DSH_HOME\/logs\/pi-tui-client\/startup-[0-9a-f-]+\.log/u)
-  assert.ok(!line.includes(home), 'the terminal locator never carries the private absolute path')
-  const directory = join(home, 'logs', 'pi-tui-client')
-  assert.equal(existsSync(directory), true)
-  assert.equal(readFileSync(join(directory, line.match(/startup-[0-9a-f-]+\.log/u)![0]), 'utf8').includes('ERR_MODULE_NOT_FOUND'), true)
 })

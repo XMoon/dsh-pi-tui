@@ -4,11 +4,11 @@
  *
  * Evidence level: product unit + real filesystem. Every writer case uses a
  * test-owned temporary DSH_HOME and real filesystem objects (no mocked write).
- * @module @xmoon76/dsh-pi-tui/client-fatal-diagnostics.test
+ * @module @xmoon76/dsh-pi-tui/client-fatal-diagnostics.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import {
   chmodSync,
   existsSync,
@@ -27,15 +27,16 @@ import {
   writeAllBytes,
   writeClientFatalDiagnostic,
 } from '../../src/app/remote-process/client-fatal-diagnostics.ts'
+import { reportSurfaceClientFatal } from '../../src/app/remote-process/local-client-entry.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 function fixture(t: TestContext): { life: TestLifecycle; home: string; env: NodeJS.ProcessEnv } {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-client-fatal-')
   return { life, home, env: { DSH_HOME: home } }
 }
 
-test('writes one 0700/0600 private file with the real module error and stack', t => {
+test('surface fatal reports the one private file containing the real module error and stack', t => {
   const { home, env } = fixture(t)
   const error = Object.assign(
     new Error("Cannot find package '@deepseek-ai/dsh-client-store' imported from /private/profile/client-bootstrap.mjs"),
@@ -44,13 +45,15 @@ test('writes one 0700/0600 private file with the real module error and stack', t
       stack: "Error: Cannot find package '@deepseek-ai/dsh-client-store'\n    at Module._resolveFilename (node:internal/modules/cjs/loader:123:45)",
     },
   )
-  const result = writeClientFatalDiagnostic(error, 'client-assembly', env)
-  assert.equal(result.kind, 'written')
-  if (result.kind !== 'written') return
-  assert.match(result.fileName, /^startup-[0-9a-f-]+\.log$/u)
+  const line = reportSurfaceClientFatal(error, 'pi-tui', 'client-assembly', false, env)
+  assert.match(line, /CLIENT_MODULE_MISSING/u)
+  const locator = /Client diagnostics: \$DSH_HOME\/logs\/pi-tui-client\/(startup-[0-9a-f-]+\.log)/u.exec(line)
+  assert.ok(locator?.[1])
+  assert.ok(!line.includes(home), 'the terminal locator never carries the private absolute path')
   const directory = join(home, 'logs', 'pi-tui-client')
+  assert.deepEqual(readdirSync(directory), [locator[1]], 'one fatal produces one artifact')
   assert.equal(statSync(directory).mode & 0o777, 0o700, 'Client directory is private 0700')
-  const file = join(directory, result.fileName)
+  const file = join(directory, locator[1])
   const fileStats = statSync(file)
   assert.equal(fileStats.mode & 0o777, 0o600, 'fatal file is private 0600')
   const text = readFileSync(file, 'utf8')
@@ -205,16 +208,13 @@ test('known credential carriers are redacted in the file and the locator has no 
     'token="secret-quoted" password=\'secret-single\'',
     'token=\\"secret escaped space\\"',
   ].join('\n'))
-  const preview = clientFatalErrorDetails(error, 'client-assembly')
-  for (const secret of ['secret-auth', 'secret-cookie', 'secret-set-cookie', 'secret-connect', 'secret-token', 'secret-pass', 'secret-access', 'secret-quoted', 'secret-single', 'secret escaped space']) {
-    assert.ok(!preview.text.includes(secret), `secret leaked: ${secret}`)
-  }
-  assert.match(preview.text, /<redacted>/u)
   const result = writeClientFatalDiagnostic(error, 'client-assembly', env)
   assert.equal(result.kind, 'written')
-  if (result.kind !== 'written') return
   const text = readFileSync(join(home, 'logs', 'pi-tui-client', result.fileName), 'utf8')
-  assert.ok(!text.includes('secret-token'))
+  for (const secret of ['secret-auth', 'secret-cookie', 'secret-set-cookie', 'secret-connect', 'secret-token', 'secret-pass', 'secret-access', 'secret-quoted', 'secret-single', 'secret escaped space']) {
+    assert.ok(!text.includes(secret), `secret leaked: ${secret}`)
+  }
+  assert.match(text, /<redacted>/u)
   const locator = clientDiagnosticLocation(result)
   assert.ok(!locator.includes(home), 'the locator never echoes the private absolute home')
   assert.match(locator, /^Client diagnostics: \$DSH_HOME\/logs\/pi-tui-client\/startup-[0-9a-f-]+\.log/u)
