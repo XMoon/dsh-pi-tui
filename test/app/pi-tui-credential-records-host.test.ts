@@ -153,7 +153,7 @@ test('IN_PROCESS: a Host without the credentials store still mounts the bridge a
   // The bridge is constructed directly because the runtime's other rows are
   // irrelevant here; `inject` is only ['typert'], so a missing credentials
   // service cannot keep the runtime fiber from completing (asserted in
-  // `test/app/pi-tui-host-runtime.test.ts`).
+  // `test/app/pi-tui-host-runtime.vitest.ts`).
   assert.deepEqual(PiTuiCredentialRecordsHostService.inject, ['typert'])
   const ctx = new Context()
   new PiTuiCredentialRecordsHostService(ctx, { credentials: () => undefined })
