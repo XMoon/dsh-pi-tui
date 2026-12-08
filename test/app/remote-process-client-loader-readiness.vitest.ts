@@ -12,11 +12,11 @@
  * builtin entry is the real upstream gate; an abort/failure must leave the
  * pump unstarted.
  *
- * @module @xmoon76/dsh-pi-tui/remote-process-client-loader-readiness.test
+ * @module @xmoon76/dsh-pi-tui/remote-process-client-loader-readiness.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import * as connectionClient from '@deepseek-ai/dsh-client-connection/client'
@@ -70,7 +70,7 @@ async function installGate(ctx: Context): Promise<ReturnType<typeof createIntera
 }
 
 test('the official Gateway does not start until the Loader gate, Session resolver and root listeners are ready', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const ctx = new Context()
@@ -139,7 +139,7 @@ test('the official Gateway does not start until the Loader gate, Session resolve
 })
 
 test('a cancelled startup disposes the Gateway before the Loader barrier settles', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const ctx = new Context()
@@ -158,7 +158,7 @@ test('a cancelled startup disposes the Gateway before the Loader barrier settles
 })
 
 test('a missing Session resolver fails the production gate before the real Gateway starts', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const ctx = new Context()

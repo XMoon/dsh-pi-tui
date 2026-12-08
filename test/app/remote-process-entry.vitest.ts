@@ -8,11 +8,11 @@
  * The real two-PID / tarball qualification lives in the evidence package's
  * process harness (A0-T01…T05).
  *
- * @module @xmoon76/dsh-pi-tui/remote-process-entry.test
+ * @module @xmoon76/dsh-pi-tui/remote-process-entry.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -225,6 +225,7 @@ test('releasing the entry control channel pauses stdin, drops only its own liste
 
 test('the attached control channel still serves status and shutdown before it is released', async () => {
   const stdin = fakeControlStdin()
+  stdin.addForeignListener()
   const seen: string[] = []
   const channel = attachEntryControl(request => {
     seen.push(request.op)
@@ -239,9 +240,12 @@ test('the attached control channel still serves status and shutdown before it is
   // The control `shutdown` op releases the channel itself; the shutdown owner
   // then only has to call the SAME idempotent release.
   assert.equal(stdin.paused, true)
-  assert.equal(stdin.listeners.size, 0)
+  assert.equal(stdin.listeners.size, 1)
   channel.release()
-  assert.equal(stdin.listeners.size, 0)
+  assert.equal(stdin.listeners.size, 1)
+  stdin.emit('foreign')
+  assert.equal(stdin.foreign.at(-1), 'foreign')
+  assert.deepEqual(seen, ['status', 'shutdown'])
 })
 
 test('a post-boot failure drains the HMR transaction queue before the Host disposes', async () => {
@@ -323,16 +327,7 @@ test('a successful Client dispose keeps the requested code and reports no failur
   assert.deepEqual(records, [])
 })
 
-test('the stop coordinator primary carries every nested cleanup cause and never mutates a frozen error', () => {
-  const failure = new Error('primary stop failure')
-  failure.cause = new Error('pre-existing cause')
-  const primary = clientFatalPrimaryWithCleanup(failure, [new Error('cleanup one'), new Error('cleanup two')])
-  const preview = clientFatalErrorDetails(primary, 'client-runtime')
-  assert.match(preview.text, /error\.message: primary stop failure/u)
-  assert.match(preview.text, /pre-existing cause/u)
-  assert.match(preview.text, /cleanup one/u)
-  assert.match(preview.text, /cleanup two/u)
-
+test('the stop coordinator preserves cleanup causes without mutating a frozen primary', () => {
   const frozen = Object.freeze(new Error('frozen primary'))
   const merged = clientFatalPrimaryWithCleanup(frozen, [new Error('frozen cleanup')])
   assert.doesNotThrow(() => clientFatalPrimaryWithCleanup(frozen, [new Error('frozen cleanup')]))
@@ -342,7 +337,7 @@ test('the stop coordinator primary carries every nested cleanup cause and never 
 })
 
 test('the stop-coordinator report writes one file with the primary and every nested cleanup cause', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('stop-fatal-report-')
   const failure = new Error('primary stop failure')
   failure.cause = new Error('pre-existing cause')
@@ -620,7 +615,7 @@ function writePackage(root: string, options: { version?: string; dshVersion?: st
 }
 
 function reexecFixture(t: TestContext): { readonly packageRoot: string; readonly intent: ClientReexecIntent } {
-  const root = testLifecycle(t).tempDir('dsh-pr3-reexec-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-reexec-')
   const packageRoot = join(root, 'package')
   writePackage(packageRoot)
   const target = inspectClientReexecTarget(packageRoot, '0.2.1-rc.4')
@@ -641,7 +636,7 @@ function reexecFixture(t: TestContext): { readonly packageRoot: string; readonly
 }
 
 test('the reexec target must be a real package pinned to the same DSH runtime', t => {
-  const root = testLifecycle(t).tempDir('dsh-pr3-target-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-target-')
   const packageRoot = join(root, 'package')
   writePackage(packageRoot)
   const target = inspectClientReexecTarget(packageRoot, '0.2.1-rc.4')
@@ -703,7 +698,7 @@ test('the reexec target must be a real package pinned to the same DSH runtime', 
 })
 
 test('the real reexec spawn runs a Client from an external dist symlink that locates this package root', async t => {
-  const root = testLifecycle(t).tempDir('dsh-pr3-reexec-symlink-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-reexec-symlink-')
   const packageRoot = join(root, 'package')
   writePackage(packageRoot)
   const sharedDist = join(root, 'shared-dist')
@@ -758,7 +753,7 @@ test('the real reexec spawn runs a Client from an external dist symlink that loc
 })
 
 test('the default reexec target resolves through the active official profile', t => {
-  const root = testLifecycle(t).tempDir('dsh-pr3-profile-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-profile-')
   const profileDir = join(root, 'profile')
   mkdirSync(join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui'), { recursive: true, mode: 0o700 })
   writeFileSync(join(profileDir, 'package.json'), '{"name":"fixture-profile","private":true}\n')
@@ -979,7 +974,7 @@ test('the ONE reexec latch separates the manual command from the qualification s
 })
 
 test('the replacement target marker is read from the real manifest and gates the private handoff', t => {
-  const root = testLifecycle(t).tempDir('dsh-pr3-osc-handoff-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-osc-handoff-')
   const supportedRoot = join(root, 'supported')
   writePackage(supportedRoot, { programResumeHandoff: true })
   const supported = inspectClientReexecTarget(supportedRoot, '0.2.1-rc.4')
@@ -999,7 +994,7 @@ test('the replacement target marker is read from the real manifest and gates the
 })
 
 test('a v1 replacement receives the capability; an old target and ACP never do', t => {
-  const root = testLifecycle(t).tempDir('dsh-pr3-osc-env-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-osc-env-')
   const packageRoot = join(root, 'package')
   writePackage(packageRoot, { programResumeHandoff: true })
   const target = inspectClientReexecTarget(packageRoot, '0.2.1-rc.4')
@@ -1070,6 +1065,7 @@ test('the replacement Client environment strips old qualification state and carr
     SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1',
     SPLIT_PROCESS_CLIENT_OMIT_COOKIE: '1',
     SPLIT_PROCESS_CLIENT_PRESET: 'preset',
+    SPLIT_PROCESS_CLIENT_LAUNCH_V1: JSON.stringify({ version: 1, sessionLaunch: { kind: 'continue' } }),
     SPLIT_PROCESS_CLIENT_MODE: 'qualification',
     SPLIT_PROCESS_CLIENT_SESSION: 'stale-session',
     SPLIT_PROCESS_CLIENT_RECORD_FILE: '/record/surface.jsonl',
@@ -1094,6 +1090,7 @@ test('the replacement Client environment strips old qualification state and carr
     'SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK',
     'SPLIT_PROCESS_CLIENT_OMIT_COOKIE',
     'SPLIT_PROCESS_CLIENT_PRESET',
+    'SPLIT_PROCESS_CLIENT_LAUNCH_V1',
   ]) {
     assert.equal(env[name], undefined, `${name} leaked into the replacement Client`)
   }

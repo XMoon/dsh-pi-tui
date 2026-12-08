@@ -1,8 +1,8 @@
 /**
  * M6-2A public Client launch: the private v1 envelope decoder that carries the
  * public `sessionLaunch`/`presetId` intent into the surface Client, its
- * mutual exclusion with the internal exact Session channel, and the reexec
- * environment that must DROP the envelope.
+ * mutual exclusion with the internal exact Session channel. The handoff
+ * environment is tested at the replacement-Client entry.
  *
  * Evidence level: structural. These exercise the pure boundary functions of
  * the real Client entry (no process/Host is started); the real public `dsh`
@@ -15,13 +15,11 @@ import { test } from 'vitest'
 import {
   decodeClientLaunchEnvelope,
   surfaceStartupFacts,
-  createClientReexecChildEnvironment,
   type ClientLaunchEnvelope,
 } from '../../src/app/remote-process/local-client-entry.ts'
 
 const SESSION_ENV = 'SPLIT_PROCESS_CLIENT_SESSION'
 const PRESET_ENV = 'SPLIT_PROCESS_CLIENT_PRESET'
-const ENVELOPE_ENV = 'SPLIT_PROCESS_CLIENT_LAUNCH_V1'
 
 function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T): T {
   const previous: Record<string, string | undefined> = {}
@@ -109,29 +107,6 @@ test('a non-surface mode ignores the envelope entirely', () => {
   const envelope: ClientLaunchEnvelope = { sessionLaunch: { kind: 'lookup', query: 'mysql' } }
   const facts = withEnv({ [SESSION_ENV]: 'abc-123' }, () => surfaceStartupFacts({ ...SURFACE, mode: 'qualification' }, envelope))
   assert.deepEqual(facts, {})
-})
-
-// ── reexec environment drops the envelope ────────────────────────────────
-
-test('the replacement-Client environment drops the public launch envelope', () => {
-  const intent = {
-    expectedInstanceId: '11111111-1111-4111-8111-111111111111',
-    sessionId: 'abc-123',
-    dshAnchor: '/x/@deepseek-ai/dsh/package.json',
-    profile: 'pi-tui',
-    dshVersion: '0.2.2-rc.3',
-    targetPackageRoot: '/x/pkg',
-    targetEntry: '/x/pkg/dist/local-client.mjs',
-    targetBuildId: 'b',
-    targetBundleVersion: '0.5.7',
-  }
-  const env = createClientReexecChildEnvironment(intent, {
-    [ENVELOPE_ENV]: JSON.stringify({ version: 1, sessionLaunch: { kind: 'continue' } }),
-    SPLIT_PROCESS_CLIENT_PRESET: 'std',
-  })
-  assert.equal(env[ENVELOPE_ENV], undefined, 'the envelope never rides the handoff')
-  assert.equal(env[SESSION_ENV], 'abc-123', 'the confirmed exact Session is restored instead')
-  assert.equal(env[PRESET_ENV], undefined, 'a handoff never creates via preset')
 })
 
 // ── backend source fact (CR-03) ──────────────────────────────────────────

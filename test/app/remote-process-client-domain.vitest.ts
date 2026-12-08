@@ -19,11 +19,11 @@
  * carrier). This is NOT the real split-process qualification — the installed
  * two-PID proof is the split-process Vitest business project.
  *
- * @module @xmoon76/dsh-pi-tui/remote-process-client-domain.test
+ * @module @xmoon76/dsh-pi-tui/remote-process-client-domain.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context, RegistryService, symbols, type Fiber } from '@deepseek-ai/cordis'
 import type { InProcessHostCarrier } from '../support/m3-inprocess/host-runtime.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -66,7 +66,7 @@ async function createClientTransportGraph(carrier: InProcessHostCarrier): Promis
 }
 
 test('the shared Domain mount owns exactly the Domains on the caller Context and refuses a duplicate mount', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, PRESET)
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const context = await createClientTransportGraph(hostRuntime.carrier)
@@ -132,7 +132,7 @@ test('the shared Domain mount owns exactly the Domains on the caller Context and
 })
 
 test('the shared Domain mount unwinds its own partial composition when a Domain plugin fails', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, PRESET)
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   const context = await createClientTransportGraph(hostRuntime.carrier)
