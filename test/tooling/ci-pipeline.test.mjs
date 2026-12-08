@@ -25,6 +25,7 @@ import test from 'node:test'
 import { parse as parseYaml } from 'yaml'
 
 import { depsPlan, planEnvironment, runPlan } from '../../scripts/ci-deps.mjs'
+import { requireSplitResults } from '../../scripts/ci-split-results.mjs'
 import {
   MODE_STATUS,
   RELEASE_PHASES,
@@ -89,6 +90,32 @@ test('npm mode installs from the registry and skips nothing', () => {
   assert.equal(plan.env.NPM_CONFIG_REGISTRY, 'https://registry.npmjs.org/')
   assert.equal(plan.env.TARBALL_SMOKE_SKIP_INSTALL, undefined,
     'the npm path must NOT skip the tarball install')
+})
+
+test('Split native results require real selected success and reject unapproved full-run skips', () => {
+  const project = 'split-process-business'
+  const file = 'test/integration/split-process/business/public-daemon-entry.vitest.ts'
+  const result = (cases, name = file) => ({
+    success: true,
+    testResults: [{ name: resolve(process.cwd(), name),
+      assertionResults: cases.map(([fullName, status]) => ({ fullName, status })) }],
+  })
+  const passed = ['a real positive case', 'passed']
+  const control = ['rejects unproven native public process observations', 'skipped']
+  const full = { project, platform: 'linux' }
+  assert.doesNotThrow(() => requireSplitResults(result([passed, control]), full))
+  assert.throws(() => requireSplitResults(result([passed, ['unexpected skip', 'skipped']]), full), /Unqualified Split case/u)
+  assert.throws(() => requireSplitResults(result([passed, ['unexpected todo', 'todo']]), full), /Unqualified Split case/u)
+  assert.throws(() => requireSplitResults(result([passed, control], 'other.vitest.ts'), full), /Unqualified Split case/u)
+  assert.throws(() => requireSplitResults(result([passed, control]), { ...full, platform: 'darwin' }), /Unqualified Split case/u)
+  assert.throws(() => requireSplitResults(result([control]), full), /No actual Split test passed/u)
+  // A whole manual file is not a full Release run.
+  assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file }))
+  assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file, titles: [passed[0]] }))
+  assert.throws(() => requireSplitResults(result([passed, control]), { project, file, titles: [control[0]] }), /Selected Split case did not pass/u)
+  assert.throws(() => requireSplitResults(result([passed, ['another case', 'passed']]), {
+    project, file, titles: [passed[0]],
+  }), /Unexpected executed Split case/u)
 })
 
 test('source mode installs the PINNED distribution, not the registry', () => {
@@ -582,20 +609,30 @@ function needsOf(job) {
   return Array.isArray(job.needs) ? job.needs : [job.needs].filter(Boolean)
 }
 
-test('the accelerated jobs have exactly one build and artifact producer', () => {
+test('the accelerated jobs have exactly one current build and candidate producer', () => {
   const jobs = workflow().jobs
   for (const name of ['build', 'typecheck', 'product-shard', 'aggregate', 'candidate', 'qualify', 'split-process', 'qualified']) {
     assert.ok(name in jobs, `the accelerated DAG is missing '${name}'`)
   }
-  // One build, one pack. A second `pnpm build` anywhere else means a consumer
-  // rebuilds instead of proving the build it received; a second physical pack
-  // would create a second artifact identity.
+  // The distinct OLD inputs are built in their own worktrees and have no
+  // publishing consumer. All current-candidate consumers use one producer.
   const builders = Object.entries(jobs)
     .filter(([, job]) => (job.steps ?? []).some(step => typeof step.run === 'string' && /^\s*pnpm (clean && pnpm clean:fork && pnpm )?build$/mu.test(step.run)))
-  assert.deepEqual(builders.map(([name]) => name), ['build'])
+  assert.deepEqual(builders.map(([name]) => name), ['build', 'split-upgrade-inputs'])
   const packers = Object.entries(jobs)
     .filter(([, job]) => (job.steps ?? []).some(step => typeof step.run === 'string' && /^\s*pnpm pack:artifact$/mu.test(step.run)))
-  assert.deepEqual(packers.map(([name]) => name), ['candidate'])
+  assert.deepEqual(packers.map(([name]) => name), ['candidate', 'split-upgrade-inputs'])
+  const candidateUploads = Object.entries(jobs).filter(([, job]) =>
+    job.steps.some(step => step.uses === 'actions/upload-artifact@v7'
+      && step.with?.name === 'dsh-pi-tui-candidate'))
+  assert.deepEqual(candidateUploads.map(([name]) => name), ['candidate'])
+  const oldUploads = jobs['split-upgrade-inputs'].steps.filter(step => step.uses === 'actions/upload-artifact@v7')
+  for (const upload of oldUploads) {
+    assert.match(upload.with.name, /^split-.*-old$/u)
+    const consumers = Object.entries(jobs).filter(([, job]) =>
+      job.steps.some(step => step.uses === 'actions/download-artifact@v8' && step.with?.name === upload.with.name))
+    assert.deepEqual(consumers.map(([name]) => name), ['split-process'])
+  }
 })
 
 test('every downstream consumer downloads a real candidate artifact and re-proves it', () => {
@@ -895,7 +932,7 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     .filter(([, job]) => typeof job.if === 'string' && job.if.includes("refs/tags/"))
     .map(([name]) => name)
     .sort()
-  assert.deepEqual(tagGated, ['publish', 'release', 'release-context', 'release-metadata', 'release-packed-check', 'split-process'])
+  assert.deepEqual(tagGated, ['publish', 'release', 'release-context', 'release-metadata', 'release-packed-check', 'split-process', 'split-upgrade-inputs'])
   for (const name of tagGated) {
     if (name === 'publish' || name === 'release') {
       assert.match(jobs[name].if, /needs\.qualified\.result == 'success'/u, `${name} must still require qualification`)
@@ -914,6 +951,18 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     'manual Split qualification must require the explicit workflow input')
   assert.match(split.if, /outputs\.mode == 'npm'/u, 'the Split proof is npm-only')
   assert.match(split.if, /always\(\)/u, 'always() must survive the skipped source-pack dependency')
+  const inputs = jobs['split-upgrade-inputs']
+  assert.ok(needsOf(split).includes('split-upgrade-inputs'))
+  assert.ok(needsOf(inputs).includes('candidate'))
+  assert.match(inputs.if, /inputs\.split_process_test_file == ''/u,
+    'focused manual qualification must not build historical or stimulus artifacts')
+  assert.match(split.if, /inputs\.split_process_test_file != '' && needs\['split-upgrade-inputs'\]\.result == 'skipped'/u)
+  assert.match(split.if, /inputs\.split_process_test_file == ''\) && needs\['split-upgrade-inputs'\]\.result == 'success'/u,
+    'full qualification must not start if the required pair producer did not succeed')
+  assert.ok(needsOf(jobs.qualified).includes('split-process'))
+  assert.ok(needsOf(jobs.summary).includes('split-process'))
+  assert.equal(split.strategy['fail-fast'], false)
+  assert.notEqual(split['continue-on-error'], true)
 
   const manual = (graph.on ?? graph['on'])?.workflow_dispatch
   assert.equal(manual?.inputs?.run_split_process?.type, 'boolean')

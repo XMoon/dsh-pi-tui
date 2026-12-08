@@ -161,7 +161,9 @@ async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<vo
   let scene: UpgradeScene | undefined
   let primary: unknown
   try {
-    scene = await createUpgradeScene()
+    scene = await createUpgradeScene({
+      policy: process.env.SPLIT_VITEST_UPGRADE_POLICY === 'compatibility' ? 'compatibility' : 'default',
+    })
     await run(scene)
   } catch (error) {
     primary = error

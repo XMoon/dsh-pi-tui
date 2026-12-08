@@ -1273,32 +1273,46 @@ test('an archived sibling stays archived and read-only after a real Host restart
     await openWorkspace(clientC, 'the fresh Client opens the Workspace after the restart')
     await waitFramePredicate(clientC, frame => frame.includes('Sessions ·') && frame.includes('▾'),
       'the fresh Client reads the restored membership', 60_000)
-    const hidden = await clientC.text()
-    expect(sessionRow(hidden, sessionX), 'the archived sibling is still hidden under Hide').toBeUndefined()
-    expect(titledSessionRow(hidden, 'restart B seed'),
-      'the archived target title row is visible under Hide').toBeUndefined()
-    expect(hidden, 'the archived row is visible under Hide').not.toContain('Archived ·')
+    // Titles can be provider-generated or fallback text. Prove the exact
+    // durable Session is excluded by Hide and recovered by Only after restart.
+    await clientC.press('/')
+    await waitFrame(clientC, 'Search all workspaces', 'C searches under default Hide')
+    await clientC.type(sessionX)
+    await waitFramePredicate(clientC, frame =>
+      frame.includes(`Search: ${sessionX}`)
+        && (frame.includes('No metadata matches') || frame.includes('No matching sessions'))
+        && !frame.includes('Unarchive [Enter]'),
+    'the exact archived sibling is hidden after restart', 60_000)
+    await clientC.press('Shift+Tab')
+    await waitFramePredicate(clientC, frame =>
+      frame.includes('Close [Esc]') && (frame.includes('▾') || frame.includes('▸')),
+    'C returns to Browse before changing the archive filter', 30_000)
     await clientC.press('F4')
     await waitFrame(clientC, 'View Options', 'the fresh Client opens View')
     await clientC.press('End')
     await clientC.press('Enter')
-    const only = await waitFramePredicate(clientC, frame =>
-      frame.includes('Archived only')
-        && titledSessionRow(frame, 'restart B seed')?.includes('Archived ·') === true,
-    'the archived sibling is still listed under Only after the restart', 60_000)
-    expect(only).toContain('Archived ·')
-    await clientC.press('End')
+    await waitFrame(clientC, 'Archived only', 'C applies the archive filter')
+    await clientC.press('/')
+    await waitFrame(clientC, 'Search all workspaces', 'C searches under Only')
+    await clientC.press('Ctrl+U')
+    await waitFramePredicate(clientC, frame => searchInputValue(frame) === '',
+      'C clears the previous search', 30_000)
+    await clientC.type(sessionX)
+    await waitFramePredicate(clientC, frame =>
+      frame.includes(`Search: ${sessionX}`) && frame.includes('Archived ·'),
+    'the exact archived sibling is found after restart', 60_000)
+    await clientC.press('Enter')
     const selectedArchived = await waitFramePredicate(clientC, frame => {
       const selected = frame.split('\n').find(line => line.startsWith('> '))
-      return selected !== undefined && selected.includes('Archived ·') && frame.includes('Unarchive [Enter]')
-    }, 'the archived row is the painted recovery selection', 30_000)
+      return frame.includes(`Search: ${sessionX}`) && selected !== undefined
+        && selected.includes('Archived ·') && frame.includes('Unarchive [Enter]')
+        && frame.includes(`${shortSessionId(sessionX)} · `)
+    }, 'the exact archived row is the painted recovery selection', 30_000)
     expect(selectedArchived, 'the archived row was offered as Open/Return')
       .not.toMatch(/\b(?:Open|Return) \[Enter\]/u)
     expect(durableEvents(scene, sessionX), 'archive read-back never mutates Session history').toEqual(archivedCut)
-    for (let step = 0; step < 3 && (await clientC.text()).includes('Sessions ·'); step += 1) {
-      await clientC.press('Escape')
-      await sleep(250)
-    }
+    await leaveSearchToBrowse(clientC, 'C returns to Browse')
+    await clientC.press('Escape')
     await waitFrameGone(clientC, 'Sessions ·', 'C closes the Workspace before exit', 30_000)
     await exitClientNormally(clientC, 'restart C')
     clientA = undefined
