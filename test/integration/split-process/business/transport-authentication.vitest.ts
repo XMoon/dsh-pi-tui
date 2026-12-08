@@ -731,70 +731,54 @@ test('refuses unsafe or forged Host discovery facts without killing or replacing
       restorePrivateFile(files.launchPath, launchSnapshot)
     }
 
-    // Positive control: the product accepts an existing user-selected file mode
-    // and never forces its own chmod. The scope directory itself is the Darwin
-    // qualification-seat directory, whose real contract requires no group/other
-    // access; that platform difference is asserted truthfully instead of being
-    // forced into the Linux acceptance rule.
-    for (const [label, path, mode] of [
-      ['registry', files.registryPath, 0o644],
-      ['launch', files.launchPath, 0o644],
-    ] as const) {
-      const originalMode = statSync(path).mode & 0o777
-      chmodSync(path, mode)
-      try {
-        const [client] = await scene.startQualificationClients({ mode: 'attach' })
-        const ready = await scene.waitEntryRecord(client!, { m4a0: 'ready' })
-        expect(ready.host.instanceId).toBe(hostInstanceId)
-        expect(statSync(path).mode & 0o777, `the product chmodded the existing ${label} mode`).toBe(mode)
-        await scene.finishEntry(client!)
-      } finally {
-        chmodSync(path, originalMode)
-      }
-      await assertHostAndWitnessAlive()
-    }
-    {
-      const originalMode = statSync(files.scopeDir).mode & 0o777
-      chmodSync(files.scopeDir, 0o755)
-      try {
-        if (process.platform === 'linux') {
-          const [client] = await scene.startQualificationClients({ mode: 'attach' })
-          const ready = await scene.waitEntryRecord(client!, { m4a0: 'ready' })
-          expect(ready.host.instanceId).toBe(hostInstanceId)
-          expect(statSync(files.scopeDir).mode & 0o777).toBe(0o755)
-          await scene.finishEntry(client!)
-        } else {
-          // Darwin: the scope directory is also the qualification-seat
-          // directory, so a group/other-accessible mode is a real refusal and
-          // the product never rewrites the owner's mode.
-          await runRefusal('scope-directory', 'SCOPE_DIRECTORY_UNSAFE', () => {}, () => {})
-          expect(statSync(files.scopeDir).mode & 0o777).toBe(0o755)
-        }
-      } finally {
-        chmodSync(files.scopeDir, originalMode)
-      }
-      await assertHostAndWitnessAlive()
-    }
-
-    // A Scene-local symlink alias to an existing private parent, plus a unique
-    // nonexistent child, must be rejected BEFORE any mkdir. The control creates
-    // no sibling directory and removes only its own alias.
+    // One authenticated attach proves all admissible existing POSIX modes:
+    // discovery must read BOTH private files and retain their owner-chosen modes.
+    // Linux also accepts the existing scope mode; Darwin's seat rejects it.
+    const scopeMode = statSync(files.scopeDir).mode & 0o777
     const outsideParent = scene.tmpBase
     const outsideChild = `outside-child-${randomUUID()}`
     const outsideAlias = join(scene.workDir, `outside-alias-${randomUUID()}`)
-    symlinkSync(outsideParent, outsideAlias)
     try {
-      const [aliasClient] = await scene.startQualificationClients({ mode: 'attach' })
-      await scene.waitEntryRecord(aliasClient!, { m4a0: 'ready' })
-      await expect(scene.qualificationControl(aliasClient!, {
-        op: 'qualification-host-foundation',
-        requestId: 'outside-alias',
-        workspacePath: join(outsideAlias, outsideChild),
-      })).rejects.toThrow(/inside the Scene root|does not exist/u)
-      expect(existsSync(join(outsideParent, outsideChild)), 'the rejected alias created an outside child').toBe(false)
-      await scene.finishEntry(aliasClient!)
+      chmodSync(files.registryPath, 0o644)
+      chmodSync(files.launchPath, 0o644)
+      if (process.platform === 'linux') chmodSync(files.scopeDir, 0o755)
+      const [client] = await scene.startQualificationClients({ mode: 'attach' })
+      const ready = await scene.waitEntryRecord(client!, { m4a0: 'ready' })
+      expect(ready.host.instanceId).toBe(hostInstanceId)
+      expect(statSync(files.registryPath).mode & 0o777).toBe(0o644)
+      expect(statSync(files.launchPath).mode & 0o777).toBe(0o644)
+      if (process.platform === 'linux') expect(statSync(files.scopeDir).mode & 0o777).toBe(0o755)
+
+      // The same live Client can exercise the Supervisor's Scene-path fence.
+      // The alias must not create a sibling directory outside the Scene.
+      symlinkSync(outsideParent, outsideAlias)
+      try {
+        await expect(scene.qualificationControl(client!, {
+          op: 'qualification-host-foundation',
+          requestId: 'outside-alias',
+          workspacePath: join(outsideAlias, outsideChild),
+        })).rejects.toThrow(/inside the Scene root|does not exist/u)
+        expect(existsSync(join(outsideParent, outsideChild)), 'the rejected alias created an outside child').toBe(false)
+      } finally {
+        unlinkSync(outsideAlias)
+      }
+      await scene.finishEntry(client!)
     } finally {
-      unlinkSync(outsideAlias)
+      chmodSync(files.registryPath, registrySnapshot.mode)
+      chmodSync(files.launchPath, launchSnapshot.mode)
+      chmodSync(files.scopeDir, scopeMode)
+    }
+    await assertHostAndWitnessAlive()
+
+    if (process.platform !== 'linux') {
+      chmodSync(files.scopeDir, 0o755)
+      try {
+        await runRefusal('scope-directory', 'SCOPE_DIRECTORY_UNSAFE', () => {}, () => {})
+        expect(statSync(files.scopeDir).mode & 0o777).toBe(0o755)
+      } finally {
+        chmodSync(files.scopeDir, scopeMode)
+      }
+      await assertHostAndWitnessAlive()
     }
 
     const registryReal = `${files.registryPath}.real`
