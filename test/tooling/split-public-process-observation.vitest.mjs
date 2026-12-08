@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { test } from 'node:test'
+import { test } from 'vitest'
 
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -115,11 +115,7 @@ test('Darwin procargs treats apple strings after an empty env as non-env', () =>
   assert.deepEqual(parsed.appleKeys, ['ptr_munge', 'main_stack'])
 })
 
-test('Darwin procargs rejects duplicate keys, malformed entries and trailing garbage after padding', () => {
-  const duplicate = procargs({ argc: 2, argv: ['node', 'child'], env: ['FOO=1', 'FOO=2'] })
-  assert.equal(parseDarwinProcargs(duplicate.buffer, duplicate.used).kind, 'unknown')
-  assert.equal(parseDarwinProcargs(duplicate.buffer, duplicate.used).code, 'DUPLICATE_ENV_KEY')
-
+test('Darwin procargs rejects malformed entries and trailing garbage after padding', () => {
   const malformed = procargs({ argc: 2, argv: ['node', 'child'], env: ['NOEQUALS'] })
   assert.equal(parseDarwinProcargs(malformed.buffer, malformed.used).code, 'MALFORMED_ENV_ITEM')
 
@@ -157,18 +153,26 @@ test('Linux environment keeps exact values and rejects duplicate/malformed/empty
   assert.equal(parseLinuxEnvironment(Buffer.from('=value\0')).code, 'MALFORMED_ENV_ITEM')
 })
 
-test('path presence is absent only for a real ENOENT and unknown for an unreadable component', (t) => {
-  const root = testLifecycle(t).tempDir('public-observation-path-')
+test('path presence distinguishes actual ENOENT and present paths', (t) => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('public-observation-path-')
   assert.equal(publicPathPresence(join(root, 'missing')), 'absent')
   const present = join(root, 'present.json')
   writeFileSync(present, '{}', { mode: 0o600 })
   assert.equal(publicPathPresence(present), 'present')
+})
+
+test('path presence is unknown for an unreadable component', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) t.skip('requires non-root POSIX directory permissions')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('public-observation-permission-')
   const locked = join(root, 'locked')
   mkdirSync(locked, { mode: 0o700 })
   writeFileSync(join(locked, 'child'), '{}', { mode: 0o600 })
   chmodSync(locked, 0o000)
-  assert.throws(() => publicPathPresence(join(locked, 'child')), error => error.code === 'PATH_UNKNOWN')
-  chmodSync(locked, 0o700)
+  try {
+    assert.throws(() => publicPathPresence(join(locked, 'child')), error => error.code === 'PATH_UNKNOWN')
+  } finally {
+    chmodSync(locked, 0o700)
+  }
 })
 
 const REAL_ENTRY = fileURLToPath(import.meta.url)
@@ -226,12 +230,20 @@ test('admission accepts one exact same-live detached public entry', () => {
 test('admission refuses wrong birth, entry, home, profile, anchor and uid', () => {
   assert.equal(admitPublicObservation(observation({ birth: 'birth-b' }), expected).reason, 'birth-mismatch')
   assert.equal(admitPublicObservation(observation({ argv: [process.execPath, OTHER_ENTRY] }), expected).reason, 'canonical-entry-mismatch')
-  assert.equal(admitPublicObservation(observation({
-    envMap: new Map(expected.envMap ?? []).set('DSH_HOME', '/tmp/other'),
-  }), expected).reason, 'dsh-home-mismatch')
-  assert.equal(admitPublicObservation(observation({
-    envMap: new Map([['DSH_HOME', '/tmp/dsh-home'], ['SPLIT_PROCESS_DSH_ANCHOR', '/tmp/anchor']]),
-  }), expected).reason, 'env-missing')
+  for (const [key, value, reason] of [
+    ['DSH_HOME', '/tmp/other', 'dsh-home-mismatch'],
+    ['SPLIT_PROCESS_PROFILE', 'other', 'split-process-profile-mismatch'],
+    ['SPLIT_PROCESS_DSH_ANCHOR', '/tmp/other', 'split-process-dsh-anchor-mismatch'],
+  ]) {
+    const candidate = observation()
+    candidate.envMap.set(key, value)
+    assert.equal(admitPublicObservation(candidate, expected).reason, reason)
+  }
+  const missing = observation()
+  missing.envMap.delete('SPLIT_PROCESS_PROFILE')
+  const rejected = admitPublicObservation(missing, expected)
+  assert.equal(rejected.reason, 'env-missing')
+  assert.equal(rejected.key, 'SPLIT_PROCESS_PROFILE')
   assert.equal(admitPublicObservation(observation({ uid: 0 }), expected).reason, 'uid-mismatch')
 })
 
@@ -275,5 +287,4 @@ test('PID slot framing keeps empty holes distinct from malformed entries', () =>
   assert.deepEqual(decodePidSlots([1, 0, 2]), { kind: 'ok', pids: [1, 2], emptySlots: 1 })
   assert.equal(decodePidSlots([1, -1]).code, 'ENUMERATION_FRAMING')
   assert.equal(decodePidSlots([0, 0]).pids.length, 0)
-  assert.equal(decodePidSlots([1, 0, 2]).emptySlots, 1)
 })

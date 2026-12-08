@@ -5,11 +5,11 @@
  * and the Supervisor; the packed Release qualification itself lives in the
  * `split-process` CI job and is proven by real runs, not by this file.
  *
- * @module split-entry-process.test
+ * @module split-entry-process.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
@@ -28,8 +28,8 @@ test('a stale or unrelated record cannot satisfy a new status request id', () =>
   assert.equal(statusMatches(unrelated, 'status-2'), false)
 })
 
-test('a completed waitForExit does not leave its deadline holding the process', (t) => {
-  const life = testLifecycle(t)
+test('a completed waitForExit does not leave its deadline holding the process', { timeout: 20_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('split-process-wait-exit-')
   const entry = join(dir, 'exit-now.mjs')
   writeFileSync(entry, 'process.exit(0)\n')

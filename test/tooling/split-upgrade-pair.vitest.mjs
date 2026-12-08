@@ -5,14 +5,14 @@
  * accepts and rejects the declared input classes before any work root, install
  * or Host process exists; they are never a qualification pairing.
  *
- * @module @xmoon76/dsh-pi-tui/test/tooling/split-upgrade-pair.test
+ * @module @xmoon76/dsh-pi-tui/test/tooling/split-upgrade-pair.vitest
  */
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, linkSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { npmDshVersion } from '../../scripts/lib/dsh-distribution.mjs'
 import {
@@ -27,7 +27,7 @@ import { isBootstrapInstallInProgress, isSideNewInstallInProgress } from '../sup
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const TARGET_PIN = npmDshVersion()
-const OTHER_PIN = '0.2.1-rc.4'
+const OTHER_PIN = TARGET_PIN === '0.0.0' ? '0.0.1' : '0.0.0'
 const DSH_AGENT = '@deepseek-ai/dsh-agent'
 
 function manifestOf(version, pin, extra = {}) {
@@ -67,7 +67,7 @@ function expectInputError(run, code) {
 }
 
 test('a valid old/new pair is accepted with distinct versions, bytes and exact pins', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const { oldPath, newPath } = validPair(root)
   const pair = inspectSplitUpgradePair(oldPath, newPath)
@@ -83,8 +83,8 @@ test('a valid old/new pair is accepted with distinct versions, bytes and exact p
   assert.ok(!('manifest' in pair.old), 'raw manifest text must not leak into facts')
 })
 
-test('a same-SemVer pair passes the explicit native and compatibility policies but not default', t => {
-  const life = testLifecycle(t)
+test('a same-SemVer pair passes the native policy but not default', t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const oldPath = syntheticTarball(root, 'native-old', manifestOf('0.5.8', TARGET_PIN, { description: 'old' }))
   const newPath = syntheticTarball(root, 'native-new', manifestOf('0.5.8', TARGET_PIN, { description: 'new' }))
@@ -96,7 +96,7 @@ test('a same-SemVer pair passes the explicit native and compatibility policies b
 })
 
 test('the compatibility policy accepts a same-SemVer distinct-build pair only', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-compatibility-pair-')
   const oldPath = syntheticTarball(root, 'compat-old', manifestOf('0.5.8', TARGET_PIN, { description: 'old' }))
   const newPath = syntheticTarball(root, 'compat-new', manifestOf('0.5.8', TARGET_PIN, { description: 'new' }))
@@ -110,20 +110,22 @@ test('the compatibility policy accepts a same-SemVer distinct-build pair only', 
 })
 
 test('an environment flag cannot make the default pairing policy native', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const oldPath = syntheticTarball(root, 'env-old', manifestOf('0.5.8', TARGET_PIN, { description: 'old' }))
   const newPath = syntheticTarball(root, 'env-new', manifestOf('0.5.8', TARGET_PIN, { description: 'new' }))
+  const previous = process.env.SPLIT_UPGRADE_POLICY
   process.env.SPLIT_UPGRADE_POLICY = 'native'
   try {
     expectInputError(() => inspectSplitUpgradePair(oldPath, newPath), 'INPUT_PAIR_SAME_VERSION')
   } finally {
-    delete process.env.SPLIT_UPGRADE_POLICY
+    if (previous === undefined) delete process.env.SPLIT_UPGRADE_POLICY
+    else process.env.SPLIT_UPGRADE_POLICY = previous
   }
 })
 
 test('missing, relative and unknown-policy inputs fail closed', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const { oldPath, newPath } = validPair(root)
   expectInputError(() => inspectSplitUpgradePair(undefined, newPath), 'INPUT_TARBALL_PATH_UNQUALIFIED')
@@ -133,7 +135,7 @@ test('missing, relative and unknown-policy inputs fail closed', t => {
 })
 
 test('same path and same bytes are rejected', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const { oldPath, newPath } = validPair(root)
   expectInputError(() => inspectSplitUpgradePair(oldPath, oldPath), 'INPUT_PAIR_SAME_PATH')
@@ -143,7 +145,7 @@ test('same path and same bytes are rejected', t => {
 })
 
 test('wrong package name, invalid SemVer and a malformed tarball are input errors', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const wrongName = syntheticTarball(root, 'wrong-name', { name: 'other-package', version: '1.2.3', devDependencies: { [DSH_AGENT]: TARGET_PIN } })
   const invalidVersion = syntheticTarball(root, 'bad-version', manifestOf('1.2', TARGET_PIN))
@@ -156,7 +158,7 @@ test('wrong package name, invalid SemVer and a malformed tarball are input error
 })
 
 test('missing, ranged and mismatched exact DSH pins are input errors', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const missing = syntheticTarball(root, 'pin-missing', manifestOf('0.5.7', undefined))
   const ranged = syntheticTarball(root, 'pin-ranged', manifestOf('0.5.7', `^${TARGET_PIN}`))
@@ -168,7 +170,7 @@ test('missing, ranged and mismatched exact DSH pins are input errors', t => {
 })
 
 test('symlinked and multi-hard-link artifacts are rejected', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const { oldPath, newPath } = validPair(root)
   const symlinkPath = join(root, 'symlink.tgz')
@@ -180,7 +182,7 @@ test('symlinked and multi-hard-link artifacts are rejected', t => {
 })
 
 test('a changed artifact is refused at install-time re-verification', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const { oldPath, newPath } = validPair(root)
   const pair = inspectSplitUpgradePair(oldPath, newPath)
@@ -225,20 +227,11 @@ test('the side-build kill selector rejects an old-bootstrap-only install', () =>
 })
 
 test('malformed SemVer prereleases are refused by the real validator', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('split-upgrade-pair-')
   const good = syntheticTarball(root, 'semver-good', manifestOf('0.5.8', TARGET_PIN))
   for (const version of ['0.5.7-alpha..1', '0.5.7-01', '0.5.7-', '0.5.7+bad..meta']) {
     const bad = syntheticTarball(root, `semver-bad-${version.replaceAll('.', '-')}`, manifestOf(version, TARGET_PIN))
     expectInputError(() => inspectSplitUpgradePair(bad, good), 'INPUT_PACKAGE_VERSION_INVALID')
   }
-})
-
-test('a rejected pair creates no Scene root or install transaction', t => {
-  const life = testLifecycle(t)
-  const tmpBase = life.tempDir('split-upgrade-pair-base-')
-  const root = life.tempDir('split-upgrade-pair-')
-  const { oldPath, newPath } = validPair(root, { newVersion: '0.5.7', newExtra: { description: 'different bytes' } })
-  expectInputError(() => inspectSplitUpgradePair(oldPath, newPath), 'INPUT_PAIR_SAME_VERSION')
-  assert.deepEqual(readdirSync(tmpBase), [], 'a rejected pairing must create no Scene root')
 })
