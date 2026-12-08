@@ -1,6 +1,6 @@
 /** Production TSP Session Browser, observed through the SDK's reconciled pane wire. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect, type PickerGroup } from '@stencil-hq/tern'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
@@ -209,7 +209,7 @@ function deferred<Value>() {
   return { promise, resolve }
 }
 
-async function mounted(t: { after(fn: () => unknown): void }, read: SessionReader = reader({
+async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: SessionReader = reader({
   // rc.1 ordinary forks are independent Sessions, so these LEGACY
   // parentSession rows must stay flat roots; real subagent rows are excluded
   // from the Browser by the read owner. The grouping/orphan/cycle fixtures
@@ -257,7 +257,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
   nextCreateWorkspaceId?: string,
 ) {
   const pane = installTspPane(paneOptions)
-  t.after(() => pane.restore())
+  t.onTestFinished(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session, 'the scripted pane must connect through the shipped SDK')
   const fatals: unknown[] = []
@@ -265,7 +265,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     requestExit() {},
     onFatal: (error) => { fatals.push(error) },
   })
-  t.after(() => renderer.dispose())
+  t.onTestFinished(() => renderer.dispose())
   renderer.bindInput({
     exit() {},
     cancel() {},
@@ -322,7 +322,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     notify: browserPresentation.notify,
   }
   const diag = createDiag({ stderrLevel: 'off' })
-  t.after(() => diag.dispose())
+  t.onTestFinished(() => diag.dispose())
   // SB-3: the ONE Client-root archive observation, started before the open and
   // borrowed by the Browser instead of a per-open follow. A case that does not
   // configure Workspace facts still needs a PROVEN archive fact for admission;
@@ -335,7 +335,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     diag,
   })
   workspaceArchive.start()
-  t.after(() => { archiveController.abort(); workspaceArchive.dispose() })
+  t.onTestFinished(() => { archiveController.abort(); workspaceArchive.dispose() })
   const resumeIntents: Array<{ sessionId: string; currentSessionId: string | undefined; source: string }> = []
   const resumeSettlements: Array<(outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void> = []
   let current = true
@@ -358,7 +358,7 @@ async function mounted(t: { after(fn: () => unknown): void }, read: SessionReade
     ...ownerCallbacks,
     onResumeIntent: (intent, _scope, settle) => { resumeIntents.push(intent); resumeSettlements.push(settle) },
   })
-  t.after(() => owner.dispose())
+  t.onTestFinished(() => owner.dispose())
   const readHandle = owner.open(openOptions)
   if (openOptions.initialDirectoryChooser !== true) {
     await waitUntil(`the Session Browser picker is ${expectedState}`, () => props(pane).state === expectedState)
@@ -430,7 +430,7 @@ test('raw query text and cursor survive a late projection while input continues'
 test('whitespace-only input while typed Resume loads suppresses the native direct switch', async (t) => {
   const listed = deferred<SessionSummary[] | undefined>()
   const searches: string[] = []
-  t.after(() => listed.resolve([row('session-target')]))
+  t.onTestFinished(() => listed.resolve([row('session-target')]))
   const m = await mounted(t, reader({
     list: async () => listed.promise,
     search: async (query) => {

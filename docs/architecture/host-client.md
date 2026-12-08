@@ -2613,7 +2613,7 @@ Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
 `test/runtime/remote/remote-session-markdown.vitest.ts`,
 `test/app/remote-semantics-smoke.test.ts`, `test/app/export-command.test.ts`,
 `test/extension/runner-remote-command-plane.test.ts`,
-`test/tui/session-workspace-panel.test.ts` and
+`test/tui/session-workspace-panel.vitest.ts` and
 `test/app/session-workspace-lifecycle.vitest.ts`.
 
 ## Host Schedule management

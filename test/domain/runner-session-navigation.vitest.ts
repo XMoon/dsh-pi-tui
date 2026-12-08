@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subagent'
@@ -50,7 +50,7 @@ function resequence(events: readonly SessionEvent[]): SessionEvent[] {
 }
 
 test('/fork inherits the Host-chosen completed prefix including the trailing source switch', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-selection-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -119,7 +119,7 @@ test('/fork inherits the Host-chosen completed prefix including the trailing sou
 })
 
 test('/fork announces the adopted child once, after the child hydration', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-notice-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -162,7 +162,7 @@ test('/fork announces the adopted child once, after the child hydration', async 
 })
 
 test('/fork leaves the source Session attached until the executor appends command/done', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-settlement-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -213,7 +213,7 @@ test('/fork leaves the source Session attached until the executor appends comman
 })
 
 test('/fork teardown awaits the command settlement and retires the source exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-teardown-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -296,7 +296,7 @@ test('/fork teardown awaits the command settlement and retires the source exactl
 })
 
 test('a rewind-picker fork awaits source retirement before its handoff completes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-retirement-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -394,7 +394,7 @@ test('a rewind-picker fork awaits source retirement before its handoff completes
 })
 
 test('/fork settles when the source disposal fails (contained, never a hang)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-dispose-fail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -453,7 +453,7 @@ test('/fork settles when the source disposal fails (contained, never a hang)', a
 })
 
 test('/fork does not release the submit FIFO before the source retirement completes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-fifo-retire-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -517,7 +517,7 @@ test('/fork does not release the submit FIFO before the source retirement comple
 })
 
 test('/fork dispatches at admission without waiting for a busy source', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-busy-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -555,7 +555,6 @@ test('/fork dispatches at admission without waiting for a busy source', async (t
   context = new Context()
   fiber = await mountRunner(context, home, harness, { sessionId: source.id }, { sessionId: source.id })
   await settle()
-  await new Promise(resolve => setTimeout(resolve, 70))
   const idleBeforeFork = harness.retirementEvents.filter(event => event === `idle:${source.id}`).length
   sourceBusy = true
   const forkHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('fork')
@@ -574,7 +573,7 @@ test('/fork dispatches at admission without waiting for a busy source', async (t
 })
 
 test('/fork navigation supersession parks a Direct child for later claim', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-superseded-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -650,7 +649,7 @@ test('/fork navigation supersession parks a Direct child for later claim', async
 })
 
 test('/fork retires an unclaimed parked Direct owner during teardown', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-parked-teardown-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -709,7 +708,7 @@ test('/fork retires an unclaimed parked Direct owner during teardown', async (t)
 })
 
 test("an unclaimed parked owner's dispose failure still warns the user (merged retirement durability)", async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-parked-flush-warn-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -793,7 +792,7 @@ test("an unclaimed parked owner's dispose failure still warns the user (merged r
 })
 
 test('/fork suppresses a delayed failure after navigation supersession', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-failure-stale-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -848,7 +847,7 @@ test('/fork suppresses a delayed failure after navigation supersession', async (
 })
 
 test('/rewind rejects an A to B to A stale picker selection', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-aba-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -911,7 +910,7 @@ test('/rewind rejects an A to B to A stale picker selection', async (t) => {
 })
 
 test('/rewind stale callback cannot invalidate an admitted A fork', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-stale-admitted-fork-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -992,7 +991,7 @@ test('/rewind stale callback cannot invalidate an admitted A fork', async (t) =>
 })
 
 test('/rewind forwards the Host-owned fork anchor through the real picker callback', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-selection-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1079,7 +1078,7 @@ test('/rewind forwards the Host-owned fork anchor through the real picker callba
 })
 
 test('/rewind surfaces a current Host fork rejection', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-rejection-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1132,7 +1131,7 @@ test('/rewind surfaces a current Host fork rejection', async (t) => {
 })
 
 test('/fork inherits the source-only reasoning-effort change standing inside the completed prefix', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-selection-effort-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1182,7 +1181,7 @@ test('/fork inherits the source-only reasoning-effort change standing inside the
 })
 
 test('/fork avoids a duplicate selection when the inherited prefix already matches', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fork-selection-same-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1224,7 +1223,7 @@ test('positive control: a rewind LOAD failure whose picker identity is still cur
   // §3C-4: a throw from the PRE-ADMISSION region (here the `loadThrough` read)
   // belongs to the picker identity, and while that identity is current the
   // failure must be reported truthfully.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-load-ok-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1279,7 +1278,7 @@ test('positive control: a rewind LOAD failure whose picker identity is still cur
 })
 
 test('a rewind settling after an EXTERNAL navigation never notifies the replacement surface (mounted stale negative)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-rewind-stale-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1858,7 +1857,7 @@ const B3_QUESTION: readonly B3Question[] = [
 ]
 
 test('the real /new stops a LIVE Question owner instead of parking until it is answered', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-new-')
   const sessionA = fakeSession({
     id: 'b3-c-new-a',
@@ -1936,7 +1935,7 @@ test('the real /new stops a LIVE Question owner instead of parking until it is a
 })
 
 test('the real /fork publication withdraws A\'s live modal while the Host cancellation is STILL in flight', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-fork-')
   const sessionA = fakeSession({
     id: 'b3-c-fork-a',
@@ -2030,7 +2029,7 @@ test('the real /fork publication withdraws A\'s live modal while the Host cancel
 })
 
 test('a real publication withdraws a MOUNTED continued form and re-scopes its attention', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-switch-')
   const sessionA = fakeSession({
     id: 'b3-c-switch-a',
@@ -2089,7 +2088,7 @@ test('a real publication withdraws a MOUNTED continued form and re-scopes its at
 })
 
 test('switching away and BACK restores the continued entry from the official projection', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-return-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2152,7 +2151,7 @@ test('switching away and BACK restores the continued entry from the official pro
 })
 
 test('a real publication withdraws A\'s live APPROVAL prompt while its request is still in flight', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-approval-')
   const sessionA = fakeSession({
     id: 'b3-c-approval-a',
@@ -2238,7 +2237,7 @@ test('a real publication withdraws A\'s live APPROVAL prompt while its request i
 })
 
 test('a replaced subject\'s request that arrives AFTER the publication is never mounted (production path)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-late-')
   const sessionA = fakeSession({
     id: 'b3-c-late-a',
@@ -2346,7 +2345,7 @@ test('a replaced subject\'s request that arrives AFTER the publication is never 
 })
 
 test('the DEFAULT PiTui branch still forwards a foreign-session request to the app (the new policy is renderer-owned only)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-pitui-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2392,7 +2391,7 @@ test('the DEFAULT PiTui branch still forwards a foreign-session request to the a
 })
 
 test('a REAL opening rollback retires the opening target\'s presentation with NO extra trigger', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-rollback-')
   const sessionA = fakeSession({
     id: 'b3-c-rollback-a',
@@ -2489,7 +2488,7 @@ test('a REAL opening rollback retires the opening target\'s presentation with NO
 })
 
 test('signal-less live requests are settled by the REAL retirement, not by TUI exit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-nosig-')
   const sessionA = fakeSession({
     id: 'b3-nosig-a',
@@ -2547,7 +2546,7 @@ test('signal-less live requests are settled by the REAL retirement, not by TUI e
 })
 
 test('an open Alt+Q list does not survive a real Session replacement', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-altq-switch-')
   const sessionA = fakeSession({
     id: 'b3-altq-switch-a',
@@ -2591,10 +2590,10 @@ test('an open Alt+Q list does not survive a real Session replacement', async (t)
 })
 
 async function expectPublicationWindowCurrentness(
-  t: import('node:test').TestContext,
+  t: import('vitest').TestContext,
   command: 'fork' | 'new',
 ): Promise<void> {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-pubwindow-')
   const sessionA = fakeSession({
     id: 'b3-pubwindow-a',
@@ -2727,7 +2726,7 @@ test('the replaced modal leaves the seat AT the owner publication, before the ne
 })
 
 test('the commit-time withdrawal performs NO Host projection read (a throwing read cannot reach it)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-commitread-')
   const sessionA = fakeSession({
     id: 'b3-commitread-a',
@@ -2812,7 +2811,7 @@ test('the commit-time withdrawal performs NO Host projection read (a throwing re
 // ── duplicate `/new` intents: ONE semantic create per in-flight intent ─────
 
 test('two overlapping /new intents admit exactly ONE create; the duplicate is refused and a settled /new still creates', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-new-duplicate-')
   const sessionA = fakeSession({
     id: 'b3-c-new-dup-a',
@@ -2878,7 +2877,7 @@ test('two overlapping /new intents admit exactly ONE create; the duplicate is re
 })
 
 test('a failed /new releases the in-flight marker, reports the stopped old Turn, and a retry commits', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-new-retry-')
   const sessionA = fakeSession({
     id: 'b3-c-new-retry-a',
@@ -2942,7 +2941,7 @@ test('a failed /new releases the in-flight marker, reports the stopped old Turn,
 })
 
 test('an accepted stop whose quiesce fails reports "requested, not confirmed" — never a stopped Turn', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-b3-c-new-quiesce-fail-')
   const sessionA = fakeSession({
     id: 'b3-c-new-quiesce-fail-a',
@@ -2982,7 +2981,7 @@ test('an accepted stop whose quiesce fails reports "requested, not confirmed" �
 // ── WS-2: the Host Workspace pre-selection precedes /new's navigation stop ──
 
 test('a refused /new Host Workspace preflight never stops the old owner, creates no Session, and keeps the draft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-ws2-new-preflight-')
   const sessionA = fakeSession({
     id: 'ws2-new-preflight-a',
@@ -3012,7 +3011,7 @@ test('a refused /new Host Workspace preflight never stops the old owner, creates
 })
 
 test('the real /new uses the captured Session Host Workspace membership, never the launch cwd', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-ws2-new-membership-')
   const sessionA = fakeSession({
     id: 'ws2-new-membership-a',
@@ -3062,7 +3061,7 @@ test('the real /new uses the captured Session Host Workspace membership, never t
 // ── command-backed /new: the replaced Session's own settlement must land ────
 
 test('/new keeps the replaced Session attached until the command executor appends command/done', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-command-settlement-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3133,7 +3132,7 @@ test('/new keeps the replaced Session attached until the command executor append
 })
 
 test('a teardown during /new\'s command/done window waits for the replaced Session retirement', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-command-teardown-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3208,7 +3207,7 @@ test('a teardown during /new\'s command/done window waits for the replaced Sessi
 // ── the deferred window cannot re-wake the replaced Agent ───────────────────
 
 test('a prompt queued while the replaced owner awaits command/done is delivered to the committed child, never to A', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-deferred-no-wake-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3433,7 +3432,7 @@ test('a reopen of the Session a /new command replaced waits for its deferred rel
 // ── the deferred retirement of a command-backed /new fails honestly ────────
 
 test('/new reports a deferred old-owner retirement failure with both Session identities and still releases the pin', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-deferred-dispose-fail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home

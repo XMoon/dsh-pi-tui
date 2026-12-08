@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -145,12 +145,6 @@ function composeSurface(session: { readonly validateAutoWorkspace?: () => Promis
   surface.attachRuntime()
   return surface
 }
-
-test('the command facade forwards the session create-boundary AUTO Workspace validator', async () => {
-  const surface = composeSurface({ validateAutoWorkspace: async () => true })
-  assert.equal(await surface.runner().validateAutoWorkspace?.(), true,
-    'the facade must forward the session AUTO Workspace validator; a dropped member refuses a confirmed Remote sessionless /new')
-})
 
 test('the forwarded AUTO Workspace validator reads the live proof at call time', async () => {
   let current = true

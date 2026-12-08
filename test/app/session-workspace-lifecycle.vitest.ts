@@ -7,7 +7,7 @@
  * only from official Workspace membership, the global search ignores the browse
  * scope, a resume only succeeds on the runtime's `committed`, and every close
  * releases the per-open observation without retiring the Client-root follow. The presentation contract
- * lives in `test/tui/session-workspace-panel.test.ts`; the two fail for
+ * lives in `test/tui/session-workspace-panel.vitest.ts`; the two fail for
  * different reasons on purpose.
  * @module @xmoon76/dsh-pi-tui/session-workspace-lifecycle.vitest
  */

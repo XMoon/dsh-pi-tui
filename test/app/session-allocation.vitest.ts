@@ -23,11 +23,11 @@
  *   protocol refuses a stale revision, an unacquired keep token and an
  *   unprovable handoff parent without creating anything.
  *
- * @module @xmoon76/dsh-pi-tui/app/session-allocation.test
+ * @module @xmoon76/dsh-pi-tui/app/session-allocation.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
@@ -366,8 +366,8 @@ function holdFirstHostCreate(
   return { entered, release, requests }
 }
 
-test('two overlapping automatic allocations reuse one blank for the first window only', async t => {
-  const life = testLifecycle(t)
+test('two overlapping automatic allocations reuse one blank for the first window only', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-allocate-preset')
   // Witness B's real wire request arriving while A's official create is held.
   // Installed BEFORE the Host connection service is composed: the in-process
@@ -458,8 +458,8 @@ test('two overlapping automatic allocations reuse one blank for the first window
   refB.release()
 })
 
-test('a candidate that started a Turn after the proof is declined for a fresh actual id and never claimed', async t => {
-  const life = testLifecycle(t)
+test('a candidate that started a Turn after the proof is declined for a fresh actual id and never claimed', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-raced-candidate-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -508,8 +508,8 @@ test('a candidate that started a Turn after the proof is declined for a fresh ac
   created.outcome.handle.client?.release()
 })
 
-test('a shared blank is never an automatic candidate for its own holder', async t => {
-  const life = testLifecycle(t)
+test('a shared blank is never an automatic candidate for its own holder', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-share-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -548,8 +548,8 @@ test('a shared blank is never an automatic candidate for its own holder', async 
   openB.outcome.handle.client?.release()
 })
 
-test('real process termination lazily reclaims its blank; a live window claim is never reclaimed', async t => {
-  const life = testLifecycle(t)
+test('real process termination lazily reclaims its blank; a live window claim is never reclaimed', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-reclaim-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -602,8 +602,8 @@ test('real process termination lazily reclaims its blank; a live window claim is
   reclaimed.outcome.handle.client?.release()
 })
 
-test('a same-Host reconnect keeps the live quiet claim; the blank is reusable only after the exact release', async t => {
-  const life = testLifecycle(t)
+test('a same-Host reconnect keeps the live quiet claim; the blank is reusable only after the exact release', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-reconnect-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -692,8 +692,8 @@ test('a same-Host reconnect keeps the live quiet claim; the blank is reusable on
   reused.outcome.handle.client?.release()
 })
 
-test('a held same-PID revision gap blocks a same-workspace competitor before the new reserve', async t => {
-  const life = testLifecycle(t)
+test('a held same-PID revision gap blocks a same-workspace competitor before the new reserve', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-revision-gap-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -754,12 +754,9 @@ test('a held same-PID revision gap blocks a same-workspace competitor before the
   competitorCreate.outcome.handle.client?.release()
 })
 
-test('a reexec handoff transfers the exact parent claim to the real kernel child only', async t => {
-  if (process.platform === 'win32') {
-    t.skip('Client reexec handoff is not available on Windows')
-    return
-  }
-  const life = testLifecycle(t)
+// Client reexec handoff is not available on Windows.
+test.skipIf(process.platform === 'win32')('a reexec handoff transfers the exact parent claim to the real kernel child only', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-handoff-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -844,12 +841,9 @@ test('a reexec handoff transfers the exact parent claim to the real kernel child
   childOpen.outcome.handle.client?.release()
 })
 
-test('a handoff gap keeps the blank from a competitor and a dead child releases it', async t => {
-  if (process.platform === 'win32') {
-    t.skip('Client reexec handoff is not available on Windows')
-    return
-  }
-  const life = testLifecycle(t)
+// Client reexec handoff is not available on Windows.
+test.skipIf(process.platform === 'win32')('a handoff gap keeps the blank from a competitor and a dead child releases it', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-handoff-gap-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -921,12 +915,9 @@ test('a handoff gap keeps the blank from a competitor and a dead child releases 
   competitorCreate.outcome.handle.client?.release()
 })
 
-test('a parent death before transfer refuses the child handoff without ordinary resume', async t => {
-  if (process.platform === 'win32') {
-    t.skip('Client reexec handoff is not available on Windows')
-    return
-  }
-  const life = testLifecycle(t)
+// Client reexec handoff is not available on Windows.
+test.skipIf(process.platform === 'win32')('a parent death before transfer refuses the child handoff without ordinary resume', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-handoff-dead-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -1123,8 +1114,8 @@ test('a failed release and an unreleased revision gap keep the exact claim, and 
   for (const resolve of pending.splice(0)) resolve({ ok: true, value: undefined })
 })
 
-test('a post-dispatch gateway cancellation stays indeterminate and its unadopted Host claim is revoked by a later cut', async t => {
-  const life = testLifecycle(t)
+test('a post-dispatch gateway cancellation stays indeterminate and its unadopted Host claim is revoked by a later cut', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-cancel-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -1166,8 +1157,8 @@ test('a post-dispatch gateway cancellation stays indeterminate and its unadopted
     ![...(allocationService.recordOf(helper.identity.pid)?.claims.values() ?? [])].includes(blankId), 10_000)
 })
 
-test('the real wire refuses a foreign process birth, a stale revision, an unheld keep token and an unprovable handoff', async t => {
-  const life = testLifecycle(t)
+test('the real wire refuses a foreign process birth, a stale revision, an unheld keep token and an unprovable handoff', { timeout: 60000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'rbs-daemon-refusal-preset')
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())

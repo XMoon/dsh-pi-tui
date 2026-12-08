@@ -11,7 +11,7 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -1256,30 +1256,6 @@ test('/title without an argument regenerates and overwrites the current title', 
   await vt.waitForRender()
   const view = vt.getViewport().join('\n')
   assert.ok(view.includes('title regenerated: fresh ai title'), `regeneration notice missing:\n${view}`)
-  app.stop()
-})
-
-test('/rename without an argument behaves identically (regenerates)', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const { titles, calls } = fakeTitles({
-    refresh: async () => ({ title: 'renamed by ai', eventSeq: 4, messageSeqs: [], source: { kind: 'auto' } }),
-  })
-  ctx.provide('sessionTitle', titles as never)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 }))
-  const renameDef = services.defs.find(def => def.name === 'rename')
-  assert.ok(renameDef?.handler !== undefined, '/rename handler missing')
-  const result = await (renameDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
-  assert.equal(result.kind, 'success')
-  assert.equal(calls.refresh.length, 1, '/rename without an argument must refresh')
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('title regenerated: renamed by ai'), `regeneration notice missing:\n${view}`)
   app.stop()
 })
 

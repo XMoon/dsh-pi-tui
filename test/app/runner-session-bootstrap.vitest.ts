@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createToolResultMessage, MessageId, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subagent'
@@ -38,9 +38,11 @@ import {
   liveStart,
   modelEvent,
   nextLiveStreamRevision,
+  resetLiveStreamRevision,
 } from '../support/runner-session-fixtures.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { waitUntil } from '../support/tsp-runner-harness.ts'
 
 process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
@@ -91,7 +93,7 @@ async function pickSecondModel(app: TuiApp, harness: RunnerHarness): Promise<voi
 }
 
 test('a Direct bootstrap with a missing Settings surface and a surviving legacy value refuses to mount', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('direct-prefs-barrier-')
   const patchPath = join(home, 'cordis.patch.yml')
   writeFileSync(patchPath, [
@@ -119,7 +121,7 @@ test('a Direct bootstrap with a missing Settings surface and a surviving legacy 
 })
 
 test('a completed canonical marker lets a settings-less Direct bootstrap start with preserved legacy rows', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('direct-prefs-current-')
   const patchPath = join(home, 'cordis.patch.yml')
   writeFileSync(patchPath, [
@@ -148,7 +150,7 @@ test('a completed canonical marker lets a settings-less Direct bootstrap start w
 })
 
 test('a settings-less Direct bootstrap refuses an un-migrated legacy preset default', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('direct-prefs-preset-')
   const patchPath = join(home, 'cordis.patch.yml')
   writeFileSync(patchPath, '[]\n')
@@ -167,7 +169,7 @@ test('a settings-less Direct bootstrap refuses an un-migrated legacy preset defa
 })
 
 test('the Direct boot diagnostics separate DSH, bundle and the LOCAL Cordis services', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('direct-boot-diagnostics-')
   const patchPath = join(home, 'cordis.patch.yml')
   writeFileSync(patchPath, '[]\n')
@@ -214,7 +216,7 @@ test('the Direct boot diagnostics separate DSH, bundle and the LOCAL Cordis serv
 })
 
 test('the real runner hydrates resume, deferred create, and switch exactly once each', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-bootstrap-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -322,7 +324,7 @@ test('the real runner hydrates resume, deferred create, and switch exactly once 
 })
 
 test('a main Session opening cut preserves old-Agent bookkeeping and B transient state', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-main-opening-gap-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -532,8 +534,7 @@ test('a main Session opening cut preserves old-Agent bookkeeping and B transient
   })
   emitDurable('step/end', { turn: 1, step: 0 })
   emitDurable('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  await settle()
-  await new Promise(resolve => setTimeout(resolve, 70))
+  await waitUntil('B durable answer reaches committed presentation', () => (probe.capturedMessages ?? []).some(message => message.text === 'B durable answer'))
 
   const messages = probe.capturedMessages ?? []
   assert.equal(messages.some(message => message.text === 'A answer'), false,
@@ -545,7 +546,7 @@ test('a main Session opening cut preserves old-Agent bookkeeping and B transient
 })
 
 test('switching between two old Sessions restores each Session own model', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-switch-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -586,7 +587,7 @@ test('switching between two old Sessions restores each Session own model', async
 })
 
 test('/new without an explicit default intent observes the persisted default, never the old Session model', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-new-default-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -630,7 +631,7 @@ test('/new without an explicit default intent observes the persisted default, ne
 })
 
 test('a sessionless /model choice waits for its default save before the first create', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-race-bridge-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -673,7 +674,7 @@ test('a sessionless /model choice waits for its default save before the first cr
 })
 
 test('a FAILED sessionless default save is never seeded into the first create (v2 §0.8.4)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-failed-default-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -712,7 +713,7 @@ test('a FAILED sessionless default save is never seeded into the first create (v
 })
 
 test('/model refreshes the Welcome card and footer from the authoritative Session selection', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-welcome-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -746,7 +747,7 @@ test('/model refreshes the Welcome card and footer from the authoritative Sessio
 })
 
 test('a global-default save failure keeps the Session, footer, and Welcome on the new model', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-welcome-savefail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -782,7 +783,7 @@ test('a global-default save failure keeps the Session, footer, and Welcome on th
 })
 
 test('a failed durable append leaves the Session, footer, and Welcome on the old model', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-welcome-appendfail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -815,7 +816,7 @@ test('a failed durable append leaves the Session, footer, and Welcome on the old
 })
 
 test('malformed request/header events cannot break the session event firehose', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-malformed-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -856,7 +857,7 @@ test('malformed request/header events cannot break the session event firehose', 
 })
 
 test('a live /model choice survives an immediate exit and resume', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-runner-exit-resume-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -898,7 +899,7 @@ test('a live /model choice survives an immediate exit and resume', async (t) => 
 })
 
 test('startup applies the persisted wheel step BEFORE the first fullscreen mount', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-wheel-startup-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -947,7 +948,7 @@ test('startup applies the persisted wheel step BEFORE the first fullscreen mount
 })
 
 test('startup restores a persisted Compact preset unchanged and /display compact applies it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-display-compact-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1023,7 +1024,7 @@ test('startup restores a persisted Compact preset unchanged and /display compact
 })
 
 test('startup canonicalizes an invalid display preset, preserves raw fields, and retries after a failed write', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-display-migration-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1104,7 +1105,7 @@ test('startup canonicalizes an invalid display preset, preserves raw fields, and
 })
 
 test('live repaint preserves manual scrolling in the latest window', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-live-follow-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1149,10 +1150,11 @@ test('live repaint preserves manual scrolling in the latest window', async (t) =
 
   context.emit('session/event', resumed as never, event('turn/start', { turn: 1 }, 10))
   const resumedAgent = liveAgentOf(harness, resumed.id)
+  resetLiveStreamRevision()
   emitLiveStream(context, resumedAgent, liveStart('attempt-1', 1, 0))
   emitLiveStream(context, resumedAgent, liveChunkFrame('attempt-1', 0, { type: 'text-delta', index: 0, text: 'streaming while scrolled up' }))
   emitLiveStream(context, resumedAgent, liveChunkFrame('attempt-1', 1, { type: 'tool-call-delta', index: 0, id: 'preview-call', name: 'edit', argumentsDelta: '{"path"' }))
-  await new Promise(resolve => setTimeout(resolve, 70))
+  await waitUntil('live edit preview published', () => probe.capturedStreamingToolPreviews?.some(preview => preview.callId === 'preview-call') === true)
   await vt.waitForRender()
   assert.deepEqual(probe.capturedStreamingToolPreviews?.map(preview => preview.name), ['edit'])
   context.emit('session/event', resumed as never, event('tool/call', {
@@ -1163,7 +1165,7 @@ test('live repaint preserves manual scrolling in the latest window', async (t) =
     arguments: '{"path":"x"}',
   }, 13))
   emitLiveStream(context, resumedAgent, liveCommittedEnd('attempt-1', 2, 'assistant/message'))
-  await new Promise(resolve => setTimeout(resolve, 70))
+  await waitUntil('committed tool call clears transient preview', () => probe.capturedStreamingToolPreviews?.length === 0)
   await vt.waitForRender()
   assert.deepEqual(probe.capturedStreamingToolPreviews, [])
 
@@ -1174,6 +1176,7 @@ test('live repaint preserves manual scrolling in the latest window', async (t) =
   emitLiveStream(context, resumedAgent, liveStart('attempt-late', 1, 0))
   emitLiveStream(context, resumedAgent, liveChunkFrame('attempt-late', 0, { type: 'tool-call-delta', index: 0, id: 'late-preview', name: 'write', argumentsDelta: '{' }))
   emitLiveStream(context, resumedAgent, liveCommittedEnd('attempt-late', 1, 'assistant/attempt'))
+  // Negative observation must outlive the coalesced 50ms live repaint.
   await new Promise(resolve => setTimeout(resolve, 70))
   await vt.waitForRender()
   assert.deepEqual(probe.capturedStreamingToolPreviews, [], 'late chunks after turn/end must not resurrect a preview')
@@ -1197,7 +1200,7 @@ test('live repaint preserves manual scrolling in the latest window', async (t) =
 })
 
 test('a FAILED attempt clears its streaming tool previews (durable settlement and abandoned end)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-failed-attempt-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1232,16 +1235,15 @@ test('a FAILED attempt clears its streaming tool previews (durable settlement an
   // settlement): the preview must not survive as a ghost row.
   context.emit('session/event', resumed as never, event('turn/start', { turn: 1 }, 10))
   context.emit('session/event', resumed as never, event('step/start', { turn: 1, step: 0 }, 11))
+  resetLiveStreamRevision()
   emitLiveStream(context, agent, liveStart('fa-1', 1, 0))
   emitLiveStream(context, agent, liveChunkFrame('fa-1', 0, { type: 'tool-call-delta', index: 0, id: 'ghost-call', name: 'edit', argumentsDelta: '{' }))
-  await new Promise(resolve => setTimeout(resolve, 70))
-  await vt.waitForRender()
+  await waitUntil('attempt A preview published', () => probe.capturedStreamingToolPreviews?.some(preview => preview.callId === 'ghost-call') === true)
   const previewsAfterA: readonly StreamingToolPreview[] | undefined = probe.capturedStreamingToolPreviews
   assert.ok(previewsAfterA !== undefined)
   assert.deepEqual(previewsAfterA.map(preview => preview.callId), ['ghost-call'])
   context.emit('session/event', resumed as never, event('assistant/attempt', { turn: 1, step: 0, stream: [] }, 12))
-  await new Promise(resolve => setTimeout(resolve, 70))
-  await vt.waitForRender()
+  await waitUntil('durable failure clears preview', () => probe.capturedStreamingToolPreviews?.length === 0)
   assert.deepEqual(probe.capturedStreamingToolPreviews, [],
     'a durable assistant/attempt clears the step\'s previews — its deltas never materialized')
   context.emit('session/event', resumed as never, event('step/end', { turn: 1, step: 0 }, 13))
@@ -1251,8 +1253,7 @@ test('a FAILED attempt clears its streaming tool previews (durable settlement an
   context.emit('session/event', resumed as never, event('turn/start', { turn: 2 }, 14))
   emitLiveStream(context, agent, liveStart('fa-2', 2, 0))
   emitLiveStream(context, agent, liveChunkFrame('fa-2', 0, { type: 'tool-call-delta', index: 0, id: 'abandoned-call', name: 'bash', argumentsDelta: '{' }))
-  await new Promise(resolve => setTimeout(resolve, 70))
-  await vt.waitForRender()
+  await waitUntil('attempt B preview published', () => probe.capturedStreamingToolPreviews?.some(preview => preview.callId === 'abandoned-call') === true)
   const previewsAfterB: readonly StreamingToolPreview[] | undefined = probe.capturedStreamingToolPreviews
   assert.ok(previewsAfterB !== undefined)
   assert.deepEqual(previewsAfterB.map(preview => preview.callId), ['abandoned-call'])
@@ -1260,14 +1261,13 @@ test('a FAILED attempt clears its streaming tool previews (durable settlement an
     type: 'end', attemptId: 'fa-2', revision: nextLiveStreamRevision(), index: 1,
     outcome: { kind: 'abandoned' },
   })
-  await new Promise(resolve => setTimeout(resolve, 70))
-  await vt.waitForRender()
+  await waitUntil('abandoned attempt clears preview', () => probe.capturedStreamingToolPreviews?.length === 0)
   assert.deepEqual(probe.capturedStreamingToolPreviews, [],
     'an abandoned end clears the step\'s previews with the transient attempt')
 })
 
 test('an emitted skills/change reaches the runner catalog refresh for the current owner', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-skills-change-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1308,6 +1308,7 @@ test('an emitted skills/change reaches the runner catalog refresh for the curren
   while (snapshots === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
   assert.ok(snapshots > before,
     'an emitted skills/change must drive a catalog refresh (skill re-read) for the current owner')
+  // Observation window for a burst: a delayed extra refresh would violate coalescing.
   await new Promise(resolve => setTimeout(resolve, 250))
   assert.ok(snapshots - before <= 2,
     `a burst of skills/change must coalesce to at most two reads (observed ${snapshots - before})`)
@@ -1331,7 +1332,7 @@ test('a skills/change emitted after surface teardown performs no further catalog
   // this harness, so this end-to-end test proves NO post-teardown read (it is a
   // real teardown-path regression guard), while the late-LISTENER mechanism is
   // pinned structurally by the A5b closure lock on `disposeCatalog`.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-skills-change-teardown-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1367,12 +1368,14 @@ test('a skills/change emitted after surface teardown performs no further catalog
   while (snapshots === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
   assert.ok(snapshots > before,
     'a live skills/change must drive a catalog read before the teardown assertion can mean anything')
+  // Drain the live debounce window before capturing the teardown count.
   await new Promise(resolve => setTimeout(resolve, 250))
   const afterLive = snapshots
   await fiber.dispose()
   await settle()
   emitSkillsChange()
   emitSkillsChange()
+  // Negative observation covers a delayed refresh after disposal.
   await new Promise(resolve => setTimeout(resolve, 400))
   assert.equal(snapshots, afterLive,
     'a post-teardown skills/change must not read the catalog again (the disposed coordinator must stay untouched)')
@@ -1392,7 +1395,7 @@ test('a skills/change emitted after surface teardown performs no further catalog
  * read awaits the live skill catalog snapshot), never a sleep.
  */
 test('a command issued while /new is still settling reaches the Direct main transcript', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-command-handoff-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1486,7 +1489,7 @@ test('a command issued while /new is still settling reaches the Direct main tran
   // it exactly once, on screen. The coalesced repaint is not synchronous.
   const commandCards = (): number =>
     (probe.capturedMessages ?? []).filter(message => message.kind === 'command').length
-  await new Promise(resolve => setTimeout(resolve, 70)) // the coalesced repaint flush
+  await waitUntil('new Session command card published', () => commandCards() === 1)
   await vt.waitForRender()
   assert.equal(commandCards(), 1,
     'the command must reach the live Main transcript while /new is still settling')
@@ -1516,7 +1519,7 @@ test('a command issued while /new is still settling reaches the Direct main tran
  * cut preserves old-Agent bookkeeping and B transient state".)
  */
 test('a switch paints a pre-commit command and settles one issued after the fold install', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-opening-cut-command-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1617,7 +1620,7 @@ test('a switch paints a pre-commit command and settles one issued after the fold
   // B event would otherwise leave the probe unchanged here and be erased by
   // B's hydration before its timer fires. 70 ms is the existing justified
   // flush bound, not a simulated slow machine.
-  await new Promise(resolve => setTimeout(resolve, 70))
+  await new Promise(resolve => setTimeout(resolve, 70)) // negative observation across the coalesced repaint window
   assert.equal(commandCards(), 0,
     "the opening target's command must not paint on the old Session before the commit")
   assert.equal(vt.getViewport().join('\n').includes('/preset status'), false,
@@ -1632,7 +1635,7 @@ test('a switch paints a pre-commit command and settles one issued after the fold
   assert.equal(catalogReached, true, 'the switch must reach its post-hydration catalog refresh')
   // The commit published B and the cold hydration painted B's official log:
   // exactly ONE running command row.
-  await new Promise(resolve => setTimeout(resolve, 70))
+  await waitUntil('opening command card published', () => commandCards() === 1)
   await vt.waitForRender()
   assert.equal(commandCards(), 1, 'the pre-commit command must hydrate exactly once after the switch')
   assert.ok(vt.getViewport().join('\n').includes('/preset status'),
@@ -1646,7 +1649,7 @@ test('a switch paints a pre-commit command and settles one issued after the fold
     text: 'preset: cordis · default: standard',
   }) as SessionEvent)
   await settle() // reason: drain the routing's queued presentation microtasks
-  await new Promise(resolve => setTimeout(resolve, 70))
+  await waitUntil('settled command outcome painted', () => vt.getViewport().join('\n').includes('preset: cordis · default: standard'))
   await vt.waitForRender()
   assert.equal(commandCards(), 1, 'settlement must reuse the single command row')
   assert.ok(vt.getViewport().join('\n').includes('preset: cordis · default: standard'),
@@ -1681,7 +1684,7 @@ test('a switch paints a pre-commit command and settles one issued after the fold
  * window, the gate itself covers the second.
  */
 test('commands submitted before /new publishes its Session run on the new Session, never the sessionless surface', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-command-fence-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1844,7 +1847,7 @@ test('commands submitted before /new publishes its Session run on the new Sessio
  * stuck Host Workspace IO would otherwise hang the slash exit.
  */
 test('/exit is not deferred behind a pending /new pre-gate Workspace resolution', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-exit-pregate-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1915,7 +1918,7 @@ test('/exit is not deferred behind a pending /new pre-gate Workspace resolution'
 })
 
 test('a refused /new Workspace pre-selection restores a deferred queue pull-back', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-pullback-fence-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home

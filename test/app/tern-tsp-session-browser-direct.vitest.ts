@@ -1,7 +1,7 @@
 /** A persisted main Session from the real Direct Reader reaches the production TSP Browser. */
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
@@ -31,7 +31,7 @@ const props = (pane: TspPane): Record<string, unknown> => pickerProps(pane, BROW
 
 test('REAL_DIRECT_HEADLESS: persisted main Session → DirectSessionReader → production TSP Presenter', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     persistedBlankSession: { id: 'blank-live-1' },
   })
@@ -110,7 +110,7 @@ test('REAL_DIRECT_HEADLESS: persisted main Session → DirectSessionReader → p
 
 test('REAL_DIRECT_HEADLESS: legacy persisted Fork headers stay flat roots across workspace runs', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     persistedBlankSession: { id: 'blank-live-1' },
   })
@@ -237,7 +237,7 @@ test('REAL_DIRECT_HEADLESS: legacy persisted Fork headers stay flat roots across
 
 test('DirectSessionReader: persisted subagent is excluded from native typed-match targets', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const parentId = 'persisted-parent'
   const childId = 'persisted-child'
   const fixture = await createDirectTspFixture(life, {
@@ -348,7 +348,7 @@ async function submitCommand(
 
 test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner Session through the official registry', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { sessionBrowser: true })
   const { pane } = fixture
   const registry = fixture.ctx.get('workspaceRegistry') as unknown as {
@@ -614,7 +614,7 @@ test('REAL_DIRECT_HEADLESS: production F3 pins and unpins the persisted runner S
 
 test('REAL_DIRECT_HEADLESS: an ordinary persisted cold target refuses implicit Rename and explicitly opens', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('sb4b-cold-production-')
   const seededIds: string[] = []
   for (const prompt of ['seed ordinary A', 'seed ordinary B']) {
@@ -809,7 +809,7 @@ test('REAL_DIRECT_HEADLESS: production Actions Rename uses the real Direct compo
   const isUserTitle = (event: { type: string; data?: unknown }): boolean =>
     event.type === 'session/title' && (event.data as { source?: { kind?: string } }).source?.kind === 'user'
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     officialServices: { sessionTitle: true },
@@ -921,7 +921,7 @@ test('REAL_DIRECT_HEADLESS: production Actions Fork publishes one exact child th
   const isUserTitle = (event: { type: string; data?: unknown }): boolean =>
     event.type === 'session/title' && (event.data as { source?: { kind?: string } }).source?.kind === 'user'
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     officialServices: { sessionTitle: true },
@@ -1116,7 +1116,7 @@ test('REAL_DIRECT_HEADLESS: production Actions Fork publishes one exact child th
 
 test('REAL_DIRECT_HEADLESS: production Folder Actions rename, move and remove registered Workspaces through the official Controller without touching their Sessions', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { sessionBrowser: true, mountWorkspaceController: true })
   const { pane } = fixture
   const registry = fixture.ctx.get('workspaceRegistry') as unknown as {

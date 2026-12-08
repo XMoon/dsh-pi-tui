@@ -31,7 +31,7 @@
  *   is `remote-session-browser-status.vitest.ts`).
  * - `presentation` is a read-only probe: this case reports the typed selection
  *   explicitly. The real PiTUI/TSP presenter wiring is covered by
- *   `session-workspace-panel.test.ts` and `tern-tsp-session-browser.test.ts`.
+ *   `session-workspace-panel.vitest.ts` and `tern-tsp-session-browser.vitest.ts`.
  * - The `remote.session.projections` call counter is a local pass-through over
  *   the SAME official namespace instance; it changes no Host RPC or store.
  *

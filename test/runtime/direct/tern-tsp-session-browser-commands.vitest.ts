@@ -1,9 +1,9 @@
 /** Real command registration → native Session Browser → guarded switch → Direct Reader reread. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectSessionReader } from '../../../src/runtime/direct/session-direct.ts'
 import type { SessionContentSearchPage, SessionSummary } from '../../../src/runtime/session-reader-port.ts'
-import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery, type DirectTspFixture } from '../../support/direct-tsp-fixture.ts'
+import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../../support/direct-tsp-fixture.ts'
 import { pickerActionByBase, pickerNode, pickerProps, sendActivate, sendPickerAction, sendSelect, wireNodes } from '../../support/tsp-picker-wire.ts'
 
 const BROWSER = 'session-browser-'
@@ -29,7 +29,6 @@ async function submitInput(
 ): Promise<void> {
   pane.input.type(command)
   await waitFor(`composer receives ${command}`, () => composerText(pane) === command)
-  await directSettle()
   pane.input.type('\r')
 }
 
@@ -126,7 +125,7 @@ async function waitForNewProjectionScope(
 
 test('sessionless resume, UI A→B, and typed resume follow the production lifecycle', async (t) => {
   const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-b1b-session-store-')
   const listCalls: Array<{
     readonly reader: DirectSessionReader
@@ -172,7 +171,7 @@ test('sessionless resume, UI A→B, and typed resume follow the production lifec
   let targetId: string | undefined
   try {
     await waitForInputDelivery(seedB.pane)
-    await directSettle(4_000)
+    await waitFor('seed B sessionless Welcome commits', () => welcomeMainPresented(seedB.pane))
     // "Does not resume A implicitly" is now TWO positive facts: the Host
     // registry owns no Agent at all, and Main presents the sessionless Welcome D
     // empty state — while A stays exactly one durable row in the shared store.
@@ -247,7 +246,7 @@ test('sessionless resume, UI A→B, and typed resume follow the production lifec
   }
   try {
     await waitForInputDelivery(fixture.pane)
-    await directSettle(4_000)
+    await waitFor('Browser sessionless Welcome commits', () => welcomeMainPresented(fixture.pane))
     // "No current Agent" is the Host registry's own fact, plus the sessionless
     // Welcome D in Main; the retired Dock line was only a display of the same.
     assert.deepEqual(liveAgentIds(fixture), [], 'the Browser fixture starts without a current Agent')
@@ -553,4 +552,4 @@ test('sessionless resume, UI A→B, and typed resume follow the production lifec
       agents.resume = originalResume
     }
   }
-})
+}, 120_000)

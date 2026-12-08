@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { afterEach } from 'node:test'
+import { test, afterEach } from 'vitest'
 import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import { TuiApp, type SessionWorkspaceHandle } from '../../src/tui-app.ts'
 import type { SessionWorkspacePanelHost, SessionWorkspacePanelOptions } from '../../src/tui/panels/session-workspace-panel.ts'

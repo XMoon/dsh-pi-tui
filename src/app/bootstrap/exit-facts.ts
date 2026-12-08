@@ -112,7 +112,7 @@ export function createExitIntentFacts(sources: ExitIntentFactSources): ExitInten
     // A pending navigation is NOT part of the current Session's activity. The
     // repository owns the exit-vs-navigation order in two accepted contracts:
     // `/exit` is never deferred behind a `/new` pre-gate Workspace resolution
-    // (test/app/runner-session-bootstrap.test.ts), and an interactive exit
+    // (test/app/runner-session-bootstrap.vitest.ts), and an interactive exit
     // during a non-cooperative transition create pre-cancels the CURRENT owner
     // exactly once (test/app/runner-session-retirement.vitest.ts). Treating the
     // transition as `unknown` would replace those immediate exits with a
