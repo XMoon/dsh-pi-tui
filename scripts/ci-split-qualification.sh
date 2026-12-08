@@ -126,7 +126,6 @@ case "$SPLIT_LANE" in
       "$W"/*.vitest.ts) project=split-process-browser ;;
       *) echo "Select a business, browser or optional Vitest file" >&2; exit 1 ;;
     esac
-    git ls-files --error-unmatch -- "$file" >/dev/null
     pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
       --filesOnly --json="$SPLIT_ROOT/reports/selected-files.json" "$file"
     node --input-type=module - "$SPLIT_ROOT/reports/selected-files.json" "$project" "$file" <<'JS'

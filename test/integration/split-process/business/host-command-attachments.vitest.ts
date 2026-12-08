@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
@@ -105,9 +105,22 @@ async function stageFileViaAttach(
   label: string,
 ): Promise<string> {
   await waitForFrame(client, frame => splitFrame(frame).composer.includes('❯'), `${label}: composer ready`)
-  const draft = `/attach ${filePath}`
+  // Each fixture file is in this Client's cwd. Exercise the local path
+  // contract without making staging depend on the runner root's display width.
+  const draft = `/attach ${basename(filePath)}`
   await client.type(draft)
-  await waitForFrame(client, frame => splitFrame(frame).composer.includes(draft), `${label}: typed /attach`)
+  await waitForFrame(client, frame => {
+    const { composer, below } = splitFrame(frame)
+    return composer.includes(draft) && below.split('\n').some(row =>
+      row.trimStart().startsWith('→ ') && row.includes(basename(filePath)))
+  }, `${label}: typed /attach and its local path candidate`)
+  // A visible path list consumes Enter as completion, not command submit.
+  // Dismiss that observed list, then submit the unchanged, complete draft.
+  await client.press('Escape')
+  await waitForFrame(client, frame => {
+    const { composer, below } = splitFrame(frame)
+    return composer.includes(draft) && !below.split('\n').some(row => row.trimStart().startsWith('→ '))
+  }, `${label}: path completion dismissed`)
   await client.press('Enter')
   const pattern = /\[file #\d+ \([^)]+\)\]/u
   const frame = await waitForFrame(

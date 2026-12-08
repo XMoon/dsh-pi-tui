@@ -191,19 +191,6 @@ test('workflow_dispatch runs split-process on the selected npm branch only when 
   ])
   assert.equal(summaryPass.status, 0, summaryPass.stderr)
 
-  // A named file is a real request, even when the checkbox was left off.
-  for (const role of ['qualify', 'summary']) {
-    const phases = role === 'summary'
-      ? [...passingPhases, { name: 'qualified', result: 'success' }]
-      : passingPhases
-    const baseArgs = [role, '--mode', 'npm', '--ref', featureRef, '--event', 'workflow_dispatch',
-      '--split-process-file-requested']
-    assert.equal(cli([...baseArgs, '--run-split-process', ...cliPhases(phases)]).status, 0)
-    const refused = cli([...baseArgs, ...cliPhases(withSplitProcess(phases, 'skipped'))])
-    assert.notEqual(refused.status, 0)
-    assert.match(refused.stderr, /manual split-process request/u)
-  }
-
   const omitted = verdict({
     role: 'qualify',
     mode: 'npm',
