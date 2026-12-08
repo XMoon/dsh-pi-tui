@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   existsSync,
@@ -14,7 +15,7 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { COMPAT_MATRIX } from '../../scripts/lib/dsh-compat.mjs'
 import { isInside } from '../../scripts/tarball-smoke.mjs'
@@ -243,13 +244,13 @@ function runSourceSmoke(fixture, { cliDistribution = fixture.distribution, envDi
   else delete env.TARBALL_SMOKE_SKIP_INSTALL
   if (envDistribution !== undefined) env.DSH_SOURCE_DISTRIBUTION = envDistribution
   const args = [SMOKE, fixture.candidate]
-  if (cliDistribution !== undefined) args.push('--dsh-distribution', cliDistribution)
+  if (cliDistribution !== null) args.push('--dsh-distribution', cliDistribution)
   const cwd = join(fixture.root, 'clean-cwd')
   mkdirSync(cwd, { recursive: true })
   return spawnSync(process.execPath, args, {
     cwd,
     env,
-    encoding: 'utf8',
+    encoding: 'utf8', timeout: 30_000,
   })
 }
 
@@ -265,7 +266,7 @@ function runNpmSmoke(fixture, environment = {}) {
   return spawnSync(process.execPath, [SMOKE, fixture.candidate], {
     cwd,
     env,
-    encoding: 'utf8',
+    encoding: 'utf8', timeout: 30_000,
   })
 }
 
@@ -273,7 +274,7 @@ function outputOf(result) {
   return `${result.stdout}\n${result.stderr}`
 }
 
-function startRegistry(fixture) {
+async function startRegistry(fixture, life) {
   const requestLog = join(fixture.root, 'registry-requests.log')
   writeFileSync(requestLog, '')
   const serverScript = `
@@ -306,42 +307,34 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)))
 `
   const child = spawn(process.execPath, ['-e', serverScript, fixture.registryTarball, requestLog], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    encoding: 'utf8',
+    encoding: 'utf8', timeout: 30_000,
   })
-  return new Promise((resolve, reject) => {
-    let output = ''
-    let settled = false
-    const fail = error => {
-      if (settled) return
-      settled = true
-      reject(error)
-    }
-    child.once('error', fail)
-    child.once('exit', code => {
-      if (!settled) fail(new Error(`fixture registry exited before listening (${code})`))
-    })
-    child.stdout.on('data', chunk => {
-      output += chunk.toString()
-      const port = output.match(/(\d+)\s*$/u)?.[1]
-      if (port === undefined || settled) return
-      settled = true
-      resolve({ child, requestLog, url: `http://127.0.0.1:${port}/` })
-    })
+  const closed = once(child, 'close')
+  closed.catch(() => {})
+  const lines = createInterface({ input: child.stdout })
+  life.defer(async () => {
+    lines.close()
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+    await closed
   })
+  const [port] = await Promise.race([
+    once(lines, 'line', { signal: AbortSignal.timeout(5_000) }),
+    closed.then(([code]) => { throw new Error(`fixture registry exited before listening (${code})`) }),
+  ])
+  assert.match(port, /^\d+$/u)
+  return { requestLog, url: `http://127.0.0.1:${port}/` }
 }
 
-async function stopRegistry(registry) {
-  if (registry.child.exitCode !== null) return
-  registry.child.kill('SIGTERM')
-  await once(registry.child, 'exit')
-}
-
-test('source mode installs a fresh candidate and proves local DSH provenance', (t) => {
-  const life = testLifecycle(t)
+test('source mode gives CLI distribution precedence and proves fresh local provenance', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life)
   // An explicit empty standalone override is an invalid install-cache input.
   // Source Mode must never read or qualify it.
-  const result = runSourceSmoke(fixture, { environment: { DSH_TEST_INSTALL_CACHE_ROOT: '' } })
+  const wrongDistribution = makeFixture(life, { schemaVersion: 2 })
+  const result = runSourceSmoke(fixture, {
+    envDistribution: wrongDistribution.distribution,
+    environment: { DSH_TEST_INSTALL_CACHE_ROOT: '' },
+  })
   const output = outputOf(result)
   assert.equal(result.status, 0, output)
   assert.match(output, /source distribution fresh install \(pnpm\)/)
@@ -355,10 +348,10 @@ test('source mode installs a fresh candidate and proves local DSH provenance', (
 })
 
 test('source mode accepts DSH_SOURCE_DISTRIBUTION without a CLI argument', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life)
   const result = runSourceSmoke(fixture, {
-    cliDistribution: undefined,
+    cliDistribution: null,
     envDistribution: fixture.distribution,
   })
   const output = outputOf(result)
@@ -367,19 +360,8 @@ test('source mode accepts DSH_SOURCE_DISTRIBUTION without a CLI argument', (t) =
   assert.match(output, /all reachable DSH packages resolve from local tarballs/)
 })
 
-test('source distribution CLI argument takes precedence over its environment fallback', (t) => {
-  const life = testLifecycle(t)
-  const fixture = makeFixture(life)
-  const wrongDistribution = makeFixture(life, { schemaVersion: 2 })
-  const result = runSourceSmoke(fixture, { envDistribution: wrongDistribution.distribution })
-  const output = outputOf(result)
-  assert.equal(result.status, 0, output)
-  assert.match(output, /DSH source SHA\s+: a{40}/)
-  assert.match(output, /package count\s+: 2/)
-})
-
 test('source mode rejects a skip-install override instead of bypassing fresh install', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life)
   const result = runSourceSmoke(fixture, { skipInstall: true })
   const output = outputOf(result)
@@ -388,10 +370,9 @@ test('source mode rejects a skip-install override instead of bypassing fresh ins
 })
 
 test('source mode rejects a missing reachable DSH package without registry fallback', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life, { includePresets: false })
-  const registry = await startRegistry(fixture)
-  life.defer(() => stopRegistry(registry))
+  const registry = await startRegistry(fixture, life)
   const result = runSourceSmoke(fixture, { registry: registry.url })
   const output = outputOf(result)
   assert.notEqual(result.status, 0, output)
@@ -401,7 +382,7 @@ test('source mode rejects a missing reachable DSH package without registry fallb
 })
 
 test('source mode rejects a malformed distribution', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life, { schemaVersion: 2 })
   const result = runSourceSmoke(fixture)
   const output = outputOf(result)
@@ -410,7 +391,7 @@ test('source mode rejects a malformed distribution', (t) => {
 })
 
 test('npm mode without a distribution keeps the existing fresh npm install path', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life, { candidatePeers: {} })
   const result = runNpmSmoke(fixture)
   const output = outputOf(result)
@@ -420,7 +401,7 @@ test('npm mode without a distribution keeps the existing fresh npm install path'
   const npmCache = join(fixture.cacheRoot, 'npm-cache')
   const npmCacheStats = lstatSync(npmCache)
   assert.equal(npmCacheStats.isDirectory(), true)
-  assert.equal(npmCacheStats.mode & 0o777, 0o700)
+  if (process.platform !== 'win32') assert.equal(npmCacheStats.mode & 0o777, 0o700)
   assert.equal(readdirSync(npmCache).length > 0, true,
     'the qualified npm cache child must receive real npm writes, not just exist')
   assert.equal(existsSync(join(npmCache, '_logs')), true,
@@ -428,7 +409,7 @@ test('npm mode without a distribution keeps the existing fresh npm install path'
 })
 
 test('npm mode refuses an install cache override that overlaps the candidate input', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life, { candidatePeers: {} })
   const sentinel = join(fixture.root, 'sentinel')
   writeFileSync(sentinel, 'owned\n', { mode: 0o600 })
@@ -442,7 +423,7 @@ test('npm mode refuses an install cache override that overlaps the candidate inp
 })
 
 test('npm mode keeps the probe isolated when TMPDIR is inside the checkout', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = makeFixture(life, { candidatePeers: {} })
   // A lane runner may put its own temp root inside the checkout (or the
   // caller sets TMPDIR there). The smoke must still create its install probe

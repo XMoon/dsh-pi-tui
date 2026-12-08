@@ -409,6 +409,10 @@ test('the optional ecosystem job is independent, visible and non-blocking', () =
   assert.equal(manualInput?.type, 'boolean')
   assert.equal(manualInput.default, false)
   assert.equal(manualInput.required, false)
+  assert.match(job.if, /github\.event_name == 'workflow_dispatch' && inputs\.run_pi2dsh_compat/u)
+  assert.match(job.if, /needs\.dsh-context\.result == 'success'/u)
+  assert.match(job.if, /needs\.candidate\.result == 'success'/u)
+  assert.equal(job.steps.some(step => step.with?.name === 'dsh-source-pack'), false)
   assert.match(graph.concurrency.group, /inputs\.run_pi2dsh_compat.*-pi2dsh-manual/u,
     'an explicit external compatibility run is isolated from ordinary pushes')
   assert.equal(job['continue-on-error'], true, 'the job failure stays visible but never fails the workflow')

@@ -94,7 +94,7 @@ export function resolveDshMode({ eventName = '', ref = '', baseRef = '', forcedM
  * that must fail BEFORE anything is built. A silently defaulted typo would
  * run a shape nobody chose and report it as the requested one.
  */
-export const CI_CONFIG_DEFAULTS = { shards: 4, maxParallel: 4, testConcurrency: 'default' }
+const CI_CONFIG_DEFAULTS = { shards: 4, maxParallel: 4, testConcurrency: 'default' }
 
 /** The accepted ranges, inclusive. */
 export const CI_CONFIG_RANGES = { shards: [1, 4], maxParallel: [1, 4], testConcurrency: [1, 8] }

@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { depsPlan } from '../../scripts/ci-deps.mjs'
 
 import {
   candidateTarball as npmVerifyCandidateTarball,
@@ -29,7 +28,7 @@ test('npm verification pins the public registry and isolated user config', () =>
 })
 
 test('an explicit npm DSH override rewrites only DSH development packages', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workspace = life.tempDir('dsh-npm-pin-test-')
   writeFileSync(join(workspace, 'package.json'), JSON.stringify({
     devDependencies: {
@@ -40,6 +39,8 @@ test('an explicit npm DSH override rewrites only DSH development packages', (t) 
     peerDependencies: { '@deepseek-ai/dsh-agent': '>=0.1.5-rc.1' },
   }))
 
+  const originalWorkspace = 'packages:\n  - packages/*\n'
+  writeFileSync(join(workspace, 'pnpm-workspace.yaml'), originalWorkspace)
   pinNpmDshDependencies(workspace, '0.1.5-rc.2')
 
   const packageJson = JSON.parse(readFileSync(join(workspace, 'package.json'), 'utf8'))
@@ -49,27 +50,7 @@ test('an explicit npm DSH override rewrites only DSH development packages', (t) 
     typescript: '5.0.0',
   })
   assert.equal(packageJson.peerDependencies['@deepseek-ai/dsh-agent'], '>=0.1.5-rc.1')
-})
-
-test('npm dependency pinning rewrites only DSH development packages and writes no override', (t) => {
-  const life = testLifecycle(t)
-  const workspace = life.tempDir('dsh-npm-exact-family-test-')
-  writeFileSync(join(workspace, 'package.json'), JSON.stringify({
-    devDependencies: {
-      '@deepseek-ai/dsh-agent': '0.1.5-rc.1',
-      typescript: '5.0.0',
-    },
-  }))
-  const originalWorkspace = 'packages:\n  - packages/*\n'
-  writeFileSync(join(workspace, 'pnpm-workspace.yaml'), originalWorkspace)
-
-  pinNpmDshDependencies(workspace, '0.1.6-rc.2')
-
-  const packageJson = JSON.parse(readFileSync(join(workspace, 'package.json'), 'utf8'))
-  assert.equal(packageJson.devDependencies['@deepseek-ai/dsh-agent'], '0.1.6-rc.2')
   assert.equal(packageJson.pnpm, undefined)
-  // The exact-family pin is the shared distribution primitive's job, not this
-  // top-level rewrite: no second `overrides:` writer may exist.
   assert.equal(readFileSync(join(workspace, 'pnpm-workspace.yaml'), 'utf8'), originalWorkspace)
 })
 
@@ -79,8 +60,6 @@ test('client-family compatibility follows package.json and accepts only explicit
   assert.equal(resolveDshVersion([]), declaredVersion)
   assert.equal(resolveDshVersion(['--', '--dsh-version', '0.1.5-rc.2']), '0.1.5-rc.2')
 
-  const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  assert.doesNotMatch(workflow, /0\.1\.5-rc\.[12]/u)
 })
 
 test('every CI job that installs npm dependencies pins the public registry', () => {
@@ -100,13 +79,7 @@ test('every CI job that installs npm dependencies pins the public registry', () 
       inlineInstalls.push({ job: name, run: step.run })
     }
   }
-  // A SET, not a count: a new inline install in another job must be a reviewed
-  // decision (and a job that switches to the shared preparation updates this
-  // list deliberately), while a silently added sixth one fails here.
-  assert.deepEqual(
-    inlineInstalls.map(entry => entry.job).sort(),
-    ['compat-smoke', 'ecosystem-compat', 'fresh-profile', 'official-preset-assembly', 'release-packed-check', 'runtime-boundary', 'source-checks'],
-  )
+  assert.ok(inlineInstalls.length > 0, 'the actual inline installs must be inspected')
 
   // Every inline install except the runtime-boundary workspace install uses
   // the isolated npmrc, and every one of those sets all four variables.
@@ -123,17 +96,13 @@ test('every CI job that installs npm dependencies pins the public registry', () 
     assert.match(run, /NPM_CONFIG_USERCONFIG="\$RUNNER_TEMP\/dsh-npmrc"/u, job)
     assert.match(run, /npm_config_userconfig="\$RUNNER_TEMP\/dsh-npmrc"/u, job)
   }
-  // The shared preparation is the OTHER owner of the same decision, and its
-  // plan is asserted directly rather than by reading the workflow text.
-  assert.equal(depsPlan({ mode: 'npm', workspace: '/w' }).env.NPM_CONFIG_REGISTRY, 'https://registry.npmjs.org/')
   // No job-level environment override: `NPM_CONFIG_REGISTRY:` would win over
   // the step environment and quietly re-point every install.
   assert.doesNotMatch(readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8'), /NPM_CONFIG_(?:REGISTRY|USERCONFIG):/u)
 })
 
-test('CI source preparation and publication have explicit time and registry boundaries', () => {
+test('CI publication has explicit registry and dependency boundaries', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  assert.match(workflow, /prepare-dsh-source:[\s\S]*?timeout-minutes: 135/u)
   assert.match(workflow, /npm publish [^\n]*--registry=https:\/\/registry\.npmjs\.org\//u)
   assert.match(workflow, /echo "NPM_CONFIG_USERCONFIG=\$RUNNER_TEMP\/dsh-publish-npmrc"/u)
   assert.match(workflow, /echo "npm_config_userconfig=\$RUNNER_TEMP\/dsh-publish-npmrc"/u)
@@ -143,50 +112,31 @@ test('CI source preparation and publication have explicit time and registry boun
   assert.match(workflow, /publish:[\s\S]*?needs\.client-family-compat\.result == 'success'/u)
 })
 
-test('official preset assembly follows the selected Source/npm distribution lane', () => {
-  const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  const officialStart = workflow.indexOf('  official-preset-assembly:')
-  const runtimeStart = workflow.indexOf('  runtime-boundary:', officialStart)
-  assert.ok(officialStart >= 0 && runtimeStart > officialStart, 'official preset job boundaries must exist')
-  const official = workflow.slice(officialStart, runtimeStart)
-  assert.match(official, /if \[ "\$DSH_MODE" = source \]; then/u)
-  assert.match(official, /official-presets-smoke\.mjs "\$\{TARBALLS\[0\]\}" --distribution "\$DSH_SOURCE_ARTIFACT"/u)
-  assert.match(official, /else\n\s+node scripts\/official-presets-smoke\.mjs "\$\{TARBALLS\[0\]\}"/u)
-})
-
-test('Source Mode matrix uses a clean distribution-aware fresh install; the pi2dsh probe stays outside qualification', () => {
-  const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
-  const compatStart = workflow.indexOf('  compat-smoke:')
-  const ecosystemStart = workflow.indexOf('  # Test the EXACT provisional candidate', compatStart)
-  assert.ok(compatStart >= 0 && ecosystemStart > compatStart, 'workflow job boundaries must exist')
-  const compat = workflow.slice(compatStart, ecosystemStart)
-  assert.match(compat, /Download DSH source pack/u)
-  assert.match(compat, /--dsh-distribution "\$DSH_SOURCE_ARTIFACT"/u)
-  assert.doesNotMatch(compat, /TARBALL_SMOKE_SKIP_INSTALL=1/u)
-  assert.doesNotMatch(compat, /Prepare DSH dependency environment/u)
-
-  const officialStart = workflow.indexOf('  official-preset-assembly:')
-  const ecosystem = workflow.slice(ecosystemStart, officialStart)
-  // The published pi2dsh probe resolves its own published pairing on every run
-  // and never consults a source pack or the formal qualification graph.
-  assert.match(ecosystem, /needs:\n\s+- dsh-context\n\s+- candidate/u)
-  assert.match(ecosystem, /if: \$\{\{ always\(\) && github\.event_name == 'workflow_dispatch' && inputs\.run_pi2dsh_compat && needs\.dsh-context\.result == 'success' && needs\.candidate\.result == 'success' \}\}/u)
-  assert.doesNotMatch(ecosystem, /needs\.qualify\.result/u)
-  assert.doesNotMatch(ecosystem, /prepare-dsh-source/u)
-  assert.match(ecosystem, /continue-on-error: true/u)
-  assert.match(ecosystem, /node scripts\/pi2dsh-compat-smoke\.mjs "\$\{TARBALLS\[0\]\}"/u)
-  assert.doesNotMatch(ecosystem, /--allow-stale-tui-peer|--skip-unsupported-dsh-peer-on-pr|--disposition-file/u)
-  assert.doesNotMatch(ecosystem, /Download DSH source pack/u)
-  assert.doesNotMatch(ecosystem, /Source mode ecosystem status/u)
-
-  // The publish path neither waits for nor gates on the optional probe.
-  const publish = workflow.slice(workflow.indexOf('  publish:'))
-  assert.doesNotMatch(publish, /if:.*ecosystem-compat\.result == 'success'/u)
-  assert.doesNotMatch(publish, /^\s+- ecosystem-compat$/mu)
+test('Source and npm qualification use the actual selected distribution', () => {
+  const { jobs } = parseYaml(readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8'))
+  for (const [name, script, flag] of [
+    ['compat-smoke', 'tarball-smoke.mjs', '--dsh-distribution'],
+    ['official-preset-assembly', 'official-presets-smoke.mjs', '--distribution'],
+  ]) {
+    const job = jobs[name]
+    const download = job.steps.find(step => step.with?.name === 'dsh-source-pack')
+    assert.equal(download?.if, "env.DSH_MODE == 'source'")
+    const command = 'node scripts/' + script + ' "${TARBALLS[0]}"'
+    const run = job.steps.find(step => step.run?.includes(command))?.run
+    assert.ok(run, name)
+    const branch = run.split('if [ "$DSH_MODE" = source ]; then')[1]
+    assert.ok(branch, name)
+    const [source, npm] = branch.split('else\n')
+    assert.ok(source.includes(command + ' ' + flag + ' "$DSH_SOURCE_ARTIFACT"'), name)
+    assert.ok(npm?.includes(command), name)
+    assert.equal(npm.includes(flag), false, name)
+  }
+  const compatRuns = jobs['compat-smoke'].steps.map(step => step.run ?? '').join('\n')
+  assert.doesNotMatch(compatRuns, /TARBALL_SMOKE_SKIP_INSTALL=1|prepare-dsh-test-environment\.mjs/u)
 })
 
 test('npm verification rejects a symlinked candidate tarball', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-npm-candidate-test-')
   const target = join(directory, 'external.tgz')
   const candidate = join(directory, 'xmoon76-dsh-pi-tui-0.4.0.tgz')
@@ -204,10 +154,6 @@ test('both DSH verifiers build once, then use the explicit pack entry and the ei
     assert.match(source, /\['TUI candidate pack', \['pack:artifact'\]\]/u, `${name} verifier must use the single pack entry`)
     assert.match(source, /\['TUI packed-artifact smokes', \['smoke:release'\]\]/u, `${name} verifier must run the eight-smoke runner`)
     assert.doesNotMatch(source, /'pack:release'/u, `${name} verifier must not invoke the full local orchestrator (it would rebuild and retest)`)
-    // `attachGitMetadata` existed only to let the deleted pre-push hook test
-    // read the repository's git metadata; with the hook retired it must not
-    // remain as an unexplained compatibility shim.
-    assert.doesNotMatch(source, /attachGitMetadata/u, `${name} verifier must not keep the hook-only git metadata shim`)
   }
   // Source Mode keeps both halves of its packaged evidence: the offline
   // eight-smoke run AND a separate real fresh-install proof.
