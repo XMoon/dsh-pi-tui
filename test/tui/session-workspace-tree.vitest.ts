@@ -4,12 +4,12 @@
  * These cases own the PURE projection only: official identity, visible
  * expansion and the action ordering. The real keyboard/mouse/rendering
  * contract lives in `test/tui/session-workspace-panel.test.ts`; the shared
- * official projection stays covered by `test/tui/session-workspace-view.test.ts`.
- * @module @xmoon76/dsh-pi-tui/session-workspace-tree.test
+ * official projection stays covered by `test/tui/session-workspace-view.vitest.ts`.
+ * @module @xmoon76/dsh-pi-tui/session-workspace-tree.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   ADD_DIRECTORY_ROW_ID,
   projectPiTuiWorkspaceTree,
