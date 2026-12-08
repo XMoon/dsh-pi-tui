@@ -286,13 +286,20 @@ function focusedRowLabel(frame: string): string | undefined {
   return match === null ? undefined : (match[1] ?? '').trim()
 }
 
-/** Move the form focus onto the row whose label starts with `label`. */
-export async function focusFormRow(client: SplitProcessClient, label: string, where: string): Promise<void> {
-  for (let step = 0; step < 20; step += 1) {
-    const current = focusedRowLabel(await frameOf(client))
-    if (current !== undefined && current.startsWith(label)) return
-    await client.press('Down')
-    await sleep(120)
+/** Move the form focus to the exact field, observing each painted move. */
+export async function focusFormRow(client: SplitProcessClient, label: string, where: string, direction: 'Up' | 'Down' = 'Down'): Promise<void> {
+  let current = focusedRowLabel(await waitForScreenPattern(client, /^> [^:\n]+:/mu, `${where} focused field`))
+  for (let step = 0; step < 24; step += 1) {
+    if (current === label) return
+    const previous = current
+    await client.press(direction)
+    const deadline = Date.now() + 15_000
+    do {
+      current = focusedRowLabel(await frameOf(client))
+      if (current !== undefined && current !== previous) break
+      if (Date.now() >= deadline) throw new Error(`${where}: the form cursor did not move from ${previous}`)
+      await sleep(50)
+    } while (true)
   }
   throw new Error(`${where}: the form row ${JSON.stringify(label)} was never focused:\n${await frameOf(client)}`)
 }

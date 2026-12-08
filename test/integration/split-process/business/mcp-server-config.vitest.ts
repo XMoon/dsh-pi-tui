@@ -115,21 +115,6 @@ async function waitForCondition(label: string, predicate: () => Promise<boolean>
   }
 }
 
-function focusedLabel(frame: string): string | undefined {
-  const match = /> ([^:\n]+):/u.exec(frame)
-  return match === null ? undefined : (match[1] ?? '').trim()
-}
-
-async function focusFormRowUp(client: SplitProcessClient, label: string, where: string): Promise<void> {
-  for (let step = 0; step < 24; step += 1) {
-    const current = focusedLabel(await client.text())
-    if (current !== undefined && current.startsWith(label)) return
-    await client.press('Up')
-    await sleep(120)
-  }
-  throw new Error(`${where}: the form row ${JSON.stringify(label)} was never focused upward:\n${await client.text()}`)
-}
-
 function expectedUserServers(profileDir: string): Record<string, any> {
   const config = userMcpConfig(profileDir)
   const servers = config?.servers
@@ -140,14 +125,11 @@ function expectedUserServers(profileDir: string): Record<string, any> {
 /** Type one field value: activate the input, clear it, type and commit. */
 async function enterFieldValue(client: SplitProcessClient, value: string, label: string): Promise<void> {
   await client.press('Enter')
-  await sleep(150)
+  await waitForScreenText(client, 'Apply [Enter]', `${label} input admission`)
   await client.press('Ctrl+U')
-  await sleep(60)
   if (value !== '') await client.type(value)
-  await sleep(80)
   await client.press('Enter')
-  await sleep(150)
-  void label
+  await waitForScreenPattern(client, /Edit \[Enter\].*Save \[S\]|Save \[S\].*Edit \[Enter\]/u, `${label} field committed`)
 }
 
 /** Fill the required stdio Add form for the healthy fixture. */
@@ -159,10 +141,10 @@ async function fillStdioIdentity(client: SplitProcessClient, fixtures: SplitProc
     if (index === 0) {
       await focusFormRow(client, 'Arguments', 'stdio arguments row')
     } else {
-      await focusFormRowUp(client, 'Arguments', 'stdio arguments row')
+      await focusFormRow(client, 'Arguments', 'stdio arguments row', 'Up')
     }
     await client.press('Enter')
-    await sleep(250)
+    await waitForScreenPattern(client, /^\s*> Arg 1:/mu, 'stdio argument added')
     await focusFormRow(client, `Arg ${String(index + 1)}`, `stdio argument ${String(index + 1)}`)
     await enterFieldValue(client, fixtures.stdio.args.healthy[index]!, `stdio argument ${String(index + 1)} value`)
   }
@@ -279,7 +261,6 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await enterFieldValue(clientA, USER_HTTP, 'http name')
     await focusFormRow(clientA, 'Transport', 'http transport')
     await clientA.press('Enter')
-    await sleep(300)
     await waitForScreenPattern(clientA, /Transport: streamable-http/u, 'the selected HTTP transport')
     await focusFormRow(clientA, 'URL', 'http url')
     await enterFieldValue(clientA, fixtures.http.url, 'http url value')
@@ -305,7 +286,7 @@ test('the settings page persists inherited and user MCP servers and refuses a st
     await openConfigurationForm(clientA, 'e', 'edit stdio')
     await focusFormRow(clientA, 'Arguments', 'edit arguments')
     await clientA.press('Enter')
-    await sleep(250)
+    await waitForScreenPattern(clientA, /^\s*> Arg 1:/mu, 'edit argument added')
     // The form APPENDS a new argument row; the existing arguments are never
     // rewritten by an edit.
     await focusFormRow(clientA, `Arg ${String(beforeEdit.args.length + 1)}`, 'edit appended argument')
