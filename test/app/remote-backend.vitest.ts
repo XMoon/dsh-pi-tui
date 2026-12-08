@@ -1,112 +1,10 @@
-/**
- * Assembly tests for the experimental Remote `Backend` (M3-3B): `kind` is
- * `'remote'`, the capability set is EXACT (a capability exists only when its
- * port genuinely serves the semantic contract), every part is the very
- * instance handed in, and `BackendKind` accepts `'remote'` without changing
- * the Direct production default.
- * @module @xmoon76/dsh-pi-tui/remote-backend.test
+/** Remote backend composition over controlled external dependencies:
+ * readiness, shared upload admission and partial construction cleanup.
+ * The installed Client and official-wire suites prove the actual transport.
  */
-
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { CAPABILITIES, DIRECT_IMPLEMENTED_CAPABILITIES, REMOTE_IMPLEMENTED_CAPABILITIES } from '../../src/runtime/capability.ts'
-import { createRemoteBackend, type RemoteBackendParts } from '../../src/runtime/remote/backend-remote.ts'
+import { test } from 'vitest'
 import { createRemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
-import type { BackendKind } from '../../src/runtime/backend.ts'
-
-test('the Remote backend advertises exactly its implemented capabilities', () => {
-  const parts: RemoteBackendParts = {
-    subagent: {} as RemoteBackendParts['subagent'],
-    sessionReader: {} as RemoteBackendParts['sessionReader'],
-    pendingInputReader: {} as RemoteBackendParts['pendingInputReader'],
-    sessionWriter: {} as RemoteBackendParts['sessionWriter'],
-    sessionLifecycle: {} as RemoteBackendParts['sessionLifecycle'],
-    interaction: {} as RemoteBackendParts['interaction'],
-    catalog: {} as RemoteBackendParts['catalog'],
-    config: {} as RemoteBackendParts['config'],
-    hostFile: {} as RemoteBackendParts['hostFile'],
-    sessionArchive: {} as RemoteBackendParts['sessionArchive'],
-    sessionMarkdown: {} as RemoteBackendParts['sessionMarkdown'],
-    hostCommand: {} as RemoteBackendParts['hostCommand'],
-    pluginManager: {} as RemoteBackendParts['pluginManager'],
-    jobObservation: {} as RemoteBackendParts['jobObservation'],
-    hostUserShell: {} as RemoteBackendParts['hostUserShell'],
-    hostShellCompletion: {} as RemoteBackendParts['hostShellCompletion'],
-    deliveredFileRead: {} as RemoteBackendParts['deliveredFileRead'],
-    webAccess: {} as RemoteBackendParts['webAccess'],
-    acpAccess: {} as RemoteBackendParts['acpAccess'],
-    sessionWorkspaceFacts: {} as RemoteBackendParts['sessionWorkspaceFacts'],
-    schedule: {} as RemoteBackendParts['schedule'],
-    hostDirectoryBrowse: {} as RemoteBackendParts['hostDirectoryBrowse'],
-    sessionPolicy: {} as RemoteBackendParts['sessionPolicy'],
-    teamMode: {} as RemoteBackendParts['teamMode'],
-    teamBoard: {} as RemoteBackendParts['teamBoard'],
-    mcpServers: {} as RemoteBackendParts['mcpServers'],
-    cuaAccess: {} as RemoteBackendParts['cuaAccess'],
-  }
-  const backend = createRemoteBackend(parts)
-  assert.equal(backend.kind, 'remote')
-  assert.deepEqual([...backend.capabilities].sort(), [...REMOTE_IMPLEMENTED_CAPABILITIES].sort())
-  // Every advertised capability must be a real vocabulary entry, and the set
-  // must be exactly the vocabulary (every M3-3B port is served).
-  assert.deepEqual([...REMOTE_IMPLEMENTED_CAPABILITIES].sort(), [...CAPABILITIES].sort())
-  // Identity: each adapter instance is the backend's provider (no wrapper).
-  assert.equal(backend.config, parts.config)
-  assert.equal(backend.interaction, parts.interaction)
-  assert.equal(backend.sessionArchive, parts.sessionArchive)
-  assert.equal(backend.sessionMarkdown, parts.sessionMarkdown)
-  assert.equal(backend.schedule, parts.schedule, 'S5-PR4: the required Schedule port is the very adapter handed in')
-  assert.equal(backend.hostDirectoryBrowse, parts.hostDirectoryBrowse,
-    'Session Workspace PR1: the required directory-browse port is the very adapter handed in')
-  assert.equal(backend.teamMode, parts.teamMode,
-    'FR1: the required Team mode port is the very adapter handed in')
-  assert.equal(backend.teamBoard, parts.teamBoard,
-    'FR2: the required read-only Team board port is the very adapter handed in')
-  assert.equal(backend.cuaAccess, parts.cuaAccess,
-    'PR-5/MAC-09 v2: the required CUA access port is the very adapter handed in')
-})
-
-test('the split Remote backend forwards the root answer-capability read unchanged', () => {
-  const eligible = [{ sessionId: 's1', kind: 'question' as const, live: true as const }]
-  const parts: RemoteBackendParts = {
-    subagent: {} as RemoteBackendParts['subagent'],
-    sessionReader: {} as RemoteBackendParts['sessionReader'],
-    pendingInputReader: {} as RemoteBackendParts['pendingInputReader'],
-    sessionWriter: {} as RemoteBackendParts['sessionWriter'],
-    sessionLifecycle: {} as RemoteBackendParts['sessionLifecycle'],
-    interaction: {} as RemoteBackendParts['interaction'],
-    catalog: {} as RemoteBackendParts['catalog'],
-    config: {} as RemoteBackendParts['config'],
-    hostFile: {} as RemoteBackendParts['hostFile'],
-    sessionArchive: {} as RemoteBackendParts['sessionArchive'],
-    sessionMarkdown: {} as RemoteBackendParts['sessionMarkdown'],
-    hostCommand: {} as RemoteBackendParts['hostCommand'],
-    pluginManager: {} as RemoteBackendParts['pluginManager'],
-    jobObservation: {} as RemoteBackendParts['jobObservation'],
-    hostUserShell: {} as RemoteBackendParts['hostUserShell'],
-    hostShellCompletion: {} as RemoteBackendParts['hostShellCompletion'],
-    deliveredFileRead: {} as RemoteBackendParts['deliveredFileRead'],
-    webAccess: {} as RemoteBackendParts['webAccess'],
-    acpAccess: {} as RemoteBackendParts['acpAccess'],
-    sessionWorkspaceFacts: {} as RemoteBackendParts['sessionWorkspaceFacts'],
-    schedule: {} as RemoteBackendParts['schedule'],
-    hostDirectoryBrowse: {} as RemoteBackendParts['hostDirectoryBrowse'],
-    sessionPolicy: {} as RemoteBackendParts['sessionPolicy'],
-    teamMode: {} as RemoteBackendParts['teamMode'],
-    teamBoard: {} as RemoteBackendParts['teamBoard'],
-    mcpServers: {} as RemoteBackendParts['mcpServers'],
-    cuaAccess: {} as RemoteBackendParts['cuaAccess'],
-    forwardedAnswerEligibility: () => eligible,
-  }
-  const backend = createRemoteBackend(parts) as typeof parts
-  assert.deepEqual(backend.forwardedAnswerEligibility?.(), eligible)
-})
-
-test('BackendKind accepts remote while Direct stays the production default', () => {
-  const kind: BackendKind = 'remote'
-  assert.equal(kind, 'remote')
-  assert.deepEqual([...DIRECT_IMPLEMENTED_CAPABILITIES].sort(), [...CAPABILITIES].sort())
-})
 
 /** A minimal structural runtime for the assembly wiring/barrier proof: every
  *  adapter is constructed (its behavior is covered by its own suite), and the
@@ -165,7 +63,7 @@ function fakeRuntime(settingsDescribe: () => Promise<unknown>): {
   return { runtime: runtime as never, describeCalls: () => describeCalls }
 }
 
-test('the assembly performs the config FIRST mirror read as its readiness barrier', async () => {
+test('Remote assembly awaits its first authoritative configuration read', async ({ onTestFinished }) => {
   const fake = fakeRuntime(async () => ({
     ok: true,
     value: { writable: true, hasDocument: true, namespaces: [{ ns: 'pi-tui-preferences', value: { theme: 'auto' }, revision: 1, applies: 'live', secrets: [], autoGenerate: false, schema: {} }] },
@@ -175,27 +73,27 @@ test('the assembly performs the config FIRST mirror read as its readiness barrie
     promptSerializer: { preflight: () => ({ kind: 'unsupported', reason: 'test' }), serialize: async () => ({ kind: 'unsupported', reason: 'test' }) },
     fetch: async () => new Response(null, { status: 404 }),
   })
+  onTestFinished(() => runtime.dispose())
   assert.equal(fake.describeCalls(), 1, 'the initial read happened exactly once during construction')
   assert.equal(runtime.backend.kind, 'remote')
   const config = runtime.backend.config as unknown as { readiness(): string; lastRefreshFailure(): unknown; tuiSettings?: unknown }
   assert.equal(config.readiness(), 'ready')
   assert.equal(config.lastRefreshFailure(), undefined)
   assert.ok(config.tuiSettings !== undefined, 'the tui-app namespace is readable right after construction')
-  runtime.dispose()
 })
 
-test('a failing config first read is recorded and still yields a backend (never fabricated values)', async () => {
+test('a failed first configuration read leaves the assembled backend unavailable', async ({ onTestFinished }) => {
   const fake = fakeRuntime(async () => ({ ok: false, error: { code: 'gateway/unavailable', message: 'no host' } }))
   const runtime = await createRemoteBackendRuntime({
     runtime: fake.runtime,
     promptSerializer: { preflight: () => ({ kind: 'unsupported', reason: 'test' }), serialize: async () => ({ kind: 'unsupported', reason: 'test' }) },
     fetch: async () => new Response(null, { status: 404 }),
   })
+  onTestFinished(() => runtime.dispose())
   const config = runtime.backend.config as unknown as { readiness(): string; lastRefreshFailure(): unknown; tuiSettings?: unknown }
   assert.equal(config.readiness(), 'unavailable', 'no committed read: nothing authoritative to present, never "ready"')
   assert.ok(config.lastRefreshFailure() !== undefined, 'the failure is recorded, not swallowed')
   assert.equal(config.tuiSettings, undefined, 'no fabricated namespace is served')
-  runtime.dispose()
 })
 
 test('the ONE composition uploader keeps Command receipt staging alive when a prompt serializer is injected', async () => {

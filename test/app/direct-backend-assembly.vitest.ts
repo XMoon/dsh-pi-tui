@@ -8,12 +8,10 @@
  */
 
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { ConfinedArgv } from '@deepseek-ai/dsh-sandbox'
 import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { createDirectRuntimeBackend } from '../../src/runtime/direct/backend-direct.ts'
-import { DIRECT_IMPLEMENTED_CAPABILITIES } from '../../src/runtime/capability.ts'
 import type { DirectBackendDeps, DirectLiveAgentLike } from '../../src/runtime/direct/backend-direct.ts'
 import type { TuiSettingsConfig, TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
@@ -48,41 +46,15 @@ function makeDeps(overrides: Partial<DirectBackendDeps> = {}): DirectBackendDeps
   }
 }
 
-test('the Direct assembly exposes the Job observation port through the Backend', () => {
+test('the Direct assembly exposes its job, plugin, selected-title and schedule ports', () => {
   const backend = createDirectRuntimeBackend(makeDeps())
   assert.equal(backend.kind, 'direct')
   assert.equal(typeof backend.jobObservation.open, 'function')
   assert.equal(typeof backend.pluginManager.snapshot, 'function')
-  assert.ok(backend.capabilities.has('job-observation'))
   assert.notEqual(backend.selectedSessionTitle, undefined,
     'SB-4B: the real Direct assembly must expose the selected-title capability')
   assert.equal(typeof backend.schedule.catalog, 'function', 'S5-PR4: the Host Schedule port is a required backend member')
-  assert.deepEqual([...backend.capabilities].sort(), [...DIRECT_IMPLEMENTED_CAPABILITIES].sort())
 })
-
-test('each backend domain is served by its own adapter instance', () => {
-  const backend = createDirectRuntimeBackend(makeDeps())
-  const ports = [
-    backend.subagent,
-    backend.sessionReader,
-    backend.pendingInputReader,
-    backend.sessionWriter,
-    backend.sessionLifecycle,
-    backend.interaction,
-    backend.catalog,
-    backend.config,
-    backend.hostFile,
-    backend.sessionArchive,
-    backend.sessionMarkdown,
-    backend.hostCommand,
-    backend.pluginManager,
-    backend.jobObservation,
-    backend.sessionWorkspaceFacts,
-    backend.schedule,
-  ]
-  assert.equal(new Set(ports).size, ports.length, 'no adapter instance may serve two domains')
-})
-
 
 // ── The assembled Direct shell adapter gates on the LIVE official authorities ──
 

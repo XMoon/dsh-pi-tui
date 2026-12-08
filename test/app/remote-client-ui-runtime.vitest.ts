@@ -24,7 +24,7 @@
  * DELIBERATELY ABSENT
  * - the official Client transport/data core (this is the subtree-only
  *   component proof; the aggregate composition is
- *   test/app/remote-application-runtime.test.ts and the runner-level locality is
+ *   test/app/remote-application-runtime.vitest.ts and the runner-level locality is
  *   test/extension/runner-remote-command-plane.test.ts).
  *
  * @module @xmoon76/dsh-pi-tui/remote-client-ui-runtime.test

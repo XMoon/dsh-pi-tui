@@ -1998,7 +1998,7 @@ Callbacks/components/renderers/editors/keybindings remain on their owning side;
 Host-originated declarative UI crosses only as serializable facts/tree/action
 identity.
 
-Regression anchors: `test/app/application-runtime-selection.test.ts` (one loader
+Regression anchors: `test/app/application-runtime-selection.vitest.ts` (one loader
 call, no Direct factory, no user selector),
 `test/runtime/remote/remote-plugin-manager.test.ts` (superseded mutation never paints success),
 `test/runtime/remote/remote-session-writer.test.ts` (post-dispatch generation replacement is

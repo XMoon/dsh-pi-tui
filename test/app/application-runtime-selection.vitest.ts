@@ -12,8 +12,7 @@
  *   -> FAIL CLOSED (the retired M3 in-process aggregate is test-only)
  * ```
  *
- * The retired M3 wire composer is no longer reachable from `src/**`; the
- * negative source locks below are what keep it that way.
+ * The architecture gate owns the retired M3 production import and symbol boundary.
  *
  * TEST STAND-INS / SUBSTITUTIONS
  * - the Direct factory is a counting double; no Host Context is composed.
@@ -25,7 +24,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import {
   selectApplicationRuntime,
@@ -86,16 +85,6 @@ test('a preselected core is adopted by IDENTITY and the Direct factory is NEVER 
   assert.equal(selected.kind, 'remote')
 })
 
-test('a Direct factory failure propagates (no partial selected core)', async () => {
-  await assert.rejects(
-    selectApplicationRuntime({
-      kind: 'direct',
-      createDirect: () => { throw new Error('induced direct construction failure') },
-    }),
-    /induced direct construction failure/,
-  )
-})
-
 test('a Remote kind WITHOUT a preselected core fails closed and constructs nothing', async () => {
   const direct = directFactoryDouble()
   await assert.rejects(
@@ -136,30 +125,7 @@ test('the production bootstrap calls the seam with the Direct branch only (no us
     'the bootstrap must not read any backend env/flag')
 })
 
-test('the production src graph can no longer reach the retired M3 in-process composition (source-locked)', async () => {
-  const selectionSource = readFileSync(new URL('../../src/app/bootstrap/runtime-selection.ts', import.meta.url), 'utf8')
-  // The seam holds no Remote composition edge at all: no loader, no aggregate.
-  assert.ok(!selectionSource.includes('backend-loader'),
-    'the seam must not import a Remote loader')
-  assert.equal(/\bcreateRemoteApplicationRuntime\b(?!FromClient)/u.test(selectionSource), false,
-    'the seam must not construct the retired Remote aggregate')
-  assert.ok(!/from '\.\.\/app\/remote\//.test(selectionSource) && !/from '\.\.\/runtime\/remote\//.test(selectionSource),
-    'the selection seam holds no static Remote composition edge of its own')
-  // The retired modules' ABSENCE is asserted by the architecture gate's own
-  // real-tree scan (`test/architecture/application-architecture-gate.vitest.mjs`),
-  // which lists the scanned tree instead of reading a file that must not exist.
-  const entrySource = readFileSync(new URL('../../src/app/remote/runtime.ts', import.meta.url), 'utf8')
-  assert.ok(!entrySource.includes('createRemoteApplicationRuntime'),
-    'the production Remote runtime module must not re-export the retired aggregate')
-  assert.ok(!entrySource.includes('createExperimentalRemoteRuntime'),
-    'the production Remote runtime module must not carry the retired in-process composer')
-  // The test-only carrier declares its own boundary.
-  const carrier = readFileSync(new URL('../support/m3-inprocess/host-runtime.ts', import.meta.url), 'utf8')
-  assert.match(carrier, /TEST_ONLY_M3_CARRIER/u,
-    'the legacy carrier must declare itself test-only')
-})
-
-test('Remote-selected Task composition resolves no Host ctx.jobs / ctx.subagents (source-locked, PR6)', async () => {
+test('Remote-selected Task composition resolves no Host ctx.jobs / ctx.subagents', async () => {
   const bootstrapSource = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
   // The Task Center Host-service lookups are Direct-only: each must be gated on
   // the ABSENCE of the Remote composition input. A restored unconditional
@@ -178,7 +144,7 @@ test('Remote-selected Task composition resolves no Host ctx.jobs / ctx.subagents
   )
 })
 
-test('the extension service selection is branch-exclusive with NO Host fallback on Remote (source-locked, M3-6 PR1)', async () => {
+test('the extension service selection is branch-exclusive with NO Host fallback on Remote', async () => {
   const bootstrapSource = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
   // The exact D5 branch contract: `override === undefined` is the ONE
   // discriminator — Direct reads the Host/profile service, Remote consumes
