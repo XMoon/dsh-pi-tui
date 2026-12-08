@@ -90,7 +90,7 @@ function main() {
     // node_modules (a fixture-level node_modules would never be reached);
     // the smoke mirrors the host install by symlinking the main package's
     // modules there. The packed tarball itself carries NO node_modules
-    // (check 6 asserts that) — this is the smoke fixture's own scaffolding.
+    // (checked below) — this is the smoke fixture's own scaffolding.
     // The fixture's own source also imports @deepseek-ai/cordis (the peer
     // Context type), so the fixture tree sees the same host modules.
     const hostModules = join(PACKAGE_ROOT, 'node_modules')
@@ -134,25 +134,14 @@ function main() {
     check('fixture typechecks against the packed .d.mts', tsc.status === 0,
       tsc.status === 0 ? '' : tsc.stdout.slice(-600) + tsc.stderr.slice(-400))
 
-    // 4. Runtime load: the fixture module must resolve the packed bytes.
-    const load = run(process.execPath, ['--input-type=module', '-e', `
-      import { name, inject, apply } from '${join(fixtureDir, 'src', 'index.ts').replaceAll('\\', '/')}'
-      if (name !== 'pi-extension-fixture') throw new Error('bad name')
-      if (typeof apply !== 'function') throw new Error('bad apply')
-      console.log('fixture-module-ok')
-    `], { cwd: fixtureDir })
-    check('fixture module loads from the packed package', load.status === 0 && load.stdout.includes('fixture-module-ok'),
-      load.status === 0 ? '' : load.stderr.slice(0, 400))
-
-    // 4b. EXECUTE apply() through a minimal Cordis context: the fixture's
-    //     register calls (header badge, dock item, footer segment AND the
-    //     configurable footer item) must run against the PACKED service
-    //     surface — feature detection first, then the registrations land
-    //     on the service ledger. The packed extension service is exported
-    //     through the subpath.
+    // 4. Resolve the packed public entry, load the fixture and execute apply()
+    //    against the existing minimal service stand-in in one runtime probe.
     const applyRun = run(process.execPath, ['--input-type=module', '-e', `
       import { apply as fixtureApply, name, inject } from '${join(fixtureDir, 'src', 'index.ts').replaceAll('\\', '/')}'
       import { PI_TUI_EXTENSIONS_SERVICE } from '@xmoon76/dsh-pi-tui/extensions'
+      if (name !== 'pi-extension-fixture') throw new Error('bad name')
+      if (typeof fixtureApply !== 'function') throw new Error('bad apply')
+      if (typeof PI_TUI_EXTENSIONS_SERVICE !== 'string') throw new Error('bad export')
       if (inject[0] !== 'tuiStartup' || inject[1] !== PI_TUI_EXTENSIONS_SERVICE) throw new Error('bad inject')
       // A minimal service stand-in: the fixture only reads api() and
       // register(). Feature-detect the slots, then count registrations.
@@ -173,22 +162,11 @@ function main() {
       }
       console.log('fixture-apply-ok')
     `], { cwd: fixtureDir })
-    check('fixture apply() registers every slot through the packed public surface',
+    check('packed fixture loads and apply() registers every slot through the public surface',
       applyRun.status === 0 && applyRun.stdout.includes('fixture-apply-ok'),
       applyRun.status === 0 ? '' : applyRun.stderr.slice(0, 400))
 
-    // 5. The fixture resolves @xmoon76/dsh-pi-tui/extensions through the
-    //    packed subpath (import resolution check).
-    const subpath = run(process.execPath, ['--input-type=module', '-e', `
-      const m = await import('@xmoon76/dsh-pi-tui/extensions')
-      if (typeof m.PI_TUI_EXTENSIONS_SERVICE !== 'string') throw new Error('bad export')
-      console.log('subpath-ok')
-    `], { cwd: fixtureDir })
-    check('@xmoon76/dsh-pi-tui/extensions subpath imports from the packed package',
-      subpath.status === 0 && subpath.stdout.includes('subpath-ok'),
-      subpath.status === 0 ? '' : subpath.stderr.slice(0, 400))
-
-    // 6. No duplicate @deepseek-ai runtime: the packed package declares
+    // 5. No duplicate @deepseek-ai runtime: the packed package declares
     //    @deepseek-ai/* as PEER dependencies only (resolved from the dsh
     //    install), the TARBALL carries no nested node_modules, the fixture
     //    imports no dsh runtime path itself, and the smoke scaffolding's
