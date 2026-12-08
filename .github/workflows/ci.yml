@@ -1332,7 +1332,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(id -u)" != 0
-          root="$(mktemp -d "$HOME/.dsh-pi-tui-split.XXXXXXXX")"
+          root="$(mktemp -d "$HOME/.split.XXXXXXXX")"
           root="$(cd "$root" && pwd -P)"
           mkdir -m 700 "$root"/{inputs,scenes,cache,reports,tools}
           {
@@ -1511,10 +1511,12 @@ jobs:
         env:
           DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
           RUN_SPLIT_PROCESS: ${{ inputs.run_split_process }}
+          SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
         run: |
           set -euo pipefail
           SPLIT_PROCESS_ARGS=()
           if [ "${RUN_SPLIT_PROCESS:-false}" = "true" ]; then SPLIT_PROCESS_ARGS+=(--run-split-process); fi
+          if [ -n "${SPLIT_PROCESS_TEST_FILE:-}" ]; then SPLIT_PROCESS_ARGS+=(--split-process-file-requested); fi
           node scripts/ci-verdict.mjs qualify \
             --mode "$DSH_MODE" \
             --ref "$GITHUB_REF" \
@@ -1632,12 +1634,14 @@ jobs:
           STARTED: ${{ needs.dsh-context.outputs.started_epoch }}
           IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
           RUN_SPLIT_PROCESS: ${{ inputs.run_split_process }}
+          SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
         run: |
           set -euo pipefail
           RELEASE_ARG=""
           if [ "$IS_RELEASE" = "true" ]; then RELEASE_ARG="--release"; fi
           SPLIT_PROCESS_ARGS=()
           if [ "${RUN_SPLIT_PROCESS:-false}" = "true" ]; then SPLIT_PROCESS_ARGS+=(--run-split-process); fi
+          if [ -n "${SPLIT_PROCESS_TEST_FILE:-}" ]; then SPLIT_PROCESS_ARGS+=(--split-process-file-requested); fi
           echo "effective configuration: ${EFFECTIVE_CONFIG:-<unresolved>}"
           node scripts/ci-verdict.mjs summary \
             --mode "$DSH_MODE" \
