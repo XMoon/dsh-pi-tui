@@ -8,8 +8,8 @@
  *
  * Usage: pnpm compat:dsh:npm [-- --dsh-version 0.1.6-alpha.2]
  * Client-only family lanes add `--exact-family --client-smoke-only`; that lane
- * runs the Remote Session read smokes AND the D2 closure (Direct ↔ official Host
- * fork/rewind parity), so the published exact-family distribution is covered by
+ * runs the Remote Session read smokes AND Direct ↔ official Host
+ * fork/rewind parity, so the published exact-family distribution is covered by
  * the same parity gate as source mode.
  *
  * `--exact-family` semantics: when the requested target equals this checkout's
@@ -197,9 +197,9 @@ async function main() {
       await run(PNPM_COMMAND, ['smoke:remote-session-lifecycle-parity'], workspace, 'same-Host session lifecycle parity smoke', npmEnvironment)
       // The exact-family install IS the distribution the published package runs
       // against, so it must clear the same Direct ↔ official Host fork/rewind
-      // parity gate as source mode. Keeping the closure here (rather than in the
+      // parity gate as source mode. Keeping the proof here (rather than in the
       // ordinary source-check job) lets npm CI prove it too.
-      await run(PNPM_COMMAND, ['smoke:remote-fork-rewind-closure'], workspace, 'D2 closure (fork/rewind parity) smoke', npmEnvironment)
+      await run(PNPM_COMMAND, ['smoke:remote-fork-rewind-parity'], workspace, 'same-Host fork/rewind parity smoke', npmEnvironment, 120_000)
       console.log(`DSH Client family compatibility passed — ${distribution.version}${exactFamily ? ' (exact family)' : ''}`)
       return
     }
