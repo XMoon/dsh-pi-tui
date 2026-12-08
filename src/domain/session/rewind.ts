@@ -147,16 +147,17 @@ export function rewindCandidateOfLoadedWindow(
     }
   }
   if (selectedTurn === undefined) return undefined
-  // The selected turn's primary direct human message (first non-empty).
+  // Only a prompt inside the selected turn can be restored. A non-human
+  // turn may still have an outline row; never borrow a later turn's prompt.
   let primary: { seq: number; blocks: readonly ContentBlock[] } | undefined
   for (const event of events) {
-    if (event.type !== 'user/message') continue
     const seq = Number(event.seq)
-    if (seq < selectedTurnStartSeq) continue
-    if (primary !== undefined) break
-    if (event.data.source.kind !== 'user') continue
-    if (isEmptyMessage(event.data.content)) continue
+    if (seq <= selectedTurnStartSeq) continue
+    if (event.type === 'turn/end' || event.type === 'turn/start') break
+    if (event.type !== 'user/message') continue
+    if (!isHumanTurnMessage(event) || isEmptyMessage(event.data.content)) continue
     primary = { seq, blocks: event.data.content }
+    break
   }
   if (primary === undefined) return undefined
   // The predecessor boundary: the LAST valid turn/end BEFORE the selected

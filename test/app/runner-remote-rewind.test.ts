@@ -65,7 +65,7 @@ async function mountPr4Host(life: TestLifecycle, presetId: string) {
   return base
 }
 
-test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThrough + fork restores the FULL prompt', async (t) => {
+test('Remote rewind refuses a goal-only turn and restores the full prompt of an older unloaded turn', async (t) => {
   const life = testLifecycle(t)
   const mainId = 'm3-4-pr4-rewind'
   const presetId = 'm3-4-pr4-preset'
@@ -74,16 +74,19 @@ test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThro
   const appendOf = () => host.ctx.sessions.get(SessionId(mainId)) as unknown as {
     append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
   }
-  // Seed MANY completed turns; the LONG prompt of the OLDEST rewindable turn
-  // is the discriminator (the outline preview clips it; the restored editor
-  // text must be the full text).
+  // Seed enough append messages to truncate the actual opening window.
+  // The long prompt of turn 2 distinguishes detail material from the outline.
+  const turnCount = 30
+  const goalTurnNumber = turnCount - 1
+  const oldTurnNumber = 2
   const longPrompt = `deep rewind target ${'x'.repeat(300)}`
   const seedTurn = (turn: number, prompt: string): void => {
     const session = appendOf()
     session.append('turn/start', { turn })
     session.append('step/start', { turn, step: 1 })
     session.append('user/message', {
-      id: `u-pr4-${turn}`, role: 'user', content: [{ type: 'text', text: prompt }], source: { kind: 'user' },
+      id: `u-pr4-${turn}`, role: 'user', content: [{ type: 'text', text: prompt }],
+      source: turn === goalTurnNumber ? { kind: 'goal', goalId: 'goal-rewind', revision: 1, round: 1 } : { kind: 'user' },
     }, { surfaceOp: 'append' })
     session.append('assistant/message', {
       turn, step: 1,
@@ -93,8 +96,8 @@ test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThro
     session.append('step/end', { turn, step: 1 })
     session.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
-  for (let turn = 1; turn <= 12; turn += 1) {
-    seedTurn(turn, turn === 2 ? longPrompt : `pr4 prompt ${turn}`)
+  for (let turn = 1; turn <= turnCount; turn += 1) {
+    seedTurn(turn, turn === oldTurnNumber ? longPrompt : `pr4 prompt ${turn}`)
   }
 
   // The production Remote aggregate (NO serializer stub). The runner
@@ -158,50 +161,113 @@ test('Remote /rewind lists an out-of-window turn from turnOutline, then loadThro
     throw new Error('the mounted app never exposed the draft surface')
   })()
 
+  // Observe the actual read by the mounted owner, not a second read or an
+  // independently reconstructed picker target.
+  const reader = aggregate.presentation.presentationReader
+  const originalLoadThrough = reader.loadThrough
+  const detailReads: Array<{ sessionId: string; seq: number }> = []
+  reader.loadThrough = function (sessionId, seq, signal) {
+    detailReads.push({ sessionId, seq })
+    return originalLoadThrough.call(this, sessionId, seq, signal)
+  }
+  life.defer(() => { reader.loadThrough = originalLoadThrough })
+
   // The official whole-log outline sees every turn — including the oldest
   // rewindable one (turn 2) whose events sit far outside the initial
   // presentation window.
+  let outline: Array<{ turn: number; seq: number; prompt: string }> = []
   await waitFor('outline projection served', () => {
     const binding = aggregate.wire.client.sessions.binding(SessionId(mainId) as never) as {
       session: { projections: { faceOf(key: string): { getSnapshot(): unknown } } }
     } | undefined
-    const outline = binding?.session.projections.faceOf('turnOutline').getSnapshot() as
-      Array<{ turn: number }> | undefined
-    return Array.isArray(outline) && outline.length >= 12
+    const entries = binding?.session.projections.faceOf('turnOutline').getSnapshot() as
+      Array<{ turn: number; seq: number; prompt: string }> | undefined
+    if (!Array.isArray(entries) || entries.length !== turnCount) return false
+    const injected = entries.find(entry => entry.turn === goalTurnNumber)
+    if (injected?.prompt !== '' || entries.at(-1)?.prompt !== `pr4 prompt ${turnCount}`) return false
+    outline = entries
+    return true
   }, 20_000)
 
+  const goalTurn = outline.find(entry => entry.turn === goalTurnNumber)
+  const oldTurn = outline.find(entry => entry.turn === oldTurnNumber)
+  assert.ok(goalTurn)
+  assert.ok(oldTurn)
+  assert.notEqual(oldTurn.prompt, longPrompt, 'the outline carries only a bounded preview')
+  const initialWindow = await reader.read(mainId)
+  assert.ok(initialWindow)
+  assert.equal(initialWindow.openState, 'open')
+  assert.equal(initialWindow.hasMore, true, 'the initial official window must be truncated')
+  assert.equal(initialWindow.durableEvents.some(event => event.type === 'turn/start' && event.seq === oldTurn.seq), false,
+    'the selected older turn must be outside the opening window')
+
+  // The goal-only turn has no human prompt. The official outline still exposes its
+  // identity, immediately followed in durable history by a human turn.
+  const hostIdsBefore = host.ctx.sessions.list().map(session => String(session.id))
+  app.setDraft('/rewind')
+  app.submitDraft()
+  await waitFor('the goal-only turn is offered by the picker', () => {
+    const view = vt.getViewport().join('')
+    return view.includes('Rewind conversation') && view.includes(`turn ${goalTurn.turn} · (no text prompt)`)
+  }, 15_000)
+  app.tui.handleTerminalInput('\x1b[B')
+  await vt.waitForRender()
+  app.tui.handleTerminalInput('\r')
+  await waitFor('the goal-only selection settles', () =>
+    vt.getViewport().join('').includes('the selected turn could not be resolved')
+    || host.ctx.sessions.list().some(session => !hostIdsBefore.includes(String(session.id))), 15_000)
+  assert.deepEqual(detailReads, [{ sessionId: mainId, seq: goalTurn.seq }])
+  assert.deepEqual(host.ctx.sessions.list().map(session => String(session.id)), hostIdsBefore,
+    'a goal-only turn never publishes a child using a later human prompt')
+  assert.equal(app.getDraft(), '')
+  assert.ok(vt.getViewport().join('').includes('the selected turn could not be resolved'))
+
+  // A subsequent valid selection remains available on the same surface.
   // Open the picker through the REAL /rewind submit gesture. The row
   // for the out-of-window turn 2 must appear from the WHOLE-LOG outline —
-  // before any history paging (the initial window cannot cover 12 turns).
+  // without first loading its durable events.
   app.setDraft('/rewind')
   app.submitDraft()
   await waitFor('picker open', () =>
     vt.getViewport().join('').includes('Rewind conversation'), 15_000)
-  // Navigate DOWN to the LAST row (the OLDEST rewindable turn — 2, the
-  // out-of-window target) and select it. The row count is deterministic
-  // (12 seeded turns - 1 excluded first entry = 11 rows), so the cursor
-  // target is fixed: 10 down-arrow presses from the first row.
-  for (let i = 0; i < 10; i += 1) app.tui.handleTerminalInput('\x1b[B')
-  await new Promise(resolve => setTimeout(resolve, 100))
+  // Rows are newest-first; navigate to the old turn in the official outline.
+  for (let i = 0; i < outline.length - 1 - outline.indexOf(oldTurn); i += 1) app.tui.handleTerminalInput('\x1b[B')
+  await vt.waitForRender()
+  await waitFor('the older outline row is visible', () =>
+    vt.getViewport().join('').includes(`turn ${oldTurn.turn} · deep rewind target`), 15_000)
+  const beforeSelection = await reader.read(mainId)
+  assert.ok(beforeSelection)
+  assert.equal(beforeSelection.hasMore, true)
+  assert.equal(beforeSelection.durableEvents.some(event => event.type === 'turn/start' && event.seq === oldTurn.seq), false,
+    'opening and navigating the picker must not load the selected older turn')
+  assert.deepEqual(detailReads, [{ sessionId: mainId, seq: goalTurn.seq }])
   app.tui.handleTerminalInput('\r')
 
   // The fork must create a child on the Host and adopt it; the editor gets
   // the FULL prompt of turn 2.
-  const hostIdsBefore = new Set(host.ctx.sessions.list().map(session => String(session.id)))
   await waitFor('forked child created on the Host', () => {
-    return host.ctx.sessions.list().some(session => !hostIdsBefore.has(String(session.id)))
+    return host.ctx.sessions.list().some(session => !hostIdsBefore.includes(String(session.id)))
   }, 20_000)
   await waitFor('editor restored the FULL prompt', () => app.getDraft() === longPrompt, 20_000)
+  assert.deepEqual(detailReads, [
+    { sessionId: mainId, seq: goalTurn.seq },
+    { sessionId: mainId, seq: oldTurn.seq },
+  ])
   const childId = host.ctx.sessions.list()
     .map(session => String(session.id))
-    .find(id => !hostIdsBefore.has(id))!
+    .find(id => !hostIdsBefore.includes(id))!
   // The child carries the exact predecessor boundary prefix (turn 1
   // complete; the turn-2 events are NOT in the child — they were rewound).
   const child = host.ctx.sessions.get(SessionId(childId)) as unknown as {
     snapshotEvents(): Array<{ type: string; data: unknown }>
   }
-  const childTurns = child.snapshotEvents().filter(event => event.type === 'turn/end')
-  assert.equal(childTurns.length, 1, 'the child inherits exactly the predecessor completed turn (turn 1)')
+  const childBoundaries = child.snapshotEvents()
+    .filter(event => event.type === 'turn/start' || event.type === 'turn/end')
+    .map(event => ({ type: event.type, turn: (event.data as { turn: number }).turn }))
+  assert.deepEqual(childBoundaries, [
+    { type: 'turn/start', turn: 1 },
+    { type: 'turn/end', turn: 1 },
+  ], 'the child inherits exactly the predecessor completed turn (turn 1)')
   await waitFor('rewind success notice', () => vt.getViewport().join('').includes('rewound to turn 2'), 15_000)
 })
 
