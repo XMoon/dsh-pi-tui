@@ -2001,7 +2001,7 @@ identity.
 Regression anchors: `test/app/application-runtime-selection.vitest.ts` (one loader
 call, no Direct factory, no user selector),
 `test/runtime/remote/remote-plugin-manager.test.ts` (superseded mutation never paints success),
-`test/runtime/remote/remote-session-writer.test.ts` (post-dispatch generation replacement is
+`test/runtime/remote/remote-session-writer.vitest.ts` (post-dispatch generation replacement is
 indeterminate, never replayed), `test/runtime/remote/remote-client-runtime.vitest.ts` (one
 materialized generation and binding identity).
 

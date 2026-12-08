@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { DirectSessionWriter, type HostContextLike, type LiveAgentLike } from '../../src/runtime/direct/session-writer-direct.ts'
 
@@ -383,15 +383,21 @@ test('cancel hides Direct reason and keepInbox knobs while preserving their beha
   assert.deepEqual(calls, [{ reason: { kind: 'user' }, options: { keepInbox: true } }])
 })
 
-test('operations address the agent resolved by session id at call time', async () => {
-  const delivered: unknown[] = []
-  const agents = new Map<string, LiveAgentLike>([['session-a', agent('session-a', { followup: (message) => delivered.push(message) })]])
+test('a write resolves the current exact Session owner instead of caching a prior one', async () => {
+  const first: unknown[] = []
+  const second: unknown[] = []
+  const other: unknown[] = []
+  const agents = new Map<string, LiveAgentLike>([
+    ['session-a', agent('session-a', { followup: message => first.push(message) })],
+    ['session-b', agent('session-b', { followup: message => other.push(message) })],
+  ])
   const w = writer(agents)
   await w.prompt('session-a', { text: 'one' }, 'queue')
-  const next = agent('session-a', { followup: (message) => delivered.push(message) })
-  agents.set('session-a', next)
+  agents.set('session-a', agent('session-a', { followup: message => second.push(message) }))
   await w.prompt('session-a', { text: 'two' }, 'queue')
-  assert.deepEqual(delivered, [{ text: 'one' }, { text: 'two' }])
+  assert.deepEqual(first, [{ text: 'one' }])
+  assert.deepEqual(second, [{ text: 'two' }])
+  assert.deepEqual(other, [])
 })
 
 test('updateQueue uses its child resolver without widening ordinary prompt authority', async () => {
@@ -420,10 +426,12 @@ test('updateQueue uses its child resolver without widening ordinary prompt autho
 
 test('known operations reject when the session is absent', async () => {
   const w = writer(new Map())
-  assert.deepEqual(await w.prompt('session-ghost', { text: 'x' }, 'queue'), {
+  let accepted = 0
+  assert.deepEqual(await w.prompt('session-ghost', { text: 'x' }, 'queue', { onAccepted: () => { accepted += 1 } }), {
     kind: 'rejected',
     error: { code: 'session/not-found', message: 'session "session-ghost" is not available' },
   })
+  assert.equal(accepted, 0)
   assert.deepEqual(await w.updateQueue('session-ghost', 'm1', { kind: 'steer' }), {
     kind: 'rejected',
     error: { code: 'session/queue-item-not-found', message: 'queued item "m1" is no longer pending' },
@@ -633,7 +641,7 @@ test('queue mutation settlement is total for hostile thrown values', async () =>
 
 // ── PR2: the Host-acceptance callback of one ordinary prompt ────────────────
 
-test('PR2: a successful prompt fires onAccepted exactly once, after the inbox insertion', async () => {
+test('a successful prompt fires onAccepted exactly once, after the inbox insertion', async () => {
   const order: string[] = []
   const agents = new Map([['session-a', agent('session-a', {
     followup: () => { order.push('followup') },
@@ -649,7 +657,7 @@ test('PR2: a successful prompt fires onAccepted exactly once, after the inbox in
     'acceptance is proven only AFTER the synchronous inbox write committed')
 })
 
-test('PR2: a rejected prompt (followup throws) never fires onAccepted', async () => {
+test('a rejected prompt (followup throws) never fires onAccepted', async () => {
   const agents = new Map([['session-a', agent('session-a', {
     followup: () => { throw new Error('busy') },
   })]])
@@ -660,17 +668,3 @@ test('PR2: a rejected prompt (followup throws) never fires onAccepted', async ()
   assert.equal(accepted, 0)
 })
 
-test('PR2: an unresolved session never fires onAccepted', async () => {
-  const w = writer(new Map())
-  let accepted = 0
-  const outcome = await w.prompt('session-ghost', { text: 'hi' }, 'queue', { onAccepted: () => { accepted += 1 } })
-  assert.equal(outcome.kind, 'rejected')
-  assert.equal(accepted, 0)
-})
-
-test('PR2: updateQueue never carries the acceptance callback', async () => {
-  const agents = new Map([['session-a', agent('session-a')]])
-  const w = writer(agents)
-  const outcome = await w.updateQueue('session-a', 'missing', { kind: 'steer' })
-  assert.equal(outcome.kind, 'rejected')
-})

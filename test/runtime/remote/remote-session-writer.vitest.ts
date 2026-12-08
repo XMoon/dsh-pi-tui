@@ -8,10 +8,8 @@
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import type { ISession, ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ConnectionGenerationState } from '@deepseek-ai/dsh-client-connection/client'
 import { preparePrompt } from '../../../src/app/submission/prepared-prompt.ts'
 import { DraftFileStore } from '../../../src/client/media/attachment/file-draft.ts'
 import { probeAttachment } from '../../../src/client/media/attachment/intake.ts'
@@ -40,7 +38,6 @@ interface SessionCalls {
   cancelCalls: number
   renameCalls: string[]
   abandonCalls: number
-  openCalls: number
 }
 
 interface WriterHarness {
@@ -70,7 +67,6 @@ function writerHarness(): WriterHarness {
     cancelCalls: 0,
     renameCalls: [],
     abandonCalls: 0,
-    openCalls: 0,
   }
   const generation = createObservableGenerationHarness()
   let promptResult: { ok: true; value: { accepted: true } } | { ok: false; error: unknown } = {
@@ -174,17 +170,6 @@ function okSerializer(overrides: {
   }
 }
 
-test('official Client faces satisfy the writer boundary structurally', () => {
-  const constructFromOfficial = (
-    sessions: ISessions,
-    generation: ConnectionGenerationState,
-    serializer: RemotePromptSerializer,
-  ): RemoteSessionWriter => new RemoteSessionWriter(sessions, generation, serializer)
-  const faceToRemote = (session: ISession): RemoteWriteSessionFace => session
-  assert.equal(typeof constructFromOfficial, 'function')
-  assert.equal(typeof faceToRemote, 'function')
-})
-
 test('queue prompt resolves the binding by id, echoes once, and reuses the official requestId', async () => {
   const harness = writerHarness()
   const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer({ text: 'queued hi' }))
@@ -200,15 +185,10 @@ test('queue prompt resolves the binding by id, echoes once, and reuses the offic
   assert.equal(harness.calls.promptCalls.length, 1)
   assert.equal(harness.calls.promptCalls[0]?.mode, 'queue')
   assert.equal(harness.calls.promptCalls[0]?.requestId, 'req-1')
+  assert.equal(harness.calls.promptArgCounts[0], 4, 'no Client-local request zone is added')
+  assert.deepEqual(harness.calls.promptCalls[0]?.content, [{ type: 'text', text: 'queued hi' }])
   assert.equal(harness.calls.abandonCalls, 0)
-})
-
-test('the ordinary Remote prompt adds NO request zone: the official SessionFace samples it inside prompt()', async () => {
-  const harness = writerHarness()
-  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer())
-  assert.deepEqual(await writer.prompt('session-a', { prepared: true }, 'queue'), { kind: 'committed', value: undefined })
-  assert.equal(harness.calls.promptArgCounts[0], 4,
-    'the official call stays (content, mode, undefined, requestId) — a TUI-side zone field is the duplication this pins out')
+  assert.equal(harness.calls.beginInputs[0]?.onAccept, undefined)
 })
 
 test('steer prompt preserves the official steer mode', async () => {
@@ -261,15 +241,6 @@ test('the dispatch admission is consulted once: an already-dispatched write is n
     'the Host accepted the write; teardown never turns it into a refusal')
   assert.equal(harness.calls.promptCalls.length, 1)
   assert.equal(harness.calls.abandonCalls, 0)
-})
-
-test('a write is dispatched normally while the admission is open', async () => {
-  const harness = writerHarness()
-  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer(), {
-    isDispatchAllowed: () => true,
-  })
-  assert.equal((await writer.prompt('session-a', {}, 'queue')).kind, 'committed')
-  assert.equal(harness.calls.promptCalls.length, 1)
 })
 
 test('the official echo is registered after preflight and before serialization', async () => {
@@ -397,7 +368,7 @@ test('an official file-upload business refusal keeps its code and dispatches no 
 
 
 test('a multi-file prompt whose later upload fails never registers an echo or dispatches', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-f4-partial-')
   const files = new DraftFileStore()
   const drafts: ReturnType<DraftFileStore['add']>[] = []
@@ -596,7 +567,7 @@ test('an absent binding is a session-not-found rejection and never opens a sessi
   assert.equal(outcome.kind, 'rejected')
   assert.equal(outcome.kind === 'rejected' ? outcome.error.code : undefined, 'session/not-found')
   assert.equal(harness.calls.promptCalls.length, 0)
-  assert.equal(harness.calls.openCalls, 0)
+  assert.deepEqual(harness.references.retains, [], 'a cold identity must never be retained')
 })
 
 test('a generation replaced during serialization abandons the echo without prompting', async () => {
@@ -915,7 +886,7 @@ test('a write targets the generation that is live when it resolves, before and a
 
 // ── PR2: the official onAccept callback reaches the semantic port ───────────
 
-test('PR2: an ordinary prompt forwards onAccepted into the official beginSubmission', async () => {
+test('an ordinary prompt forwards onAccepted into the official beginSubmission', async () => {
   const harness = writerHarness()
   const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer({ text: 'hi' }))
   let accepted = 0
@@ -934,27 +905,7 @@ test('PR2: an ordinary prompt forwards onAccepted into the official beginSubmiss
   assert.equal(accepted, 1, 'a hostile double-fire from the official face is deduped by the adapter latch')
 })
 
-test('PR2: without options, beginSubmission carries no onAccept field', async () => {
-  const harness = writerHarness()
-  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer({ text: 'hi' }))
-  await writer.prompt('session-a', { text: 'hi' }, 'queue')
-  assert.equal(harness.calls.beginInputs[0]!.onAccept, undefined)
-})
-
-test('PR2: the writer latches acceptance once even if the official face double-fires', async () => {
-  const harness = writerHarness()
-  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer({ text: 'hi' }))
-  let accepted = 0
-  await writer.prompt('session-a', { text: 'hi' }, 'queue', {
-    onAccepted: () => { accepted += 1 },
-  })
-  const input = harness.calls.beginInputs[0]!
-  input.onAccept?.('rpc-test')
-  input.onAccept?.('rpc-test')
-  assert.equal(accepted, 1, 'the adapter-side latch keeps the Composer settle exactly-once')
-})
-
-test('PR2: a late official acceptance after a carrier failure still wins as accepted', async () => {
+test('a late official acceptance after a carrier failure still wins as accepted', async () => {
   const harness = writerHarness()
   const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer({ text: 'hi' }))
   harness.setPromptResult({ ok: false, error: new Error('carrier died') })
