@@ -24,7 +24,7 @@ import { installFocusPrompt, installGitAttributionPrompt, installProgressUpdates
 import type { DisplayState } from '../../src/domain/display/preset.ts'
 // The attribution state is a Direct-application internal concern: it is NOT part
 // of the public composeAgent() surface, so the composition regressions exercise
-// the internal owner directly (same pattern as direct-owner-registry.test.ts).
+// the internal owner directly.
 import { composeDirectAgent } from '../../src/app/direct/composition.ts'
 
 const OFFICIAL_TRAILER = 'Co-Authored-By: @xmoon76/dsh-pi-tui <dsh-pi-tui@xmoon.org>'
