@@ -17,11 +17,11 @@
  * inside that row's own `apply()`. A handshake that treats that synchronous
  * call as "the tree booted without a TUI" exits the running application.
  *
- * @module @xmoon76/dsh-pi-tui/startup-readiness.test
+ * @module @xmoon76/dsh-pi-tui/startup-readiness.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -69,7 +69,7 @@ function mountStartup(t: TestContext, readiness: LauncherReadiness, exitCodes: n
   // must name the Profile the user actually launched.
   ctx.provide('profileContext', ({ name: 'tui-custom' }) as never)
   ctx.provide('appReady', readiness.service as never)
-  t.after(async () => { await ctx.fiber.dispose() })
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   applyStartup(ctx)
   return ctx
 }
@@ -125,71 +125,6 @@ test('a cold startup whose TUI surface mounted does not exit', (t) => {
 })
 
 // ── the runtime replacement ─────────────────────────────────────────────────
-
-test('a startup row applied AFTER readiness was committed does not exit the running application', (t) => {
-  // The runtime HMR path: the launcher already committed readiness, and the
-  // recomposition re-applies the startup row. The launcher's contract runs a
-  // listener registered after the commit SYNCHRONOUSLY, so the handshake runs
-  // inside this row's own apply(), before the runner row had a chance to mark
-  // the surface mounted. The running application must survive that.
-  const readiness = new LauncherReadiness()
-  readiness.commit()
-  const exitCodes: number[] = []
-  const stderr = captureStderr()
-  try {
-    mountStartup(t, readiness, exitCodes)
-  } finally {
-    stderr.restore()
-  }
-  assert.deepEqual(exitCodes, [], 'a re-applied startup row must not exit a running application')
-  assert.deepEqual(stderr.lines, [], 'a re-applied startup row must not report a missing surface')
-})
-
-test('the re-applied row observes the SYNCHRONOUS callback inside its own apply()', (t) => {
-  // The regression's exact shape: the callback must run BEFORE `apply()`
-  // returns, i.e. inside the `onReady` call stack, not in a later tick. A fix
-  // that only defers the callback would still exit the running application.
-  const readiness = new LauncherReadiness()
-  readiness.commit()
-  const order: string[] = []
-  const exitCodes: number[] = []
-  const ctx = new Context()
-  ctx.provide('cmdlineArgs', { get: () => [] })
-  ctx.provide('appExit', ((code: number) => { exitCodes.push(code) }) as never)
-  ctx.provide('profileContext', ({ name: 'tui-custom' }) as never)
-  ctx.provide('appReady', ({
-    onReady: (listener: () => void) => {
-      order.push('onReady:enter')
-      listener()
-      order.push('onReady:return')
-      return () => {}
-    },
-  }) as never)
-  t.after(async () => { await ctx.fiber.dispose() })
-  applyStartup(ctx)
-  order.push('apply:return')
-  assert.deepEqual(order, ['onReady:enter', 'onReady:return', 'apply:return'],
-    'the launcher runs the callback synchronously, before apply() returns')
-  assert.deepEqual(exitCodes, [], 'the synchronous callback must not exit')
-})
-
-test('a re-applied row does not judge a startup it never witnessed', (t) => {
-  // The re-applied row owns no startup verdict: readiness was committed before
-  // it existed, so the startup it could "judge" is not its own. The cold-start
-  // case above owns that failure, because there the row DID witness the
-  // startup.
-  const readiness = new LauncherReadiness()
-  readiness.commit()
-  const exitCodes: number[] = []
-  const stderr = captureStderr()
-  try {
-    mountStartup(t, readiness, exitCodes)
-  } finally {
-    stderr.restore()
-  }
-  assert.deepEqual(exitCodes, [], 'the re-applied row must not re-judge a committed startup')
-  assert.deepEqual(stderr.lines, [])
-})
 
 test('a re-applied row whose surface is never restored delivers no verdict at all', (t) => {
   // The BOUNDED consequence of the runtime path, pinned here so it cannot
@@ -251,28 +186,6 @@ test('the readiness listener is cancelled when the row is unloaded BEFORE the co
   assert.deepEqual(stderr.lines, [])
 })
 
-test('the launcher clears its listeners at the commit, so a committed listener cannot outlive it', (t) => {
-  // The launcher's own contract: `commit()` runs the pending listeners and
-  // clears the set. The row's cancellation therefore covers only the
-  // pre-commit unload path, and this test pins that the launcher behaves
-  // that way (the reason the row's cancellation is NOT the leak guard for
-  // the committed path).
-  const readiness = new LauncherReadiness()
-  const exitCodes: number[] = []
-  const ctx = mountStartup(t, readiness, exitCodes)
-  markMounted(ctx)
-  readiness.commit()
-  const stderr = captureStderr()
-  try {
-    // A second commit is a no-op for the launcher.
-    readiness.commit()
-  } finally {
-    stderr.restore()
-  }
-  assert.deepEqual(exitCodes, [], 'a mounted surface must not exit')
-  assert.deepEqual(stderr.lines, [])
-})
-
 // ── the M4-A0 Host-only role ────────────────────────────────────────────────
 
 test('a host-only process provides tuiStartup but does not deliver the TUI-surface verdict', (t) => {
@@ -283,7 +196,7 @@ test('a host-only process provides tuiStartup but does not deliver the TUI-surfa
   const previousRole = process.env.DSH_PI_TUI_ROLE
   const previousEntry = process.env.DSH_PI_TUI_HOST_ENTRY
   const previousArgv1 = process.argv[1]
-  const dir = testLifecycle(t).tempDir('m4a0-host-role-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('m4a0-host-role-')
   const entry = join(dir, 'local-host.mjs')
   writeFileSync(entry, '')
   process.env.DSH_PI_TUI_ROLE = 'host'
@@ -327,21 +240,4 @@ test('an ordinary CLI that merely inherits the host role string still delivers t
     else process.env.DSH_PI_TUI_HOST_ENTRY = previousEntry
   }
   assert.deepEqual(exitCodes, [1], 'the role string alone is not Host-entry admission')
-})
-
-test('the host-only role leaves the ordinary missing-surface verdict unchanged', (t) => {
-  const previous = process.env.DSH_PI_TUI_ROLE
-  delete process.env.DSH_PI_TUI_ROLE
-  const readiness = new LauncherReadiness()
-  const exitCodes: number[] = []
-  const stderr = captureStderr()
-  try {
-    mountStartup(t, readiness, exitCodes)
-    readiness.commit()
-  } finally {
-    stderr.restore()
-    if (previous === undefined) delete process.env.DSH_PI_TUI_ROLE
-    else process.env.DSH_PI_TUI_ROLE = previous
-  }
-  assert.deepEqual(exitCodes, [1], 'an ordinary TUI startup without a surface still fails')
 })

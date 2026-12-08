@@ -8,13 +8,13 @@
  * `Context` with a structural `cmdlineArgs`/`appExit`/`appReady` provider — the
  * same harness the existing startup tests use. They prove the ROW's decision
  * and handshake semantics, not a real `dsh` process (that is the packed smoke).
- * @module @xmoon76/dsh-pi-tui/m6-2a-startup-backend.test
+ * @module @xmoon76/dsh-pi-tui/startup-backend.vitest
  */
 
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
@@ -50,7 +50,7 @@ function mount(t: TestContext, args: string[], config?: Config): Mounted {
   ctx.provide('appReady', ({
     onReady: (listener: () => void) => { listeners.push(listener); return () => {} },
   }) as never)
-  t.after(async () => { await ctx.fiber.dispose() })
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   applyStartup(ctx, config)
   return {
     ctx,
@@ -318,7 +318,7 @@ test('an HMR re-apply after readiness committed delivers no daemon verdict', (t)
       ctx.provide('appReady', ({
         onReady: (listener: () => void) => { listener(); return () => {} },
       }) as never)
-      t.after(async () => { await ctx.fiber.dispose() })
+      t.onTestFinished(async () => { await ctx.fiber.dispose() })
       const { text } = captureStderr(() => { applyStartup(ctx, configOf('daemon')) })
       assert.deepEqual(exitCodes, [], 'a re-applied row that witnessed no startup delivers no verdict')
       assert.equal(text, '')
@@ -461,8 +461,8 @@ test('daemon help and daemon status help exit 0 and publish no service', (t) => 
   }
 })
 
-test('a Host-only process rejects the management route without publishing a service', (t) => {
-  const hostEntry = join(testLifecycle(t).tempDir('m62c-host-only-'), 'local-host.mjs')
+test('a genuine Host-only entry refuses every public control route before publishing a service', (t) => {
+  const hostEntry = join(testLifecycle({ after: t.onTestFinished }).tempDir('host-only-'), 'local-host.mjs')
   writeFileSync(hostEntry, '')
   const previousArgv = process.argv[1]
   const previousRole = process.env.DSH_PI_TUI_ROLE
@@ -471,9 +471,15 @@ test('a Host-only process rejects the management route without publishing a serv
   process.env.DSH_PI_TUI_ROLE = 'host'
   process.env.DSH_PI_TUI_HOST_ENTRY = hostEntry
   try {
-    const { ctx, exitCodes } = mount(t, ['daemon', 'status'])
-    assert.equal(daemonControl(ctx), undefined, 'a Host-only process must not acquire a management intent')
-    assert.deepEqual(exitCodes, [2])
+    for (const args of [
+      ['daemon', 'status'], ['web', 'status'], ['acp', 'stdio'],
+      ['acp', 'status'], ['acp', 'enable'], ['acp', 'disable'],
+    ]) {
+      const { ctx, exitCodes } = mount(t, args)
+      assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined, args.join(' '))
+      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, args.join(' '))
+      assert.deepEqual(exitCodes, [2], args.join(' '))
+    }
   } finally {
     process.argv[1] = previousArgv
     if (previousRole === undefined) delete process.env.DSH_PI_TUI_ROLE
@@ -596,51 +602,6 @@ test('acp grammar rejects no verb, an extra positional and a session flag; help 
   }
 })
 
-test('a Host-only process rejects the ACP stdio route without publishing a service', (t) => {
-  const hostEntry = join(testLifecycle(t).tempDir('m6acp-host-only-'), 'local-host.mjs')
-  writeFileSync(hostEntry, '')
-  const previousArgv = process.argv[1]
-  const previousRole = process.env.DSH_PI_TUI_ROLE
-  const previousEntry = process.env.DSH_PI_TUI_HOST_ENTRY
-  process.argv[1] = hostEntry
-  process.env.DSH_PI_TUI_ROLE = 'host'
-  process.env.DSH_PI_TUI_HOST_ENTRY = hostEntry
-  try {
-    const { ctx, exitCodes } = mount(t, ['acp', 'stdio'])
-    assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined,
-      'a Host-only process must not acquire the ACP stdio intent')
-    assert.deepEqual(exitCodes, [2])
-  } finally {
-    process.argv[1] = previousArgv
-    if (previousRole === undefined) delete process.env.DSH_PI_TUI_ROLE
-    else process.env.DSH_PI_TUI_ROLE = previousRole
-    if (previousEntry === undefined) delete process.env.DSH_PI_TUI_HOST_ENTRY
-    else process.env.DSH_PI_TUI_HOST_ENTRY = previousEntry
-  }
-})
-
-test('a Host-only process rejects the web route without publishing a service', (t) => {
-  const hostEntry = join(testLifecycle(t).tempDir('m6web-host-only-'), 'local-host.mjs')
-  writeFileSync(hostEntry, '')
-  const previousArgv = process.argv[1]
-  const previousRole = process.env.DSH_PI_TUI_ROLE
-  const previousEntry = process.env.DSH_PI_TUI_HOST_ENTRY
-  process.argv[1] = hostEntry
-  process.env.DSH_PI_TUI_ROLE = 'host'
-  process.env.DSH_PI_TUI_HOST_ENTRY = hostEntry
-  try {
-    const { ctx, exitCodes } = mount(t, ['web', 'status'])
-    assert.equal(webControl(ctx), undefined, 'a Host-only process must not acquire a web-control intent')
-    assert.deepEqual(exitCodes, [2])
-  } finally {
-    process.argv[1] = previousArgv
-    if (previousRole === undefined) delete process.env.DSH_PI_TUI_ROLE
-    else process.env.DSH_PI_TUI_ROLE = previousRole
-    if (previousEntry === undefined) delete process.env.DSH_PI_TUI_HOST_ENTRY
-    else process.env.DSH_PI_TUI_HOST_ENTRY = previousEntry
-  }
-})
-
 test('a web command works without an interactive TTY', (t) => {
   const { ctx, exitCodes } = mount(t, ['web', 'url'])
   assert.equal(webControl(ctx)?.control?.verb, 'url')
@@ -757,30 +718,6 @@ test('an acp management command works without an interactive TTY', (t) => {
   const { ctx, exitCodes } = mount(t, ['acp', 'disable'])
   assert.equal(acpController(ctx)?.control?.verb, 'disable')
   assert.deepEqual(exitCodes, [])
-})
-
-test('a Host-only process rejects the acp management route without publishing a service', (t) => {
-  const hostEntry = join(testLifecycle(t).tempDir('acp-cli-host-only-'), 'local-host.mjs')
-  writeFileSync(hostEntry, '')
-  const previousArgv = process.argv[1]
-  const previousRole = process.env.DSH_PI_TUI_ROLE
-  const previousEntry = process.env.DSH_PI_TUI_HOST_ENTRY
-  process.argv[1] = hostEntry
-  process.env.DSH_PI_TUI_ROLE = 'host'
-  process.env.DSH_PI_TUI_HOST_ENTRY = hostEntry
-  try {
-    for (const verb of ['status', 'enable', 'disable']) {
-      const { ctx, exitCodes } = mount(t, ['acp', verb])
-      assert.equal(acpController(ctx), undefined, 'a Host-only process must not acquire an acp-control intent')
-      assert.deepEqual(exitCodes, [2])
-    }
-  } finally {
-    process.argv[1] = previousArgv
-    if (previousRole === undefined) delete process.env.DSH_PI_TUI_ROLE
-    else process.env.DSH_PI_TUI_ROLE = previousRole
-    if (previousEntry === undefined) delete process.env.DSH_PI_TUI_HOST_ENTRY
-    else process.env.DSH_PI_TUI_HOST_ENTRY = previousEntry
-  }
 })
 
 test('an acp cold-ready commit without the launcher row exits nonzero with the ACP CLI message', (t) => {
