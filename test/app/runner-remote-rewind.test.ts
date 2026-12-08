@@ -65,7 +65,7 @@ async function mountPr4Host(life: TestLifecycle, presetId: string) {
   return base
 }
 
-test('Remote rewind refuses an injected-only turn and restores the full prompt of a valid selection', async (t) => {
+test('Remote rewind refuses a goal-only turn and restores the full prompt of a valid selection', async (t) => {
   const life = testLifecycle(t)
   const mainId = 'm3-4-pr4-rewind'
   const presetId = 'm3-4-pr4-preset'
@@ -84,7 +84,7 @@ test('Remote rewind refuses an injected-only turn and restores the full prompt o
     session.append('step/start', { turn, step: 1 })
     session.append('user/message', {
       id: `u-pr4-${turn}`, role: 'user', content: [{ type: 'text', text: prompt }],
-      source: turn === 11 ? { kind: 'plugin', plugin: 'session-reminder' } : { kind: 'user' },
+      source: turn === 11 ? { kind: 'goal', goalId: 'goal-rewind', revision: 1, round: 1 } : { kind: 'user' },
     }, { surfaceOp: 'append' })
     session.append('assistant/message', {
       turn, step: 1,
@@ -173,7 +173,7 @@ test('Remote rewind refuses an injected-only turn and restores the full prompt o
   // The official whole-log outline sees every turn — including the oldest
   // rewindable one (turn 2) whose events sit far outside the initial
   // presentation window.
-  let injectedTurnSeq: number | undefined
+  let goalTurnSeq: number | undefined
   await waitFor('outline projection served', () => {
     const binding = aggregate.wire.client.sessions.binding(SessionId(mainId) as never) as {
       session: { projections: { faceOf(key: string): { getSnapshot(): unknown } } }
@@ -183,29 +183,29 @@ test('Remote rewind refuses an injected-only turn and restores the full prompt o
     if (!Array.isArray(outline) || outline.length !== 12) return false
     const injected = outline.find(entry => entry.turn === 11)
     if (injected?.prompt !== '' || outline.at(-1)?.prompt !== 'pr4 prompt 12') return false
-    injectedTurnSeq = injected.seq
+    goalTurnSeq = injected.seq
     return true
   }, 20_000)
 
   // Turn 11 has no human prompt. The official outline still exposes its
   // identity, immediately followed in durable history by a human turn.
-  assert.notEqual(injectedTurnSeq, undefined)
+  assert.notEqual(goalTurnSeq, undefined)
   const hostIdsBefore = host.ctx.sessions.list().map(session => String(session.id))
   app.setDraft('/rewind')
   app.submitDraft()
-  await waitFor('the injected-only turn is offered by the picker', () => {
+  await waitFor('the goal-only turn is offered by the picker', () => {
     const view = vt.getViewport().join('')
     return view.includes('Rewind conversation') && view.includes('turn 11 · (no text prompt)')
   }, 15_000)
   app.tui.handleTerminalInput('\x1b[B')
   await vt.waitForRender()
   app.tui.handleTerminalInput('\r')
-  await waitFor('the injected-only selection settles', () =>
+  await waitFor('the goal-only selection settles', () =>
     vt.getViewport().join('').includes('the selected turn could not be resolved')
     || host.ctx.sessions.list().some(session => !hostIdsBefore.includes(String(session.id))), 15_000)
-  assert.deepEqual(detailReads, [{ sessionId: mainId, seq: injectedTurnSeq }])
+  assert.deepEqual(detailReads, [{ sessionId: mainId, seq: goalTurnSeq }])
   assert.deepEqual(host.ctx.sessions.list().map(session => String(session.id)), hostIdsBefore,
-    'an injected-only turn never publishes a child using a later human prompt')
+    'a goal-only turn never publishes a child using a later human prompt')
   assert.equal(app.getDraft(), '')
   assert.ok(vt.getViewport().join('').includes('the selected turn could not be resolved'))
 
