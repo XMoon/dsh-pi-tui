@@ -17,11 +17,11 @@
  * harness injected a fake `isScopeCurrent`, and the attachment harness only
  * captured a real Session id.
  *
- * @module @xmoon76/dsh-pi-tui/remote-transport-identity.test
+ * @module @xmoon76/dsh-pi-tui/remote-transport-identity.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createRemotePresentationSource } from '../../src/app/remote/presentation-source.ts'
 import type { RemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
 import type { ExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
@@ -94,18 +94,12 @@ function transportHarness(): TransportHarness {
   }
 }
 
-test('a sessionless surface transport identity stays current under the SAME Connection generation', () => {
-  const harness = transportHarness()
-  const token = harness.facts.captureTransportToken(SESSIONLESS)
-
-  assert.equal(harness.facts.isTransportTokenCurrent(SESSIONLESS, token), true,
-    'a sessionless surface has a real identity: same generation + no bound Session is current')
-})
-
 test('a Connection generation rollover retires the sessionless and the Session-bound identity', () => {
   const harness = transportHarness()
   const sessionless = harness.facts.captureTransportToken(SESSIONLESS)
   const bound = harness.facts.captureTransportToken('session-1')
+  assert.equal(harness.facts.isTransportTokenCurrent(SESSIONLESS, sessionless), true)
+  assert.equal(harness.facts.isTransportTokenCurrent('session-1', bound), true)
   harness.setGeneration({ id: 'generation-2' })
 
   assert.equal(harness.facts.isTransportTokenCurrent(SESSIONLESS, sessionless), false,

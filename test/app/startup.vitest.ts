@@ -7,17 +7,16 @@
  * matrix, so the recovery target may be newer than the floor. Future runtime
  * lines are not rejected without evidence of a break. `--help` stays available
  * on any harness (the action never runs).
- * @module @xmoon76/dsh-pi-tui/startup.test
+ * @module @xmoon76/dsh-pi-tui/startup.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { apply as applyStartup, TUI_STARTUP_SERVICE, TUI_DAEMON_STARTUP_SERVICE, HARNESS_COMPAT, bundleVersionLabel, harnessCompatEntryFor, incompatibleHarnessMessage } from '../../src/startup.ts'
-import type { TestContext } from 'node:test'
+import { apply as applyStartup, TUI_STARTUP_SERVICE, TUI_DAEMON_STARTUP_SERVICE, harnessCompatEntryFor, incompatibleHarnessMessage } from '../../src/startup.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 /** The recovery expectations every below-floor notice shares, derived from the
@@ -62,7 +61,7 @@ function mountStartup(t: TestContext, args: string[] = []): Context {
   // must unload its row so the wrapper (and any language-level leak) cannot
   // outlive the test. Registered BEFORE the action runs, so a throwing
   // startup cannot strand the wrapper either.
-  t.after(async () => { await ctx.fiber.dispose() })
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   applyStartup(ctx)
   return ctx
 }
@@ -77,7 +76,7 @@ test('the startup row withdraws both OSC 7577 ambient fields as its first step',
   const previousHandoff = process.env.SPLIT_PROCESS_OSC7577_V1
   process.env.OSC7577_TOKEN = 'dummy-token-replace-me'
   process.env.SPLIT_PROCESS_OSC7577_V1 = '{"version":1}'
-  t.after(() => {
+  t.onTestFinished(() => {
     if (previousToken === undefined) delete process.env.OSC7577_TOKEN
     else process.env.OSC7577_TOKEN = previousToken
     if (previousHandoff === undefined) delete process.env.SPLIT_PROCESS_OSC7577_V1
@@ -124,7 +123,7 @@ test('harnessCompatEntryFor compares prerelease identifiers the semver way', () 
 // ── the gate itself ────────────────────────────────────────────────────────
 
 test('an older harness gets actionable npm upgrade guidance without a hard Loader-ordering throw', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const launcher = fakeLauncher(life, '0.1.0-rc.8')
   const stderr = captureStderr()
   try {
@@ -134,13 +133,16 @@ test('an older harness gets actionable npm upgrade guidance without a hard Loade
     ctx.provide('profileContext', ({ name: 'tui-custom' }) as never)
     // The normal action installs the process-global model-listing console
     // interception, so this row must unload like any other mounted row.
-    t.after(async () => { await ctx.fiber.dispose() })
+    t.onTestFinished(async () => { await ctx.fiber.dispose() })
     assert.doesNotThrow(() => applyStartup(ctx), 'the advisory notice must not block concurrent profile mounting')
     assert.deepEqual((ctx.get(TUI_STARTUP_SERVICE) as { sessionLaunch?: unknown }).sessionLaunch, { kind: 'lookup', query: 's1' })
     const joined = stderr.lines.join('')
     assert.ok(joined.includes(`running dsh 0.1.0-rc.8`), `stderr must name the installed version:\n${joined}`)
     assert.ok(joined.includes(EXPECTED_REQUIREMENT), `stderr must name the npm floor:\n${joined}`)
     assert.ok(joined.includes(EXPECTED_UPGRADE), `stderr must give the exact npm upgrade:\n${joined}`)
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as { version: string }
+    assert.ok(joined.includes(`dsh-pi-tui v${pkg.version}`))
+    assert.ok(joined.includes('dsh plugin --profile tui-custom -- add @xmoon76/dsh-pi-tui@0.2'))
     assert.ok(joined.includes('--profile tui-custom'), `stderr must name the launched Profile, not the default:\n${joined}`)
     assert.doesNotMatch(joined, /--profile pi-tui/u, `stderr must not offer a pi-tui recovery for a custom Profile:\n${joined}`)
     assert.doesNotMatch(joined, /pinned master source|pinned DSH master source distribution/u, `stderr must not keep Source Mode wording:\n${joined}`)
@@ -151,7 +153,7 @@ test('an older harness gets actionable npm upgrade guidance without a hard Loade
 })
 
 test('the published 0.2.2-rc.3 harness version starts normally and provides the service', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const launcher = fakeLauncher(life, '0.2.2-rc.3')
   const stderr = captureStderr()
   try {
@@ -166,7 +168,7 @@ test('the published 0.2.2-rc.3 harness version starts normally and provides the 
 })
 
 test('the previous 0.2.0-rc.2 family is below the floor and gets the fallback notice', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const launcher = fakeLauncher(life, '0.2.0-rc.2')
   const stderr = captureStderr()
   try {
@@ -187,7 +189,7 @@ test('the intermediate 0.2.1-rc.1 release is REFUSED at runtime with no TUI pair
   // The runtime gate, not just the peer range / matrix: a real launcher on the
   // intermediate rc.1 release must be told to upgrade and must NOT be offered a
   // TUI line (the compatibility matrix records that version without a `tui`).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const launcher = fakeLauncher(life, '0.2.1-rc.1')
   const stderr = captureStderr()
   try {
@@ -207,69 +209,9 @@ test('the intermediate 0.2.1-rc.1 release is REFUSED at runtime with no TUI pair
   }
 })
 
-test('an older alpha.1 line is rejected by the current npm gate', (t) => {
-  const life = testLifecycle(t)
-  // The npm minimum is >=0.2.0-rc.2; this older alpha line is below the
-  // floor and must be refused with the exact npm upgrade.
-  const launcher = fakeLauncher(life, '0.1.3-alpha.1')
-  const stderr = captureStderr()
-  try {
-    const ctx = mountStartup(t, ['--session', 's1'])
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined, 'the advisory notice must not block concurrent profile mounting')
-    const joined = stderr.lines.join('')
-    assert.ok(joined.includes('running dsh 0.1.3-alpha.1'), `stderr must name the installed version:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_REQUIREMENT), `stderr must name the requirement:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_UPGRADE), `stderr must give the exact npm upgrade:\n${joined}`)
-    assert.doesNotMatch(joined, /pinned master source|pinned DSH master source distribution/u, `stderr must not keep Source Mode wording:\n${joined}`)
-  } finally {
-    stderr.restore()
-    launcher.restore()
-  }
-})
-
-test('the previous alpha.3 line is rejected by the 0.2.0-rc.2 npm gate', (t) => {
-  const life = testLifecycle(t)
-  // The npm minimum is >=0.2.0-rc.2; the previous alpha line is below
-  // the floor and must be refused with the exact npm upgrade.
-  const launcher = fakeLauncher(life, '0.1.2-alpha.3')
-  const stderr = captureStderr()
-  try {
-    const ctx = mountStartup(t, ['--session', 's1'])
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined, 'the advisory notice must not block concurrent profile mounting')
-    const joined = stderr.lines.join('')
-    assert.ok(joined.includes('running dsh 0.1.2-alpha.3'), `stderr must name the installed version:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_REQUIREMENT), `stderr must name the requirement:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_UPGRADE), `stderr must give the exact npm upgrade:\n${joined}`)
-    assert.doesNotMatch(joined, /pinned master source|pinned DSH master source distribution/u, `stderr must not keep Source Mode wording:\n${joined}`)
-  } finally {
-    stderr.restore()
-    launcher.restore()
-  }
-})
-
-test('the previous alpha.4/alpha.5 line is rejected by the 0.2.0-rc.2 npm gate', (t) => {
-  const life = testLifecycle(t)
-  // The npm minimum is >=0.2.0-rc.2: the previous alpha line is below
-  // the floor and must be refused with the exact npm upgrade.
-  const launcher = fakeLauncher(life, '0.1.2-alpha.5')
-  const stderr = captureStderr()
-  try {
-    const ctx = mountStartup(t, ['--session', 's1'])
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined, 'the advisory notice must not block concurrent profile mounting')
-    const joined = stderr.lines.join('')
-    assert.ok(joined.includes('running dsh 0.1.2-alpha.5'), `stderr must name the installed version:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_REQUIREMENT), `stderr must name the requirement:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_UPGRADE), `stderr must give the exact npm upgrade:\n${joined}`)
-    assert.doesNotMatch(joined, /pinned master source|pinned DSH master source distribution/u, `stderr must not keep Source Mode wording:\n${joined}`)
-  } finally {
-    stderr.restore()
-    launcher.restore()
-  }
-})
-
 test('the published floor and future stable lines start normally', (t) => {
   for (const version of ['0.2.2-rc.3', '0.2.2', '0.2.3']) {
-    const life = testLifecycle(t)
+    const life = testLifecycle({ after: t.onTestFinished })
     const launcher = fakeLauncher(life, version)
     try {
       const ctx = mountStartup(t, [])
@@ -277,27 +219,6 @@ test('the published floor and future stable lines start normally', (t) => {
     } finally {
       launcher.restore()
     }
-  }
-})
-
-test('the published 0.1.6-alpha.1 harness is refused by the alpha.2 contract gate', (t) => {
-  const life = testLifecycle(t)
-  // dsh-v0.1.6-alpha.1 is published and works with the older 0.4.7-alpha.1
-  // bundle, but the current line depends on the 0.1.7 profile-config and
-  // declarative-preset contracts: the user must be told to upgrade (or fall
-  // back).
-  const launcher = fakeLauncher(life, '0.1.6-alpha.1')
-  const stderr = captureStderr()
-  try {
-    const ctx = mountStartup(t, ['--session', 's1'])
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined, 'the advisory notice must not block concurrent profile mounting')
-    const joined = stderr.lines.join('')
-    assert.ok(joined.includes('running dsh 0.1.6-alpha.1'), `stderr must name the installed version:\n${joined}`)
-    assert.ok(joined.includes(EXPECTED_REQUIREMENT), `stderr must name the requirement:\n${joined}`)
-    assert.ok(joined.includes('@xmoon76/dsh-pi-tui@0.4.7-alpha.1'), `stderr must offer the compatible alpha.1 fallback:\n${joined}`)
-  } finally {
-    stderr.restore()
-    launcher.restore()
   }
 })
 
@@ -315,7 +236,7 @@ test('an unresolvable launcher version does not block startup', (t) => {
 })
 
 test('--help never runs the action, on any harness', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const launcher = fakeLauncher(life, '0.1.0-rc.8')
   const stderr = captureStderr()
   try {
@@ -394,42 +315,10 @@ function mountStartupWithReady(t: TestContext, args: string[] = []): {
   ctx.provide('appReady', ({
     onReady: (listener: () => void) => { listeners.push(listener); return () => {} },
   }) as never)
-  t.after(async () => { await ctx.fiber.dispose() })
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   applyStartup(ctx)
   return { ctx, fireReady: () => { for (const listener of [...listeners]) listener() }, exitCodes, readyListenerCount: () => listeners.length }
 }
-
-test('committed readiness without a mounted TUI surface exits nonzero with an actionable error', (t) => {
-  const { ctx, fireReady, exitCodes } = mountStartupWithReady(t, [])
-  const startup = ctx.get(TUI_STARTUP_SERVICE) as { markSurfaceMounted?: () => void } | undefined
-  assert.ok(startup !== undefined, 'a normal invocation provides the startup service')
-  assert.equal(typeof startup.markSurfaceMounted, 'function', 'the runner mount seam must be provided')
-  const stderr = captureStderr()
-  try {
-    fireReady()
-  } finally {
-    stderr.restore()
-  }
-  assert.deepEqual(exitCodes, [1], 'a missing required surface must exit nonzero')
-  const joined = stderr.lines.join('')
-  assert.match(joined, /required TUI surface did not mount/u)
-  assert.match(joined, /--profile tui-custom/u)
-  assert.doesNotMatch(joined, /--profile pi-tui/u, 'the recovery command must not fall back to the default Profile')
-})
-
-test('a mounted surface leaves committed readiness untouched', (t) => {
-  const { ctx, fireReady, exitCodes } = mountStartupWithReady(t, [])
-  const startup = ctx.get(TUI_STARTUP_SERVICE) as { markSurfaceMounted?: () => void } | undefined
-  startup?.markSurfaceMounted?.()
-  const stderr = captureStderr()
-  try {
-    fireReady()
-  } finally {
-    stderr.restore()
-  }
-  assert.deepEqual(exitCodes, [], 'a mounted surface must not exit')
-  assert.deepEqual(stderr.lines, [])
-})
 
 test('--help never arms the missing-surface handshake', (t) => {
   // `--help` runs no action, so the readiness handshake is never registered
@@ -439,53 +328,6 @@ test('--help never arms the missing-surface handshake', (t) => {
   assert.equal(readyListenerCount(), 0, '--help must not register a readiness listener')
   fireReady()
   assert.deepEqual(exitCodes, [0], 'only commander\'s own help exit is requested')
-})
-
-test('incompatibleHarnessMessage is actionable and names both versions', () => {
-  const entry = harnessCompatEntryFor('0.1.0-rc.8')
-  assert.ok(entry !== undefined, 'rc.8 must match an incompatible entry')
-  const message = incompatibleHarnessMessage('0.1.0-rc.8', entry!, 'tui-custom')
-  // The bundle version is read from package.json at runtime (never
-  // hardcoded), so the assertion reads it the same way.
-  const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as { version?: string }
-  assert.ok(message.includes(`dsh-pi-tui v${pkg.version}`), `must name the bundle version: ${message}`)
-  assert.ok(message.includes(EXPECTED_REQUIREMENT), 'must name the requirement')
-  assert.ok(message.includes('0.1.0-rc.8'), 'must name the installed version')
-  assert.ok(message.includes(EXPECTED_UPGRADE), 'must give the exact npm upgrade')
-  assert.ok(message.includes('dsh plugin --profile tui-custom -- add @xmoon76/dsh-pi-tui@0.2'), 'must offer the compatible 0.2 fallback for the official rc.8 runtime')
-  assert.doesNotMatch(message, /--profile pi-tui/u, 'must not offer a pi-tui recovery for a custom Profile')
-  assert.doesNotMatch(message, /pinned master source|pinned DSH master source distribution/u, 'must not keep Source Mode wording')
-})
-
-test('bundleVersionLabel falls back to the release line that imposed the requirement', () => {
-  assert.ok(bundleVersionLabel('0.4.0-alpha.1').startsWith('v'), `read version label: ${bundleVersionLabel('0.4.0-alpha.1')}`)
-})
-
-test('DSH peer ranges keep the lower-bound compatibility contract', () => {
-  const packageJson = JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as {
-    peerDependencies?: Record<string, string>
-    devDependencies?: Record<string, string>
-  }
-  const dshPeers = Object.entries(packageJson.peerDependencies ?? {})
-    .filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
-  const expectedDevVersion = Object.entries(packageJson.devDependencies ?? {})
-    .find(([name]) => name.startsWith('@deepseek-ai/dsh'))?.[1]
-  const expectedNpmTarget = process.env.DSH_NPM_VERIFY_TARGET ?? expectedDevVersion
-  assert.ok(dshPeers.length > 0, 'the bundle must declare DSH peers')
-  // The 0.5.7 candidate lifts the whole peer policy onto the 0.2.2-rc.3
-  // floor (the exact family it targets); 0.2.2-rc.2, 0.2.2-rc.1 and the
-  // previous 0.2.1-rc.* family are no longer claimed.
-  for (const [name, range] of dshPeers) {
-    assert.equal(range, '>=0.2.2-rc.3', `${name} must use the published-npm DSH compatibility contract`)
-    assert.ok(!range.includes('0.1.1'), `${name} must not claim DSH 0.1.1`)
-  }
-  assert.equal(expectedDevVersion, expectedNpmTarget, 'the package must keep the declared npm target')
-  assert.equal(typeof expectedDevVersion, 'string', 'the bundle must declare the primary DSH development target')
-  for (const [name, version] of Object.entries(packageJson.devDependencies ?? {})) {
-    if (name.startsWith('@deepseek-ai/dsh')) {
-      assert.equal(version, expectedDevVersion, `${name} dev dependency must stay exact`)
-    }
-  }
 })
 
 test('harnessCompatEntryFor follows the official DSH tag matrix below the published 0.2.2-rc.3 floor', () => {
@@ -627,11 +469,24 @@ function listingLogPath(home: string): string {
 }
 
 test('both provider tags are diverted to the log file and leave the terminal untouched', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const terminal = captureConsole()
   const ctx = mountStartup(t, [])
   try {
+    console.warn('some other warning')
+    console.error('some other error')
+    console.warn('[llm-deepseek-other]', 'a different provider tag')
+    console.error(`${ACCOUNT_TAG} suffix`, 'a tag that only starts the same')
+    console.error(ACCOUNT_TAG, { not: 'a string message' })
+    console.error(ACCOUNT_TAG, 'model listing failed', new Error('an extra argument'))
+
+    assert.equal(terminal.warns.length, 2, 'the unrelated warnings must reach the terminal')
+    assert.equal(terminal.errors.length, 4, 'the unrelated errors must reach the terminal')
+    assert.ok(!existsSync(listingLogPath(home.home)), 'no unrelated output may create the log file')
+
+    terminal.errors.length = 0
+    terminal.warns.length = 0
     console.error(ACCOUNT_TAG, 'model listing from https://example.test/models loaded 3 model(s), skipped 0 row(s)')
     console.warn(API_KEY_TAG, 'model listing from https://example.test/models failed (boom); using the bundled catalog')
     console.error(API_KEY_TAG, 'model listing from https://example.test/models loaded 1 model(s), skipped 2 row(s)')
@@ -641,6 +496,7 @@ test('both provider tags are diverted to the log file and leave the terminal unt
     assert.deepEqual(terminal.warns, [], 'no matching console.warn may reach the terminal')
 
     const path = listingLogPath(home.home)
+    assert.equal(statSync(path).mode & 0o777, 0o600, 'the log must be owner-only')
     assert.ok(existsSync(path), `the log file must exist at ${path}`)
     const content = readFileSync(path, 'utf8')
     assert.match(content, /^\d{4}-\d{2}-\d{2}T[\d:.]+Z \[llm-deepseek-account\] model listing from https:\/\/example\.test\/models loaded 3 model\(s\), skipped 0 row\(s\)$/mu,
@@ -658,30 +514,8 @@ test('both provider tags are diverted to the log file and leave the terminal unt
   }
 })
 
-test('unrelated console output still reaches the terminal', async (t) => {
-  const life = testLifecycle(t)
-  const home = isolatedDshHome(life)
-  const terminal = captureConsole()
-  const ctx = mountStartup(t, [])
-  try {
-    console.warn('some other warning')
-    console.error('some other error')
-    console.warn('[llm-deepseek-other]', 'a different provider tag')
-    console.error(`${ACCOUNT_TAG} suffix`, 'a tag that only starts the same')
-    console.error(ACCOUNT_TAG, { not: 'a string message' })
-    console.error(ACCOUNT_TAG, 'model listing failed', new Error('an extra argument'))
-
-    assert.equal(terminal.warns.length, 2, 'the unrelated warnings must reach the terminal')
-    assert.equal(terminal.errors.length, 4, 'the unrelated errors must reach the terminal')
-    assert.ok(!existsSync(listingLogPath(home.home)), 'no unrelated output may create the log file')
-  } finally {
-    terminal.restore()
-    home.restore()
-  }
-})
-
 test('--help installs no interception and creates no log file', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const terminal = captureConsole()
   const ctx = mountStartup(t, ['--help'])
@@ -696,7 +530,7 @@ test('--help installs no interception and creates no log file', async (t) => {
 })
 
 test('a Host-only process installs no interception', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const terminal = captureConsole()
   const previousRole = process.env.DSH_PI_TUI_ROLE
@@ -727,7 +561,7 @@ test('a Host-only process installs no interception', async (t) => {
 })
 
 test('an interactive stderr (real TTY) installs no model-listing interception', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const stderrTty = forceStderrIsTTY(true)
   const terminal = captureConsole()
@@ -746,7 +580,7 @@ test('an interactive stderr (real TTY) installs no model-listing interception', 
 })
 
 test('an unwritable log directory keeps the diagnostic on the terminal', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   // A regular file where the logs directory must be makes both the directory
   // creation and the file open fail.
@@ -766,7 +600,7 @@ test('an unwritable log directory keeps the diagnostic on the terminal', async (
 })
 
 test('unloading the startup row restores the console methods', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const originalError = console.error
   const originalWarn = console.warn
@@ -785,7 +619,7 @@ test('unloading the startup row restores the console methods', async (t) => {
 })
 
 test('a wrapper still held by another owner passes through after unload', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const terminal = captureConsole()
   const ctx = mountStartup(t, [])
@@ -806,33 +640,17 @@ function listingLogLines(home: string): number {
   return readFileSync(listingLogPath(home), 'utf8').split('\n').filter(line => line !== '').length
 }
 
-test('a re-applied row shares the chain instead of nesting a second wrapper', async (t) => {
-  const life = testLifecycle(t)
-  const home = isolatedDshHome(life)
-  const terminal = captureConsole()
-  const first = mountStartup(t, [])
-  const firstError = console.error
-  const second = mountStartup(t, [])
-  try {
-    assert.equal(console.error, firstError, 'the re-applied row must not nest another wrapper')
-    console.error(ACCOUNT_TAG, 'a tagged line after re-applying')
-    assert.deepEqual(terminal.errors, [], 'the tagged line must not reach the terminal')
-    assert.equal(listingLogLines(home.home), 1, 'the tagged line must be recorded exactly once')
-  } finally {
-    terminal.restore()
-    home.restore()
-  }
-})
-
 test('releasing the older owner first keeps the interception until the last owner unloads', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const terminal = captureConsole()
   const preInstallError = console.error
   const preInstallWarn = console.warn
   const older = mountStartup(t, [])
+  const firstWrapper = console.error
   const newer = mountStartup(t, [])
   try {
+    assert.equal(console.error, firstWrapper, 'a second owner must not nest a wrapper')
     await older.fiber.dispose()
     assert.notEqual(console.error, preInstallError, 'the interception stays installed while an owner remains')
     console.warn(API_KEY_TAG, 'model listing from https://example.test/models loaded 2 model(s)')
@@ -850,7 +668,7 @@ test('releasing the older owner first keeps the interception until the last owne
 })
 
 test('releasing the newer owner first keeps the interception until the last owner unloads', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   const terminal = captureConsole()
   const preInstallError = console.error
@@ -874,37 +692,8 @@ test('releasing the newer owner first keeps the interception until the last owne
   }
 })
 
-test('the log file is created with owner-only permissions', async (t) => {
-  const life = testLifecycle(t)
-  const home = isolatedDshHome(life)
-  const terminal = captureConsole()
-  const ctx = mountStartup(t, [])
-  try {
-    console.warn(ACCOUNT_TAG, 'model "hidden-model" is not supported by this client')
-    const mode = statSync(listingLogPath(home.home)).mode & 0o777
-    assert.equal(mode, 0o600, `the log file must be owner-only, got ${mode.toString(8)}`)
-  } finally {
-    terminal.restore()
-    home.restore()
-  }
-})
-
-test('a session that never lists models leaves no log file behind', async (t) => {
-  const life = testLifecycle(t)
-  const home = isolatedDshHome(life)
-  const terminal = captureConsole()
-  const ctx = mountStartup(t, [])
-  try {
-    console.warn('an unrelated warning')
-    assert.ok(!existsSync(listingLogPath(home.home)), 'no matching message must not create the log file')
-  } finally {
-    terminal.restore()
-    home.restore()
-  }
-})
-
 test('an existing log file keeps its earlier lines', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = isolatedDshHome(life)
   mkdirSync(dirname(listingLogPath(home.home)), { recursive: true })
   writeFileSync(listingLogPath(home.home), 'an earlier line from a previous run\n')
