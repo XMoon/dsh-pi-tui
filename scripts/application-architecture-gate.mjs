@@ -1729,37 +1729,33 @@ export function findStartupIslandViolations(entries = collectSourceEntries()) {
   const startupRel = 'startup.ts'
   const sourceByRel = new Map(entries.map(entry => [entry.rel, entry.source]))
   if (!sourceByRel.has(startupRel)) return []
-  const known = new Set(sourceByRel.keys())
-  const edges = new Map()
-  const packageHits = new Map()
-  for (const { rel, source } of entries) {
-    const targets = new Set()
-    const hits = []
-    for (const hit of parseImportSpecifiers(source, rel)) {
-      if (hit.moduleTypeOnly === true) continue
-      if (isStartupForbiddenPackage(hit.specifier)) hits.push({ specifier: hit.specifier, line: hit.line })
-      const resolved = resolveRelativeImport(rel, hit.specifier)
-      if (resolved === undefined) continue
-      const target = staticImportCandidates(resolved).find(candidate => known.has(candidate))
-      if (target !== undefined) targets.add(target)
-    }
-    for (const hit of parseValueDynamicImports(source, rel)) {
-      if (isStartupForbiddenPackage(hit.specifier)) hits.push({ specifier: hit.specifier, line: hit.line })
-    }
-    edges.set(rel, targets)
-    if (hits.length > 0) packageHits.set(rel, hits)
-  }
   const violations = []
   const seen = new Set([startupRel])
   const queue = [startupRel]
+  // Only reachable modules can violate this island's closure. A legal
+  // startup entry never requires parsing the rest of the production tree.
   while (queue.length > 0) {
     const current = queue.shift()
-    for (const hit of packageHits.get(current) ?? []) {
+    const source = sourceByRel.get(current)
+    const targets = new Set()
+    const hits = []
+    for (const hit of parseImportSpecifiers(source, current)) {
+      if (hit.moduleTypeOnly === true) continue
+      if (isStartupForbiddenPackage(hit.specifier)) hits.push({ specifier: hit.specifier, line: hit.line })
+      const resolved = resolveRelativeImport(current, hit.specifier)
+      if (resolved === undefined) continue
+      const target = staticImportCandidates(resolved).find(candidate => sourceByRel.has(candidate))
+      if (target !== undefined) targets.add(target)
+    }
+    for (const hit of parseValueDynamicImports(source, current)) {
+      if (isStartupForbiddenPackage(hit.specifier)) hits.push({ specifier: hit.specifier, line: hit.line })
+    }
+    for (const hit of hits) {
       violations.push(`src/${current}:${hit.line} loads the optional implementation package ${hit.specifier} inside the `
         + 'startup compatibility island — the island stays isolated from the TUI/terminal implementation '
         + '(plan §11.4 assertion 14)')
     }
-    for (const next of edges.get(current) ?? []) {
+    for (const next of targets) {
       if (seen.has(next)) continue
       seen.add(next)
       queue.push(next)
