@@ -15,7 +15,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -29,7 +29,6 @@ import {
   startOptionalBundleHost,
   type OptionalBundleHost,
 } from '../support/optional-bundle-fixture.ts'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 /** The rc.1 base already mounts the PTC executor only inside the `ptc`
  *  preset; the deployment default is the native executor, so the scripted
@@ -87,7 +86,7 @@ interface PolicyHost {
 
 /** Boot ONE real rc.1 profile with the TUI agent plane, the shipped presets and
  *  the official Host-wide Schedule service row (the web bundle's own row). */
-async function startPolicyHost(t: Parameters<typeof testLifecycle>[0]): Promise<PolicyHost> {
+async function startPolicyHost(t: TestContext): Promise<PolicyHost> {
   const adapter = new PolicyAdapter()
   const host = await startOptionalBundleHost(t, {
     installationBoot: true,

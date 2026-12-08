@@ -31,12 +31,12 @@ const REPO_ROOT = join(import.meta.dirname, '..', '..')
 function fixtureRoot(name, source) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-reads-gate-'))
   mkdirSync(join(root, 'tooling'), { recursive: true })
-  writeFileSync(join(root, 'tooling', `${name}.test.mjs`), source)
+  writeFileSync(join(root, 'tooling', name), source)
   return root
 }
 
 test('the gate FAILS when a test reads a production file that does not exist', (t) => {
-  const root = fixtureRoot('synthetic-missing-read', [
+  const root = fixtureRoot('synthetic-missing-read.vitest.mjs', [
     "import test from 'node:test'",
     "import { readFileSync } from 'node:fs'",
     "import { join } from 'node:path'",
@@ -57,7 +57,7 @@ test('the gate FAILS when a production read cannot be resolved statically', (t) 
   // The fail-closed case: a NEW read form the resolver does not understand
   // must not be counted as covered. A green gate must mean "every
   // production read was checked".
-  const root = fixtureRoot('synthetic-unresolved-read', [
+  const root = fixtureRoot('synthetic-unresolved-read.test.mjs', [
     "import test from 'node:test'",
     "import { readFileSync } from 'node:fs'",
     "import { join } from 'node:path'",

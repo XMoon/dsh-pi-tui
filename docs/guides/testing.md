@@ -3,7 +3,7 @@
 This document owns the rules for ADDING, CHANGING, RETAINING and RETIRING
 tests in this repository.
 It is the long-lived contract; the implementation lives in
-`scripts/test-discovery.mjs`, `scripts/test-lanes.mjs` and the tests
+`scripts/test-discovery.mjs`, `scripts/test-lanes.mjs`, `vitest.config.ts` and the tests
 themselves.
 
 Read it before writing or revising a test. The seven rules below are the
@@ -172,9 +172,10 @@ shortening it breaks the cases that depend on the frame having landed.
 
 ### 6. Discoverability & Execution Cost
 
-A new test must be found by the lane that owns it. The lanes are PATTERNS
-in `scripts/test-lanes.mjs`, not a list of files, so a test that moves
-into an ownership directory keeps being discovered. A lane that matches
+A new test must be found by the lane that owns it. Residual Node lanes
+use patterns in `scripts/test-lanes.mjs`; migrated ordinary Vitest projects
+use native discovery in `vitest.config.ts`. Neither keeps a list of files.
+A lane that matches
 nothing FAILS CLOSED — it can never report green while discovering
 nothing.
 
@@ -316,7 +317,7 @@ to keep the repository's pinned Node/pnpm toolchain.
 |---|---|
 | `mise run test:product` | the product behaviour suite (the packaging safety gate) |
 | `mise run test:tooling` | the development and release tooling suite |
-| `mise run test:tmux` | the tmux terminal-tooling suite |
+| `mise run test:tmux` | the native Vitest tmux terminal-tooling suite (real PTY cases require tmux and Python on POSIX) |
 | `mise run test:fork` | the vendored `packages/pi-tui` suite |
 | `mise run test` | all of the above |
 | `mise run verify:release` | the full explicit release pipeline |
@@ -879,11 +880,11 @@ test worthiness and assertion quality remain review judgements:
 
 | Rule | Guard | Where |
 |---|---|---|
-| 6 — Discoverability | every discovered test file belongs to exactly one lane; the lanes never overlap; the infrastructure directories are never part of a lane | `test/tooling/test-discovery.test.mjs` |
+| 6 — Discoverability | every residual Node test file belongs to exactly one Node lane; ordinary static scanning also includes migrated files | `test/tooling/test-discovery.test.mjs` |
 | 6 — Discoverability (the rule itself) | the discovery rule finds the root level and every nested level, never finds the infrastructure directories, never double-discovers, and fails closed on an empty lane | `test/tooling/test-discovery.test.mjs` |
 | 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.test.mjs` |
 | 6 — Discoverability (placement) | a new Domain, Integration or Tooling test lands in the right lane and reaches the right verification entry point | `test/tooling/new-test-policy.test.mjs` |
-| 6 — Discoverability (execution) | the lane runner resolves the file list in its child and passes it in memory to Node's native test API, never on the process command line; Node still owns sharding, and the child runs from the repository root | `test/tooling/test-lane-runner.test.mjs` |
+| 6 — Discoverability (execution) | the residual Node lane resolves its file list in its child and passes it in memory to Node's native test API, never on the process command line; native Vitest projects use their own discovery and sharding | `test/tooling/test-lane-runner.test.mjs` (residual Node) |
 | 1 — Ownership First (the read side) | every production file a test reads by path EXISTS: a renamed or moved production module can never leave a source lock silently pointing at a different file | `mise exec -- pnpm gate:production-reads` |
 
 The remaining rules (1, 2, 3 and 4) are review judgements, and they

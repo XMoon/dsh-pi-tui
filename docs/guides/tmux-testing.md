@@ -317,10 +317,10 @@ Manual acceptance under tmux:
 ## Scripts
 
 - `scripts/tmux/ansi2html.mjs` — ANSI capture → colored HTML
-  (`node … <in> <out> [title]`), tested by `test/tmux/ansi2html.test.mjs`.
+  (`node … <in> <out> [title]`), tested by `test/tmux/ansi2html.vitest.mjs`.
 - `scripts/tmux/tui-demo.sh` — full theme demo (dark → light COLORFGBG
   detection → UI switch → persisted-theme restart → settings restore), tested
-  by `test/tmux/tui-demo.test.mjs`.
+  by `test/tmux/tui-demo.vitest.mjs`.
 - `scripts/tmux/mouse-client.mjs` — a real attached tmux client that carries
   CONTROL-INJECTED SGR pointer input to a pane (see
   [Pointer input through a real tmux client](#pointer-input-through-a-real-tmux-client)).
@@ -386,7 +386,9 @@ a directory and never overflows the OS's unix-socket path limit (a long
 worktree-rooted `TMUX_TMPDIR` does). A per-run random name keeps concurrent runs
 apart, and `tmux -L <name> display -p '#{socket_path}'` is how a caller finds the
 socket to remove, since `kill-server` can leave the file behind.
-`test/tmux/mouse-client.test.mjs` uses exactly this.
+`mise run test:tmux` uses a short runner-owned temp root for these sockets
+and runs its private server in the owned process group (`tmux -D`), so
+interruption can stop the server and remove the socket with the root.
 
 Every sequence this driver sends is **control-injected**. It proves the
 application's pointer route (decode → hit region → admission → sink); it is
