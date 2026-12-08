@@ -303,7 +303,7 @@ test('the real Settings panel confirmation installs exactly one verified definit
   await driveToFollowUp(panel)
   assert.equal(c.state()?.backend, 'daemon', 'the DirectConfigPort readback confirms the new preference')
   assert.equal(c.mutations(), 1)
-  assert.deepEqual(c.observed, [], 'the preference save itself never installs')
+  assert.equal(c.observed.length, 0, 'the preference save itself never installs')
   assert.deepEqual(c.managerCalls, [])
   assert.equal(c.verifiedDefinition(), undefined)
   // Tab moves the focus to `Install service`; Enter is the ONE confirmation.
