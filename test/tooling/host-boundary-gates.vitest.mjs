@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, sep } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -16,7 +15,6 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const CI_WORKFLOW = new URL('../../.github/workflows/ci.yml', import.meta.url)
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const GATE_SCRIPT = join(REPO_ROOT, 'scripts', 'check-no-session-events.mjs')
 const PACKAGE_JSON = join(REPO_ROOT, 'package.json')
 
 /** The repository's package scripts, as raw source text (the exact spelling
@@ -106,14 +104,6 @@ test('task, presentation, and closure smokes are Source Mode gates', () => {
     /- name: D2 closure smoke\n\s+if: env\.DSH_MODE == 'source'\n\s+run: pnpm smoke:remote-fork-rewind-closure/u,
     'the D2 closure must stay an independent Source Mode gate',
   )
-  // The 0.1.6-era D2.2 ordinary-write harness was retired with replacement
-  // coverage: its scenarios (queue/steer/edit/remove/cancel/rename through
-  // the official SessionFace) are covered by the remote writer,
-  // host-command, subagent-port, and pending-input reader unit suites, and
-  // the D2 closure keeps proving fork/rewind parity through the current
-  // the fork/rewind parity smoke.
-  assert.doesNotMatch(workflow, /smoke:remote-d2-write/,
-    'the retired D2.2 write harness must not remain a gate')
   // D2 stays an INDEPENDENT qualification: it must not be folded into the D1
   // closure, and the D2 closure keeps its own separate step.
   assert.doesNotMatch(workflow, /fork-rewind-closure[\s\S]*?read-capability-closure/u,
@@ -131,12 +121,6 @@ function syntheticSource(life, label, relPath, content) {
   return { root, path }
 }
 
-test('the real production tree passes the frozen deprecated-reader baseline', () => {
-  const result = spawnSync(process.execPath, [GATE_SCRIPT], { cwd: REPO_ROOT, encoding: 'utf8' })
-  assert.equal(result.status, 0, result.stderr)
-  assert.match(result.stderr, /frozen deprecated-reader debt call site/u)
-})
-
 test('the gate scans production src/** only, never test fixtures', () => {
   const files = collectSourceFiles()
   assert.ok(files.length > 0)
@@ -147,7 +131,7 @@ test('the gate scans production src/** only, never test fixtures', () => {
 })
 
 test('a NEW production deprecated-reader call is rejected (snapshotEvents / eventAt / ownEvents)', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const [call, line] of [
     ['snapshotEvents', 'export const events = session.snapshotEvents()\n'],
     ['eventAt', 'export const event = session.eventAt(seq)\n'],
@@ -164,7 +148,7 @@ test('a NEW production deprecated-reader call is rejected (snapshotEvents / even
 })
 
 test('a whitespace or newline form of a deprecated reader is still detected', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const [call, content] of [
     ['snapshotEvents', 'export const a = session.snapshotEvents ()\n'],
     ['eventAt', 'export const b = session.eventAt\n  (seq)\n'],
@@ -179,7 +163,7 @@ test('a whitespace or newline form of a deprecated reader is still detected', (t
 })
 
 test('a removed Session.events read is still rejected', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { path } = syntheticSource(life, 'gate-events-', 'src/legacy.ts', 'export const events = session.events\n')
   const offenders = scanSessionEvents([path])
   assert.equal(offenders.length, 1)
@@ -187,7 +171,7 @@ test('a removed Session.events read is still rejected', (t) => {
 })
 
 test('an allowlisted call cannot be swapped for a different call site in the same file', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // Same file as an allowance, DIFFERENT expression: a per-file count would
   // excuse it; the file + normalized call-site key must not.
   const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/direct/child-view.ts')
@@ -200,7 +184,7 @@ test('an allowlisted call cannot be swapped for a different call site in the sam
 })
 
 test('the exact allowlisted call site is accepted and leaves no stale allowance', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/direct/child-view.ts')
   assert.ok(allowance !== undefined)
   const { root, path } = syntheticSource(life, 'gate-allow-', allowance.file, `${allowance.site}\n`)

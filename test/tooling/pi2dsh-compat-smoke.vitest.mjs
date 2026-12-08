@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { join } from 'node:path'
 
+import { killStillExecuting, readPidRecords, waitForNoExecuting } from '../support/pid-records.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   candidateArgument,
@@ -287,7 +288,7 @@ test('pi2dsh smoke isolates credential-bearing parent environment variables', ()
 })
 
 test('pi2dsh smoke rejects a symlinked candidate tarball', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('dsh-pi2dsh-candidate-link-')
   const target = join(directory, 'external.tgz')
   const candidate = join(directory, 'candidate.tgz')
@@ -424,7 +425,7 @@ test('the pi2dsh smoke keeps its own surface-failure diagnostics', () => {
 })
 
 test('pi2dsh smoke rechecks late lifecycle diagnostics', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('pi2dsh-compat-diagnostics-')
   const logPath = join(directory, 'tui.log')
   for (const phase of ['raw input', 'resize', 'dispose']) {
@@ -444,43 +445,23 @@ test('pi2dsh smoke bounds a hung subprocess', () => {
   assert.equal(result.error?.code, 'ETIMEDOUT', 'a hung child must be classified as a timeout')
 })
 
-test('pi2dsh smoke terminates descendants of a timed-out subprocess', { skip: process.platform === 'win32' }, async (t) => {
-  const life = testLifecycle(t)
+test('pi2dsh smoke terminates descendants of a timed-out subprocess', { timeout: 10_000 }, async (t) => {
+  if (process.platform === 'win32') t.skip('POSIX process group termination')
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('pi2dsh-compat-process-')
   const childPidPath = join(directory, 'child.pid')
-  let childPid
   const childCode = [
     "const { spawn } = require('node:child_process')",
     "const { writeFileSync } = require('node:fs')",
     "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { stdio: 'ignore' })",
-    'writeFileSync(process.argv[1], String(child.pid))',
+    "let birth = '-'; try { const stat = require('node:fs').readFileSync('/proc/' + child.pid + '/stat', 'utf8'); birth = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] } catch {}",
+    "writeFileSync(process.argv[1], 'descendant ' + child.pid + ' ' + birth)",
     'setInterval(() => {}, 10000)',
   ].join(';')
   const result = run(process.execPath, ['-e', childCode, childPidPath], { timeout: 500 })
   assert.equal(result.error?.code, 'ETIMEDOUT', 'the parent process must time out')
-  childPid = Number(readFileSync(childPidPath, 'utf8'))
-  life.defer(() => {
-    try {
-      process.kill(childPid, 'SIGKILL')
-    } catch {
-      // The descendant was already terminated by the process-group cleanup.
-    }
-  })
-  assert.ok(Number.isInteger(childPid) && childPid > 0, 'the timed-out child must have started a descendant')
-
-  const deadline = Date.now() + 2_000
-  let alive = true
-  while (Date.now() < deadline) {
-    try {
-      process.kill(childPid, 0)
-    } catch (error) {
-      if (error?.code === 'ESRCH') {
-        alive = false
-        break
-      }
-      throw error
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
-  assert.equal(alive, false, 'a timed-out process group must not leave its descendant running')
+  const records = readPidRecords(childPidPath)
+  life.defer(() => killStillExecuting(records))
+  assert.equal(records.length, 1, 'the timed-out parent must have started a descendant')
+  assert.deepEqual(await waitForNoExecuting(records, 2_000), [], 'the process group must not leave its descendant running')
 })

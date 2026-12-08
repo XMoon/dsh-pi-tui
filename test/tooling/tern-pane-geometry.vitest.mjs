@@ -12,13 +12,13 @@
  * Every case nests the measured node INSIDE the box that clips it, which is the
  * only shape the client produces: overflow clipping comes from ancestors.
  *
- * Run with `node --test test/tooling/tern-pane-geometry.test.mjs` from the repo root
+ * Run with `pnpm exec vitest run --project tooling test/tooling/tern-pane-geometry.vitest.mjs` from the repo root
  * (`pnpm test:tooling`).
  * @module test/tern-pane-geometry.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   ancestorsOf, containedX, containedXY, index, rect, visiblePoint, visibleSpan,
 } from '../../scripts/tern-pane-geometry.mjs'
@@ -91,10 +91,11 @@ test('visiblePoint refuses a node that survives nothing vertically', () => {
 })
 
 test('visiblePoint refuses a fragment too small to hit', () => {
-  const covered = node([60, 5, 20, 20])
+  const covered = node([48, 5, 20, 20])
   const clip = node([0, 0, 50, 400], [covered])
   const { chains } = index([node([0, 0, 400, 400], [clip])])
-  assert.equal(visiblePoint(chains, covered), undefined, 'nothing of it survives')
+  assert.equal(visibleSpan(chains, covered, 'x'), 2)
+  assert.equal(visiblePoint(chains, covered), undefined, 'a positive but unusably narrow fragment survives')
 })
 
 test('the oracle FAILS CLOSED for a node that is not part of the indexed snapshot', () => {

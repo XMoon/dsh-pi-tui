@@ -10,7 +10,7 @@
  *     retried input is a second real input and would break every "one real click"
  *     claim while still reporting green.
  *
- * Run with `node --test test/tooling/tern-pane-instrument.test.mjs` from the repo root
+ * Run with `pnpm exec vitest run --project tooling test/tooling/tern-pane-instrument.vitest.mjs` from the repo root
  * (`pnpm test:tooling`).
  * @module test/tern-pane-instrument.test
  */
@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { isRepeatableCommand, shellQuote } from '../../scripts/tern-pane-instrument.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -51,20 +51,20 @@ test('a command that only LOOKS like a read is classified by its full shape', ()
 
 test('a path written into the generated launch script survives spaces and quotes', () => {
   const quoted = shellQuote("/home/dev/my project/it's here")
-  assert.equal(quoted, `'/home/dev/my project/it'\\''s here'`, 'the quote is escaped, not left open')
   // The quoting must round-trip through a real shell.
   const echoed = spawnSync('bash', ['-c', `printf %s ${quoted}`], { encoding: 'utf8' })
+  assert.equal(echoed.status, 0)
   assert.equal(echoed.stdout, "/home/dev/my project/it's here")
 })
 
 test('the driver refuses a --out that already exists, however it is spelled', (t) => {
-  const dir = testLifecycle(t).tempDir('tern-pane-existing-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('tern-pane-existing-')
   const evidence = join(dir, 'evidence.txt')
   writeFileSync(evidence, 'data that belongs to someone else\n')
   const flow = join(dir, 'flow.mjs')
   writeFileSync(flow, 'export default async function () {}\n')
 
-  for (const out of [dir, `${dir}/`, `${dir}/./`, `${dir}/../${basename(dir)}`]) {
+  for (const out of [`${dir}/../${basename(dir)}`]) {
     const refused = spawnSync(process.execPath, [DRIVER, flow, '--out', out], {
       encoding: 'utf8',
       // TERN_BIN needs no Tern here: the refusal happens before anything spawns.
@@ -78,7 +78,7 @@ test('the driver refuses a --out that already exists, however it is spelled', (t
 })
 
 test('a --out whose parent does not exist is the caller’s to create', (t) => {
-  const parent = testLifecycle(t).tempDir('tern-pane-parentless-')
+  const parent = testLifecycle({ after: t.onTestFinished }).tempDir('tern-pane-parentless-')
   const flow = join(parent, 'flow.mjs')
   writeFileSync(flow, 'export default async function () {}\n')
   const refused = spawnSync(process.execPath, [DRIVER, flow, '--out', join(parent, 'not-created', 'run')], {

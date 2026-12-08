@@ -8,8 +8,8 @@
  * ORDERING seam — when `close` arrives — because a real SIGKILL cannot be
  * delayed and the defect this guards (a teardown that resolves right after
  * `kill()`) is invisible against a process that dies in microseconds. The
- * end-to-end signal paths are covered in `tern-gui-drive.test.mjs` and
- * `tern-pane-drive.test.mjs`.
+ * end-to-end signal paths are covered in `tern-gui-drive.vitest.mjs` and
+ * `tern-pane-drive.vitest.mjs`.
  *
  * @module test/tooling/owned-child-shutdown.vitest
  */

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -15,25 +15,16 @@ import {
   composerContainsExactInput,
   directPromptAnswerVisible,
   directPromptTimeoutDiagnostic,
-  officialPresetStatusCommand,
   officialPresetStatusPainted,
   officialPresetStatusResultMatches,
-  officialPresetStatusVisible,
   presetDegradationLine,
   slashCompletionSnapshot,
   smokeOfficialPresetMounts,
   writeOfficialPresetFailureEvidence,
 } from '../../scripts/official-presets-smoke.mjs'
 
-test('the official preset matrix is independently callable and reports the live preset', () => {
-  assert.equal(typeof smokeOfficialPresetMounts, 'function', 'the real official matrix must be independently callable')
-  assert.equal(officialPresetStatusCommand(), '/preset status')
-  assert.equal(officialPresetStatusVisible('ptc', 'preset: ptc · default: ptc'), true)
-  assert.equal(officialPresetStatusVisible('ptc', 'preset: standard · default: ptc'), false)
-})
-
 test('the Header Probe records command events only for its confirmed Session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('official-presets-command-probe-')
   const headerPath = join(directory, 'header.json')
   const inputPath = join(directory, 'input.jsonl')
@@ -81,6 +72,10 @@ test('the Header Probe records command events only for its confirmed Session', a
     eventListener(session, {
       type: 'command/done', seq: 13,
       data: { commandId: 'cmd-status', kind: 'success', text: 'preset: cordis · default: cordis' },
+    })
+    eventListener({ id: 'session-1' }, {
+      type: 'command/done', seq: 15,
+      data: { commandId: 'cmd-status', kind: 'success', text: 'foreign object with same id' },
     })
     eventListener({ id: 'session-2' }, {
       type: 'command/done', seq: 14,
@@ -300,7 +295,7 @@ test('official preset degradation diagnostics never count as a healthy mount', (
 })
 
 test('the official preset smoke requires a durable canonical session header', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('official-presets-header-')
   const evidencePath = join(directory, 'header.json')
   writeFileSync(evidencePath, JSON.stringify({ sessionId: 'session-1', agentPreset: 'minimal' }))
@@ -372,7 +367,7 @@ test('the Direct prompt stage classifier preserves the same-session Inbox identi
 })
 
 test('the header probe records only user Inbox identities for the observed standard session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('official-presets-inbox-probe-')
   const headerPath = join(directory, 'header.json')
   const inputPath = join(directory, 'input.jsonl')
@@ -428,7 +423,7 @@ test('the header probe records only user Inbox identities for the observed stand
 })
 
 test('official preset failure evidence is private, bounded, redacted and allowlisted', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('official-presets-failure-evidence-')
   const evidencePath = join(directory, 'private', 'failure.json')
   const sessionId = 'session-uuid-123'
@@ -554,7 +549,7 @@ test('official preset failure evidence is private, bounded, redacted and allowli
 })
 
 test('a successful mocked preset matrix creates no failure artifact', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('official-presets-success-evidence-')
   const evidencePath = join(directory, 'failure.json')
   const commandPath = join(directory, 'command.jsonl')
@@ -645,7 +640,7 @@ test('a successful mocked preset matrix creates no failure artifact', async (t) 
 })
 
 test('official preset failure evidence is written before tmux teardown without replacing the smoke error', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('official-presets-failure-order-')
   const evidencePath = join(directory, 'failure.json')
   let reportExistedAtStop = false

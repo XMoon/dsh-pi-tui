@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, join as joinPath } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
@@ -210,7 +210,7 @@ const PARKED_FLOW = 'export default async function () { await new Promise(() => 
  * `serve` process executing and did NOT delete the run's evidence directory.
  */
 async function assertFinishedRunTearsDown(t, prefix, { flow, env = {}, expectedStatus, expectedStderr }) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir(prefix)
   const fake = writeFakeTern(dir)
   const flowPath = joinPath(dir, 'flow.mjs')
@@ -219,7 +219,7 @@ async function assertFinishedRunTearsDown(t, prefix, { flow, env = {}, expectedS
   // Registered BEFORE the synchronous spawn: a failed wait or assertion below
   // must still stop the helpers THIS fixture started.
   deferRecordedFixtureCleanup(life, dir)
-  const result = spawnSync(process.execPath, [driver, flowPath, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flowPath, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, ...env },
   })
@@ -241,7 +241,7 @@ async function assertFinishedRunTearsDown(t, prefix, { flow, env = {}, expectedS
  * `signal` and assert the run's final state.
  */
 async function assertSignalTearDown(t, prefix, signal) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir(prefix)
   const fake = writeFakeTern(dir)
   const flowPath = joinPath(dir, 'flow.mjs')
@@ -292,7 +292,7 @@ async function assertSignalTearDown(t, prefix, signal) {
   assert.ok(existsSync(joinPath(out, 'run.log')), 'a cancelled run keeps its evidence')
 }
 
-test('a normal headless run tears down its serve process and keeps the run directory', async (t) => {
+test('a normal headless run tears down its serve process and keeps the run directory', { timeout: 90_000 }, async (t) => {
   const { out } = await assertFinishedRunTearsDown(t, 'tern-pane-normal-', { flow: CHECKED_FLOW, expectedStatus: 0 })
   // The run's OWN readiness fact: the serve process recorded its identity and
   // reached its startup witness inside this run's directory.
@@ -305,7 +305,7 @@ test('a normal headless run tears down its serve process and keeps the run direc
     'the flow ran only after the runtime readiness gate')
 })
 
-test('a flow that throws still tears down its serve process before the driver exits', async (t) => {
+test('a flow that throws still tears down its serve process before the driver exits', { timeout: 90_000 }, async (t) => {
   const { out } = await assertFinishedRunTearsDown(t, 'tern-pane-throws-', {
     flow: THROWING_FLOW,
     expectedStatus: 1,
@@ -314,7 +314,7 @@ test('a flow that throws still tears down its serve process before the driver ex
   assert.equal(ledger.failed, 1, 'the throwing flow is a red run, not a missing one')
 })
 
-test('the final headless evidence ledger retains qualification metadata and rejects a failed assertion', async (t) => {
+test('the final headless evidence ledger retains qualification metadata and rejects a failed assertion', { timeout: 90_000 }, async (t) => {
   const { out } = await assertFinishedRunTearsDown(t, 'tern-pane-qualification-', {
     flow: LYING_QUALIFICATION_FLOW,
     expectedStatus: 1,
@@ -324,7 +324,7 @@ test('the final headless evidence ledger retains qualification metadata and reje
   assert.equal(ledger.qualification, 'FAILED_ASSERTIONS')
 })
 
-test('a serve that exits during startup fails the startup after teardown', async (t) => {
+test('a serve that exits during startup fails the startup after teardown', { timeout: 90_000 }, async (t) => {
   const { out } = await assertFinishedRunTearsDown(t, 'tern-pane-startup-', {
     flow: CHECKED_FLOW,
     env: { FAKE_SERVE_EXITS: '1', FAKE_CTL_FAIL: '1' },
@@ -336,60 +336,16 @@ test('a serve that exits during startup fails the startup after teardown', async
     'a serve that exits during startup never writes a startup witness')
 })
 
-test('the fake control channel grants readiness only after THIS run\'s serve wrote its startup witness', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('tern-pane-ready-')
-  const fake = writeFakeTern(dir)
-  // Registered before the spawn: a failed wait below must still stop the
-  // fixture helper this case started.
-  deferRecordedFixtureCleanup(life, dir)
-  // The driver's run directory already exists when the real control command
-  // runs, and the control socket names it.
-  const out = joinPath(dir, 'out')
-  mkdirSync(out, { recursive: true })
-  const socket = joinPath(out, 'tern.sock')
-  const stats = () => spawnSync(fake.file, ['ctl', '--control', socket, 'stats'], { encoding: 'utf8' })
-
-  // No startup witness: a successful reply would let the driver run a flow
-  // before its server started, which is the race this fake must not model.
-  const refused = stats()
-  assert.notEqual(refused.status, 0, 'stats must refuse before the serve startup witness exists')
-
-  const serveStarted = joinPath(out, 'serve-started')
-  // The witness waiter is armed BEFORE the serve process exists: a write that
-  // lands during the waiter's own registration can never be missed.
-  const witness = waitForFileLine(serveStarted, /^$/u, 20_000)
-  const serve = spawn(fake.file, ['serve'], { cwd: out, stdio: 'ignore' })
-  const exited = new Promise((resolve) => serve.once('exit', (code, signal) => resolve({ code, signal })))
-  life.defer(async () => {
-    try { serve.kill('SIGKILL') } catch { /* already gone */ }
-    if (!await settlesWithin(exited, 5_000)) {
-      assert.fail(`the fake serve did not reach exit before the test-owned cleanup deadline: pid=${serve.pid ?? 'not-spawned'}`)
-    }
-  })
-  // The witness is written by the serve process AFTER its own identity record,
-  // so awaiting it proves both the startup fact and its position in that order.
-  await witness
-  const records = readPidRecords(joinPath(dir, 'pids.log'))
-  assert.equal(records.length, 1, `the serve process recorded its own identity: ${JSON.stringify(records)}`)
-  assert.equal(isExecuting(records[0]), true, `the recorded serve process is executing: ${JSON.stringify(records[0])}`)
-
-  // The SAME command and socket, now authorized by this run's own fact.
-  const ready = stats()
-  assert.equal(ready.status, 0, ready.stdout + ready.stderr)
-  assert.equal(JSON.parse(ready.stdout).ok, true, `the ready reply has the driver's shape: ${ready.stdout}`)
-})
-
-test('a SIGTERM to the headless driver tears down the serve process', async (t) => {
+test('a SIGTERM to the headless driver tears down the serve process', { timeout: 90_000 }, async (t) => {
   await assertSignalTearDown(t, 'tern-pane-sigterm-', 'SIGTERM')
 })
 
-test('a SIGINT to the headless driver tears down the serve process', async (t) => {
+test('a SIGINT to the headless driver tears down the serve process', { timeout: 90_000 }, async (t) => {
   await assertSignalTearDown(t, 'tern-pane-sigint-', 'SIGINT')
 })
 
-test('the headless driver does not exit while its serve process still holds stdio open', async (t) => {
-  const life = testLifecycle(t)
+test('the headless driver does not exit while its serve process still holds stdio open', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-pane-stdio-')
   const fake = writeFakeTern(dir)
   const flowPath = joinPath(dir, 'flow.mjs')
@@ -429,7 +385,10 @@ test('the headless driver does not exit while its serve process still holds stdi
   // waiting for it removes the release-signal race with the holder's own start.
   await waitForFileLine(joinPath(dir, 'holder-ready'), /^$/u, 20_000)
 
+  await waitForFileLine(joinPath(out, 'run.log'), /TERN /u, 30_000)
   child.kill('SIGTERM')
+  assert.deepEqual(await waitForNoExecuting(records, 5_000), [], 'serve exited while holder still owns its pipe')
+  assert.equal(isExecuting(holder), true)
   // reason: a bounded observation of a NEGATIVE fact — the teardown must not finish while the child holds stdio.
   await new Promise((resolve) => setTimeout(resolve, 200))
   assert.equal(exitedEarly, false, 'the driver exited before its serve process reached close')

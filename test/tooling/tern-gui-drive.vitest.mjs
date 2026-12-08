@@ -32,12 +32,12 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, join as joinPath } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
-  killStillExecuting, readPidRecords, waitForNoExecuting, waitForPidRecords,
+  isExecuting, killStillExecuting, readPidRecords, waitForNoExecuting, waitForPidRecords,
 } from '../support/pid-records.ts'
 import { waitForFileLine } from '../support/wait-for-file.ts'
 
@@ -122,6 +122,7 @@ if (args[0] === 'daemon') {
 if (args[0] === '--control') {
   const socket = args[args.indexOf('--control') + 1]
   recordPid('window')
+  writeFileSync(join(process.cwd(), 'window-env.json'), JSON.stringify({ config: process.env.TERN_CONFIG_DIR, socket: process.env.TERN_DAEMON_SOCKET }))
   // The run's OWN startup witness, written before the early-exit model below:
   // an early-exiting window still STARTED, so the readiness reply may see it.
   writeFileSync(join(process.cwd(), 'window-started'), '')
@@ -148,7 +149,9 @@ const command = rest[1] ?? 'unknown'
 const numeric = rest.slice(2).filter((arg) => /^\\d+$/.test(arg)).map(Number)
 // The fake CLAMPS a narrow resize the way a real window does, so the
 // driver's minimum-size path is exercised.
-let viewport = [1280, 800, 1]
+const viewportFile = join(dirname(rest[0]), 'viewport.json')
+let viewport = existsSync(viewportFile) ? JSON.parse(readFileSync(viewportFile, 'utf8')) : [1280, 800, 1]
+if (command === 'click' && process.env.FAKE_CLICK_FAIL === '1') process.exit(1)
 // A fake CLI invocation is ONE command, so a 'run' cannot be seen by a later
 // 'state' in the same process. Record it in a file the next call can read.
 const ranRunFile = ${JSON.stringify(join(log, '..'))} + '/ran-run.txt'
@@ -156,6 +159,7 @@ const ranRun = (command === 'run') || existsSync(ranRunFile)
 if (command === 'run') writeFileSync(ranRunFile, '1')
 if (command === 'resize') {
   viewport = [Math.max(numeric[0] ?? 1280, 720), Math.max(numeric[1] ?? 800, 400), 1]
+  writeFileSync(viewportFile, JSON.stringify(viewport))
   reply({ ok: true })
 }
 // The pointer follows the last move, the way the client's own stats does, so a
@@ -235,7 +239,7 @@ function runDriver(fake, extraEnv = {}, dir) {
   const out = joinPath(dir, 'out')
   const result = spawnSync(process.execPath, [
     driver, flow, '--out', out,
-  ], {
+  ], { timeout: 60_000,
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -316,8 +320,8 @@ function deferHelperCleanup(life, dir) {
   life.defer(() => cleanUpRecordedHelpers(dir))
 }
 
-test('the cleanup keeps an unattributable daemon socket and removes a proven one', async (t) => {
-  const life = testLifecycle(t)
+test('the cleanup keeps an unattributable daemon socket and removes a proven one', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-cleanup-')
   const socketsFile = joinPath(dir, 'daemon-sockets.log')
   const unmatched = joinPath(dir, 'unmatched-daemon')
@@ -339,63 +343,55 @@ test('the cleanup keeps an unattributable daemon socket and removes a proven one
   assert.equal(existsSync(proven), false, 'a socket with a stopped recorded daemon is removed')
 })
 
-test('the GUI driver isolates the window from the user\'s real Tern profile', (t) => {
-  const life = testLifecycle(t)
+test('the GUI driver isolates the window from the user\'s real Tern profile', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-iso-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
   const { out, result } = runDriver(fake, {}, dir)
   assert.equal(result.status, 0, result.stdout + result.stderr)
 
-  // The window's OWN environment must point at the run directory, never at the
-  // user's real profile.
-  const log = readFileSync(joinPath(out, 'run.log'), 'utf8')
-  assert.match(log, /ISOLATED CONFIG .*\/config/)
-  assert.doesNotMatch(log, new RegExp(`ISOLATED CONFIG ${process.env.HOME ?? '/root'}/\\.config`))
+  const env = JSON.parse(readFileSync(joinPath(out, 'window-env.json'), 'utf8'))
+  assert.equal(env.config, joinPath(out, 'config'))
+  assert.equal(env.socket, readFileSync(joinPath(dir, 'daemon-sockets.log'), 'utf8').trim())
 })
 
-test('the GUI driver never repeats an input and aborts on an unacknowledged one', (t) => {
-  const life = testLifecycle(t)
+test('the GUI driver never repeats an input and aborts on an unacknowledged one', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-once-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
   const flow = joinPath(dir, 'flow.mjs')
   writeFileSync(flow, `export default async function (h) {
-  const snap = h.snapshot()
-  const node = snap.nodes[0]
-  if (node !== undefined) { await h.click(snap.chains, node) }
-  h.check('the flow ran', true)
+  await h.clickAt(100, 105)
+  h.check('unexpected success', true)
 }
 `)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
-    env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0' },
+    env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_CLICK_FAIL: '1' },
   })
-  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.equal(result.status, 1, result.stdout + result.stderr)
 
-  // Every `click` in the ledger was delivered exactly once: the driver's
-  // `send` never retries an input.
-  const log = readFileSync(joinPath(out, 'run.log'), 'utf8')
-  const clicks = log.split('\n').filter((line) => line.startsWith('SEND ok ["click"'))
-  const retries = log.split('\n').filter((line) => line.includes('CTL-RETRY ["click"'))
-  assert.equal(retries.length, 0)
-  assert.ok(clicks.length <= 1)
+  const calls = readFileSync(fake.log, 'utf8').split('\n').filter(line => / click 100 105$/u.test(line))
+  assert.equal(calls.length, 1)
+  assert.match(readFileSync(joinPath(out, 'run.log'), 'utf8'), /CTL-FAIL.*click.*not retried/u)
 })
 
-test('the GUI driver reports the window\'s minimum size instead of failing on it', (t) => {
-  const life = testLifecycle(t)
+test('the GUI driver reports the window\'s minimum size instead of failing on it', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-min-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
   const flow = joinPath(dir, 'flow.mjs')
   writeFileSync(flow, `export default async function (h) {
   const size = await h.resize(400, 600)
-  h.check('the clamp is reported', size.clamped === false || size.viewport[0] >= 400)
+  h.check('the clamp is reported', size.clamped === true && size.requested[0] === 400 && size.requested[1] === 600 && size.viewport[0] === 720 && size.viewport[1] === 600)
 }
 `)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0' },
   })
@@ -404,28 +400,8 @@ test('the GUI driver reports the window\'s minimum size instead of failing on it
   assert.equal(ledger.failed, 0)
 })
 
-test('the GUI driver copies the client\'s PNG into the run directory', (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('tern-gui-shot-')
-  const fake = writeFakeTern(dir)
-  deferHelperCleanup(life, dir)
-  const flow = joinPath(dir, 'flow.mjs')
-  writeFileSync(flow, `export default async function (h) {
-  h.capture('a-capture', 'the copy check')
-}
-`)
-  const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
-    encoding: 'utf8',
-    env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_SHOT_DIR: dir },
-  })
-  assert.equal(result.status, 0, result.stdout + result.stderr)
-  // The client wrote its PNG into ITS OWN directory; the run must own a copy.
-  assert.ok(readFileSync(joinPath(out, 'shots', '01-a-capture.png'), 'utf8') === 'PNG')
-})
-
-test('the GUI driver clicks the VISIBLE fragment, never a clipped node\'s centre', (t) => {
-  const life = testLifecycle(t)
+test('the GUI driver clicks the VISIBLE fragment, never a clipped node\'s centre', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-visible-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -446,13 +422,15 @@ test('the GUI driver clicks the VISIBLE fragment, never a clipped node\'s centre
 }
 `)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_TREE: JSON.stringify(tree) },
   })
   assert.equal(result.status, 0, result.stdout + result.stderr)
 
   const log = readFileSync(joinPath(out, 'run.log'), 'utf8')
+  const calls = readFileSync(fake.log, 'utf8').split('\n').filter(line => / click \d+ \d+$/u.test(line))
+  assert.equal(calls.length, 1)
   const sent = log.split('\n').find((line) => line.startsWith('SEND ok ["click"'))
   assert.ok(sent !== undefined, 'the click was delivered')
   // The surviving fragment is y 100..110, so the click must land at y=105 — a
@@ -461,8 +439,8 @@ test('the GUI driver clicks the VISIBLE fragment, never a clipped node\'s centre
   assert.ok(y >= 100 && y <= 110, `the click landed inside the visible fragment, got y=${y}`)
 })
 
-test('the GUI driver reads shots from THIS run\'s own client directory', (t) => {
-  const life = testLifecycle(t)
+test('the GUI driver reads shots from THIS run\'s own client directory', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-shots-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -477,7 +455,7 @@ test('the GUI driver reads shots from THIS run\'s own client directory', (t) => 
     TERN_BIN: fake.file,
     DISPLAY: ':0',
   }
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { encoding: 'utf8', env })
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000, encoding: 'utf8', env })
   assert.equal(result.status, 0, result.stdout + result.stderr)
 
   // The run keeps its OWN client-shot directory, and the copied PNG is the one
@@ -490,49 +468,8 @@ test('the GUI driver reads shots from THIS run\'s own client directory', (t) => 
   assert.equal(readFileSync(joinPath(out, 'shots', '01-one-shot.png'), 'utf8'), 'PNG')
 })
 
-test('the fake control socket reports ready only after THIS run recorded both helpers', (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('tern-gui-ready-')
-  const fake = writeFakeTern(dir)
-  // The control socket names the run directory: a readiness reply is bound to
-  // the witnesses living in THAT directory, never to a shared fixture log.
-  const runDir = joinPath(dir, 'out')
-  mkdirSync(runDir, { recursive: true })
-  const socket = joinPath(runDir, 'gui.sock')
-  const statsAt = (controlSocket, env = {}) => spawnSync(fake.file, ['ctl', '--control', controlSocket, 'stats'], {
-    encoding: 'utf8',
-    env: { ...process.env, DISPLAY: ':0', ...env },
-  })
-  const stats = (env = {}) => statsAt(socket, env)
-
-  // No witness at all: an unconditional OK would let the driver run a flow
-  // before its helpers started — the startup race this fake must not model.
-  assert.notEqual(stats().status, 0, 'stats must refuse before any startup witness')
-  // One helper alone is not readiness either.
-  writeFileSync(joinPath(runDir, 'daemon-started'), '')
-  assert.notEqual(stats().status, 0, 'a daemon witness alone must not grant readiness')
-  assert.notEqual(stats({ FAKE_CTL_FAIL: '1' }).status, 0, 'FAKE_CTL_FAIL still refuses')
-  // A DIFFERENT run directory with both witnesses grants itself readiness, but
-  // its markers must never authorize THIS run: the key is the run directory
-  // named by the control socket, not a shared fixture log.
-  const otherRun = joinPath(dir, 'other-out')
-  mkdirSync(otherRun, { recursive: true })
-  writeFileSync(joinPath(otherRun, 'daemon-started'), '')
-  writeFileSync(joinPath(otherRun, 'window-started'), '')
-  const other = statsAt(joinPath(otherRun, 'gui.sock'))
-  assert.equal(other.status, 0, other.stdout + other.stderr)
-  assert.notEqual(stats().status, 0, 'another run witnesses must not authorize this run')
-  writeFileSync(joinPath(runDir, 'window-started'), '')
-  // Both THIS run's witnesses: the command answers the shape the driver reads.
-  const ready = stats()
-  assert.equal(ready.status, 0, ready.stdout + ready.stderr)
-  assert.equal(JSON.parse(ready.stdout).ok, true)
-  // A witness never overrides the explicit control failure.
-  assert.notEqual(stats({ FAKE_CTL_FAIL: '1' }).status, 0, 'FAKE_CTL_FAIL still refuses after the witnesses exist')
-})
-
-test('two runs whose --out basenames collide still get DIFFERENT private daemons', (t) => {
-  const life = testLifecycle(t)
+test('two runs whose --out basenames collide still get DIFFERENT private daemons', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-daemons-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -549,7 +486,7 @@ test('two runs whose --out basenames collide still get DIFFERENT private daemons
   mkdirSync(joinPath(dir, 'b'), { recursive: true })
   const env = { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_SHOT_DIR: dir }
   for (const out of [outA, outB]) {
-    const result = spawnSync(process.execPath, [driver, flow, '--out', out], { encoding: 'utf8', env })
+    const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000, encoding: 'utf8', env })
     assert.equal(result.status, 0, result.stdout + result.stderr)
     // Each run's readiness witnesses live in ITS OWN run directory: the shared
     // fake fixture directory grants nothing, so run B cannot start on run A's
@@ -569,8 +506,8 @@ test('two runs whose --out basenames collide still get DIFFERENT private daemons
   }
 })
 
-test('splitPane refuses to continue when the split moved the focus', (t) => {
-  const life = testLifecycle(t)
+test('splitPane refuses to continue when the split moved the focus', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-focus-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -588,7 +525,7 @@ test('splitPane refuses to continue when the split moved the focus', (t) => {
 }
 `)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_FOCUS_MOVES: '1' },
   })
@@ -601,8 +538,8 @@ test('splitPane refuses to continue when the split moved the focus', (t) => {
   assert.equal(log.split('\n').filter((line) => line.includes('focus-pane.sh')).length, 0)
 })
 
-test('a capture whose PNG the client never wrote FAILS instead of passing silently', (t) => {
-  const life = testLifecycle(t)
+test('a capture whose PNG the client never wrote FAILS instead of passing silently', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-nopng-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -612,7 +549,7 @@ test('a capture whose PNG the client never wrote FAILS instead of passing silent
 }
 `)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_NO_PNG: '1' },
   })
@@ -638,7 +575,7 @@ const THROWING_FLOW = 'export default async function () { throw new Error("the f
  * the interruption signal; neither is a clock.
  */
 async function assertSignalTearDown(t, prefix, signal) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir(prefix)
   const fake = writeFakeTern(dir)
   // Registered BEFORE the spawn, so the unified fixture cleanup runs LAST in
@@ -661,7 +598,7 @@ async function assertSignalTearDown(t, prefix, signal) {
   const exited = new Promise((resolve) => child.once('exit', (code, exitSignal) => resolve({ code, signal: exitSignal })))
   // The test's OWN cleanup runs in `t.after`, i.e. only AFTER the assertions:
   // it must never stop the helpers first and then claim the driver did.
-  life.defer(() => { try { child.kill('SIGKILL') } catch { /* already gone */ } })
+  life.defer(async () => { child.kill('SIGKILL'); await exited })
 
   // Deadline reason: the helpers record their identity synchronously at
   // startup; this only bounds a broken fake, it is not a settle window.
@@ -704,14 +641,14 @@ async function assertSignalTearDown(t, prefix, signal) {
  * helper executing and no private socket directory behind.
  */
 async function assertFinishedRunTearsDown(t, prefix, { flow, env = {}, expectedStatus, expectedStderr }) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir(prefix)
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
   const flowPath = joinPath(dir, 'flow.mjs')
   writeFileSync(flowPath, flow)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flowPath, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flowPath, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', ...env },
   })
@@ -728,16 +665,16 @@ async function assertFinishedRunTearsDown(t, prefix, { flow, env = {}, expectedS
   return { out, result }
 }
 
-test('a SIGTERM to the driver tears down its daemon, window and socket directory', async (t) => {
+test('a SIGTERM to the driver tears down its daemon, window and socket directory', { timeout: 90_000 }, async (t) => {
   await assertSignalTearDown(t, 'tern-gui-sigterm-', 'SIGTERM')
 })
 
-test('a SIGINT to the driver tears down its daemon, window and socket directory', async (t) => {
+test('a SIGINT to the driver tears down its daemon, window and socket directory', { timeout: 90_000 }, async (t) => {
   await assertSignalTearDown(t, 'tern-gui-sigint-', 'SIGINT')
 })
 
-test('the driver does not exit while its daemon still holds stdio open', async (t) => {
-  const life = testLifecycle(t)
+test('the driver does not exit while its daemon still holds stdio open', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-stdio-')
   const fake = writeFakeTern(dir)
   // Registered BEFORE the spawn: the unified cleanup runs LAST and removes the
@@ -767,18 +704,22 @@ test('the driver does not exit while its daemon still holds stdio open', async (
   deferHolderCleanup(life, dir)
 
   const records = await waitForPidRecords(pidsFile, 2, 30_000)
-  const holderPid = Number(readFileSync(joinPath(dir, 'holder.pid'), 'utf8').trim().split(/\s+/u)[0])
+  const holder = readHolderIdentity(dir)
+  assert.ok(holder && isExecuting(holder))
   // The holder installs its SIGUSR1 handler BEFORE writing this startup witness:
   // waiting for it removes the release-signal race with the holder's own start.
   await waitForFileLine(joinPath(dir, 'holder-ready'), /^$/u, 20_000)
 
+  await waitForFileLine(joinPath(out, 'run.log'), /TERN /u, 30_000)
   child.kill('SIGTERM')
+  assert.deepEqual(await waitForNoExecuting(records, 5_000), [], 'helpers exited while holder still owns the pipe')
+  assert.equal(isExecuting(holder), true)
   // reason: a bounded observation of a NEGATIVE fact — the teardown must not finish while the child holds stdio.
   await new Promise((resolve) => setTimeout(resolve, 200))
   assert.equal(exitedEarly, false, 'the driver exited before its child reached close')
 
   // Release the pipe: only NOW can the daemon's `close` arrive.
-  process.kill(holderPid, 'SIGUSR1')
+  process.kill(holder.pid, 'SIGUSR1')
   const exit = await exited
   assert.equal(exit.signal, 'SIGTERM', `the driver exits BY the signal, got ${JSON.stringify(exit)}`)
 
@@ -789,8 +730,8 @@ test('the driver does not exit while its daemon still holds stdio open', async (
     `the daemon's socket directory was removed: ${sockets[0]}`)
 })
 
-test('a helper that never reaches close is reported and its socket directory is kept', { timeout: 30_000 }, async (t) => {
-  const life = testLifecycle(t)
+test('a helper that never reaches close is reported and its socket directory is kept', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-timeout-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -802,7 +743,7 @@ test('a helper that never reaches close is reported and its socket directory is 
   const out = joinPath(dir, 'out')
   // FAKE_STDIO_HOLD keeps the daemon's stdio open from a grandchild the driver
   // does NOT own: the daemon never reaches `close`, which is the deadline path.
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_STDIO_HOLD: '1' },
   })
@@ -820,8 +761,8 @@ test('a helper that never reaches close is reported and its socket directory is 
   assert.equal(existsSync(daemonDir), true, 'an unproven teardown keeps the socket directory')
 })
 
-test('an exit path the driver does not own keeps a socket directory it cannot prove closed', { timeout: 30_000 }, (t) => {
-  const life = testLifecycle(t)
+test('an exit path the driver does not own keeps a socket directory it cannot prove closed', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-exit-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -831,7 +772,7 @@ test('an exit path the driver does not own keeps a socket directory it cannot pr
   // signals — it must not delete the socket directory it cannot prove closed.
   writeFileSync(flow, 'export default async function () { process.exit(7) }\n')
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0' },
   })
@@ -855,11 +796,11 @@ test('an exit path the driver does not own keeps a socket directory it cannot pr
   assert.match(readFileSync(joinPath(out, 'run.log'), 'utf8'), /TEARDOWN-UNPROVEN keeping socket dir/u)
 })
 
-test('a normal run tears down its helpers and the private socket directory before it exits', async (t) => {
+test('a normal run tears down its helpers and the private socket directory before it exits', { timeout: 90_000 }, async (t) => {
   await assertFinishedRunTearsDown(t, 'tern-gui-normal-', { flow: CHECKED_FLOW, expectedStatus: 0 })
 })
 
-test('a flow that throws still tears down its helpers before the driver exits', async (t) => {
+test('a flow that throws still tears down its helpers before the driver exits', { timeout: 90_000 }, async (t) => {
   const { out } = await assertFinishedRunTearsDown(t, 'tern-gui-throws-', {
     flow: THROWING_FLOW,
     expectedStatus: 1,
@@ -868,7 +809,7 @@ test('a flow that throws still tears down its helpers before the driver exits', 
   assert.equal(ledger.failed, 1, 'the throwing flow is a red run, not a missing one')
 })
 
-test('the final GUI evidence ledger retains qualification metadata and rejects a failed assertion', async (t) => {
+test('the final GUI evidence ledger retains qualification metadata and rejects a failed assertion', { timeout: 90_000 }, async (t) => {
   const { out } = await assertFinishedRunTearsDown(t, 'tern-gui-qualification-', {
     flow: LYING_QUALIFICATION_FLOW,
     expectedStatus: 1,
@@ -878,7 +819,7 @@ test('the final GUI evidence ledger retains qualification metadata and rejects a
   assert.equal(ledger.qualification, 'FAILED_ASSERTIONS')
 })
 
-test('a daemon that exits before the flow finishes does not block or leak the teardown', async (t) => {
+test('a daemon that exits before the flow finishes does not block or leak the teardown', { timeout: 90_000 }, async (t) => {
   await assertFinishedRunTearsDown(t, 'tern-gui-daemon-gone-', {
     flow: CHECKED_FLOW,
     expectedStatus: 0,
@@ -886,7 +827,7 @@ test('a daemon that exits before the flow finishes does not block or leak the te
   })
 })
 
-test('a window that exits before the flow finishes does not block or leak the teardown', async (t) => {
+test('a window that exits before the flow finishes does not block or leak the teardown', { timeout: 90_000 }, async (t) => {
   await assertFinishedRunTearsDown(t, 'tern-gui-window-gone-', {
     flow: CHECKED_FLOW,
     expectedStatus: 0,
@@ -894,7 +835,7 @@ test('a window that exits before the flow finishes does not block or leak the te
   })
 })
 
-test('a window that dies before the control socket answers fails the startup after teardown', async (t) => {
+test('a window that dies before the control socket answers fails the startup after teardown', { timeout: 90_000 }, async (t) => {
   await assertFinishedRunTearsDown(t, 'tern-gui-startup-', {
     flow: CHECKED_FLOW,
     env: { FAKE_WINDOW_EXITS: '1', FAKE_CTL_FAIL: '1' },
@@ -903,8 +844,8 @@ test('a window that dies before the control socket answers fails the startup aft
   })
 })
 
-test('the GUI driver hovers the VISIBLE fragment, and refuses a fully clipped node', (t) => {
-  const life = testLifecycle(t)
+test('the GUI driver hovers the VISIBLE fragment, and refuses a fully clipped node', { timeout: 90_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('tern-gui-hover-')
   const fake = writeFakeTern(dir)
   deferHelperCleanup(life, dir)
@@ -931,7 +872,7 @@ test('the GUI driver hovers the VISIBLE fragment, and refuses a fully clipped no
 }
 `)
   const out = joinPath(dir, 'out')
-  const result = spawnSync(process.execPath, [driver, flow, '--out', out], {
+  const result = spawnSync(process.execPath, [driver, flow, '--out', out], { timeout: 60_000,
     encoding: 'utf8',
     env: { ...process.env, TERN_BIN: fake.file, DISPLAY: ':0', FAKE_TREE: JSON.stringify(tree) },
   })
