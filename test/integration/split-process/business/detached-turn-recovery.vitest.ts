@@ -453,117 +453,84 @@ test('keeps a continuable Child alive after the Client business process dies', a
   }
 })
 
-for (const mode of ['kill', 'clean'] as const) {
-  test(`reoffers a pending Question after a Client ${mode === 'kill' ? 'business kill' : 'clean exit'}`, async () => {
-    const scene = await createSplitProcessScene()
-    let host: SplitProcessHostHandle | undefined
-    let client: SplitProcessClient | undefined
-    let fresh: SplitProcessClient | undefined
-    let primary: unknown
-    try {
-      host = await scene.startHost({
-        scenario: 'question',
-        ...(mode === 'kill' ? { questionEligibility: true } : {}),
-      })
-      let liveSequence = 0
-      if (mode === 'kill') {
-        liveSequence = await waitLiveClient(host.workloadRoot!, false, liveSequence, `${mode} initial Gateway eligibility`)
-        releaseFile(host.eligibilityBarrierPath, `${mode} non-answering Peer probe`)
-        const negative = await fixtureHelpers.waitForC1WorkEvent(
-          host.workloadRoot!,
-          event => event.kind === 'non-answering-peer',
-          `${mode} non-answering Peer negative`,
-        )
-        expect(negative.opened).toBe(false)
-        expect(negative.code).toBe('gateway/interactions-forbidden')
-        expect(negative.liveClient).toBe(false)
-      }
-      client = await scene.startClient({
-        label: `${mode}-question-c1`,
-        ...clientDirectories(scene, `${mode}-question-c1`),
-        terminal: mode === 'kill' ? 'business-kill' : 'normal',
-      })
-      if (mode === 'kill') {
-        liveSequence = await waitLiveClient(host.workloadRoot!, true, liveSequence, `${mode} attached Gateway eligibility`)
-      }
-      const sessionId = await openSession(scene, client, `${mode} question prompt`, mode)
-      const call = await scene.waitForSessionEvent(
-        sessionId,
-        0,
-        event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
-        `${mode} question tool/call`,
-      )
-      const callId = String(call.data?.callId)
-      await fixtureHelpers.waitForC1WorkEvent(
-        host.workloadRoot!,
-        event => event.kind === 'question-request' && event.sessionId === sessionId,
-        `${mode} pending Question`,
-      )
-      await waitFrame(client, '[1] Proceed', `${mode}-c1 Question modal`)
-      const before = await hostIdentity(scene, host)
-      if (mode === 'kill') {
-        await killBusinessClient(scene, client, `${mode}-question-c1`)
-      } else {
-        await client.signal('SIGTERM')
-        const exit = await client.waitForExit()
-        expect(exit).toMatchObject({ code: 0, signal: null })
-        await client.close()
-      }
-      await expectHostIdentityKept(scene, host, before, `${mode} after detach`)
-      if (mode === 'kill') {
-        liveSequence = await waitLiveClient(host.workloadRoot!, false, liveSequence, `${mode} detached Gateway eligibility`)
-      }
-      expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
-        event => event.kind === 'question-failed' && event.sessionId === sessionId,
-      )).toBe(false)
+test('reoffers a pending Question after a Client clean exit', async () => {
+  const mode = 'clean'
+  const scene = await createSplitProcessScene()
+  let host: SplitProcessHostHandle | undefined
+  let client: SplitProcessClient | undefined
+  let fresh: SplitProcessClient | undefined
+  let primary: unknown
+  try {
+    host = await scene.startHost({ scenario: 'question' })
+    client = await scene.startClient({
+      label: `${mode}-question-c1`,
+      ...clientDirectories(scene, `${mode}-question-c1`),
+      terminal: 'normal',
+    })
+    const sessionId = await openSession(scene, client, `${mode} question prompt`, mode)
+    const call = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
+      `${mode} question tool/call`,
+    )
+    const callId = String(call.data?.callId)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === sessionId,
+      `${mode} pending Question`,
+    )
+    await waitFrame(client, '[1] Proceed', `${mode}-c1 Question modal`)
+    const before = await hostIdentity(scene, host)
+    await client.signal('SIGTERM')
+    const exit = await client.waitForExit()
+    expect(exit).toMatchObject({ code: 0, signal: null })
+    await client.close()
+    await expectHostIdentityKept(scene, host, before, `${mode} after detach`)
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
+      event => event.kind === 'question-failed' && event.sessionId === sessionId,
+    )).toBe(false)
 
-      fresh = await scene.startClient({
-        label: `${mode}-question-c2`,
-        ...clientDirectories(scene, `${mode}-question-c2`),
-        sessionId,
-      })
-      if (mode === 'kill') {
-        liveSequence = await waitLiveClient(host.workloadRoot!, true, liveSequence, `${mode} recovered Gateway eligibility`)
-      }
-      await waitFrame(fresh, '[1] Proceed', `${mode}-c2 redelivered Question modal`)
-      await fresh.type('1')
-      await waitFrame(fresh, 'Review your answer before submit', `${mode}-c2 Question review`, 30_000)
-      await fresh.press('Enter')
-      const settled = await fixtureHelpers.waitForC1WorkEvent(
-        host.workloadRoot!,
-        event => event.kind === 'question-settled' && event.sessionId === sessionId,
-        `${mode} Question settlement`,
-      )
-      expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
-      const result = await scene.waitForSessionEvent(
-        sessionId,
-        0,
-        event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
-        `${mode} Question result`,
-      )
-      expect(result.data?.message?.isError).not.toBe(true)
-      await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', `${mode} Question turn/end`)
-      const work = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
-      expect(work.filter(event => event.kind === 'question-request' && event.sessionId === sessionId)).toHaveLength(1)
-      expect(work.filter(event => event.kind === 'question-settled' && event.sessionId === sessionId)).toHaveLength(1)
-      await exitClientNormally(fresh, `${mode}-question-c2`)
-      if (mode === 'kill') {
-        await waitLiveClient(host.workloadRoot!, false, liveSequence, `${mode} final Gateway eligibility`)
-      }
-      await scene.stopHost(host)
-    } catch (error) {
-      primary = error
-      throw error
-    } finally {
-      try {
-        await scene.dispose()
-      } catch (cleanupError) {
-        if (primary !== undefined) throw new AggregateError([primary, cleanupError], `${mode} Question failed and Scene cleanup also failed`)
-        throw cleanupError
-      }
+    fresh = await scene.startClient({
+      label: `${mode}-question-c2`,
+      ...clientDirectories(scene, `${mode}-question-c2`),
+      sessionId,
+    })
+    await waitFrame(fresh, '[1] Proceed', `${mode}-c2 redelivered Question modal`)
+    await fresh.type('1')
+    await waitFrame(fresh, 'Review your answer before submit', `${mode}-c2 Question review`, 30_000)
+    await fresh.press('Enter')
+    const settled = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-settled' && event.sessionId === sessionId,
+      `${mode} Question settlement`,
+    )
+    expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+    const result = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
+      `${mode} Question result`,
+    )
+    expect(result.data?.message?.isError).not.toBe(true)
+    await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', `${mode} Question turn/end`)
+    const work = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+    expect(work.filter(event => event.kind === 'question-request' && event.sessionId === sessionId)).toHaveLength(1)
+    expect(work.filter(event => event.kind === 'question-settled' && event.sessionId === sessionId)).toHaveLength(1)
+    await exitClientNormally(fresh, `${mode}-question-c2`)
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], `${mode} Question failed and Scene cleanup also failed`)
+      throw cleanupError
     }
-  })
-}
+  }
+})
 
 test('queues one continued timed Question reply after a clean Client exit', async () => {
   const scene = await createSplitProcessScene()
@@ -682,8 +649,19 @@ test('ignores a stale authenticated question peer result', async () => {
   let peer: QualificationClientHandle | undefined
   let primary: unknown
   try {
-    host = await scene.startHost({ scenario: 'question' })
+    host = await scene.startHost({ scenario: 'question', questionEligibility: true })
+    let liveSequence = await waitLiveClient(host.workloadRoot!, false, 0, 'stale-question initial Gateway eligibility')
+    releaseFile(host.eligibilityBarrierPath, 'stale-question non-answering Peer probe')
+    const negative = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'non-answering-peer',
+      'stale-question non-answering Peer negative',
+    )
+    expect(negative.opened).toBe(false)
+    expect(negative.code).toBe('gateway/interactions-forbidden')
+    expect(negative.liveClient).toBe(false)
     client = await scene.startClient({ label: 'stale-question-c1', ...clientDirectories(scene, 'stale-question-c1'), terminal: 'business-kill' })
+    liveSequence = await waitLiveClient(host.workloadRoot!, true, liveSequence, 'stale-question attached Gateway eligibility')
     const sessionId = await openSession(scene, client, 'stale-question prompt', 'stale-question')
     const call = await scene.waitForSessionEvent(
       sessionId,
@@ -701,7 +679,12 @@ test('ignores a stale authenticated question peer result', async () => {
     const before = await hostIdentity(scene, host)
     await killBusinessClient(scene, client, 'stale-question-c1')
     await expectHostIdentityKept(scene, host, before, 'stale-question after business kill')
+    liveSequence = await waitLiveClient(host.workloadRoot!, false, liveSequence, 'stale-question detached Gateway eligibility')
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
+      event => event.kind === 'question-failed' && event.sessionId === sessionId,
+    )).toBe(false)
     peer = await startOldPeer(scene, 'question', 'stale-question')
+    liveSequence = await waitLiveClient(host.workloadRoot!, true, liveSequence, 'stale-question recovered Gateway eligibility')
 
     fresh = await scene.startClient({ label: 'stale-question-c2', ...clientDirectories(scene, 'stale-question-c2'), sessionId })
     await waitFrame(fresh, '[1] Proceed', 'stale-question-c2 Question modal')
@@ -714,6 +697,13 @@ test('ignores a stale authenticated question peer result', async () => {
       'stale-question Question settlement',
     )
     expect(settled.answers?.[0]?.selected?.[0]).toBe('Proceed')
+    const result = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
+      'stale-question successful Question result',
+    )
+    expect(result.data?.message?.isError).not.toBe(true)
     await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', 'stale-question turn/end')
     await exitClientNormally(fresh, 'stale-question-c2')
 
@@ -723,13 +713,16 @@ test('ignores a stale authenticated question peer result', async () => {
     expect(stale.eventId).not.toBe('')
     expect(stale.clientId).not.toBe('')
     await stopPeer(scene, peer)
+    liveSequence = await waitLiveClient(host.workloadRoot!, false, liveSequence, 'stale-question Peer retired')
 
     readback = await scene.startClient({ label: 'stale-question-c3', ...clientDirectories(scene, 'stale-question-c3'), sessionId })
+    liveSequence = await waitLiveClient(host.workloadRoot!, true, liveSequence, 'stale-question readback Gateway eligibility')
     await waitFrame(readback, 'question answered', 'stale-question-c3 settled transcript')
     const viewport = await readback.text()
     expect(viewport).not.toContain('○ Review')
     expect(viewport).not.toContain('✓ Review')
     const work = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
+    expect(work.filter(event => event.kind === 'question-request' && event.sessionId === sessionId)).toHaveLength(1)
     expect(work.filter(event => event.kind === 'question-settled' && event.sessionId === sessionId)).toHaveLength(1)
     expect((scene.sessionEvents(sessionId) ?? []).filter(
       event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === callId,
@@ -738,6 +731,7 @@ test('ignores a stale authenticated question peer result', async () => {
       event => event.type === 'tool/result',
     )).toHaveLength(0)
     await exitClientNormally(readback, 'stale-question-c3')
+    await waitLiveClient(host.workloadRoot!, false, liveSequence, 'stale-question final Gateway eligibility')
     await scene.stopHost(host)
   } catch (error) {
     primary = error
