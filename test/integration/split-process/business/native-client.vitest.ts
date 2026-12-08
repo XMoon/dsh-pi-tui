@@ -7200,7 +7200,7 @@ async function waitForDurableToolResult(
   })
 }
 
-test('scoped S reaches only the exact Agent, conflicts with ACP by the official section and is reacquirable after close', { timeout: PR4_TIMEOUT_MS }, async () => {
+test('scoped S and M preserve exact Agent ownership, cross-ingress conflicts and retirement', { timeout: PR4_TIMEOUT_MS }, async () => {
   const restoreEnv = preserveNativeEnvironment()
   const scene = await createSplitProcessScene()
   const clients: NativeClient[] = []
@@ -7266,163 +7266,129 @@ test('scoped S reaches only the exact Agent, conflicts with ACP by the official 
     await promptAndSettle(scene, a.sessionId, sibling, `B1_PLAIN_A ${reNonce}`, 'A: sibling prompt with the successor S')
     const reFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', reNonce, 'A: sibling model facts')
     expect(reFacts.nativeSystemPrompt?.markers, 'the retired append is gone and only the successor is present').toEqual({ a: 0, b: 1 })
-    primary = { sessionId: a.sessionId, siblingSessionId: b.sessionId }
     await reacquired.close()
+    await waitForPromptMarkerAbsent(host, a.sessionId, 'hasB')
+
+    // Reuse the live Agents and both ingresses after the exact S retirement.
+    // The next ACP acquisition must succeed on the same Agent.
+    {
+      const acpS = await peer.request('session/resume', {
+        sessionId: a.sessionId,
+        cwd: a.cwd,
+        systemPrompt: { mode: 'append', content: [{ type: 'text', text: PR4_S_B_MARKER }] },
+      })
+      expect(acpS.error, 'the ACP S View attaches').toBeUndefined()
+
+      const nativeNonce = `pr4c2a-${randomUUID().slice(0, 8)}`
+      const nativeProof = join(host.workloadRoot!, 'b1-native-server.jsonl')
+      const mHandle = ok(await client.openSession(a.sessionId, {
+        mcpServers: [b1ServerDeclaration(host, 'b1scope', nativeNonce, nativeProof, [
+          { name: 'B0_ENV_SENTINEL', value: 'pr4-stdio-env-sentinel' },
+        ])],
+      }), 'A: Native M open')
+
+      const echoNonce = `pr4c2-${randomUUID().slice(0, 8)}`
+      await promptAndSettle(scene, a.sessionId, mHandle, `B1_ECHO_A ${echoNonce}`, 'A: Native M echo')
+      const echoFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', echoNonce, 'A: MCP model facts')
+      expect(echoFacts.hasEchoTool, 'the exact Agent sees the Native scoped MCP echo tool').toBe(true)
+      expect(echoFacts.nativeSystemPrompt?.markers?.b, 'the ACP-owned S is present before its close').toBe(1)
+      await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', echoNonce)
+      const serverStart = await waitFor('Native MCP server start proof', () => readJsonLines(nativeProof), events => {
+        return events.some(event => event.kind === 'server-start')
+      })
+      const started = serverStart.find(event => event.kind === 'server-start')!
+      expect(realpathSync(String(started.cwd)), 'stdio MCP runs in the exact Host Session cwd').toBe(realpathSync(a.cwd))
+      expect(started.envSentinel, 'the stdio child receives the requested literal env').toBe('pr4-stdio-env-sentinel')
+      const nativeChild = await childKernelIdentityFromProof(nativeProof)
+
+      const plainNonce = `pr4c2b-${randomUUID().slice(0, 8)}`
+      await promptAndSettle(scene, b.sessionId, bHandle, `B1_PLAIN_A ${plainNonce}`, 'B: plain prompt')
+      const plainFacts = await waitB1ModelRecord(host, b.sessionId, 'B1_PLAIN_A', plainNonce, 'B: plain model facts')
+      expect(plainFacts.hasEchoTool, 'another Agent never sees the MCP tool').toBe(false)
+
+      // Closing the ACP S owner must not affect the Native M hold.
+      expect((await peer.request('session/close', { sessionId: a.sessionId })).error, 'ACP S close settles').toBeUndefined()
+      const echoAfterSClose = `pr4c2c-${randomUUID().slice(0, 8)}`
+      await promptAndSettle(scene, a.sessionId, mHandle, `B1_ECHO_A ${echoAfterSClose}`, 'A: M after S close')
+      const afterSClose = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', echoAfterSClose, 'A: M still live')
+      expect(afterSClose.hasEchoTool, 'the Native M hold survives the ACP S close').toBe(true)
+      expect(afterSClose.nativeSystemPrompt?.markers?.b, 'the closed ACP S is absent from the next turn').toBe(0)
+
+      // A same-kind M from the ACP ingress must be refused while Native owns M.
+      const conflict = await peer.request('session/resume', {
+        sessionId: a.sessionId,
+        cwd: a.cwd,
+        mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c2d-${randomUUID().slice(0, 8)}`,
+          join(host.workloadRoot!, 'b1-conflict-server.jsonl'))],
+      })
+      expect(conflict.result, 'the second M reservation must not attach').toBeUndefined()
+      expect(conflict.error?.data?.code, 'the same-kind conflict uses the stable ACP busy family').toBe('LOCAL_ACP_MCP_AGENT_BUSY')
+      const recovered = await peer.request('session/resume', { sessionId: a.sessionId, cwd: a.cwd })
+      expect(recovered.error, 'a plain ACP resume recovers after the M refusal').toBeUndefined()
+      await peer.request('session/close', { sessionId: a.sessionId })
+
+      // The Native close is local; the Host retires the exact M set at the real
+      // maintenance terminal before a successor may reserve it.
+      await mHandle.close()
+      const absent = await waitFor('Native M tool absence after Host retirement', async () => {
+        const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
+        return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
+      }, names => !names.includes('mcp__b1scope__echo'), 120_000)
+      expect(absent, 'the Host confirms exact tool absence').toBeTruthy()
+      await waitForChildTerminal(nativeChild, 'Native MCP child terminal after confirmed retirement')
+
+      const acpNonce = `pr4c2e-${randomUUID().slice(0, 8)}`
+      const acpProof = join(host.workloadRoot!, 'b1-acp-server.jsonl')
+      const acpM = await peer.request('session/resume', {
+        sessionId: a.sessionId,
+        cwd: a.cwd,
+        mcpServers: [b1ServerDeclaration(host, 'b1scope', acpNonce, acpProof)],
+      })
+      expect(acpM.error, 'the ACP M successor attaches after the confirmed terminal').toBeUndefined()
+      const acpPromptNonce = `pr4c2f-${randomUUID().slice(0, 8)}`
+      const acpPrompt = await peer.request('session/prompt', {
+        sessionId: a.sessionId,
+        prompt: [{ type: 'text', text: `B1_ECHO_A ${acpPromptNonce}` }],
+      }, 180_000)
+      expect(acpPrompt.error, 'the ACP prompt settles').toBeUndefined()
+      expect(acpPrompt.result?.stopReason, 'the ACP prompt reaches end_turn').toBe('end_turn')
+      await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', acpPromptNonce)
+      await waitFor('ACP MCP server start proof', () => readJsonLines(acpProof), records => {
+        return records.some(event => event.kind === 'server-start')
+      })
+      const acpChild = await childKernelIdentityFromProof(acpProof)
+
+      // Cross-kind coexistence in the other direction: a Native S sibling and the
+      // ACP-owned M on the same Agent. The sibling's real turn executes the tool.
+      const nativeS = ok(await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_A_MARKER }), 'A: Native S sibling')
+      const siblingEcho = `pr4c2g-${randomUUID().slice(0, 8)}`
+      await promptAndSettle(scene, a.sessionId, nativeS, `B1_ECHO_A ${siblingEcho}`, 'A: Native S with ACP M')
+      const siblingFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', siblingEcho, 'A: S + M model facts')
+      expect(siblingFacts.hasEchoTool, 'the Native turn sees the ACP-owned M tool').toBe(true)
+      expect(siblingFacts.nativeSystemPrompt?.markers?.a, 'the Native S append is present on that turn').toBe(1)
+      await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', siblingEcho)
+
+      // Reverse retirement: close the ACP M View and prove the Native S sibling
+      // remains live while its tool disappears.
+      expect((await peer.request('session/close', { sessionId: a.sessionId })).error, 'ACP M close settles').toBeUndefined()
+      await waitFor('ACP M tool absence after close', async () => {
+        const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
+        return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
+      }, names => !names.includes('mcp__b1scope__echo'), 120_000)
+      await waitForChildTerminal(acpChild, 'ACP MCP child terminal after close')
+      const reverseNonce = `pr4c2j-${randomUUID().slice(0, 8)}`
+      await promptAndSettle(scene, a.sessionId, nativeS, `B1_PLAIN_A ${reverseNonce}`, 'A: S after M close')
+      const reverseFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', reverseNonce, 'A: S after M close facts')
+      expect(reverseFacts.nativeSystemPrompt?.markers?.a, 'the Native S survives the ACP M retirement').toBe(1)
+      expect(reverseFacts.hasEchoTool, 'the retired ACP M tool is absent from the S turn').toBe(false)
+      await nativeS.close()
+    }
+    primary = { sessionId: a.sessionId, siblingSessionId: b.sessionId }
     await sibling.close()
     await bHandle.close()
     await client.close()
   } finally {
     try { await peer?.close() } catch { /* carrier already gone */ }
-    for (const client of clients.reverse()) {
-      try { await client.close() } catch { /* already closed */ }
-    }
-    if (qualification !== undefined) {
-      try { await scene.signalEntry(qualification, 'SIGTERM') } catch { /* already gone */ }
-      try { await scene.finishEntry(qualification) } catch { /* already gone */ }
-    }
-    restoreEnv()
-    await scene.dispose()
-  }
-  expect(primary).toMatchObject({ sessionId: expect.any(String) })
-})
-
-test('scoped M coexists with ACP S, survives the S owner close and retires before a successor', { timeout: PR4_TIMEOUT_MS }, async () => {
-  const restoreEnv = preserveNativeEnvironment()
-  const scene = await createSplitProcessScene()
-  const clients: NativeClient[] = []
-  let acp: AcpRawPeer | undefined
-  let qualification: Awaited<ReturnType<SplitProcessScene['startQualificationClients']>>[number] | undefined
-  let primary: unknown
-  try {
-    const { attach } = await loadInstalledNative(scene)
-    const host = await startPr4B1Host(scene)
-    const client = await attachInstalled(scene, host, attach)
-    clients.push(client)
-    const a = await createPr4WorkspaceSession(scene, client, 'c2-a')
-    const b = await createPr4WorkspaceSession(scene, client, 'c2-b')
-    const bHandle = ok(await client.openSession(b.sessionId), 'B: ordinary open')
-
-    // The real local ACP View holds S on A; the Native Client holds M.
-    qualification = (await scene.startQualificationClients({ mode: 'peer-acp' }))[0]!
-    expect(await scene.acpAccess(qualification, true), 'enable the ACP listener').toMatchObject({ ok: true, status: 'enabled' })
-    acp = new AcpRawPeer(await scene.openAcpRaw(host))
-    await acp.initialize()
-    const acpS = await acp.request('session/resume', {
-      sessionId: a.sessionId,
-      cwd: a.cwd,
-      systemPrompt: { mode: 'append', content: [{ type: 'text', text: PR4_S_B_MARKER }] },
-    })
-    expect(acpS.error, 'the ACP S View attaches').toBeUndefined()
-
-    const nativeNonce = `pr4c2a-${randomUUID().slice(0, 8)}`
-    const nativeProof = join(host.workloadRoot!, 'b1-native-server.jsonl')
-    const mHandle = ok(await client.openSession(a.sessionId, {
-      mcpServers: [b1ServerDeclaration(host, 'b1scope', nativeNonce, nativeProof, [
-        { name: 'B0_ENV_SENTINEL', value: 'pr4-stdio-env-sentinel' },
-      ])],
-    }), 'A: Native M open')
-
-    const echoNonce = `pr4c2-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, mHandle, `B1_ECHO_A ${echoNonce}`, 'A: Native M echo')
-    const echoFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', echoNonce, 'A: MCP model facts')
-    expect(echoFacts.hasEchoTool, 'the exact Agent sees the Native scoped MCP echo tool').toBe(true)
-    expect(echoFacts.nativeSystemPrompt?.markers?.b, 'the ACP-owned S is present before its close').toBe(1)
-    await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', echoNonce)
-    const serverStart = await waitFor('Native MCP server start proof', () => readJsonLines(nativeProof), events => {
-      return events.some(event => event.kind === 'server-start')
-    })
-    const started = serverStart.find(event => event.kind === 'server-start')!
-    expect(realpathSync(String(started.cwd)), 'stdio MCP runs in the exact Host Session cwd').toBe(realpathSync(a.cwd))
-    expect(started.envSentinel, 'the stdio child receives the requested literal env').toBe('pr4-stdio-env-sentinel')
-    const nativeChild = await childKernelIdentityFromProof(nativeProof)
-
-    const plainNonce = `pr4c2b-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, b.sessionId, bHandle, `B1_PLAIN_A ${plainNonce}`, 'B: plain prompt')
-    const plainFacts = await waitB1ModelRecord(host, b.sessionId, 'B1_PLAIN_A', plainNonce, 'B: plain model facts')
-    expect(plainFacts.hasEchoTool, 'another Agent never sees the MCP tool').toBe(false)
-
-    // Closing the ACP S owner must not affect the Native M hold.
-    expect((await acp.request('session/close', { sessionId: a.sessionId })).error, 'ACP S close settles').toBeUndefined()
-    const echoAfterSClose = `pr4c2c-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, mHandle, `B1_ECHO_A ${echoAfterSClose}`, 'A: M after S close')
-    const afterSClose = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', echoAfterSClose, 'A: M still live')
-    expect(afterSClose.hasEchoTool, 'the Native M hold survives the ACP S close').toBe(true)
-    expect(afterSClose.nativeSystemPrompt?.markers?.b, 'the closed ACP S is absent from the next turn').toBe(0)
-
-    // A same-kind M from the ACP ingress must be refused while Native owns M.
-    const conflict = await acp.request('session/resume', {
-      sessionId: a.sessionId,
-      cwd: a.cwd,
-      mcpServers: [b1ServerDeclaration(host, 'b1other', `pr4c2d-${randomUUID().slice(0, 8)}`,
-        join(host.workloadRoot!, 'b1-conflict-server.jsonl'))],
-    })
-    expect(conflict.result, 'the second M reservation must not attach').toBeUndefined()
-    expect(conflict.error?.data?.code, 'the same-kind conflict uses the stable ACP busy family').toBe('LOCAL_ACP_MCP_AGENT_BUSY')
-    const recovered = await acp.request('session/resume', { sessionId: a.sessionId, cwd: a.cwd })
-    expect(recovered.error, 'a plain ACP resume recovers after the M refusal').toBeUndefined()
-    await acp.request('session/close', { sessionId: a.sessionId })
-
-    // The Native close is local; the Host retires the exact M set at the real
-    // maintenance terminal before a successor may reserve it.
-    await mHandle.close()
-    const absent = await waitFor('Native M tool absence after Host retirement', async () => {
-      const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
-      return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
-    }, names => !names.includes('mcp__b1scope__echo'), 120_000)
-    expect(absent, 'the Host confirms exact tool absence').toBeTruthy()
-    await waitForChildTerminal(nativeChild, 'Native MCP child terminal after confirmed retirement')
-
-    const acpNonce = `pr4c2e-${randomUUID().slice(0, 8)}`
-    const acpProof = join(host.workloadRoot!, 'b1-acp-server.jsonl')
-    const acpM = await acp.request('session/resume', {
-      sessionId: a.sessionId,
-      cwd: a.cwd,
-      mcpServers: [b1ServerDeclaration(host, 'b1scope', acpNonce, acpProof)],
-    })
-    expect(acpM.error, 'the ACP M successor attaches after the confirmed terminal').toBeUndefined()
-    const acpPromptNonce = `pr4c2f-${randomUUID().slice(0, 8)}`
-    const acpPrompt = await acp.request('session/prompt', {
-      sessionId: a.sessionId,
-      prompt: [{ type: 'text', text: `B1_ECHO_A ${acpPromptNonce}` }],
-    }, 180_000)
-    expect(acpPrompt.error, 'the ACP prompt settles').toBeUndefined()
-    expect(acpPrompt.result?.stopReason, 'the ACP prompt reaches end_turn').toBe('end_turn')
-    await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', acpPromptNonce)
-    await waitFor('ACP MCP server start proof', () => readJsonLines(acpProof), records => {
-      return records.some(event => event.kind === 'server-start')
-    })
-    const acpChild = await childKernelIdentityFromProof(acpProof)
-
-    // Cross-kind coexistence in the other direction: a Native S sibling and the
-    // ACP-owned M on the same Agent. The sibling's real turn executes the tool.
-    const nativeS = ok(await client.openSession(a.sessionId, { systemPromptAppend: PR4_S_A_MARKER }), 'A: Native S sibling')
-    const siblingEcho = `pr4c2g-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, nativeS, `B1_ECHO_A ${siblingEcho}`, 'A: Native S with ACP M')
-    const siblingFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_ECHO_A', siblingEcho, 'A: S + M model facts')
-    expect(siblingFacts.hasEchoTool, 'the Native turn sees the ACP-owned M tool').toBe(true)
-    expect(siblingFacts.nativeSystemPrompt?.markers?.a, 'the Native S append is present on that turn').toBe(1)
-    await waitForDurableToolResult(scene, a.sessionId, 'mcp__b1scope__echo', siblingEcho)
-
-    // Reverse retirement: close the ACP M View and prove the Native S sibling
-    // remains live while its tool disappears.
-    expect((await acp.request('session/close', { sessionId: a.sessionId })).error, 'ACP M close settles').toBeUndefined()
-    await waitFor('ACP M tool absence after close', async () => {
-      const probe = await b1Control(host!, 'probe', { sessionId: a.sessionId })
-      return Array.isArray(probe.toolNames) ? probe.toolNames as string[] : []
-    }, names => !names.includes('mcp__b1scope__echo'), 120_000)
-    await waitForChildTerminal(acpChild, 'ACP MCP child terminal after close')
-    const reverseNonce = `pr4c2j-${randomUUID().slice(0, 8)}`
-    await promptAndSettle(scene, a.sessionId, nativeS, `B1_PLAIN_A ${reverseNonce}`, 'A: S after M close')
-    const reverseFacts = await waitB1ModelRecord(host, a.sessionId, 'B1_PLAIN_A', reverseNonce, 'A: S after M close facts')
-    expect(reverseFacts.nativeSystemPrompt?.markers?.a, 'the Native S survives the ACP M retirement').toBe(1)
-    expect(reverseFacts.hasEchoTool, 'the retired ACP M tool is absent from the S turn').toBe(false)
-
-    primary = { sessionId: a.sessionId, bSessionId: b.sessionId }
-    await nativeS.close()
-    await bHandle.close()
-    await client.close()
-  } finally {
-    try { await acp?.close() } catch { /* carrier already gone */ }
     for (const client of clients.reverse()) {
       try { await client.close() } catch { /* already closed */ }
     }
