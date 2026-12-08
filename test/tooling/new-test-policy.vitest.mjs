@@ -50,7 +50,8 @@ const TEST_ROOT = join(REPO_ROOT, 'test')
  */
 const BASELINE = JSON.parse(readFileSync(join(TEST_ROOT, 'tooling', 'new-test-policy-baseline.json'), 'utf8'))
 
-test('a fixed wait in a NEW test carries a stated reason', () => {
+// This scans the entire ordinary test tree, not a timed application operation.
+test('a fixed wait in a NEW test carries a stated reason', { timeout: 30_000 }, () => {
   const baseline = BASELINE.fixedWaits
   const offenders = []
   // The support helper implementations are stable throughout this scan.

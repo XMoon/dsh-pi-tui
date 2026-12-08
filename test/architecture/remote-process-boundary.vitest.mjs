@@ -79,7 +79,8 @@ test('closure follows emitted value edges, not erased imports, and distinguishes
   assert.throws(() => valueClosure(entry, { root }), /unresolved relative import/)
 })
 
-test('the Client-only entry statically stays out of Host composition and reaches the TUI only through the one lazy runner edge', () => {
+// Both transitive source closures are CPU-bound static scans, not a business latency contract.
+test('the Client-only entry statically stays out of Host composition and reaches the TUI only through the one lazy runner edge', { timeout: 30_000 }, () => {
   // B2-S: the split Client DOES compose the shared Remote Domain mount
   // (`app/remote/client-runtime.ts`) and the split application runtime
   // (`app/remote/application-runtime.ts`, which reuses `createRemoteBackendRuntime`
