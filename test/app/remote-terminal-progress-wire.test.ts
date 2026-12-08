@@ -384,7 +384,7 @@ test('disposing the M3 additive Host fiber keeps the fixture-owned private descr
       // mounted by the fixture root, NOT to this M3-only additive composition:
       // disposing the additive fiber must leave the strict descriptor
       // registered. The built-in runtime's own fiber-disposal proof lives in
-      // test/app/pi-tui-host-runtime.test.ts.
+      // test/app/pi-tui-host-runtime.vitest.ts.
       assert.notEqual(localRegistry.get(endpoint), undefined,
         'the fixture-owned built-in Runtime keeps serving the strict terminal-progress descriptor')
       assert.equal(localRegistry.hasSeen(endpoint), true,

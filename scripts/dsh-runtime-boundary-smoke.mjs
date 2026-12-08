@@ -139,7 +139,7 @@ function installCandidate(invocation, tarball, harnessDir, env) {
 // npm floor (the last compat-matrix row's lower bound) is rejected; the
 // recovery command is the matrix's current upgrade command, whose target may
 // be newer than the floor. The exact prerelease boundary is tested by
-// startup.test.ts because only the 0.1.1 line is installed by this smoke.
+// startup.vitest.ts because only the 0.1.1 line is installed by this smoke.
 function floorNoticeFor(oldVersion) {
   if (semver.lt(oldVersion, FLOOR_DSH_VERSION)) {
     return {

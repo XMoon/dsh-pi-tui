@@ -1278,10 +1278,7 @@ test('the assembled M3-3B Remote backend serves config + archive over the real H
   const reference = runtime.client.sessions.retain(SessionId(MAIN), { source: 'controllerOperation' })
   await reference.ready
   try {
-    // 1. This assembly is the Remote backend. The exact advertised set (and its
-    // equality with the whole port vocabulary) is locked in
-    // `test/app/remote-backend.test.ts`; repeating it here against the same
-    // constant the backend is built from would assert nothing.
+    // The real wire is served through the Remote backend.
     assert.equal(assembled.backend.kind, 'remote')
 
     // 2. Config over the REAL generated settings Remote with the
