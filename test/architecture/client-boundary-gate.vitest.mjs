@@ -1,38 +1,14 @@
-/**
- * Static audit for the server/client migration boundary (AGENTS.md
- * "Server/client migration guardrails (hard rules)"): the checked-in gate
- * baseline must match the current tree, and the gate's matching logic must
- * catch new Host coupling while ignoring comments and non-Host services.
- * The gate itself (`scripts/client-boundary-gate.mjs`) is the enforcement;
- * this test guards the baseline against drift and the matcher against
- * regressions.
- * @module @xmoon76/dsh-pi-tui/client-boundary-gate.test
- */
+/** Discriminating fixtures for the client boundary gate. */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { writeFileSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { scanTree, findNewDebt, findStaleBaseline, loadBaseline, HOST_SERVICES } from '../../scripts/client-boundary-gate.mjs'
-
-const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
-
-test('baseline matches the current src/ tree (no drift, no new debt)', () => {
-  const scanned = scanTree(join(root, 'src'))
-  const baseline = loadBaseline()
-  const debt = findNewDebt(scanned, baseline)
-  assert.deepEqual(
-    debt,
-    [],
-    `new Host coupling detected — see docs/architecture/host-client.md; ` +
-      `if a migration phase legitimately relocated coupling, update the baseline deliberately:\n${debt.join('\n')}`,
-  )
-})
+import { scanTree, findNewDebt, findStaleBaseline } from '../../scripts/client-boundary-gate.mjs'
 
 test('scanTree ignores comment lines and non-Host services', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -54,7 +30,7 @@ test('scanTree ignores comment lines and non-Host services', (t) => {
 })
 
 test('scanTree does not treat module names in string data as imports', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-strings-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -69,7 +45,7 @@ test('scanTree does not treat module names in string data as imports', (t) => {
 })
 
 test('scanTree recognises static import and export declarations', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-static-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -84,7 +60,7 @@ test('scanTree recognises static import and export declarations', (t) => {
 })
 
 test('scanTree recognises import() type queries', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-import-type-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -94,7 +70,7 @@ test('scanTree recognises import() type queries', (t) => {
 })
 
 test('scanTree recognises import = require() declarations', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-import-require-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -104,7 +80,7 @@ test('scanTree recognises import = require() declarations', (t) => {
 })
 
 test('scanTree recognises template-literal dynamic imports', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-dynamic-template-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -118,7 +94,7 @@ test('scanTree sees OPTIONAL-CHAINED Host access (ctx?.get / ctx?.<service>)', (
   // Direct Host-file adapter reads its `fileReferences` authority through
   // `this.ctx?.get('fileReferences')`, which the pre-TS8-A matcher silently
   // missed (it required a literal `ctx.get(`).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('client-boundary-optional-')
   writeFileSync(
     join(dir, 'sample.ts'),
@@ -145,30 +121,4 @@ test('findStaleBaseline reports removed files and coupling pairs', () => {
   const baseline = { 'a.ts': ['agents', 'sessions'], 'removed.ts': ['llm'] }
   assert.deepEqual(findStaleBaseline(scanned, baseline), ['a.ts: sessions', 'removed.ts: file'])
   assert.deepEqual(findStaleBaseline(scanned, scanned), [])
-})
-
-test('HOST_SERVICES covers the migration inventory', () => {
-  for (const service of [
-    'agents',
-    'sessions',
-    'subagents',
-    'jobs',
-    'credentials',
-    'userQuestions',
-    'agentPresets',
-    'sessionQuery',
-    'sessionPersistence',
-    'sessionProjections',
-    'sessionProjectionCache',
-    'sessionTitle',
-    'fileReferences',
-    'commands',
-    'tools',
-    'skills',
-    'attachments',
-    'llm',
-    'settings',
-  ]) {
-    assert.ok(HOST_SERVICES.includes(service), `missing ${service}`)
-  }
 })

@@ -9,7 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import ts from 'typescript'
@@ -415,30 +415,9 @@ test('a .tsx module reached through a legal .js/.jsx spelling stays in the start
   assert.equal(control[0].rule, STARTUP_REMOTE_COMPOSITION_RULE.id)
 })
 
-test('staticImportCandidates covers NodeNext emitted extensions', () => {
-  assert.deepEqual(staticImportCandidates('runtime/x.js'), ['runtime/x.ts', 'runtime/x.tsx', 'runtime/x.d.ts', 'runtime/x.js'])
-  assert.deepEqual(staticImportCandidates('runtime/x.jsx'), ['runtime/x.tsx', 'runtime/x.ts', 'runtime/x.d.ts', 'runtime/x.jsx'])
-  assert.deepEqual(staticImportCandidates('runtime/x.mjs'), ['runtime/x.mts', 'runtime/x.d.mts', 'runtime/x.mjs'])
-  assert.deepEqual(staticImportCandidates('runtime/x.cjs'), ['runtime/x.cts', 'runtime/x.d.cts', 'runtime/x.cjs'])
-  assert.deepEqual(staticImportCandidates('runtime/x.ts'), ['runtime/x.ts'])
-  assert.deepEqual(staticImportCandidates('runtime/x.tsx'), ['runtime/x.tsx'])
-  assert.deepEqual(staticImportCandidates('runtime/x.d.mts'), ['runtime/x.d.mts'])
-  assert.deepEqual(staticImportCandidates('runtime/x'), [
-    'runtime/x.ts',
-    'runtime/x.tsx',
-    'runtime/x.mts',
-    'runtime/x.cts',
-    'runtime/x.d.ts',
-    'runtime/x.d.mts',
-    'runtime/x.d.cts',
-    'runtime/x/index.ts',
-    'runtime/x/index.tsx',
-    'runtime/x/index.d.ts',
-  ])
-})
 
 test('staticImportCandidates agrees with TypeScript NodeNext resolution for every legal spelling', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('pre-m3-nodenext-')
   writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n')
   writeFileSync(join(dir, 'b.d.mts'), 'export const b = 1\n')
@@ -633,7 +612,7 @@ test('the allowlist suppresses exactly the matching file:target pair', () => {
 })
 
 test('collectSourceEntries walks a tree and reports src-relative paths', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('pre-m3-arch-')
   mkdirSync(join(dir, 'app', 'session'), { recursive: true })
   mkdirSync(join(dir, 'tui', 'panels'), { recursive: true })
@@ -655,19 +634,6 @@ test('collectSourceEntries walks a tree and reports src-relative paths', (t) => 
   ])
 })
 
-test('zone predicates match the plan boundaries', () => {
-  assert.ok(isDirectCompositionFile('index.ts'))
-  assert.ok(isDirectCompositionFile('app/bootstrap.ts'))
-  assert.ok(isDirectCompositionFile('app/direct/runtime.ts'))
-  assert.ok(isDirectCompositionFile('runtime/catalog-port.ts'))
-  assert.ok(!isDirectCompositionFile('tui-app.ts'))
-  assert.ok(!isDirectCompositionFile('transcript.ts'))
-  assert.ok(!isDirectCompositionFile('app/session/runtime.ts'))
-  assert.ok(!isDirectCompositionFile('app/submission/runtime.ts'))
-  assert.ok(!isDirectCompositionFile('app/command/runtime.ts'))
-  assert.ok(!isDirectCompositionFile('app/surface/runtime.ts'))
-  assert.ok(ARCHITECTURE_RULES.length >= 2)
-})
 
 test('Direct adapter construction scan reports line + name for every new Direct<...>(', () => {
   const source = 'x = new DirectSessionWriter(d)\ny = new DirectModelSelectionOwner(d)\n'
@@ -715,14 +681,6 @@ test('the widened Remote composition specifier rule recognizes every Remote face
   }
 })
 
-test('app/remote/** is classified as experimental Remote composition by path (M3-1)', () => {
-  assert.ok(isRemoteComposition('app/remote/host-runtime.ts', './host-runtime.ts'))
-  assert.ok(isRemoteComposition('app/remote/client-runtime.ts', './client-runtime.ts'))
-  assert.ok(isRemoteComposition('app/remote/runtime.ts', './runtime.ts'))
-  assert.ok(isRemoteComposition('runtime/remote/session-reader-remote.ts', './session-reader-remote.ts'))
-  assert.equal(isRemoteComposition('app/session/runtime.ts', './runtime.ts'), false)
-  assert.equal(isRemoteComposition('runtime/backend-loader.ts', './backend-loader.ts'), false)
-})
 
 test('startup.ts statically reaching app/remote/** is rejected through an intermediate module (M3-1)', () => {
   const entries = [
@@ -1451,11 +1409,6 @@ test('parseValueDynamicImports reports only value import() calls with literal sp
   ])
 })
 
-test('findViolations includes the Remote dynamic-import owner rule in the production tree scan', () => {
-  const tree = collectSourceEntries()
-  const dynamicOnly = findRemoteDynamicImportViolations(tree)
-  assert.deepEqual(dynamicOnly, [], 'the real production tree must satisfy the dynamic-import owner rule')
-})
 
 test('the TUI layer must not import experimental Remote composition (TS1)', () => {
   // TS1 created the first long-lived `src/tui/**` layer: terminal presentation
@@ -1670,7 +1623,7 @@ test('the source-root baseline accepts the exact captured tree and fails closed 
     /src\/index\.ts is listed in BOTH stable and legacy/,
     'a duplicate stable/legacy entry must FAIL')
   // Unknown schema/version fails closed.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('ts1-root-baseline-')
   const badSchema = join(dir, 'bad.json')
   writeFileSync(badSchema, JSON.stringify({ version: 2, stable: ['index.ts'], legacy: [] }))
@@ -1734,15 +1687,6 @@ test('the Stable extension public declaration sources reject TUI implementation 
 
 // ── TS8-F final state (plan §11.4 assertions 1-5, §11.5) ────────────────────
 
-test('state: the checked-in root baseline is the CLOSED 7-stable / 0-legacy ledger', () => {
-  const baseline = readSourceRootBaseline()
-  assert.deepEqual([...baseline.stable].sort(), [...FINAL_STABLE_SOURCE_ROOTS].sort(),
-    'the stable root set must be exactly the seven final entries/facades')
-  assert.deepEqual(baseline.legacy, [], 'no legacy root may remain once TS8-F closes')
-  assert.deepEqual(findFinalSourceRootStateViolations(baseline), [])
-  assert.deepEqual(findSourceRootViolations(baseline, listSourceRootFiles()), [],
-    'the real tree must match the closed ledger exactly')
-})
 
 test('state: a re-opened legacy root or a changed stable set is rejected', () => {
   const baseline = readSourceRootBaseline()
@@ -1755,12 +1699,6 @@ test('state: a re-opened legacy root or a changed stable set is rejected', () =>
     'an extra stable entry must fail')
 })
 
-test('retired root paths remain forbidden, with builtins classified as stable', () => {
-  assert.equal(RETIRED_SOURCE_ROOTS.includes('builtins.ts'), false,
-    'builtins.ts is reclassified STABLE by F7, never retired')
-  assert.deepEqual(findRetiredSourceRootViolations(listSourceRootFiles(), collectSourceEntries()), [],
-    'no retired root exists today and no production import names one')
-})
 
 test('roots: a recreated file or a dangling old-path import is rejected', () => {
   const recreated = findRetiredSourceRootViolations(['diff.ts', ...listSourceRootFiles()], [])

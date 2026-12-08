@@ -22,26 +22,45 @@ function harness(options: {
   readonly staleDuringRead?: boolean
   readonly statsResult?: unknown
   readonly textResult?: unknown
+  readonly lazySession?: boolean
+  readonly failEnsure?: boolean
 }) {
   let scopeCurrent = true
+  let live: LiveSessionScope | undefined = options.lazySession ? undefined : SCOPE
   const calls: string[] = []
   const authority = {
     capture: () => ({ sessionId: 'session-a' }) as never,
-    captureLive: () => SCOPE,
+    captureLive: () => live,
     isCurrent: () => scopeCurrent,
   } as unknown as SessionScopeAuthority
   const runtime = bindCommandRuntime({
     scope: authority,
     session: {
-      ensureSession: async () => SCOPE,
+      ensureSession: async () => {
+        await Promise.resolve()
+        if (!options.failEnsure) live = SCOPE
+        return live
+      },
       withWriter: async <T>(_scope: unknown, task: () => T) => task(),
     } as never,
-    skills: {} as never,
+    skills: {
+      resolveSkill: async (sessionId: string) => {
+        calls.push(`skill:${sessionId}`)
+        if (options.staleDuringRead) scopeCurrent = false
+        return { kind: 'unavailable' }
+      },
+      listHumanSkills: async (sessionId: string) => {
+        calls.push(`skills:${sessionId}`)
+        if (options.staleDuringRead) scopeCurrent = false
+        return undefined
+      },
+      hostLoadsSkillBody: (sessionId: string) => { calls.push(`host:${sessionId}`); return true },
+    } as never,
     policy: unconfiguredPolicyObservation(),
     surface: {
       listScopedCommands: () => [],
-      sessionRunning: () => false,
-      sessionRouting: () => ({ provider: undefined, model: undefined, cwd: '/ws' }),
+      sessionRunning: (id: string) => { calls.push(`activity:${id}`); return false },
+      sessionRouting: (id: string) => { calls.push(`routing:${id}`); return { provider: undefined, model: undefined, cwd: '/ws' } },
       approvalOverride: () => undefined,
       sessionStats: async (sessionId: string) => {
         calls.push(`stats:${sessionId}`)
@@ -55,7 +74,11 @@ function harness(options: {
         await Promise.resolve()
         return options.textResult
       },
-      refreshLiveCatalog: async () => ({ kind: 'failed' as const, error: 'unused' }),
+      refreshLiveCatalog: async (id: string) => {
+        calls.push(`refresh:${id}`)
+        if (options.staleDuringRead) scopeCurrent = false
+        return { kind: 'failed' as const, error: 'unused' }
+      },
       refreshStandingCatalog: async () => ({ kind: 'failed' as const, error: 'unused' }),
       promptAdmission: async <T>(_id: string, _line: string, task: () => T) => task(),
     } as never,
@@ -96,4 +119,41 @@ test('a scope that goes stale BEFORE dispatch never starts the read', async () =
     (error: unknown) => error instanceof SupersededReadError,
     'the pre-dispatch fence still applies')
   assert.deepEqual(h.calls, [], 'no read was dispatched')
+})
+
+test('lazy session capture is taken after session creation; failed creation refuses', async () => {
+  assert.equal(await harness({ lazySession: true }).runtime.requireLiveSessionScope(), SCOPE)
+  await assert.rejects(harness({ lazySession: true, failEnsure: true }).runtime.requireLiveSessionScope(), /session could not be created/)
+})
+
+test('all scoped command reads refuse stale identity before reaching their ports', async () => {
+  const h = harness({})
+  h.setScopeCurrent(false)
+  const r = h.runtime
+  for (const read of [
+    () => r.resolveScopedSkill(SCOPE, 'skill'),
+    () => r.listScopedSkills(SCOPE),
+    () => r.hostLoadsSkillBody(SCOPE),
+    () => r.currentSessionActivity(SCOPE),
+    () => r.currentSessionRouting(SCOPE),
+    () => r.currentSessionStats(SCOPE),
+    () => r.lastAssistantText(SCOPE),
+    () => r.refreshSessionCatalog(SCOPE, 'manual' as never),
+  ]) await assert.rejects(async () => read(), SupersededReadError)
+  assert.deepEqual(h.calls, [])
+})
+
+test('asynchronous skill and catalog results cannot cross to a replacement session', async () => {
+  for (const [label, read] of [
+    ['skill', (r: ReturnType<typeof harness>['runtime']) => r.resolveScopedSkill(SCOPE, 'skill')],
+    ['skills', (r: ReturnType<typeof harness>['runtime']) => r.listScopedSkills(SCOPE)],
+    ['refresh', (r: ReturnType<typeof harness>['runtime']) => r.refreshSessionCatalog(SCOPE, 'manual' as never)],
+  ] as const) {
+    const stale = harness({ staleDuringRead: true })
+    await assert.rejects(read(stale.runtime), SupersededReadError)
+    assert.deepEqual(stale.calls, [`${label}:session-a`])
+    const live = harness({})
+    await read(live.runtime)
+    assert.deepEqual(live.calls, [`${label}:session-a`])
+  }
 })

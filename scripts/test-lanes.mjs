@@ -41,7 +41,7 @@ export const LANES = {
   },
   tooling: {
     description: 'the development and release tooling suite',
-    patterns: ['tooling/**', 'architecture/**'],
+    patterns: ['tooling/**'],
     suffixes: ['.test.mjs', '.test.ts'],
   },
 }

@@ -61,17 +61,12 @@ export function compositionFile(rel: string): string {
  * an ownership lock must fail — not silently shrink its scope — if the
  * composition root disappears or is renamed.
  */
-export function compositionSourcesUnder(root: string): Array<{ rel: string; source: string }> {
+function compositionSourcesUnder(root: string): Array<{ rel: string; source: string }> {
   return compositionFilesUnder(root).map((rel) => {
     const path = join(root, rel)
     if (!existsSync(path)) throw new Error(`the composition surface requires ${rel}`)
     return { rel, source: readFileSync(path, 'utf8') }
   })
-}
-
-/** {@link compositionSourcesUnder} bound to this repository root. */
-export function compositionSources(): Array<{ rel: string; source: string }> {
-  return compositionSourcesUnder(ROOT)
 }
 
 /** One root's composition-surface contents joined with file banners, for order and count locks. */
@@ -82,9 +77,4 @@ export function compositionSourceUnder(root: string): string {
 /** The composition-surface contents joined with file banners, for order and count locks. */
 export function compositionSource(): string {
   return compositionSourceUnder(ROOT)
-}
-
-/** Total occurrences of one literal across the composition surface. */
-export function compositionOccurrences(literal: string): number {
-  return compositionSources().reduce((total, { source }) => total + source.split(literal).length - 1, 0)
 }

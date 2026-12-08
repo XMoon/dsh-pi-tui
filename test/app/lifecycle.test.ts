@@ -2191,17 +2191,24 @@ test('the proven terminal restore is what admits the ONE admin stop', async () =
 // ── N1: the teardown publishes its TTY-release half ─────────────────────────
 
 /** The narrow teardown face with only the hooks this mapping test exercises. */
-function teardownSurface(options: { readonly rendererReleaseFails?: boolean } = {}) {
+function teardownSurface(options: { readonly rendererReleaseFails?: boolean; readonly releaseSteps?: string[]; readonly jobEventsFailure?: boolean } = {}) {
   const noop = (): void => {}
   return new Proxy({
     whenRendererReleased: () => options.rendererReleaseFails === true
       ? Promise.reject(new Error('the renderer still owns the tty'))
       : Promise.resolve(),
-    dispose: noop,
+    disposePluginManager: () => { options.releaseSteps?.push('plugins') },
+    disposeJobEvents: () => {
+      options.releaseSteps?.push('job-events')
+      if (options.jobEventsFailure) throw new Error('job events release failed')
+    },
+    disposeJobObservation: () => { options.releaseSteps?.push('job-observation') },
+    disposeTaskBrowser: () => { options.releaseSteps?.push('task-browser') },
+    dispose: () => { options.releaseSteps?.push('surface') },
   }, { get: (target, key) => Reflect.get(target, key) ?? noop }) as never
 }
 
-function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean; readonly batchFailure?: boolean } = {}) {
+function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean; readonly batchFailure?: boolean; readonly releaseSteps?: string[]; readonly jobEventsFailure?: boolean } = {}) {
   let cleaned = false
   return createSurfaceLifecycle({
     diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
@@ -2231,6 +2238,18 @@ function releaseLifecycle(options: { readonly rendererReleaseFails?: boolean; re
     whenRendererAcquired: () => Promise.resolve(),
   })
 }
+
+test('surface resources release in order even when a sibling cleanup fails', async () => {
+  for (const jobEventsFailure of [false, true]) {
+    const releaseSteps: string[] = []
+    const lifecycle = releaseLifecycle({ releaseSteps, jobEventsFailure })
+    const pending = Promise.resolve(lifecycle.disposeSurface())
+    if (jobEventsFailure) await assert.rejects(pending)
+    else await pending
+    assert.deepEqual(releaseSteps, ['plugins', 'job-events', 'job-observation', 'task-browser', 'surface'])
+    assert.equal(lifecycle.surfaceReleased(), 'released')
+  }
+})
 
 test('the lifecycle reports the TTY-release half separately from the batch', async () => {
   {

@@ -440,7 +440,8 @@ test('pi2dsh smoke rechecks late lifecycle diagnostics', (t) => {
 })
 
 test('pi2dsh smoke bounds a hung subprocess', () => {
-  const result = run(process.execPath, ['-e', 'setTimeout(() => {}, 1000)'], { timeout: 25 })
+  // The fixture deliberately stays alive until the subprocess deadline kills it.
+  const result = run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { timeout: 25 })
   assert.equal(result.status, null, 'a timed-out child must not report a successful exit')
   assert.equal(result.error?.code, 'ETIMEDOUT', 'a hung child must be classified as a timeout')
 })

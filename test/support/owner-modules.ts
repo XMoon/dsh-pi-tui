@@ -10,14 +10,14 @@ import ts from 'typescript'
  * The production support modules are TypeScript, so they cannot import the
  * unchecked `.mjs` gate script without an implicit-`any` error. The two copies
  * are kept in lockstep by a drift guard in
- * `test/architecture/application-architecture-gate.test.mjs` (it can import both).
+ * `test/architecture/application-architecture-gate.vitest.mjs` (it can import both).
  */
 export const PRODUCTION_SOURCE_EXTENSIONS: readonly string[] = ['.ts', '.tsx', '.mts', '.cts']
 
 /**
  * Mirror of the gate's `scriptKindOf`: `.tsx` must be parsed as TSX, or a legal
  * JSX tree hides the declarations an AST scan is looking for. Also drift-
- * guarded by `test/architecture/application-architecture-gate.test.mjs`.
+ * guarded by `test/architecture/application-architecture-gate.vitest.mjs`.
  */
 export function productionScriptKind(rel: string): ts.ScriptKind {
   return rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
@@ -36,7 +36,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
  * `app/direct` keep their own locks. They are deliberately absent here because
  * this is the A5b owner-module inventory, not the whole production tree.
  * Factory declarations in earlier owners are not construction sites;
- * `composition-inventory.test.ts` checks actual constructors and calls across
+ * `composition-inventory.vitest.ts` checks actual constructors and calls across
  * the whole production tree through {@link productionSources}.
  *
  * A5b locks care about two different facts and must not conflate them:
@@ -181,8 +181,7 @@ export function ownerFile(rel: string): string {
  * This mirrors the unwrap in `scripts/application-architecture-gate.mjs`
  * (`findDirectAdapterConstructions`). It lives here, next to the production
  * walkers it guards, because BOTH A5b AST guards
- * (`test/architecture/composition-inventory.test.ts` and
- * `test/architecture/bootstrap-closure.test.ts`) share it: keeping one definition means
+ * (the composition and surface construction guards) share it: keeping one definition means
  * a wrapper the architecture gate unwraps can never silently bypass an A5b
  * scan.
  *
@@ -190,16 +189,12 @@ export function ownerFile(rel: string): string {
  * `satisfies` / `<T>` wrapper, so a caller can recognize a type that travels on
  * the wrapper rather than on the variable declaration.
  */
-export function unwrapExpression(
-  expr: ts.Expression,
-  onWrapperType?: (type: ts.TypeNode) => void,
-): ts.Expression {
+function unwrapExpression(expr: ts.Expression): ts.Expression {
   let current = expr
   while (true) {
     if (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current)) {
       current = current.expression
     } else if (ts.isAsExpression(current) || ts.isTypeAssertionExpression(current) || ts.isSatisfiesExpression(current)) {
-      onWrapperType?.(current.type)
       current = current.expression
     } else {
       return current
@@ -336,9 +331,4 @@ export function aliasAwareConstructionSites(
     visit(file)
   }
   return sites.sort()
-}
-
-/** The whole production `src/` tree joined with file banners, for count/scan locks. */
-export function productionSource(): string {
-  return productionSources().map(({ rel, source }) => `// >>> ${rel}\n${source}`).join('\n')
 }

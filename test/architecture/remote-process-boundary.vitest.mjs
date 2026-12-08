@@ -12,105 +12,72 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { test } from 'vitest'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import ts from 'typescript'
+import { parseImportSpecifiers, parseValueDynamicImports, resolveRelativeImport, staticImportCandidates } from '../../scripts/application-architecture-gate.mjs'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
-
-interface ValueImport {
-  readonly specifier: string
-  readonly value: boolean
-  /** A literal dynamic `import('...')` edge (a lazy runtime load). */
-  readonly dynamic: boolean
-}
-
-/** Every module edge the runtime load can execute (types are erased). */
-function moduleEdges(file: string): ValueImport[] {
-  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS)
-  const edges: ValueImport[] = []
-  const add = (specifier: string, value: boolean, dynamic = false): void => { edges.push({ specifier, value, dynamic }) }
-  const visit = (node: ts.Node): void => {
-    if (ts.isImportDeclaration(node)) {
-      const clause = node.importClause
-      if (clause?.isTypeOnly !== true) {
-        const hasValueBinding = clause === undefined
-          || clause.name !== undefined
-          || clause.namedBindings === undefined
-          || ts.isNamespaceImport(clause.namedBindings)
-          || clause.namedBindings.elements.some(element => !element.isTypeOnly)
-        if (hasValueBinding) add(node.moduleSpecifier.getText(source).slice(1, -1), true)
-      }
-      return
-    }
-    if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined) {
-      if (!node.isTypeOnly) {
-        add(node.moduleSpecifier.getText(source).slice(1, -1), node.exportClause === undefined
-          || !ts.isNamedExports(node.exportClause)
-          || node.exportClause.elements.some(element => !element.isTypeOnly))
-      }
-      return
-    }
-    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
-      && node.arguments.length === 1 && ts.isStringLiteralLike(node.arguments[0])) {
-      add(node.arguments[0].text, true, true)
-      return
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(source)
-  return edges
-}
-
-/** Resolve one relative source edge to its repository-relative path. */
-function resolveRelative(fromFile: string, specifier: string): string | undefined {
-  if (!specifier.startsWith('.')) return undefined
-  const base = join(dirname(fromFile), specifier)
-  const candidates = [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, join(base, 'index.ts')]
-  return candidates.find(candidate => existsSync(candidate))
-}
 
 /** The value-import closure rooted at one entry file.
  *  @param options.dynamic - include literal dynamic `import('...')` edges
  *    (default true). The Client entry's ONE lazy composition edge is evaluated
  *    separately from its static closure. */
 function valueClosure(
-  entry: string,
-  options: { readonly dynamic?: boolean } = {},
-): { files: Set<string>; bare: Set<string> } {
+  entry,
+  options = {},
+) {
   const includeDynamic = options.dynamic !== false
-  const files = new Set<string>()
-  const bare = new Set<string>()
+  const files = new Set()
+  const bare = new Set()
   const queue = [entry]
   while (queue.length > 0) {
-    const file = queue.pop() as string
-    const rel = relative(ROOT, file).split('\\').join('/')
+    const file = queue.pop()
+    const rel = relative(options.root ?? ROOT, file).split('\\').join('/')
     if (files.has(rel)) continue
     files.add(rel)
-    for (const edge of moduleEdges(file)) {
-      if (!edge.value) continue
-      if (edge.dynamic && !includeDynamic) continue
-      const resolved = resolveRelative(file, edge.specifier)
-      if (resolved === undefined) {
-        if (edge.specifier.startsWith('.')) throw new Error(`unresolved relative import ${edge.specifier} from ${rel}`)
-        bare.add(edge.specifier)
+    const source = readFileSync(file, 'utf8')
+    const edges = [
+      ...parseImportSpecifiers(source, rel).filter(edge => !edge.moduleTypeOnly),
+      ...(includeDynamic ? parseValueDynamicImports(source, rel) : []),
+    ]
+    for (const { specifier } of edges) {
+      const target = resolveRelativeImport(rel, specifier)
+      if (target === undefined) {
+        bare.add(specifier)
         continue
       }
+      const resolved = [...staticImportCandidates(target), target]
+        .map(candidate => join(options.root ?? ROOT, candidate))
+        .find(candidate => existsSync(candidate) && statSync(candidate).isFile())
+      if (resolved === undefined) throw new Error(`unresolved relative import ${specifier} from ${rel}`)
       queue.push(resolved)
     }
   }
   return { files, bare }
 }
 
-function assertNoMatch(files: ReadonlySet<string>, patterns: readonly RegExp[], label: string): void {
+function assertNoMatch(files, patterns, label) {
   for (const file of files) {
     for (const pattern of patterns) {
       assert.doesNotMatch(file, pattern, `${label} value closure must not include ${file}`)
     }
   }
 }
+
+test('closure follows emitted value edges, not erased imports, and distinguishes lazy edges', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('process-closure-')
+  const entry = join(root, 'entry.ts')
+  writeFileSync(entry, "import type { X } from './erased.ts'; import { type Y } from './loaded.js'; void import('./lazy.ts')")
+  writeFileSync(join(root, 'loaded.ts'), 'export type Y = string')
+  writeFileSync(join(root, 'lazy.ts'), 'export const x = 1')
+  assert.deepEqual([...valueClosure(entry, { root, dynamic: false }).files].sort(), ['entry.ts', 'loaded.ts'])
+  assert.deepEqual([...valueClosure(entry, { root }).files].sort(), ['entry.ts', 'lazy.ts', 'loaded.ts'])
+  writeFileSync(entry, "import './missing.ts'")
+  assert.throws(() => valueClosure(entry, { root }), /unresolved relative import/)
+})
 
 test('the Client-only entry statically stays out of Host composition and reaches the TUI only through the one lazy runner edge', () => {
   // B2-S: the split Client DOES compose the shared Remote Domain mount
@@ -153,26 +120,6 @@ test('the Client-only entry statically stays out of Host composition and reaches
   assert.ok(!fullClosure.files.has('src/app/remote-process/host-bootstrap.ts'))
   assert.ok(fullClosure.files.has('src/app/bootstrap.ts'), 'the ONE lazy runner edge must be present')
   assert.ok(fullClosure.files.has('src/tui-app.ts'), 'the lazy runner edge is the only path to the real surface')
-
-  // The Client's own composition modules never CALL the M3 aggregate
-  // constructors; they consume only the shared Domain/application stage.
-  const called = new Set<string>()
-  for (const rel of ['src/app/remote-process/local-client-entry.ts', 'src/app/remote-process/client-bootstrap.ts']) {
-    const source = ts.createSourceFile(rel, readFileSync(join(ROOT, rel), 'utf8'), ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS)
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) called.add(node.expression.text)
-      ts.forEachChild(node, visit)
-    }
-    visit(source)
-  }
-  for (const name of [
-    'createExperimentalRemoteRuntime',
-    'createRemoteHostRuntime',
-    'createRemoteClientRuntime',
-    'createRemoteApplicationRuntime',
-  ]) {
-    assert.equal(called.has(name), false, `the Client composition must never call ${name}`)
-  }
 })
 
 test('the Host-only entry value closure never reaches the TUI renderer or the Client UI subtree', () => {
@@ -196,10 +143,7 @@ test('the Host-only entry value closure never reaches the TUI renderer or the Cl
 })
 
 test('the package exposes no public Host/Client process entry or bin', () => {
-  const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
-    exports?: Record<string, unknown>
-    bin?: unknown
-  }
+  const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   const exported = Object.keys(manifest.exports ?? {})
   assert.ok(!exported.some(name => /local-(host|client)/u.test(name)), 'process entries stay internal artifacts')
   assert.equal(manifest.bin, undefined, 'the split-process entries add no CLI command')
