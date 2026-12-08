@@ -28,7 +28,7 @@ import {
 import {
   MCP_PLUGIN,
   backToMcpList,
-  expectNoServer,
+  expectNoServers,
   focusFormRow,
   leaveMcpPage,
   openConfigurationForm,
@@ -467,9 +467,7 @@ test('the settings page persists inherited and user MCP servers and refuses a st
       .not.toContain(USER_STDIO)
     expect(userMcpServerNames(profileDir), 'a deleted user server remains in the USER patch')
       .not.toContain(USER_HTTP)
-    for (const name of [USER_STDIO, USER_HTTP]) {
-      await expectNoServer(clientA, name, INHERITED, `the deleted ${name}`)
-    }
+    await expectNoServers(clientA, [USER_STDIO, USER_HTTP], INHERITED, 'the deleted user servers')
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
       .not.toContain(USER_STDIO)
     expect(readFileSync(settingsDocumentPath(profileDir), 'utf8'), 'the delete did not converge the USER patch')
