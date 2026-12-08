@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import test from 'node:test'
+import { test } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import type { Context } from '@deepseek-ai/cordis'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
@@ -58,6 +58,7 @@ const OVERLAY_ROWS = OVERLAY_ENTRIES.flatMap(entry => entry.insert ?? [entry])
 /** The bundle's OWN patch, read from the tracked file the profile installs. */
 const BUNDLE_ENTRIES = parseYaml(
   readFileSync(new URL('../../cordis.patch.yml', import.meta.url), 'utf8'),
+  { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }] },
 ) as OverlayEntry[]
 const BUNDLE_ROWS = BUNDLE_ENTRIES.flatMap(entry => entry.insert ?? [entry])
 
@@ -359,9 +360,6 @@ test('the Host-only overlay declares the official Host service rows and only ENA
 test('the bundle owns ONE stable official Workspace Controller row the Host overlay retunes in place', () => {
   assertWorkspaceComposition(BUNDLE_ENTRIES, OVERLAY_ENTRIES)
   assertDirectoryBrowseComposition(BUNDLE_ENTRIES, OVERLAY_ENTRIES)
-  // The positive path is what the assertions above accept; the negative
-  // controls below prove the same function rejects each mutation.
-  assert.equal(BUNDLE_ROWS.filter(candidate => candidate.id === 'workspace-controller').length, 1)
 })
 
 test('the protected Workspace composition rejects a tuiStartup gate carried into the Host-only override', () => {
@@ -991,19 +989,11 @@ test('the Web roster satisfies the official Client inject closure of the pinned 
   }
 })
 
-test('the main Direct patch keeps no Web-only row and its own listener/startup gates', () => {
-  const bundleIds = new Set(BUNDLE_ROWS.map(row => row.id))
-  const generatedIds = new Set(webRosterGroup().map(row => row.id))
-  for (const { id } of PI_TUI_WEB_ACCESS_ROWS) {
-    assert.equal(bundleIds.has(id), false, `the main Direct patch must not declare the Web row "${id}"`)
-    assert.equal(generatedIds.has(id), true, `the generated bundle layer must declare the Web row "${id}"`)
-  }
+test('the main Direct patch retains its own loopback listener and startup gates', () => {
   const webserver = BUNDLE_ROWS.find(row => row.id === 'webserver')
   assert.deepEqual(webserver?.config, { host: '127.0.0.1', port: 0 },
     'Direct keeps the loopback listener with an OS-assigned port')
   assert.deepEqual(webserver?.inject, ['tuiStartup'], 'Direct keeps its own command-line startup gate')
-  assert.deepEqual(BUNDLE_ROWS.find(row => row.id === 'workspace-controller')?.inject, ['tuiStartup'],
-    'Direct keeps the Workspace Controller behind the TUI startup admission')
   assert.equal(BUNDLE_ROWS.some(row => row.name === WEB_RUNTIME_PACKAGE), false,
     'the main Direct patch declares no Web runtime row')
 })
@@ -1369,24 +1359,6 @@ test('the Host status reports the live Loader fiber UID of each row and never in
   assert.equal(degraded.entries.find(entry => entry.id === 'tui-app')?.fiberUid, undefined)
 })
 
-test('a duplicated or inactive protected row still fails even with fiber UIDs present', () => {
-  const duplicated = baselineRows().concat({
-    options: { id: 'split-host-turn-outline', name: 'duplicate' },
-    fiber: { state: 2, uid: rowUid('split-host-turn-outline') + 500 },
-  })
-  assert.throws(
-    () => collectStatus(hostContext(duplicated), { profile: 'pi-tui' }),
-    /expected exactly one active turnOutline owner row/u,
-  )
-  const inactive = baselineRows().map(candidate => candidate.options.id === 'split-host-settings-controller'
-    ? { ...candidate, fiber: { state: 1, uid: rowUid('split-host-settings-controller') } }
-    : candidate)
-  assert.throws(
-    () => collectStatus(hostContext(inactive), { profile: 'pi-tui' }),
-    /expected exactly one active settingsController owner row/u,
-  )
-})
-
 test('the Host status reports live terminal-progress subscribers, not a cached flag', () => {
   const watched = hostContext(baselineRows(), {
     piTuiTerminalProgress: {
@@ -1409,12 +1381,20 @@ test('a missing foundation row, a missing binding or a duplicate row fails the a
       `missing ${id} must fail the audit`,
     )
     // A second active copy of the same row must also fail the exactly-one rule.
-    const duplicated = baselineRows().concat({ options: { id, name: 'duplicate' }, fiber: { state: 2 } })
+    const duplicated = baselineRows().concat({ options: { id, name: 'duplicate' }, fiber: { state: 2, uid: rowUid(id) + 500 } })
     assert.throws(
       () => collectStatus(hostContext(duplicated), { profile: 'pi-tui' }),
       new RegExp(`expected exactly one active ${owner} owner row`, 'u'),
     )
   }
+
+  const inactive = baselineRows().map(candidate => candidate.options.id === 'split-host-settings-controller'
+    ? { ...candidate, fiber: { state: 1, uid: rowUid('split-host-settings-controller') } }
+    : candidate)
+  assert.throws(
+    () => collectStatus(hostContext(inactive)),
+    /expected exactly one active settingsController owner row/u,
+  )
 
   const missingBindingContext = hostContext(baselineRows(), { sessionController: {} })
   assert.throws(

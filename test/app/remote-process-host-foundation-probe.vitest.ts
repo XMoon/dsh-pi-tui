@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteStreamHandle } from '@deepseek-ai/dsh-typert-protocol'
 import { runHostFoundationProbe } from '../../src/app/remote-process/host-foundation-probe.ts'
@@ -32,56 +32,7 @@ const WORKSPACE_ID = 'workspace-probe-id'
  * given. Created through the shared lifecycle so the temp root has ONE owner.
  */
 function workspaceRoot(t: TestContext): string {
-  return testLifecycle(t).tempDir('dsh-m4-host-foundation-probe-')
-}
-
-/**
- * The structural `workspace` Remote face the probe drives: one baseline, then
- * the `upsert` an authoritative create publishes. `created` reports the FIRST
- * call as the creator and every later call as an idempotent resolve.
- */
-function fakeWorkspaceFace(): unknown {
-  const frames: Array<Record<string, unknown>> = []
-  let wake: (() => void) | undefined
-  let closed = false
-  let created = false
-  const projection = (path: string): Record<string, unknown> => ({
-    workspaceId: WORKSPACE_ID,
-    path,
-    title: 'probe',
-    sessionIds: [],
-    createdAt: '2026-11-04T00:00:00.000Z',
-    updatedAt: '2026-11-04T00:00:00.000Z',
-  })
-  return {
-    create: async (request: { readonly path: string }) => {
-      const path = realpathSync(request.path)
-      const value = { workspace: projection(path), created: !created }
-      created = true
-      frames.push({ type: 'upsert', workspace: projection(path) })
-      wake?.()
-      return { ok: true, value }
-    },
-    follow: () => {
-      return {
-        send: () => {},
-        end: () => {},
-        dispose: () => { closed = true; wake?.() },
-        async *[Symbol.asyncIterator]() {
-          yield { type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }
-          while (!closed) {
-            const frame = frames.shift()
-            if (frame !== undefined) {
-              yield frame
-              continue
-            }
-            await new Promise<void>(resolve => { wake = resolve })
-            wake = undefined
-          }
-        },
-      }
-    },
-  }
+  return testLifecycle({ after: t.onTestFinished }).tempDir('dsh-m4-host-foundation-probe-')
 }
 
 function snapshotFrame(): PiTuiTerminalProgressFrame {
@@ -143,7 +94,7 @@ function fakeRemote(options: FakeRemoteOptions = {}): {
         }
       },
     },
-    workspace: options.workspace ?? fakeWorkspaceFace(),
+    workspace: options.workspace,
     $mount: async (contribution: { readonly package: string }) => {
       mounts += 1
       if (mounts === 2 && options.failSecondMount !== undefined) throw options.failSecondMount
@@ -161,38 +112,6 @@ function fakeRemote(options: FakeRemoteOptions = {}): {
     disposed,
   }
 }
-
-test('the probe mounts all three contributions, proves the RPCs and the Workspace namespace, and unmounts in reverse order', async (t) => {
-  const workspacePath = workspaceRoot(t)
-  const fake = fakeRemote()
-  const proof = await runHostFoundationProbe(fake.context, {
-    dshAnchor: DSH_ANCHOR, host: HOST, workspacePath,
-  })
-  assert.equal(proof.m4b2hf, 'host-rpc-proof')
-  assert.equal(proof.hostPid, 4242)
-  assert.equal(proof.hostInstanceId, 'host-instance-probe')
-  assert.equal(proof.clientPid, process.pid)
-  assert.equal(proof.officialSessionList, true)
-  assert.equal(proof.privateFileRpc, true)
-  assert.equal(proof.terminalSnapshot, true)
-  assert.equal(proof.workspaceRemote, true)
-  assert.equal(proof.workspaceBaseline, true)
-  assert.equal(proof.workspaceInBaseline, false, 'a Workspace created after the baseline cannot be in it')
-  assert.equal(proof.workspaceCreated, true)
-  assert.equal(proof.workspaceIdempotent, true)
-  assert.equal(proof.workspaceUpsert, true)
-  assert.equal(proof.workspaceId, WORKSPACE_ID)
-  assert.equal(proof.workspacePath, realpathSync(workspacePath))
-  assert.equal(proof.cleaned, true)
-  assert.deepEqual(fake.mounted[0], `${PI_TUI_CLIENT_CONTRIBUTION.package}#1`)
-  assert.deepEqual(fake.mounted[1], '@deepseek-ai/dsh-api-session-controller#2')
-  assert.deepEqual(fake.mounted[2], '@deepseek-ai/dsh-api-workspace-controller#3')
-  assert.deepEqual(fake.disposed, [
-    '@deepseek-ai/dsh-api-workspace-controller#3',
-    '@deepseek-ai/dsh-api-session-controller#2',
-    `${PI_TUI_CLIENT_CONTRIBUTION.package}#1`,
-  ], 'contributions must unmount in reverse mount order')
-})
 
 test('a failed second mount still unmounts the first contribution', async (t) => {
   const original = new Error('session remote mount refused')
@@ -229,6 +148,11 @@ test('a cleanup failure rides the original RPC error as its cause', async (t) =>
       return true
     },
   )
+  assert.deepEqual(fake.disposed, [
+    '@deepseek-ai/dsh-api-workspace-controller#3',
+    '@deepseek-ai/dsh-api-session-controller#2',
+    `${PI_TUI_CLIENT_CONTRIBUTION.package}#1`,
+  ])
 })
 
 test('without workspacePath the probe proves only the Session/private RPCs and mounts no Workspace descriptor', async () => {

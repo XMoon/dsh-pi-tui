@@ -11,7 +11,7 @@
  * the Host-only overlay YAML, and `web-access.ts` verifies the LIVE Loader
  * against it. The hand-written expectations stay their own oracles and must
  * not be derived from this module: `WEB_ROWS` in
- * `test/app/remote-process-host-foundation.test.ts` (that test imports this
+ * `test/app/remote-process-host-foundation.vitest.ts` (that test imports this
  * production table only to compare the toggle roster with the real overlay)
  * and the packed Web composition scene's own row expectations in
  * `test/integration/split-process/browser/web-composition.vitest.ts`.
