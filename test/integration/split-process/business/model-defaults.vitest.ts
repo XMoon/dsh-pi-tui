@@ -155,28 +155,24 @@ async function saveDefaultModel(client: SplitProcessClient, modelId: string, lab
 
 async function assertHostDefaultRoute(client: SplitProcessClient, expectedModel: string, otherModel: string, label: string): Promise<string> {
   await openModelPanel(client, `${label} open`)
-  await filterModel(client, expectedModel, `${label} filter ${expectedModel}`)
   const expectedFrame = await waitForFrame(
     client,
     frame => {
       const row = routeRow(frame, expectedModel)
-      return row !== undefined && row.includes('[default]')
+      const other = routeRow(frame, otherModel)
+      return row !== undefined && row.includes('[default]') && other !== undefined
     },
-    `${label} exact [default] bound to ${expectedModel}`,
+    `${label} exact [default] bound to ${expectedModel} with both routes visible`,
     60_000,
   )
   const expectedRow = routeRow(expectedFrame, expectedModel)
   expect(expectedRow).toBeDefined()
   expect(expectedRow).toContain('[default]')
   expect(expectedRow).not.toContain('[current]')
-  await closeModelPanel(client, `${label} close expected`)
-
-  await openModelPanel(client, `${label} verify other`)
-  const otherFrame = await filterModel(client, otherModel, `${label} filter ${otherModel}`)
-  const otherRow = routeRow(otherFrame, otherModel)
+  const otherRow = routeRow(expectedFrame, otherModel)
   expect(otherRow).toBeDefined()
   expect(otherRow).not.toContain('[default]')
-  await closeModelPanel(client, `${label} close other`)
+  await closeModelPanel(client, `${label} close directory`)
   return expectedFrame
 }
 
