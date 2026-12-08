@@ -153,29 +153,28 @@ test('the composition zone is enumerated RECURSIVELY (nested helpers included)',
 })
 
 test('a shared parsed snapshot does not share the alias interpretation between symbols', () => {
-  // The whole-tree duplicate detector parses the production tree ONCE and
-  // evaluates independent symbol queries against it. Sharing the parse must
-  // NOT share the alias RESOLUTION: each symbol must resolve exactly the alias
-  // set it would have resolved on its own.
-  //
-  // The fixture gives the two symbols DIFFERENT alias spellings, each used at
-  // exactly one call site. If the alias set were shared across the queries,
-  // the second query would inherit the first query's alias and would report
-  // the first symbol's call site as one of its own.
+  // The snapshot shares declaration and call-site facts, not the alias
+  // interpretation. Follow a reverse-ordered alias chain from an import,
+  // retain both construction sites, and keep the other symbol independent.
   const sources = [
-    { rel: 'src/alpha.ts', source: 'export const alpha = 1\nconst AlphaAlias = alpha\nexport function useAlpha() { AlphaAlias() }\n' },
+    { rel: 'src/alpha.ts', source: [
+      'const Forward = AlphaAlias',
+      'const AlphaAlias = (ImportedAlpha as typeof ImportedAlpha)',
+      "import { alpha as ImportedAlpha } from './origin.ts'",
+      'export function useAlpha() { (Forward)(); new AlphaAlias() }',
+    ].join('\n') },
     { rel: 'src/beta.ts', source: 'export const beta = 1\nconst BetaAlias = beta\nexport function useBeta() { BetaAlias() }\n' },
   ]
   const snapshot = parseSources(sources)
-  assert.deepEqual(aliasAwareConstructionSites('alpha', snapshot), ['src/alpha.ts'],
-    'alpha must resolve only its own alias, not another symbol\'s')
+  assert.deepEqual(aliasAwareConstructionSites('alpha', snapshot), ['src/alpha.ts', 'src/alpha.ts'],
+    'alpha must resolve its transitive aliases and count both sites, not another symbol\'s')
   assert.deepEqual(aliasAwareConstructionSites('beta', snapshot), ['src/beta.ts'],
     'beta must resolve only its own alias, not another symbol\'s')
   // The order of the queries must not matter: a shared snapshot resolves each
   // symbol independently, so querying in either order gives the same answers.
   const reversed = parseSources(sources)
   assert.deepEqual(aliasAwareConstructionSites('beta', reversed), ['src/beta.ts'])
-  assert.deepEqual(aliasAwareConstructionSites('alpha', reversed), ['src/alpha.ts'])
+  assert.deepEqual(aliasAwareConstructionSites('alpha', reversed), ['src/alpha.ts', 'src/alpha.ts'])
   // A shared snapshot must give the SAME answer as a fresh per-symbol
   // snapshot — sharing the parse may not change any result.
   for (const name of ['alpha', 'beta']) {

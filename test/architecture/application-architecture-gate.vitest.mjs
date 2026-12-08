@@ -826,11 +826,9 @@ test('src/** can never reach the test-only M3 carrier, by import or by symbol (M
     ].join('\n')),
   ]), [])
 
-  // The REAL production tree is clean, and the retired symbols exist only in
-  // the test carrier.
+  // The required gate:architecture invocation already runs this detector
+  // against the real production tree. Keep the independent retired-path check.
   const tree = collectSourceEntries()
-  assert.deepEqual(findRetiredM3CompositionViolations(tree), [],
-    'the production tree must not import test/** nor name the retired composition')
   assert.equal(tree.some(e => e.rel === 'app/remote/host-runtime.ts'), false,
     'src/app/remote/host-runtime.ts must be test-only now')
 })
@@ -1846,12 +1844,17 @@ test('the startup island must not reach a repository implementation module', () 
     entry('startup.ts', "import './app/surface/runtime.ts'\n"),
     entry('app/surface/runtime.ts', ''),
   ]).length, 1)
-  // A transitive edge fails too, and the reported module is the offending hop.
-  assert.equal(findStartupIslandViolations([
+  // Follow transitive edges once, including package loads in reached modules.
+  const transitive = findStartupIslandViolations([
     entry('startup.ts', "import './tui/x.ts'\n"),
-    entry('tui/x.ts', "import '../runtime/backend-loader.ts'\n"),
-    entry('runtime/backend-loader.ts', ''),
-  ]).length, 2)
+    entry('tui/x.ts', "import '../runtime/adapter.ts'\n"),
+    entry('runtime/adapter.ts', "import '../tui/x.ts'\nconst load = () => import('@xmoon76/pi-tui')\n"),
+  ])
+  assert.equal(transitive.length, 3)
+  const diagnostics = transitive.join('\n')
+  assert.match(diagnostics, /src\/tui\/x\.ts is statically reachable/)
+  assert.match(diagnostics, /src\/runtime\/adapter\.ts is statically reachable/)
+  assert.match(diagnostics, /src\/runtime\/adapter\.ts:2 loads the optional implementation package @xmoon76\/pi-tui/)
   // The island's legitimate imports build no repository edge: packages, Node
   // built-ins, JSON data and a FULLY ERASED type face stay legal.
   assert.deepEqual(findStartupIslandViolations([

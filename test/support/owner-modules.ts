@@ -230,25 +230,17 @@ export function productionSources(): Array<{ rel: string; source: string }> {
 }
 
 /**
- * A parsed production source set: ONE AST per file, reusable across
- * independent symbol queries.
- *
- * The alias-aware construction scan used to re-parse the whole `src/**` tree
- * for EVERY queried symbol. The parse dominated its cost, and the parse
- * depends only on the FILE — never on the symbol. This snapshot splits the
- * two: parse once, then evaluate independent symbol queries against the same
- * immutable trees.
- *
- * The snapshot is READ-ONLY: the queries below only visit nodes, and
- * {@link unwrapExpression} only reads them. Sharing the trees between
- * queries therefore cannot leak state from one query into another.
+ * The alias declarations and construction sites of a source set. Extract
+ * these symbol-independent facts in one AST walk per file, rather than
+ * visiting every node again for each queried symbol and alias pass.
  */
 export interface ParsedSourceSet {
-  readonly files: ReadonlyArray<{ readonly rel: string; readonly file: ts.SourceFile }>
+  readonly aliases: ReadonlyArray<{ readonly from: string; readonly to: string; readonly imported: boolean }>
+  readonly sites: ReadonlyArray<{ readonly name: string; readonly rel: string }>
 }
 
 /**
- * Parse a source set into an AST snapshot.
+ * Parse a source set into a construction-site snapshot.
  *
  * The parser kind follows the FILE (`.tsx` => TSX): a `.tsx` production
  * module parsed as plain TS is not a valid module, so a legal JSX
@@ -256,12 +248,25 @@ export interface ParsedSourceSet {
  * {@link productionScriptKind}.
  */
 export function parseSources(sources: ReadonlyArray<{ readonly rel: string; readonly source: string }>): ParsedSourceSet {
-  return {
-    files: sources.map(({ rel, source }) => ({
-      rel,
-      file: ts.createSourceFile(rel, source, ts.ScriptTarget.ESNext, true, productionScriptKind(rel)),
-    })),
+  const aliases: Array<ParsedSourceSet['aliases'][number]> = []
+  const sites: Array<ParsedSourceSet['sites'][number]> = []
+  for (const { rel, source } of sources) {
+    const file = ts.createSourceFile(rel, source, ts.ScriptTarget.ESNext, false, productionScriptKind(rel))
+    const visit = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        const inner = unwrapExpression(node.initializer)
+        if (ts.isIdentifier(inner)) aliases.push({ from: inner.text, to: node.name.text, imported: false })
+      } else if (ts.isImportSpecifier(node) && node.propertyName !== undefined) {
+        aliases.push({ from: node.propertyName.text, to: node.name.text, imported: true })
+      } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const callee = unwrapExpression(node.expression)
+        if (ts.isIdentifier(callee)) sites.push({ name: callee.text, rel })
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
   }
+  return { aliases, sites }
 }
 
 /**
@@ -282,53 +287,27 @@ export function parseSources(sources: ReadonlyArray<{ readonly rel: string; read
  * direction only — it performs no type analysis.
  *
  * ALIAS STATE IS PER SYMBOL, NOT PER SNAPSHOT: the alias set below is
- * computed inside this call, from the shared snapshot's trees, and is never
- * stored on the snapshot. Two symbols queried against the SAME snapshot
- * therefore resolve their aliases independently — sharing the parse must not
- * share the alias INTERPRETATION.
+ * computed inside this call, from the shared snapshot's declarations, and
+ * never stored on the snapshot. Import aliases bind the queried name;
+ * variable aliases may transitively follow those bindings.
  */
 export function aliasAwareConstructionSites(
   name: string,
   snapshot: ParsedSourceSet = parseSources(productionSources()),
 ): string[] {
-  const files = snapshot.files
   const aliases = new Set<string>()
   let changed = true
   while (changed) {
     changed = false
-    for (const { file } of files) {
-      const scan = (node: ts.Node): void => {
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-          const inner = unwrapExpression(node.initializer)
-          if (ts.isIdentifier(inner) && (inner.text === name || aliases.has(inner.text)) && !aliases.has(node.name.text)) {
-            aliases.add(node.name.text)
-            changed = true
-          }
-        }
-        if (
-          ts.isImportSpecifier(node)
-          && node.propertyName !== undefined
-          && node.propertyName.text === name
-          && !aliases.has(node.name.text)
-        ) {
-          aliases.add(node.name.text)
-          changed = true
-        }
-        ts.forEachChild(node, scan)
+    for (const { from, to, imported } of snapshot.aliases) {
+      if ((from === name || (!imported && aliases.has(from))) && !aliases.has(to)) {
+        aliases.add(to)
+        changed = true
       }
-      scan(file)
     }
   }
-  const sites: string[] = []
-  for (const { rel, file } of files) {
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-        const callee = unwrapExpression(node.expression)
-        if (ts.isIdentifier(callee) && (callee.text === name || aliases.has(callee.text))) sites.push(rel)
-      }
-      ts.forEachChild(node, visit)
-    }
-    visit(file)
-  }
-  return sites.sort()
+  return snapshot.sites
+    .filter(site => site.name === name || aliases.has(site.name))
+    .map(site => site.rel)
+    .sort()
 }
