@@ -14,7 +14,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { dirname, join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -34,7 +34,7 @@ const BACKPRESSURE_WINDOW_MS = 200
  */
 function shortSocketDir(t: TestContext): string {
   const base = process.platform === 'darwin' ? '/private/tmp' : '/tmp'
-  return testLifecycle(t).tempDir('dsh-pi-tui-a1-', base)
+  return testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pi-tui-a1-', base)
 }
 
 function spawnEntry(t: TestContext, env: NodeJS.ProcessEnv): ChildProcessWithoutNullStreams {
@@ -43,8 +43,11 @@ function spawnEntry(t: TestContext, env: NodeJS.ProcessEnv): ChildProcessWithout
     env: { ...process.env, ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
-  t.after(() => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+  t.onTestFinished(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    const exited = waitExit(child)
+    child.kill('SIGKILL')
+    await exited
   })
   return child
 }
@@ -58,6 +61,7 @@ function collect(child: ChildProcessWithoutNullStreams): { chunks: Buffer[]; std
 }
 
 function waitExit(child: ChildProcessWithoutNullStreams, timeoutMs = 30_000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve({ code: child.exitCode, signal: child.signalCode })
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('the ACP stdio child did not exit within the bound')), timeoutMs)
     child.once('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal }) })
@@ -71,11 +75,11 @@ async function startEchoServer(t: TestContext, dir: string): Promise<{ path: str
     server.once('error', reject)
     server.listen(path, () => { server.off('error', reject); resolve() })
   })
-  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
+  t.onTestFinished(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
   return { path, server }
 }
 
-test('chunked stdin bytes are preserved across the real child and socket', async t => {
+test('chunked stdin bytes are preserved across the real child and socket', { timeout: 35_000 }, async t => {
   const dir = shortSocketDir(t)
   const { path } = await startEchoServer(t, dir)
   const child = spawnEntry(t, { [SOCKET_ENV]: path })
@@ -96,7 +100,7 @@ test('chunked stdin bytes are preserved across the real child and socket', async
   assert.equal(output.stderr(), '', 'a clean relay writes no diagnostic')
 })
 
-test('stdin EOF half-closes the socket and the Host tail drains before exit', async t => {
+test('stdin EOF half-closes the socket and the Host tail drains before exit', { timeout: 35_000 }, async t => {
   const dir = shortSocketDir(t)
   const path = join(dir, 'acp.sock')
   let sawRequest = ''
@@ -111,7 +115,7 @@ test('stdin EOF half-closes the socket and the Host tail drains before exit', as
     server.once('error', reject)
     server.listen(path, () => { server.off('error', reject); resolve() })
   })
-  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
+  t.onTestFinished(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
   const child = spawnEntry(t, { [SOCKET_ENV]: path })
   const output = collect(child)
   child.stdin.end('request-before-eof')
@@ -121,7 +125,7 @@ test('stdin EOF half-closes the socket and the Host tail drains before exit', as
   assert.equal(Buffer.concat(output.chunks).toString('utf8'), 'tail-after-client-eof', 'the Host tail must drain after stdin EOF')
 })
 
-test('a Host-first close exits 4 with a fixed redacted code', async t => {
+test('a Host-first close exits 4 with a fixed redacted code', { timeout: 35_000 }, async t => {
   const dir = shortSocketDir(t)
   const path = join(dir, 'acp.sock')
   const server = createServer(socket => { socket.end() })
@@ -129,7 +133,7 @@ test('a Host-first close exits 4 with a fixed redacted code', async t => {
     server.once('error', reject)
     server.listen(path, () => { server.off('error', reject); resolve() })
   })
-  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
+  t.onTestFinished(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
   const child = spawnEntry(t, { [SOCKET_ENV]: path })
   const output = collect(child)
   const exit = await waitExit(child)
@@ -139,7 +143,7 @@ test('a Host-first close exits 4 with a fixed redacted code', async t => {
   assert.ok(!output.stderr().includes(dir), 'the diagnostic must not carry the private socket path')
 })
 
-test('a closed stdout is reported as ACP_STDIO_STDOUT_EPIPE and exits 4', async t => {
+test('a closed stdout is reported as ACP_STDIO_STDOUT_EPIPE and exits 4', { timeout: 35_000 }, async t => {
   const dir = shortSocketDir(t)
   const path = join(dir, 'acp.sock')
   const server = createServer(socket => { socket.end('host-bytes') })
@@ -147,7 +151,7 @@ test('a closed stdout is reported as ACP_STDIO_STDOUT_EPIPE and exits 4', async 
     server.once('error', reject)
     server.listen(path, () => { server.off('error', reject); resolve() })
   })
-  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
+  t.onTestFinished(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
   const child = spawnEntry(t, { [SOCKET_ENV]: path })
   let stderr = ''
   child.stderr.on('data', chunk => { stderr += String(chunk) })
@@ -157,7 +161,7 @@ test('a closed stdout is reported as ACP_STDIO_STDOUT_EPIPE and exits 4', async 
   assert.match(stderr, /^dsh-pi-tui acp stdio: ACP_STDIO_STDOUT_EPIPE$/mu)
 })
 
-test('a refused socket exits 4 without leaking the private path', async t => {
+test('a refused socket exits 4 without leaking the private path', { timeout: 35_000 }, async t => {
   const dir = shortSocketDir(t)
   const path = join(dir, 'missing.sock')
   const child = spawnEntry(t, { [SOCKET_ENV]: path })
@@ -169,7 +173,7 @@ test('a refused socket exits 4 without leaking the private path', async t => {
   assert.ok(!output.stderr().includes(dir), 'the diagnostic must not carry the private socket path')
 })
 
-test('a missing or relative socket env exits 2 with ACP_STDIO_SOCKET_INVALID', async t => {
+test('a missing or relative socket env exits 2 with ACP_STDIO_SOCKET_INVALID', { timeout: 125_000 }, async t => {
   for (const value of [undefined, '', 'relative/acp.sock', '/tmp/bad\npath']) {
     const env: NodeJS.ProcessEnv = { ...process.env }
     delete env[SOCKET_ENV]
@@ -179,7 +183,12 @@ test('a missing or relative socket env exits 2 with ACP_STDIO_SOCKET_INVALID', a
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') })
+    t.onTestFinished(async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const exited = waitExit(child)
+      child.kill('SIGKILL')
+      await exited
+    })
     let stderr = ''
     child.stderr.on('data', chunk => { stderr += String(chunk) })
     const exit = await waitExit(child)
@@ -188,7 +197,8 @@ test('a missing or relative socket env exits 2 with ACP_STDIO_SOCKET_INVALID', a
   }
 })
 
-test('a long Linux logical path connects through the scope fd short alias', { skip: process.platform !== 'linux' ? 'the fd alias is Linux-only' : false }, async t => {
+test('a long Linux logical path connects through the scope fd short alias', { timeout: 35_000 }, async t => {
+  if (process.platform !== 'linux') t.skip('the fd alias is Linux-only')
   const dir = shortSocketDir(t)
   let longDir = join(dir, 'long')
   while (Buffer.byteLength(join(longDir, 'acp.sock'), 'utf8') + 1 <= 200) {
@@ -201,7 +211,7 @@ test('a long Linux logical path connects through the scope fd short alias', { sk
     server.once('error', reject)
     server.listen(`/proc/self/fd/${String(dirFd)}/acp.sock`, () => { server.off('error', reject); resolve() })
   })
-  t.after(async () => {
+  t.onTestFinished(async () => {
     await new Promise<void>(resolve => { server.close(() => resolve()) })
     closeSync(dirFd)
   })
@@ -213,7 +223,7 @@ test('a long Linux logical path connects through the scope fd short alias', { sk
   assert.equal(Buffer.concat(output.chunks).toString('utf8'), 'long-path-bytes')
 })
 
-test('a paused stdout applies real pipe backpressure and drains every Host byte', async t => {
+test('a paused stdout applies real pipe backpressure and drains every Host byte', { timeout: 65_000 }, async t => {
   const dir = shortSocketDir(t)
   const path = join(dir, 'acp.sock')
   const payload = Buffer.alloc(2 * 1024 * 1024, 0x61)
@@ -225,7 +235,7 @@ test('a paused stdout applies real pipe backpressure and drains every Host byte'
     server.once('error', reject)
     server.listen(path, () => { server.off('error', reject); resolve() })
   })
-  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
+  t.onTestFinished(() => new Promise<void>(resolve => { server.close(() => resolve()) }))
   const child = spawnEntry(t, { [SOCKET_ENV]: path })
   const chunks: Buffer[] = []
   let stderr = ''

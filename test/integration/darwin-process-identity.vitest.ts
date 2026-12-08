@@ -11,7 +11,7 @@
  * records it as `NOT_VERIFIED_X64` (MAC-10 owns the second architecture).
  *
  * On non-Darwin hosts the whole suite is skipped with an explicit reason; the
- * portable classifier tests live in `test/app/local-discovery.test.ts`.
+ * portable classifier tests live in `test/app/local-discovery.vitest.ts`.
  *
  * @module @xmoon76/dsh-pi-tui/darwin-process-identity.test
  */

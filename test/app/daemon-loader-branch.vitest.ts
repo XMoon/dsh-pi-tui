@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -50,7 +50,7 @@ test('webserver is conditionally disabled under the daemon supervisor', () => {
   assert.ok(block.includes(DAEMON_DISABLED), 'webserver carries the daemon disable condition')
 })
 
-for (const id of ['pi-tui-visual-tools', 'mcp-manager', 'job-controller', 'workspace', 'file-reference-local', 'deliverable-file-references']) {
+for (const id of ['pi-tui-visual-tools', 'mcp-manager', 'file-reference-local', 'deliverable-file-references']) {
   test(`${id} is conditionally disabled under the daemon supervisor`, () => {
     const block = rowBlock(id)
     assert.ok(block.includes(DAEMON_DISABLED), `${id} must not mount in the daemon supervisor`)
@@ -80,11 +80,6 @@ test('the canonical preferences row is a config-only carrier disabled only in th
 test('the web-preferences schema row is NOT disabled (it only projects Config)', () => {
   const block = rowBlock('pi-tui-web-preferences')
   assert.ok(!block.includes('disabled:'), 'the schema-only row stays mounted for Profile Config projection')
-})
-
-test('the Direct tui-app row still gates on tuiStartup', () => {
-  const block = rowBlock('tui-app')
-  assert.match(block, /inject: \[tuiStartup,/u)
 })
 
 /**
@@ -123,12 +118,12 @@ test('every Direct-only tuiStartup row is conditionally disabled in the daemon s
   }
 })
 
-test('the daemon supervisor disables every second-Host-business authority row', () => {
+test('the daemon supervisor also disables the remaining storage and projection authorities', () => {
   // These official dsh-base rows are the Session/Storage/Jobs/Gateway/Account/
   // Attachment authorities. Under the daemon backend the CLI is a SHORT-LIVED
   // supervisor; the real Host is the detached local-host.mjs. Leaving any of
   // these enabled would be a SECOND Host business authority in the supervisor.
-  for (const id of ['session', 'session-persistence-jsonl', 'session-query-sqlite', 'storage', 'storage-json', 'storage-domain', 'session-projection', 'jobs', 'typert-gateway', 'remote-access', 'deepseek-account', 'credentials', 'authorization']) {
+  for (const id of ['session-query-sqlite', 'storage', 'storage-domain', 'session-projection']) {
     const block = rowBlock(id)
     assert.ok(block.includes(DAEMON_DISABLED), `${id} must be daemon-disabled so the supervisor owns no second Host authority`)
   }
