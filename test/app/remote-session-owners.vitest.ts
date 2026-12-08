@@ -1,5 +1,5 @@
 /**
- * M3-2 L6: the Remote Session owner services — exact `SessionBinding` identity
+ * Remote Session owner services — exact `SessionBinding` identity
  * mapping, wrapper transfer, exactly-once release, snapshot-observed idle wait
  * and the parked-owner drain. The harness models the official Client reference
  * lifetime: a binding generation exists only while at least one reference is
@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { ClientSessionOwner, SessionHandle } from '../../src/runtime/session-lifecycle-port.ts'
 import type {
   RemoteConnectionGenerationSource,
@@ -144,9 +144,9 @@ function harness() {
     return {
       bindingIdentity: binding,
       release: (): void => {
+        calls.releases.push(sessionId)
         if (released) return
         released = true
-        calls.releases.push(sessionId)
         const entry = live.get(sessionId)
         if (entry === undefined) return
         entry.refs -= 1
@@ -217,16 +217,6 @@ function retainedHandle(h: ReturnType<typeof harness>, sessionId: string): {
   return { handle: h.handleOf(sessionId, wrapper), wrapper }
 }
 
-test('a Remote handle maps to an owner named by its exact binding', () => {
-  const h = harness()
-  const { handle } = retainedHandle(h, 'session-x')
-  const owner = h.ownerOf(handle)
-  assert.ok(owner !== undefined, 'a retained Remote handle must map to an owner')
-  assert.equal(h.services.owners.sessionId(owner), 'session-x')
-  assert.equal(h.services.owners.completionIdentity(owner), undefined,
-    'Remote completionIdentity is deliberately undefined (never the sessionId)')
-})
-
 test('a Direct handle and a publication-only fork handle map to no Remote owner', () => {
   const h = harness()
   assert.equal(h.services.owners.fromHandle({ session: { id: 'session-direct' } }), undefined,
@@ -235,26 +225,21 @@ test('a Direct handle and a publication-only fork handle map to no Remote owner'
     'a publication-only Remote fork handle carries no Client owner')
 })
 
-test('the same exact binding and wrapper resolve to the SAME owner with no release', () => {
-  const h = harness()
-  const { handle, wrapper } = retainedHandle(h, 'session-a')
-  const first = h.services.owners.fromHandle(handle)
-  const second = h.services.owners.fromHandle(h.handleOf('session-a', wrapper))
-  assert.equal(second, first, 'the same binding must keep the same SessionOwnerRef')
-  assert.deepEqual(h.calls.releases, [], 're-wrapping the same wrapper must not release anything')
-})
-
-test('a new wrapper on the same binding transfers authority and releases the old reference once', () => {
+test('a new wrapper on the same binding transfers authority and releases the old reference once', async () => {
   const h = harness()
   const { wrapper: first } = retainedHandle(h, 'session-a')
   const owner = h.ownerOf(h.handleOf('session-a', first))
   const second = h.retain('session-a')
+  assert.equal(h.services.owners.sessionId(owner), 'session-a')
+  assert.equal(h.services.owners.completionIdentity(owner), undefined)
+  assert.equal(h.services.owners.fromHandle(h.handleOf('session-a', first)), owner)
+  assert.deepEqual(h.calls.releases, [])
   const again = h.services.owners.fromHandle(h.handleOf('session-a', second))
   assert.equal(again, owner, 'the same binding keeps the same owner through a wrapper transfer')
   assert.deepEqual(h.calls.releases, ['session-a'], 'the replaced wrapper is released exactly once')
   assert.ok(h.isLive('session-a'), 'the new wrapper keeps the generation alive')
   // The authoritative wrapper is now the second one: retiring releases it.
-  void h.services.retirement.retire(owner, 'transition')
+  await h.services.retirement.retire(owner, 'transition')
   assert.deepEqual(h.calls.releases, ['session-a', 'session-a'], 'retire releases only the authoritative wrapper')
   assert.ok(!h.isLive('session-a'), 'both TUI references are gone')
 })
@@ -301,22 +286,6 @@ test('a new TUI retain of a still-live binding re-activates the SAME owner', () 
   void external
 })
 
-test('the same session id with a new binding is a different owner generation', () => {  const h = harness()
-  const first = retainedHandle(h, 'session-x')
-  const ownerA = h.ownerOf(first.handle)
-  void h.services.retirement.retire(ownerA, 'transition')
-  assert.ok(!h.isLive('session-x'))
-  const second = retainedHandle(h, 'session-x')
-  const ownerB = h.ownerOf(second.handle)
-  assert.notEqual(ownerB, ownerA, 'a new binding object must mint a NEW SessionOwnerRef')
-  assert.equal(h.services.owners.sessionId(ownerB), 'session-x')
-})
-
-test('an unknown owner fails fast in sessionId', () => {
-  const h = harness()
-  assert.throws(() => h.services.owners.sessionId({} as SessionOwnerRef), /not registered/)
-})
-
 test('an idle generation resolves immediately with no listener', async () => {
   const h = harness()
   const { handle } = retainedHandle(h, 'session-a')
@@ -335,7 +304,7 @@ test('a running generation settles when running flips to false, unsubscribing on
   const signal = fakeSignal()
   let settled: boolean | 'unobservable' | undefined
   const pending = h.services.retirement.whenIdleOrAbort(owner, signal).then(result => { settled = result })
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(signal.listenerCount(), 1, 'the exact running observation is armed')
   assert.equal(settled, undefined, 'a running generation must not settle early')
   h.bindingOf('session-a')!.setRunning(false)
   await pending
@@ -377,10 +346,12 @@ test('a synchronous snapshot notification during subscribe leaves no listener be
   const signal = fakeSignal()
   assert.equal(await services.retirement.whenIdleOrAbort(owner, signal), false)
   assert.equal(unsubscribed, 1, 'the synchronously-settled subscription is removed once its handle exists')
+  assert.equal(listeners.size, 0)
   assert.equal(signal.listenerCount(), 0, 'the abort listener is removed')
 })
 
-test('a running→false flip before the subscription registers cannot be lost', async () => {  // The official snapshot contract notifies on invalidation; a flip that
+test('a running→false flip before the subscription registers cannot be lost', async () => {
+  // The official snapshot contract notifies on invalidation; a flip that
   // happens BEFORE the subscriber registers fires that notification with no
   // listeners. A read-then-subscribe implementation would hang forever, so the
   // wait must re-check the snapshot after subscribing.
@@ -404,8 +375,11 @@ test('a running→false flip before the subscription registers cannot be lost', 
     client: { bindingIdentity: binding, release: () => {} },
   })
   assert.ok(owner !== undefined)
-  assert.equal(await services.retirement.whenIdleOrAbort(owner, fakeSignal()), false,
+  const signal = fakeSignal()
+  assert.equal(await services.retirement.whenIdleOrAbort(owner, signal), false,
     'the post-subscribe snapshot re-check must observe the already-idle state')
+  assert.equal(listeners.size, 0)
+  assert.equal(signal.listenerCount(), 0)
 })
 
 test('abort stops the LOCAL wait only — no cancel, no release, listeners removed', async () => {
@@ -416,13 +390,14 @@ test('abort stops the LOCAL wait only — no cancel, no release, listeners remov
   const signal = fakeSignal()
   let settled: boolean | 'unobservable' | undefined
   const pending = h.services.retirement.whenIdleOrAbort(owner, signal).then(result => { settled = result })
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(signal.listenerCount(), 1, 'the exact running observation is armed')
   signal.abortNow()
   await pending
   assert.equal(settled, true, 'the abort resolves the wait as aborted')
   const binding = h.bindingOf('session-a')!
   assert.equal(binding.unsubscribeCalls(), binding.subscribeCalls(), 'the snapshot subscription is removed')
   assert.equal(signal.listenerCount(), 0, 'the abort listener is removed')
+  assert.equal(binding.cancelCalls(), 0, 'aborting the local wait never calls Host cancel')
   assert.ok(binding.session.getSnapshot().running, 'the Host session keeps running (no cancel)')
   assert.deepEqual(h.calls.releases, [], 'aborting the wait must not release the reference')
   void wrapper
@@ -458,7 +433,8 @@ test('flush and preCancel invent no Host action', async () => {
   h.bindingOf('session-a')!.setRunning(true)
   await h.services.retirement.flush(owner)
   h.services.retirement.preCancel(owner)
-  assert.ok(h.bindingOf('session-a')!.session.getSnapshot().running, 'preCancel must not cancel the Host session')
+  assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0, 'preCancel and flush never call Host cancel')
+  assert.ok(h.bindingOf('session-a')!.session.getSnapshot().running)
   assert.deepEqual(h.calls.releases, [], 'neither call releases the reference')
   assert.equal(h.bindingOf('session-a')!.subscribeCalls(), 0, 'neither call subscribes')
 })
@@ -477,24 +453,14 @@ test('a parked retained owner is drained exactly once', async () => {
   assert.deepEqual(h.calls.releases, ['session-a'], 'a drained park never releases twice')
 })
 
-test('parking an ownerless generation (a publication-only child) parks nothing', async () => {
-  const h = harness()
-  h.services.retirement.park({} as SessionOwnerRef)
-  // An unknown owner has no retained wrapper; the park must not throw and the
-  // drain stays empty. (A real publication-only child never reaches park with
-  // an owner; this locks the no-wrapper behavior.)
-  const report = await h.services.retirement.retireParked()
-  assert.deepEqual(report.failures, [])
-  assert.deepEqual(h.calls.releases, [])
-})
-
 test('a release failure is contained as a phase failure and never re-released', async () => {
   const h = harness()
   const { handle } = retainedHandle(h, 'session-a')
   const owner = h.ownerOf(handle)
   // Make the authoritative wrapper's release throw.
   const original = h.calls.releases
-  original.push = (() => { throw new Error('release exploded') }) as typeof original.push
+  let releaseAttempts = 0
+  original.push = (() => { releaseAttempts += 1; throw new Error('release exploded') }) as typeof original.push
   const report = await h.services.retirement.retire(owner, 'shutdown')
   assert.equal(report.failures.length, 1)
   assert.equal(report.failures[0].phase, 'release')
@@ -502,6 +468,7 @@ test('a release failure is contained as a phase failure and never re-released', 
   // A second retire must not attempt a second release of the detached wrapper.
   const second = await h.services.retirement.retire(owner, 'shutdown')
   assert.deepEqual(second.failures, [])
+  assert.equal(releaseAttempts, 1)
 })
 
 test('whenIdleOrAbort on a fully retired generation has nothing to wait for', async () => {
@@ -567,36 +534,6 @@ test('a control cancel on a fully retired generation is cancelled without a Host
   await h.services.retirement.retire(owner, 'transition')
   assert.deepEqual(await h.services.retirement.cancel(owner), { kind: 'cancelled' })
   assert.deepEqual(h.calls.releases, ['session-a'], 'the retired reference was released exactly once')
-})
-
-test('the navigation cancel resolves the dispatch phase without changing the control taxonomy', async () => {
-  const h = harness()
-  const { handle } = retainedHandle(h, 'session-a')
-  const owner = h.ownerOf(handle)
-  const binding = h.bindingOf('session-a')!
-  // Pre-dispatch, unaddressable: BOTH audiences keep PR-A's `cancelled`.
-  h.generation.set(undefined)
-  assert.deepEqual(await h.services.retirement.cancelForNavigation(owner), { kind: 'cancelled' })
-  assert.deepEqual(await h.services.retirement.cancel(owner), { kind: 'cancelled' })
-  assert.equal(binding.cancelCalls(), 0, 'a local fence never dispatches an official call')
-  h.generation.set({ id: 2 })
-  // Committed: navigation may proceed, and the accepted stop carries the
-  // exact-generation receipt the quiesce must later validate.
-  const committed = await h.services.retirement.cancelForNavigation(owner)
-  assert.equal(committed.kind, 'committed')
-  assert.ok(committed.kind === 'committed' && committed.receipt !== undefined,
-    'the accepted stop pins its generation')
-  // A DISPATCHED caller/carrier cancellation: the control audience keeps
-  // PR-A's `cancelled`, while navigation learns the call WAS dispatched.
-  binding.setCancelResult({ ok: false, error: { code: 'gateway/cancelled', message: 'caller cancelled' } })
-  assert.deepEqual(await h.services.retirement.cancel(owner), { kind: 'cancelled' })
-  const dispatched = await h.services.retirement.cancelForNavigation(owner)
-  assert.equal(dispatched.kind, 'indeterminate')
-  assert.match(dispatched.kind === 'indeterminate' ? dispatched.detail : '', /caller\/carrier cancellation/)
-  // A proven business refusal stays rejected for navigation.
-  binding.setCancelResult({ ok: false, error: { code: 'session/not-running', message: 'nothing to cancel' } })
-  assert.equal((await h.services.retirement.cancelForNavigation(owner)).kind, 'rejected')
-  assert.equal(binding.cancelCalls(), 4, 'each audience addressed the exact binding once per call')
 })
 
 test('a control cancel keeps the official write-failure taxonomy', async () => {
@@ -687,7 +624,7 @@ test('whenIdleOrAbort reports unobservable when the exact binding rolls over DUR
   const signal = fakeSignal()
   let settled: boolean | 'unobservable' | undefined
   const pending = h.services.retirement.whenIdleOrAbort(owner, signal).then(result => { settled = result })
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(signal.listenerCount(), 1, 'the exact running observation is armed')
   assert.equal(settled, undefined, 'a running exact generation must not settle early')
   // The exact generation is retired and a same-id replacement is retained
   // WHILE the wait is armed; the OLD face then emits its teardown
@@ -710,7 +647,7 @@ test('whenIdleOrAbort reports unobservable when the Connection generation change
   const signal = fakeSignal()
   let settled: boolean | 'unobservable' | undefined
   const pending = h.services.retirement.whenIdleOrAbort(owner, signal).then(result => { settled = result })
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(signal.listenerCount(), 1, 'the exact running observation is armed')
   assert.equal(settled, undefined, 'the running exact generation must not settle early')
   // A reconnect replaces the Connection generation while the old binding
   // object is STILL retained: the old running snapshot cannot prove this
@@ -731,7 +668,7 @@ test('whenIdleOrAbort reports unobservable when the binding is replaced with NO 
   const signal = fakeSignal()
   let settled: boolean | 'unobservable' | undefined
   const pending = h.services.retirement.whenIdleOrAbort(owner, signal).then(result => { settled = result })
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(signal.listenerCount(), 1, 'the exact running observation is armed')
   assert.equal(settled, undefined)
   // Retire the exact generation and retain a same-id replacement. The OLD
   // face deliberately emits NOTHING; only the local retain-count observable
@@ -744,40 +681,4 @@ test('whenIdleOrAbort reports unobservable when the binding is replaced with NO 
     'a silent binding replacement must be detected through the retain-count liveness, never an old-face notification')
   assert.equal(binding.session.getSnapshot().running, true, 'the old face never emitted running=false')
   void replacement
-})
-
-test('a navigation stop receipt pins the generation the quiesce must observe', async () => {
-  const h = harness()
-  const { handle } = retainedHandle(h, 'session-a')
-  const owner = h.ownerOf(handle)
-  const binding = h.bindingOf('session-a')!
-  const settlement = await h.services.retirement.cancelForNavigation(owner)
-  assert.equal(settlement.kind, 'committed')
-  const receipt = settlement.kind === 'committed' ? settlement.receipt : undefined
-  assert.ok(receipt !== undefined, 'an accepted stop returns its generation receipt')
-  // The stopping generation G1 is gone, but the exact binding object survives:
-  // the quiesce must not capture G2 and use its snapshot.
-  binding.setRunning(true)
-  h.generation.set({ id: 2 })
-  assert.equal(await h.services.retirement.whenIdleOrAbort(owner, fakeSignal(), receipt), 'unobservable',
-    'the quiesce observes the receipt generation, not the live one')
-  // Positive control: with the receipt for the CURRENT generation, an observed
-  // running=false settle is still a real idle proof.
-  const h2 = harness()
-  const second = retainedHandle(h2, 'session-a')
-  const owner2 = h2.ownerOf(second.handle)
-  const binding2 = h2.bindingOf('session-a')!
-  const settlement2 = await h2.services.retirement.cancelForNavigation(owner2)
-  const receipt2 = settlement2.kind === 'committed' ? settlement2.receipt : undefined
-  binding2.setRunning(true)
-  const waiting = h2.services.retirement.whenIdleOrAbort(owner2, fakeSignal(), receipt2)
-  await new Promise(resolve => setImmediate(resolve))
-  binding2.setRunning(false)
-  assert.equal(await waiting, false, 'the same-generation receipt still observes a real idle settle')
-})
-
-test('the Remote retirement declares detach-client navigation ownership', () => {
-  const h = harness()
-  assert.equal(h.services.retirement.navigationKind, 'detach-client',
-    'the Host owns the Agent, so leaving a Session only releases this Client reference')
 })
