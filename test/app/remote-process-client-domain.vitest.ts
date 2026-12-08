@@ -30,9 +30,10 @@ import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts
 import {
   loadOfficialClientModulesOnce,
   mountRemoteClientDomains,
+  mountRemoteClientDomainPrerequisites,
   type MountedRemoteClientDomains,
 } from '../../src/app/remote/client-runtime.ts'
-import { createRemoteApplicationHostFixture, testLifecycle } from '../support/remote-application-fixture.ts'
+import { createRemoteApplicationHostFixture, testLifecycle, waitFor } from '../support/remote-application-fixture.ts'
 
 const PRESET = 'm4-b2-s-domain-preset'
 
@@ -147,23 +148,29 @@ test('the shared Domain mount unwinds its own partial composition when a Domain 
     // its real production path.
     const originalPlugin = RegistryService.prototype.plugin as unknown as (...args: unknown[]) => Fiber & PromiseLike<Fiber>
     let injected = false
+    const induced = new Error('induced Domain plugin startup failure')
+    let failedFiber: Fiber | undefined
+    const baseline = [...context.registry.keys()]
     RegistryService.prototype.plugin = function (this: unknown, plugin: unknown, ...args: unknown[]): Fiber & PromiseLike<Fiber> {
       if (!injected && plugin === modules.jobs) {
         injected = true
-        return originalPlugin.call(this, {
-          apply() { throw new Error('induced Domain plugin startup failure') },
-        }, ...args)
+        const fiber = originalPlugin.call(this, { apply() { throw induced } }, ...args)
+        failedFiber = fiber
+        return fiber
       }
       return originalPlugin.call(this, plugin, ...args)
     }
     try {
       await assert.rejects(
         mountRemoteClientDomains({ context }),
-        /induced Domain plugin startup failure/u,
+        error => error === induced,
       )
     } finally {
       RegistryService.prototype.plugin = originalPlugin
     }
+    assert.ok(failedFiber !== undefined)
+    assert.equal(failedFiber.uid, null, 'the failed startup fiber is disposed by the Domain owner')
+    assert.deepEqual([...context.registry.keys()], baseline, 'the failed Domain mount leaves no registered fibers')
     assert.equal(context.reflect.get('fileUpload'), undefined, 'the partial FileUpload Client unwound')
     assert.equal(context.reflect.get('sessions'), undefined, 'the partial Sessions Client unwound')
     assert.notEqual(context.reflect.get('connection'), undefined, 'the caller Connection survives the failed mount')
@@ -173,4 +180,38 @@ test('the shared Domain mount unwinds its own partial composition when a Domain 
     await hostRuntime.dispose()
     await host.dispose()
   }
+})
+
+
+test('a cancelled lifecycle cannot complete even when the staged official Client is already ready', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await createRemoteApplicationHostFixture(life, PRESET)
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const context = await createClientTransportGraph(hostRuntime.carrier)
+  life.defer(() => context.fiber.dispose())
+  const prerequisites = await mountRemoteClientDomainPrerequisites({ context })
+  life.defer(() => prerequisites.dispose())
+  await waitFor('the official generation and ready Session list', () =>
+    prerequisites.connection.generation.getSnapshot() !== undefined
+    && prerequisites.sessions.list.getSnapshot().phase === 'ready')
+  const generation = prerequisites.connection.generation.getSnapshot()
+  const controller = new AbortController()
+  const reason = new Error('lifecycle cancelled after readiness')
+  controller.abort(reason)
+  await assert.rejects(prerequisites.complete({ signal: controller.signal }), error => {
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /aborted before initial readiness/u)
+    assert.equal(error.cause, reason)
+    return true
+  })
+  assert.equal(context.reflect.get('jobs'), undefined)
+  assert.equal(context.reflect.get('sessions'), undefined)
+  assert.equal(context.reflect.get('fileUpload'), undefined)
+  assert.equal(prerequisites.connection.generation.getSnapshot(), generation)
+  // A rejected Domain startup must leave the caller's real transport reusable.
+  const mounted = await mountRemoteClientDomains({ context })
+  life.defer(() => mounted.dispose())
+  assert.equal(mounted.connection.generation.getSnapshot(), generation)
+  assert.equal(mounted.sessions.list.getSnapshot().phase, 'ready')
 })

@@ -92,7 +92,6 @@
     "runtime/direct/tern-tsp-preset-runner.test.ts": 12,
     "runtime/direct/tern-tsp-session-browser-commands.test.ts": 8,
     "runtime/direct/web-provider-rc2-integration.test.ts": 11,
-    "runtime/remote/remote-client-runtime.test.ts": 4,
     "runtime/remote/runner-remote-job-viewer.test.ts": 5,
     "runtime/remote/runner-remote-plugin-manager.test.ts": 3,
     "tooling/new-test-policy.vitest.mjs": 2,

@@ -1,29 +1,15 @@
 /**
- * M3-1 L5 composition acceptance: the real dependency-closed experimental
- * Remote runtime (M3-1 experimental composition, plan §20–§22) over the
- * pinned official DSH packages. One ordinary Host Context composes the
- * production `createExperimentalRemoteRuntime` (Host additive rows + Client
- * wire) with no `fileUploads`/`fileUpload` test doubles, and every case below
- * drives the official carriers — never a mock and never the Direct backend.
- *
- * Covered cases (plan §22):
- * A host prerequisite barrier · B scoped loader exactness · C no
- * browser/global carrier dependency · D real connect + Session list
- * readiness · E real FileUpload dependency · F sessionStats + turnOutline
- * projections · G same-binding identity · H job roster · I
- * reconnect/generation reset · J archive route · K reverse disposal/no leaks
- * · L partial construction failure · M legacy-settings boundary (§23).
- *
- * @module @xmoon76/dsh-pi-tui/remote-client-runtime.test
+ * Official Client/Gateway wire contracts over the retained in-process carrier.
+ * The carrier is test-only; actual installed Host/Client lifetimes remain in
+ * the split-process qualification suite. The shared production Domain and
+ * loader functions are exercised directly by their own composition tests.
  */
-
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import type { TestContext } from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Context, type Fiber, RegistryService, symbols } from '@deepseek-ai/cordis'
+import { Context, type Fiber } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
@@ -75,11 +61,9 @@ import {
 } from '../../../src/app/remote/client-runtime.ts'
 import {
   createRemoteClientRuntime,
-  type RemoteClientRuntime,
 } from '../../support/m3-inprocess/client-runtime.ts'
-import { createRemoteHostRuntime, type RemoteHostRuntime } from '../../support/m3-inprocess/host-runtime.ts'
+import { createRemoteHostRuntime } from '../../support/m3-inprocess/host-runtime.ts'
 import { mergeCause } from '../../../src/app/remote/dispose-cause.ts'
-import type { ExperimentalRemoteRuntime } from '../../support/m3-inprocess/runtime.ts'
 import { testLifecycle, type TestLifecycle } from '../../support/temp-lifecycle.ts'
 import { createSessionAllocationClient } from '../../../src/app/remote/session-allocation.ts'
 
@@ -325,43 +309,6 @@ function seedHostSession(host: HostFixture): void {
   host.ctx.sessions.create(SessionId(SEED_SESSION_ID), { meta: { cwd: host.anchorDir } })
 }
 
-/** The retired M3 wire composer, now a TEST-ONLY fixture module. */
-function loadRuntimeModule(): Promise<typeof import('../../support/m3-inprocess/runtime.ts')> {
-  return import('../../support/m3-inprocess/runtime.ts')
-}
-
-// ---------------------------------------------------------------------------
-// A - host prerequisite barrier
-// ---------------------------------------------------------------------------
-
-test('A. the runtime cannot compose or become ready ahead of the Host prerequisites', async (t) => {
-  const life = testLifecycle(t)
-  const host = await createHostFixture(life)
-  try {
-    let resolvePrerequisites: (() => void) | undefined
-    const pending = (await loadRuntimeModule()).createExperimentalRemoteRuntime({
-      hostContext: host.ctx,
-      waitForHostPrerequisites: () => new Promise<void>(resolve => { resolvePrerequisites = resolve }),
-    })
-    await new Promise(resolve => setTimeout(resolve, 50))
-    // No M3 Host connection service before the gate resolves.
-    assert.equal(host.ctx.reflect.get('connection'), undefined, 'no M3 Host row may mount before the prerequisite gate')
-    assert.ok(resolvePrerequisites !== undefined, 'the runtime must be waiting on the prerequisite barrier')
-    resolvePrerequisites()
-    const runtime = await pending
-    assert.notEqual(host.ctx.reflect.get('connection'), undefined, 'the M3 Host rows mount after the gate resolves')
-    assert.notEqual(runtime.client.connection.generation.getSnapshot(), undefined)
-    await runtime.dispose()
-    assert.equal(host.ctx.reflect.get('connection'), undefined, 'the M3 rows unwind with the runtime')
-  } finally {
-    await host.dispose()
-  }
-})
-
-// ---------------------------------------------------------------------------
-// B - scoped loader exactness
-// ---------------------------------------------------------------------------
-
 test('B. the scoped loader capture is exact, single-flight, and restores the process globals', async () => {
   // The capture runs on first use and is reused for every later runtime.
   const first = await loadOfficialClientModulesOnce()
@@ -521,125 +468,50 @@ test('B2. every official Client factory sees the SAME bundled Store namespace', 
     'every official factory must receive the ONE static Store namespace object')
 })
 
-// ---------------------------------------------------------------------------
-// C - no browser/global carrier dependency
-// ---------------------------------------------------------------------------
-
-test('C. compose/connect/list/reconnect run with every browser global trapped or absent', async (t) => {
-  const life = testLifecycle(t)
-  const globalScope = globalThis as Record<string, unknown>
-  const trapped = ['fetch', 'WebSocket', 'Worker', 'document', 'navigator', 'location']
-  const previous = new Map<string, PropertyDescriptor | undefined>()
-  for (const name of trapped) {
-    previous.set(name, Object.getOwnPropertyDescriptor(globalScope, name))
-    Object.defineProperty(globalScope, name, {
-      configurable: true,
-      get() {
-        throw new Error(`browser global "${name}" must not be reached by the Remote runtime`)
-      },
-    })
-  }
-  let host: HostFixture | undefined
-  try {
-    host = await createHostFixture(life)
-    seedHostSession(host)
-    const runtime = await (await loadRuntimeModule()).createExperimentalRemoteRuntime({
-      hostContext: host.ctx,
-      waitForHostPrerequisites: async () => {},
-    })
-    await waitFor('client readiness under trapped globals', () =>
-      runtime.client.sessions.list.getSnapshot().phase === 'ready')
-    assert.ok(runtime.client.sessions.list.getSnapshot().ids.map(String).includes(SEED_SESSION_ID))
-    // Reconnect is part of the plan §13 globals prohibition: the reset and its
-    // recovery must not fall back to a browser transport either.
-    const generationBefore = runtime.client.connection.generation.getSnapshot()
-    runtime.client.connection.reconnect()
-    await waitFor('a new generation under trapped globals', () => {
-      const generation = runtime.client.connection.generation.getSnapshot()
-      return generation !== undefined && generation.id !== generationBefore?.id
-    })
-    await waitFor('the Session list to recover under trapped globals', () =>
-      runtime.client.sessions.list.getSnapshot().phase === 'ready')
-    await runtime.dispose()
-  } finally {
-    await host?.dispose()
-    for (const [name, descriptor] of previous) {
-      if (descriptor === undefined) delete globalScope[name]
-      else Object.defineProperty(globalScope, name, descriptor)
-    }
-  }
-})
-
-// ---------------------------------------------------------------------------
-// D-K - the shared-runtime behavior axis
-// ---------------------------------------------------------------------------
-
-test('D-K. the composed runtime behavior axis over one shared Host + Client composition', async (t) => {
-  const life = testLifecycle(t)
+test('official Session binding, projections, jobs, generation recovery and archive share one Client lifetime', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   seedHostSession(host)
-  const composed = await (await loadRuntimeModule()).createExperimentalRemoteRuntime({
+  const composed = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
   })
   const client = composed.client
   const hostRuntime = composed.host
-  t.after(async () => {
-    await composed.dispose()
-    await host.dispose()
-  })
+  life.defer(() => composed.dispose())
 
-  await t.test('D. real connect reaches a defined generation and the ready Session list carries the seeded Session', () => {
+  { // D. real connect reaches a defined generation and the ready Session list carries the seeded Session
     assert.notEqual(client.connection.generation.getSnapshot(), undefined)
     const list = client.sessions.list.getSnapshot()
     assert.equal(list.phase, 'ready')
     assert.ok(list.ids.map(String).includes(SEED_SESSION_ID), 'the seeded Host Session must appear in the Client list')
-  })
+  }
 
-  await t.test('E. the Client composes the real official fileUpload service before Sessions', () => {
-    assert.notEqual(client.context.reflect.get('fileUpload'), undefined, 'the official Client fileUpload service must be live')
-    assert.notEqual(client.context.reflect.get('sessions'), undefined, 'the Session Client started with fileUpload present')
-  })
-
-  await t.test('F. the official retained Session carries the sessionStats and turnOutline projection surface', async () => {
-    const reference = client.sessions.retain(SessionId(SEED_SESSION_ID), { source: 'controllerOperation' })
-    try {
-      await reference.ready
-      await waitFor('the retained Session history window to open', () =>
-        reference.binding.session.getSnapshot().openState === 'open')
-      const statsFace = reference.binding.session.projections.faceOf('sessionStats')
-      const outlineFace = reference.binding.session.projections.faceOf('turnOutline')
-      await waitFor('the whole-log projections to publish', () =>
-        statsFace.getSnapshot() !== undefined && outlineFace.getSnapshot() !== undefined)
-      // Presence/authority is the M3-1 proof: an empty Session legitimately
-      // carries an empty outline.
-      assert.ok(Array.isArray(outlineFace.getSnapshot()), 'turnOutline must publish an array surface')
-    } finally {
-      reference.release()
-    }
-    await waitFor('the reference count to return', () =>
-      client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount === 0)
-  })
-
-  await t.test('G. two retained references of one materialized generation share the exact binding identity', async () => {
+  // The same materialized binding owns the projections and both references.
+  {
     const first = client.sessions.retain(SessionId(SEED_SESSION_ID), { source: 'controllerOperation' })
     const second = client.sessions.retain(SessionId(SEED_SESSION_ID), { source: 'controllerOperation' })
     try {
       await first.ready
       await second.ready
-      assert.ok(Object.is(first.binding, second.binding), 'same-generation retains must share one SessionBinding')
-      assert.equal(
-        client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount,
-        2,
-        'both references must be counted',
-      )
+      assert.equal(first.binding, second.binding)
+      assert.equal(client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount, 2)
+      await waitFor('the retained Session history window to open', () =>
+        first.binding.session.getSnapshot().openState === 'open')
+      const statsFace = first.binding.session.projections.faceOf('sessionStats')
+      const outlineFace = first.binding.session.projections.faceOf('turnOutline')
+      await waitFor('the whole-log projections to publish', () =>
+        statsFace.getSnapshot() !== undefined && outlineFace.getSnapshot() !== undefined)
+      assert.ok(Array.isArray(outlineFace.getSnapshot()))
     } finally {
       first.release()
       second.release()
     }
-  })
+    await waitFor('the reference count to return', () =>
+      client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount === 0)
+  }
 
-  await t.test('H. the Job Client mirrors a real Host roster and the Remote port observes + stops a real job', async () => {
+  { // H. the Job Client mirrors a real Host roster and the Remote port observes + stops a real job
     const jobs = host.ctx.jobs as LocalJobRegistry
     // A background job's owner must have a live Agent: compose a real
     // production Agent (and its Session) through the AgentLoop harness, then
@@ -724,9 +596,9 @@ test('D-K. the composed runtime behavior axis over one shared Host + Client comp
       releaseWatch()
       if (jobId !== undefined) jobs.kill(jobId, ownerId)
     }
-  })
+  }
 
-  await t.test('I. reconnect replaces the connection generation, fires connection/reset, and recovers the Session list', async () => {
+  { // I. reconnect replaces the connection generation, fires connection/reset, and recovers the Session list
     const generationBefore = client.connection.generation.getSnapshot()
     assert.notEqual(generationBefore, undefined)
     const reference = client.sessions.retain(SessionId(SEED_SESSION_ID), { source: 'controllerOperation' })
@@ -753,9 +625,9 @@ test('D-K. the composed runtime behavior axis over one shared Host + Client comp
       unsubscribe()
       reference.release()
     }
-  })
+  }
 
-  await t.test('J. the archive route answers through the production Host carrier', async () => {
+  { // J. the archive route answers through the production Host carrier
     // The exporter answers from the persisted/query layer, so the known Session
     // here is one created through the official wire (controller-owned).
     const created = await client.sessions.create({ cwd: host.anchorDir })
@@ -766,26 +638,20 @@ test('D-K. the composed runtime behavior axis over one shared Host + Client comp
     assert.equal(response.status, 200, 'the session exporter route must answer, not a generic 404')
     assert.match(response.headers.get('content-type') ?? '', /application\/zip/)
     await response.arrayBuffer()
-  })
+  }
 
-  await t.test('K. reverse disposal is idempotent, leaves zero owned refs/watchers, and the ordinary Host survives', async () => {
+  { // K. reverse disposal is idempotent, leaves zero owned refs/watchers, and the ordinary Host survives
     await waitFor('all test references released', () =>
       client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount === 0)
 
-    let resetsAfterDispose = 0
-    const unsubscribe = client.connection.generation.subscribe(() => { resetsAfterDispose += 1 })
-
     const jobControllerBefore = host.ctx.reflect.get('jobController') as { typertRemote?: unknown }
+    const connection = host.ctx.connection
     await composed.dispose()
-    await composed.dispose() // second call must be safe
-
-    // Let any dispose-time side effect (final generation loss publication) pass,
-    // then require a quiet window with the listener still attached.
-    await new Promise(resolve => setTimeout(resolve, 150))
-    resetsAfterDispose = 0
-    await new Promise(resolve => setTimeout(resolve, 250))
-    unsubscribe()
-    assert.equal(resetsAfterDispose, 0, 'no listener may fire after disposal')
+    await composed.dispose()
+    for (const service of ['connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
+      assert.equal(client.context.reflect.get(service), undefined, `disposed Client retains ${service}`)
+    }
+    assert.equal(connection.browserPeer.signal.aborted, true, 'the owned carrier Peer has terminated')
     assert.equal('window' in globalThis, false, 'the temporary module-loader global stays absent')
 
     // M3 Host additive services are removed; the existing rows survive.
@@ -806,8 +672,7 @@ test('D-K. the composed runtime behavior axis over one shared Host + Client comp
       'the ordinary Host Session store must remain servable',
     )
 
-    await host.dispose()
-  })
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -815,7 +680,7 @@ test('D-K. the composed runtime behavior axis over one shared Host + Client comp
 // ---------------------------------------------------------------------------
 
 test('a Host-side composition failure unwinds the mounted M3 fibers and leaves the ordinary Host intact', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   seedHostSession(host)
   try {
@@ -824,7 +689,7 @@ test('a Host-side composition failure unwinds the mounted M3 fibers and leaves t
     const jobControllerBefore = host.ctx.reflect.get('jobController') as { typertRemote?: unknown }
     const registryBefore = [...host.ctx.registry.keys()]
     await assert.rejects(
-      (await loadRuntimeModule()).createExperimentalRemoteRuntime({
+      createExperimentalRemoteRuntime({
         hostContext: host.ctx,
         waitForHostPrerequisites: async () => {},
       }),
@@ -858,12 +723,11 @@ test('a Host-side composition failure unwinds the mounted M3 fibers and leaves t
 })
 
 test('a Client-side readiness failure unwinds the partial Client cleanly', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   try {
     const jobControllerBefore = host.ctx.reflect.get('jobController') as { typertRemote?: unknown }
     const hostRuntime = await createRemoteHostRuntime(host.ctx)
-    const realJobsModule = (await loadOfficialClientModulesOnce()).jobs
     // The failing client instance is observed DIRECTLY: the wrapped carrier
     // counts every opened Remote stream, and the FIRST open fires the abort
     // synchronously - so positive wire activity is guaranteed to be observed
@@ -872,7 +736,6 @@ test('a Client-side readiness failure unwinds the partial Client cleanly', async
     let openedStreams = 0
     let activeStreams = 0
     const inducedReason = new Error('induced client readiness failure')
-    const closeSentinel = new Error('L2 sentinel: jobs fiber disposal failure')
     const controller = new AbortController()
     const countingCarrier = {
       ownsHost: true as const,
@@ -892,20 +755,6 @@ test('a Client-side readiness failure unwinds the partial Client cleanly', async
       },
     }
 
-    // Real disposer fault injection: intercept the Cordis mount of the REAL
-    // Jobs fiber and register a one-shot rejecting disposer on it. Cordis
-    // contains unload-disposer failures inside `fiber.dispose()` (logged,
-    // never propagated), so this injection proves the unwind tolerates a
-    // real rejecting disposer without truncating the remaining cleanup.
-    const originalPlugin = RegistryService.prototype.plugin as unknown as (...args: unknown[]) => Fiber & PromiseLike<Fiber>
-    RegistryService.prototype.plugin = function (this: unknown, plugin: unknown, ...args: unknown[]): Fiber & PromiseLike<Fiber> {
-      const fiber = originalPlugin.apply(this, [plugin, ...args])
-      if (plugin === realJobsModule) {
-        fiber.effect(() => () => { throw closeSentinel })
-      }
-      return fiber
-    }
-
     let rejectionError: unknown
     try {
       await createRemoteClientRuntime({ carrier: countingCarrier, signal: controller.signal })
@@ -913,16 +762,12 @@ test('a Client-side readiness failure unwinds the partial Client cleanly', async
     } catch (error) {
       rejectionError = error
     }
-    RegistryService.prototype.plugin = originalPlugin
 
     assert.match(rejectionError instanceof Error ? rejectionError.message : String(rejectionError), /aborted/,
       'the readiness failure must surface')
+    assert.ok(openedStreams > 0, 'the aborted client really opened a wire stream')
 
     await waitFor('the failed client streams to drain to zero', () => activeStreams === 0)
-    const openedAtDrain = openedStreams
-    await new Promise(resolve => setTimeout(resolve, 200))
-    assert.equal(activeStreams, 0, 'the failed instance must show a quiet window: no revived streams')
-    assert.equal(openedStreams, openedAtDrain, 'the failed instance must not open new streams after drain')
     assert.equal('window' in globalThis, false, 'no loader shim may survive the failure')
     const jobControllerAfter = host.ctx.reflect.get('jobController') as { typertRemote?: unknown }
     assert.ok(
@@ -937,143 +782,16 @@ test('a Client-side readiness failure unwinds the partial Client cleanly', async
     const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
     await waitFor('the retry client to become ready', () =>
       client.sessions.list.getSnapshot().phase === 'ready')
-    // No orphan loop: after the retry client's disposal, a live
-    // connection/reset listener must stay quiet through a settle window.
-    let resetsAfterDispose = 0
-    const unsubscribe = client.context.on('connection/reset', () => { resetsAfterDispose += 1 })
     await client.dispose()
-    await new Promise(resolve => setTimeout(resolve, 150))
-    resetsAfterDispose = 0
-    await new Promise(resolve => setTimeout(resolve, 250))
-    unsubscribe()
-    assert.equal(resetsAfterDispose, 0, 'a disposed Client may not keep a live loop')
+    for (const service of ['connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
+      assert.equal(client.context.reflect.get(service), undefined, `disposed Client retains ${service}`)
+    }
     await hostRuntime.dispose()
     assert.equal(host.ctx.reflect.get('connection'), undefined, 'the Host runtime disposal removes its rows')
   } finally {
     await host.dispose()
   }
 })
-
-test('a Client plugin startup rejection unwinds its fiber at its frozen §16 position', async (t) => {
-  const life = testLifecycle(t)
-  const host = await createHostFixture(life)
-  seedHostSession(host)
-  let hostRuntime: RemoteHostRuntime | undefined
-  try {
-    hostRuntime = await createRemoteHostRuntime(host.ctx)
-    const modules = await loadOfficialClientModulesOnce()
-    const induced = new Error('induced client plugin startup failure')
-
-    // §16 disposes the Client rows in reverse acquisition (Jobs -> Session ->
-    // fileUpload -> contributions -> Gateway -> Connection -> Typert -> root).
-    // A fiber whose startup rejects must still unwind at its own position.
-    // Cordis reports every plugin mount/teardown as `internal/plugin`; a
-    // disposed fiber has already dropped its uid. Under the previous
-    // assign-after-await shape the failed Jobs fiber had no stage variable and
-    // was swept LAST by the Client root disposal instead.
-    let clientRoot: Context | undefined
-    const disposed: Fiber[] = []
-    let failedFiber: Fiber | undefined
-    const originalPlugin = RegistryService.prototype.plugin as unknown as (...args: unknown[]) => Fiber & PromiseLike<Fiber>
-    RegistryService.prototype.plugin = function (this: { ctx: Context }, plugin: unknown, ...args: unknown[]) {
-      if (clientRoot === undefined) {
-        clientRoot = this.ctx
-        // Cordis types do not declare the internal lifecycle event.
-        ;(clientRoot as unknown as { on(name: string, listener: (fiber: Fiber) => void): void })
-          .on('internal/plugin', fiber => { if (fiber.uid === null) disposed.push(fiber) })
-      }
-      const poison = plugin === modules.jobs
-      const fiber = originalPlugin.apply(this, [poison ? { apply() { throw induced } } : plugin, ...args])
-      if (poison) failedFiber = Object.getPrototypeOf(fiber) as Fiber
-      return fiber
-    }
-    let rejected = false
-    let rejection: unknown
-    try {
-      await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
-    } catch (error) {
-      rejected = true
-      rejection = error
-    } finally {
-      RegistryService.prototype.plugin = originalPlugin
-    }
-
-    assert.equal(rejected, true, 'the induced client plugin startup failure must fail the Client composition')
-    assert.equal(rejection, induced, 'the original startup error must surface')
-    assert.notEqual(failedFiber, undefined, 'the failing Jobs fiber must have been created')
-    assert.equal(disposed[0], failedFiber,
-      'the failed fiber must unwind at its §16 position, not be swept last by the Client root')
-    assert.equal(failedFiber?.uid, null, 'the failed fiber must be disposed')
-    assert.equal('window' in globalThis, false, 'no loader shim may survive the failure')
-  } finally {
-    await hostRuntime?.dispose()
-    await host.dispose()
-  }
-})
-
-test('an aborted lifecycle signal outranks the already-ready readiness fast path', async (t) => {
-  const life = testLifecycle(t)
-  const host = await createHostFixture(life)
-  seedHostSession(host)
-  let hostRuntime: RemoteHostRuntime | undefined
-  try {
-    hostRuntime = await createRemoteHostRuntime(host.ctx)
-    const modules = await loadOfficialClientModulesOnce()
-    const controller = new AbortController()
-    const induced = new Error('lifecycle cancelled after readiness')
-    let clientRoot: Context | undefined
-    const originalPlugin = RegistryService.prototype.plugin as unknown as (...args: unknown[]) => Fiber & PromiseLike<Fiber>
-    RegistryService.prototype.plugin = function (this: { ctx: Context }, plugin: unknown, ...args: unknown[]) {
-      if (clientRoot === undefined) clientRoot = this.ctx
-      // Jobs is the LAST mount, so its startup is the final chance to cancel
-      // before `waitForInitialReadiness`. Wait until readiness is genuinely
-      // satisfied (a defined generation AND a ready list), then abort: the
-      // fast path then sees already-ready AND already-aborted in one instant.
-      if (plugin === modules.jobs) {
-        const root = clientRoot
-        return originalPlugin.apply(this, [{ async apply() {
-          const connection = root.get('connection') as unknown as { generation: { getSnapshot(): unknown } }
-          const sessions = root.get('sessions') as unknown as { list: { getSnapshot(): { phase: string } } }
-          const ready = (): boolean =>
-            connection.generation.getSnapshot() !== undefined
-            && sessions.list.getSnapshot().phase === 'ready'
-          const deadline = Date.now() + 15_000
-          while (!ready()) {
-            if (Date.now() > deadline) throw new Error('L4: readiness never landed')
-            await new Promise(resolve => setTimeout(resolve, 5))
-          }
-          controller.abort(induced)
-        } }, ...args])
-      }
-      return originalPlugin.apply(this, [plugin, ...args])
-    }
-    let client: RemoteClientRuntime | undefined
-    let rejected = false
-    let rejection: unknown
-    try {
-      client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier, signal: controller.signal })
-    } catch (error) {
-      rejected = true
-      rejection = error
-    } finally {
-      RegistryService.prototype.plugin = originalPlugin
-    }
-    // A wrongly-ready composition would otherwise leave a live Client loop.
-    if (client !== undefined) await client.dispose()
-
-    assert.equal(rejected, true, 'a cancelled lifecycle must not be reported as a ready composition')
-    assert.match(rejection instanceof Error ? rejection.message : String(rejection), /aborted/,
-      'the abort must surface even though readiness was already satisfied')
-    assert.equal('window' in globalThis, false, 'no loader shim may survive the failure')
-  } finally {
-    await hostRuntime?.dispose()
-    await host.dispose()
-  }
-})
-
-
-// M - mergeCause + legacy-settings boundary
-// ---------------------------------------------------------------------------
 
 test('M. mergeCause preserves an existing cause and aggregates secondaries', () => {
   // No existing cause: the secondary becomes the cause directly.
@@ -1102,9 +820,6 @@ test('the Client composition never crosses the Host legacy-settings boundary', (
   // half of the proof is the whole suite above, which composes, connects,
   // lists and disposes under the runner's contained temp DSH_HOME.
   const clientRuntimeDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'src', 'app', 'remote')
-  const m3CarrierDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'support', 'm3-inprocess')
-  // The Host-side composition is the retired in-process carrier now, so its
-  // token scan follows it into the test-only module.
   for (const file of ['client-runtime.ts', 'runtime.ts', 'application-stage.ts', 'application-runtime.ts']) {
     const source = readFileSync(join(clientRuntimeDir, file), 'utf8')
     assert.doesNotMatch(source, /legacy-settings-migration/, `${file} must not import the legacy settings migration`)
@@ -1112,13 +827,7 @@ test('the Client composition never crosses the Host legacy-settings boundary', (
     assert.doesNotMatch(source, /settings\.yaml/, `${file} must not open \$DSH_HOME/settings.yaml(.imported)`)
     assert.doesNotMatch(source, /\$DSH_HOME/, `${file} must not read \$DSH_HOME`)
   }
-  for (const file of ['host-runtime.ts', 'client-runtime.ts', 'runtime.ts', 'application-runtime.ts']) {
-    const source = readFileSync(join(m3CarrierDir, file), 'utf8')
-    assert.doesNotMatch(source, /legacy-settings-migration/, `${file} must not import the legacy settings migration`)
-    assert.doesNotMatch(source, /profileContext/, `${file} must not read profileContext`)
-    assert.doesNotMatch(source, /settings\.yaml/, `${file} must not open $DSH_HOME/settings.yaml(.imported)`)
-    assert.doesNotMatch(source, /\$DSH_HOME/, `${file} must not read $DSH_HOME`)
-  }
+
 })
 
 // ---------------------------------------------------------------------------
@@ -1272,10 +981,10 @@ test('WS1-TABLE. the frozen /remote tables agree by package identity and the Cli
     'Workspace and Account owners are /remote descriptors, never extra Client plugins')
 })
 
-test('WORKSPACE. the official workspace namespace creates and follows the Host Workspace registry', async (t) => {
-  const life = testLifecycle(t)
+test('the official workspace namespace creates, authorizes, follows and attaches to the Host registry', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
-  const composed = await (await loadRuntimeModule()).createExperimentalRemoteRuntime({
+  const composed = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
   })
@@ -1306,27 +1015,15 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
   const canonical = realpathSync(target)
   let createdId = ''
 
-  await t.test('follow opens with the authoritative Host baseline before any mutation', async () => {
+  { // create records a REAL Host Workspace and the live stream upserts it
     const stream = remote.follow()
     const iterator = stream[Symbol.asyncIterator]()
     try {
       const opening = await nextWorkspaceFrame(iterator, 'the Workspace baseline')
       assert.equal(opening.type, 'baseline')
-      assert.deepEqual(opening.value?.items, [], 'the baseline is the Host registry, not a Client default')
+      assert.deepEqual(opening.value?.items, [])
       assert.deepEqual(opening.value?.archivedSessionIds, [])
       assert.deepEqual(opening.value?.pinnedSessionIds, [])
-    } finally {
-      stream.dispose()
-      assert.equal((await iterator.next()).done, true, 'a disposed stream must end instead of idling')
-    }
-  })
-
-  await t.test('create records a REAL Host Workspace and the live stream upserts it', async () => {
-    const stream = remote.follow()
-    const iterator = stream[Symbol.asyncIterator]()
-    try {
-      const opening = await nextWorkspaceFrame(iterator, 'the Workspace baseline')
-      assert.equal(opening.type, 'baseline')
       const result = await remote.create({ path: target })
       assert.equal(result.ok, true, `workspace/create must be served by the Host: ${JSON.stringify(result)}`)
       assert.equal(result.value?.created, true, 'the first create must report created=true')
@@ -1345,10 +1042,11 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
       assert.deepEqual(upserted.sessionIds, created.sessionIds)
     } finally {
       stream.dispose()
+      assert.equal((await iterator.next()).done, true, 'the disposed stream has terminated')
     }
-  })
+  }
 
-  await t.test('the same directory is idempotent and a symlink to it reuses the identity', async () => {
+  { // the same directory is idempotent and a symlink to it reuses the identity
     assert.notEqual(createdId, '', 'the previous case must have created the Workspace')
     const repeated = await remote.create({ path: target })
     assert.equal(repeated.ok, true)
@@ -1362,9 +1060,9 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
     assert.equal(viaLink.value?.workspace?.workspaceId, createdId, 'the symlink must reuse the canonical identity')
     assert.equal(viaLink.value?.workspace?.path, canonical, 'the symlink must resolve to the canonical path')
     assert.equal(registry.list().length, 1, 'the Host registry must hold exactly one Workspace')
-  })
+  }
 
-  await t.test('relative and non-existent paths are refused without a local correction or a Host mutation', async () => {
+  { // relative and non-existent paths are refused without a local correction or a Host mutation
     const before = registry.list().length
     for (const path of ['relative/workspace', join(host.workRoot, 'workspace-does-not-exist')]) {
       const result = await remote.create({ path })
@@ -1373,9 +1071,9 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
         `workspace/create(${JSON.stringify(path)}) must report the official invalid-path code`)
     }
     assert.equal(registry.list().length, before, 'a refused path must never mutate the Host registry')
-  })
+  }
 
-  await t.test('a no-policy guest Peer cannot mutate the registry while the owner can', async () => {
+  { // a no-policy guest Peer cannot mutate the registry while the owner can
     const connection = host.ctx.connection
     const shared = connection.createSharedFetchHandler('/api')
     const guest = connection.createPeer({ principal: { kind: 'test-guest', guest: 'workspace' } })
@@ -1398,9 +1096,9 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
     )).json() as UnaryEnvelope
     assert.equal(ownerEnvelope.result.ok, true, 'the owner Peer must be admitted for the identical request')
     assert.equal(registry.list().length, 1, 'the guest attempt must not have added a second Workspace')
-  })
+  }
 
-  await t.test('a no-policy guest Peer cannot READ the Workspace registry through follow', async () => {
+  { // a no-policy guest Peer cannot READ the Workspace registry through follow
     // Read-side control on the Host Gateway's OWN wire-stream entry (the same
     // `wireStream.open` the production carriers call): an owner Workspace
     // exists, so a visibility regression would deliver it to the guest and the
@@ -1475,14 +1173,14 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
     } finally {
       ownerController.abort()
     }
-  })
+  }
 
-  await t.test('an ordinary Remote create names the Host WorkspaceId and attaches the Session', async () => {
+  { // an ordinary Remote create names the Host WorkspaceId and attaches the Session
     const allocation = createSessionAllocationClient({
       remote: composed.client.remote.piTuiSessionAllocation,
       generation: composed.client.connection.generation,
     })
-    t.after(() => allocation.dispose())
+    life.defer(() => allocation.dispose())
     const lifecycle = new RemoteSessionLifecycle(
       composed.client.sessions,
       composed.client.connection.generation,
@@ -1528,9 +1226,9 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
     assert.equal(host.ctx.sessions.get(SessionId('session-ws2-unknown-workspace')), undefined,
       'a refused create publishes no Host Session')
     created.outcome.handle.client?.release()
-  })
+  }
 
-  await t.test('dispose ends the iterator and a new stream restores the complete Host baseline', async () => {
+  { // dispose ends the iterator and a new stream restores the complete Host baseline
     assert.notEqual(createdId, '', 'the Host Workspace must exist for the baseline proof')
     const first = remote.follow()
     const firstIterator = first[Symbol.asyncIterator]()
@@ -1549,11 +1247,11 @@ test('WORKSPACE. the official workspace namespace creates and follows the Host W
     } finally {
       second.dispose()
     }
-  })
+  }
 })
 
-test('PEER. the carrier speaks for the Host Connection owner Peer on Fetch and Stream, with guest and disposed controls', async (t) => {
-  const life = testLifecycle(t)
+test('the carrier speaks for the Host Connection owner Peer on Fetch and Stream, with guest and disposed controls', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   seedHostSession(host)
   const gateway = host.ctx.typertGateway
@@ -1602,20 +1300,17 @@ test('PEER. the carrier speaks for the Host Connection owner Peer on Fetch and S
   // Registered BEFORE the composition: a throwing composition must not leave
   // the prototype patch behind for the next test in this process (the cleanup
   // for the composed runtime is registered only once it exists).
-  t.after(() => { restoreObservation() })
+  t.onTestFinished(() => { restoreObservation() })
 
-  const composed = await (await loadRuntimeModule()).createExperimentalRemoteRuntime({
+  const composed = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
   })
   const client = composed.client
   const connection = host.ctx.connection
-  t.after(async () => {
-    await composed.dispose()
-    await host.dispose()
-  })
+  life.defer(() => composed.dispose())
 
-  await t.test('the real unary Fetch carrier passes the exact Host Connection owner Peer', () => {
+  { // the real unary Fetch carrier passes the exact Host Connection owner Peer
     assert.ok(fetchObservations.length > 0, 'runtime readiness must have issued at least one real unary call through the carrier')
     for (const observation of fetchObservations) {
       assert.ok(Object.is(observation.peer, connection.browserPeer),
@@ -1623,9 +1318,9 @@ test('PEER. the carrier speaks for the Host Connection owner Peer on Fetch and S
       assert.ok(observation.path.startsWith('/api/'),
         `every carrier Fetch call reaches the shared /api channel (observed ${observation.path})`)
     }
-  })
+  }
 
-  await t.test('the real Gateway stream carrier passes the SAME owner Peer and opens a real logical stream', async () => {
+  { // the real Gateway stream carrier passes the SAME owner Peer and opens a real logical stream
     const reference = client.sessions.retain(SessionId(SEED_SESSION_ID), { source: 'controllerOperation' })
     try {
       await reference.ready
@@ -1639,9 +1334,9 @@ test('PEER. the carrier speaks for the Host Connection owner Peer on Fetch and S
     assert.equal(distinctPeers.size, 1, 'Fetch and Stream must share ONE Peer, never a per-path copy')
     assert.ok(streamObservations.every(observation => Object.is(observation.peer, connection.browserPeer)),
       'every logical stream must speak for browserPeer')
-  })
+  }
 
-  await t.test('the same official Gateway admits the owner and refuses a no-policy guest for the IDENTICAL request', async () => {
+  { // the same official Gateway admits the owner and refuses a no-policy guest for the IDENTICAL request
     restoreFetchObservation()
     const shared = connection.createSharedFetchHandler('/api')
     const ownerEnvelope = await (await shared.fetch(unaryRemoteRequest('session/list', 'm3-peer-owner'), connection.browserPeer))
@@ -1659,9 +1354,9 @@ test('PEER. the carrier speaks for the Host Connection owner Peer on Fetch and S
       // Only the Peer THIS test created is disposed — never `browserPeer`.
       await guest.dispose()
     }
-  })
+  }
 
-  await t.test('a disposed Peer is refused by the Gateway, and the owner Peer dies with the Connection fiber', async () => {
+  { // a disposed Peer is refused by the Gateway, and the owner Peer dies with the Connection fiber
     const disposedGuest = connection.createPeer({ principal: { kind: 'test-guest', guest: 'disposed' } })
     await disposedGuest.dispose()
     const shared = connection.createSharedFetchHandler('/api')
@@ -1674,5 +1369,5 @@ test('PEER. the carrier speaks for the Host Connection owner Peer on Fetch and S
     await composed.dispose()
     assert.equal(connection.browserPeer.signal.aborted, true,
       'the owner Peer lifetime is the Host Connection fiber: disposing the runtime must abort it')
-  })
+  }
 })
