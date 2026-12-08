@@ -33,6 +33,8 @@ function assertTaskFenceInjection(source: string): void {
     'the Task fence key must take its session id from the ownership core')
   assert.ok(call.includes('generation: () => ownership.generation(),'),
     'the Task fence key must take its generation from the ownership core')
+  assert.ok(source.includes('taskRead: taskSource.taskRead,'),
+    'the surface must receive the composed Task read itself')
 }
 
 

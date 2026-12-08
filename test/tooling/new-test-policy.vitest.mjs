@@ -120,12 +120,6 @@ test('a new Domain, Integration and Tooling test land in the right lane', async 
     { rel: 'tooling/synthetic-policy-probe.test.mjs', lane: 'tooling', suffix: '.test.mjs' },
   ]
   const root = isolatedTestRoot(t)
-  // The tooling lane's pattern set covers the architecture area as well, so
-  // the isolated root needs a file there for the lane to resolve at all.
-  writeFileSync(
-    join(root, 'architecture', 'synthetic-architecture-probe.test.mjs'),
-    "import test from 'node:test'\ntest('synthetic architecture probe', () => {})\n",
-  )
   for (const addition of additions) {
     const path = join(root, addition.rel)
     mkdirSync(join(path, '..'), { recursive: true })
