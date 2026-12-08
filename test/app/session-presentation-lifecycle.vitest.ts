@@ -4,7 +4,7 @@
  * it; a pre-publication failure bumps it while the old owner still stands), so
  * it must NEVER drop the user's active draft — the drop's real production
  * positions are the session runtime's committed post-publication sites (pinned
- * by `test/app/session-runtime-remote-owner-handoff.test.ts`).
+ * by `test/app/session-runtime-remote-owner-handoff.vitest.ts`).
  *
  * This witness exists because the surrounding owner-handoff suite only injects
  * a MOCK `resetForGeneration` (it cannot observe the real presentation reset),
@@ -15,7 +15,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createSessionPresentation, type SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
 import { createEventRouting } from '../../src/app/surface/event-routing.ts'
@@ -223,46 +223,28 @@ test('Remote search coverage follows only the official current Reader snapshot',
     'a Reader window whose read→commit proof is stale publishes no coverage outcome')
 })
 
-test('the read→commit fence refuses a superseded revision (nothing is replaced)', async () => {
-  // The S3-R0 window re-fold is only valid while the official window STILL is
-  // the revision that was read; an async read overtaken by a newer revision (or
-  // a replaced generation/binding) must commit nothing — otherwise it would
-  // overwrite the newer fold and acknowledge a superseded recovery.
-  let state: 'current' | 'superseded' = 'current'
-  const h = harness({
-    refoldProof: () => (state === 'current' ? { generation: 1, binding: {}, revision: 42 } : undefined),
-  })
-  h.setWindow([], false)
-  await h.coldHydrate()
-  const before = h.presentation.mainFolder()
-  state = 'superseded'
-  assert.equal(await h.rehydrate(), undefined, 'a superseded read returns no committed proof')
-  assert.ok(Object.is(h.presentation.mainFolder(), before),
-    'a superseded read must NOT replace the fold (a newer window owns the transcript)')
-  state = 'current'
-  const proof = await h.rehydrate()
-  assert.notEqual(proof, undefined, 'a still-current read commits and returns its proof')
-  assert.ok(!Object.is(h.presentation.mainFolder(), before),
-    'the committed read replaced the fold')
-})
-
-test('a transport rollover during the cold read makes the hydrate uncommitted (undefined)', async () => {
-  // The bootstrap keys its retry on exactly this outcome: `initLiveRemoteSession`
-  // returns undefined when the transport token captured BEFORE the read is no
-  // longer current at commit time (the G1→undefined→G2 shape).
+test('a transport rollover while cold hydration reads cannot replace the committed fold', async (t) => {
   let transportCurrent = true
+  let gate: Promise<void> | undefined
+  let release: (() => void) | undefined
   const h = harness({
     transport: {
       capture: () => ({ generation: 1, binding: {} }),
       current: () => transportCurrent,
     },
+    readGate: () => gate,
   })
   h.setWindow([], false, 7)
-  transportCurrent = true
-  await h.coldHydrate()
+  assert.notEqual(await h.coldHydrate(), undefined)
+  const before = h.presentation.mainFolder()
+  gate = new Promise<void>(resolve => { release = resolve })
+  t.onTestFinished(() => { release?.() })
+  h.setWindow([{ type: 'turn/start', data: { turn: 1 } }], false, 8)
+  const pending = h.coldHydrate()
   transportCurrent = false
-  assert.equal(await h.coldHydrate(), undefined,
-    'the stale transport token makes the hydrate return undefined (what the retry keys on)')
+  release?.()
+  assert.equal(await pending, undefined)
+  assert.equal(h.presentation.mainFolder(), before)
 })
 
 test('a window reconcile re-derives the compaction routing state from the committed window', async (t) => {
@@ -299,15 +281,16 @@ test('a window reconcile re-derives the compaction routing state from the commit
     'a compaction that ended during the outage is cleared, never left stale')
 
   // A REFUSED reconcile (superseded read) must not touch the state at all.
-  let stale = true
+  let stale = false
   const refused = harness({
     refoldProof: (_sessionId, revision) => (
       stale ? undefined : { generation: 1, binding: {}, revision }
     ),
   })
   refused.setWindow([{ type: 'compaction/start', data: { compactionId: 'compact-3' } }], false, 21)
-  await refused.coldHydrate()
+  assert.notEqual(await refused.coldHydrate(), undefined)
   const before = refused.resumedCompactions().length
+  assert.ok(before > 0)
   stale = true
   refused.setWindow([{ type: 'compaction/end', data: { compactionId: 'compact-3' } }], false, 22)
   assert.equal(await refused.rehydrate(), undefined, 'a superseded read commits nothing')
@@ -657,7 +640,7 @@ test('read A already in flight → window B commits → A settles last and write
   gateA = new Promise<void>(resolve => { releaseA = resolve })
   // AGENTS.local: a held gate always has a fallback release, so a failing
   // assertion in B cannot leave A pending and poison the process.
-  t.after(() => { releaseA?.() })
+  t.onTestFinished(() => { releaseA?.() })
   const aInFlight = h.rehydrate()
   // The official window advances and B commits while A is still in flight.
   officialRevision = 42
@@ -680,7 +663,7 @@ test('the generation reset NEVER drops the active draft (the drop moved to the c
   // draft drop must NOT live there. This presentation-level witness pins
   // that `resetForGeneration` never calls the drop seam; the drop's REAL
   // production positions (the session runtime's committed post-publication
-  // sites) are pinned by session-runtime-remote-owner-handoff.test.ts.
+  // sites) are pinned by session-runtime-remote-owner-handoff.vitest.ts.
   const h = harness()
   h.setWindow([], false)
   await h.coldHydrate()
@@ -898,17 +881,6 @@ test('an owner publication between the read settlement and the commit drops the 
     'the final synchronous fence re-check rejects a seed whose owner changed before the commit')
 })
 
-test('a session replacement aborts the in-flight cold history scan', async () => {
-  const h = historyFenceHarness('direct')
-  const hydrated = h.init('session-a')
-  await flushDetached()
-  assert.equal(h.readSignals.length, 1, 'the production hydrate handed the reader an AbortSignal')
-  h.bumpTo('session-b')
-  assert.equal(h.readSignals[0]?.aborted, true, 'the replaced owner aborted the old scan')
-  await hydrated
-  await flushDetached()
-})
-
 test('a stale Direct cold recall read never overwrites a newer same-id generation', async () => {
   const h = historyFenceHarness('direct')
   const first = h.init('session-a')
@@ -917,6 +889,7 @@ test('a stale Direct cold recall read never overwrites a newer same-id generatio
   const second = h.init('session-b')
   await flushDetached()
   assert.equal(h.reads.length, 2)
+  assert.equal(h.readSignals[0]?.aborted, true, 'the replaced owner aborts the old scan')
   h.reads[1]!.resolve({ entries: ['b new seed'], writeIds: [] })
   await second
   await flushDetached()
