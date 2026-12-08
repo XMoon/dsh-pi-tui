@@ -104,6 +104,8 @@ export function fixedWaitHelpers(supportRoot = SUPPORT_ROOT) {
 export function fixedWaitsOf(rel, testRoot, helpers = fixedWaitHelpers()) {
   const source = readFileSync(join(testRoot, rel), 'utf8')
   const lines = source.split('\n')
+  const helperPatterns = [...helpers].map(helper =>
+    new RegExp(`\\b${helper}\\s*\\(\\s*(\\d[\\d_]{2,})?\\s*\\)`, 'u'))
   const found = []
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]
@@ -111,10 +113,7 @@ export function fixedWaitsOf(rel, testRoot, helpers = fixedWaitHelpers()) {
     // separator (`30_000`).
     const literal = /setTimeout\([^,]*,\s*\d[\d_]{2,}/u.test(line)
     // The shared-helper form.
-    const helperCall = [...helpers].some(helper => {
-      const pattern = new RegExp(`\\b${helper}\\s*\\(\\s*(\\d[\\d_]{2,})?\\s*\\)`, 'u')
-      return pattern.test(line)
-    })
+    const helperCall = helperPatterns.some(pattern => pattern.test(line))
     if (!literal && !helperCall) continue
     // A blind wait needs a stated reason in a COMMENT on the line itself or
     // the line above. The marker must be a comment: a word in a test NAME
