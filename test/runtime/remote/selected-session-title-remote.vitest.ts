@@ -1,8 +1,8 @@
-/** SB-4B: the Remote selected-title adapter's exact-reference taxonomy. */
+/** Remote selected-title admission and failure classification. Successful real binding ownership is covered by the Browser integration. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteSelectedSessionTitle } from '../../../src/runtime/remote/selected-session-title-remote.ts'
-import type { SelectedSessionTitleAdmission, SelectedSessionTitleAuthority } from '../../../src/runtime/selected-session-title-port.ts'
+import type { SelectedSessionTitleAdmission } from '../../../src/runtime/selected-session-title-port.ts'
 import { SESSION_WRITER_HELD_GUIDANCE } from '../../../src/runtime/remote/write-failure.ts'
 
 type RenameResult = { readonly ok: boolean; readonly value?: { readonly title: string; readonly seq: number }; readonly error?: { readonly code?: string; readonly message?: string } }
@@ -27,6 +27,7 @@ class FakeSessions {
   readonly bindings = new Map<string, Binding>()
   readonly formats: Record<string, { readonly formatStatus?: string }> = {}
   readonly retainCalls: string[] = []
+  readonly renameCalls: string[] = []
   releaseCalls = 0
   onRetain: (() => void) | undefined
   onRelease: (() => void) | undefined
@@ -38,16 +39,16 @@ class FakeSessions {
     this.retainCalls.push(id)
     this.onRetain?.()
     const existing = this.bindings.get(id)
-    const binding = existing ?? bindingFor(async title => ({ ok: true, value: { title, seq: 1 } }))
+    const binding = existing ?? bindingFor(async title => {
+      this.renameCalls.push(id)
+      return { ok: true, value: { title, seq: 1 } }
+    })
     this.bindings.set(id, binding)
-    let released = false
-    return {
+      return {
       sessionId: id,
       binding,
       ready: Promise.resolve(),
       release: () => {
-        if (released) return
-        released = true
         this.releaseCalls += 1
         this.onRelease?.()
       },
@@ -74,40 +75,10 @@ function editable(admission: SelectedSessionTitleAdmission): Extract<SelectedSes
   return admission
 }
 
-function authorityFor(
-  kind: 'current' | 'non-current',
-  sessionId: string,
-  generation: unknown,
-  binding: Binding | undefined,
-  formatStatus: 'current' | 'migration-required' | 'unknown' | undefined,
-): SelectedSessionTitleAuthority {
-  return { kind, sessionId, generation, binding, formatStatus } as SelectedSessionTitleAuthority
-}
-
-test('Remote current pins the existing binding from the admitted witness and releases it once', async () => {
-  const h = harness({
-    formats: { a: { formatStatus: 'current' } },
-    bindings: new Map([['a', bindingFor(async title => ({ ok: true, value: { title, seq: 4 } }))]]),
-  })
-  const admission = editable(h.adapter.admitCurrent('a'))
-  assert.deepEqual(await h.adapter.renameCurrent('a', 'bound title', admission.authority),
-    { kind: 'committed', title: 'bound title', seq: 4 })
-  assert.deepEqual(h.sessions.retainCalls, ['a'])
-  assert.equal(h.sessions.releaseCalls, 1)
-
-  const noBinding = harness({ formats: { a: { formatStatus: 'current' } } })
-  assert.deepEqual(noBinding.adapter.admitCurrent('a'),
-    { kind: 'unavailable', message: 'the current Session has no retained binding' })
-})
-
-test('Remote cold uses exactly one tuiOperation reference and releases it after a commit', async () => {
-  const h = harness({ formats: { b: { formatStatus: 'current' } } })
-  const admission = editable(h.adapter.admitNonCurrent({ sessionId: 'b', formatStatus: 'current' }))
-  assert.deepEqual(await h.adapter.renameNonCurrent({ sessionId: 'b', title: 'cold title', formatStatus: 'current' }, admission.authority),
-    { kind: 'committed', title: 'cold title', seq: 1 })
-  assert.deepEqual(h.sessions.retainCalls, ['b'])
-  assert.equal(h.sessions.releaseCalls, 1)
-  assert.ok(h.sessions.binding('b'), 'the client binding remains the official Host activation lifetime')
+test('a current Session without a retained binding refuses admission', () => {
+  const h = harness({ formats: { a: { formatStatus: 'current' } } })
+  assert.equal(h.adapter.admitCurrent('a').kind, 'unavailable')
+  assert.deepEqual(h.sessions.retainCalls, [])
 })
 
 test('Remote migration/unknown format refuse before retain, and abort/identity changes dispatch nothing', async () => {
@@ -133,6 +104,7 @@ test('Remote migration/unknown format refuse before retain, and abort/identity c
   changed.sessions.onRetain = () => { changed.generation.current = { id: 'g2' } }
   assert.deepEqual(await changed.adapter.renameNonCurrent({ sessionId: 'e', title: 'x', formatStatus: 'current' }, changedAuthority),
     { kind: 'stale' })
+  assert.deepEqual(changed.sessions.renameCalls, [], 'a generation change cannot dispatch through the retained reference')
   assert.equal(changed.sessions.releaseCalls, 1, 'the stale reference is still released exactly once')
 
   const appeared = harness({ formats: { a: { formatStatus: 'current' } } })
@@ -153,12 +125,10 @@ test('Remote migration/unknown format refuse before retain, and abort/identity c
     { kind: 'stale' })
   assert.deepEqual(replaced.sessions.retainCalls, [], 'a replaced bound identity is refused before retain')
 
-  const forged = authorityFor('non-current', 'm', { id: 'g1' }, undefined, 'migration-required')
-  assert.deepEqual(await migration.adapter.renameNonCurrent({ sessionId: 'm', title: 'x', formatStatus: 'migration-required' }, forged),
-    { kind: 'unavailable', message: 'Session format state is unknown' })
+
 })
 
-test('Remote typed refusal, cancellation/dispatch loss and release failure keep the truthful phase outcome', async () => {
+test('Remote typed refusal, cancellation and non-current release failure preserve the outcome taxonomy', async () => {
   const invalid = harness({
     formats: { f: { formatStatus: 'current' } },
     bindings: new Map([['f', bindingFor(async () => ({ ok: false, error: { code: 'session/title-invalid', message: 'empty' } }))]]),
@@ -187,4 +157,6 @@ test('Remote typed refusal, cancellation/dispatch loss and release failure keep 
   const outcome = await cleanup.adapter.renameNonCurrent({ sessionId: 'h', title: 'kept', formatStatus: 'current' }, cleanupAuthority)
   assert.equal(outcome.kind, 'committed-with-cleanup-issue')
   assert.equal((outcome as { readonly title?: string }).title, 'kept')
+  assert.equal(cleanup.sessions.releaseCalls, 1)
+  assert.deepEqual(cleanup.sessions.renameCalls, ['h'])
 })

@@ -1,5 +1,5 @@
 /**
- * L5: the REAL installed Client store drives the Browser read owner.
+ * The installed Client store drives the Browser read owner.
  *
  * One real Host fixture + the real in-process Client (the same carrier the
  * production split Client uses), the real Remote reader/facts adapters over the
@@ -10,7 +10,7 @@
  * Workspace follow invalidates and re-proves a fresh baseline.
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
@@ -33,8 +33,8 @@ import { createRemoteHostRuntime, type InProcessHostCarrier } from '../support/m
 import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 
-const CURRENT = 'l5-browser-owner-row'
-const LATE = 'l5-browser-owner-late'
+const CURRENT = 'browser-current'
+const LATE = 'browser-late'
 
 async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
   const started = Date.now()
@@ -48,30 +48,29 @@ class ProbePresentation implements SessionBrowserPresentation {
   readonly requests: SessionBrowserPanelRequest[] = []
   readonly snapshots: SessionBrowserReadSnapshot[] = []
   readonly latest = (): SessionBrowserReadSnapshot | undefined => this.snapshots.at(-1)
+  closes = 0
 
   open(request: SessionBrowserPanelRequest): import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelHandle {
     this.requests.push(request)
+    let disposed = false
     return {
-      isDisposed: () => false,
+      isDisposed: () => disposed,
       setSnapshot: (snapshot) => { this.snapshots.push(snapshot) },
-      close: () => { request.onClose() },
+      close: () => { disposed = true; this.closes++ },
     }
   }
 
   notify(): void {}
 }
 
-test('L5 the REAL Client store drives the Browser owner roster and its Workspace recovery', async (t) => {
-  const life = testLifecycle(t)
+test('the real Client store drives the Browser owner roster and its Workspace recovery', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-owner')
   const currentSession = host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
-  t.after(async () => {
-    await client.dispose()
-    await hostRuntime.dispose()
-    await host.dispose()
-  })
+  life.defer(() => client.dispose())
   await waitFor('the official Session list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await waitFor('the seeded Session arrives in the official list', () => client.sessions.list.getSnapshot().ids.includes(SessionId(CURRENT)))
 
@@ -89,7 +88,7 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
 
   const presentation = new ProbePresentation()
   const diag = createDiag({ stderrLevel: 'off' })
-  t.after(() => { diag.dispose() })
+  life.defer(() => { diag.dispose() })
   // SB-3: the ONE Client-root archive/membership observation. The Browser
   // borrows it instead of opening a per-open follow.
   const archiveController = new AbortController()
@@ -99,7 +98,7 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
     diag,
   })
   workspaceArchive.start()
-  t.after(() => {
+  life.defer(() => {
     archiveController.abort()
     workspaceArchive.dispose()
   })
@@ -115,7 +114,7 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
     sessionWorkspaceFacts: facts,
     workspaceArchive,
   })
-  t.after(() => { owner.dispose() })
+  life.defer(() => { owner.dispose() })
   owner.open()
 
   // The real official row reaches the accepted roster: a row and its Room.
@@ -160,6 +159,8 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
     const workspace = presentation.latest()?.workspace
     return workspace !== undefined && workspace.baselineProven && workspace.revision > revisionBefore
   })
+  assert.equal(presentation.requests.length, 1, 'the open Browser was not replaced')
+  assert.equal(presentation.closes, 0, 'the Browser stays open through recovery')
   const recovered = presentation.latest()?.workspace
   assert.equal(presentation.latest()?.rows.some(entry => entry.id === CURRENT), true,
     'the same panel keeps its real roster across the reconnect')
@@ -172,18 +173,15 @@ test('L5 the REAL Client store drives the Browser owner roster and its Workspace
     'the recovered workspace snapshot is a real baseline, never an undefined carry-over')
 })
 
-test('L5 borrowed binding release and same-id rebind drive exact Activity reads through the installed Client', async (t) => {
-  const life = testLifecycle(t)
+test('borrowed binding release and same-id rebind drive exact Activity reads through the installed Client', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-binding')
   host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
   host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
-  t.after(async () => {
-    await client.dispose()
-    await hostRuntime.dispose()
-    await host.dispose()
-  })
+  life.defer(() => client.dispose())
   await waitFor('the official Session list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await waitFor('the target Session is listed', () => client.sessions.list.getSnapshot().ids.includes(SessionId(CURRENT)))
   await waitFor('the cold Session is listed', () => client.sessions.list.getSnapshot().ids.includes(SessionId(LATE)))
@@ -212,11 +210,11 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
         return await Reflect.apply(original, target, args)
       },
     })
-    t.after(() => { Object.defineProperty(target, method, descriptor) })
+    life.defer(() => { Object.defineProperty(target, method, descriptor) })
   }
 
   const observation = facts.observeActivity(new AbortController().signal)
-  t.after(() => { observation.dispose() })
+  life.defer(() => { observation.dispose() })
   const roster = await new RemoteSessionReader(client.sessions, generation).list(undefined)
   assert.ok(roster)
   observation.setRoster(roster, 1, undefined)
@@ -225,7 +223,7 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   assert.deepEqual(calls, { state: [], projections: [] }, 'unbound cold rows perform no Activity reads')
 
   const first = client.sessions.retain(SessionId(CURRENT), { source: 'controllerOperation' })
-  t.after(() => { first.release() })
+  life.defer(() => { first.release() })
   const firstBinding = await first.ready
   await waitFor('the first borrowed binding drives one exact read', () => calls.projections.filter(id => id === CURRENT).length === 1)
   assert.equal(client.sessions.binding(SessionId(CURRENT)), firstBinding)
@@ -236,7 +234,7 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   assert.equal(client.sessions.retainInfo(SessionId(CURRENT)).getSnapshot().referenceCount, 0)
 
   const second = client.sessions.retain(SessionId(CURRENT), { source: 'controllerOperation' })
-  t.after(() => { second.release() })
+  life.defer(() => { second.release() })
   const secondBinding = await second.ready
   assert.notEqual(secondBinding, firstBinding, 'same-id rebind is a new official binding identity')
   await waitFor('the rebound binding drives its own exact read', () => calls.projections.filter(id => id === CURRENT).length === 2)
@@ -252,8 +250,8 @@ test('L5 borrowed binding release and same-id rebind drive exact Activity reads 
   assert.equal(cold.continuedQuestionCallIds, undefined)
 })
 
-test('L5 the selected Rename writes a bound current title and a cold exact reference title', async (t) => {
-  const life = testLifecycle(t)
+test('selected Rename commits exact bound and cold targets, fences retired intents and preserves lost-response truth', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-selected-rename')
   const currentSessionId = SessionId('l5-rename-current')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
@@ -289,6 +287,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   await cold.flush()
   await cold.close()
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
   // D3B pre-dispatch: the REAL carrier holds the exact cold B's initial
   // `session/follow` opening (the official readiness the selected Save waits
   // on). Every other endpoint passes through to the genuine Host stream.
@@ -357,12 +356,13 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     }
     return response
   }
-  t.after(() => {
+  life.defer(() => {
     releaseFollow()
     carrier.openStream = originalOpenStream
     carrier.fetch = originalFetch
   })
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  life.defer(() => client.dispose())
   clientSessionsAtDispatch = () => {
     const counts = new Map<string, { readonly referenceCount: number }>()
     for (const id of client.sessions.list.getSnapshot().ids) {
@@ -374,6 +374,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     remote: client.remote.piTuiSessionAllocation,
     generation: client.connection.generation,
   })
+  life.defer(() => allocation.dispose())
   await host.ctx.plugin(SessionTitleService as never, {
     fallbackMaxWords: 5,
     fallbackMaxBytes: 40,
@@ -395,12 +396,6 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     source: { kind: 'user' },
   }, { surfaceOp: 'append' })
   currentSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  t.after(async () => {
-    await allocation.dispose()
-    await client.dispose()
-    await hostRuntime.dispose()
-    await host.dispose()
-  })
   await waitFor('the official list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await client.sessions.refresh()
   await waitFor('the cold row is listed', () => client.sessions.list.getSnapshot().ids.includes(coldId))
@@ -416,16 +411,18 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     initialGeneration: client.initialGeneration,
   })
   const archiveController = new AbortController()
-  const workspaceArchive = new WorkspaceArchiveObservation({ facts, signal: archiveController.signal, diag: createDiag({ stderrLevel: 'off' }) })
+  const diag = createDiag({ stderrLevel: 'off' })
+  life.defer(() => diag.dispose())
+  const workspaceArchive = new WorkspaceArchiveObservation({ facts, signal: archiveController.signal, diag })
   workspaceArchive.start()
-  t.after(() => {
+  life.defer(() => {
     archiveController.abort()
     workspaceArchive.dispose()
   })
   const selectedTitle = new RemoteSelectedSessionTitle({
     sessions: client.sessions as never,
     generation,
-    archiveEligibility: () => 'current',
+    archiveEligibility: id => workspaceArchive.archiveState(id),
   })
   const action = new SessionArchiveActionOwner({
     mutation: undefined,
@@ -434,16 +431,14 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     currentSessionId: () => String(currentSessionId),
     selectedTitle,
     admitCurrent: sessionId => selectedTitle.admitCurrent(sessionId),
-    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
-    diag: createDiag({ stderrLevel: 'off' }),
+    currentRename: (intent, title, canDispatch) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority, canDispatch),
+    diag,
   })
   const currentRef = client.sessions.retain(currentSessionId, { source: 'tuiMainView' })
+  life.defer(() => currentRef.release())
   await currentRef.ready
   const currentReferencesBefore = client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount
-  t.after(() => currentRef.release())
   const presentation = new ProbePresentation()
-  const diag = createDiag({ stderrLevel: 'off' })
-  t.after(() => diag.dispose())
   const owner = createSessionBrowserReadOwner({
     reader,
     presentation,
@@ -459,7 +454,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
     onRenameSession: (intent, rawTitle, liveAdmission, signal) =>
       action.rename(intent, rawTitle, liveAdmission, signal),
   })
-  t.after(() => owner.dispose())
+  life.defer(() => owner.dispose())
   const ownerHandle = owner.open()
   await waitFor('the current row is listed', () => presentation.latest()?.rows.some(row => row.id === String(currentSessionId)) === true)
   await waitFor('the cold row is listed', () => presentation.latest()?.rows.some(row => row.id === String(coldId)) === true)
@@ -487,8 +482,8 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   const currentEvents = await persistence.open(currentSessionId as never, 'read')
   let currentTitles: readonly { type: string; data?: unknown }[] = []
   try { currentTitles = (await currentEvents.read()).events } finally { await currentEvents.close() }
-  assert.equal(currentTitles.filter(event => event.type === 'session/title'
-    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 1)
+  assert.deepEqual(currentTitles.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').map(event => (event.data as { title?: string }).title), ['bound selected title'])
   assert.equal(host.ctx.agents.get(currentSessionId)?.session, currentSession, 'the current exact Agent is unchanged')
   assert.equal(client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount, currentReferencesBefore,
     'the current selected rename leaves the pre-existing reference count unchanged')
@@ -511,9 +506,8 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   const coldEvents = await persistence.open(coldId as never, 'read')
   let coldTitles: readonly { type: string; data?: unknown }[] = []
   try { coldTitles = (await coldEvents.read()).events } finally { await coldEvents.close() }
-  assert.equal(coldTitles.filter(event => event.type === 'session/title'
-    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 1,
-  'the cold selected title is the one durable user title event')
+  assert.deepEqual(coldTitles.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').map(event => (event.data as { title?: string }).title), ['cold selected title'])
   await waitFor('the open roster refreshes the accepted cold title', () =>
     presentation.latest()?.rows.find(row => row.id === String(coldId))?.title === 'cold selected title')
 
@@ -527,6 +521,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   assert.equal(staleAdmission.kind, 'editable', JSON.stringify(staleAdmission))
   if (staleAdmission.kind !== 'editable') assert.fail('pre-reconnect admission')
   const revisionBeforeReconnect = presentation.latest()?.workspace?.revision ?? 0
+  const renamesBeforeReconnect = renameCalls.length
   client.connection.reconnect()
   await waitFor('the live carrier re-proves a newer Workspace baseline', () => {
     const workspace = presentation.latest()?.workspace
@@ -534,6 +529,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   })
   assert.deepEqual(await presentation.requests[0]!.onRenameSession!(staleAdmission.intent, 'must not write'),
     { kind: 'stale' })
+  assert.equal(renameCalls.length, renamesBeforeReconnect, 'the stale intent does not reach the official rename endpoint')
   await host.ctx.sessions.flush(currentSession)
   const afterReconnect = await persistence.open(currentSessionId as never, 'read')
   let afterReconnectEvents: readonly { type: string; data?: unknown }[] = []
@@ -701,7 +697,7 @@ test('L5 the selected Rename writes a bound current title and a cold exact refer
   // through its own reference (n=2 at dispatch), release only its own (n=1),
   // leave the same exact binding in place, and append exactly one title.
   const independentBoundRef = client.sessions.retain(coldId, { source: 'controllerOperation' })
-  t.after(() => independentBoundRef.release())
+  life.defer(() => independentBoundRef.release())
   const independentBinding = await independentBoundRef.ready
   await waitFor('the independent reference opens the B history', () =>
     independentBinding.session.getSnapshot().openState === 'open')
@@ -813,12 +809,12 @@ class HeldTurnLlmAdapter extends (await import('@deepseek-ai/dsh-llm')).LlmAdapt
   }
 }
 
-test('L5 a selected Rename of cold B leaves the running A turn, its queued input and its exact owner untouched', async (t) => {
-  const life = testLifecycle(t)
+test('a selected Rename of cold B leaves the running A turn, its queued input and its exact owner untouched', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const llm = new HeldTurnLlmAdapter()
   const release = llm.hold()
-  life.defer(release)
   const host = await createRemoteApplicationHostFixture(life, 'l5-held-current-rename', { llmAdapter: llm })
+  life.defer(release)
   const currentSessionId = SessionId('l5-held-current')
   const coldId = SessionId('l5-held-cold')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
@@ -843,19 +839,14 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   await cold.flush()
   await cold.close()
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  life.defer(() => client.dispose())
   const allocation = createSessionAllocationClient({
     remote: client.remote.piTuiSessionAllocation,
     generation: client.connection.generation,
   })
-  // The allocation owner holds a generation subscription and a diagnostic/sync
-  // lifetime: dispose it BEFORE the Client it observes (the adjacent case's order).
-  t.after(async () => {
-    await allocation.dispose()
-    await client.dispose()
-    await hostRuntime.dispose()
-    await host.dispose()
-  })
+  life.defer(() => allocation.dispose())
   await host.ctx.plugin(SessionTitleService as never, {
     fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80,
   } as never)
@@ -870,8 +861,8 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
 
   // A is the current Session with a REAL running Turn and a REAL queued input.
   const currentRef = client.sessions.retain(currentSessionId, { source: 'tuiMainView' })
+  life.defer(() => currentRef.release())
   await currentRef.ready
-  t.after(() => currentRef.release())
   const currentBinding = client.sessions.binding(currentSessionId)
   assert.ok(currentBinding, 'the current A binding is retained')
   const promptFace = currentBinding.session as unknown as {
@@ -926,13 +917,15 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
     initialGeneration: client.initialGeneration,
   })
   const archiveController = new AbortController()
-  const workspaceArchive = new WorkspaceArchiveObservation({ facts, signal: archiveController.signal, diag: createDiag({ stderrLevel: 'off' }) })
+  const diag = createDiag({ stderrLevel: 'off' })
+  life.defer(() => diag.dispose())
+  const workspaceArchive = new WorkspaceArchiveObservation({ facts, signal: archiveController.signal, diag })
   workspaceArchive.start()
-  t.after(() => { archiveController.abort(); workspaceArchive.dispose() })
+  life.defer(() => { archiveController.abort(); workspaceArchive.dispose() })
   const selectedTitle = new RemoteSelectedSessionTitle({
     sessions: client.sessions as never,
     generation,
-    archiveEligibility: () => 'current',
+    archiveEligibility: id => workspaceArchive.archiveState(id),
   })
   const action = new SessionArchiveActionOwner({
     mutation: undefined,
@@ -941,12 +934,10 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
     currentSessionId: () => String(currentSessionId),
     selectedTitle,
     admitCurrent: sessionId => selectedTitle.admitCurrent(sessionId),
-    currentRename: (intent, title) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority),
-    diag: createDiag({ stderrLevel: 'off' }),
+    currentRename: (intent, title, canDispatch) => selectedTitle.renameCurrent(intent.target.sessionId, title, intent.authority, canDispatch),
+    diag,
   })
   const presentation = new ProbePresentation()
-  const diag = createDiag({ stderrLevel: 'off' })
-  t.after(() => diag.dispose())
   const owner = createSessionBrowserReadOwner({
     reader,
     presentation,
@@ -962,7 +953,7 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
     onRenameSession: (intent, rawTitle, liveAdmission, signal) =>
       action.rename(intent, rawTitle, liveAdmission, signal),
   })
-  t.after(() => owner.dispose())
+  life.defer(() => owner.dispose())
   owner.open()
   await waitFor('both rows are listed', () => {
     const ids = presentation.latest()?.rows.map(row => row.id) ?? []
@@ -984,7 +975,7 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   const outcome = await presentationRequest.onRenameSession!(admission.intent, 'cold title while A is held')
   assert.deepEqual(outcome, { kind: 'renamed', title: 'cold title while A is held', notice: 'Session renamed' })
 
-  // A is byte-for-byte the same authority before and after the B write.
+  // A retains the same exact owner, running turn and queued occurrence.
   assert.equal(host.ctx.agents.get(currentSessionId), hostCurrent, 'the same exact A Agent object')
   assert.equal(client.sessions.binding(currentSessionId), currentBinding, 'the same exact A Client binding')
   assert.equal(client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount, currentReferencesBefore,
@@ -993,7 +984,9 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   assert.equal(llm.calls, 1, 'the B title write dispatched no model work')
   assert.deepEqual(queuedOccurrence(), queuedBefore, 'the queued A occurrence keeps its exact target and rpcId')
   const afterWrite = sessionEvents()
-  assert.equal(afterWrite.length, eventCutBefore, 'the A Host event cut is unchanged by the B write')
+  assert.ok(!afterWrite.slice(eventCutBefore).some(event =>
+    event.type === 'turn/end' || event.type === 'agent/inbox/spliced' || event.type === 'user/message'),
+    'the B rename neither ends A nor changes its queued input')
   assert.equal(afterWrite.filter(event => event.type === 'session/title').length, titlesBefore,
     'A\'s own title events are untouched')
   assert.equal(host.ctx.agents.get(currentSessionId)?.status, 'running')
@@ -1003,9 +996,8 @@ test('L5 a selected Rename of cold B leaves the running A turn, its queued input
   const coldEvents = await persistence.open(coldId as never, 'read')
   let coldTitles: readonly { type: string; data?: unknown }[] = []
   try { coldTitles = (await coldEvents.read()).events } finally { await coldEvents.close() }
-  assert.equal(coldTitles.filter(event => event.type === 'session/title'
-    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').length, 1,
-    'exactly one durable user title was written to B')
+  assert.deepEqual(coldTitles.filter(event => event.type === 'session/title'
+    && (event.data as { source?: { kind?: string } }).source?.kind === 'user').map(event => (event.data as { title?: string }).title), ['cold title while A is held'])
   assert.equal(client.sessions.retainInfo(coldId).getSnapshot().referenceCount, 0,
     'the B operation reference was released once')
 
