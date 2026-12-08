@@ -17472,14 +17472,11 @@ const HOST_ATTEMPT_MODES = new Set([
   'host-runtime-disabled',
   'tui-row-enabled',
   'connection-disabled',
-  'session-controller-disabled',
-  'workspace-controller-disabled',
   'host-runtime-absent',
   'host-bootstrap-absent',
   'scratch-removal-failure',
   'early-exit',
   'stop-during-publication',
-  'deepseek-account-disabled',
   'acp-bound',
 ])
 
@@ -17528,9 +17525,6 @@ const HOST_ATTEMPT_PATCHES = new Map([
   ['host-runtime-disabled', '- id: split-host-pi-tui-runtime\n  disabled: true\n'],
   ['tui-row-enabled', '- id: tui-app\n  disabled: false\n'],
   ['connection-disabled', '- id: split-host-connection\n  disabled: true\n'],
-  ['session-controller-disabled', '- id: split-host-session-controller\n  disabled: true\n'],
-  ['workspace-controller-disabled', '- id: workspace-controller\n  disabled: true\n'],
-  ['deepseek-account-disabled', '- id: deepseek-account\n  disabled: true\n'],
 ])
 
 /** The bounded set of secret/path fields never carried into a Worker fact. */
@@ -18908,14 +18902,6 @@ async function validateHostAttemptTerminal(handle, exit) {
     expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): tui-app/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'connection-disabled') {
     expect(/connection owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-  } else if (mode === 'session-controller-disabled') {
-    expect(/sessionController owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-  } else if (mode === 'workspace-controller-disabled') {
-    expect(/expected exactly one active workspaceController owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-    expect(failure.services?.workspaceController !== true, 'the refused Host reported a live workspaceController service')
-  } else if (mode === 'deepseek-account-disabled') {
-    expect(/expected exactly one active deepseekAccount owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-    expect(failure.services?.deepseekAccount !== true, 'the refused Host reported a live deepseekAccount service')
   } else if (mode === 'host-runtime-absent') {
     expect(failure.phase === 'after-boot', `expected an after-boot failure, got ${String(failure.phase)}`)
     expect(

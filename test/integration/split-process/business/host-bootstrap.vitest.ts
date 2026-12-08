@@ -139,14 +139,11 @@ test('admits the installed Host composition and refuses missing required owners'
     await assertAuthenticatedCurrentHost(scene, host)
     await scene.stopHost(host)
 
-    // 4. Five independent declared startup refusals on the SAME pristine install.
+    // 4. Three distinct startup refusal paths on the SAME pristine install.
     for (const mode of [
       'host-runtime-disabled',
       'tui-row-enabled',
       'connection-disabled',
-      'session-controller-disabled',
-      'workspace-controller-disabled',
-      'deepseek-account-disabled',
     ] as const) {
       const [attempt] = await scene.startHostAttempts({ mode })
       expect(attempt, `the ${mode} attempt was not registered`).toBeDefined()

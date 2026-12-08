@@ -827,14 +827,11 @@ export type HostAttemptMode =
   | 'host-runtime-disabled'
   | 'tui-row-enabled'
   | 'connection-disabled'
-  | 'session-controller-disabled'
-  | 'workspace-controller-disabled'
   | 'host-runtime-absent'
   | 'host-bootstrap-absent'
   | 'scratch-removal-failure'
   | 'early-exit'
   | 'stop-during-publication'
-  | 'deepseek-account-disabled'
   | 'acp-bound'
 
 export type QualificationClientMode =
