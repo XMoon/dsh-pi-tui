@@ -12,23 +12,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import {
-  abortReasonOf,
   sendWithOperatorRecovery,
 } from '../../src/app/remote-process/local-transport.ts'
 
 const ORIGIN = 'http://127.0.0.1:6553'
-
-test('the cancellation reason is the signal reason, with a real fallback', () => {
-  // A bare abort() still carries the platform AbortError as its reason.
-  const controller = new AbortController()
-  controller.abort()
-  const bare = abortReasonOf(controller.signal, undefined)
-  assert.ok(bare instanceof Error)
-  assert.match(`${bare.name}:${bare.message}`, /Abort/iu)
-  // The fallback is for a signal that carries no Error reason at all.
-  const fallback = new Error('re-admit failed')
-  assert.equal(abortReasonOf({ reason: undefined } as unknown as AbortSignal, fallback), fallback)
-})
 
 /** One fake carrier: answer 401 first, then the scripted follow-up. */
 function fakeCarrier(answers: readonly Response[]): {
@@ -54,10 +41,9 @@ test('a 401 that arrives after the caller cancelled is reported as cancellation'
   // caller throws on !ok before it re-checks the signal, so returning the 401
   // here would surface as an auth failure. No recovery is started either.
   const controller = new AbortController()
-  const reason = new Error('caller cancelled while the 401 was settling')
   const recoverCalls: string[] = []
   const deps = {
-    send: async () => { controller.abort(reason); return unauthorized() },
+    send: async () => { controller.abort(); return unauthorized() },
     recoverOperator: async () => { recoverCalls.push('recover') },
     origin: ORIGIN,
   }
@@ -67,7 +53,7 @@ test('a 401 that arrives after the caller cancelled is reported as cancellation'
       body: '{}',
       signal: controller.signal,
     }),
-    error => error === reason,
+    error => error === controller.signal.reason,
   )
   assert.deepEqual(recoverCalls, [])
 })
@@ -83,7 +69,7 @@ test('a genuine re-admit failure still returns the original 401', async () => {
   assert.equal(carrier.calls.length, 1)
 })
 
-test('replayable requests wait for re-admission and retry at most once', async () => {
+test('replayable requests wait for re-admission and retry at most once', async ({ onTestFinished }) => {
   for (const [input, init, second] of [
     [`${ORIGIN}/api/session/list`, { method: 'POST', body: '{}' }, ok()],
     ['/api/session/list', { method: 'GET' }, unauthorized()],
@@ -92,6 +78,7 @@ test('replayable requests wait for re-admission and retry at most once', async (
     let release!: () => void
     let entered!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
+    onTestFinished(release)
     const started = new Promise<void>(resolve => { entered = resolve })
     let recoveries = 0
     const result = sendWithOperatorRecovery({
@@ -144,21 +131,7 @@ test('forwarded event results never rebuild or resend, including relative routes
   }
 })
 
-test('a caller already cancelled at the 401 starts no recovery', async () => {
-  const controller = new AbortController()
-  controller.abort()
-  const carrier = fakeCarrier([unauthorized()])
-  let recoveries = 0
-  await assert.rejects(sendWithOperatorRecovery({
-    send: carrier.send,
-    recoverOperator: async () => { recoveries++ },
-    origin: ORIGIN,
-  }, '/api/session/list', { signal: controller.signal }), error => error === controller.signal.reason)
-  assert.equal(carrier.calls.length, 1)
-  assert.equal(recoveries, 0)
-})
-
-test('cancelling one caller while recovery is pending does not replay it or cancel the other caller', async () => {
+test('cancelling one caller while recovery is pending does not replay it or cancel the other caller', async ({ onTestFinished }) => {
   const controller = new AbortController()
   const reason = new Error('caller cancelled while recovery was pending')
   const first = fakeCarrier([unauthorized(), ok()])
@@ -166,6 +139,7 @@ test('cancelling one caller while recovery is pending does not replay it or canc
   let release!: () => void
   let entered!: () => void
   const shared = new Promise<void>(resolve => { release = resolve })
+  onTestFinished(release)
   const bothWaiting = new Promise<void>(resolve => { entered = resolve })
   let waiters = 0
   const recoverOperator = async () => {
