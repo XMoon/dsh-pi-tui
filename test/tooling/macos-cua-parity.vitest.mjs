@@ -8,11 +8,11 @@
  * isolated profile, Host, helper or OS authorization can start. It does NOT
  * prove native CUA, the Question seat, the Attachment sink or macOS TCC.
  *
- * @module macos-cua-parity.test
+ * @module macos-cua-parity.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -105,8 +105,8 @@ function candidateFixture(life) {
   return tarball
 }
 
-test('a missing or extra candidate is refused before a work root, profile or Host exists', (t) => {
-  const life = testLifecycle(t)
+test('a missing or extra candidate is refused before a work root, profile or Host exists', { timeout: 65_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dirs = privateRunDirs(life)
   const env = laneEnvironment(dirs)
   const fixture = candidateFixture(life)
@@ -123,8 +123,8 @@ test('a missing or extra candidate is refused before a work root, profile or Hos
   assertNoSideEffects(dirs)
 })
 
-test('a non-macOS host is refused before the candidate install, tmux scene or Host starts', (t) => {
-  const life = testLifecycle(t)
+test('a non-macOS host is refused before the candidate install, tmux scene or Host starts', { timeout: 65_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dirs = privateRunDirs(life)
   const env = laneEnvironment(dirs)
   const fixture = candidateFixture(life)
@@ -140,8 +140,8 @@ test('a non-macOS host is refused before the candidate install, tmux scene or Ho
   assertNoSideEffects(dirs)
 })
 
-test('an invalid candidate tarball is refused before the isolated profile or any Host command runs', (t) => {
-  const life = testLifecycle(t)
+test('an invalid candidate tarball is refused before the isolated profile or any Host command runs', { timeout: 65_000 }, (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dirs = privateRunDirs(life)
   const env = laneEnvironment(dirs)
   const invalid = join(life.tempDir('cua-invalid-'), 'not-a-tarball.tgz')
@@ -156,7 +156,7 @@ test('an invalid candidate tarball is refused before the isolated profile or any
   assertNoSideEffects(dirs)
 })
 
-test('--help alone exits zero and names the operator model/credential inputs', () => {
+test('--help alone exits zero and names the operator model/credential inputs', { timeout: 35_000 }, () => {
   const result = spawnSync(process.execPath, [SCRIPT, '--help'], {
     cwd: ROOT,
     env: { ...process.env },

@@ -167,8 +167,8 @@ function assertProfileComposition({ profileDir, tarball, invocation, env }) {
 
   // The user patch layer: a POSITIVE allowlist, never an enumeration of the
   // patch operations we happen to remember. The only acceptable layer is the
-  // empty list or the candidate's own shipped `tui-app` config row, so every
-  // other row form (insert / disabled / override / name / group / intercept /
+  // empty list, so every row (including the candidate's own config row) and
+  // other form (insert / disabled / override / name / group / intercept /
   // isolate) and any unknown row key fails.
   const userPatchPath = join(profileDir, 'cordis.patch.yml')
   if (!existsSync(userPatchPath)) {
@@ -319,7 +319,9 @@ function userPatchViolations(text) {
     .split(/\r?\n/u)
     .map(line => line.trim())
     .filter(line => line !== '' && !line.startsWith('#'))
-  return lines.filter(line => line !== '[]')
+  const violations = lines.filter(line => line !== '[]')
+  if (violations.length > 0) return violations
+  return lines.length === 1 ? [] : ['expected exactly one empty list']
 }
 
 /** Find the durable JSONL artifact of one session under $DSH_HOME/sessions.

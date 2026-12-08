@@ -475,7 +475,7 @@ written `0600` under `MACOS_CUA_EVIDENCE_DIR` or a fresh private directory.
 The lane is never part of `mise run test`, `pack:release`, the packed Split
 qualification or a
 Linux CI lane. Its L0 input/opt-in guard is
-`test/tooling/macos-cua-parity.test.mjs`.
+`test/tooling/macos-cua-parity.vitest.mjs`.
 
 ### Split-process Vitest E2E
 

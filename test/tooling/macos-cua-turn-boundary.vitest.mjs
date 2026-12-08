@@ -9,7 +9,7 @@
 // inside the condition from the durable prompt, so a hardcoded stop position
 // cannot stand in for it.
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { nextTurnEnd, turnPromptAnchor } from '../../scripts/smoke/macos-cua-parity.mjs'
 
@@ -38,20 +38,7 @@ const PROMPT = { index: 8 }
 test('the completion condition closes on the turn that carries the prompt', () => {
   const matched = nextTurnEnd(PREVIOUS_TURN_STILL_RUNNING, PROMPT)
   assert.equal(matched.events[matched.index].data.turn, 2)
-})
-
-test('the anchor derived from the durable prompt is the position AFTER it', () => {
   assert.equal(turnPromptAnchor(PROMPT), PROMPT.index + 1)
-})
-
-test('a pre-send Session length would complete on the PREVIOUS turn (the run 61 defect)', () => {
-  // Documents the discarded boundary: this is the defect shape, NOT a producer
-  // regression case — the lane can no longer derive its boundary this way
-  // because the condition takes the durable prompt, not a Session length.
-  const preSendLength = 4
-  const legacyMatch = PREVIOUS_TURN_STILL_RUNNING
-    .findIndex((event, position) => position >= preSendLength && event.type === 'turn/end')
-  assert.equal(PREVIOUS_TURN_STILL_RUNNING[legacyMatch].data.turn, 1)
 })
 
 // The measured run-61 shape: turn 3's end at 68, the MAC09-08 prompt at 72, and

@@ -539,7 +539,7 @@ const DIRECT_SCHEDULE_PREREQUISITE_IDS: readonly string[] = [
 ]
 
 /** The generated bundle-layer declaration of the official Web roster. It is a
- * tracked artifact; `test/tooling/web-access-patch.test.mjs` keeps it in sync. */
+ * tracked artifact; `test/tooling/web-access-patch.vitest.mjs` keeps it in sync. */
 const WEB_ENTRIES = parseYaml(
   readFileSync(new URL('../../generated/web-access/cordis.patch.yml', import.meta.url), 'utf8'),
   {
