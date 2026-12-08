@@ -667,4 +667,3 @@ test('a rejected prompt (followup throws) never fires onAccepted', async () => {
   assert.equal(outcome.kind, 'rejected')
   assert.equal(accepted, 0)
 })
-
