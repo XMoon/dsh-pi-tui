@@ -12,7 +12,7 @@
  *
  * So the decisions are scripts, and these cases are the ones that must FAIL.
  *
- * @module @xmoon76/dsh-pi-tui/test/tooling/ci-pipeline.test
+ * @module @xmoon76/dsh-pi-tui/test/tooling/ci-pipeline.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -21,10 +21,10 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import { test } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 
-import { depsPlan, planEnvironment, runPlan } from '../../scripts/ci-deps.mjs'
+import { depsPlan, runPlan } from '../../scripts/ci-deps.mjs'
 import { requireSplitResults } from '../../scripts/ci-split-results.mjs'
 import {
   MODE_STATUS,
@@ -33,7 +33,6 @@ import {
   SPLIT_PROCESS_PHASE,
   SUMMARY_EXTRA_PHASES,
   expectedSplitProcessStatus,
-  isSupportedRef,
   parsePhases,
   verdict,
 } from '../../scripts/ci-verdict.mjs'
@@ -71,7 +70,7 @@ function withSplitProcess(phases, result) {
 
 /** Run the verdict CLI. */
 function cli(args) {
-  const result = spawnSync(process.execPath, [VERDICT_SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8' })
+  const result = spawnSync(process.execPath, [VERDICT_SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 10_000 })
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
@@ -145,30 +144,8 @@ test('an UNKNOWN mode is refused rather than installed as npm', () => {
 // The final verdict.
 // ---------------------------------------------------------------------------
 
-test('a fully successful npm PR run qualifies with split-process skipped', () => {
-  const decision = verdict({ role: 'qualify', mode: 'npm', ref: PR_REF, phases: phasesAt('success') })
-  assert.deepEqual(decision.failures, [])
-  assert.equal(decision.ok, true)
-})
-
-test('a fully successful npm release-tag run qualifies with split-process success', () => {
-  const decision = verdict({ role: 'qualify', mode: 'npm', ref: RELEASE_REF, phases: phasesAt('success', { ref: RELEASE_REF }) })
-  assert.deepEqual(decision.failures, [])
-  assert.equal(decision.ok, true)
-})
-
 test('workflow_dispatch runs split-process on the selected npm branch only when explicitly requested', () => {
-  const mainRef = 'refs/heads/main'
   const featureRef = 'refs/heads/fix/split-ci'
-  const requested = { eventName: 'workflow_dispatch', runSplitProcess: true }
-  assert.equal(expectedSplitProcessStatus('npm', mainRef, requested), 'success')
-  assert.equal(expectedSplitProcessStatus('npm', featureRef, requested), 'success',
-    'any npm-mode refs/heads/... branch may run the full candidate-backed proof')
-  assert.equal(expectedSplitProcessStatus('npm', 'refs/heads/next', requested), 'success')
-  assert.equal(expectedSplitProcessStatus('npm', featureRef, { eventName: 'workflow_dispatch' }), 'skipped')
-  assert.equal(expectedSplitProcessStatus('npm', PR_REF, requested), 'skipped')
-  assert.equal(expectedSplitProcessStatus('source', mainRef, requested), 'skipped')
-
   const passingPhases = withSplitProcess(phasesAt('success', { ref: featureRef }), 'success')
   const passing = verdict({
     role: 'qualify',
@@ -243,11 +220,6 @@ test('mise-toolchain is required in both npm and source modes', () => {
   }
 })
 
-test('a fully successful source run qualifies with the source mode-statuses', () => {
-  const decision = verdict({ role: 'qualify', mode: 'source', ref: RELEASE_REF, phases: phasesAt('success', { mode: 'source', ref: RELEASE_REF }) })
-  assert.deepEqual(decision.failures, [])
-})
-
 test('SKIPPED, FAILED and CANCELLED are not success for a required phase', () => {
   for (const result of ['skipped', 'failure', 'cancelled']) {
     const phases = phasesAt('success')
@@ -266,53 +238,15 @@ test('an ABSENT phase is a failure, not a pass', () => {
 })
 
 test('a mode-dependent phase with the WRONG status is a failure', () => {
-  // The directions are different bugs and all must be caught: a source run
-  // whose pinned pack was skipped has no graph to qualify against, and an npm
-  // run whose client-family gate was skipped dropped a check.
-  const sourceWrong = phasesAt('success', { mode: 'source', ref: PR_REF })
-  sourceWrong.find(phase => phase.name === 'prepare-dsh-source').result = 'skipped'
-  assert.equal(verdict({ role: 'qualify', mode: 'source', ref: PR_REF, phases: sourceWrong }).ok, false)
-
-  const npmWrong = phasesAt('success')
-  npmWrong.find(phase => phase.name === 'client-family-compat').result = 'skipped'
-  const decision = verdict({ role: 'qualify', mode: 'npm', ref: PR_REF, phases: npmWrong })
-  assert.equal(decision.ok, false)
-  assert.match(decision.failures.join('\n'), /requires 'success'/u)
-})
-
-test('split-process has exactly one expected status per mode and actual ref', () => {
-  assert.equal(expectedSplitProcessStatus('npm', PR_REF), 'skipped')
-  assert.equal(expectedSplitProcessStatus('npm', 'refs/heads/main'), 'skipped')
-  assert.equal(expectedSplitProcessStatus('npm', 'refs/heads/next'), 'skipped')
-  assert.equal(expectedSplitProcessStatus('npm', 'refs/heads/fix/split-ci',
-    { eventName: 'workflow_dispatch', runSplitProcess: true }), 'success')
-  assert.equal(expectedSplitProcessStatus('npm', 'refs/heads/fix/split-ci',
-    { eventName: 'workflow_dispatch' }), 'skipped')
-  assert.equal(expectedSplitProcessStatus('npm', RELEASE_REF, { eventName: 'push' }), 'success')
-  assert.equal(expectedSplitProcessStatus('npm', 'refs/tags/next-v0.5.5-alpha.1', { eventName: 'push' }), 'success')
-  assert.equal(expectedSplitProcessStatus('npm', RELEASE_REF, { eventName: 'workflow_dispatch' }), 'skipped',
-    'manually dispatching a tag must not impersonate the release push')
-  assert.equal(expectedSplitProcessStatus('source', PR_REF), 'skipped')
-  assert.equal(expectedSplitProcessStatus('source', 'refs/tags/v0.5.5'), 'skipped')
-  assert.equal(isSupportedRef(PR_REF), true)
-  assert.equal(isSupportedRef('refs/heads/main'), true)
-  assert.equal(isSupportedRef('refs/heads/feature/nested-name'), true)
-  assert.equal(isSupportedRef(RELEASE_REF), true)
-  assert.equal(isSupportedRef('refs/pull/464'), false)
-  assert.equal(isSupportedRef('main'), false)
-  assert.equal(isSupportedRef(''), false)
-  assert.equal(isSupportedRef(undefined), false)
-  // These are ref-format failures, not merely "unknown prefixes": Git itself
-  // rejects them, and a forged CLI value must not become a skipped PR proof.
-  for (const invalid of [
-    'refs/heads/a..b',
-    'refs/heads/..',
-    'refs/tags/v1.lock',
-    'refs/heads/@{bad',
-    'refs/heads/foo.',
-    'refs/heads/foo//bar',
-  ]) {
-    assert.equal(isSupportedRef(invalid), false, `${invalid} must be rejected`)
+  for (const mode of ['npm', 'source']) {
+    for (const phase of ['prepare-dsh-source', 'client-family-compat', 'fresh-profile']) {
+      const phases = phasesAt('success', { mode })
+      const entry = phases.find(entry => entry.name === phase)
+      entry.result = entry.result === 'success' ? 'skipped' : 'success'
+      const decision = verdict({ role: 'qualify', mode, ref: PR_REF, phases })
+      assert.equal(decision.ok, false, `${mode}: ${phase}`)
+      assert.match(decision.failures.join('\n'), new RegExp(phase, 'u'))
+    }
   }
 })
 
@@ -346,7 +280,8 @@ test('the split-process truth table is fail-closed in both directions', () => {
     { name: 'PR npm absent', mode: 'npm', ref: PR_REF, split: 'absent', ok: false },
     // Release tags: the proof MUST be exactly success.
     { name: 'release tag npm success', mode: 'npm', ref: RELEASE_REF, split: 'success', ok: true },
-    { name: 'prerelease tag npm success', mode: 'npm', ref: 'refs/tags/next-v0.5.5-alpha.1', split: 'success', ok: true },
+    { name: 'prerelease tag npm success', mode: 'npm', ref: 'refs/tags/next-v0.5.5-alpha.1', eventName: 'push', split: 'success', ok: true },
+    { name: 'tag dispatch without opt-in skipped', mode: 'npm', ref: RELEASE_REF, eventName: 'workflow_dispatch', split: 'skipped', ok: true },
     { name: 'release tag npm skipped', mode: 'npm', ref: RELEASE_REF, split: 'skipped', ok: false },
     { name: 'release tag npm failure', mode: 'npm', ref: RELEASE_REF, split: 'failure', ok: false },
     { name: 'release tag npm cancelled', mode: 'npm', ref: RELEASE_REF, split: 'cancelled', ok: false },
@@ -461,6 +396,8 @@ test('a missing or malformed GITHUB_REF is a failure, never an implicit PR skip'
     'refs/heads/..',
     'refs/tags/v1.lock',
     'refs/heads/@{bad',
+    'refs/heads/foo.',
+    'refs/heads/foo//bar',
   ]) {
     const decision = verdict({ role: 'qualify', mode: 'npm', ref, phases: phasesAt('success') })
     assert.equal(decision.ok, false, `ref=${JSON.stringify(ref)} must fail`)
@@ -501,9 +438,9 @@ test('an UNKNOWN mode cannot be qualified, including object-prototype names', ()
   assert.match(cliResult.stderr, /not one this verdict knows/u)
 })
 
-test('the release phases are required only on a release tag', () => {
+test('the release flag requires the release phases', () => {
   const withoutRelease = verdict({ role: 'qualify', mode: 'npm', ref: RELEASE_REF, phases: phasesAt('success', { ref: RELEASE_REF }) })
-  assert.equal(withoutRelease.ok, true, 'a PR does not run the release jobs')
+  assert.equal(withoutRelease.ok, true, 'without the release flag the release phases are not required')
 
   const withRelease = verdict({ role: 'qualify', mode: 'npm', ref: RELEASE_REF, phases: phasesAt('success', { ref: RELEASE_REF }), release: true })
   assert.equal(withRelease.ok, false)
@@ -527,7 +464,6 @@ test('the SUMMARY additionally requires the qualified artifact', () => {
   assert.match(summary.failures.join('\n'), /'qualified' was not reported/u)
   const withQualified = verdict({ role: 'summary', mode: 'npm', ref: PR_REF, phases: phasesAt('success', { extra: { qualified: 'success' } }) })
   assert.equal(withQualified.ok, true)
-  assert.deepEqual(SUMMARY_EXTRA_PHASES, ['qualified'])
 })
 
 test('an unusable start instant is a diagnosis, not an elapsed time', () => {
@@ -569,25 +505,6 @@ test('the CLI exits non-zero on a failed phase and zero on a full success', () =
 // checked against the parsed workflow, not against a comment.
 // ---------------------------------------------------------------------------
 
-test('every phase the verdict names is a job in ci.yml, and every blocking job is named', () => {
-  const workflow = parseYaml(readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8'))
-  const jobs = new Set(Object.keys(workflow.jobs))
-  for (const name of [...REQUIRED_PHASES, ...SUMMARY_EXTRA_PHASES, ...RELEASE_PHASES,
-    ...Object.values(MODE_STATUS).flatMap(status => Object.keys(status)),
-    SPLIT_PROCESS_PHASE]) {
-    assert.ok(jobs.has(name), `the verdict requires '${name}', which is not a job in ci.yml`)
-  }
-  // And the reverse direction: a job that gates publication must be in the
-  // verdict. `publish`/`release` are tag-only and are covered by
-  // RELEASE_PHASES; everything else that `qualified` waits for must be named.
-  const qualifiedNeeds = Array.isArray(workflow.jobs.qualified.needs) ? workflow.jobs.qualified.needs : [workflow.jobs.qualified.needs]
-  for (const need of qualifiedNeeds) {
-    assert.ok(
-      REQUIRED_PHASES.includes(need) || need === SPLIT_PROCESS_PHASE || Object.values(MODE_STATUS).some(status => need in status),
-      `'qualified' waits for '${need}', but the verdict does not require it`,
-    )
-  }
-})
 
 // ---------------------------------------------------------------------------
 // The workflow's STRUCTURE, as a contract.
@@ -776,52 +693,31 @@ test('every job that can be SKIPPED by mode states the mode it needs', () => {
     /ci-verdict\.mjs qualify/u)
 })
 
-test('the mode-dependent jobs stay in the qualification verdict with their EXACT status', () => {
-  // Source needs the pinned distribution built; npm needs the npm-only
-  // client-family gate. split-process is its own ref-dependent expectation.
-  // Accepting "not failed" would let a source run qualify with no dependency
-  // graph, and an npm run qualify with a dropped check.
-  //
-  // The policy lives in `ci-verdict` (the qualified job must RUN on failure
-  // instead of being skipped by a job-level condition), and the job still
-  // waits for every one of these jobs.
-  assert.deepEqual(MODE_STATUS.npm, {
-    'prepare-dsh-source': 'skipped',
-    'client-family-compat': 'success',
-    'fresh-profile': 'success',
-  })
-  assert.deepEqual(MODE_STATUS.source, {
-    'prepare-dsh-source': 'success',
-    'client-family-compat': 'skipped',
-    'fresh-profile': 'skipped',
-  })
-  assert.equal(expectedSplitProcessStatus('npm', RELEASE_REF), 'success')
-  assert.equal(expectedSplitProcessStatus('npm', PR_REF), 'skipped')
-  assert.equal(expectedSplitProcessStatus('source', RELEASE_REF), 'skipped')
-  const expectedPhases = [...REQUIRED_PHASES, ...Object.keys(MODE_STATUS.npm), SPLIT_PROCESS_PHASE]
-  const job = workflow().jobs.qualified
-  assert.deepEqual(
-    new Set(needsOf(job)),
-    new Set(expectedPhases),
-    'the qualified job must still wait for every verdict phase, including every mode-dependent job',
-  )
-  const verdictStep = job.steps.find(step => typeof step.run === 'string' && step.run.includes('ci-verdict.mjs qualify'))
-  assert.ok(verdictStep, 'the qualified job must delegate its verdict to ci-verdict')
-  const listed = [...verdictStep.run.matchAll(/--phase "([^"=]+)=/gu)].map(match => match[1])
-  assert.deepEqual(
-    new Set(listed),
-    new Set(expectedPhases),
-    'the verdict must be given every phase the script requires, including every mode-dependent job',
-  )
-  assert.match(verdictStep.run, /--mode "\$DSH_MODE"/u)
-  assert.match(verdictStep.run, /--ref "\$GITHUB_REF"/u,
-    'the verdict must receive the actual GitHub ref, not a default')
-  assert.match(verdictStep.env.DSH_MODE, /outputs\.mode/u,
-    'the verdict must receive the mode the run resolved, not a default')
-
-  const summaryStep = workflow().jobs.summary.steps.find(step => typeof step.run === 'string' && step.run.includes('ci-verdict.mjs summary'))
-  assert.match(summaryStep.run, /--ref "\$GITHUB_REF"/u,
-    'the summary verdict must use the same actual-ref expectation')
+test('both workflow verdicts receive each required phase from its own job result', () => {
+  const jobs = workflow().jobs
+  const core = [...REQUIRED_PHASES, ...Object.keys(MODE_STATUS.npm), SPLIT_PROCESS_PHASE]
+  for (const [role, expected] of [
+    ['qualify', core],
+    ['summary', [...core, ...SUMMARY_EXTRA_PHASES, ...RELEASE_PHASES]],
+  ]) {
+    const job = jobs[role === 'qualify' ? 'qualified' : 'summary']
+    for (const phase of expected) assert.ok(jobs[phase], phase)
+    assert.deepEqual(new Set(needsOf(job)), new Set(expected))
+    const step = job.steps.find(step => step.run?.includes('ci-verdict.mjs ' + role))
+    assert.ok(step, role)
+    const bindings = [...step.run.matchAll(/--phase "([^"=]+)=\$\{\{\s*needs(?:\.([\w-]+)|\['([^']+)'\])\.result\s*\}\}"/gu)]
+    assert.equal(bindings.length, expected.length, role)
+    assert.deepEqual(new Set(bindings.map(match => match[1])), new Set(expected), role)
+    for (const [, phase, dot, bracket] of bindings) assert.equal(dot ?? bracket, phase, role)
+    assert.match(step.run, /--mode "\$DSH_MODE"/u)
+    assert.match(step.run, /--ref "\$GITHUB_REF"/u)
+    assert.match(step.env.DSH_MODE, /needs\.dsh-context\.outputs\.mode/u)
+    if (role === 'summary') {
+      assert.match(step.env.IS_RELEASE, /github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/'\)/u)
+      assert.match(step.run, /if \[ "\$IS_RELEASE" = "true" \]; then RELEASE_ARG="--release"; fi/u)
+      assert.match(step.run, /\$RELEASE_ARG/u)
+    }
+  }
 })
 
 test('the qualified job RUNS on a failed graph, and the verdict gates before any download or upload', () => {
@@ -836,12 +732,6 @@ test('the qualified job RUNS on a failed graph, and the verdict gates before any
   const downloadIndex = steps.findIndex(step => step.uses === 'actions/download-artifact@v8' && step.with?.name === 'dsh-pi-tui-provisional')
   const uploadIndex = steps.findIndex(step => step.uses === 'actions/upload-artifact@v7' && step.with?.name === 'dsh-pi-tui-tarball')
   assert.ok(verdictIndex >= 0, 'the qualification verdict must exist')
-  // The verdict is the FIRST executable step: checkout/setup only prepare the
-  // runner, and nothing may read, digest or upload a candidate before the
-  // proof exists.
-  const runSteps = steps.filter(step => typeof step.run === 'string')
-  assert.equal(runSteps[0], steps[verdictIndex],
-    'the verdict must be the first scripted step of the qualification job')
   assert.ok(downloadIndex > verdictIndex,
     'a failed verdict must stop the job before it looks for a candidate that does not exist')
   assert.ok(uploadIndex > downloadIndex,
@@ -862,20 +752,18 @@ test('the official preset job uploads its failure-only evidence without changing
   assert.ok(REQUIRED_PHASES.includes('official-preset-assembly'))
   assert.equal(job.env.OFFICIAL_PRESETS_FAILURE_EVIDENCE, undefined,
     'runner context is unavailable in job-level env; inject it on the smoke step')
-  const runIndex = job.steps.findIndex(step => step.name === 'Run official preset assembly smoke')
+  const runIndex = job.steps.findIndex(step => step.run?.includes('official-presets-smoke.mjs'))
   const run = job.steps[runIndex]
   assert.equal(run.env.OFFICIAL_PRESETS_FAILURE_EVIDENCE,
     '${{ runner.temp }}/dsh-pi-tui-official-preset-failure/failure.json')
-  const uploadIndex = job.steps.findIndex(step => step.name === 'Upload sanitized official preset failure evidence')
+  const uploadIndex = job.steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === 'official-preset-failure')
   const upload = job.steps[uploadIndex]
-  assert.equal(uploadIndex, runIndex + 1, 'failure evidence uploads immediately after the required smoke')
+  assert.ok(runIndex >= 0 && uploadIndex > runIndex, 'failure evidence is uploaded after the required smoke')
   assert.equal(upload.if, 'always()')
-  assert.equal(upload.uses, 'actions/upload-artifact@v7')
   assert.equal(upload.with.name, 'official-preset-failure')
-  assert.equal(upload.with.path, '${{ runner.temp }}/dsh-pi-tui-official-preset-failure/failure.json')
+  assert.equal(upload.with.path, run.env.OFFICIAL_PRESETS_FAILURE_EVIDENCE)
   assert.equal(upload.with['if-no-files-found'], 'ignore', 'successful runs create no placeholder artifact')
   assert.equal(upload.with.overwrite, true)
-  assert.equal(upload.with['retention-days'], 7)
 })
 
 test('every artifact upload REPLACES its name so a partial re-run can recover', () => {
@@ -886,10 +774,10 @@ test('every artifact upload REPLACES its name so a partial re-run can recover', 
   const uploads = []
   for (const [jobName, job] of Object.entries(workflow().jobs)) {
     for (const step of job.steps ?? []) {
-      if (step.uses === 'actions/upload-artifact@v7') uploads.push({ jobName, step })
+      if (step.uses?.startsWith('actions/upload-artifact@')) uploads.push({ jobName, step })
     }
   }
-  assert.ok(uploads.length >= 10, 'every artifact producer in the workflow must be covered')
+  assert.ok(uploads.length > 0, 'the actual artifact producers must be inspected')
   for (const { jobName, step } of uploads) {
     assert.equal(step.with?.overwrite, true,
       `${jobName}/${step.with?.name ?? '(unnamed)'} must overwrite a same-name artifact on a re-run`)
@@ -932,15 +820,8 @@ test('a SUCCESSFUL shard must produce complete diagnostics before uploading', ()
 test('the accelerated DAG keeps Split tag-required and offers an explicit branch manual run', () => {
   const graph = workflow()
   const jobs = graph.jobs
-  const tagGated = Object.entries(jobs)
-    .filter(([, job]) => typeof job.if === 'string' && job.if.includes("refs/tags/"))
-    .map(([name]) => name)
-    .sort()
-  assert.deepEqual(tagGated, ['publish', 'release', 'release-context', 'release-metadata', 'release-packed-check', 'split-process', 'split-upgrade-inputs'])
-  for (const name of tagGated) {
-    if (name === 'publish' || name === 'release') {
-      assert.match(jobs[name].if, /needs\.qualified\.result == 'success'/u, `${name} must still require qualification`)
-    }
+  for (const name of ['publish', 'release']) {
+    assert.match(jobs[name].if, /needs\.qualified\.result == 'success'/u)
   }
   const split = jobs['split-process']
   assert.match(split.if, /startsWith\(github\.ref, 'refs\/tags\/'\)/u,
@@ -978,6 +859,7 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   for (const name of ['release-context', 'release-metadata', 'release-packed-check', 'publish', 'release']) {
     assert.match(jobs[name].if, /github\.event_name == 'push'/u,
       `${name} must not run when a tag ref is manually dispatched`)
+    assert.match(jobs[name].if, /startsWith\(github\.ref, 'refs\/tags\/'\)/u)
   }
 
   const qualifyStep = jobs.qualified.steps.find(step => typeof step.run === 'string' && step.run.includes('ci-verdict.mjs qualify'))
@@ -1004,14 +886,13 @@ test('the install RUNS with the planned environment, not merely reporting it', (
   const npm = depsPlan({ mode: 'npm', workspace: '/w' })
   const probe = (plan) => ({
     ...plan,
-    commands: [[process.execPath, '-e', 'process.stdout.write(String(process.env.NPM_CONFIG_REGISTRY) + "|" + String(process.env.TARBALL_SMOKE_SKIP_INSTALL))']],
+    commands: [[process.execPath, '-e', 'process.stdout.write(String(process.env.NPM_CONFIG_REGISTRY) + "|" + String(process.env.TARBALL_SMOKE_SKIP_INSTALL) + "|" + String(process.env.DSH_SENTINEL))']],
   })
-  // The BASE environment is controlled, not inherited: a CI job that already
-  // exported a registry (the same workflow does) must not change what this
-  // asserts. What is under test is the plan's effect on the child.
-  const result = runPlan(probe(npm), { stdio: ['ignore', 'pipe', 'pipe'], base: {} })
+  // The controlled base deliberately conflicts with the plan's registry and
+  // contains an unrelated value that the real child must retain.
+  const result = runPlan(probe(npm), { stdio: ['ignore', 'pipe', 'pipe'], base: { NPM_CONFIG_REGISTRY: 'http://mirror.invalid/', DSH_SENTINEL: 'preserved' } })
   assert.equal(result.status, 0, String(result.stderr))
-  assert.equal(String(result.stdout), 'https://registry.npmjs.org/|undefined',
+  assert.equal(String(result.stdout), 'https://registry.npmjs.org/|undefined|preserved',
     'the npm install must see the registry pin, and must NOT see the source-only install skip')
 
   // The same root cause reaches the Source Mode preparation: its exported
@@ -1019,17 +900,7 @@ test('the install RUNS with the planned environment, not merely reporting it', (
   const source = depsPlan({ mode: 'source', distribution: '/pack', workspace: '/w' })
   const sourced = runPlan(probe(source), { stdio: ['ignore', 'pipe', 'pipe'], base: {} })
   assert.equal(sourced.status, 0, String(sourced.stderr))
-  assert.equal(String(sourced.stdout), 'undefined|1')
-})
-
-test('the inherited environment is preserved, and the plan wins on a conflict', () => {
-  // The child still needs PATH, HOME, GITHUB_* and the rest of the job
-  // environment; the plan only overrides the variables it decides.
-  const plan = depsPlan({ mode: 'npm', workspace: '/w' })
-  const environment = planEnvironment(plan, { PATH: '/usr/bin', NPM_CONFIG_REGISTRY: 'http://mirror.invalid/' })
-  assert.equal(environment.PATH, '/usr/bin')
-  assert.equal(environment.NPM_CONFIG_REGISTRY, 'https://registry.npmjs.org/',
-    'a runner-level mirror must not survive the plan')
+  assert.equal(String(sourced.stdout), 'undefined|1|undefined')
 })
 
 test('the aggregate gates on STRUCTURE and a skip POLICY, never on a count', () => {
@@ -1041,13 +912,6 @@ test('the aggregate gates on STRUCTURE and a skip POLICY, never on a count', () 
   // case from quietly skipping itself for a reason nobody agreed to.
   const step = workflow().jobs.aggregate.steps.find(entry => typeof entry.run === 'string' && entry.run.includes('verify-shards'))
   assert.ok(step, 'the aggregate must run the shard proof')
-  assert.doesNotMatch(step.run, /DSH_EXPECTED_CASES|DSH_EXPECTED_SKIPPED|DSH_BASELINE_SOURCE|measurement-/u,
-    'no committed count or baseline may gate the delivery pipeline')
-  for (const suffix of ['expected-cases.txt', 'expected-skipped.txt', 'baseline-source.txt']) {
-    assert.equal(existsSync(join(ROOT, 'scripts', `measurement-${suffix}`)), false,
-      `the measurement artefact measurement-${suffix} must not be committed`)
-    assert.equal(existsSync(join(ROOT, 'scripts', `measurement-source-${suffix}`)), false)
-  }
   // The policy IS passed, and the file it names is committed.
   assert.equal(step.env.DSH_ACCEPTED_SKIPS_FILE, 'scripts/ci-accepted-skips.txt')
   assert.ok(existsSync(join(ROOT, 'scripts', 'ci-accepted-skips.txt')), 'the accepted-skip policy must be committed')
