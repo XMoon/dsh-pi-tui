@@ -45,11 +45,9 @@ import {
 import {
   DaemonControlError,
   formatDaemonStatus,
-  journalctlArgs,
   LOG_TRUNCATION_MARKER,
   readAcpStdioTarget,
   runDaemonControl,
-  sanitizeLogText,
   type DaemonControlDeps,
   type DaemonControlProfile,
 } from '../../src/app/remote-process/local-daemon-control.ts'
@@ -2027,30 +2025,6 @@ test('darwin status fails closed when the loaded job does not match the installe
   assert.match(result.stdout, /^host=ready$/mu)
 })
 
-test('darwin warm start reuses an authenticated Host beside a foreign definition with zero manager calls', async t => {
-  const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
-  if (reason) t.skip(reason)
-  const fx = fixture(t)
-  const owned = writeOwnedLaunchd(fx)
-  writeFileSync(owned.path, owned.content.replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'), { mode: 0o600 })
-  const record = darwinRecordOf(fx.scope)
-  const launchctl = fakeLaunchd(fx, { loaded: true, state: 'running', pid: record.hostPid })
-  let hostReads = 0
-  const result = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx, {
-    launchctl: launchctl.run,
-    readRecord: () => { hostReads += 1; return record },
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    ensureHost: async () => { throw new Error('a warm start must never create a Host') },
-  }))
-  assertCode(result, 0)
-  assert.equal(result.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
-  assert.equal(result.stderr, '')
-  assert.equal(hostReads, 1, 'the host-only observation runs once')
-  assert.deepEqual(launchctl.calls, [], 'a warm start never reads or mutates the manager')
-  assert.match(readFileSync(owned.path, 'utf8'), /<string>someone-else<\/string>/u, 'the foreign definition is untouched')
-})
-
 test('darwin stop boots out only the verified job and proves the old kernel identity gone', async t => {
   const reason = process.platform !== 'darwin' ? 'the Darwin admin seat requires macOS' : false
   if (reason) t.skip(reason)
@@ -3080,9 +3054,11 @@ test('darwin start cold-starts through the shared public ensure and a warm start
   const owned = writeOwnedLaunchd(fx)
   writeFileSync(owned.path, owned.content.replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'), { mode: 0o600 })
   const managerCalls: string[][] = []
+  let warmReads = 0
+  const foreignBytes = readFileSync(owned.path)
   const warm = await runDaemonControl({ verb: 'start' }, fx.profile, darwinDepsOf(fx, {
     launchctl: async args => { managerCalls.push([...args]); return exitedLaunchctl(1, '', 'manager unavailable') },
-    readRecord: () => current,
+    readRecord: () => { warmReads += 1; return current },
     inspectProcess: () => 'alive',
     authenticate: async authRecord => ({ record: authRecord, cookie: 'c', identity: authRecord }),
     ensureHost: async () => { ensured += 1; throw new Error('a warm start must reuse the authenticated Host') },
@@ -3091,6 +3067,9 @@ test('darwin start cold-starts through the shared public ensure and a warm start
   assert.equal(ensured, 1, 'a warm start must not spawn a second Host')
   assert.equal(warm.stdout, `profile=pi-tui\nhost=ready\ncompatibility=compatible\npid=${String(record.hostPid)}\ninstance=${record.instanceId.slice(0, 8)}\n`)
   assert.deepEqual(managerCalls, [], 'a warm start never reads a foreign definition or queries launchd')
+  assert.equal(warm.stderr, '')
+  assert.equal(warmReads, 1)
+  assert.deepEqual(readFileSync(owned.path), foreignBytes)
 })
 
 test('darwin restart proves the old kernel identity gone and returns a new instance', async t => {
@@ -4183,22 +4162,16 @@ test('logs reads the deterministic user-unit journal and fixed file independentl
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   writeFileSync(join(fx.scope.dir, 'host.log'), 'fixed one\nfixed two\nfixed three\n', { mode: 0o600 })
-  let journalUnit = ''
-  let journalLines = 0
   const result = await runDaemonControl({ verb: 'logs', lines: 2 }, fx.profile, depsOf(fx, {
     systemctl: async () => { throw new Error('logs must not query systemctl') },
     readRecord: () => { throw new Error('logs must not read a Host record') },
     inspectProcess: () => { throw new Error('logs must not inspect a Host process') },
     authenticate: async () => { throw new Error('logs must not authenticate a Host') },
-    journal: async (name, lines) => {
-      journalUnit = name
-      journalLines = lines
+    journal: async () => {
       return { stdout: 'journal one\n\u001b[31mtoken=SECRET\u001b[0m journal two\njournal three\n' }
     },
   }))
   assertCode(result, 0)
-  assert.equal(journalUnit, buildUnitName(fx.profile.name, fx.scope.scopeId))
-  assert.equal(journalLines, 2)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal\]$/mu)
   assert.match(result.stdout, /fixed two\nfixed three/u)
@@ -4225,26 +4198,6 @@ test('logs sanitizes bounded raw samples before applying per-source display limi
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal\]$/mu)
   assert.doesNotMatch(result.stdout, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u)
-})
-
-test('logs keeps fixed content on journal failure and treats an absent journal as ordinary absence', async t => {
-  const fx = fixture(t)
-  const partial = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    journal: async () => { throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'RAW_JOURNAL_SECRET') },
-    hostLogTail: async () => 'fixed survivor\n',
-  }))
-  assertCode(partial, 0)
-  assert.match(partial.stdout, /fixed survivor/u)
-  assert.match(partial.stderr, /systemd user-unit journal unavailable \(journal could not be read\)/u)
-  assert.doesNotMatch(`${partial.stdout}${partial.stderr}`, /RAW_JOURNAL_SECRET/u)
-
-  const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    journal: async () => undefined,
-    hostLogTail: async () => undefined,
-  }))
-  assertCode(empty, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(empty.stdout, '')
-  assert.doesNotMatch(empty.stderr, /warning:/u)
 })
 
 test('logs reads scope host.log with a broken current build/metadata and zero Host or manager discovery', async t => {
@@ -4279,18 +4232,6 @@ test('logs reads scope host.log with a broken current build/metadata and zero Ho
   assert.deepEqual(systemctlCalls, [])
   assert.equal(meta.packageReads(), 0)
   assert.equal(meta.dshReads(), 0)
-})
-
-test('logs reports no available source without creating scope or probing a manager', async t => {
-  const fx = fixture(t)
-  const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-    systemctl: async () => { throw new Error('logs must not query systemctl') },
-    journal: async () => undefined,
-    hostLogTail: async () => undefined,
-  }))
-  assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(result.stdout, '')
-  assert.equal(existsSync(fx.scope.dir), false)
 })
 
 test('logs does not treat a truncation marker or control-only text as content', async t => {
@@ -4343,9 +4284,11 @@ test('a missing journal executable is ordinary absence and never discards fixed 
     assert.doesNotMatch(partial.stderr, /warning:/u)
     const empty = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
       hostLogTail: async () => undefined,
+      systemctl: async () => { throw new Error('logs must not query systemctl') },
     }))
     assertCode(empty, 4, /LOG_SOURCE_UNAVAILABLE/u)
     assert.equal(empty.stdout, '')
+    assert.equal(existsSync(fx.scope.dir), false)
     assert.doesNotMatch(empty.stderr, /warning:/u)
   } finally {
     process.env.PATH = originalPath
@@ -4403,53 +4346,8 @@ test('journalctl stderr overflow fails that source instead of presenting stdout 
   }
 })
 
-test('journalctl success returns the actual helper stdout body', async t => {
+test('logs reads the exact user-unit journal and sanitizes real child output', async t => {
   const fx = fixture(t)
-  const originalPath = process.env.PATH
-  process.env.PATH = journalctlProbePath(fx, "process.stdout.write('actual-journal-success\\n')")
-  try {
-    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-      hostLogTail: async () => undefined,
-    }))
-    assertCode(result, 0)
-    assert.equal(result.stdout, '[dsh-pi-tui daemon: systemd user-unit journal]\nactual-journal-success\n')
-    assert.match(result.stderr, /best-effort sanitized/u)
-  } finally {
-    process.env.PATH = originalPath
-  }
-})
-
-test('journalctl nonzero exit never presents partial stdout as success', async t => {
-  const fx = fixture(t)
-  const originalPath = process.env.PATH
-  process.env.PATH = journalctlProbePath(fx, "process.stdout.write('must not appear\\n'); process.exit(2)")
-  try {
-    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
-      hostLogTail: async () => 'fixed nonzero-survivor\n',
-    }))
-    assertCode(result, 0)
-    assert.doesNotMatch(result.stdout, /must not appear/u)
-    assert.match(result.stdout, /fixed nonzero-survivor/u)
-    assert.match(result.stderr, /journal could not be read/u)
-  } finally {
-    process.env.PATH = originalPath
-  }
-})
-
-test('journalctl selects the USER unit field, not the system unit field', () => {
-  // `--user --unit X` filters `_SYSTEMD_UNIT` and therefore never matches a
-  // user unit's entries: it exits 0 with empty output on a real host. The user
-  // unit field is selected by `--user-unit` (`_SYSTEMD_USER_UNIT`).
-  const args = journalctlArgs('pi-tui-x.service', 20)
-  assert.equal(args[0], '--user-unit')
-  assert.equal(args[1], 'pi-tui-x.service')
-  assert.ok(args.includes('--no-pager'))
-  assert.equal(args[args.indexOf('-o') + 1], 'cat')
-  assert.equal(args[args.indexOf('-n') + 1], '20')
-  assert.equal(args.includes('--unit'), false, 'the system-unit selector must never be used for a user unit')
-})
-
-test('sanitizeLogText redacts credentials and removes residual terminal controls while preserving Unicode', () => {
   const text = [
     'GET http://127.0.0.1:4517/connect?token=QUERYSECRET',
     'Authorization: Bearer HEADERSECRET',
@@ -4462,23 +4360,57 @@ test('sanitizeLogText redacts credentials and removes residual terminal controls
     'safe\u001b]52;c;YXR0YWNr\u0007after\u009b31mred\u001b[0m\r\nnext\rcol\ttab 中文😀',
     'normal line',
   ].join('\n')
-  const out = sanitizeLogText(text)
-  for (const secret of [
-    'QUERYSECRET',
-    'HEADERSECRET',
-    'UHJveHlTZWNyZXQ=',
-    'APISECRET',
-    'COOKIESECRET',
-    'COOKIETOKEN',
-    'SETCOOKIESECRET',
-    'MULTI WORD SECRET',
-    'GENERICSECRET',
-  ]) {
-    assert.equal(out.includes(secret), false, `the sanitized output must not contain ${secret}`)
+  const originalPath = process.env.PATH
+  process.env.PATH = journalctlProbePath(fx, [
+    `const args = process.argv.slice(2)`,
+    `if (!args.includes('--user-unit') || args.includes('--unit') || args[args.indexOf('--user-unit') + 1] !== ${JSON.stringify(fx.unitName)} || !args.includes('--no-pager') || args[args.indexOf('-o') + 1] !== 'cat' || args[args.indexOf('-n') + 1] !== '20') process.exit(9)`,
+    `process.stdout.write(${JSON.stringify(text)})`,
+  ].join('\n'))
+  try {
+    const result = await runDaemonControl({ verb: 'logs', lines: 20 }, fx.profile, depsOf(fx, {
+      hostLogTail: async () => undefined,
+    }))
+    assertCode(result, 0)
+    assert.match(result.stdout, /^\[dsh-pi-tui daemon: systemd user-unit journal\]$/mu)
+    assert.match(result.stderr, /best-effort sanitized/u)
+    const output = result.stdout
+    for (const secret of [
+      'QUERYSECRET',
+      'HEADERSECRET',
+      'UHJveHlTZWNyZXQ=',
+      'APISECRET',
+      'COOKIESECRET',
+      'COOKIETOKEN',
+      'SETCOOKIESECRET',
+      'MULTI WORD SECRET',
+      'GENERICSECRET',
+    ]) {
+      assert.equal(output.includes(secret), false, `the sanitized output must not contain ${secret}`)
+    }
+    assert.doesNotMatch(output, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u)
+    assert.match(output, /afterred\nnext col tab 中文😀/u)
+    assert.match(output, /normal line/u)
+  } finally {
+    process.env.PATH = originalPath
   }
-  assert.doesNotMatch(out, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u)
-  assert.match(out, /afterred\nnext col tab 中文😀/u)
-  assert.match(out, /normal line/u)
+})
+
+test('journalctl nonzero exit never presents partial stdout as success', async t => {
+  const fx = fixture(t)
+  const originalPath = process.env.PATH
+  process.env.PATH = journalctlProbePath(fx, "process.stdout.write('must not appear\\n'); process.stderr.write('RAW_JOURNAL_SECRET'); process.exit(2)")
+  try {
+    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, {
+      hostLogTail: async () => 'fixed nonzero-survivor\n',
+    }))
+    assertCode(result, 0)
+    assert.doesNotMatch(result.stdout, /must not appear/u)
+    assert.match(result.stdout, /fixed nonzero-survivor/u)
+    assert.match(result.stderr, /journal could not be read/u)
+    assert.doesNotMatch(`${result.stdout}${result.stderr}`, /RAW_JOURNAL_SECRET/u)
+  } finally {
+    process.env.PATH = originalPath
+  }
 })
 
 test('logs reads a real bounded regular file without modifying it', async t => {
