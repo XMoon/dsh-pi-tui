@@ -1,7 +1,8 @@
+import { once } from 'node:events'
 import { resolveDshDevContext } from '../../scripts/dsh-dev-context.mjs'
 import { _test as bootstrapTest } from '../../scripts/dev-bootstrap.mjs'
 
-const [root, config, cache, holdText] = process.argv.slice(2)
+const [root, config, cache] = process.argv.slice(2)
 const context = resolveDshDevContext({
   root,
   config,
@@ -26,5 +27,10 @@ console.log(JSON.stringify({
   harnessRepository: context.harnessRepository,
   harnessCheckout: context.harnessCheckout,
 }))
-await new Promise(resolve => setTimeout(resolve, Number(holdText) || 100))
-bootstrapTest.releaseSourceLock(lock)
+try {
+  const released = once(process.stdin, 'end')
+  process.stdin.resume()
+  await released
+} finally {
+  bootstrapTest.releaseSourceLock(lock)
+}

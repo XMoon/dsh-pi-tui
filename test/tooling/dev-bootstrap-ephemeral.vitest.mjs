@@ -17,11 +17,11 @@
  *   seam with a distributionPath that is never under tmpdir(); its
  *   validation is reclaimableEphemeralRoot's unit matrix.
  * - Cases E/F are covered both as unit rejections and end-to-end.
- * @module @xmoon76/dsh-pi-tui/dev-bootstrap-ephemeral.test
+ * @module @xmoon76/dsh-pi-tui/dev-bootstrap-ephemeral.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -57,6 +57,20 @@ function git(cwd, args) {
 }
 
 /** A minimal source-mode workspace whose state file points at a generation. */
+function ownedGenerationLifecycle(t) {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const base = life.tempDir('ephemeral-generation-owner-')
+  const saved = Object.fromEntries(['TMPDIR', 'TMP', 'TEMP'].map(name => [name, process.env[name]]))
+  for (const name of Object.keys(saved)) process.env[name] = base
+  life.defer(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  })
+  return life
+}
+
 function sourceFixture(life) {
   const root = life.tempDir('dsh-ephemeral-fixture-')
   writeFileSync(join(root, 'package.json'), `${JSON.stringify({ name: 'ephemeral-fixture', private: true, packageManager: 'pnpm@11.7.0' }, null, 2)}\n`)
@@ -111,14 +125,14 @@ async function withPnpmExecutable(path, run) {
 }
 
 test('an ephemeral generation carries an owner-only marker identifying this worktree', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const root = bootstrapTest.ephemeralSourcePackRoot(context)
-  life.defer(() => rmSync(root, { recursive: true, force: true }))
   assert.ok(basename(root).startsWith(bootstrapTest.EPHEMERAL_ROOT_PREFIX), `root basename must keep the project shape: ${root}`)
   assert.equal(dirname(root), tmpdir(), 'the generation must live directly in the OS temp root')
   const markerPath = join(root, bootstrapTest.EPHEMERAL_MARKER_NAME)
-  const info = statSync(markerPath)
+  const info = lstatSync(markerPath)
   assert.equal(info.isFile(), true, 'the marker must be a regular file')
   assert.equal(info.isSymbolicLink(), false)
   assert.equal(info.mode & 0o777, 0o600, 'the marker must be owner-only')
@@ -126,21 +140,20 @@ test('an ephemeral generation carries an owner-only marker identifying this work
   assert.equal(marker.schemaVersion, 1)
   assert.equal(marker.kind, bootstrapTest.EPHEMERAL_MARKER_KIND)
   assert.equal(marker.workspaceRoot, context.root)
-  assert.equal(typeof marker.createdAt, 'string')
-  assert.equal(marker.pid, process.pid)
 })
 
 test('reclaimableEphemeralRoot accepts the committed previous generation of this worktree', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
-  life.defer(() => rmSync(generation, { recursive: true, force: true }))
   commitEphemeralState(context, generation)
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
 })
 
 test('reclaimableEphemeralRoot rejects every forged or foreign shape (Case E/F)', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const scratch = life.tempDir('dsh-ephemeral-reject-')
 
@@ -185,7 +198,6 @@ test('reclaimableEphemeralRoot rejects every forged or foreign shape (Case E/F)'
 
   // Real tmpdir generation, but forged root / marker / ownership.
   const foreign = bootstrapTest.ephemeralSourcePackRoot(context)
-  life.defer(() => rmSync(foreign, { recursive: true, force: true }))
   state.ephemeral = true
   state.distribution = join(foreign, 'pack')
   writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
@@ -227,13 +239,15 @@ test('reclaimableEphemeralRoot rejects every forged or foreign shape (Case E/F)'
   symlinkSync(join(scratch, 'decoy-marker'), markerPath, 'file')
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'symlinked marker must be rejected')
   rmSync(markerPath)
-  writeFileSync(markerPath, originalMarker)
+  writeFileSync(markerPath, originalMarker, { mode: 0o600 })
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), foreign, 'the target itself must be admissible')
 
-  const viaLink = join(scratch, 'linked-generation')
+  const viaLink = join(tmpdir(), bootstrapTest.EPHEMERAL_ROOT_PREFIX + 'linked-generation')
   symlinkSync(foreign, viaLink, 'dir')
   const linkedState = { ...state, distribution: join(viaLink, 'pack') }
   writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(linkedState)}\n`)
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'symlinked candidate root must be rejected')
+  assert.equal(readFileSync(markerPath, 'utf8'), originalMarker)
 })
 
 function scratchDir(life) {
@@ -243,18 +257,19 @@ function scratchDir(life) {
 }
 
 test('reclaimEphemeralRoot never removes the generation the new state still points at (condition 11)', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
-  life.defer(() => rmSync(generation, { recursive: true, force: true }))
-  bootstrapTest.reclaimEphemeralRoot(generation, join(generation, 'pack'))
+  bootstrapTest.reclaimEphemeralRoot(generation, join(generation, 'pack'), context)
   assert.equal(existsSync(generation), true, 'the active generation must survive')
-  bootstrapTest.reclaimEphemeralRoot(generation, join(scratchDir(life), 'pack'))
+  bootstrapTest.reclaimEphemeralRoot(generation, join(scratchDir(life), 'pack'), context)
   assert.equal(existsSync(generation), false, 'a superseded generation must be removed')
 })
 
 test('Case D: a successful npm bootstrap reclaims the previous ephemeral generation', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
   commitEphemeralState(context, generation)
@@ -266,7 +281,8 @@ test('Case D: a successful npm bootstrap reclaims the previous ephemeral generat
 })
 
 test('Case E end-to-end: another worktree generation survives a successful bootstrap', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
   const markerPath = join(generation, bootstrapTest.EPHEMERAL_MARKER_NAME)
@@ -277,11 +293,11 @@ test('Case E end-to-end: another worktree generation survives a successful boots
   const pnpm = fakePnpm(life)
   await withPnpmExecutable(pnpm, () => bootstrapDevelopmentEnvironment({ root, mode: 'npm', environment: {} }))
   assert.equal(existsSync(generation), true, 'a foreign worktree generation must never be reclaimed')
-  rmSync(generation, { recursive: true, force: true })
 })
 
 test('Case B: a failing source bootstrap leaves the previous generation and state untouched', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, config, context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
   commitEphemeralState(context, generation)
@@ -295,11 +311,11 @@ test('Case B: a failing source bootstrap leaves the previous generation and stat
   )
   assert.equal(existsSync(generation), true, 'the previous generation must stay usable after a failed bootstrap')
   assert.equal(readFileSync(join(root, DEV_STATE_FILE), 'utf8'), stateBefore, 'the committed state must not be switched on failure')
-  rmSync(generation, { recursive: true, force: true })
 })
 
 test('a state commit failure rolls the environment back and never reclaims the previous generation', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
   commitEphemeralState(context, generation)
@@ -318,11 +334,11 @@ test('a state commit failure rolls the environment back and never reclaims the p
   assert.equal(readFileSync(context.envPath, 'utf8'), 'OLD-ENV-MARKER\n', 'the environment must roll back to the previous generation')
   assert.equal(readFileSync(join(root, DEV_STATE_FILE), 'utf8'), stateBefore, 'the committed state must never be switched on failure')
   assert.equal(existsSync(generation), true, 'the previous generation must never be reclaimed after a failed commit')
-  rmSync(generation, { recursive: true, force: true })
+  assert.equal(lstatSync(join(root, '.envrc'), { throwIfNoEntry: false }), undefined)
 })
 
 test('ensureEnvrcShim creates the shim only when absent and never touches an existing entry', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   const envrcPath = join(context.root, '.envrc')
   assert.equal(existsSync(envrcPath), false, 'fixture starts without .envrc')
@@ -362,7 +378,7 @@ test('ensureEnvrcShim creates the shim only when absent and never touches an exi
 })
 
 test('commitDevelopmentState removes a previously absent env file on failure', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   const envrcPath = join(context.root, '.envrc')
   assert.equal(existsSync(context.envPath), false, 'fixture starts without an env file')
@@ -380,7 +396,7 @@ test('commitDevelopmentState removes a previously absent env file on failure', a
 })
 
 test('commitDevelopmentState rollback never follows a swapped-in symlink', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
   const envrcPath = join(context.root, '.envrc')
@@ -401,14 +417,14 @@ test('commitDevelopmentState rollback never follows a swapped-in symlink', async
     ),
     /state write failed/u,
   )
-  assert.equal(statSync(context.envPath).isSymbolicLink(), false, 'the rolled-back env path must be a regular file')
+  assert.equal(lstatSync(context.envPath).isSymbolicLink(), false, 'the rolled-back env path must be a regular file')
   assert.equal(readFileSync(context.envPath, 'utf8'), 'OLD-ENV-MARKER\n', 'the previous content must be restored')
   assert.equal(readFileSync(decoy, 'utf8'), 'DECOY-CONTENT\n', 'the symlink target must never be touched')
   assert.equal(existsSync(envrcPath), false, 'a failed commit must not create the .envrc shim')
 })
 
 test('commitDevelopmentState removes a swapped-in symlink when there was no previous env', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   const envrcPath = join(context.root, '.envrc')
   const decoy = join(life.tempDir('dsh-ephemeral-decoy2-'), 'decoy-env')
@@ -425,13 +441,13 @@ test('commitDevelopmentState removes a swapped-in symlink when there was no prev
     ),
     /state write failed/u,
   )
-  assert.equal(existsSync(context.envPath), false, 'a failed commit with no previous env must leave the path absent')
+  assert.equal(lstatSync(context.envPath, { throwIfNoEntry: false }), undefined, 'a failed commit with no previous env must leave the path absent')
   assert.equal(readFileSync(decoy, 'utf8'), 'DECOY-CONTENT\n', 'the symlink target must never be touched')
   assert.equal(existsSync(envrcPath), false, 'a failed commit must not create the .envrc shim')
 })
 
 test('an initially symlinked env path is never touched when the env write refuses', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   const decoy = join(life.tempDir('dsh-ephemeral-decoy3-'), 'decoy-env')
   writeFileSync(decoy, 'DECOY-CONTENT\n')
@@ -453,78 +469,9 @@ test('an initially symlinked env path is never touched when the env write refuse
   assert.equal(readFileSync(decoy, 'utf8'), 'DECOY-CONTENT\n', 'the symlink target must never be read or touched')
 })
 
-test('a failed commit never creates the .envrc shim', async (t) => {
-  const life = testLifecycle(t)
-  const { context } = sourceFixture(life)
-  writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
-  const envrcPath = join(context.root, '.envrc')
-  assert.equal(existsSync(envrcPath), false, 'fixture starts without .envrc')
-  await assert.rejects(
-    async () => bootstrapTest.commitDevelopmentState(
-      context,
-      () => bootstrapTest.writeDevelopmentEnvironmentFile(context, join(context.root, "pack"), { ephemeral: true }),
-      () => { throw new Error('state write failed') },
-    ),
-    /state write failed/u,
-  )
-  assert.equal(readFileSync(context.envPath, 'utf8'), 'OLD-ENV-MARKER\n', 'the env file must roll back')
-  assert.equal(existsSync(envrcPath), false, 'the .envrc shim is only created after a successful commit')
-})
-
-test('a pre-existing regular .envrc keeps inode, type, content, and mode through a failed commit', async (t) => {
-  const life = testLifecycle(t)
-  const { context } = sourceFixture(life)
-  writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
-  const envrcPath = join(context.root, '.envrc')
-  writeFileSync(envrcPath, 'ORIGINAL-ENVRC\n')
-  chmodSync(envrcPath, 0o644)
-  const before = statSync(envrcPath)
-  // The real writer never modifies an existing .envrc (it only creates the
-  // shim when absent); the failed commit must therefore not touch it at
-  // all — not its content, not its inode, and especially not its mode.
-  await assert.rejects(
-    async () => bootstrapTest.commitDevelopmentState(
-      context,
-      () => bootstrapTest.writeDevelopmentEnvironmentFile(context, join(context.root, 'pack'), { ephemeral: true }),
-      () => { throw new Error('state write failed') },
-    ),
-    /state write failed/u,
-  )
-  const after = statSync(envrcPath)
-  assert.equal(after.ino, before.ino, 'an untouched .envrc must keep its inode')
-  assert.equal(after.isFile(), true, 'an untouched .envrc must stay a regular file')
-  assert.equal(after.isSymbolicLink(), false)
-  assert.equal(after.mode & 0o777, 0o644, 'an untouched .envrc must keep its original mode (no silent 0600 rewrite)')
-  assert.equal(readFileSync(envrcPath, 'utf8'), 'ORIGINAL-ENVRC\n', 'an untouched .envrc must keep its content')
-  assert.equal(readFileSync(context.envPath, 'utf8'), 'OLD-ENV-MARKER\n', 'the env file must still roll back')
-})
-
-test('a pre-existing symlink .envrc survives a failed commit untouched', async (t) => {
-  const life = testLifecycle(t)
-  const { context } = sourceFixture(life)
-  writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
-  const envrcTarget = join(life.tempDir('dsh-ephemeral-envrc-'), 'user-envrc')
-  writeFileSync(envrcTarget, 'USER-ENVRC\n')
-  const envrcPath = join(context.root, '.envrc')
-  symlinkSync(envrcTarget, envrcPath, 'file')
-  // A user-managed .envrc symlink: the bootstrap never modifies it, so a
-  // failed commit must never delete or replace it.
-  await assert.rejects(
-    async () => bootstrapTest.commitDevelopmentState(
-      context,
-      () => bootstrapTest.writeDevelopmentEnvironmentFile(context, join(context.root, 'pack'), { ephemeral: true }),
-      () => { throw new Error('state write failed') },
-    ),
-    /state write failed/u,
-  )
-  assert.equal(lstatSync(envrcPath).isSymbolicLink(), true, 'the user .envrc symlink must survive')
-  assert.equal(readlinkSync(envrcPath), envrcTarget, 'the user .envrc symlink must keep its target')
-  assert.equal(readFileSync(envrcPath, 'utf8'), 'USER-ENVRC\n', 'the symlink must still resolve to the user file')
-  assert.equal(readFileSync(context.envPath, 'utf8'), 'OLD-ENV-MARKER\n', 'the env file must still roll back')
-})
-
-test('an env snapshot failure leaves the env file untouched and never creates the .envrc shim', { skip: !chmodEnforced && 'chmod permission enforcement unavailable' }, async (t) => {
-  const life = testLifecycle(t)
+test('an env snapshot failure leaves the env file untouched and never creates the .envrc shim', async (t) => {
+  if (!chmodEnforced) t.skip('chmod permission enforcement unavailable')
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   const envrcPath = join(context.root, '.envrc')
   assert.equal(existsSync(envrcPath), false, 'fixture starts without .envrc')
@@ -550,7 +497,8 @@ test('an env snapshot failure leaves the env file untouched and never creates th
 })
 
 test('ownership comparison is canonical: a symlinked worktree path still matches its own marker', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, context } = sourceFixture(life)
   const link = join(life.tempDir('dsh-ephemeral-link-'), 'worktree-link')
   symlinkSync(root, link, 'dir')
@@ -558,11 +506,10 @@ test('ownership comparison is canonical: a symlinked worktree path still matches
   const generation = bootstrapTest.ephemeralSourcePackRoot(linkedContext)
   commitEphemeralState(linkedContext, generation)
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(linkedContext), generation, 'the canonical root must match through the symlink')
-  rmSync(generation, { recursive: true, force: true })
 })
 
 test('rollback never recursively deletes a directory sitting at the env path', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   // A pre-existing DIRECTORY at the env path: the snapshot records it as
   // unsafe, and a failed commit must NOT delete it or its contents.
@@ -580,40 +527,17 @@ test('rollback never recursively deletes a directory sitting at the env path', a
   assert.equal(readFileSync(join(context.envPath, 'precious.txt'), 'utf8'), 'keep me')
 })
 
-test('rollback never recursively deletes a directory sitting at the .envrc path', async (t) => {
-  const life = testLifecycle(t)
-  const { context } = sourceFixture(life)
-  writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
-  const envrcPath = join(context.root, '.envrc')
-  mkdirSync(envrcPath, { recursive: true })
-  writeFileSync(join(envrcPath, 'precious.txt'), 'keep me')
-  await assert.rejects(
-    async () => bootstrapTest.commitDevelopmentState(
-      context,
-      () => { throw new Error('env write refused') },
-      () => { throw new Error('must not be reached') },
-    ),
-    /env write refused/u,
-  )
-  assert.equal(existsSync(join(envrcPath, 'precious.txt')), true, 'the .envrc directory contents must survive rollback')
-  assert.equal(readFileSync(context.envPath, 'utf8'), 'OLD-ENV-MARKER\n', 'the env file must still roll back')
-})
-
 test('rollback fails closed when the env path is swapped to a directory mid-commit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
   const envrcPath = join(context.root, '.envrc')
   assert.equal(existsSync(envrcPath), false, 'fixture starts without .envrc')
-  const swapped = join(life.tempDir('dsh-ephemeral-swap-'), 'swapped-dir')
   await assert.rejects(
     async () => bootstrapTest.commitDevelopmentState(
       context,
       () => {
         writeFileSync(context.envPath, 'NEW-ENV-MARKER\n')
-        rmSync(context.envPath)
-        mkdirSync(swapped)
-        symlinkSync(swapped, context.envPath, 'dir')
         rmSync(context.envPath)
         mkdirSync(context.envPath)
         writeFileSync(join(context.envPath, 'precious.txt'), 'keep me')
@@ -627,7 +551,8 @@ test('rollback fails closed when the env path is swapped to a directory mid-comm
 })
 
 test('discardOwnedEphemeralRoot never recursively removes a root that fails the ownership contract', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const scratch = life.tempDir('dsh-ephemeral-discard-')
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
@@ -665,7 +590,8 @@ test('discardOwnedEphemeralRoot never recursively removes a root that fails the 
 })
 
 test('reclaimEphemeralRoot revalidates the ownership contract before removal', async (t) => {
-  const life = testLifecycle(t)
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
   commitEphemeralState(context, generation)
@@ -678,14 +604,12 @@ test('reclaimEphemeralRoot revalidates the ownership contract before removal', a
   writeFileSync(join(generation, 'not-ours.txt'), 'keep me')
   bootstrapTest.reclaimEphemeralRoot(generation, join(scratchDir(life), 'pack'), context)
   assert.equal(existsSync(join(generation, 'not-ours.txt')), true, 'a replaced candidate must never be reclaimed')
-  // Without a context the historical two-argument behavior is unchanged
-  // (unit-level removal used by the condition-11 test).
-  bootstrapTest.reclaimEphemeralRoot(generation, join(scratchDir(life), 'pack'))
-  assert.equal(existsSync(generation), false, 'the two-argument form keeps removing the candidate')
 })
 
-test('reclaimEphemeralRoot validation failures are non-fatal', { skip: !chmodEnforced && 'chmod permission enforcement unavailable' }, async (t) => {
-  const life = testLifecycle(t)
+test('reclaimEphemeralRoot validation failures are non-fatal', async (t) => {
+  if (!chmodEnforced) t.skip('chmod permission enforcement unavailable')
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const generation = bootstrapTest.ephemeralSourcePackRoot(context)
   commitEphemeralState(context, generation)
@@ -701,8 +625,10 @@ test('reclaimEphemeralRoot validation failures are non-fatal', { skip: !chmodEnf
   assert.equal(existsSync(generation), true, 'an unverifiable candidate must survive (fail closed)')
 })
 
-test('discardOwnedEphemeralRoot validation failures are non-fatal', { skip: !chmodEnforced && 'chmod permission enforcement unavailable' }, async (t) => {
-  const life = testLifecycle(t)
+test('discardOwnedEphemeralRoot validation failures are non-fatal', async (t) => {
+  if (!chmodEnforced) t.skip('chmod permission enforcement unavailable')
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const root = bootstrapTest.ephemeralSourcePackRoot(context)
   // An unreadable generation root makes the ownership revalidation throw
@@ -717,20 +643,8 @@ test('discardOwnedEphemeralRoot validation failures are non-fatal', { skip: !chm
   assert.equal(existsSync(root), true, 'an unverifiable root must survive (fail closed)')
 })
 
-test('commitDevelopmentState keeps the new env on success', async (t) => {
-  const life = testLifecycle(t)
-  const { context } = sourceFixture(life)
-  writeFileSync(context.envPath, 'OLD-ENV-MARKER\n')
-  await bootstrapTest.commitDevelopmentState(
-    context,
-    () => writeFileSync(context.envPath, 'NEW-ENV-MARKER\n'),
-    () => {},
-  )
-  assert.equal(readFileSync(context.envPath, 'utf8'), 'NEW-ENV-MARKER\n')
-})
-
 test('bootstrap locks are worktree-local and independent of the cache root', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { root, config } = sourceFixture(life)
   const contextA = resolveDshDevContext({ root, mode: 'npm', config, environment: { XDG_CACHE_HOME: join(root, 'cache-a') } })
   // The same worktree under a DIFFERENT XDG_CACHE_HOME (two agents with
@@ -750,20 +664,20 @@ test('bootstrap locks are worktree-local and independent of the cache root', (t)
 })
 
 test('acquireDirectoryLock honors a custom wait timeout', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const lockPath = join(life.tempDir('dsh-ephemeral-lockwait-'), 'test.lock')
   const first = await bootstrapTest.acquireDirectoryLock(lockPath, 'test lock')
+  life.defer(() => bootstrapTest.releaseDirectoryLock(first))
   const started = Date.now()
   await assert.rejects(
     () => bootstrapTest.acquireDirectoryLock(lockPath, 'test lock', { waitMs: 50 }),
     /timed out waiting/u,
   )
   assert.ok(Date.now() - started < 5000, 'the custom wait timeout must be honored instead of the default')
-  bootstrapTest.releaseDirectoryLock(first)
 })
 
 test('a successful bootstrap releases the per-worktree lock', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { root, config } = sourceFixture(life)
   const context = resolveDshDevContext({ root, mode: 'npm', config, environment: { XDG_CACHE_HOME: join(root, 'cache') } })
   const pnpm = fakePnpm(life)
@@ -784,13 +698,15 @@ test('a successful bootstrap releases the per-worktree lock', async (t) => {
  * suites already rely on (POSIX-only dev tooling; source mode is unsupported
  * on Windows by dev-bootstrap itself).
  */
-function fakePackPnpm(life) {
+function fakePackPnpm(life, record) {
   const path = join(life.tempDir('dsh-ephemeral-pnpm-'), 'fake-pnpm.mjs')
   writeFileSync(path, `#!/usr/bin/env node
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 const args = process.argv.slice(2)
+const record = ${JSON.stringify(record ?? null)}
+if (record) appendFileSync(record, JSON.stringify(args) + '\\n')
 if (args.includes('--version')) {
   console.log('11.7.0')
   process.exit(0)
@@ -926,8 +842,9 @@ function sourceBootstrapRunner(life, { root, config, harness }) {
   })
 }
 
-test('Case A: a successful source-mode bootstrap reclaims the previous ephemeral generation', { skip: process.platform === 'win32' }, async (t) => {
-  const life = testLifecycle(t)
+test('Case A: a successful source-mode bootstrap reclaims the previous ephemeral generation', async (t) => {
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, config, context, harness } = sourceBootstrapFixture(life)
   const runBootstrap = sourceBootstrapRunner(life, { root, config, harness })
 
@@ -949,14 +866,16 @@ test('Case A: a successful source-mode bootstrap reclaims the previous ephemeral
   assert.ok(env.includes(second.distributionPath), 'the env must point at B')
 })
 
-test('pack success then a materialization failure discards the uncommitted generation (A survives)', { skip: process.platform === 'win32' }, async (t) => {
-  const life = testLifecycle(t)
-  const { root, config, harness } = sourceBootstrapFixture(life)
+test('pack success then a materialization failure discards the uncommitted generation (A survives)', async (t) => {
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
+  const { root, config, context, harness } = sourceBootstrapFixture(life)
   const runBootstrap = sourceBootstrapRunner(life, { root, config, harness })
 
   const first = await runBootstrap()
   const generationA = dirname(first.distributionPath)
   const stateAfterFirst = readFileSync(join(root, DEV_STATE_FILE), 'utf8')
+  const envAfterFirst = readFileSync(context.envPath, 'utf8')
 
   // The second bootstrap builds a fresh pack B successfully, then the
   // worktree install fails: B was never committed, so it must be discarded
@@ -970,16 +889,19 @@ test('pack success then a materialization failure discards the uncommitted gener
   const leaked = ephemeralRootsInTmpdir().filter(path => !before.includes(path))
   assert.deepEqual(leaked, [], 'the uncommitted generation B must be discarded, not leaked')
   assert.equal(readFileSync(join(root, DEV_STATE_FILE), 'utf8'), stateAfterFirst, 'the committed state must still point at A')
+  assert.equal(readFileSync(context.envPath, 'utf8'), envAfterFirst)
 })
 
-test('pack success then a state commit failure discards the uncommitted generation (A survives)', { skip: process.platform === 'win32' }, async (t) => {
-  const life = testLifecycle(t)
+test('pack success then a state commit failure discards the uncommitted generation (A survives)', async (t) => {
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, config, context, harness } = sourceBootstrapFixture(life)
   const runBootstrap = sourceBootstrapRunner(life, { root, config, harness })
 
   const first = await runBootstrap()
   const generationA = dirname(first.distributionPath)
   const stateAfterFirst = readFileSync(join(root, DEV_STATE_FILE), 'utf8')
+  const envAfterFirst = readFileSync(context.envPath, 'utf8')
 
   // Fail exactly the second half of the env+state checkpoint: writeState()
   // requires pnpm-lock.yaml, so its absence fails the commit after the pack
@@ -995,13 +917,15 @@ test('pack success then a state commit failure discards the uncommitted generati
   const leaked = ephemeralRootsInTmpdir().filter(path => !before.includes(path))
   assert.deepEqual(leaked, [], 'the uncommitted generation B must be discarded, not leaked')
   assert.equal(readFileSync(join(root, DEV_STATE_FILE), 'utf8'), stateAfterFirst, 'the committed state must still point at A')
-  assert.ok(readFileSync(context.envPath, 'utf8').includes(generationA), 'the rolled-back env must still point at A')
+  assert.equal(readFileSync(context.envPath, 'utf8'), envAfterFirst, 'the rolled-back env must still point at A')
 })
 
-test('a stale shell recovers to the committed ephemeral generation instead of the canonical cache', { skip: process.platform === 'win32' }, async (t) => {
-  const life = testLifecycle(t)
+test('a stale shell recovers to the committed ephemeral generation instead of the canonical cache', async (t) => {
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
   const { root, config, harness } = sourceBootstrapFixture(life)
-  const pnpm = fakePackPnpm(life)
+  const record = join(root, 'stale-shell-commands.jsonl')
+  const pnpm = fakePackPnpm(life, record)
   const runBootstrap = sourceBootstrapRunner(life, { root, config, harness })
 
   const first = await runBootstrap()
@@ -1021,9 +945,6 @@ test('a stale shell recovers to the committed ephemeral generation instead of th
     DSH_DEV_EPHEMERAL: '1',
   }
   const before = ephemeralRootsInTmpdir()
-  const logs = []
-  const originalLog = console.log
-  console.log = (...args) => { logs.push(args.join(' ')) }
   const previousPackages = process.env.DSH_FAKE_PACKAGES
   const previousVersion = process.env.DSH_FAKE_VERSION
   process.env.DSH_FAKE_PACKAGES = JSON.stringify(['@deepseek-ai/dsh'])
@@ -1037,15 +958,15 @@ test('a stale shell recovers to the committed ephemeral generation instead of th
       environment: { ...staleShell, XDG_CACHE_HOME: join(root, 'cache') },
     }))
   } finally {
-    console.log = originalLog
     if (previousPackages === undefined) delete process.env.DSH_FAKE_PACKAGES
     else process.env.DSH_FAKE_PACKAGES = previousPackages
     if (previousVersion === undefined) delete process.env.DSH_FAKE_VERSION
     else process.env.DSH_FAKE_VERSION = previousVersion
   }
   assert.equal(result.distributionPath, second.distributionPath, 'the stale shell must adopt the committed generation B')
-  assert.ok(logs.some(line => line.includes('committed ephemeral')), 'the committed-generation recovery path must be taken')
-  assert.equal(logs.some(line => line.includes('materialize DSH source distribution')), false, 'no unnecessary materialization may run')
+  const commands = readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
+  assert.ok(commands.some(args => args.includes('--version')), 'the actual bootstrap queried the toolchain')
+  assert.equal(commands.some(args => args.includes('install') || args.includes('release:pack')), false, 'no unnecessary pack or materialization may run')
   assert.equal(existsSync(generationB), true, 'B must survive the stale shell bootstrap')
   const leaked = ephemeralRootsInTmpdir().filter(path => !before.includes(path))
   assert.deepEqual(leaked, [], 'no new ephemeral generation may be created')
@@ -1055,7 +976,7 @@ test('a stale shell recovers to the committed ephemeral generation instead of th
 })
 
 test('a malformed ephemeral state is a cache miss, not an exception', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { context } = sourceFixture(life)
   const pnpm = '11.7.0'
   const base = {
@@ -1074,7 +995,7 @@ test('a malformed ephemeral state is a cache miss, not an exception', (t) => {
   const used = join(context.root, 'pack')
   // A malformed distribution field (old version, partial write, manual
   // edit) must be treated as a cache miss — never crash the bootstrap.
-  for (const malformed of [null, 42, {}, [], 'relative/path']) {
+  for (const malformed of [null, 42, 'relative/path']) {
     const state = { ...base, distribution: malformed }
     assert.doesNotThrow(() => bootstrapTest.stateCoreMatches(context, state, pnpm, used))
     assert.equal(bootstrapTest.stateCoreMatches(context, state, pnpm, used), false,

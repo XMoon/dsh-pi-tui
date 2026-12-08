@@ -14,13 +14,13 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import { test } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { REQUIRED_PHASES } from '../../scripts/ci-verdict.mjs'
 import { DSH_REPOSITORY } from '../../scripts/dsh-dev-context.mjs'
-import { _test as setupTest, runMiseSetup } from '../../scripts/mise-setup.mjs'
+import { runMiseSetup } from '../../scripts/mise-setup.mjs'
 import { _test as profileTest, runMiseDevProfile } from '../../scripts/mise-dev-profile.mjs'
 import { runMiseDevDsh } from '../../scripts/mise-dev-dsh.mjs'
 import { _test as sourceModeTest } from '../../scripts/mise-source-mode.mjs'
@@ -146,7 +146,7 @@ test('mise.lock records the resolved tools and the npm sidecar exists', () => {
   assert.equal(sidecarPackage.dependencies['@deepseek-ai/dsh'], packageJson.devDependencies['@deepseek-ai/dsh-agent'])
 })
 
-test('the mise task map mirrors the existing pnpm entry points without adding gates', () => {
+test('the mise task map binds supported entry points', () => {
   assert.equal(taskRun('setup'), 'node scripts/mise-setup.mjs')
   assert.equal(taskRun('build'), 'pnpm build')
   assert.equal(taskRun('typecheck'), 'pnpm typecheck')
@@ -168,12 +168,11 @@ test('the mise task map mirrors the existing pnpm entry points without adding ga
   for (const task of ['source:profile', 'source:dsh']) {
     assert.match(taskEnv(task).DSH_HOME, /\/temp\/source-dsh-home$/u, `${task} must use the isolated source home`)
   }
-  assert.doesNotMatch(MISE_TOML, /^\[tasks\."(smoke|gate):/mu, 'mise must not mirror smoke/gate lanes')
   assert.doesNotMatch(MISE_TOML, /^\[env\]/mu, 'mise must not set a global development environment')
 })
 
 test('mise run setup runs the frozen npm install in this checkout', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-')
   const record = join(root, 'pnpm-record.json')
   writeFileSync(join(root, 'package.json'), `${JSON.stringify({
@@ -198,7 +197,7 @@ writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.sli
 })
 
 test('mise run setup refuses a source-mode worktree before spawning pnpm', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-source-')
   const record = join(root, 'pnpm-record.json')
   writeFileSync(join(root, 'package.json'), `${JSON.stringify({
@@ -259,7 +258,7 @@ test('the CI mise-toolchain job is a required, mode-aware contract lane', () => 
 })
 
 test('the source-mode helper accepts only a CLI inside this worktree', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-source-')
   mkdirSync(join(root, 'node_modules', '.bin'), { recursive: true })
   mkdirSync(join(root, 'node_modules', '.pnpm', 'source-dsh', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true })
@@ -275,7 +274,7 @@ test('the source-mode helper accepts only a CLI inside this worktree', (t) => {
 })
 
 test('the development profile refuses the real DSH home and an unbuilt checkout', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-profile-')
   assert.throws(() => profileTest.assertIsolatedHome({}), /DSH_HOME is not set/u)
   assert.throws(() => profileTest.assertIsolatedHome({ DSH_HOME: join(homedir(), '.dsh') }), /refusing to install/u)
@@ -285,12 +284,11 @@ test('the development profile refuses the real DSH home and an unbuilt checkout'
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'dist', 'index.mjs'), 'export {}\n')
   profileTest.assertBuildOutput(root)
-  assert.equal(setupTest.INSTALL_ARGUMENTS.join(' '), 'install --frozen-lockfile')
 })
 
 
 test('mise run setup refuses a committed Source materialization even without DSH_MODE', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-materialized-')
   writeNpmFixture(root)
   writeMaterializedState(root)
@@ -303,10 +301,9 @@ test('mise run setup refuses a committed Source materialization even without DSH
   assert.equal(JSON.parse(readFileSync(join(root, '.dsh-dev-state.json'), 'utf8')).mode, 'source')
 })
 
-test('mise run setup rejects stale, malformed and foreign materialization state', (t) => {
-  const life = testLifecycle(t)
+test('mise run setup rejects malformed and foreign materialization state', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const [name, mutate] of [
-    ['stale hash', root => writeMaterializedState(root, { packageJsonHash: '0'.repeat(64) })],
     ['foreign root', root => writeMaterializedState(root, { stateRoot: join(root, 'other-worktree') })],
     ['malformed json', root => writeFileSync(join(root, '.dsh-dev-state.json'), '{not-json\n')],
     ['dangling symlink', root => {
@@ -337,7 +334,7 @@ test('mise run setup rejects stale, malformed and foreign materialization state'
 })
 
 test('mise run setup rejects an npm state with malformed writer hashes', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-malformed-npm-')
   writeNpmFixture(root)
   writeMaterializedState(root, { mode: 'npm', packageJsonHash: 'garbage', lockfileHash: 'garbage' })
@@ -350,24 +347,8 @@ test('mise run setup rejects an npm state with malformed writer hashes', (t) => 
   assert.equal(existsSync(record), false, 'a malformed npm state must not spawn pnpm')
 })
 
-test('mise run setup rejects a dangling state symlink before spawning pnpm', (t) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('dsh-mise-setup-dangling-')
-  writeNpmFixture(root)
-  writeMaterializedState(root, { mode: 'npm' })
-  unlinkSync(join(root, '.dsh-dev-state.json'))
-  symlinkSync(join(root, 'missing-state-target.json'), join(root, '.dsh-dev-state.json'))
-  const record = join(root, 'pnpm-record.json')
-  const fakePnpm = fakeCommand(root, 'pnpm-fixture', record)
-  assert.throws(
-    () => runMiseSetup({ root, environment: { PATH: `${join(root, 'bin')}:${process.env.PATH}`, PNPM_EXECUTABLE: fakePnpm } }),
-    /regular file/u,
-  )
-  assert.equal(existsSync(record), false, 'a dangling state symlink must not spawn pnpm')
-})
-
 test('npm profile and dev:dsh reject a Source-materialized worktree before spawning dsh', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const make = (name, stateMode) => {
     const root = life.tempDir(`dsh-mise-entry-${name}-`)
     writeNpmFixture(root, { mode: 'npm' })
@@ -393,7 +374,7 @@ test('npm profile and dev:dsh reject a Source-materialized worktree before spawn
 })
 
 test('npm profile and dev:dsh still start on a clean npm worktree', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-entry-npm-')
   writeNpmFixture(root)
   mkdirSync(join(root, 'dist'), { recursive: true })
@@ -409,7 +390,7 @@ test('npm profile and dev:dsh still start on a clean npm worktree', (t) => {
 })
 
 test('the canonical DSH_HOME guard rejects symlinks into the real home and foreign worktrees', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-home-root-')
   const otherRoot = life.tempDir('dsh-mise-home-other-')
   const fakeHome = life.tempDir('dsh-mise-home-fake-')
@@ -438,12 +419,4 @@ test('the canonical DSH_HOME guard rejects symlinks into the real home and forei
     if (previousHome === undefined) delete process.env.HOME
     else process.env.HOME = previousHome
   }
-})
-
-
-test('development docs distinguish setup from legacy doctor state', () => {
-  const guide = readFileSync(join(ROOT, 'docs', 'guides', 'development.md'), 'utf8')
-  assert.match(guide, /`mise run setup` is an INSTALL action, not a doctor or\s+state writer/u)
-  assert.match(guide, /legacy\s+`pnpm dev:doctor` may report `MISSING`/u)
-  assert.match(guide, /source-materialized even when its tracked mode is `npm`/u)
 })

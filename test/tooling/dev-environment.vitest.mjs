@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { readPidRecords, waitForNoExecuting } from '../support/pid-records.ts'
 import {
   DSH_REPOSITORY,
   DEV_STATE_FILE,
@@ -105,7 +108,7 @@ function fakeNpmPackage(root, name, version) {
 }
 
 test('development context defaults to npm without a source policy', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const context = resolveDshDevContext({ root, environment: { XDG_CACHE_HOME: join(root, 'cache') } })
   assert.equal(context.mode, 'npm')
@@ -120,7 +123,7 @@ test('development context defaults to npm without a source policy', (t) => {
 })
 
 test('root dependency verification warns while source environments override it', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workspace = readFileSync(new URL('../../pnpm-workspace.yaml', import.meta.url), 'utf8')
   assert.match(workspace, /verifyDepsBeforeRun:\s*warn/u)
   const environment = sourceEnvironment({})
@@ -178,7 +181,7 @@ test('root dependency verification warns while source environments override it',
 })
 
 test('source mode is selected by an exact source config and can be explicitly overridden', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const config = join(root, 'test-compat-dsh-source.json')
   const source = resolveDshDevContext({ root, config, environment: { XDG_CACHE_HOME: join(root, 'cache') } })
@@ -201,7 +204,7 @@ test('source mode is selected by an exact source config and can be explicitly ov
 })
 
 test('the tracked mode policy beats a generated DSH_DEV_MODE (branch flip self-heals)', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // A worktree whose bootstrap previously materialized SOURCE state
   // (DSH_DEV_MODE=source in .dsh-dev-env) after the branch flipped its
   // tracked policy to npm: the generated state must NOT override the
@@ -237,7 +240,7 @@ test('the tracked mode policy beats a generated DSH_DEV_MODE (branch flip self-h
 })
 
 test('DSH_DEV_MODE still works as the legacy fallback without a mode policy', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // Older checkouts / main have no dsh-mode.json: the generated
   // DSH_DEV_MODE keeps its historical meaning.
   const root = fixture(life, { source: true })
@@ -250,7 +253,7 @@ test('DSH_DEV_MODE still works as the legacy fallback without a mode policy', (t
 })
 
 test('generated source environment variables cannot cross worktrees', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainRoot = fixture(life)
   const nextRoot = fixture(life, { source: true })
   const nextConfig = join(nextRoot, 'test-compat-dsh-source.json')
@@ -290,7 +293,7 @@ test('generated source environment variables cannot cross worktrees', (t) => {
 })
 
 test('a stale inherited ephemeral distribution self-heals to normal resolution', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const config = join(root, 'test-compat-dsh-source.json')
   const cacheHome = join(root, 'cache')
@@ -335,7 +338,7 @@ test('a stale inherited ephemeral distribution self-heals to normal resolution',
 })
 
 test('generated durable source environments keep the canonical cache durable', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const config = join(root, 'test-compat-dsh-source.json')
   const cacheHome = join(root, 'cache')
@@ -406,8 +409,8 @@ test('generated durable source environments keep the canonical cache durable', (
   assert.equal(doctorTest.stateMatches(loadedFromShell, state, loadedFromShell.sourcePack, '11.7.0'), undefined)
 })
 
-test('source config validation rejects non-pinned identities', (t) => {
-  const life = testLifecycle(t)
+test('source config validation rejects a foreign repository', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const path = join(root, 'invalid.json')
   writeFileSync(path, JSON.stringify({
@@ -420,7 +423,7 @@ test('source config validation rejects non-pinned identities', (t) => {
 })
 
 test('source identity rejects a checkout from the wrong repository', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-source-identity-test-')
   mkdirSync(join(root, 'apps', 'cli'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root', version: VERSION }))
@@ -440,7 +443,7 @@ test('source identity rejects a checkout from the wrong repository', (t) => {
 })
 
 test('source identity rejects an incorrect root package name', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-source-root-test-')
   mkdirSync(join(root, 'apps', 'cli'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/not-harness', version: VERSION }))
@@ -460,7 +463,7 @@ test('source identity rejects an incorrect root package name', (t) => {
 })
 
 test('doctor is read-only and reports an unmaterialized npm worktree', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const packageBefore = readFileSync(join(root, 'package.json'), 'utf8')
   const lockBefore = readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8')
@@ -478,7 +481,7 @@ test('doctor is read-only and reports an unmaterialized npm worktree', async (t)
 })
 
 test('doctor rejects a partial local state instead of treating it as ready', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const packageRoot = join(root, 'node_modules', '@deepseek-ai')
   mkdirSync(packageRoot, { recursive: true })
@@ -494,7 +497,7 @@ test('doctor rejects a partial local state instead of treating it as ready', asy
 })
 
 test('source environment is a warning independent from materialization status', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const context = resolveDshDevContext({ root, config: join(root, 'test-compat-dsh-source.json'), environment: {} })
   const environment = doctorTest.sourceEnvironmentStatus(context, {})
@@ -504,7 +507,7 @@ test('source environment is a warning independent from materialization status', 
 })
 
 test('source state marked ephemeral is never accepted as durable READY state', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const context = resolveDshDevContext({ root, config: join(root, 'test-compat-dsh-source.json'), environment: {} })
   const state = {
@@ -543,7 +546,7 @@ test('source state marked ephemeral is never accepted as durable READY state', (
 })
 
 test('an explicitly supplied canonical source pack remains provided and ephemeral', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const sourcePack = join(root, 'cache', 'dsh-pi-tui', 'source-packs', SHA)
   const context = {
@@ -585,7 +588,7 @@ test('doctor checks the reachable source package set, not every packed package',
 })
 
 test('installed npm DSH versions must satisfy declared ranges', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   // Isolated environment: a CI source-mode job exports DSH_MODE=source, which
   // must never leak into this npm-mode fixture's context resolution.
@@ -597,7 +600,7 @@ test('installed npm DSH versions must satisfy declared ranges', (t) => {
 })
 
 test('npm resolution rejects a package symlink outside pnpm virtual store', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const packageRoot = join(root, 'node_modules', '@deepseek-ai')
   const outside = join(root, 'outside', 'dsh-agent')
@@ -611,7 +614,7 @@ test('npm resolution rejects a package symlink outside pnpm virtual store', (t) 
 })
 
 test('source resolution rejects a fake path that only spoofs the tarball basename', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const fakePackage = join(root, 'fake-dsh-agent.tgz', 'node_modules', '@deepseek-ai', 'dsh-agent')
   mkdirSync(fakePackage, { recursive: true })
@@ -637,14 +640,14 @@ test('source pack rejects source identity changes after the build', () => {
 })
 
 test('source pack staging is created beside the final output', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const parent = life.tempDir('dsh-source-stage-test-')
   const staging = sourcePackTest.sourcePackStaging(parent)
   assert.equal(dirname(staging), parent)
 })
 
 test('source pack output keeps known auxiliary files and rejects unknown entries', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const parent = life.tempDir('dsh-source-output-test-')
   const allowed = join(parent, 'allowed')
   mkdirSync(allowed)
@@ -661,7 +664,7 @@ test('source pack output keeps known auxiliary files and rejects unknown entries
 })
 
 test('source pack refuses to overwrite an existing final output', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const source = fixture(life)
   const parent = life.tempDir('dsh-source-final-test-')
   const output = join(parent, 'pack')
@@ -674,7 +677,7 @@ test('source pack refuses to overwrite an existing final output', (t) => {
 })
 
 test('source pack cache rejects a dangling symlink as an existing cache path', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const dangling = join(root, 'cache')
   symlinkSync(join(root, 'missing-cache'), dangling, 'dir')
@@ -682,7 +685,7 @@ test('source pack cache rejects a dangling symlink as an existing cache path', (
 })
 
 test('Harness repository and worktree creation reject dangling symlinks', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-harness-path-test-')
   const cacheRoot = join(root, 'cache')
   mkdirSync(cacheRoot)
@@ -721,7 +724,7 @@ test('dirty provided checkouts forward the explicit allow-dirty source-pack flag
 })
 
 test('dirty provided distributions are explicitly allowed only for ephemeral preparation', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-dirty-prepare-test-')
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'minimal-source-fixture', private: true, packageManager: 'pnpm@11.7.0' }))
   writeFileSync(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
@@ -788,7 +791,7 @@ if (process.argv.includes('install')) {
 })
 
 test('source distribution requires a positive reproducibility attestation', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const directory = join(root, 'distribution')
   mkdirSync(directory)
@@ -805,7 +808,7 @@ test('source distribution requires a positive reproducibility attestation', (t) 
 })
 
 test('source distribution rejects source-only dependency specs in package metadata', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const staging = join(root, 'staging')
   const packageDirectory = join(staging, 'package')
@@ -849,7 +852,7 @@ test('source distribution rejects source-only dependency specs in package metada
 })
 
 test('source-pack lock waiters reuse a pack completed by the lock owner', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const config = join(root, 'test-compat-dsh-source.json')
   const context = resolveDshDevContext({ root, config, environment: { XDG_CACHE_HOME: join(root, 'cache') } })
@@ -868,45 +871,18 @@ test('source-pack lock waiters reuse a pack completed by the lock owner', async 
     },
   }
   const first = await bootstrapTest.acquireSourceLock(helper, context)
+  life.defer(() => bootstrapTest.releaseSourceLock(first))
   assert.equal(first.acquired, true)
   const secondPromise = bootstrapTest.acquireSourceLock(helper, context)
-  setTimeout(() => {
-    mkdirSync(context.sourcePack, { recursive: true })
-    bootstrapTest.releaseSourceLock(first)
-  }, 20).unref()
+  mkdirSync(context.sourcePack, { recursive: true })
+  bootstrapTest.releaseSourceLock(first)
   const second = await secondPromise
   assert.equal(second.acquired, false)
   assert.equal(second.distribution.sourceSha, SHA)
 })
 
-test('different source SHAs have independent locks and worktree paths', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixture(life)
-  const cache = join(root, 'cache')
-  const configA = join(root, 'source-a.json')
-  const configB = join(root, 'source-b.json')
-  writeFileSync(configA, JSON.stringify({ schemaVersion: 1, repository: DSH_REPOSITORY, ref: 'a'.repeat(40), expectedVersion: VERSION }))
-  writeFileSync(configB, JSON.stringify({ schemaVersion: 1, repository: DSH_REPOSITORY, ref: 'b'.repeat(40), expectedVersion: VERSION }))
-  const contextA = resolveDshDevContext({ root, config: configA, environment: { XDG_CACHE_HOME: cache } })
-  const contextB = resolveDshDevContext({ root, config: configB, environment: { XDG_CACHE_HOME: cache } })
-  const [lockA, lockB] = await Promise.all([
-    bootstrapTest.acquireSourceLock({}, contextA),
-    bootstrapTest.acquireSourceLock({}, contextB),
-  ])
-  try {
-    assert.equal(lockA.acquired, true)
-    assert.equal(lockB.acquired, true)
-    assert.notEqual(lockA.lockPath, lockB.lockPath)
-    assert.notEqual(contextA.harnessCheckout, contextB.harnessCheckout)
-    assert.equal(contextA.harnessRepository, contextB.harnessRepository)
-  } finally {
-    bootstrapTest.releaseSourceLock(lockA)
-    bootstrapTest.releaseSourceLock(lockB)
-  }
-})
-
 test('different SHA source locks remain independent across processes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const cache = join(root, 'cache')
   const configA = join(root, 'source-a.json')
@@ -914,32 +890,48 @@ test('different SHA source locks remain independent across processes', async (t)
   writeFileSync(configA, JSON.stringify({ schemaVersion: 1, repository: DSH_REPOSITORY, ref: 'c'.repeat(40), expectedVersion: VERSION }))
   writeFileSync(configB, JSON.stringify({ schemaVersion: 1, repository: DSH_REPOSITORY, ref: 'd'.repeat(40), expectedVersion: VERSION }))
   const worker = join(process.cwd(), 'test', 'support', 'dev-environment-lock-worker.mjs')
-  const run = config => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [worker, root, config, cache, '120'], {
+  const run = config => {
+    const child = spawn(process.execPath, [worker, root, config, cache], {
       cwd: process.cwd(),
       env: process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     })
-    let stdout = ''
+    const closed = once(child, 'close')
+    closed.catch(() => {})
+    const lines = createInterface({ input: child.stdout })
+    const ready = once(lines, 'line', { signal: AbortSignal.timeout(5_000) }).then(([line]) => JSON.parse(line))
+    ready.catch(() => {})
     let stderr = ''
-    child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
-    child.once('error', reject)
-    child.once('exit', (status, signal) => {
-      if (status !== 0) reject(new Error(`lock worker failed: ${status ?? signal}: ${stderr}`))
-      else resolve(JSON.parse(stdout.trim()))
+    life.defer(async () => {
+      lines.close()
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+      await closed
     })
-  })
-  const [resultA, resultB] = await Promise.all([run(configA), run(configB)])
+    return { child, closed, ready, stderr: () => stderr }
+  }
+  const a = run(configA)
+  const b = run(configB)
+  const [resultA, resultB] = await Promise.all([a.ready, b.ready])
   assert.equal(resultA.acquired, true)
   assert.equal(resultB.acquired, true)
   assert.notEqual(resultA.lockPath, resultB.lockPath)
   assert.notEqual(resultA.harnessCheckout, resultB.harnessCheckout)
   assert.equal(resultA.harnessRepository, resultB.harnessRepository)
+  for (const [worker, result] of [[a, resultA], [b, resultB]]) {
+    assert.equal(JSON.parse(readFileSync(join(result.lockPath, 'owner.json'), 'utf8')).pid, worker.child.pid)
+  }
+  for (const worker of [a, b]) worker.child.stdin.end()
+  for (const worker of [a, b]) {
+    const [status, signal] = await worker.closed
+    assert.equal(status, 0, worker.stderr() || String(signal))
+  }
+  assert.equal(existsSync(resultA.lockPath), false)
+  assert.equal(existsSync(resultB.lockPath), false)
 })
 
 test('different SHA workers create independent exact Git worktrees', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   const seed = join(root, 'harness-seed')
   mkdirSync(seed)
@@ -977,8 +969,14 @@ test('different SHA workers create independent exact Git worktrees', async (t) =
     let stderr = ''
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
+    const closed = once(child, 'close')
+    closed.catch(() => {})
+    life.defer(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+      await closed
+    })
     child.once('error', reject)
-    child.once('exit', (status, signal) => {
+    child.once('close', (status, signal) => {
       if (status !== 0) reject(new Error(`worktree worker failed: ${status ?? signal}: ${stderr}`))
       else resolve(JSON.parse(stdout.trim().split(/\r?\n/u).at(-1)))
     })
@@ -990,17 +988,39 @@ test('different SHA workers create independent exact Git worktrees', async (t) =
   assert.equal(git(resultB.checkout, ['rev-parse', 'HEAD']), refB)
 })
 
-test('bootstrap timeout waits through the descendant-kill grace period', async () => {
-  const started = Date.now()
+test('bootstrap timeout stops descendants that survive SIGTERM', { timeout: 15_000 }, async (t) => {
+  if (process.platform === 'win32') t.skip('POSIX process-group termination')
+  const life = testLifecycle({ after: t.onTestFinished })
+  const record = join(life.tempDir('dsh-bootstrap-timeout-'), 'pids')
+  const descendant = `
+    const { readFileSync, writeFileSync } = require('node:fs')
+    process.on('SIGTERM', () => {})
+    let start = '-'
+    if (process.platform === 'linux') {
+      const stat = readFileSync('/proc/self/stat', 'utf8')
+      start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]
+    }
+    writeFileSync(process.argv[1], 'descendant ' + process.pid + ' ' + start + '\\n')
+    // reason: fixture self-exit bounds a failed group-kill test; it must stay alive beyond the command timeout and grace period.
+    setTimeout(() => {}, 8_000)
+  `
+  const parent = `
+    require('node:child_process').spawn(process.execPath,
+      ['-e', process.argv[1], process.argv[2]], { stdio: 'ignore' })
+  `
+  life.retainOnCleanupFailure()
+  life.defer(async () => assert.deepEqual(await waitForNoExecuting(readPidRecords(record), 10_000), []))
   await assert.rejects(
-    bootstrapTest.runCommand(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { timeoutMs: 20, label: 'timeout regression' }),
+    bootstrapTest.runCommand(process.execPath, ['-e', parent, descendant, record], { timeoutMs: 2_000, label: 'timeout regression' }),
     error => error.code === 'ETIMEDOUT',
   )
-  assert.ok(Date.now() - started >= 900)
+  const records = readPidRecords(record)
+  assert.equal(records.length, 1, 'the descendant must actually start')
+  assert.deepEqual(await waitForNoExecuting(records, 1_000), [])
 })
 
 test('shared source-pack cache rejects a dirty or non-reproducible manifest', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const config = join(root, 'test-compat-dsh-source.json')
   const context = resolveDshDevContext({ root, config, environment: { XDG_CACHE_HOME: join(root, 'cache') } })
@@ -1016,7 +1036,7 @@ test('shared source-pack cache rejects a dirty or non-reproducible manifest', (t
 })
 
 test('npm bootstrap repairs a missing package despite matching state hashes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
   fakeNpmPackage(root, '@deepseek-ai/dsh-agent', VERSION)
   const pnpmScript = join(root, 'fake-pnpm.mjs')

@@ -839,31 +839,29 @@ function reclaimableEphemeralRoot(context) {
 
 /**
  * Remove a superseded ephemeral generation — only after the new state/env
- * committed successfully. When the dev context is supplied, the ENTIRE
+ * committed successfully. The ENTIRE
  * ownership contract (path shape, real root, owner-only single-link marker
  * naming this worktree) is revalidated immediately before the recursive
  * removal, so a candidate replaced between the reclaim decision and this
  * call fails closed and stays for OS temp hygiene instead of being deleted.
  * A failure to remove must never fail the bootstrap.
  */
-function reclaimEphemeralRoot(candidateRoot, activeDistributionPath = undefined, context = undefined) {
+function reclaimEphemeralRoot(candidateRoot, activeDistributionPath, context) {
   if (candidateRoot === undefined) return
   if (typeof activeDistributionPath === 'string' && resolve(dirname(activeDistributionPath)) === candidateRoot) return
-  if (context !== undefined) {
-    let owned
-    try {
-      owned = ephemeralRootOwnedBy(context, candidateRoot)
-    } catch (error) {
-      // A validation failure (for example EACCES on a path component) must
-      // never fail the bootstrap: fail closed and leave the candidate to
-      // OS temp hygiene.
-      console.warn(`could not verify ${candidateRoot} before reclaim: ${error instanceof Error ? error.message : String(error)}`)
-      return
-    }
-    if (owned === undefined) {
-      console.warn(`not reclaiming ${candidateRoot}: it no longer satisfies the ephemeral ownership contract for this worktree`)
-      return
-    }
+  let owned
+  try {
+    owned = ephemeralRootOwnedBy(context, candidateRoot)
+  } catch (error) {
+    // A validation failure (for example EACCES on a path component) must
+    // never fail the bootstrap: fail closed and leave the candidate to
+    // OS temp hygiene.
+    console.warn(`could not verify ${candidateRoot} before reclaim: ${error instanceof Error ? error.message : String(error)}`)
+    return
+  }
+  if (owned === undefined) {
+    console.warn(`not reclaiming ${candidateRoot}: it no longer satisfies the ephemeral ownership contract for this worktree`)
+    return
   }
   try {
     rmSync(candidateRoot, { recursive: true, force: true })
