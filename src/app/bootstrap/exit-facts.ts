@@ -114,7 +114,7 @@ export function createExitIntentFacts(sources: ExitIntentFactSources): ExitInten
     // `/exit` is never deferred behind a `/new` pre-gate Workspace resolution
     // (test/app/runner-session-bootstrap.test.ts), and an interactive exit
     // during a non-cooperative transition create pre-cancels the CURRENT owner
-    // exactly once (test/app/runner-session-retirement.test.ts). Treating the
+    // exactly once (test/app/runner-session-retirement.vitest.ts). Treating the
     // transition as `unknown` would replace those immediate exits with a
     // choice and break the contract, so presence/activity stay authoritative.
     if (live === undefined) {

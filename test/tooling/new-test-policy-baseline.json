@@ -31,7 +31,6 @@
     "app/runner-remote-task-center.test.ts": 8,
     "app/runner-remote-terminal-progress.test.ts": 1,
     "app/runner-session-bootstrap.test.ts": 30,
-    "app/runner-session-retirement.test.ts": 19,
     "app/auto-review.test.ts": 21,
     "app/bundle-boundaries.test.ts": 20,
     "app/settings-web-provider.test.ts": 1,

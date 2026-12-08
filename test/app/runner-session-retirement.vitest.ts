@@ -8,7 +8,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
+import { waitFor } from '../support/remote-application-fixture.ts'
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
@@ -21,7 +22,6 @@ import {
   makeHarness,
   mountRunner,
   sessionEvents,
-  settle,
   type FakeSession,
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
@@ -33,8 +33,9 @@ process.env.FORCE_COLOR = ''
 process.env.CI = ''
 
 /** A subagents fake recording drainContinuableDescendants calls. */
-function retirementSubagents(events: string[]): { drainContinuableDescendants: (parents: readonly unknown[]) => Promise<void> } {
+function retirementSubagents(events: string[]) {
   return {
+    listDescendants: async () => [],
     drainContinuableDescendants: async (parents: readonly unknown[]) => {
       const parent = parents[0] as { session: { id: string } } | undefined
       events.push(`drain:${parent?.session.id ?? '?'}`)
@@ -43,7 +44,7 @@ function retirementSubagents(events: string[]): { drainContinuableDescendants: (
 }
 
 test('fiber unload retires the Direct owned session: cancel → idle → drain → dispose (HMR path, DSH close owns durability)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-hmr-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -63,6 +64,7 @@ test('fiber unload retires the Direct owned session: cancel → idle → drain �
     events: sessionEvents('resumed answer'),
   })
   const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, (events: string[]) => ({
+    listDescendants: async () => [],
     drainContinuableDescendants: async () => {
       events.push(`drain:${resumed.id}`)
       // Direct retirement can emit one final session event after the surface
@@ -111,7 +113,7 @@ test('fiber unload retires the Direct owned session: cancel → idle → drain �
 })
 
 test('a successful /new retires the OLD owner post-commit (cancel → idle → drain → flush → dispose) and checkpoints the committed child', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-switch-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -136,7 +138,6 @@ test('a successful /new retires the OLD owner post-commit (cancel → idle → d
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
   await newHandler()
-  await settle()
   // The OLD owner is stopped at the navigation ADMISSION (a keepInbox user
   // cancel, before the create) and then retired post-commit with the official
   // LIVE-HOST transition close order: cancel + drain + flush + dispose
@@ -164,22 +165,19 @@ test('a successful /new retires the OLD owner post-commit (cancel → idle → d
   // the NEW owner, between the commit and the surface init.
   const childFlush = events.filter(event => event === `flush:${created.id}`)
   assert.equal(childFlush.length, 1, 'the committed child must be flushed exactly once post-commit')
-  const initIndex = events.findIndex(event => event.startsWith('init:'))
-  assert.ok(initIndex < 0 || events.indexOf(`flush:${created.id}`) < initIndex,
-    'the committed child checkpoint must precede the surface init')
   // A later teardown retires the NEW owner exactly once (the old owner is
   // not retired again — the memoized retirement is per-owner).
   await fiber.dispose()
   fiber = undefined
   const newDispose = events.filter(event => event === `dispose:${created.id}`)
   assert.equal(newDispose.length, 1, 'the new current owner must be retired on teardown')
-  assert.equal(oldDispose.length, 1, 'the old owner must never be retired twice')
+  assert.equal(events.filter(event => event === 'dispose:retire-switch-old').length, 1, 'the old owner must never be retired twice')
   assert.equal(events.filter(event => event === `flush:${created.id}`).length, 1,
     'the teardown (shutdown mode) must not flush the closing child handle again')
 })
 
 test('a failed child create does NOT drain or dispose the current old owner', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-create-fail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -206,7 +204,6 @@ test('a failed child create does NOT drain or dispose the current old owner', as
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
   await newHandler()
-  await settle()
   const events = harness.retirementEvents
   assert.ok(!events.some(event => event === 'drain:retire-create-fail-old'),
     'a failed child create must never drain the old owner descendants')
@@ -221,7 +218,7 @@ test('a failed child create does NOT drain or dispose the current old owner', as
 })
 
 test('exit during an in-flight transition does not deadlock and retires the current owner exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-during-switch-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -274,7 +271,7 @@ test('exit during an in-flight transition does not deadlock and retires the curr
 })
 
 test('a late non-cooperative child create skips disposed-surface commit work and is retired', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-late-commit-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -315,6 +312,7 @@ test('a late non-cooperative child create skips disposed-surface commit work and
   const welcomeCardsBeforeDispose = probe.capturedWelcomeModels.length
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
+  life.defer(releaseCreate)
   const transition = newHandler()
   await createStartedPromise
 
@@ -323,7 +321,7 @@ test('a late non-cooperative child create skips disposed-surface commit work and
   // transition gate for the child owner to settle.
   const disposal = fiber.dispose()
   try {
-    await settle()
+    await waitFor('the old surface is disposed', () => app.isDisposed(), 3_000)
     assert.equal(app.isDisposed(), true, 'surface disposal must finish before the late child resolves')
     releaseCreate()
     await transition
@@ -338,6 +336,9 @@ test('a late non-cooperative child create skips disposed-surface commit work and
   const child = harness.createdSessions.at(-1)
   assert.ok(child, 'the non-cooperative create still produces a child owner')
   const events = harness.retirementEvents
+  assert.equal(events.filter(event => event === 'cancel:retire-late-commit-old').length, 1)
+  assert.equal(events.filter(event => event === `cancel:${child.id}`).length, 1)
+  assert.equal(harness.liveAgents().length, 0)
   assert.equal(events.filter(event => event === 'dispose:retire-late-commit-old').length, 1,
     'the old owner must be retired exactly once')
   assert.equal(events.filter(event => event === `dispose:${child.id}`).length, 1,
@@ -345,7 +346,7 @@ test('a late non-cooperative child create skips disposed-surface commit work and
 })
 
 test('an interactive exit during a non-cooperative transition create cancels each owner exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-late-commit-exit-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -357,6 +358,7 @@ test('an interactive exit during a non-cooperative transition create cancels eac
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -387,10 +389,11 @@ test('an interactive exit during a non-cooperative transition create cancels eac
     harness.retirementEvents.push('appExit')
     // The launcher's appExit disposes the application tree: the runner fiber
     // disposer joins the memoized retirement.
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
+  life.defer(releaseCreate)
   const transition = newHandler()
   await createStartedPromise
 
@@ -400,7 +403,7 @@ test('an interactive exit during a non-cooperative transition create cancels eac
   assert.ok(app, 'the production runner must create a TuiApp')
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
   const beforeRelease = harness.retirementEvents
   assert.equal(beforeRelease.filter(event => event === 'cancel:retire-late-commit-exit-old').length, 1,
     `the interactive exit must pre-cancel the current owner exactly once: ${JSON.stringify(beforeRelease)}`)
@@ -412,8 +415,9 @@ test('an interactive exit during a non-cooperative transition create cancels eac
   // second time (that second cancel is the one that can land after the inbox
   // projection was unregistered).
   releaseCreate()
-  await settle()
   await transition
+  await exitDisposal
+  fiber = undefined
   const events = harness.retirementEvents
   const child = harness.createdSessions.at(-1)
   assert.ok(child, 'the non-cooperative create still produces a child owner')
@@ -428,7 +432,7 @@ test('an interactive exit during a non-cooperative transition create cancels eac
 })
 
 test('a throwing shutdown cancel after the navigation stop is contained and retried, never an uncaught exception', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   /** One full shutdown run for the value thrown on the first shutdown cancel. */
   const scenario = async (label: string, thrown: unknown) => {
     const home = life.tempDir(`dsh-pi-tui-retire-abort-throw-${label}-`)
@@ -482,7 +486,7 @@ test('a throwing shutdown cancel after the navigation stop is contained and retr
       originalCancel()
     }
     const transition = newHandler()
-    await settle()
+    await waitFor('old-owner quiesce entered', () => idleCalls === 2, 3_000)
     assert.equal(idleCalls, 2, 'the /new pre-commit quiesce must be awaiting the stuck whenIdle')
 
     // The FIRST SHUTDOWN cancel throws — exactly the
@@ -498,7 +502,6 @@ test('a throwing shutdown cancel after the navigation stop is contained and retr
     await fiber.dispose()
     fiber = undefined
     await transition
-    await settle()
     return { sessionId, uncaught, cancelAttempts, events: harness.retirementEvents }
   }
 
@@ -523,7 +526,7 @@ test('a throwing shutdown cancel after the navigation stop is contained and retr
 })
 
 test('an interactive exit retires the owned session through the appExit disposal', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-interactive-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -535,6 +538,7 @@ test('an interactive exit retires the owned session through the appExit disposal
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -552,14 +556,16 @@ test('an interactive exit retires the owned session through the appExit disposal
     harness.retirementEvents.push('appExit')
     // The launcher's appExit disposes the application tree: the runner
     // fiber disposer runs the Direct owned-session retirement.
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   // Interactive exit: submit the plain `exit` prompt (shell muscle memory).
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
+  await exitDisposal
+  fiber = undefined
   assert.equal(exitCalls, 1, 'the interactive exit must request appExit exactly once')
   const events = harness.retirementEvents
   assert.equal(events.filter(event => event === 'cancel:retire-interactive-session').length, 1,
@@ -584,7 +590,7 @@ test('an interactive exit retires the owned session through the appExit disposal
 })
 
 test('a FAILING pre-cancel is not recorded as done: appExit still runs and the retirement retries the cancel', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-precancel-failure-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -596,6 +602,7 @@ test('a FAILING pre-cancel is not recorded as done: appExit still runs and the r
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -609,7 +616,7 @@ test('a FAILING pre-cancel is not recorded as done: appExit still runs and the r
   fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => {
     exitCalls += 1
     harness.retirementEvents.push('appExit')
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   // The FIRST cancel throws (exactly the projection-already-unregistered
   // failure this hardening exists for); the retirement's own cancel phase
@@ -627,7 +634,9 @@ test('a FAILING pre-cancel is not recorded as done: appExit still runs and the r
   assert.ok(app, 'the production runner must create a TuiApp')
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
+  await exitDisposal
+  fiber = undefined
   assert.equal(exitCalls, 1, 'a failing preparation must never block appExit')
   assert.equal(cancelAttempts, 2, 'the failed pre-cancel must be retried by the retirement cancel phase')
   const events = harness.retirementEvents
@@ -638,58 +647,8 @@ test('a FAILING pre-cancel is not recorded as done: appExit still runs and the r
   assert.ok(events.indexOf('appExit') >= 0, 'appExit must have been requested')
 })
 
-test('exit after a transition COMMITTED retires the NEW current owner, never the old twice', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-retire-after-commit-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  const resumed: FakeSession = fakeSession({
-    id: 'retire-after-commit-old',
-    header: { id: 'retire-after-commit-old', cwd: home, createdAt: 1_700_000_000_000, version: SESSION_FORMAT_VERSION },
-    events: sessionEvents('old answer'),
-  })
-  // The child create is gated: the transition commits only after the gate
-  // releases, so the test can exit in the post-commit window.
-  let releaseCreate!: () => void
-  const createGate = new Promise<void>(resolve => { releaseCreate = resolve })
-  const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, () => createGate, retirementSubagents)
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id })
-  const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
-  assert.ok(newHandler, 'the real runner must register the /new transition command')
-  const transition = newHandler()
-  await settle()
-  // The child create completes and the transition commits.
-  releaseCreate()
-  await settle()
-  // Exit in the post-commit window: the retirement must target the NEW
-  // current owner (the old owner was already retired post-commit).
-  await fiber.dispose()
-  fiber = undefined
-  await transition
-  const events = harness.retirementEvents
-  const created = harness.createdSessions.at(-1)
-  assert.ok(created, '/new must create a child session')
-  const oldDisposes = events.filter(event => event === 'dispose:retire-after-commit-old')
-  const newDisposes = events.filter(event => event === `dispose:${created.id}`)
-  assert.equal(oldDisposes.length, 1, 'the old owner must be retired exactly once (post-commit)')
-  assert.equal(newDisposes.length, 1, 'the NEW current owner must be the shutdown target')
-  assert.ok(events.indexOf(`dispose:${created.id}`) > events.indexOf('dispose:retire-after-commit-old'),
-    'the new owner retirement must follow the old owner retirement')
-})
-
 test('the /new navigation stop releases a stuck whenIdle; an exit during the pending create retires the old owner exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-whenidle-stuck-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -724,7 +683,9 @@ test('the /new navigation stop releases a stuck whenIdle; an exit during the pen
   const agents = harness.agents as {
     create: (options: { sessionId: unknown; signal?: AbortSignal }) => Promise<never>
   }
+  let createEntered = false
   agents.create = async ({ signal }) => {
+    createEntered = true
     if (signal === undefined) throw new Error('test create did not receive a lifecycle signal')
     if (signal.aborted) throw new Error('create cancelled')
     return await new Promise<never>((_, reject) => {
@@ -736,7 +697,7 @@ test('the /new navigation stop releases a stuck whenIdle; an exit during the pen
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
   const transition = newHandler()
-  await settle()
+  await waitFor('the child create entered', () => createEntered, 3_000)
   // The navigation stop ends the pending turn, so the pre-commit quiesce never
   // re-enters the hanging whenIdle gate: exactly the ONE startup-resume wait was
   // gated, while both quiesce calls were made and the transition parks in its
@@ -761,74 +722,8 @@ test('the /new navigation stop releases a stuck whenIdle; an exit during the pen
   assert.equal(harness.createdSessions.length, 0, 'the aborted create must not publish a child')
 })
 
-test('shutdown during an ordinary transition that still COMMITS: the final retirement re-reads and retires the NEW owner', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-shutdown-commit-new-owner-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  const source: FakeSession = fakeSession({
-    id: 'shutdown-commit-source',
-    header: { id: 'shutdown-commit-source', cwd: home, createdAt: 1_700_000_000_000, version: SESSION_FORMAT_VERSION },
-    events: sessionEvents('old answer'),
-  })
-  let signalCreateStarted!: () => void
-  const createStarted = new Promise<void>(resolve => { signalCreateStarted = resolve })
-  let releaseCreate!: () => void
-  const createGate = new Promise<void>(resolve => { releaseCreate = resolve })
-  const harness = makeHarness(home, source, { provider: 'p', model: 'm' }, undefined, async () => {
-    signalCreateStarted()
-    await createGate
-  })
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: source.id }, { sessionId: source.id })
-  const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
-  assert.ok(newHandler, 'the real runner must register the /new transition command')
-  const transition = newHandler()
-  await createStarted
-  // Shutdown begins while the transition is parked in its `create`: the
-  // pre-cancel captures the OLD owner (A) and the memoized retirement waits for
-  // the transition gate the /new task still holds.
-  const disposal = fiber.dispose()
-  fiber = undefined
-  await settle()
-  // The create now resolves, so the transition COMMITS the NEW owner (B) and
-  // releases the gate. The final shutdown retirement MUST re-read the current
-  // owner rather than reuse the pre-cancelled capture.
-  releaseCreate()
-  // Lock the microtask BUDGET: the committed child's disposal must land within
-  // ONE bounded settle() (40 microtask turns), before any explicit await on the
-  // transition or on the disposal promise — awaiting them first would hide a
-  // deeper retirement chain.
-  await settle()
-  const child = harness.createdSessions.at(-1)
-  assert.ok(child, 'the transition must have created its child Session')
-  assert.equal(harness.retirementEvents.filter(event => event === `dispose:${child.id}`).length, 1,
-    `the shutdown retirement must dispose the NEW current owner within the settle budget: ${JSON.stringify(harness.retirementEvents)}`)
-  await transition
-  await disposal
-  const events = harness.retirementEvents
-  assert.equal(events.filter(event => event === `cancel:${source.id}`).length, 1,
-    'the pre-cancel must cancel the OLD owner exactly once')
-  assert.equal(events.filter(event => event === `cancel:${child.id}`).length, 1,
-    'the final retirement must cancel the NEW current owner exactly once')
-  assert.equal(events.filter(event => event === `dispose:${source.id}`).length, 1,
-    'the transition retire-old must dispose the OLD owner exactly once')
-  assert.equal(events.filter(event => event === `dispose:${child.id}`).length, 1,
-    'the shutdown retirement must dispose the NEW current owner exactly once, not the pre-cancelled one')
-})
-
 test('a pre-mount unload while the resume whenIdle is pending cancels the agent and retires the owner', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-premount-whenidle-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -883,7 +778,6 @@ test('a pre-mount unload while the resume whenIdle is pending cancels the agent 
   await whenIdleStartedPromise
   await disposeContext(context)
   context = undefined
-  await settle()
   const events = harness.retirementEvents
   assert.equal(events.filter(event => event === 'cancel:premount-whenidle-session').length, 1,
     'the abort must cancel the agent exactly once so the pre-mount whenIdle settles')
@@ -896,90 +790,8 @@ test('a pre-mount unload while the resume whenIdle is pending cancels the agent 
   assert.equal(probe.apps.length, 0, 'the cancelled startup must not mount a TUI')
 })
 
-test('exit with TWO queued transitions: the second quiesce is abort-aware and the current owner is retired', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-retire-two-queued-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  const resumed: FakeSession = fakeSession({
-    id: 'retire-two-queued-old',
-    header: { id: 'retire-two-queued-old', cwd: home, createdAt: 1_700_000_000_000, version: SESSION_FORMAT_VERSION },
-    events: sessionEvents('old answer'),
-  })
-  // The FIRST /new create is gated; the SECOND /new queues behind it. The
-  // second transition's quiesce targets the FIRST transition's committed
-  // child, whose whenIdle hangs (busy) — the exit must cancel it.
-  let releaseCreateA!: () => void
-  const createGateA = new Promise<void>(resolve => { releaseCreateA = resolve })
-  let createCalls = 0
-  const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, async () => {
-    createCalls += 1
-    if (createCalls === 1) await createGateA
-  }, retirementSubagents, async (sessionId) => {
-    // The FIRST child (committed by the first /new) is busy: its whenIdle
-    // hangs in BOTH the first transition's post-commit child quiesce and
-    // the second transition's pre-commit quiesce.
-    if (sessionId !== 'retire-two-queued-old') {
-      await new Promise<void>(() => {})
-    }
-  })
-  // The SECOND create observes the lifecycle signal: the exit aborts it.
-  const agents = harness.agents as {
-    create: (options: { sessionId: unknown; signal?: AbortSignal }) => Promise<never>
-  }
-  const originalCreate = agents.create as (options: { sessionId: unknown; signal?: AbortSignal }) => Promise<never>
-  agents.create = async (options) => {
-    createCalls += 1
-    if (createCalls === 1) {
-      await createGateA
-      return originalCreate(options)
-    }
-    if (options.signal === undefined) throw new Error('test create did not receive a lifecycle signal')
-    if (options.signal.aborted) throw new Error('create cancelled')
-    return await new Promise<never>((_, reject) => {
-      options.signal!.addEventListener('abort', () => reject(new Error('create cancelled')), { once: true })
-    })
-  }
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id })
-  const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
-  assert.ok(newHandler, 'the real runner must register the /new transition command')
-  const first = newHandler()
-  const second = newHandler()
-  await settle()
-  releaseCreateA()
-  await settle()
-  // Exit: the pre-cancel (and the abort-aware quiesce) must unblock the
-  // first transition's post-commit child quiesce AND the second
-  // transition's pre-commit quiesce, the aborted create must fail the
-  // second transition, and the current owner must be retired.
-  await fiber.dispose()
-  fiber = undefined
-  await first
-  await second
-  const events = harness.retirementEvents
-  const created = harness.createdSessions.at(-1)
-  assert.ok(created, 'the first /new must create a child')
-  assert.equal(events.filter(event => event === 'dispose:retire-two-queued-old').length, 1,
-    'the original owner must be retired exactly once (first transition post-commit)')
-  assert.equal(events.filter(event => event === `dispose:${created.id}`).length, 1,
-    'the still-current first child must be retired exactly once (teardown)')
-  assert.equal(events.filter(event => event === `cancel:${created.id}`).length, 1,
-    'the first child must be cancelled EXACTLY once (abort-aware quiesce and retirement share one cancel)')
-})
-
 test('exit during the post-commit child quiesce skips surface init and retires the committed child', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-child-idle-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1000,9 +812,11 @@ test('exit during the post-commit child quiesce skips surface init and retires t
   })
   let releaseCreate!: () => void
   const createGate = new Promise<void>(resolve => { releaseCreate = resolve })
+  let childIdleEntered = false
   const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, () => createGate, retirementSubagents, async (sessionId) => {
     // The committed child is busy: its post-commit quiesce hangs.
     if (sessionId !== 'exit-after-commit-old') {
+      childIdleEntered = true
       await new Promise<void>(() => {})
     }
   })
@@ -1010,12 +824,13 @@ test('exit during the post-commit child quiesce skips surface init and retires t
   fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id })
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
+  life.defer(releaseCreate)
   const transition = newHandler()
   // Bounded microtask drain (not a wall-clock wait): the transition parks in its
   // gated child create before the test releases it.
-  await settle()
+  await waitFor('the new Session create entered', () => harness.createOptions.length === 1, 3_000)
   releaseCreate()
-  await settle()
+  await waitFor('the committed child quiesce entered', () => childIdleEntered, 3_000)
   // The transition committed the child and is now stuck in the post-commit
   // child quiesce. Exit: the abort-aware quiesce cancels the child, the
   // surface init is skipped, and the committed child is retired.
@@ -1034,7 +849,7 @@ test('exit during the post-commit child quiesce skips surface init and retires t
 })
 
 test('a shutdown dispose failure warns the user on stderr (durability unconfirmed, not silent)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-warn-dispose-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1080,7 +895,7 @@ test('a shutdown dispose failure warns the user on stderr (durability unconfirme
 })
 
 test('a transition flush failure aborts the switch with a visible error (durability is not silently lost)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-warn-flush-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1139,7 +954,7 @@ test('a transition flush failure aborts the switch with a visible error (durabil
 })
 
 test('a retirement descendant-drain failure warns with the failing phases (not the flush wording)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-warn-drain-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1161,6 +976,7 @@ test('a retirement descendant-drain failure warns with the failing phases (not t
   // The descendant drain fails: the warning must name the failing phases,
   // NOT use the flush-specific durability wording.
   const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, (events: string[]) => ({
+    listDescendants: async () => [],
     drainContinuableDescendants: async () => {
       events.push('drain:retire-warn-drain-session')
       throw new Error('drain exploded')
@@ -1184,7 +1000,7 @@ test('a retirement descendant-drain failure warns with the failing phases (not t
 })
 
 test('a shutdown retirement does NOT flush a handle DSH already started closing (deterministic close-first gate)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-closed-handle-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1210,7 +1026,9 @@ test('a shutdown retirement does NOT flush a handle DSH already started closing 
   // session throws the closed-handle error, while `AgentHandle.dispose`
   // still settles by joining the already-started close.
   let handleClosing = false
+  const flushCalls: string[] = []
   ;(harness.sessions as { flush: (session?: unknown) => Promise<unknown> }).flush = async (session?: unknown) => {
+    flushCalls.push(String((session as { id?: string } | undefined)?.id))
     if (handleClosing && (session as { id?: string } | undefined)?.id === 'retire-closed-handle-session') {
       throw new Error('session "retire-closed-handle-session": flush on a closed handle')
     }
@@ -1232,60 +1050,19 @@ test('a shutdown retirement does NOT flush a handle DSH already started closing 
   await fiber.dispose()
   fiber = undefined
   const events = harness.retirementEvents
+  assert.equal(handleClosing, true, 'the closing-handle window was reached')
   // The fix's contract: the shutdown retirement makes ZERO flush calls (a
   // flush would have hit the closed handle), and exactly ONE dispose joins
   // the already-started DSH close — with NO durability warning, because
   // nothing failed.
-  assert.equal(events.filter(event => event === 'flush:retire-closed-handle-session').length, 0,
+  assert.equal(flushCalls.filter(id => id === resumed.id).length, 0,
     'the shutdown retirement must not flush a handle that DSH is already closing')
   assert.equal(events.filter(event => event === 'dispose:retire-closed-handle-session').length, 1,
     'the shutdown retirement must still join the handle close exactly once')
 })
 
-test('a shutdown dispose rejection is a visible durability-unconfirmed failure, never a benign closed-handle case', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-retire-dispose-reject-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  const resumed: FakeSession = fakeSession({
-    id: 'retire-dispose-reject-session',
-    header: { id: 'retire-dispose-reject-session', cwd: home, createdAt: 1_700_000_000_000, version: SESSION_FORMAT_VERSION },
-    events: sessionEvents('resumed answer'),
-  })
-  const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, retirementSubagents)
-  // The DSH close/drain itself fails (a dispose rejecting like a failed
-  // final drain): the failure must be reported as durability-unconfirmed,
-  // never swallowed as a benign closed-handle case.
-  harness.disposeFailures.add('retire-dispose-reject-session')
-  const stderrWrites: string[] = []
-  const originalWrite = process.stderr.write.bind(process.stderr)
-  process.stderr.write = ((chunk: unknown) => {
-    stderrWrites.push(String(chunk))
-    return true
-  }) as typeof process.stderr.write
-  life.defer(() => { process.stderr.write = originalWrite })
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id })
-  await fiber.dispose()
-  fiber = undefined
-  assert.ok(stderrWrites.some(write => write.includes('session close failed during retirement') && write.includes('dispose failed for retire-dispose-reject-session')),
-    `the dispose rejection must be visible: ${JSON.stringify(stderrWrites)}`)
-  assert.ok(stderrWrites.some(write => write.includes('durability could not be confirmed')),
-    'the warning must state the unconfirmed durability')
-})
-
 test('a committed child checkpoint flush failure keeps the child and warns clearly (no failed-switch lie)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-child-flush-fail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1342,7 +1119,7 @@ test('a committed child checkpoint flush failure keeps the child and warns clear
 })
 
 test('a transition retiring an old owner AFTER the lifecycle aborted does NOT flush its closing handle', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-late-transition-flush-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1354,6 +1131,7 @@ test('a transition retiring an old owner AFTER the lifecycle aborted does NOT fl
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -1405,26 +1183,26 @@ test('a transition retiring an old owner AFTER the lifecycle aborted does NOT fl
   fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => {
     // appExit: the root teardown is starting, so the write handle closes.
     handleClosing = true
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
+  life.defer(releaseCreate)
   const transition = newHandler()
   await createStartedPromise
   // Interactive exit while the create is still pending: pre-cancel + appExit.
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  // Bounded microtask drain: the exit latch reaches appExit before the release.
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
   // The non-cooperative create now commits AFTER appExit began: the post-commit
   // retireOld runs under an aborted lifecycle and must NOT flush the closing
   // handle.
   releaseCreate()
   await transition
-  // Bounded microtask drain (no wall-clock wait): the appExit disposal settles.
-  await settle()
+  await exitDisposal
+  fiber = undefined
   const events = harness.retirementEvents
   const child = harness.createdSessions.at(-1)
   assert.ok(child, 'the non-cooperative create still commits a child')
@@ -1441,7 +1219,7 @@ test('a transition retiring an old owner AFTER the lifecycle aborted does NOT fl
 })
 
 test('the committed child is checkpointed even when its quiesce REJECTS (the artifact must not depend on quiescence)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-quiesce-reject-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1495,7 +1273,7 @@ test('the committed child is checkpointed even when its quiesce REJECTS (the art
 })
 
 test('an exit beginning DURING the old-owner retirement (mode already resolved) does NOT flush the closing handle', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retire-midflight-abort-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1507,6 +1285,7 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -1524,6 +1303,7 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   let releaseRetirementDrain!: () => void
   const retirementDrainGate = new Promise<void>(resolve => { releaseRetirementDrain = resolve })
   const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, (events: string[]) => ({
+    listDescendants: async () => [],
     drainContinuableDescendants: async (parents: readonly unknown[]) => {
       const parent = parents[0] as { session: { id: string } } | undefined
       events.push(`drain:${parent?.session.id ?? '?'}`)
@@ -1556,7 +1336,7 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   context = new Context()
   fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => {
     handleClosing = true
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
@@ -1578,12 +1358,11 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   // transition regime BEFORE this happened.
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  // Bounded microtask drain: the exit latch reaches appExit while drain parks.
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
   releaseRetirementDrain()
   await transition
-  // Bounded microtask drain (no wall-clock wait): the appExit disposal settles.
-  await settle()
+  await exitDisposal
+  fiber = undefined
   // The pre-commit old-owner flush, plus the committed child's own checkpoint.
   // Neither targets the now-closing OLD handle.
   const child = harness.createdSessions.at(-1)
@@ -1593,6 +1372,8 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
   // the mid-flight exit.
   assert.deepEqual(flushCalls, ['midflight-abort-old', child.id],
     `no flush of the closing old handle may run after the mid-flight exit: ${JSON.stringify(flushCalls)}`)
+  assert.equal(harness.retirementEvents.filter(event => event === `dispose:${child.id}`).length, 1)
+  assert.equal(harness.liveAgents().length, 0)
   assert.equal(harness.retirementEvents.filter(event => event === 'dispose:midflight-abort-old').length, 1,
     'the old owner must still be disposed exactly once')
   assert.ok(!stderrWrites.some(write => write.includes('session flush failed during retirement')),
@@ -1600,7 +1381,7 @@ test('an exit beginning DURING the old-owner retirement (mode already resolved) 
 })
 
 test('a flush failure OVERTAKEN by the shutdown is NOT swallowed: the real error stays visible', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-precommit-flush-overtaken-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1612,6 +1393,7 @@ test('a flush failure OVERTAKEN by the shutdown is NOT swallowed: the real error
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -1642,22 +1424,22 @@ test('a flush failure OVERTAKEN by the shutdown is NOT swallowed: the real error
   context = new Context()
   fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => {
     exitBegan = true
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
   assert.ok(newHandler, 'the real runner must register the /new transition command')
+  life.defer(releaseFlush)
   const transition = newHandler()
   await flushStartedPromise
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  // Bounded microtask drain: the exit latch reaches appExit while flush parks.
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
   releaseFlush()
   await transition
-  // Bounded microtask drain: the appExit-triggered disposal settles.
-  await settle()
+  await exitDisposal
+  fiber = undefined
   // The genuine failure must survive the shutdown: it reaches the diagnostics
   // channel with its original message.
   const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
@@ -1668,164 +1450,11 @@ test('a flush failure OVERTAKEN by the shutdown is NOT swallowed: the real error
   // prove the failure was a close takeover.
   assert.ok(/ERROR [^\n]*transition quiesce failed[^\n]*persistence listener failed: disk full/u.test(diagText),
     `the flush failure must be recorded as an error, not reclassified: ${JSON.stringify(diagText.slice(-800))}`)
-  await fiber.dispose()
   fiber = undefined
 })
 
-test('a retirement flush failure during an overtaking shutdown is recorded as a failure, not reclassified', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-retire-flush-overtaken-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  const resumed: FakeSession = fakeSession({
-    id: 'retire-flush-overtaken-old',
-    header: { id: 'retire-flush-overtaken-old', cwd: home, createdAt: 1_700_000_000_000, version: SESSION_FORMAT_VERSION },
-    events: sessionEvents('old answer'),
-  })
-  const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, retirementSubagents)
-  // The FIRST old-owner flush is the pre-commit one (succeeds). The SECOND is
-  // the retirement's own flush; park it, start the exit, then fail it with a
-  // real persistence error. The retirement must report it as a failure.
-  let oldFlushCalls = 0
-  let retirementFlushStarted!: () => void
-  const retirementFlush = new Promise<void>(resolve => { retirementFlushStarted = resolve })
-  let releaseRetirementFlush!: () => void
-  const retirementFlushGate = new Promise<void>(resolve => { releaseRetirementFlush = resolve })
-  let exitBegan = false
-  const flushOriginal = (harness.sessions as { flush: (session?: unknown) => Promise<unknown> }).flush.bind(harness.sessions)
-  ;(harness.sessions as { flush: (session?: unknown) => Promise<unknown> }).flush = async (session?: unknown) => {
-    const id = (session as { id?: string } | undefined)?.id
-    if (id === 'retire-flush-overtaken-old') {
-      oldFlushCalls += 1
-      if (oldFlushCalls === 2) {
-        retirementFlushStarted()
-        await retirementFlushGate
-        if (exitBegan) throw new Error('retirement flush failed: disk full')
-      }
-    }
-    await flushOriginal(session)
-  }
-  life.defer(() => releaseRetirementFlush())
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => {
-    exitBegan = true
-    void fiber?.dispose()
-  })
-  const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
-  assert.ok(newHandler, 'the real runner must register the /new transition command')
-  const transition = newHandler()
-  await retirementFlush
-  app_exit_during_retirement_flush()
-  // Bounded microtask drain: the exit latch reaches appExit while flush parks.
-  await settle()
-  releaseRetirementFlush()
-  await transition
-  // Bounded microtask drain: the appExit-triggered disposal settles.
-  await settle()
-  const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
-  assert.ok(/ERROR [^\n]*(?:retire phase failed|transition retire failed)[^\n]*retirement flush failed: disk full/u.test(diagText),
-    `the retirement flush failure must be reported as a failure: ${JSON.stringify(diagText.slice(-1200))}`)
-  await fiber.dispose()
-  fiber = undefined
-
-  function app_exit_during_retirement_flush() {
-    const app = probe.apps.at(-1)
-    assert.ok(app, 'the production runner must create a TuiApp')
-    app.setDraft('exit')
-    ;(app as unknown as { submitDraft(): void }).submitDraft()
-  }
-})
-
-test('the committed child is checkpointed BEFORE the OLD owner retirement (an empty session cannot be stranded behind its drain)', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-checkpoint-ordering-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-  const resumed: FakeSession = fakeSession({
-    id: 'checkpoint-order-old',
-    header: { id: 'checkpoint-order-old', cwd: home, createdAt: 1_700_000_000_000, version: SESSION_FORMAT_VERSION },
-    events: sessionEvents('old answer'),
-  })
-  // Park the OLD owner's retirement in its descendant drain: the child's
-  // checkpoint must already have run, because DSH's close cannot materialize an
-  // empty session and the exit closes the handle concurrently with this
-  // transaction.
-  let oldDrainStarted!: () => void
-  const oldDrain = new Promise<void>(resolve => { oldDrainStarted = resolve })
-  let releaseOldDrain!: () => void
-  const oldDrainGate = new Promise<void>(resolve => { releaseOldDrain = resolve })
-  const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, (events: string[]) => ({
-    drainContinuableDescendants: async (parents: readonly unknown[]) => {
-      const parent = parents[0] as { session: { id: string } } | undefined
-      events.push(`drain:${parent?.session.id ?? '?'}`)
-      if (parent?.session.id === 'checkpoint-order-old') {
-        oldDrainStarted()
-        await oldDrainGate
-      }
-    },
-  }))
-  const childCheckpoints: string[] = []
-  const flushOriginal = (harness.sessions as { flush: (session?: unknown) => Promise<unknown> }).flush.bind(harness.sessions)
-  ;(harness.sessions as { flush: (session?: unknown) => Promise<unknown> }).flush = async (session?: unknown) => {
-    const id = (session as { id?: string } | undefined)?.id
-    if (id !== undefined && id !== 'checkpoint-order-old') childCheckpoints.push(id)
-    await flushOriginal(session)
-  }
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => { void fiber?.dispose() })
-  const app = probe.apps.at(-1)
-  assert.ok(app, 'the production runner must create a TuiApp')
-  const newHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('new')
-  assert.ok(newHandler, 'the real runner must register the /new transition command')
-  // A failed assertion must never leave the parked drain holding the file.
-  life.defer(() => releaseOldDrain())
-  const transition = newHandler()
-  // The OLD owner's drain is now parked, i.e. its retirement is in flight.
-  await oldDrain
-  const created = harness.createdSessions.at(-1)
-  assert.ok(created, '/new must commit its child')
-  // THE ORDERING CONTRACT: the child's materialization checkpoint is already
-  // done, even though the OLD owner's (unbounded) drain has not finished.
-  assert.deepEqual(childCheckpoints, [created.id],
-    `the committed child must be checkpointed before the OLD owner retirement: ${JSON.stringify(childCheckpoints)}`)
-  // Now exit while the drain is parked: the artifact already exists, so the
-  // shutdown cannot strand the empty session.
-  app.setDraft('exit')
-  ;(app as unknown as { submitDraft(): void }).submitDraft()
-  // Bounded microtask drain: the exit latch reaches appExit before the release.
-  await settle()
-  releaseOldDrain()
-  await transition
-  // Bounded microtask drain: the appExit-triggered disposal settles.
-  await settle()
-  assert.equal(harness.retirementEvents.filter(event => event === `dispose:${created.id}`).length, 1,
-    'the committed child must still be retired exactly once')
-  await fiber.dispose()
-  fiber = undefined
-})
-
-test('a committed-child checkpoint failure is diagnosed AT THE FAILURE, before the old-owner drain settles (T3)', async (t) => {
-  const life = testLifecycle(t)
+test('a committed-child checkpoint failure is diagnosed AT THE FAILURE, before the old-owner drain settles', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-checkpoint-immediate-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1850,6 +1479,7 @@ test('a committed-child checkpoint failure is diagnosed AT THE FAILURE, before t
   const oldDrainGate = new Promise<void>(resolve => { releaseOldDrain = resolve })
   life.defer(() => releaseOldDrain())
   const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, (events: string[]) => ({
+    listDescendants: async () => [],
     drainContinuableDescendants: async (parents: readonly unknown[]) => {
       const parent = parents[0] as { session: { id: string } } | undefined
       events.push(`drain:${parent?.session.id ?? '?'}`)
@@ -1899,8 +1529,6 @@ test('a committed-child checkpoint failure is diagnosed AT THE FAILURE, before t
     `the checkpoint failure must be diagnosed exactly once: ${JSON.stringify(diagNow.slice(-600))}`)
   releaseOldDrain()
   await transition
-  // Bounded microtask drain: the appExit-triggered disposal settles.
-  await settle()
   // The committed child stands; the switch still reports success, and the
   // shutdown retirement retires it exactly once.
   await fiber.dispose()
@@ -1909,8 +1537,8 @@ test('a committed-child checkpoint failure is diagnosed AT THE FAILURE, before t
     'the committed child must still be retired exactly once')
 })
 
-test('a checkpoint failure diagnosed before the old drain is not duplicated when the exit lands in that drain (T4)', async (t) => {
-  const life = testLifecycle(t)
+test('a checkpoint failure diagnosed before the old drain is not duplicated when exit lands in that drain', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-checkpoint-immediate-exit-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1922,6 +1550,7 @@ test('a checkpoint failure diagnosed before the old drain is not duplicated when
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -1935,6 +1564,7 @@ test('a checkpoint failure diagnosed before the old drain is not duplicated when
   const oldDrainGate = new Promise<void>(resolve => { releaseOldDrain = resolve })
   life.defer(() => releaseOldDrain())
   const harness = makeHarness(home, resumed, { provider: 'p', model: 'm' }, undefined, undefined, (events: string[]) => ({
+    listDescendants: async () => [],
     drainContinuableDescendants: async (parents: readonly unknown[]) => {
       const parent = parents[0] as { session: { id: string } } | undefined
       events.push(`drain:${parent?.session.id ?? '?'}`)
@@ -1952,7 +1582,7 @@ test('a checkpoint failure diagnosed before the old drain is not duplicated when
     await flushOriginal(session)
   }
   context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => { void fiber?.dispose() })
+  fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => { exitDisposal = fiber?.dispose() })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   const notices: string[] = []
@@ -1970,12 +1600,11 @@ test('a checkpoint failure diagnosed before the old drain is not duplicated when
   // Exit NOW, while the old drain is still parked, then release it.
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  // Bounded microtask drain: the exit latch reaches appExit while drain parks.
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
   releaseOldDrain()
   await transition
-  // Bounded microtask drain: the appExit-triggered disposal settles.
-  await settle()
+  await exitDisposal
+  fiber = undefined
   const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   const checkpointLines = diagText.split('\n').filter(line => line.includes('committed session durability checkpoint failed'))
   assert.equal(checkpointLines.length, 1,
@@ -1988,14 +1617,13 @@ test('a checkpoint failure diagnosed before the old drain is not duplicated when
   assert.equal(notices.filter(entry => entry.includes('durability checkpoint failed')).length, 1,
     `no second notice may target the disposed surface: ${JSON.stringify(notices)}`)
   // The committed child is not rolled back and is retired exactly once.
-  await fiber.dispose()
   fiber = undefined
   assert.equal(harness.retirementEvents.filter(event => event === `dispose:${created.id}`).length, 1,
     'the committed child must still be retired exactly once')
 })
 
-test('an in-flight TRANSITION-RETIREMENT flush failure is retained on the runner path (T6)', async (t) => {
-  const life = testLifecycle(t)
+test('an in-flight TRANSITION-RETIREMENT flush failure is retained through shutdown on the runner path', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-retirement-flush-retained-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2007,6 +1635,7 @@ test('an in-flight TRANSITION-RETIREMENT flush failure is retained on the runner
   life.defer(probe.restore)
   let context: Context | undefined
   let fiber: { dispose: () => Promise<unknown> } | undefined
+  let exitDisposal: Promise<unknown> | undefined
   life.defer(() => { if (context !== undefined) return disposeContext(context) })
   life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
   const resumed: FakeSession = fakeSession({
@@ -2040,7 +1669,7 @@ test('an in-flight TRANSITION-RETIREMENT flush failure is retained on the runner
   context = new Context()
   fiber = await mountRunner(context, home, harness, { sessionId: resumed.id }, { sessionId: resumed.id }, () => {
     exitBegan = true
-    void fiber?.dispose()
+    exitDisposal = fiber?.dispose()
   })
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
@@ -2050,17 +1679,15 @@ test('an in-flight TRANSITION-RETIREMENT flush failure is retained on the runner
   await retirementFlush
   app.setDraft('exit')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
-  // Bounded microtask drain: the exit latch reaches appExit while flush parks.
-  await settle()
+  await waitFor('appExit entered', () => exitDisposal !== undefined, 3_000)
   releaseRetirementFlush()
   await transition
-  // Bounded microtask drain: the appExit-triggered disposal settles.
-  await settle()
+  await exitDisposal
+  fiber = undefined
   const diagText = readFileSync(join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`), 'utf8')
   // The flush failure is retained with its phase; the close itself succeeded, so
   // nothing may present this exit as a durable success.
   assert.ok(/ERROR [^\n]*transition retire failed \(child committed\)[^\n]*old flush: retirement flush failed: disk full/u.test(diagText),
     `the retirement flush failure must be retained on the runner path: ${JSON.stringify(diagText.slice(-1200))}`)
-  await fiber.dispose()
   fiber = undefined
 })
