@@ -1,0 +1,84 @@
+# One-time Linux evidence on the corrected R HEAD. Never merge.
+name: R review Linux external controls
+on:
+  push:
+    branches: ['spike/b6-r-review-controls']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  linux-controls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact target and private root
+        run: |
+          test "$(git rev-parse HEAD^)" = 8735b8e5563f243608e43a7ab2a051f7dd7f9a70
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/b6-r-review-controls.yml'
+          test "$(id -u)" != 0
+          root="$(mktemp -d "$HOME/.rctl.XXXXXXXX")"
+          mkdir -m 700 "$root"/{inputs,cache,authority,refusal,reports}
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47950261644
+          name: dsh-pi-tui-candidate
+          path: ${{ env.ROOT }}/inputs
+      - name: Verify identical NEW input
+        run: |
+          candidate="$ROOT/inputs/xmoon76-dsh-pi-tui-0.5.9.tgz"
+          echo "f00439f04b9235204a07a4bb08aeddf8f6852458ab0bea390bee6e18aec68d34  $candidate" | sha256sum -c -
+          chmod 0444 "$candidate"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=$candidate" >> "$GITHUB_ENV"
+          echo "SPLIT_VITEST_PNPM_CACHE_ROOT=$ROOT/cache" >> "$GITHUB_ENV"
+      - uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+      - name: Prepare npm dependencies and native prerequisites
+        run: |
+          node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+          command -v lsof
+          command -v python3
+          if ! command -v tmux; then sudo apt-get update && sudo apt-get install -y tmux; fi
+      - name: Real native authority control
+        run: |
+          export SPLIT_VITEST_TMP_BASE="$ROOT/authority"
+          export SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL=1
+          pnpm exec vitest run --config vitest.split.config.ts --project split-process-business --retry=0 --passWithNoTests=false --reporter=default --reporter=json --outputFile="$ROOT/reports/authority.json" test/integration/split-process/business/public-daemon-entry.vitest.ts --testNamePattern '^rejects unproven native public process observations$'
+          node scripts/ci-split-results.mjs "$ROOT/reports/authority.json" split-process-business test/integration/split-process/business/public-daemon-entry.vitest.ts 'rejects unproven native public process observations'
+      - name: Existing external wrong-birth refusal and compensation
+        run: |
+          export SPLIT_VITEST_TMP_BASE="$ROOT/refusal"
+          node test/support/split-supervisor-signal-probe.mjs --mode process-worker-kill --at public-daemon-ownership-refused 2>&1 | tee "$ROOT/reports/refusal.log"
+      - name: Preserve native reports and terminal facts
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, json
+          from pathlib import Path
+          root=Path(os.environ['ROOT'])
+          rows=[]
+          for role in ('authority','refusal'):
+              for p in (root/role/'split-resources').glob('*.json'):
+                  d=json.loads(p.read_text()); c=d.get('cleanup',{}); q=(d.get('compensation') or {}).get('publicOwnershipRefused') or {}
+                  rows.append(dict(role=role,phase=d.get('phase'),rootExists=Path(d['sceneRoot']).exists(),hostsExited=c.get('hostsExited'),hostSeatFree=c.get('hostSeatFree'),qualificationSeatFree=c.get('qualificationSeatFree'),crossHomeSeatsFree=c.get('crossHomeSeatsFree'),pendingNativeOperations=len(d.get('processNativeOperations',[])),refusal={k:q.get(k) for k in ('refusalCode','targetLiveAtRefusal','signalAttempts','compensationCompleted')}))
+          (root/'reports'/'terminals.json').write_text(json.dumps(rows,indent=2)+'\n')
+          print(json.dumps(rows))
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: r-linux-external-controls
+          path: ${{ env.ROOT }}/reports
+          retention-days: 7
+          if-no-files-found: error
