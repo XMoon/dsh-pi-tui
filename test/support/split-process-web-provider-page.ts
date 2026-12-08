@@ -51,7 +51,6 @@ export const CREDENTIAL_REF = 'DEEPSEEK_API_KEY'
 export const WEB_NS = 'web'
 export const WEB_API_NS = 'web-deepseek-api'
 export const OVERRIDE_REQUEST_FILE = 'f3-search-override-request.json'
-export const WEB_PROVIDER_REQUEST_FILE = 'f3-web-provider-request.json'
 
 function fail(message: string): never {
   throw new Error(message)

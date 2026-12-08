@@ -2193,6 +2193,7 @@ test('the page states the automatic routing facts, billing and read-only overrid
   // secret) and states that the override owns the configuration over the
   // billing row. The URL carries userinfo ON PURPOSE: the painted fact must
   // mask it (and any query/fragment) instead of exposing the credential.
+  const overrideGeneration = {}
   const overrideFacts = (): WebSettingsFacts => ({
     kind: 'ready',
     settings: {
@@ -2205,22 +2206,18 @@ test('the page states the automatic routing facts, billing and read-only overrid
         searchApiKeyEnv: 'SEARCH_API_KEY_ENV',
       },
       credential: { configured: true, source: 'file' },
-      authority: { generation: {}, webRevision: 1, apiRevision: 1 },
+      authority: { generation: overrideGeneration, webRevision: 1, apiRevision: 1 },
     },
   })
-  const overriddenWrites: string[] = []
   const overridden = new WebSettingsPage({
     readFacts: overrideFacts,
     writableRefusal: () => undefined,
     credentialAvailable: () => true,
-    commit: async () => {
-      overriddenWrites.push("unexpected")
-      return { kind: 'not-saved', reason: 'the commit path must never run' }
-    },
+    commit: async () => assert.fail('the overridden Billing row must not commit'),
     refresh: () => {},
     navigateToModels: () => {},
     requestRender: () => {},
-    run: () => {},
+    run: () => assert.fail('the overridden Billing row must not schedule a write'),
     done: () => {},
   })
   overridden.focused = true
@@ -2243,7 +2240,6 @@ test('the page states the automatic routing facts, billing and read-only overrid
     assert.doesNotMatch(billingFrame, /Confirm \[Enter\]/u,
       'an overridden billing row offers no Confirm affordance')
     overridden.handleInput('\r') // Enter with no candidate: zero writes
-    assert.deepEqual(overriddenWrites, [], 'the overridden billing row never dispatches a write')
     // The Search override row itself paints the masked fields read-only.
     overridden.handleInput('\x1b')
     for (let step = 0; step < 2; step += 1) overridden.handleInput('\x1b[B')
@@ -2581,6 +2577,7 @@ test('a wide Detail wheel onto the candidate row keeps the bar and the activatio
 })
 
 test('Billing rows are Not selected and inert when their API provider is not the current route', async () => {
+  const generation = {}
   const facts = (): WebSettingsFacts => ({
     kind: 'ready',
     settings: {
@@ -2590,22 +2587,18 @@ test('Billing rows are Not selected and inert when their API provider is not the
       api: { searchBilling: 'auto', fetchBilling: 'auto', count: 10, sendOriginalQuestion: true },
       advanced: {},
       credential: { configured: false },
-      authority: { generation: {}, webRevision: 1, apiRevision: 1 },
+      authority: { generation, webRevision: 1, apiRevision: 1 },
     },
   })
-  const writes: string[] = []
   const page = new WebSettingsPage({
     readFacts: facts,
     writableRefusal: () => undefined,
     credentialAvailable: () => false,
-    commit: async request => {
-      writes.push(`${request.rowId}:${request.kind}`)
-      return { kind: 'not-saved', reason: 'the inert row must never dispatch' }
-    },
+    commit: async () => assert.fail('the non-API Billing row must not commit'),
     refresh: () => {},
     navigateToModels: () => {},
     requestRender: () => {},
-    run: () => {},
+    run: () => assert.fail('the non-API Billing row must not schedule a write'),
     done: () => {},
   })
   try {
@@ -2623,8 +2616,8 @@ test('Billing rows are Not selected and inert when their API provider is not the
       'the inert row explains the Automatic routing without claiming a fixed route')
     assert.doesNotMatch(search, /Automatic · follows/u,
       'a non-API Search route never paints the billing credential claim')
+    assert.doesNotMatch(search, /Confirm \[Enter\]/u)
     page.handleInput('\r')
-    assert.deepEqual(writes, [], 'the non-API Search route dispatches zero writes')
     // Back to the list, then the Fetch Billing row (HTTP is not the API route).
     page.handleInput('\x1b')
     page.handleInput('\x1b[B')
@@ -2632,8 +2625,8 @@ test('Billing rows are Not selected and inert when their API provider is not the
     const fetch = stripTerminalSequences(page.render(140).join('\n'))
     assert.match(fetch, /Current: Not selected/u)
     assert.match(fetch, /EDITABLE HERE/u)
+    assert.doesNotMatch(fetch, /Confirm \[Enter\]/u)
     page.handleInput('\r')
-    assert.deepEqual(writes, [], 'the non-API Fetch route dispatches zero writes')
   } finally {
     page.dispose()
   }
