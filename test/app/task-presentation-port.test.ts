@@ -710,6 +710,74 @@ test('a jobs-only source lists the roster ONCE per refresh and opens the browser
   h.tasks.resetTasks()
 })
 
+test('a failed coordinator roster read retains jobs only for the current owner and recovers on success', () => {
+  let sessionId = 'sess-main'
+  let generation = 1
+  let roster = [jobInput('job-a', 'first owner')]
+  let unavailable = false
+  const addresses: Array<string | undefined> = []
+  const source = makeSource({ descendants: [] })
+  const h = startRuntime({
+    source: {
+      ...source,
+      sessionId: () => sessionId,
+      jobs: {
+        list: id => {
+          addresses.push(id)
+          if (unavailable) throw new Error('registry unavailable')
+          return roster
+        },
+        subscribe: () => () => {},
+      },
+      taskRead: {
+        ...source.taskRead!,
+        currentKey: () => `${generation}:${sessionId}`,
+        currentSessionId: () => sessionId,
+        readTask: async () => ({
+          parentSessionId: sessionId,
+          parentAvailable: true,
+          descendants: [],
+          jobs: [],
+        }),
+      },
+    },
+  })
+  const values = () => h.tasks.globalRows().map(row => row.value)
+  const refresh = (expected: string[]) => {
+    addresses.length = 0
+    h.tasks.refreshAgentRuntimeOnly()
+    assert.deepEqual(addresses, [sessionId], 'the coordinator must actually read the live owner roster')
+    assert.deepEqual(values(), expected)
+  }
+  try {
+    // The coordinator seeds synchronously, before its descendant catalog settles.
+    assert.deepEqual(values(), ['job:job-a'])
+    unavailable = true
+    refresh(['job:job-a'])
+
+    // Same session id, different owner: reset the surface but keep the source
+    // and coordinator attached, as in a real ownership rollover.
+    generation += 1
+    h.tasks.resetTasks()
+    refresh([])
+    unavailable = false
+    roster = [jobInput('job-b', 'replacement owner')]
+    refresh(['job:job-b'])
+    unavailable = true
+    refresh(['job:job-b'])
+
+    sessionId = 'sess-other'
+    generation += 1
+    h.tasks.resetTasks()
+    refresh([])
+    unavailable = false
+    roster = [jobInput('job-c', 'switched session')]
+    refresh(['job:job-c'])
+  } finally {
+    h.tasks.resetTasks()
+  }
+})
+
 test('a child-only source still lists the full descendant tree without a Jobs service', async () => {
   const h = startRuntime({
     source: makeSource({
