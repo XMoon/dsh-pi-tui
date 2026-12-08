@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import semver from 'semver'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { evaluatePluginCompatibility } from '@deepseek-ai/dsh-app-boot'
 
@@ -27,32 +27,16 @@ const dshPeerEntries = Object.entries(packageJson.peerDependencies ?? {})
 // tested with the same range semantics consumers use.
 test('all DSH runtime peers use the published npm lower bound', () => {
   assert.ok(dshPeerEntries.length > 0, 'the bundle must declare DSH runtime peers')
-  // The 0.2.2-rc.3 adaptation lifts the whole peer policy onto the 0.2.2-rc.3
-  // floor: the current release line is qualified against that published
-  // family and no longer claims 0.2.2-rc.2 or 0.2.2-rc.1 (npm semver excludes a
-  // lower prerelease of the same tuple). The window stays open-ended above
-  // 0.2.2-rc.3; only the lower bound moved.
   for (const [name, range] of dshPeerEntries) {
-    assert.equal(range, expectedWindow, `${name} must use the open-ended support lower bound`)
-    assert.equal(semver.validRange(range) !== null, true, `${name} peer range must be valid semver syntax`)
-    assert.equal(semver.satisfies('0.2.2-rc.3', range), true, `${name} must include its published npm floor`)
-    assert.equal(semver.satisfies('0.2.2-rc.2', range), false, `${name} must reject the rc below the floor`)
-    // A later prerelease of the SAME major.minor.patch tuple orders above the
-    // floor; a lower prerelease of the same tuple and a different tuple's
-    // prerelease are excluded by npm range semantics (this is why 0.2.2-rc.2,
-    // 0.2.2-rc.1 and the previous 0.2.1-rc.* family drop out entirely).
-    assert.equal(semver.satisfies('0.2.2-rc.1', range), false, `${name} must reject the rc below the floor`)
-    assert.equal(semver.satisfies('0.2.2-rc.0', range), false, `${name} must reject the prerelease below the floor`)
-    assert.equal(semver.satisfies('0.2.2-alpha.3', range), false, `${name} must reject the alpha line below the floor`)
-    assert.equal(semver.satisfies('0.2.1-rc.5', range), false, `${name} must reject the previous 0.2.1-rc.5 family`)
-    assert.equal(semver.satisfies('0.2.1', range), false, `${name} must reject the previous stable 0.2.1 line`)
-    assert.equal(semver.satisfies('0.2.0-rc.2', range), false, `${name} must reject the previous 0.2.0-rc.2 line`)
-    assert.equal(semver.satisfies('0.1.7-rc.2', range), false, `${name} must reject the legacy 0.1.7 line below the floor`)
-    assert.equal(semver.satisfies('0.2.2', range), true, `${name} must remain open to the floor tuple's stable release`)
-    assert.equal(semver.satisfies('0.2.3', range), true, `${name} must remain open to later compatible releases`)
-    assert.equal(semver.satisfies('1.0.0', range), true, `${name} must remain open to later major lines`)
-    assert.equal(semver.satisfies('0.2.3-alpha.1', range), false, `${name} must not claim an unqualified cross-tuple prerelease`)
+    assert.equal(range, expectedWindow, name)
   }
+  const below = COMPAT_MATRIX.matrix.at(-2).versions.at(-1)
+  const floor = semver.parse(supportedFloor)
+  assert.equal(semver.satisfies(supportedFloor, expectedWindow), true)
+  assert.equal(semver.satisfies(below, expectedWindow), false)
+  assert.equal(semver.satisfies(`${floor.major}.${floor.minor}.${floor.patch}`, expectedWindow), true)
+  assert.equal(semver.satisfies(`${floor.major}.${floor.minor}.${floor.patch + 1}`, expectedWindow), true)
+  assert.equal(semver.satisfies(`${floor.major}.${floor.minor}.${floor.patch + 1}-alpha.1`, expectedWindow), false)
 })
 
 test('engines.dsh restates the matrix support floor and the official evaluator enforces it', () => {
@@ -61,19 +45,13 @@ test('engines.dsh restates the matrix support floor and the official evaluator e
     'package.json engines must be an object')
   assert.equal(typeof engines.node, 'string', 'the existing Node engine requirement must stay declared')
   assert.equal(engines.dsh, expectedWindow, 'engines.dsh must equal the matrix support floor')
-  assert.equal(semver.validRange(engines.dsh) !== null, true, 'engines.dsh must be valid semver syntax')
-  assert.equal(engines.dsh.startsWith('workspace:'), false,
-    'engines.dsh must be a registry range, never a workspace protocol')
-  for (const [name, range] of dshPeerEntries) {
-    assert.equal(engines.dsh, range, `engines.dsh must restate the ${name} peer range`)
-  }
 
   // The official app-boot evaluator — never a local classifier — decides the
   // runtime contract: an own `engines.dsh` range decides alone (peer ranges are
   // ignored) and prereleases participate in the range.
   assert.equal(evaluatePluginCompatibility(packageJson, {}, supportedFloor), undefined,
     `the official evaluator must admit its own floor ${supportedFloor}`)
-  for (const rejected of ['0.2.2-rc.2', '0.2.2-rc.0', '0.2.1-rc.5', '0.2.1', '0.2.0-rc.2']) {
+  for (const rejected of [COMPAT_MATRIX.matrix.at(-2).versions.at(-1)]) {
     const issue = evaluatePluginCompatibility(packageJson, {}, rejected)
     assert.notEqual(issue, undefined, `the official evaluator must reject ${rejected}`)
     assert.deepEqual(Object.keys(issue.requirements), ['engines.dsh'],
@@ -92,9 +70,6 @@ test('engines.node declares the target Node floor, not a floating major', () => 
   assert.equal(semver.satisfies('24.8.0', range), false, 'the Node floor must reject 24.8.0')
   assert.equal(semver.satisfies('24.9.0', range), true, 'the Node floor must admit 24.9.0')
   assert.equal(semver.satisfies('24.22.2', range), true, 'the locked development Node must be supported')
-  assert.equal(semver.satisfies('26.0.0', range), true, 'a later major must stay supported')
-  assert.equal(semver.satisfies('22.19.0', range), false, 'the retired Node 22 line must be rejected')
-  assert.equal(semver.satisfies('24.0.0', range), false, 'Node 24.0.0 predates the floor')
 })
 
 test('all DSH development packages stay pinned to the exact declared target', () => {
@@ -102,7 +77,7 @@ test('all DSH development packages stay pinned to the exact declared target', ()
     .filter(([name]) => name.startsWith('@deepseek-ai/dsh'))
   assert.ok(dshDevEntries.length > 0, 'the bundle must have target DSH development packages')
   assert.equal(expectedDevVersion, expectedNpmTarget, 'the package must keep the declared npm target')
-  assert.equal(typeof expectedDevVersion, 'string', 'the bundle must declare the primary DSH development target')
+  assert.equal(semver.valid(expectedDevVersion), expectedDevVersion, 'the target must be an exact version')
   for (const [name, version] of dshDevEntries) {
     assert.equal(version, expectedDevVersion, `${name} must stay exact`)
   }

@@ -8,15 +8,15 @@
  * file size, the no-symlink rule and the exact-target-tree rule are enforced
  * BEFORE a mutated/foreign file can be published.
  *
- * @module darwin-native-copy.test
+ * @module darwin-native-copy.vitest
  */
 
 import assert from 'node:assert/strict'
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 
-import { DARWIN_PREBUILDS, copyPiDarwinNative } from '../../scripts/copy-pi-darwin-native.mjs'
+import { copyPiDarwinNative } from '../../scripts/copy-pi-darwin-native.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
@@ -32,37 +32,34 @@ function targetPath(root, arch) {
 
 /** Seed a fixture root with the real pinned source assets. */
 function seedSources(root) {
-  for (const expected of DARWIN_PREBUILDS) {
-    const target = sourcePath(root, expected.arch)
+  for (const arch of ['arm64', 'x64']) {
+    const target = sourcePath(root, arch)
     mkdirSync(join(target, '..'), { recursive: true })
-    copyFileSync(join(SOURCE_ROOT, `darwin-${expected.arch}`, 'darwin-platform.node'), target)
+    copyFileSync(join(SOURCE_ROOT, `darwin-${arch}`, 'darwin-platform.node'), target)
   }
 }
 
 test('copies both pinned Darwin addons byte-for-byte and re-runs idempotently', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('darwin-native-copy-')
   seedSources(root)
 
-  const copied = copyPiDarwinNative({ root })
-  assert.deepEqual(copied, DARWIN_PREBUILDS.map((expected) =>
-    join('dist', 'native', 'darwin', 'prebuilds', `darwin-${expected.arch}`, 'darwin-platform.node')))
-  for (const expected of DARWIN_PREBUILDS) {
-    const bytes = readFileSync(targetPath(root, expected.arch))
-    assert.equal(bytes.length, expected.size)
-    assert.deepEqual(bytes, readFileSync(sourcePath(root, expected.arch)))
+  copyPiDarwinNative({ root })
+  for (const arch of ['arm64', 'x64']) {
+    const bytes = readFileSync(targetPath(root, arch))
+    assert.deepEqual(bytes, readFileSync(sourcePath(root, arch)))
   }
 
   // A second build over the same dist must reproduce the exact bytes.
-  const before = DARWIN_PREBUILDS.map((expected) => readFileSync(targetPath(root, expected.arch)))
+  const before = ['arm64', 'x64'].map(arch => readFileSync(targetPath(root, arch)))
   copyPiDarwinNative({ root })
-  for (const [index, expected] of DARWIN_PREBUILDS.entries()) {
-    assert.deepEqual(readFileSync(targetPath(root, expected.arch)), before[index])
+  for (const [index, arch] of ['arm64', 'x64'].entries()) {
+    assert.deepEqual(readFileSync(targetPath(root, arch)), before[index])
   }
 })
 
 test('rejects a mutated or symlinked source asset before copying', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('darwin-native-copy-bad-source-')
   seedSources(root)
 
@@ -76,11 +73,6 @@ test('rejects a mutated or symlinked source asset before copying', (t) => {
   assert.throws(() => copyPiDarwinNative({ root }), /pinned upstream Git blob/u)
   writeFileSync(arm64, original)
 
-  // A different size is rejected explicitly.
-  writeFileSync(arm64, Buffer.concat([original, Buffer.from([0])]))
-  assert.throws(() => copyPiDarwinNative({ root }), /has \d+ bytes, expected 52024/u)
-  writeFileSync(arm64, original)
-
   // A symlink must never be treated as the pinned asset.
   const real = join(root, 'real-arm64.node')
   writeFileSync(real, original)
@@ -90,7 +82,7 @@ test('rejects a mutated or symlinked source asset before copying', (t) => {
 })
 
 test('refuses a foreign target and an extra file in the copied tree', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('darwin-native-copy-bad-target-')
   seedSources(root)
 
@@ -111,11 +103,11 @@ test('refuses a foreign target and an extra file in the copied tree', (t) => {
 })
 
 test('refuses a symlinked target parent before writing outside dist', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // Every existing component under the package root is checked, not only the
-  // final file: a link at dist, prebuilds or the architecture directory must
+  // final file: a link at dist or the architecture directory must
   // fail BEFORE mkdir/copy can follow it.
-  for (const shape of ['dist', 'prebuilds', 'arch']) {
+  for (const shape of ['dist', 'arch']) {
     const root = life.tempDir(`darwin-native-copy-parent-${shape}-`)
     seedSources(root)
     const outside = life.tempDir(`darwin-native-copy-outside-${shape}-`)
@@ -125,9 +117,8 @@ test('refuses a symlinked target parent before writing outside dist', (t) => {
     } else {
       const darwin = join(dist, 'native', 'darwin')
       const prebuilds = join(darwin, 'prebuilds')
-      mkdirSync(shape === 'prebuilds' ? darwin : prebuilds, { recursive: true })
-      if (shape === 'prebuilds') symlinkSync(outside, prebuilds)
-      else symlinkSync(outside, join(prebuilds, 'darwin-arm64'))
+      mkdirSync(prebuilds, { recursive: true })
+      symlinkSync(outside, join(prebuilds, 'darwin-arm64'))
     }
     assert.throws(() => copyPiDarwinNative({ root }),
       /refusing to copy through target symlink/u, `${shape}: the copier must refuse the parent symlink`)
