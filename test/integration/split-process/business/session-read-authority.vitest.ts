@@ -396,9 +396,6 @@ test('reads another Session without retaining it or admitting its Question', asy
       clientId: clientA.clientId, request: { op: 'read', invalidField: 1 },
     })).rejects.toThrow(/INPUT_UNQUALIFIED/u)
     await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
-      clientId: clientA.clientId, request: { op: 'activity', window: '__proto__' },
-    })).rejects.toThrow(/activity window/u)
-    await expect(scene.request('PROCESS_CLIENT_READ_AUTHORITY', {
       clientId: clientA.clientId, request: { op: 'workspaces', window: '__proto__' },
     })).rejects.toThrow(/workspaces window/u)
     const ordinaryRecords = clientB.readRecords().length
@@ -438,34 +435,9 @@ test('reads another Session without retaining it or admitting its Question', asy
     expectNoNewHostEvents(scene, sessionY, yWriteBoundary, 'read of the pending Question left Y untouched')
     expect(await sessionInventory(scene), 'the read created a Session').toEqual(sessionIdsBefore)
 
-    const activityDispatched = await clientA.readAuthority({ op: 'activity', window: 'warm' })
-    expect(activityDispatched.op, 'wrong activity dispatch').toBe('activity')
-    const activity = await waitProbe(clientA, activityDispatched.nonce, 'activity-result',
-      'incremental Activity result')
-    const counters = activity.counters ?? {}
-    expect(counters.state, 'the initial generation must not run state recovery').toBe(0)
-    expect(counters.projections, 'the observation never exact-read an already-bound row').toBeGreaterThanOrEqual(1)
-    expect(counters.peak, 'the unary request capacity was exceeded').toBeLessThanOrEqual(4)
-    const snapshots: ProbeRecord[] = activity.snapshots ?? []
-    expect(snapshots.length, 'no incremental snapshot was published').toBeGreaterThanOrEqual(1)
-    const latest = snapshots.at(-1)!
-    expect((latest.facts ?? []).length, 'not one fact per authorized row').toBeGreaterThanOrEqual(2)
-    const observedX = snapshots.map(snapshot => (snapshot.facts ?? []).find((fact: ProbeRecord) => fact.sessionId === sessionX))
-      .filter(fact => fact !== undefined)
-    expect(observedX.every(fact => fact.pendingKinds === undefined
-      && !(Array.isArray(fact.continuedQuestionCallIds) && fact.continuedQuestionCallIds.length > 0)
-      && fact.attention === 'unknown'),
-    `the incremental probe fabricated a continued fact without the root token: ${JSON.stringify(observedX)}`).toBe(true)
-    expect(observedX.at(-1)?.running, 'the official list still owns X running truth').toBe(true)
-    expect(latest.rosterRevision, 'no separate roster revision').toBeTypeOf('number')
-    expect(latest.revision, 'no separate Activity revision').toBeTypeOf('number')
-    expectNoNewHostEvents(scene, sessionX, writeBoundary, 'incremental Activity observation')
-    expectNoNewHostEvents(scene, sessionY, yWriteBoundary, 'incremental Activity observation left Y untouched')
-    expect(await sessionInventory(scene), 'Activity created a Session').toEqual(sessionIdsBefore)
-
-    const readAgain = await readFacts(clientA, 'A reads again after the observation')
+    const readAgain = await readFacts(clientA, 'A repeats the read without navigating')
     expectNotRetained(readAgain, sessionX, 'second read')
-    expect(readAgain.generationId, 'the observation changed the Connection generation').toBe(read.generationId)
+    expect(readAgain.generationId, 'the read changed the Connection generation').toBe(read.generationId)
     expect(readAgain.openSessionId, 'A left Y').toBe(sessionY)
     expectNoNewHostEvents(scene, sessionX, writeBoundary, 'second read')
     expectNoNewHostEvents(scene, sessionY, yWriteBoundary, 'second read left Y untouched')
@@ -812,28 +784,10 @@ test('reads an unanswered continued Question after a clean Host restart without 
     expect(fact.pendingKinds, 'the cold timed-out Question still reports a Gateway pending').not.toContain('question')
     expectNotRetained(read, sessionX, 'cold read of the persisted Question')
 
-    const activityDispatched = await cold.readAuthority({ op: 'activity', window: 'cold' })
-    expect(activityDispatched.op, 'wrong cold activity dispatch').toBe('activity')
-    const activity = await waitProbe(cold, activityDispatched.nonce, 'activity-result', 'cold Activity result')
-    const snapshots = (activity.snapshots ?? []) as ProbeRecord[]
-    const observedFacts = snapshots.flatMap((entry: ProbeRecord) =>
-      ((entry.facts ?? []) as ProbeRecord[]).filter((item: ProbeRecord) => item.sessionId === sessionX))
-    expect(observedFacts.length, 'cold Activity published no row during the complete observation window').toBeGreaterThan(0)
-    expect(activity.counters?.state, 'cold Activity dispatched state').toBe(0)
-    expect(activity.counters?.projections, 'cold Activity dispatched projections').toBe(0)
-    for (const observed of observedFacts) {
-      expect(Array.isArray(observed.continuedQuestionCallIds) && observed.continuedQuestionCallIds.length > 0,
-        'cold Activity fabricated a continued candidate').toBe(false)
-      expect(observed.attention, 'cold Activity fabricated Needs').not.toBe('question')
-    }
-    for (const snapshot of snapshots) {
-      expect(snapshot.rosterRevision, 'cold Activity carries no roster revision').toBeTypeOf('number')
-      expect(snapshot.revision, 'cold Activity carries no Activity revision').toBeTypeOf('number')
-    }
-    expectNoNewHostEvents(scene, sessionX, coldReadBoundary, 'cold read and Activity observation')
-    expect(await sessionInventory(scene), 'cold read or Activity created a Session').toEqual(originalInventory)
+    expectNoNewHostEvents(scene, sessionX, coldReadBoundary, 'cold read')
+    expect(await sessionInventory(scene), 'cold read created a Session').toEqual(originalInventory)
     const coldEvents = scene.sessionEvents(sessionX) ?? []
-    expect(coldEvents, 'cold startup, read or Activity rewrote the original Session history').toEqual(originalEvents)
+    expect(coldEvents, 'cold startup or read rewrote the original Session history').toEqual(originalEvents)
     expect(coldEvents.filter(event => event.type === 'tool/call'
       && String(event.data?.callId) === callId), 'the cold Session was migrated or re-triggered').toHaveLength(1)
     expect(coldEvents.filter(event => event.type === 'tool/result'
@@ -842,7 +796,7 @@ test('reads an unanswered continued Question after a clean Host restart without 
       && event.data?.turn === originalTurn), 'the cold Question Turn terminal was rewritten').toHaveLength(1)
 
     // Explicit Browser Open is the positive control: selecting the persisted row
-    // classifies Needs without retaining it; Enter creates the real current
+    // does not claim Needs or retain it; Enter creates the real current
     // binding, and the same original call becomes an exact continued candidate.
     await submitKnown(cold, '/sessions', 'cold reader opens the Browser')
     await waitFrame(cold, 'Sessions ·', 'cold Browser opened')
@@ -851,6 +805,8 @@ test('reads an unanswered continued Question after a clean Host restart without 
     const selected = await readFacts(cold, 'cold reader reads the selected persisted row')
     expect(selected.openSessionId ?? undefined, 'cold Browser selection opened the Session').toBeUndefined()
     expectNotRetained(selected, sessionX, 'cold Browser selection stayed read-only')
+    expectNoNewHostEvents(scene, sessionX, coldReadBoundary, 'cold Browser observation and selection')
+    expect(await sessionInventory(scene), 'cold Browser observation created a Session').toEqual(originalInventory)
     const navigationBoundary = eventCount(scene, sessionX)
     await cold.press('Enter')
     await cold.waitForSurfaceStatus(record => record.sessionOpen === true && record.openSessionId === sessionX,

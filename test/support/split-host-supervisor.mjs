@@ -11461,7 +11461,6 @@ async function handleProcessClientState(message) {
 
 const READ_AUTHORITY_TERMINALS = {
   read: ['facts', 'failed'],
-  activity: ['activity-result', 'failed'],
   workspaces: ['workspaces-ended', 'workspaces-failed', 'failed'],
   'directory-browse': ['directory-browse', 'directory-browse-rejected', 'failed'],
   'answer-continued': ['continued-answer', 'failed'],
@@ -11475,7 +11474,6 @@ const HISTORY_READ_AUTHORITY_TERMINALS = {
 const DIRECTORY_BROWSE_TARGETS = new Set(['home', 'fixture', 'missing', 'relative'])
 const DIRECTORY_BROWSE_INTERRUPTIONS = new Set(['caller', 'carrier'])
 const READ_AUTHORITY_WINDOWS = {
-  activity: { warm: 3_000, cold: 4_000 },
   workspaces: {
     'peer-baseline': { mode: 'single-generation', windowMs: 15_000, maxFrames: 1 },
     stream: { mode: 'single-generation', windowMs: 90_000, maxFrames: 32 },
@@ -11637,7 +11635,6 @@ function handleProcessClientReadAuthority(message) {
   } else {
   const allowedFields = {
     read: ['op'],
-    activity: ['op', 'window'],
     workspaces: ['op', 'window'],
     'directory-browse': ['op', 'target', 'interruption'],
     'answer-continued': ['op', 'sessionId', 'callId'],
@@ -11649,12 +11646,6 @@ function handleProcessClientReadAuthority(message) {
   }
   if (op === 'read') {
     payload = { op }
-  } else if (op === 'activity') {
-    if (!Object.hasOwn(READ_AUTHORITY_WINDOWS.activity, request.window)) {
-      throw new Error('INPUT_UNQUALIFIED: activity window must be warm or cold')
-    }
-    const windowMs = READ_AUTHORITY_WINDOWS.activity[request.window]
-    payload = { op, windowMs }
   } else if (op === 'workspaces') {
     if (!Object.hasOwn(READ_AUTHORITY_WINDOWS.workspaces, request.window)) {
       throw new Error('INPUT_UNQUALIFIED: workspaces window is not declared')

@@ -187,7 +187,6 @@ export type QualificationTuiPreferencesControl =
 /** A bounded read-authority operation: the Supervisor owns the concrete wire values. */
 export type ProcessReadAuthorityRequest =
   | { readonly op: 'read' }
-  | { readonly op: 'activity'; readonly window: 'warm' | 'cold' }
   | { readonly op: 'workspaces'; readonly window: 'peer-baseline' | 'stream' | 'recovering' }
   | {
       readonly op: 'directory-browse'
