@@ -144,7 +144,7 @@ export type ProcessHostScenario =
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
   | 'web-provider-settings' | 'web-workspace-changes'
   | 'mcp-server-lifecycle' | 'mcp-server-config'
-  | 'skills-catalog' | 'skills-recovery'
+  | 'skills-catalog'
   | 'acp-interaction' | 'acp-question'
   | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
   | 'acp-scoped-mcp-b1'

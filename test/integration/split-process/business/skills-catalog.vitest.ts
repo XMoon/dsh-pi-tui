@@ -23,6 +23,7 @@ import {
 import {
   addHostDirectory,
   catalogLogOffset,
+  clientRecordsAfter,
   clearComposer,
   closeWorkspaceTree,
   deleteSkill,
@@ -33,6 +34,7 @@ import {
   skillObservationDir,
   submitLine,
   waitForCatalogApply,
+  waitForClientRecordAfter,
   waitForComposerDraft,
   waitForConfirmedDirectory,
   waitForFrame,
@@ -305,8 +307,98 @@ test('refreshes the standing Host skill catalog without opening a Session', asyn
     expect((await clientB.waitForSurfaceStatus(SESSIONLESS, 'standing B still sessionless after A exited')).transport)
       .toBe('connected')
 
-    await clientB.exitGracefully('/catalog-')
-    await waitForHostWatch(scene, host, watches => watches === 0, 'standing Host watches after both exits')
+    // B is already the sole standing Client on the confirmed primary target.
+    // Stop injecting held reads before exercising its real carrier replacement.
+    // Keep the release file until Scene disposal for any already-admitted read.
+    rmSync(join(faultDir, 'slow'), { force: true })
+    const beforeDrop = await clientB.waitForSurfaceStatus(
+      record => typeof record.generationId === 'number' && SESSIONLESS(record),
+      'standing B before carrier loss',
+    )
+    const dropBoundary = clientRecordsAfter(clientB, 0).length
+    await clientB.signal('SIGUSR1')
+    const lost = await waitForClientRecordAfter(clientB, dropBoundary,
+      record => record.m4b2s === 'surface-status'
+        && record.transport !== 'connected' && record.generationId === undefined,
+      'standing B lost generation')
+    expect(lost.pid).toBe(beforeDrop.pid)
+    const reconnected = await waitForClientRecordAfter(clientB, dropBoundary,
+      record => record.m4b2s === 'surface-status'
+        && SESSIONLESS(record) && typeof record.generationId === 'number'
+        && record.generationId !== beforeDrop.generationId,
+      'standing B replacement generation')
+    expect(reconnected.pid).toBe(beforeDrop.pid)
+    expect(reconnected.surfaceRevision).toBe(beforeDrop.surfaceRevision)
+    expect(reconnected.host?.hostPid).toBe(beforeDrop.host?.hostPid)
+    expect(reconnected.host?.instanceId).toBe(beforeDrop.host?.instanceId)
+    await waitForHostWatch(scene, host, watches => watches > 0, 'standing B re-armed watch')
+    await waitForPaintedSkills(clientB, '/catalog-switch-anchor', {
+      visible: ['PRIMARY SWITCH ANCHOR'],
+      absent: [SKILL_BODY_SENTINEL],
+    }, 'standing B re-armed baseline', { from: '/catalog-' })
+    writeSkill(primaryProject, 'catalog-switch-anchor', 'PRIMARY AFTER CARRIER')
+    await waitForPaintedSkills(clientB, '/catalog-switch-anchor', {
+      visible: ['PRIMARY AFTER CARRIER'],
+      absent: ['PRIMARY SWITCH ANCHOR', SKILL_BODY_SENTINEL],
+    }, 'standing B hot update after carrier loss', { from: '/catalog-switch-anchor' })
+    await clientB.exitGracefully('/catalog-switch-anchor')
+    expect(clientB.closed).toBe(true)
+    await waitForHostWatch(scene, host, watches => watches === 0, 'standing Host watches after recovered B exits')
+    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+
+    // An abrupt business death cannot run the Client disposer. The Host must
+    // retire that subscription before any replacement is admitted.
+    const crash = await scene.startClient({
+      label: 'standing-crash',
+      cwd: primaryProject,
+      home: clientHome(scene, 'standing-crash'),
+      terminal: 'business-kill',
+    })
+    expect(crash.ready.sessionOpen).toBe(false)
+    expect(crash.ready.businessPid).toBeTypeOf('number')
+    await waitForPaintedSkills(crash, '/catalog-switch-anchor', {
+      visible: ['PRIMARY AFTER CARRIER'],
+      absent: ['PRIMARY SWITCH ANCHOR', SKILL_BODY_SENTINEL],
+    }, 'standing crash Client standing read')
+    await waitForHostWatch(scene, host, watches => watches > 0, 'standing crash Client watch')
+    const killed = await crash.killBusiness()
+    expect(killed.pid).toBe(crash.ready.businessPid)
+    expect(killed.birth).toBeTypeOf('string')
+    const crashExit = await crash.waitForExit(60_000)
+    expect(crashExit.signal === 'SIGKILL' || crashExit.code === 137).toBe(true)
+    const crashClosed = await crash.close()
+    expect(crashClosed.code === null && crashClosed.signal === 'SIGKILL' || crashClosed.code === 137).toBe(true)
+    expect(crash.closed).toBe(true)
+    expect(await waitForHostWatch(scene, host, watches => watches === 0,
+      'standing Host watches after crash')).toBe(0)
+    const afterCrash = await scene.hostStatus(host)
+    expect(afterCrash.localHost?.hostPid).toBe(hostPid)
+    expect(afterCrash.localHost?.instanceId).toBe(hostInstanceId)
+    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
+
+    const replacement = await scene.startClient({
+      label: 'standing-replacement',
+      cwd: primaryProject,
+      home: clientHome(scene, 'standing-replacement'),
+    })
+    expect(replacement.ready.sessionOpen).toBe(false)
+    expect(replacement.ready.businessPid).not.toBe(crash.ready.businessPid)
+    await waitForHostWatch(scene, host, watches => watches > 0, 'standing replacement Host watch')
+    await waitForPaintedSkills(replacement, '/catalog-switch-anchor', {
+      visible: ['PRIMARY AFTER CARRIER'],
+      absent: ['PRIMARY SWITCH ANCHOR', SKILL_BODY_SENTINEL],
+    }, 'standing replacement baseline')
+    writeSkill(primaryProject, 'catalog-switch-anchor', 'PRIMARY AFTER REPLACEMENT')
+    await waitForPaintedSkills(replacement, '/catalog-switch-anchor', {
+      visible: ['PRIMARY AFTER REPLACEMENT'],
+      absent: ['PRIMARY AFTER CARRIER', SKILL_BODY_SENTINEL],
+    }, 'standing hot update after replacement', { from: '/catalog-switch-anchor' })
+    await replacement.exitGracefully('/catalog-switch-anchor')
+    await waitForHostWatch(scene, host, watches => watches === 0, 'standing Host watches after replacement exit')
+    expect([...await scene.sessionIds()].sort()).toEqual(sessionsBefore)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
     const hostAfter = await scene.hostStatus(host)
     expect(hostAfter.localHost?.hostPid, 'a Client exit replaced the Host').toBe(hostPid)
     expect(hostAfter.localHost?.instanceId, 'a Client exit replaced the Host instance').toBe(hostInstanceId)
