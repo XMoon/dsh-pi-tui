@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import { sessionLogZipFilename } from '@deepseek-ai/dsh-session-log-export'
@@ -196,11 +196,16 @@ test('a pre-aborted signal rejects with the abort shape', async () => {
   })
 })
 
-test('a live root session is flushed before the root read', async () => {
+test('a live root session is flushed before the committed root read', async () => {
   const calls: string[] = []
+  const root = storedLog('session-root')
   const archive = new DirectSessionArchive(host({
     sessionQuery: sessionQuery(),
-    sessionPersistence: persistence({ 'session-root': storedLog('session-root') }),
+    sessionPersistence: persistence({}, async id => {
+      assert.equal(id, 'session-root')
+      calls.push('open')
+      return readHandle(root)
+    }),
     attachments: attachments(),
     sessions: {
       get: (id: unknown) => String(id) === 'session-root' ? { id } : undefined,
@@ -209,20 +214,8 @@ test('a live root session is flushed before the root read', async () => {
   }))
   const result = await archive.open('session-root')
   assert.equal(result.kind, 'ready')
-  assert.deepEqual(calls, ['flush'], 'the live root must be flushed before the read')
-})
-
-test('ready carries the upstream archive filename', async () => {
-  const archive = new DirectSessionArchive(host({
-    sessionQuery: sessionQuery(),
-    sessionPersistence: persistence({ 'session-root': storedLog('session-root') }),
-    attachments: attachments(),
-  }))
-  const result = await archive.open('session-root')
-  assert.equal(result.kind, 'ready')
-  if (result.kind !== 'ready') return
-  assert.equal(result.artifact.filename, sessionLogZipFilename('session-root'))
-  assert.equal(result.artifact.filename, 'dsh-session-session-root.zip')
+  assert.deepEqual(calls, ['flush', 'open'])
+  if (result.kind === 'ready') await archiveEntries(result.artifact.stream)
 })
 
 test('a real root read failure rejects (never none)', async () => {
@@ -248,18 +241,25 @@ test('a mid-stream failure rejects the stream (never converted to none)', async 
   await assert.rejects(archiveEntries(result.artifact.stream), /has no stored log/)
 })
 
-test('integration: the produced ZIP contains the root log, a descendant log and a generic file', async () => {
-  const root = storedLog('session-root', undefined, [fileEvent('file-1', 'notes.txt')])
+test('the archive contains the root log, descendant log, file and image without a missing manifest', async () => {
+  const root = storedLog('session-root', undefined, [fileEvent('file-1', 'notes.txt'), { ...imageEvent('img-ok', 'image/png') as object, seq: 2 }])
   const child = storedLog('session-child', 'session-root')
   const archive = new DirectSessionArchive(host({
     sessionQuery: sessionQuery([{ session: { header: header('session-child', 'session-root'), live: false, persisted: true }, descendants: [] }]),
     sessionPersistence: persistence({ 'session-root': root, 'session-child': child }),
-    attachments: attachments({ 'file-1': new Uint8Array([1, 2, 3, 4, 5]) }),
+    attachments: {
+      ...attachments({ 'file-1': new Uint8Array([1, 2, 3, 4, 5]) }),
+      readImage: async () => ({ data: new Uint8Array([4, 5, 6]) }),
+    },
   }))
   const result = await archive.open('session-root')
   assert.equal(result.kind, 'ready')
   if (result.kind !== 'ready') return
   const entries = await archiveEntries(result.artifact.stream)
+  assert.equal(result.artifact.filename, sessionLogZipFilename('session-root'))
+  assert.equal(result.artifact.filename, 'dsh-session-session-root.zip')
+  assert.equal(entries.get('attachments-missing.txt'), undefined)
+  assert.deepEqual([...entries.get('media/img-ok.png') ?? []], [4, 5, 6])
   // Root log under the canonical session filename.
   const rootEntry = entries.get('session.v4.jsonl')
   assert.ok(rootEntry !== undefined, 'root log entry present')
@@ -323,22 +323,6 @@ test('the archive keeps readable attachments and reports unreadable references i
     'the manifest keeps the upstream error text')
 })
 
-test('an archive with every attachment readable omits the missing manifest', async () => {
-  const root = storedLog('session-root', undefined, [fileEvent('file-1', 'a.txt')])
-  const archive = new DirectSessionArchive(host({
-    sessionQuery: sessionQuery(),
-    sessionPersistence: persistence({ 'session-root': root }),
-    attachments: attachments({ 'file-1': new Uint8Array([1, 2, 3]) }),
-  }))
-  const result = await archive.open('session-root')
-  assert.equal(result.kind, 'ready')
-  if (result.kind !== 'ready') return
-  const entries = await archiveEntries(result.artifact.stream)
-  assert.ok(entries.get('files/fi/file-1/a.txt') !== undefined, 'the attachment is exported')
-  assert.equal(entries.get('attachments-missing.txt'), undefined,
-    'no manifest when every attachment is readable')
-})
-
 test('an INVALID_ATTACHMENT_REF file and an unreadable image both join the missing manifest', async () => {
   const root = storedLog('session-root', undefined, [
     fileEvent('file-bad', 'bad.txt'),
@@ -365,27 +349,6 @@ test('an INVALID_ATTACHMENT_REF file and an unreadable image both join the missi
   assert.match(manifestText, /the reference is malformed/u)
   assert.match(manifestText, /media\/img-gone\.png/u, 'the unreadable image path is listed')
   assert.match(manifestText, /image img-gone was deleted/u)
-})
-
-test('a readable image attachment is exported under media/ and needs no manifest', async () => {
-  const imgBytes = new Uint8Array([4, 5, 6])
-  const root = storedLog('session-root', undefined, [imageEvent('img-ok', 'image/png')])
-  const archive = new DirectSessionArchive(host({
-    sessionQuery: sessionQuery(),
-    sessionPersistence: persistence({ 'session-root': root }),
-    attachments: {
-      readImage: async () => ({ data: imgBytes }),
-      readFileStream: async function* () { throw new Error('fixture has no files') },
-    },
-  }))
-  const result = await archive.open('session-root')
-  assert.equal(result.kind, 'ready')
-  if (result.kind !== 'ready') return
-  const entries = await archiveEntries(result.artifact.stream)
-  const mediaEntry = entries.get('media/img-ok.png')
-  assert.ok(mediaEntry !== undefined, 'the readable image is content-addressed under media/')
-  assert.deepEqual([...mediaEntry!], [...imgBytes], 'the image bytes are exact')
-  assert.equal(entries.get('attachments-missing.txt'), undefined, 'a readable image needs no manifest')
 })
 
 test('a non-whitelisted attachment error fails the stream instead of producing a manifest ZIP', async () => {

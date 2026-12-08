@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   DirectSessionArchiveMutation,
   type DirectWorkspaceArchiveRegistryLike,
@@ -19,7 +19,6 @@ import {
 import { detachArchiveActivity } from '../../src/runtime/session-archive-mutation-port.ts'
 import {
   RemoteSessionArchiveMutation,
-  remoteArchiveFailureOf,
   type RemoteWorkspaceArchiveNamespaceLike,
 } from '../../src/runtime/remote/session-archive-mutation-remote.ts'
 import type {
@@ -55,7 +54,7 @@ test('Direct: one archive dispatches ONE registry write and never claims a stop 
   assert.deepEqual(await port.archive(sessionId), { kind: 'archived', stopRequested: false })
   assert.deepEqual(calls, [`archive:${sessionId}:plain`])
   assert.deepEqual(await port.archive(sessionId, { stopActivity: true }), { kind: 'archived', stopRequested: true })
-  assert.equal(calls.length, 2, 'the caller dispatches once per gesture; the adapter never retries')
+  assert.deepEqual(calls, [`archive:${sessionId}:plain`, `archive:${sessionId}:stop`], 'one exact write per gesture')
 })
 
 test('Direct: the active refusal keeps the official activity verbatim and writes nothing', async () => {
@@ -217,17 +216,15 @@ test('Remote: a dispatched transport failure, a gateway fault and a missing conn
   const internal = remoteNamespace(async () => ({ ok: false, error: { code: 'gateway/internal', message: 'boom' } }))
   assert.equal((await new RemoteSessionArchiveMutation(internal.namespace, generation.source).unarchive(sessionId)).kind,
     'indeterminate')
+  const unknown = remoteNamespace(async () => ({ ok: false, error: { code: 'workspace/unknown-fault', message: 'unknown' } }))
+  assert.equal((await new RemoteSessionArchiveMutation(unknown.namespace, generation.source).archive(sessionId)).kind, 'indeterminate')
+  const notFound = remoteNamespace(async () => ({ ok: false, error: { code: 'session/not-found', message: 'gone' } }))
+  assert.equal((await new RemoteSessionArchiveMutation(notFound.namespace, generation.source).archive(sessionId)).kind, 'refused')
   generation.generation = undefined
   const missing = remoteNamespace(async () => ({ ok: true, value: { archivedSessionIds: [] } }))
   const unavailable = await new RemoteSessionArchiveMutation(missing.namespace, generation.source).archive(sessionId)
   assert.equal(unavailable.kind, 'refused')
   assert.deepEqual(missing.calls, [], 'no call is dispatched without a current generation')
-})
-
-test('Remote: the failure classifier never invents a refusal for an unknown code', () => {
-  assert.equal(remoteArchiveFailureOf({ code: 'workspace/unknown-fault' }).kind, 'indeterminate')
-  assert.equal(remoteArchiveFailureOf(undefined).kind, 'indeterminate')
-  assert.equal(remoteArchiveFailureOf({ code: 'session/not-found' }).kind, 'refused')
 })
 
 test('Direct: pin and unpin dispatch ONE registry write and classify the official typed failures', async () => {

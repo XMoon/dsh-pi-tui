@@ -1337,7 +1337,7 @@ test('the assembled M3-3B Remote backend serves config + archive over the real H
     // of this AgentLoop-backed Session: seeded prompt and answer, in the root
     // entry the upstream exporter names. The fail-closed classification (absent
     // Session → `none`, missing services → `unavailable`, any other failure →
-    // thrown) is locked separately in `test/runtime/remote/remote-session-archive.test.ts`.
+    // thrown) is locked separately in `test/runtime/remote/remote-session-archive.vitest.ts`.
     const opened = await assembled.backend.sessionArchive.open(MAIN)
     assert.ok(opened.kind === 'ready', `the Host serves a real archive (got ${opened.kind})`)
     assert.equal(opened.artifact.filename, sessionLogZipFilename(MAIN), 'the upstream archive filename')

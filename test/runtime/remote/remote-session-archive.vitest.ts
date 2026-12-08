@@ -9,7 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteSessionArchive } from '../../../src/runtime/remote/session-archive-remote.ts'
 
 interface Recorded {
@@ -64,11 +64,13 @@ async function readAll(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> 
 }
 
 test('open maps a ready export to the upstream filename and the live stream', async () => {
-  const { port, calls } = archive(() => bytesResponse([new Uint8Array([1, 2]), new Uint8Array([3])]))
+  const response = bytesResponse([new Uint8Array([1, 2]), new Uint8Array([3])])
+  const { port, calls } = archive(() => response)
   const result = await port.open('s1')
   assert.equal(result.kind, 'ready')
   assert.ok(result.kind === 'ready')
   assert.equal(result.artifact.filename, 'dsh-session-s1.zip')
+  assert.equal(result.artifact.stream, response.body, 'the adapter returns the live HTTP stream without buffering')
   assert.deepEqual([...await readAll(result.artifact.stream)], [1, 2, 3])
   assert.equal(calls.length, 1, 'one GET is the single round trip')
   assert.match(calls[0]!.url, /^\/api\/session\.export\?sessionId=s1&includeDescendants=true$/u)

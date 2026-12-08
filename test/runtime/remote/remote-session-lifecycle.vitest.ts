@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { mock } from 'node:test'
+import { test, vi } from 'vitest'
 import {
   RemoteSessionLifecycle,
   type RemoteLifecycleSessions,
@@ -406,14 +406,28 @@ function harness() {
   }
 }
 
-test('ordinary create names the official WorkspaceId on the one official ClientSessions.create', async () => {
+test('fresh create dispatches the Workspace identity once and owns the published binding without waiting for history', async () => {
   const h = harness()
+  h.setReadyHold()
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  assert.equal(result.ownership, 'current')
   assert.equal(result.outcome.kind, 'created')
+  if (result.outcome.kind !== 'created') throw new Error('expected creation')
+  assert.deepEqual(h.calls.allocations, [{ kind: 'fresh', workspaceId: 'ws-a', sessionId: 'session-a' }])
   assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a', sessionId: 'session-a' }])
+  assert.equal(h.calls.refreshes, 0)
+  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
+  const owner = clientOwnerOf(result.outcome.handle)
+  assert.ok(owner !== undefined)
+  assert.equal(owner.bindingIdentity, h.bindingOf('session-a'))
+  assert.equal(directAgentOf(result.outcome.handle), undefined)
+  assert.equal(ownerHandleOf(result.outcome.handle), undefined)
+  h.resolveReady()
+  owner.release()
+  assert.deepEqual(h.calls.releases, ['session-a'])
 })
 
-test('workspace New selects the first eligible official blank in raw Session-list order', async () => {
+test('workspace New submits eligible blanks in raw Session-list order for Host allocation', async () => {
   const h = harness()
   h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b', 'session-c'] }])
   h.setSessionListRows([
@@ -426,6 +440,7 @@ test('workspace New selects the first eligible official blank in raw Session-lis
   await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture)
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture, agentPreset: 'minimal' })
   assert.equal(result.outcome.kind, 'created')
+  assert.deepEqual(h.calls.allocations, [{ kind: 'workspace-new', workspaceId: 'ws-a', agentPreset: 'minimal', candidateIds: ['session-c', 'session-b'] }])
   assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a', sessionId: 'session-c', agentPreset: 'minimal' }])
   assert.deepEqual(h.calls.retains, [{ target: 'session-host-chosen', source: 'tuiMainView' }])
   assert.deepEqual(h.calls.projectionRefreshes, ['session-c'])
@@ -454,6 +469,7 @@ test('workspace New skips nonblank, subagent, archived, nonmember, wrong-cwd and
   await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture)
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture, agentPreset: 'minimal' })
   assert.equal(result.outcome.kind, 'created')
+  assert.deepEqual(h.calls.allocations, [{ kind: 'workspace-new', workspaceId: 'ws-a', agentPreset: 'minimal', candidateIds: ['eligible'] }])
   assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a', sessionId: 'eligible', agentPreset: 'minimal' }])
 })
 
@@ -467,6 +483,7 @@ test('workspace New omits sessionId when no eligible blank exists', async () => 
   await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture)
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'created')
+  assert.deepEqual(h.calls.allocations, [{ kind: 'workspace-new', workspaceId: 'ws-a', candidateIds: [] }])
   assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a' }])
 })
 
@@ -667,49 +684,11 @@ test('an explicit preset rides the SAME single official ClientSessions.create ca
   assert.deepEqual(h.calls.creates,
     [{ workspaceId: 'ws-a', sessionId: 'session-a', agentPreset: 'minimal' }],
     'rc.2 ClientSessions.create accepts agentPreset atomically; there is no raw session.create path')
+  assert.equal(result.outcome.kind === 'created' ? result.outcome.handle.session.id : undefined, 'session-remote')
+  assert.equal(h.bindingOf('session-a'), undefined)
+  assert.equal(result.outcome.kind === 'created' ? result.outcome.handle.client?.bindingIdentity : undefined, h.bindingOf('session-remote'))
   assert.deepEqual(h.calls.retains, [{ target: 'session-remote', source: 'tuiMainView' }],
     'the PUBLISHED id, not the requested id, is retained')
-})
-
-test('create adopts the Host-returned identity, never the requested correlation id', async () => {
-  const h = harness()
-  h.setCreateResult('session-host-chosen')
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-requested' })
-  assert.equal(result.outcome.kind, 'created')
-  if (result.outcome.kind !== 'created') throw new Error('unreachable')
-  assert.equal(result.outcome.handle.session.id, 'session-host-chosen')
-  assert.equal(h.bindingOf('session-requested'), undefined, 'the requested id is correlation only')
-  assert.ok(h.bindingOf('session-host-chosen') !== undefined, 'the returned id is the retained generation')
-})
-
-test('a blank reuse returns the reused id and still retains exactly once', async () => {
-  const h = harness()
-  // A blank reuse: the Host returns the named id it reused.
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-blank' })
-  assert.equal(result.outcome.kind, 'created')
-  assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a', sessionId: 'session-blank' }])
-  assert.deepEqual(h.calls.retains, [{ target: 'session-blank', source: 'tuiMainView' }])
-})
-
-test('a current create retains the published Session exactly once for the visible main surface', async () => {
-  const h = harness()
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
-  assert.equal(result.ownership, 'current')
-  assert.equal(result.outcome.kind, 'created')
-  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
-  if (result.outcome.kind !== 'created') throw new Error('unreachable')
-  const owner = result.outcome.handle.client
-  assert.ok(owner !== undefined, 'a Remote create handle must carry its Client generation owner')
-  // The token is the exact live binding generation, not a copy or a lookup key.
-  assert.equal(owner.bindingIdentity, h.bindingOf('session-a'))
-})
-
-test('create admits an already visible actual id without an extra catalogue refresh', async () => {
-  const h = harness()
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
-  assert.equal(result.outcome.kind, 'created')
-  assert.equal(h.calls.refreshes, 0, 'the official added-event visibility is the fast path')
-  assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
 })
 
 test('create admits an actual id through ONE bounded refresh when the added event is still absent', async () => {
@@ -733,13 +712,6 @@ test('create keeps a bounded two-refresh admission and reports published-with-er
   assert.equal(h.calls.refreshes, 2, 'catalogue admission is bounded to two sequential official refreshes')
   assert.equal(h.calls.creates.length, 1, 'an unaddressable publication is never re-created')
   assert.deepEqual(h.calls.retains, [], 'a missing catalogue row never retains the published id')
-})
-
-test('create does not await the reference ready promise', async () => {
-  const h = harness()
-  // The harness ready promise never settles; a resolved create proves no gate.
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
-  assert.equal(result.outcome.kind, 'created')
 })
 
 test('create success superseded by a reconnect is a real child without Client ownership', async () => {
@@ -1020,20 +992,6 @@ test('open reports a rejected readiness as unavailable and releases exactly once
   assert.equal(h.bindingOf('session-a'), undefined)
 })
 
-test('a Connection rollover while open waits for readiness reports opened+superseded and releases once', async () => {
-  const h = harness()
-  h.setCatalogued('session-a', true)
-  h.setReadyHold()
-  h.setReadyAction(() => h.setGeneration(2))
-  const pending = h.lifecycle.open({ sessionId: 'session-a' })
-  assert.deepEqual(await pending, {
-    ownership: 'superseded',
-    outcome: { kind: 'opened', handle: { session: { id: 'session-a' } } },
-  }, 'the official open may have reached open before currentness was lost')
-  assert.equal(h.calls.releases.length, 1)
-  assert.equal(h.bindingOf('session-a'), undefined)
-})
-
 test('an abort before the official open settles is superseded and releases once', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
@@ -1178,19 +1136,6 @@ test('disconnected fork is a client-local pre-dispatch refusal, never a Host out
   assert.deepEqual(h.calls.forks, [])
 })
 
-test('a Remote handle exposes its Client generation owner and no Direct owner', async () => {
-  const h = harness()
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
-  if (result.outcome.kind !== 'created') throw new Error('unreachable')
-  const owner = clientOwnerOf(result.outcome.handle)
-  assert.ok(owner !== undefined, 'a Remote handle must expose its Client generation owner')
-  assert.equal(owner.bindingIdentity, h.bindingOf('session-a'))
-  // The Direct escapes stay undefined so transition code cannot mistake a
-  // Remote handle for a live in-process Agent.
-  assert.equal(directAgentOf(result.outcome.handle), undefined)
-  assert.equal(ownerHandleOf(result.outcome.handle), undefined)
-})
-
 test('adopting a fork child whose retain fails does not duplicate the fork', async () => {
   const h = harness()
   const forkResult = await h.lifecycle.fork({ sourceSessionId: 'session-source' })
@@ -1296,7 +1241,7 @@ test('a workspace create whose reply is lost is unavailable and dispatches no Se
   assert.deepEqual(h.calls.workspaceCreates, ['/client/proposal'], 'exactly one Host create was attempted, with no retry')
 })
 
-test('F2: a Host workspace-create failure never echoes the proposed path or the raw detail', async () => {
+test('a Host workspace-create failure never echoes the proposed path or the raw detail', async () => {
   const refused = harness()
   refused.setWorkspaceCreateReply({
     ok: false,
@@ -1381,7 +1326,7 @@ test('resolveWorkspace(source-session) without a listed header cwd is unavailabl
   assert.equal(noCwd.kind, 'unavailable', 'a row without a Host header cwd is never a Client guess')
 })
 
-test('F1: a failed Host Session-list read never falls back to a cached header cwd', async () => {
+test('a failed Host Session-list read never falls back to a cached header cwd', async () => {
   // The official Client list STORE drops the pull state, so its cached row is
   // indistinguishable from a fresh one. The pre-selection must read the Host
   // directly and refuse when that read fails: zero Workspace create, zero
@@ -1450,14 +1395,6 @@ test('a pre-selection on a disconnected Client is unavailable', async () => {
   assert.deepEqual(h.calls.workspaceCreates, [])
 })
 
-test('the WorkspaceId is the ONLY directory argument on the create RPC', async () => {
-  const h = harness()
-  await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
-  const request = h.calls.creates[0] as Record<string, unknown>
-  assert.equal(request.workspaceId, 'ws-a')
-  assert.equal('cwd' in request, false, 'no cwd may ever ride a WorkspaceId create')
-})
-
 test('the opened handle carries the open operation archive currentness read', async () => {
   const h = harness()
   h.setCatalogued('session-a', true)
@@ -1493,16 +1430,16 @@ test('an unknown root that never becomes ready refuses after the one admission d
   const h = harness()
   h.setCatalogued('session-a', true)
   h.setArchiveState(() => 'unknown')
-  mock.timers.enable({ apis: ['setTimeout'] })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     const pending = h.lifecycle.open({ sessionId: 'session-a' })
-    mock.timers.tick(5_000)
+    await vi.advanceTimersByTimeAsync(5_000)
     const result = await pending
     assert.equal(result.outcome.kind, 'unavailable')
     assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /unknown/u)
     assert.deepEqual(h.calls.retains, [], 'the deadline refuses without acquiring')
   } finally {
-    mock.timers.reset()
+    vi.useRealTimers()
   }
 })
 
