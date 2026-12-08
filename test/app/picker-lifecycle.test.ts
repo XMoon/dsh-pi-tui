@@ -1,21 +1,8 @@
-/**
- * Headless tests for the categorized session picker (requirement 3):
- * the default category hides subagent rows, Tab cycles the categories
- * (carrying the search query), the All category indents subagents under
- * their parents, and /resume-style direct matching still resolves a
- * subagent id.
- * @module @xmoon76/dsh-pi-tui/session-categories.test
- */
+/** Shared TuiApp Picker category, query, input and marquee lifecycle. */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'node:test'
-import {
-  buildSessionTree,
-  sessionLabelParts,
-  sessionPickerItem,
-  type SessionPickerRow,
-} from '../../src/tui/pickers/sessions.ts'
 import { MARQUEE_STEP_MS } from '../../src/tui/components/marquee.ts'
 import type { PickerCategory } from '../../src/tui-app.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -40,151 +27,6 @@ function startApp(): { vt: VirtualTerminal; app: TuiApp; picked: string[] } {
   startedApps.add(app)
   return { vt, app, picked }
 }
-
-test('buildSessionTree nests only real subagent origins', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-root-1', createdAt: 5, updatedAt: 5, live: false },
-    { id: 'session-child-1', createdAt: 4, updatedAt: 4, origin: 'subagent', parentSession: 'session-root-1', live: false },
-    { id: 'session-root-2', createdAt: 3, updatedAt: 3, live: false },
-    { id: 'session-grandchild', createdAt: 2, updatedAt: 2, origin: 'subagent', parentSession: 'session-child-1', live: false },
-    // A subagent WITHOUT a parentSession is a root: `origin` decides whether
-    // a real Host ancestry edge exists, `parentSession` supplies the target.
-    { id: 'session-unparented', createdAt: 1, updatedAt: 1, origin: 'subagent', live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  const byId = new Map(tree.map(entry => [entry.row.id, entry.depth]))
-  assert.equal(byId.get('session-root-1'), 0, 'roots sit at depth 0')
-  assert.equal(byId.get('session-child-1'), 1, 'direct children hang one level down')
-  assert.equal(byId.get('session-grandchild'), 2, 'the chain continues deeper')
-  assert.equal(byId.get('session-unparented'), 0, 'a row without parentSession is a root')
-  // Input (newest-first) order preserved per level: root-2 precedes its
-  // sibling subtree only if it came first in the input.
-  assert.equal(tree[0]!.row.id, 'session-root-1')
-  assert.equal(tree[1]!.row.id, 'session-child-1', 'children follow their root immediately')
-})
-
-// ── session lineage: only real subagent origins form a picker tree ────────
-
-test('an rc.1 ordinary /fork child is an independent root', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-parent', createdAt: 4, updatedAt: 4, live: false },
-    { id: 'session-fork', createdAt: 3, updatedAt: 3, live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  assert.deepEqual(tree.map(entry => [entry.row.id, entry.depth]), [
-    ['session-parent', 0],
-    ['session-fork', 0],
-  ])
-})
-
-test('historical ordinary-fork parentSession metadata stays a root', () => {
-  // Pre-rc.1 ordinary forks persisted `parentSession`; the rc.1 contract does
-  // not turn that historical metadata into a displayed tree edge.
-  const rows: SessionPickerRow[] = [
-    { id: 'session-parent', createdAt: 4, updatedAt: 4, live: false },
-    { id: 'session-fork', createdAt: 3, updatedAt: 3, parentSession: 'session-parent', live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  assert.deepEqual(tree.map(entry => [entry.row.id, entry.depth]), [
-    ['session-parent', 0],
-    ['session-fork', 0],
-  ])
-})
-
-test('a rewind-of-rewind chain of ordinary forks never nests', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-parent', createdAt: 5, updatedAt: 5, live: false },
-    { id: 'session-child1', createdAt: 4, updatedAt: 4, parentSession: 'session-parent', live: false },
-    { id: 'session-child2', createdAt: 3, updatedAt: 3, parentSession: 'session-child1', live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  assert.deepEqual(tree.map(entry => [entry.row.id, entry.depth]), [
-    ['session-parent', 0],
-    ['session-child1', 0],
-    ['session-child2', 0],
-  ])
-})
-
-test('a real subagent still hangs under its parent', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-parent', createdAt: 4, updatedAt: 4, live: false },
-    { id: 'session-sub', createdAt: 3, updatedAt: 3, origin: 'subagent', parentSession: 'session-parent', live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  assert.deepEqual(tree.map(entry => [entry.row.id, entry.depth]), [
-    ['session-parent', 0],
-    ['session-sub', 1],
-  ])
-})
-
-test('subagent children stay under their root while ordinary forks keep the input order', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-parent', createdAt: 5, updatedAt: 5, live: false },
-    { id: 'session-fork', createdAt: 4, updatedAt: 4, live: false },
-    { id: 'session-sub', createdAt: 3, updatedAt: 3, origin: 'subagent', parentSession: 'session-parent', live: false },
-    { id: 'session-parent2', createdAt: 2, updatedAt: 2, live: false },
-    { id: 'session-fork2', createdAt: 1, updatedAt: 1, parentSession: 'session-parent2', live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  assert.deepEqual(tree.map(entry => [entry.row.id, entry.depth]), [
-    ['session-parent', 0],
-    ['session-sub', 1],
-    ['session-fork', 0],
-    ['session-parent2', 0],
-    ['session-fork2', 0],
-  ])
-})
-
-test('an orphan subagent degrades to root depth; historical fork metadata stays a root', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-legacy-fork', createdAt: 3, updatedAt: 3, parentSession: 'session-missing', live: false },
-    { id: 'session-root', createdAt: 2, updatedAt: 2, live: false },
-    { id: 'session-orphan-sub', createdAt: 1, updatedAt: 1, origin: 'subagent', parentSession: 'session-missing', live: false },
-  ]
-  const tree = buildSessionTree(rows)
-  const byId = new Map(tree.map(entry => [entry.row.id, entry.depth]))
-  assert.equal(byId.get('session-root'), 0)
-  assert.equal(byId.get('session-legacy-fork'), 0, 'legacy fork metadata never creates an unplaceable child')
-  assert.equal(byId.get('session-orphan-sub'), 0, 'orphan subagents degrade to root without being lost')
-})
-
-test('legacy cycles never loop and each row appears once', () => {
-  // Legacy ordinary-fork metadata with a cycle: no subagent origin, so no
-  // displayed edge at all — every row is a flat root, still exactly once.
-  const legacy: SessionPickerRow[] = [
-    { id: 'session-a', createdAt: 3, updatedAt: 3, parentSession: 'session-b', live: false },
-    { id: 'session-b', createdAt: 2, updatedAt: 2, parentSession: 'session-a', live: false },
-    { id: 'session-self', createdAt: 1, updatedAt: 1, parentSession: 'session-self', live: false },
-  ]
-  assert.deepEqual(buildSessionTree(legacy).map(entry => [entry.row.id, entry.depth]), [
-    ['session-a', 0],
-    ['session-b', 0],
-    ['session-self', 0],
-  ])
-  // A corrupt subagent cycle cannot loop either: the `placed` guard emits each
-  // row once and never traverses indefinitely.
-  const subagents: SessionPickerRow[] = legacy.map(row => ({ ...row, origin: 'subagent' as const }))
-  assert.deepEqual(buildSessionTree(subagents).map(entry => [entry.row.id, entry.depth]), [
-    ['session-a', 0],
-    ['session-b', 1],
-    ['session-self', 0],
-  ])
-})
-
-test('sessionPickerItem indents subagent rows in the All category', () => {
-  const row: SessionPickerRow = {
-    id: 'session-child-1',
-    createdAt: 4, updatedAt: 4,
-    origin: 'subagent',
-    parentSession: 'session-root-1',
-    live: false,
-  }
-  const flat = sessionPickerItem(row, '', 0)
-  assert.ok(!flat.label.startsWith('  └─ '), `flat row must not be indented:\n${flat.label}`)
-  const indented = sessionPickerItem(row, '', 2)
-  assert.ok(indented.label.startsWith('    └─ '), `depth-2 row must be indented:\n${indented.label}`)
-  assert.ok(indented.description.includes('sub'), 'the sub marker must stay on indented rows')
-})
 
 test('a categorized picker defaults to the first category and Tab cycles it', async () => {
   const { vt, app, picked } = startApp()
@@ -382,16 +224,6 @@ test('typed, programmatic and cleared queries share one live canonical query', a
   handle.close()
 })
 
-test('sessionPickerItem rows feed the Main category without subagent rows', () => {
-  const rows: SessionPickerRow[] = [
-    { id: 'session-root-1', updatedAt: 5, createdAt: 5, cwd: '/w', live: false },
-    { id: 'session-child-1', updatedAt: 4, createdAt: 4, cwd: '/w', origin: 'subagent', parentSession: 'session-root-1', live: false },
-  ]
-  const main = rows.filter(row => row.origin !== 'subagent')
-  assert.equal(main.length, 1, 'the Main category keeps only non-subagent rows')
-  assert.equal(main[0]!.id, 'session-root-1')
-})
-
 test('an ALREADY-aborted signal never mounts the categorized picker', async () => {
   const { vt, app } = startApp()
   let cancelled = 0
@@ -421,17 +253,14 @@ test('an ALREADY-aborted signal never mounts the categorized picker', async () =
   app.stop()
 })
 
-test('sessionLabelParts splits the tree prefix and marker from the title', () => {
-  // Flat row: no prefix.
-  assert.deepEqual(sessionLabelParts('long title'), { prefix: '', title: 'long title' })
-  // Current-session marker is a fixed prefix, not marqueeable.
-  assert.deepEqual(sessionLabelParts('● long title'), { prefix: '● ', title: 'long title' })
-  // Lineage connector indents by depth.
-  assert.deepEqual(sessionLabelParts('  └─ long title'), { prefix: '  └─ ', title: 'long title' })
-  assert.deepEqual(sessionLabelParts('    └─ ● long title'), { prefix: '    └─ ● ', title: 'long title' })
-})
+// The caller supplies the fixed display prefix; no Session-specific
+// label helper is required to exercise the generic marquee owner.
+const labelPartsOf = (label: string) => {
+  const prefix = label.startsWith('  └─ ● ') ? '  └─ ● ' : label.startsWith('● ') ? '● ' : ''
+  return { prefix, title: label.slice(prefix.length) }
+}
 
-test('the session picker marquees a long SELECTED title while the marker and lineage stay fixed', async () => {
+test('a mounted picker marquees a long SELECTED title while the marker and lineage stay fixed', async () => {
   const { vt, app } = startApp()
   const longTitle = 'a-very-long-session-title-that-keeps-growing-and-never-fits'
   const rows = [
@@ -443,7 +272,7 @@ test('the session picker marquees a long SELECTED title while the marker and lin
     enableSearch: false,
     width: 76,
     maxHeight: 26,
-    marquee: { labelPartsOf: sessionLabelParts, now: () => now.value },
+    marquee: { labelPartsOf, now: () => now.value },
   })
   await vt.waitForRender()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
@@ -469,7 +298,7 @@ test('the session picker marquees a long SELECTED title while the marker and lin
   app.stop()
 })
 
-test('a category switch restarts the marquee even when the SAME row survives (review round 3)', async () => {
+test('a category switch restarts the marquee even when the SAME row survives', async () => {
   const { vt, app } = startApp()
   const now = { value: 0 }
   const longTitle = 'a-very-long-session-title-that-keeps-growing-and-never-fits'
@@ -486,7 +315,7 @@ test('a category switch restarts the marquee even when the SAME row survives (re
     width: 76,
     maxHeight: 26,
     categories,
-    marquee: { labelPartsOf: sessionLabelParts, now: () => now.value },
+    marquee: { labelPartsOf, now: () => now.value },
   })
   await vt.waitForRender()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
@@ -509,7 +338,7 @@ test('a category switch restarts the marquee even when the SAME row survives (re
   app.stop()
 })
 
-test('typing a search query restarts the marquee even when the SAME row survives (review P2)', async () => {
+test('typing a search query restarts the marquee even when the SAME row survives', async () => {
   // The vendored SelectList fires onSelectionChange only for arrow/page
   // moves — typing into the search box re-filters without one. The thin
   // filter adapter must restart the marquee on a query edit, or the long
@@ -525,7 +354,7 @@ test('typing a search query restarts the marquee even when the SAME row survives
       enableSearch: true,
       width: 76,
       maxHeight: 26,
-      marquee: { labelPartsOf: sessionLabelParts, now: () => now.value },
+      marquee: { labelPartsOf, now: () => now.value },
     },
   )
   await vt.waitForRender()
@@ -778,5 +607,92 @@ test('a synchronous switch to a later external category reports the seed from th
   const view = vt.getViewport().join('\n')
   assert.ok(view.includes('zulu'), `membership must reflect the reported query:\n${view}`)
   assert.ok(!view.includes('alpha'), `a non-matching row must stay hidden:\n${view}`)
+  handle.close()
+})
+
+test('picker searches incrementally and selects on Enter', async () => {
+  const { vt, app, picked } = startApp()
+  const handle = app.openPicker(
+    [
+      { value: 'session-a', label: 'alpha', description: '01234567 · 2m · me/dsh-pi-tui', group: 'me/dsh-pi-tui' },
+      { value: 'session-b', label: 'zulu', description: '89abcdef · 3h · work/atlasx', group: 'work/atlasx' },
+      { value: 'session-c', label: 'mike', description: 'fedcba98 · 1d · me/dsh-pi-tui', group: 'me/dsh-pi-tui' },
+    ],
+    (value) => picked.push(value),
+    () => {},
+    { enableSearch: true, header: 'sessions', showHint: true },
+  )
+  await vt.waitForRender()
+  let view = vt.getViewport().join('\n')
+  assert.ok(view.includes('sessions'), `header missing:\n${view}`)
+  assert.ok(view.includes('me/dsh-pi-tui'), `group header missing:\n${view}`)
+  assert.ok(view.includes('work/atlasx'), `second group missing:\n${view}`)
+
+  vt.sendInput('z')
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.ok(view.includes('zulu'), `filtered row missing:\n${view}`)
+  assert.ok(!view.includes('alpha'), `non-matching row visible:\n${view}`)
+
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.deepEqual(picked, ['session-b'])
+  handle.close()
+})
+
+test('picker setItems enriches rows and re-applies the active query', async () => {
+  const { vt, app } = startApp()
+  const handle = app.openPicker(
+    [{ value: 'session-a', label: '01234567', description: '2m · me/dsh-pi-tui', group: 'me/dsh-pi-tui' }],
+    () => {},
+    () => {},
+    { enableSearch: true, header: 'sessions', noMatchText: '  no matching sessions' },
+  )
+  await vt.waitForRender()
+  vt.sendInput('footer')
+  await vt.waitForRender()
+  let view = vt.getViewport().join('\n')
+  assert.ok(view.includes('no matching sessions'), `expected no-match:\n${view}`)
+
+  handle.setItems([
+    { value: 'session-a', label: 'fix footer rendering', description: '01234567 · 2m · me/dsh-pi-tui', group: 'me/dsh-pi-tui' },
+  ])
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.ok(view.includes('fix footer rendering'), `enriched row missing:\n${view}`)
+  handle.close()
+})
+
+test('picker prefills the search from the initial query', async () => {
+  const { vt, app } = startApp()
+  const handle = app.openPicker(
+    [
+      { value: 'session-a', label: 'alpha' },
+      { value: 'session-b', label: 'zulu' },
+    ],
+    () => {},
+    () => {},
+    { enableSearch: true, initialQuery: 'z' },
+  )
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('zulu'), `prefiltered row missing:\n${view}`)
+  assert.ok(!view.includes('alpha'), `non-matching row visible:\n${view}`)
+  handle.close()
+})
+
+test('picker Esc cancels', async () => {
+  const { vt, app } = startApp()
+  let cancelled = 0
+  const handle = app.openPicker(
+    [{ value: 'session-a', label: 'alpha' }],
+    () => {},
+    () => { cancelled += 1 },
+    { enableSearch: true },
+  )
+  await vt.waitForRender()
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(cancelled, 1)
   handle.close()
 })
