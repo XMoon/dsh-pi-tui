@@ -1,29 +1,13 @@
-/**
- * S3 §C2.5 — old-generation data handling over the experimental Remote
- * Host/Client graph (L5).
- *
- * PRODUCTION PREREQUISITES REPRODUCED
- * - the ordinary real rc.2 Host fixture (real JSONL persistence on an isolated
- *   root, real session-query engine, real Session Controller, Gateway,
- *   RemoteAccess, the official in-process Client carrier)
- * - the REAL committed released-v1 product artifact
- *   (`test/fixtures/session-format/released-v1-real-shapes.jsonl`) placed as the
- *   official physical generation, exactly as the JSONL backend writes it
- *
- * TEST STAND-INS
- * - the fixture's readiness values only (see `remote-application-fixture.ts`)
- *
- * DELIBERATELY ABSENT
- * - the user's real DSH_HOME, network, a model request, M4 IPC
- *
- * @module @xmoon76/dsh-pi-tui/remote-session-migration-rc2.test
+/** Real Host/Client persistence-format refusal, failed owner publication and exact-owner cancellation.
+ * Uses the released v1 artifact in official JSONL storage and an in-process
+ * carrier. The model endpoint is controlled; no OS process or physical UI is
+ * claimed by this suite.
  */
-
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import {
   createUserMessage,
@@ -101,75 +85,15 @@ async function seedMigrationArtifact(
   return { id }
 }
 
-test('a migration-required generation is listed over the official Host/Client and fork refusal is forwarded', async (t) => {
-  const life = testLifecycle(t)
-  const host = await createRemoteApplicationHostFixture(life, 's3-migration-preset')
-  const { id } = await seedMigrationArtifact(host)
-
-  const runtime = await createExperimentalRemoteRuntime({
-    hostContext: host.ctx,
-    waitForHostPrerequisites: async () => {},
-  })
-  life.defer(() => runtime.dispose().catch(() => {}))
-  const sessions = runtime.client.sessions
-  await sessions.refresh()
-  const listed = sessions.list.getSnapshot().byId[id]
-  assert.ok(listed !== undefined, 'the released artifact is listed by the real Host/Client graph')
-  assert.equal(listed?.formatStatus, 'migration-required',
-    'the official Client reports the released artifact as needing migration')
-
-  const allocation = createSessionAllocationClient({
-    remote: runtime.client.remote.piTuiSessionAllocation,
-    generation: runtime.client.connection.generation,
-  })
-  life.defer(() => allocation.dispose())
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
-  // The TUI fork always refuses implicit migration, and the official Host then
-  // refuses a fork of a source that needs migration.
-  const forked = await lifecycle.fork({ sourceSessionId: String(id) })
-  assert.equal(forked.outcome.kind, 'rejected',
-    `an explicit no-migration fork must be refused: ${forked.ownership}/${forked.outcome.kind}`)
-  assert.equal(forked.outcome.kind === 'rejected' ? forked.outcome.error.code : undefined,
-    'session/migration-required')
-
-  // An explicit user open starts the official migration. THIS released artifact
-  // is one the official promotion refuses (its surface events precede the first
-  // step), so the open must fail closed. The official Client surfaces that on
-  // the exact retained generation's snapshot (`openState`/`openError`) — the
-  // settled readiness is asserted UNCONDITIONALLY, never behind an optional cast
-  // that could silently skip the central assertion.
-  const reference = sessions.retain(id, { source: 'tuiMainView' })
-  const binding = await reference.ready
-  const snapshot = (binding.session as unknown as {
-    getSnapshot(): { readonly openState: string; readonly openError: { readonly message?: unknown } | null }
-  }).getSnapshot()
-  reference.release()
-  assert.equal(snapshot.openState, 'error', 'the official initial open settles in the error state')
-  assert.ok(snapshot.openError !== null, 'the error state carries the official failure')
-  assert.match(String(snapshot.openError?.message),
-    /cannot acquire a system head|surface before first step/u,
-    `the refusal carries the official diagnostic: ${String(snapshot.openError?.message)}`)
-  await waitFor('the Client list still reports the released artifact', () =>
-    sessions.list.getSnapshot().byId[id]?.formatStatus === 'migration-required')
-})
-
-/**
- * L5 app-runtime failure: a REAL Host → official Client → `SessionRuntime`
- * explicit open of the released-v1 artifact. The official `Session.doOpen`
- * records `openState: 'error'` and RESOLVES the reference's ready promise, so
- * the application commit boundary must read the state, keep the old owner and
- * its draft, release the failed reference exactly once, and never report a
- * committed switch.
- */
-test('a failed Remote open never replaces the current Session, its draft, or reports success', async (t) => {
-  const life = testLifecycle(t)
-  const host = await createRemoteApplicationHostFixture(life, 's3-open-failure-preset')
+test('released migration-required history refuses implicit fork and failed explicit open preserves the exact current owner and draft', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await createRemoteApplicationHostFixture(life, 'failed-session-open')
   const { id: migrationId } = await seedMigrationArtifact(host)
   const runtime = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
   })
-  life.defer(() => runtime.dispose().catch(() => {}))
+  life.defer(() => runtime.dispose())
   const sessions = runtime.client.sessions
   await sessions.refresh()
   assert.equal(sessions.list.getSnapshot().byId[migrationId]?.formatStatus, 'migration-required',
@@ -181,6 +105,14 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
   })
   life.defer(() => allocation.dispose())
   const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
+  const forked = await lifecycle.fork({ sourceSessionId: String(migrationId) })
+  assert.equal(forked.outcome.kind, 'rejected')
+  if (forked.outcome.kind !== 'rejected') assert.fail('implicit migration through fork')
+  assert.equal(forked.outcome.error.code, 'session/migration-required')
+  await sessions.refresh()
+  assert.equal(sessions.list.getSnapshot().byId[migrationId]?.formatStatus, 'migration-required',
+    'the rejected fork cannot promote the persisted artifact')
+
   const currentId = 'session-open-failure-current'
   const created = await lifecycle.create({ sessionId: currentId, workspaceId: (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId })
   assert.equal(created.outcome.kind, 'created', `the current Session must be created: ${created.ownership}/${created.outcome.kind}`)
@@ -245,6 +177,10 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
     captureScope: () => ({ sessionId: core.currentSessionId() } as SessionScope),
     diag,
   })
+  life.defer(async () => {
+    controller.abort()
+    await sessionRuntime.retireOwnedSession()
+  })
   sessionRuntime.publishResumedOwner(handleA, () => undefined)
   assert.equal(core.currentSessionId(), currentId, 'the current Session is published before the failed switch')
   const oldOwner = core.owner()
@@ -255,6 +191,7 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
   // transparent wrapper; only release() is counted.
   const originalRetain = sessions.retain
   const releases = new Map<string, number>()
+  const openErrors: string[] = []
   sessions.retain = function recordedRetain(
     this: unknown,
     target: Parameters<typeof originalRetain>[0],
@@ -266,7 +203,13 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
     return {
       get sessionId() { return reference.sessionId },
       get binding() { return reference.binding },
-      get ready() { return reference.ready },
+      get ready() { return reference.ready.then(binding => {
+        if (sessionIdText === String(migrationId)) {
+          const snapshot = binding.session.getSnapshot()
+          if (snapshot.openState === 'error') openErrors.push(String(snapshot.openError?.message))
+        }
+        return binding
+      }) },
       release: () => {
         releases.set(sessionIdText, (releases.get(sessionIdText) ?? 0) + 1)
         reference.release()
@@ -289,6 +232,8 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
     assert.equal(releases.get(String(migrationId)), 1, 'the failed target reference is released exactly once')
     assert.equal(sessions.binding(migrationId), undefined,
       'the failed target generation is gone, not leaked')
+    assert.ok(openErrors.some(message => /cannot acquire a system head|surface before first step/u.test(message)),
+      'the official failed-open snapshot is the actual source of the application refusal')
 
     // The `--session` startup and the post-fork adoption unwrap the SAME
     // lifecycle settlement through `requireOpened` (bootstrap.ts and
@@ -304,6 +249,8 @@ test('a failed Remote open never replaces the current Session, its draft, or rep
     assert.equal(releases.get(String(migrationId)), 2,
       'the startup attempt releases its own failed reference exactly once')
     assert.equal(sessions.binding(migrationId), undefined)
+    await sessions.refresh()
+    assert.equal(sessions.list.getSnapshot().byId[migrationId]?.formatStatus, 'migration-required')
   } finally {
     sessions.retain = originalRetain
   }
@@ -348,14 +295,14 @@ class HeldWireLlmAdapter extends LlmAdapter {
  * substitution; the Client → Gateway → Host cancel is the official wire.
  */
 test('the Remote owner cancel reaches the real official Host and settles committed on a running turn', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const llm = new HeldWireLlmAdapter()
-  const host = await createRemoteApplicationHostFixture(life, 's3-owner-cancel-wire', { llmAdapter: llm })
+  const host = await createRemoteApplicationHostFixture(life, 'remote-owner-cancel', { llmAdapter: llm })
   const runtime = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
   })
-  life.defer(() => runtime.dispose().catch(() => {}))
+  life.defer(() => runtime.dispose())
   const sessions = runtime.client.sessions
   await sessions.refresh()
   const allocation = createSessionAllocationClient({
@@ -367,7 +314,7 @@ test('the Remote owner cancel reaches the real official Host and settles committ
   const id = 'remote-owner-cancel-wire'
   const created = await lifecycle.create({ sessionId: id, workspaceId: (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId })
   assert.equal(created.outcome.kind, 'created', `the official create must commit: ${created.ownership}/${created.outcome.kind}`)
-  if (created.outcome.kind !== 'created') return
+  if (created.outcome.kind !== 'created') assert.fail('the cancellation target was not created')
   const handle = created.outcome.handle
   assert.ok(handle.client !== undefined, 'the official create must carry its exact Client owner')
 
@@ -396,6 +343,7 @@ test('the Remote owner cancel reaches the real official Host and settles committ
   }, runtime.client.connection.generation)
   const owner = services.owners.fromHandle(handle)
   assert.ok(owner, 'the created Client owner must map to the exact Remote owner')
+  life.defer(() => services.retirement.retire(owner, 'shutdown'))
 
   assert.deepEqual(await services.retirement.cancel(owner), { kind: 'committed', value: undefined })
   assert.deepEqual(llm.aborts, ['aborted'], 'the official Host Agent observed the wire cancel')

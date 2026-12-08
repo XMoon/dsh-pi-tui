@@ -5,11 +5,11 @@
  * route is `agentOptions` (never a bare `model` field).
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
-import { createRemoteApplicationHostFixture, testLifecycle } from '../support/remote-application-fixture.ts'
+import { createRemoteApplicationHostFixture, testLifecycle, waitFor } from '../support/remote-application-fixture.ts'
 import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
 import { RemoteSessionReader } from '../../src/runtime/remote/session-reader-remote.ts'
 import { RemoteSessionWorkspaceFacts } from '../../src/runtime/remote/session-workspace-facts-remote.ts'
@@ -25,16 +25,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { shortSessionId } from '../../src/tui/pickers/sessions.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
-const SESSION = 'gate-a-live-removal'
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
-async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
-  const started = Date.now()
-  while (!predicate()) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`)
-    await sleep(10)
-  }
-}
-
+const SESSION = 'session-live-status'
 class ProbePresentation implements SessionBrowserPresentation {
   readonly requests: SessionBrowserPanelRequest[] = []
   readonly snapshots: SessionBrowserReadSnapshot[] = []
@@ -79,9 +70,9 @@ class GatedAdapter extends LlmAdapter {
 }
 
 test('a live owned-Agent removal revokes the Client and observation Running truthfully', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const adapter = new GatedAdapter()
-  const host = await createRemoteApplicationHostFixture(life, 'gate-a-probe', { llmAdapter: adapter })
+  const host = await createRemoteApplicationHostFixture(life, 'browser-agent-removal', { llmAdapter: adapter })
   // The registry's OWNED handle is the supported live-removal capability; the
   // model route is `agentOptions` (never a bare `model` field).
   const handle = await (host.ctx as any).agents.create({
@@ -89,9 +80,11 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
     agentOptions: { provider: 'smoke', model: 'smoke' },
     meta: { cwd: host.anchorDir },
   })
+  let removedByTest = false
+  life.defer(async () => { if (!removedByTest) await handle.dispose() })
   const agent = handle.agent
   const runtime = await createExperimentalRemoteRuntime({ hostContext: host.ctx, waitForHostPrerequisites: async () => {} })
-  t.after(async () => { await runtime.dispose().catch(() => {}) })
+  life.defer(() => runtime.dispose())
   const client = runtime.client as any
   const generation = client.connection.generation
   const forwarded = client.remote.$on.bind(client.remote)
@@ -114,7 +107,7 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
   })
   const presentation = new ProbePresentation()
   const diag = createDiag({ stderrLevel: 'off' })
-  t.after(() => { diag.dispose() })
+  life.defer(() => { diag.dispose() })
   const owner = createSessionBrowserReadOwner({
     reader,
     presentation,
@@ -126,7 +119,7 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
     sessionId: () => SESSION,
     sessionWorkspaceFacts: facts,
   })
-  t.after(() => { owner.dispose() })
+  life.defer(() => { owner.dispose() })
 
   agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hold the turn' }], source: { kind: 'user' } }))
   await waitFor('the official list proves Running', () => client.sessions.list.getSnapshot().byId[SESSION]?.running === true, 30_000)
@@ -136,6 +129,7 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
   const statusBeforeDispose = statusEvents.length
   const removedBeforeDispose = removed.length
   await handle.dispose()
+  removedByTest = true
   await waitFor('the removal reaches the official forwarded channel', () =>
     statusEvents.slice(statusBeforeDispose).some(entry => entry.sessionId === SESSION && entry.running === false)
     || removed.slice(removedBeforeDispose).includes(SESSION), 20_000)
@@ -153,15 +147,16 @@ test('a live owned-Agent removal revokes the Client and observation Running trut
   assert.notEqual(factAfter?.running, true, 'the production Browser presenter revokes the removed Agent Running fact')
 })
 
-test('real status transitions and a replacement generation paint through the production PiTUI Browser', async (t) => {
-  const life = testLifecycle(t)
+test('real status transitions and a replacement generation reach the PiTUI Workspace panel', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const adapter = new GatedAdapter()
-  const host = await createRemoteApplicationHostFixture(life, 'gate-a-paint-probe', { llmAdapter: adapter })
+  const host = await createRemoteApplicationHostFixture(life, 'browser-status-recovery', { llmAdapter: adapter })
   const handle = await (host.ctx as any).agents.create({
     sessionId: SessionId(SESSION),
     agentOptions: { provider: 'smoke', model: 'smoke' },
     meta: { cwd: host.anchorDir },
   })
+  life.defer(() => handle.dispose())
   const agent = handle.agent
   const session = host.ctx.sessions.get(SessionId(SESSION)) as unknown as {
     append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
@@ -187,7 +182,7 @@ test('real status transitions and a replacement generation paint through the pro
   const workspace = await registry.create(host.anchorDir)
   await workspace.attachSession(SessionId(SESSION))
   const runtime = await createExperimentalRemoteRuntime({ hostContext: host.ctx, waitForHostPrerequisites: async () => {} })
-  t.after(async () => { await runtime.dispose().catch(() => {}) })
+  life.defer(() => runtime.dispose())
   const client = runtime.client as any
   const forwarded = client.remote.$on.bind(client.remote)
   const statusEvents: Array<{ sessionId: string; running: boolean }> = []
@@ -200,9 +195,9 @@ test('real status transitions and a replacement generation paint through the pro
 
   const vt = new VirtualTerminal(120, 40)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  life.defer(() => app.dispose())
   app.start()
   let owner: ReturnType<typeof createSessionBrowserReadOwner> | undefined
-  t.after(() => { owner?.dispose(); app.dispose() })
   const view = (): string => stripTerminalSequences(vt.getViewport().join('\n'))
   const snapshots: SessionBrowserReadSnapshot[] = []
   const presentation: SessionBrowserPresentation = {
@@ -236,7 +231,7 @@ test('real status transitions and a replacement generation paint through the pro
     initialGeneration: client.initialGeneration,
   })
   const diag = createDiag({ stderrLevel: 'off' })
-  t.after(() => { diag.dispose() })
+  life.defer(() => { diag.dispose() })
   owner = createSessionBrowserReadOwner({
     reader,
     presentation,
@@ -248,6 +243,7 @@ test('real status transitions and a replacement generation paint through the pro
     sessionId: () => SESSION,
     sessionWorkspaceFacts: facts,
   })
+  life.defer(() => owner?.dispose())
   owner.open()
   try {
     await waitFor('the real PiTUI Browser paints the idle current Session', () =>
@@ -258,10 +254,14 @@ test('real status transitions and a replacement generation paint through the pro
 
   agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hold the painted turn' }], source: { kind: 'user' } }))
   await waitFor('the real status=true publication repaints the compact Working status', () =>
-    view().includes('‣ Working'), 30_000)
+    snapshots.at(-1)?.workspace?.activity?.some(fact => fact.sessionId === SESSION && fact.running === true) === true
+    && view().includes(shortSessionId(SESSION)) && view().includes('‣ Working'), 30_000)
+  const statusesBeforeCompletion = statusEvents.length
   adapter.release()
   await waitFor('the real status=false publication retires the compact Working status', () =>
-    statusEvents.some(entry => entry.sessionId === SESSION && entry.running === false)
+    statusEvents.slice(statusesBeforeCompletion).some(entry => entry.sessionId === SESSION && entry.running === false)
+    && snapshots.at(-1)?.workspace?.activity?.some(fact => fact.sessionId === SESSION && fact.running === false) === true
+    && view().includes(shortSessionId(SESSION))
     && !view().includes('‣ Working'), 30_000)
 
   const activityRevisionBeforeReconnect = snapshots.at(-1)?.workspace?.activityRevision ?? 0

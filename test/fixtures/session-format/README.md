@@ -2,7 +2,7 @@
 
 `released-v1-real-shapes.jsonl` is a historical released-format artifact
 retained only as a **refusal input** for
-`test/app/remote-session-migration-rc2.test.ts`.
+`test/app/remote-session-format-and-cancel.vitest.ts`.
 
 The artifact was derived from the released DSH V0 sample through the official
 V0-to-V1 codec. Its surface events precede the first step, so the official

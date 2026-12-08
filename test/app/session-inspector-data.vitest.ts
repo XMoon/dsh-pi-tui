@@ -28,7 +28,7 @@
  * TEST STAND-INS / SUBSTITUTIONS
  * - The Browser owner's per-open Activity observation is the repository's inert
  *   typed fake: this case owns the Inspector path, not Activity (whose L5 case
- *   is `remote-session-workspace-agent-removal.test.ts`).
+ *   is `remote-session-browser-status.vitest.ts`).
  * - `presentation` is a read-only probe: this case reports the typed selection
  *   explicitly. The real PiTUI/TSP presenter wiring is covered by
  *   `session-workspace-panel.test.ts` and `tern-tsp-session-browser.test.ts`.
