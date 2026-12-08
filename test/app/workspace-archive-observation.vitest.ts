@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { bindWorkspaceRemovalToNextIntent } from '../../src/app/session/workspace-removal-next-intent.ts'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
@@ -220,7 +220,6 @@ test('the first complete baseline is the ONLY ready proof and opens exactly ONE 
   assert.equal(observation.archiveState('s1'), 'archived')
   assert.equal(observation.archiveState('s2'), 'current')
   assert.equal(observation.archiveState('unknown-session'), 'current', 'a ready view proves unarchived')
-  assert.equal(observation.pinState('s2'), 'pinned')
   assert.equal(observation.pinState('s1'), 'unpinned')
   assert.equal(observation.pinState('unknown-session'), 'unpinned', 'a ready view proves not pinned')
   assert.equal(observation.pinState('s2'), 'pinned', 'the pin proof is independent of the archive posture')
@@ -295,7 +294,7 @@ test('an invalidation withdraws the proof instead of publishing an empty authori
   assert.deepEqual(view.items, [])
   assert.equal(view.archivedSessionIds.size, 0)
   assert.equal(observation.archiveState('s1'), 'unknown', 'a lost generation fails every admission closed')
-  assert.ok(notifications() > before, 'the consumer is told about the lost proof exactly once')
+  assert.equal(notifications(), before + 1, 'the consumer is told about the lost proof exactly once')
   // The SAME handle recovers from a fresh baseline.
   changed = nextChange()
   facts.handles[0]!.push(baseline([WORKSPACE], ['s1']))
