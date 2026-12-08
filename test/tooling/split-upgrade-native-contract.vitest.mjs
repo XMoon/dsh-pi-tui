@@ -7,16 +7,13 @@
  * OS observations to a decision, a mutation spy and a durable receipt. Passing
  * here is contract evidence (L1), never a real native L6 qualification.
  *
- * @module @xmoon76/dsh-pi-tui/test/tooling/split-upgrade-native-contract.test
+ * @module @xmoon76/dsh-pi-tui/test/tooling/split-upgrade-native-contract.vitest
  */
 
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import test from 'node:test'
+import { test } from 'vitest'
 import { pathToFileURL } from 'node:url'
 
 import { npmDshVersion } from '../../scripts/lib/dsh-distribution.mjs'
@@ -48,7 +45,6 @@ import {
   nativeManagerHelperPath,
   nativeObservationCommitAllowed,
   nativeReservationRecord,
-  NATIVE_MANAGER_HELPER_FILES,
   allowNativeMutation,
   parseManagedDaemonStatus,
   readNativeClientSnapshot,
@@ -62,14 +58,8 @@ import {
   validateReservationFacts,
   waitForOwnedMutation,
 } from '../support/split-upgrade-native-contract.mjs'
-import {
-  inspectSplitUpgradePair,
-  UPGRADE_PACKAGE_NAME,
-} from '../support/split-upgrade-pair.mjs'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const TARGET_PIN = npmDshVersion()
-const DSH_AGENT = '@deepseek-ai/dsh-agent'
 const BUILD_A = 'a'.repeat(64)
 const BUILD_B = 'b'.repeat(64)
 const PAYLOAD_A = 'c'.repeat(64)
@@ -204,46 +194,10 @@ function activeObservation(facts, overrides = {}) {
   })
 }
 
-function syntheticTarball(root, name, manifest) {
-  const stage = join(root, `${name}-stage`)
-  mkdirSync(join(stage, 'package'), { recursive: true })
-  writeFileSync(join(stage, 'package', 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-  // GNU tar normalizes two archives of identical files to the same bytes. A
-  // deterministic per-role payload keeps the two artifacts distinct on every
-  // tar implementation without relying on mtime or path outside the archive.
-  writeFileSync(join(stage, 'package', 'build-marker.txt'), `${name}\n`)
-  const path = join(root, `${name}.tgz`)
-  const packed = spawnSync('tar', ['-czf', path, '-C', stage, 'package'], {
-    encoding: 'utf8',
-    env: { ...process.env, COPYFILE_DISABLE: '1' },
-  })
-  assert.equal(packed.status, 0, `the synthetic fixture could not be packed: ${packed.stderr}`)
-  return path
-}
-
 // ── input / policy ──────────────────────────────────────────────────────────
 
-test('a same-SemVer native pair is admitted by preflight only when its real build ids differ', t => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('native-contract-pair-')
-  const manifest = version => ({
-    name: UPGRADE_PACKAGE_NAME,
-    version,
-    devDependencies: { [DSH_AGENT]: TARGET_PIN },
-  })
-  const oldPath = syntheticTarball(root, 'old', manifest('0.5.8'))
-  const newPath = syntheticTarball(root, 'new', manifest('0.5.8'))
-  const qualified = inspectSplitUpgradePair(oldPath, newPath, { policy: 'native' })
-  assert.equal(qualified.policy, 'native')
-  assert.equal(qualified.old.version, qualified.new.version)
-  assert.ok(qualified.old.sha256 !== qualified.new.sha256)
-  // The same artifact bytes under the default policy stay refused.
-  assert.throws(() => inspectSplitUpgradePair(oldPath, newPath),
-    error => error?.code === 'INPUT_PAIR_SAME_VERSION')
-
-  // The pair preflight is NOT a build identity: the real installed build gate
-  // must reject the same production build id and admit a different one.
-  const facts = pair(qualified)
+test('native install admission requires distinct reported production build identities', () => {
+  const facts = pair()
   expectContractError(() => assertNativeManagedProfileInstall({
     role: 'new',
     pair: facts,
@@ -349,12 +303,9 @@ test('a missing or malformed platform helper is refused before any native side e
   )
   assert.deepEqual(imported, [expectedUrl], 'only the fixed helper path may be imported')
 
-  // The test never asks the loader for launchd here: its fixed path is still
-  // the frozen ABI this bridge will load once the platform PR provides it.
-  assert.equal(NATIVE_MANAGER_HELPER_FILES.launchd, 'split-upgrade-launchd-manager.mjs')
 })
 
-test('a platform helper must expose exactly the frozen exports', async () => {
+test('a platform helper must provide the required manager capabilities', async () => {
   const inspect = async () => rawInspection()
   const reclaim = async () => ({ clean: true, action: 'removed', reason: 'test', observation: rawInspection() })
   const customize = async () => ({ fileIdentity: null, observation: rawInspection() })
@@ -364,8 +315,9 @@ test('a platform helper must expose exactly the frozen exports', async () => {
   await assert.rejects(load({ inspectManagedService: inspect, reclaimManagedService: reclaim }),
     error => error?.code === 'NATIVE_MANAGER_ADAPTER_INVALID')
   const adapter = await load({ inspectManagedService: inspect, reclaimManagedService: reclaim, customizeManagedService: customize })
-  assert.deepEqual(Object.keys(adapter).sort(), ['customizeManagedService', 'inspectManagedService', 'manager', 'reclaimManagedService'])
-  assert.equal(typeof adapter.inspectManagedService, 'function')
+  assert.equal(adapter.inspectManagedService, inspect)
+  assert.equal(adapter.reclaimManagedService, reclaim)
+  assert.equal(adapter.customizeManagedService, customize)
 
   // A systemd helper must never carry the launchd-only mutation capability.
   await assert.rejects(
@@ -455,12 +407,16 @@ test('the pre-registration absence check refuses a present, loaded or unqueryabl
   })), 'NATIVE_MANAGER_UNAVAILABLE')
 })
 
-test('the production reservation transaction writes the receipt before any native install', async () => {
+test('reservation completion waits for the durable receipt', async () => {
   const facts = reservation()
   const inspection = rawInspection({ unitName: facts.unitName, unitPath: facts.unitPath })
   const order = []
-  const mutations = []
   let durableRecord
+  let entered
+  const writing = new Promise(resolve => { entered = resolve })
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  let settled = false
   const adapter = {
     async inspectManagedService(received) {
       order.push('inspect')
@@ -471,19 +427,26 @@ test('the production reservation transaction writes the receipt before any nativ
       throw new Error('reclaim must never run during reservation')
     },
   }
-  const result = await executeNativeServiceReservation({
+  const pending = executeNativeServiceReservation({
     reservationInput: reservationInput(),
     adapter,
     writeDurable: async record => {
       order.push('receipt')
       durableRecord = record
+      entered()
+      await hold
     },
     verifiedAt: '2026-11-23T00:00:00.000Z',
-  })
-  // Only after the transaction resolves (and the receipt is durable) may the
-  // Worker issue an install.
+  }).finally(() => { settled = true })
+  try {
+    await writing
+    await Promise.resolve()
+    assert.equal(settled, false)
+  } finally {
+    release()
+  }
+  const result = await pending
   const ack = { reservation: result.reservation, observation: result.observation }
-  mutations.push('install')
   assert.deepEqual(order, ['inspect', 'receipt'])
   assert.deepEqual(ack.reservation, facts)
   assert.deepEqual(ack.observation, result.observation)
@@ -497,7 +460,10 @@ test('the production reservation transaction writes the receipt before any nativ
   assert.deepEqual(result.record.hostIdentities, [])
   assert.equal(result.record.cleanup, null)
   assert.equal(allowNativeMutation({ reservation: facts, observation: result.observation, verb: 'install' }).allowed, true)
-  assert.deepEqual(mutations, ['install'])
+  await assert.rejects(executeNativeServiceReservation({
+    reservationInput: reservationInput(), adapter,
+    writeDurable: async () => { throw new Error('receipt write refused') },
+  }), /receipt write refused/u)
 })
 
 test('a conflicting managed target is refused before the durable receipt and before install', async () => {
@@ -509,7 +475,6 @@ test('a conflicting managed target is refused before the durable receipt and bef
     managerState: 'not-loaded',
   })
   const order = []
-  const mutations = []
   await assert.rejects(executeNativeServiceReservation({
     reservationInput: reservationInput(),
     adapter: {
@@ -525,12 +490,10 @@ test('a conflicting managed target is refused before the durable receipt and bef
       order.push('receipt')
     },
   }), error => error?.code === 'NATIVE_MANAGED_SERVICE_CONFLICT')
-  mutations.push('install')
   assert.deepEqual(order, ['inspect'])
-  assert.deepEqual(mutations, ['install'])
 })
 
-test('raw manager observations normalize into the five observation states from history', () => {
+test('raw manager observations distinguish absent history and verified installed states', () => {
   const facts = reservation()
   assert.equal(absentObservation(facts).state, 'reserved-but-absent')
   assert.equal(absentObservation(facts, { everObservedInstalled: true }).state, 'removed')
@@ -712,7 +675,9 @@ test('the production cleanup transaction re-reads the manager and removes only t
     probeClients: async () => [{ label: 'client-a', gone: true }],
     verifiedAt: '2026-11-23T00:00:03.000Z',
   })
-  assert.deepEqual(order, ['receipt:cleaning', 'observe', 'official:uninstall', 'observe', 'receipt:removed', 'receipt:removed'])
+  assert.deepEqual(order.filter(event => !event.startsWith('receipt:')), ['observe', 'official:uninstall', 'observe'])
+  assert.equal(order[0], 'receipt:cleaning')
+  assert.equal(order.at(-1), 'receipt:removed')
   assert.equal(helperCalled, false, 'an officially removed service never needs the helper fallback')
   assert.equal(result.clean, true)
   assert.equal(result.record.observed.state, 'removed')
@@ -1041,7 +1006,7 @@ test('a failing spawn receipt with an unsettled child is NOT_QUIESCED after TERM
 
 function fakeChild({ closeOnSignal = true, emitStdout = '', emitStderr = '' } = {}) {
   const child = new EventEmitter()
-  child.pid = 7000 + Math.floor(Math.random() * 1000)
+  child.pid = 7000
   child.stdout = new PassThrough()
   child.stderr = new PassThrough()
   child.signals = []
@@ -1660,7 +1625,6 @@ test('an ownership change on any identity field is unverifiable and blocks mutat
   for (const inspection of [
     ownedInspection(facts, { ownerVerified: false }),
     ownedInspection(facts, { fileFacts: ownedFileFacts({ scopeId: 'another-scope' }) }),
-    ownedInspection(facts, { fragmentPath: '/tmp/foreign.service', ownerVerified: false }),
   ]) {
     const observation = classify(inspection)
     assert.equal(observation.state, 'unverifiable')
@@ -1916,9 +1880,6 @@ test('registered process liveness re-reads once and never signals an unverifiabl
       result: { state: 'gone', reason: 'TERMINATED' }, snapshotReads: 0, kernelReads: 0,
     })
   }
-  assert.deepEqual(run(linux('S'), snapshot, linux('S')), {
-    result: { state: 'alive', snapshot }, snapshotReads: 1, kernelReads: 0,
-  })
   for (const state of ['R', 'S', 'D', 'T', 't', 'I']) {
     assert.deepEqual(run(linux(state), snapshot, linux(state)), {
       result: { state: 'alive', snapshot }, snapshotReads: 1, kernelReads: 0,

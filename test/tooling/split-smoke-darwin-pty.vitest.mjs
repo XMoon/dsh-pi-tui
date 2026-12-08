@@ -8,14 +8,14 @@
  * fails loudly on anything else, and the tmux server is a per-scope name.
  * No pane, server or install is created here.
  *
- * @module split-smoke-darwin-pty.test
+ * @module split-smoke-darwin-pty.vitest
  */
 
 import assert from 'node:assert/strict'
 import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   darwinHostSeatFileFree,
@@ -53,7 +53,7 @@ test('the Darwin key tokenizer maps the shared cases\u2019 exact control classes
   ])
 })
 
-test('consecutive identical named keys coalesce into one send-keys argv unit', () => {
+test('consecutive identical named keys preserve every keypress', () => {
   const tokens = darwinKeyTokensOf('\x1b[B\x1b[B\x1b[B')
   assert.deepEqual(tokens, [
     { kind: 'key', name: 'Down' },
@@ -91,7 +91,7 @@ test('a delete key (0x7f mixed into text) is still a named key and never literal
  * the seat never lives in and report "free" for the wrong reason.
  */
 test('the Host-seat probe path is the account home, never an overridden $HOME', t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const isolated = life.tempDir('seat-home-')
   const previous = process.env.HOME
   try {
@@ -107,8 +107,9 @@ test('the Host-seat probe path is the account home, never an overridden $HOME', 
   }
 })
 
-test('the Host-seat probe is free only when the real O_EXLOCK claim can be taken', { skip: process.platform !== 'darwin' ? 'the Darwin seat needs the qualified macOS ABI' : false }, async t => {
-  const life = testLifecycle(t)
+test('the Host-seat probe is free only when the real O_EXLOCK claim can be taken', async t => {
+  if (process.platform !== 'darwin') t.skip('the Darwin seat needs the qualified macOS ABI')
+  const life = testLifecycle({ after: t.onTestFinished })
   const accountHome = life.tempDir('seat-account-')
   const scopeId = 'seat-probe-scope'
   const seatDir = join(accountHome, '.dsh-pi-tui', 'run', scopeId)
