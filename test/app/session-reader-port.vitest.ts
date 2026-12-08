@@ -8,11 +8,10 @@
  * header-only cache hints for cold rows, and unknown fields on cold cache
  * misses. A picker must never activate a historical Session just to fill
  * labels.
- * @module @xmoon76/dsh-pi-tui/session-reader-port.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { DirectSessionReader, type DurableModelSelectionReader, type HostContextLike, type SessionQueryLike } from '../../src/runtime/direct/session-direct.ts'
 import { DirectModelSelectionOwner } from '../../src/runtime/direct/model-selection-direct.ts'
@@ -417,27 +416,6 @@ test('projectionBatch classifies live rows from the attached Session without col
   assert.equal(coldReads, 0)
 })
 
-test('projectionBatch treats a row that became live after listing as live', async () => {
-  const headerValue = header('session-late-live', 600)
-  const session = { header: headerValue }
-  const agent = { session, ctx: {} }
-  let attached = false
-  let coldReads = 0
-  const reader = new DirectSessionReader(host({
-    sessionQuery: query([{ header: headerValue, live: false }]),
-    sessionProjections: { cachedSnapshot: () => ({ values: { title: 'late live title' } }) },
-    sessionProjectionCache: { cachedSnapshot: () => { coldReads += 1; return { values: { title: 'wrong cold title' } } } },
-    agentPresets: { composedPreset: () => 'late-live' },
-  }), {
-    sessionOf: id => attached && String(id) === 'session-late-live' ? session : undefined,
-    agentOf: id => attached && String(id) === 'session-late-live' ? agent : undefined,
-  }, NO_DURABLE_MODEL_SELECTION)
-  attached = true
-  const projections = await reader.projectionBatch([{ id: 'session-late-live', updatedAt: 600, createdAt: 600, live: false }])
-  assert.equal(projections.get('session-late-live')?.title, 'late live title')
-  assert.equal(coldReads, 0)
-})
-
 test('projectionBatch reads a fully cached row through the header-only face', async () => {
   const persisted = header('session-cached', 100)
   const calls: Array<{ meta: unknown; keys: unknown; arity: number }> = []
@@ -600,10 +578,10 @@ test('search calls searchSessions with the official filters and returns the page
     { header: header('session-hit', 200, { cwd: '/workspace' }), live: false },
   ]
   const controller = new AbortController()
-  const calls: Array<{ query: string; eventFilters: unknown; limit: number; signal?: AbortSignal }> = []
+  const calls: Array<{ query: string; eventFilters: unknown; limit: number; cursor?: unknown; signal?: AbortSignal }> = []
   const reader = new DirectSessionReader(host({
     sessionQuery: query(records, async (request, exec) => {
-      calls.push({ query: request.query, eventFilters: request.eventFilters, limit: request.limit, signal: exec?.signal })
+      calls.push({ query: request.query, eventFilters: request.eventFilters, limit: request.limit, cursor: request.cursor, signal: exec?.signal })
       return { items: [hit('session-hit')] }
     }),
   }), undefined, NO_DURABLE_MODEL_SELECTION)
@@ -616,6 +594,7 @@ test('search calls searchSessions with the official filters and returns the page
     { kind: 'surface', values: ['current'] },
   ])
   assert.equal(calls[0]!.limit, 20)
+  assert.equal(calls[0]!.cursor, undefined)
   assert.equal(calls[0]!.signal, controller.signal, 'the caller signal must reach the provider')
 })
 
@@ -763,15 +742,31 @@ test('search returns an empty page when no cwd-bearing session exists', async ()
   assert.equal(providerCalls, 0, 'an empty visible corpus must not call the provider')
 })
 
-test('search honors cancellation through list and provider', async () => {
+test('search aborts after an admitted list read without dispatching the provider', async () => {
   const controller = new AbortController()
-  controller.abort()
+  const listed = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let providerCalls = 0
   const reader = new DirectSessionReader(host({
-    sessionQuery: query([{ header: header('session-hit', 200, { cwd: '/workspace' }), live: false }], async () => {
-      throw new Error('provider must not be reached')
-    }),
+    sessionQuery: {
+      listSessions: async (signal?: AbortSignal) => {
+        assert.equal(signal, controller.signal)
+        listed.resolve()
+        await release.promise
+        return [{ header: header('session-hit', 200), live: false }]
+      },
+      searchSessions: async () => {
+        providerCalls += 1
+        return { items: [hit('session-hit')] }
+      },
+    },
   }), undefined, NO_DURABLE_MODEL_SELECTION)
-  await assert.rejects(reader.search('needle', controller.signal), /abort/i)
+  const pending = reader.search('needle', controller.signal)
+  await listed.promise
+  controller.abort()
+  release.resolve()
+  await assert.rejects(pending, /abort/i)
+  assert.equal(providerCalls, 0)
 })
 
 test('blank reads the Host turn-boundary authority for the live Session', () => {

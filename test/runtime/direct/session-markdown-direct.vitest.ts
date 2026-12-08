@@ -12,11 +12,10 @@
  * official stable not-found code → `none`, every other read/stat/abort
  * failure → reject (never empty success), with no Agent/Session creation.
  *
- * @module @xmoon76/dsh-pi-tui/session-markdown-direct.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { formatSessionMarkdown } from '@deepseek-ai/dsh-session-log-export'
 import { DirectSessionMarkdown } from '../../../src/runtime/direct/session-markdown-direct.ts'
@@ -102,9 +101,11 @@ function notFoundError(): Error & { code: string } {
   return Object.assign(new Error('session not found'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
 }
 
-test('L1: the Direct read is byte-identical to the official formatter over the same snapshot', async () => {
+test('the Direct read is byte-identical to the official formatter over the same snapshot', async () => {
   const events = richEvents()
   const reads: string[] = []
+  const statCalls: Array<{ id: string; signal?: AbortSignal }> = []
+  const controller = new AbortController()
   const adapter = new DirectSessionMarkdown(hostContext({
     sessionQuery: {
       readSession: async (id: unknown) => {
@@ -112,9 +113,13 @@ test('L1: the Direct read is byte-identical to the official formatter over the s
         return { events }
       },
     },
-    sessionPersistence: { stat: async () => ({ location: { path: '/host/sessions/session-s5-pr3.jsonl' } }) },
+    sessionPersistence: { stat: async (id: unknown, options?: { signal?: AbortSignal }) => {
+      statCalls.push({ id: String(id), signal: options?.signal })
+      return { location: { path: '/host/sessions/session-s5-pr3.jsonl' } }
+    } },
   }))
-  const read = await adapter.read(SESSION)
+  const read = await adapter.read(SESSION, controller.signal)
+  assert.deepEqual(statCalls, [{ id: SESSION, signal: controller.signal }])
   assert.deepEqual(reads, [SESSION], 'the adapter reads the requested Session by id')
   assert.equal(read.kind, 'ready')
   if (read.kind !== 'ready') return
@@ -137,7 +142,7 @@ test('L1: the Direct read is byte-identical to the official formatter over the s
   assert.match(read.markdown, /🙂/u)
 })
 
-test('L1: reasoning, system/developer and injected context never enter the official Markdown', async () => {
+test('reasoning, system/developer and injected context never enter the official Markdown', async () => {
   const events: SessionEvent[] = [
     ev('session/title', { title: 'hidden material' }),
     ev('turn/start', { turn: 0 }),
@@ -201,7 +206,7 @@ test('L1: reasoning, system/developer and injected context never enter the offic
   }
 })
 
-test('L1: a surface replacement is never replayed and the append-origin result stays', async () => {
+test('a surface replacement is never replayed and the append-origin result stays', async () => {
   const events: SessionEvent[] = [
     ev('session/title', { title: 'replacement' }),
     ev('turn/start', { turn: 0 }),
@@ -248,7 +253,7 @@ test('L1: a surface replacement is never replayed and the append-origin result s
   assert.doesNotMatch(read.markdown, /PRUNED RESULT/u, 'the replacement never renders')
 })
 
-test('L1: no metadata path means no Session file block (an empty log still has a heading)', async () => {
+test('no metadata path means no Session file block (an empty log still has a heading)', async () => {
   const adapter = new DirectSessionMarkdown(hostContext({
     sessionQuery: { readSession: async () => ({ events: [] }) },
     sessionPersistence: { stat: async () => undefined },
@@ -261,12 +266,12 @@ test('L1: no metadata path means no Session file block (an empty log still has a
   assert.doesNotMatch(read.markdown, /Session file:/u)
 })
 
-test('L2: a missing sessionQuery service is unavailable (never an empty transcript)', async () => {
+test('a missing sessionQuery service is unavailable (never an empty transcript)', async () => {
   const adapter = new DirectSessionMarkdown(hostContext({}))
   assert.deepEqual(await adapter.read(SESSION), { kind: 'unavailable' })
 })
 
-test('L2: the official not-found code is none; any other code is a real failure', async () => {
+test('the official not-found code is none; any other code is a real failure', async () => {
   const notFound = new DirectSessionMarkdown(hostContext({
     sessionQuery: { readSession: async () => { throw notFoundError() } },
   }))
@@ -288,7 +293,7 @@ test('L2: the official not-found code is none; any other code is a real failure'
   await assert.rejects(plainFailure.read(SESSION), /disk failed/u)
 })
 
-test('L2: a stat failure rejects with the real error (never silently drops the source path)', async () => {
+test('a stat failure rejects with the real error (never silently drops the source path)', async () => {
   const adapter = new DirectSessionMarkdown(hostContext({
     sessionQuery: { readSession: async () => ({ events: [] }) },
     sessionPersistence: {
@@ -298,7 +303,7 @@ test('L2: a stat failure rejects with the real error (never silently drops the s
   await assert.rejects(adapter.read(SESSION), /stat unavailable/u)
 })
 
-test('L2: abort before the read and after the query read is honoured, with no fabricated result', async () => {
+test('abort before the read and after the query read is honoured, with no fabricated result', async () => {
   let reads = 0
   const before = new AbortController()
   before.abort()

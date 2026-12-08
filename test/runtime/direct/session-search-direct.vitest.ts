@@ -5,12 +5,11 @@
  * dedupe, cursor fill, stale-cursor restart, invalid-limit retry, the
  * provider-call work budget, and the bounded page assembly. The Direct
  * adapter's capability mapping (unavailable/disabled → `undefined`) is
- * covered in session-reader-port.test.ts.
- * @module @xmoon76/dsh-pi-tui/session-search-direct.test
+ * covered in session-reader-port.vitest.ts.
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import {
   SEARCH_PROVIDER_CALL_LIMIT,
@@ -76,30 +75,11 @@ test('truncateUnicodeCodePoints never splits a surrogate pair', () => {
   assert.equal(truncateUnicodeCodePoints(emoji, 10), emoji)
 })
 
-test('searchSessions is called with the official event filters and the public limit', async () => {
-  const { provider, calls } = makeProvider([{ items: [hit('session-a')] }])
-  const page = await searchSessionContentPage(provider, visible(['session-a']), 'needle')
-  assert.deepEqual(page, { items: [{ sessionId: 'session-a', snippet: 'needle in session-a' }], hasMore: false })
-  assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0]!.eventFilters, [
-    { kind: 'type', values: ['user/message', 'assistant/message'] },
-    { kind: 'surface', values: ['current'] },
-  ])
-  assert.equal(calls[0]!.limit, SESSION_SEARCH_RESULT_LIMIT)
-  assert.equal(calls[0]!.cursor, undefined)
-})
-
-test('the caller signal reaches the provider', async () => {
-  const controller = new AbortController()
-  const { provider, calls } = makeProvider([{ items: [] }])
-  await searchSessionContentPage(provider, visible([]), 'needle', controller.signal)
-  assert.equal(calls[0]!.signal, controller.signal)
-})
-
-test('authorization drops unknown, mismatched, non-current and non-message hits', async () => {
+test('authorization drops unknown, mismatched, non-current and non-message hits and dedupes valid ids', async () => {
   const { provider } = makeProvider([{ items: [
     hit('session-ok'),
     hit('session-unknown'),
+    hit('session-ok'),
     hit('session-mismatch', { sessionId: 'session-other' }),
     hit('session-shadowed', { surface: 'shadowed' }),
     hit('session-tool', { type: 'tool/result' }),
@@ -107,12 +87,6 @@ test('authorization drops unknown, mismatched, non-current and non-message hits'
   const page = await searchSessionContentPage(provider, visible(['session-ok', 'session-mismatch', 'session-shadowed', 'session-tool']), 'needle')
   assert.deepEqual(page.items.map(item => item.sessionId), ['session-ok'])
   assert.equal(page.hasMore, false)
-})
-
-test('duplicate sessions are deduped to one row', async () => {
-  const { provider } = makeProvider([{ items: [hit('session-a'), hit('session-a')] }])
-  const page = await searchSessionContentPage(provider, visible(['session-a']), 'needle')
-  assert.deepEqual(page.items.map(item => item.sessionId), ['session-a'])
 })
 
 test('snippets are truncated to the official code-point cap', async () => {
@@ -179,10 +153,7 @@ test('a stale cursor clears the aggregate and restarts from the first page', asy
 })
 
 test('an invalid limit on the first page halves the page limit and retries', async () => {
-  const { provider, calls } = makeProvider([
-    { items: [] },
-    { items: [hit('session-a')] },
-  ])
+  const calls: Array<{ query: string; eventFilters: unknown; limit: number; cursor?: unknown; signal?: AbortSignal }> = []
   const scripted = {
     searchSessions: async (request: Parameters<SessionSearchProviderLike['searchSessions']>[0], exec?: { signal?: AbortSignal }) => {
       calls.push({ query: request.query, eventFilters: request.eventFilters, limit: request.limit, cursor: request.cursor, signal: exec?.signal })

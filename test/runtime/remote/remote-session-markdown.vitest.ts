@@ -5,11 +5,10 @@
  * composition-owned fetch — exact bytes, the official refusal vocabulary,
  * auth/permission/transport failures kept distinct from `none`/`unavailable`,
  * and caller-abort propagation.
- * @module @xmoon76/dsh-pi-tui/remote-session-markdown.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteSessionMarkdown } from '../../../src/runtime/remote/session-markdown-remote.ts'
 
 interface Recorded {
@@ -38,7 +37,8 @@ function markdownResponse(body: string, contentType = 'text/markdown; charset=ut
 test('read maps the official route and returns the exact Markdown bytes', async () => {
   const body = '# Title 汉字 🙂\n\n> 问题\n\n```html\n<details>literal</details>\n```\n\nanswer\n'
   const { port, calls } = markdownPort(() => markdownResponse(body))
-  const read = await port.read('session a/b?c')
+  const controller = new AbortController()
+  const read = await port.read('session a/b?c', controller.signal)
   assert.equal(read.kind, 'ready')
   if (read.kind !== 'ready') return
   assert.equal(read.markdown, body, 'the body is never trimmed, recoded, sanitized or prefixed')
@@ -47,19 +47,10 @@ test('read maps the official route and returns the exact Markdown bytes', async 
   assert.equal(calls[0]!.url, '/api/session.markdown?sessionId=session+a%2Fb%3Fc',
     'the official path with a URL-encoded session id')
   assert.equal(calls[0]!.init?.method, 'GET')
-})
-
-test('read forwards the caller AbortSignal through the composition-owned fetch', async () => {
-  const controller = new AbortController()
-  const { port, calls } = markdownPort(() => markdownResponse('# t\n'))
-  const read = await port.read('s1', controller.signal)
-  assert.equal(read.kind, 'ready')
   assert.equal(calls[0]!.init?.signal, controller.signal, 'the caller signal is the fetch signal')
 })
 
-test('read classifies the official refusals: missing session vs missing route vs missing service', {
-  concurrency: false,
-}, async () => {
+test('read classifies the official refusals: missing session vs missing route vs missing service', async () => {
   const notFound = markdownPort(() => new Response('session not found', { status: 404 }))
   assert.deepEqual(await notFound.port.read('ghost'), { kind: 'none' })
 

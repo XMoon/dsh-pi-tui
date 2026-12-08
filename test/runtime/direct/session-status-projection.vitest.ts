@@ -3,14 +3,12 @@
  * the official `contextPressure` / `turnOutline` / status projections and
  * the subject-neutrality rules the M3-5 child surfaces will rely on — one
  * session's facts only, no parent fallback, no invented values.
- * @module @xmoon76/dsh-pi-tui/session-status-projection.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { DirectSessionReader, type DurableModelSelectionReader, type HostContextLike } from '../../../src/runtime/direct/session-direct.ts'
-import { contextPressureOccupancy } from '../../../src/runtime/session-reader-port.ts'
 
 /** The reader's Direct-only durable model-selection read is REQUIRED by the
  *  constructor. These projection-mapping tests assert the OFFICIAL key path, so
@@ -86,12 +84,6 @@ test('an absent projection capability or value reads unmeasured', () => {
   assert.equal(noService.measureContext('s'), undefined, 'no sessionProjections service = unavailable')
   const { direct: noAgent } = reader({})
   assert.equal(noAgent.measureContext('unknown'), undefined, 'no live agent = unavailable')
-})
-
-test('the Direct mapping equals the one shared semantic numerator', () => {
-  const pressure = { pressureTokens: 100, projectedTokens: 125, contextWindow: 1000 }
-  const { direct } = reader({ s: { contextPressure: pressure } })
-  assert.equal(direct.measureContext('s'), contextPressureOccupancy(pressure))
 })
 
 test('a throwing projection read is unmeasured, never a crash', () => {

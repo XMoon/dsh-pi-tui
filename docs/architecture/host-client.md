@@ -2609,8 +2609,8 @@ refuse. The official Markdown is the Host formatter's text contract, not a
 byte-for-byte reproduction of the TUI Transcript cards (Workflow/Context/visual
 card semantics stay display-only).
 
-Proof: `test/runtime/direct/session-markdown-direct.test.ts`,
-`test/runtime/remote/remote-session-markdown.test.ts`,
+Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
+`test/runtime/remote/remote-session-markdown.vitest.ts`,
 `test/app/remote-semantics-smoke.test.ts`, `test/app/export-command.test.ts`,
 `test/extension/runner-remote-command-plane.test.ts`,
 `test/tui/session-workspace-panel.test.ts` and

@@ -2,7 +2,7 @@
  * Headless tests for the `/sessions` picker support: pure row assembly and
  * the searchable picker overlay driven through the virtual terminal.
  * Session derived state (titles, presets) is Host-owned and arrives through
- * the projection port — see session-reader-port.test.ts and
+ * the projection port — see session-reader-port.vitest.ts and
  * session-picker-projections.test.ts for those contracts.
  * @module @xmoon76/dsh-pi-tui/sessions.test
  */

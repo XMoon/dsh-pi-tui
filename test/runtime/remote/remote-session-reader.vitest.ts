@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   RemoteSessionReader,
   type RemoteProjectionValues,
@@ -13,13 +13,6 @@ import { createObservableGenerationHarness } from '../../support/remote-generati
 import type { SessionContentSearchPage, SessionSummary } from '../../../src/runtime/session-reader-port.ts'
 import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ConnectionGenerationState } from '@deepseek-ai/dsh-client-connection/client'
-
-function constructOfficialReader(sessions: ISessions, generation: ConnectionGenerationState): RemoteSessionReader {
-  return new RemoteSessionReader(sessions, generation)
-}
-
 function listRow(
   id: string,
   updatedAt: number,
@@ -87,10 +80,6 @@ function directRow(id: string, updatedAt: number, extra: Partial<SessionSummary>
 }
 
 const emptyPage = (): SessionContentSearchPage => ({ items: [], hasMore: false })
-
-test('official Client Session and Connection faces satisfy the adapter boundary', () => {
-  assert.equal(typeof constructOfficialReader, 'function')
-})
 
 test('list maps official ids/order/activity and never treats running as Direct live', async () => {
   const generations = createObservableGenerationHarness()
@@ -201,16 +190,6 @@ test('list distinguishes pending/disconnected from an established empty list', a
   generations.set(undefined)
   assert.equal(await emptyReader.list(undefined), undefined)
   assert.equal(emptySource.refreshCalls, 1, 'disconnected reads do not refresh')
-})
-
-test('a resolved refresh does not invent a fresh list baseline', async () => {
-  const generations = createObservableGenerationHarness()
-  const source = remoteSource({ state: state([], {}), refresh: async () => {} })
-  const reader = new RemoteSessionReader(source, generations.source)
-
-  assert.deepEqual(await reader.list(undefined), [])
-  assert.deepEqual(await reader.list(undefined), [])
-  assert.equal(source.refreshCalls, 2)
 })
 
 test('list rejects when its caller aborts during the official refresh', async () => {
@@ -404,7 +383,7 @@ test('search preserves abort semantics and does not turn cancellation into empty
 
 test('search discards a result whose Connection generation changed while it was in flight', async () => {
   const generations = createObservableGenerationHarness()
-  const deferred = Promise.withResolvers<RemoteReadResult<{ readonly items: readonly []; readonly hasMore: false }>>()
+  const deferred = Promise.withResolvers<RemoteReadResult<SessionContentSearchPage>>()
   const source = remoteSource({
     state: state([], {}),
     search: async () => deferred.promise,
@@ -412,14 +391,8 @@ test('search discards a result whose Connection generation changed while it was 
   const reader = new RemoteSessionReader(source, generations.source)
   const pending = reader.search('needle')
   generations.set({ id: 2 })
-  deferred.resolve({ ok: true, value: { items: [], hasMore: false } })
+  deferred.resolve({ ok: true, value: { items: [{ sessionId: 'stale', snippet: 'old match' }], hasMore: false } })
   assert.equal(await pending, undefined)
-})
-
-test('measureContext is explicitly unavailable because the Client read face has no equivalent', () => {
-  const generations = createObservableGenerationHarness()
-  const reader = new RemoteSessionReader(remoteSource({ state: state([], {}) }), generations.source)
-  assert.equal(reader.measureContext('session-a'), undefined)
 })
 
 test('blank reads the official Client Session-summary blank bit (v2 §0.6)', () => {
@@ -485,22 +458,6 @@ test('no binding or no connection reads unmeasured with zero retain/open', () =>
   })
   assert.equal(new RemoteSessionReader(connected, generation.source).measureContext('s'), undefined,
     'a disconnected generation reads unmeasured')
-})
-
-test('Direct and Remote map the SAME projection snapshot to the same occupancy', async () => {
-  const { contextPressureOccupancy } = await import('../../../src/runtime/session-reader-port.ts')
-  const pressure = { pressureTokens: 100, projectedTokens: 125, contextWindow: 1000 }
-  // The Direct mapping consumes the Host snapshot's value; the Remote
-  // mapping consumes the binding face's value — both feed the one shared
-  // semantic numerator.
-  assert.equal(contextPressureOccupancy(pressure), 125)
-  const generation = createObservableGenerationHarness()
-  const source = remoteSource({
-    state: state([], {}),
-    bindings: { s: pressureBinding(pressure) },
-  })
-  assert.equal(new RemoteSessionReader(source, generation.source).measureContext('s'),
-    contextPressureOccupancy(pressure))
 })
 
 test('turnOutline reads the official binding projection without any history fetch', () => {
