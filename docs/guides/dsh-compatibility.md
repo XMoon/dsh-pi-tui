@@ -200,7 +200,7 @@ removed with the temporary validation workspace and must never be committed to
 - The optional `ecosystem-compat` job resolves the current published
   `pi2dsh@latest` / DSH intersection and runs the real PTY smoke; it is visible
   but not part of release qualification.
-- `test/tooling/dsh-peer-window.vitest.mjs` and `test/tooling/release-notes.test.mjs`
+- `test/tooling/dsh-peer-window.vitest.mjs` and `test/tooling/release-notes.vitest.mjs`
   prove the manifest/matrix-derived compatibility and release guidance; a stale
   matrix fails the release-notes gate
   instead of publishing a mixed install.

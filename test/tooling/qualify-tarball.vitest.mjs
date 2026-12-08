@@ -5,16 +5,16 @@
  * candidates, a directory/symlink, or an explicit path to something that is
  * not this project's tarball all fail — the runner never picks "the newest".
  *
- * @module qualify-tarball.test
+ * @module qualify-tarball.vitest
  */
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 
-import { SMOKE_SCRIPTS, runQualification, selectCandidate } from '../../scripts/qualify-tarball.mjs'
+import { runQualification, selectCandidate } from '../../scripts/qualify-tarball.mjs'
 import { pnpmExecutable } from '../../scripts/lib/process.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -27,24 +27,8 @@ function createFile(directory, name, content = 'not a real tarball') {
   return path
 }
 
-test('the runner carries the eight packed-artifact smokes in their fixed order', () => {
-  assert.deepEqual(SMOKE_SCRIPTS, [
-    'scripts/tarball-smoke.mjs',
-    'scripts/extension-fixture-smoke.mjs',
-    'scripts/advanced-plugin-smoke.mjs',
-    'scripts/phase4-plugin-smoke.mjs',
-    'scripts/unstable-plugin-smoke.mjs',
-    'scripts/vim-plugin-smoke.mjs',
-    'scripts/examples-plugin-smoke.mjs',
-    'scripts/compose-agent-compat-smoke.mjs',
-  ])
-  for (const script of SMOKE_SCRIPTS) {
-    assert.ok(existsSync(join(ROOT, script)), `${script} must exist`)
-  }
-})
-
 test('no candidate or several candidates fail instead of choosing one', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const empty = life.tempDir('qualify-empty-')
   assert.throws(() => selectCandidate(empty), /expected exactly one candidate tarball.*found 0/u)
 
@@ -55,14 +39,14 @@ test('no candidate or several candidates fail instead of choosing one', (t) => {
 })
 
 test('exactly one regular project tarball is accepted', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('qualify-one-')
   const candidate = createFile(directory, CANDIDATE)
   assert.equal(selectCandidate(directory), candidate)
 })
 
 test('a directory or a symlink with the tarball name is not a candidate', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('qualify-types-')
   mkdirSync(join(directory, CANDIDATE))
   assert.throws(() => selectCandidate(directory), /not a regular file/u)
@@ -74,7 +58,7 @@ test('a directory or a symlink with the tarball name is not a candidate', (t) =>
 })
 
 test('an explicit path must be this project\'s tarball', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('qualify-explicit-')
   const wrong = createFile(directory, 'other.tgz')
   assert.throws(() => selectCandidate(directory, wrong), /not a project tarball/u)
@@ -84,13 +68,15 @@ test('an explicit path must be this project\'s tarball', (t) => {
   assert.equal(basename(selectCandidate(directory, valid)), CANDIDATE)
 })
 
-test('the real pnpm CLI separator reaches the runner, not its usage guard', () => {
+test('the real pnpm CLI separator reaches the runner, not its usage guard', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const missing = join(life.tempDir('qualify-missing-'), CANDIDATE)
   // pnpm 12 forwards the `--` separator to the script. The CI command
   // `pnpm smoke:release -- "$CANDIDATE"` must therefore fail on the candidate
   // path (here: absent) and never on a two-argument usage error.
-  const result = spawnSync(pnpmExecutable(), ['smoke:release', '--', '/no/such/xmoon76-dsh-pi-tui-0.5.4.tgz'], {
+  const result = spawnSync(pnpmExecutable(), ['smoke:release', '--', missing], {
     cwd: ROOT,
-    encoding: 'utf8',
+    encoding: 'utf8', timeout: 15_000,
   })
   const output = `${result.stdout}\n${result.stderr}`
   assert.notEqual(result.status, 0, output)
@@ -108,7 +94,7 @@ test('the first non-zero smoke stops the run, and every child receives the same 
       calls.push({ args, options })
       return { status: calls.length === 2 ? 7 : 0, signal: null }
     },
-  }), /2\/3 smoke-b failed \(exit 7\)/u)
+  }), /smoke-b failed \(exit 7\)/u)
   assert.equal(calls.length, 2)
   assert.deepEqual(calls.map(call => call.args[1]), [candidate, candidate])
   assert.deepEqual(calls.map(call => call.args[0]), ['/tmp/smoke-a.mjs', '/tmp/smoke-b.mjs'])

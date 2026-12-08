@@ -6,7 +6,7 @@
  * relative path, a polluted work root, or an external Store dependency hiding
  * in the packed Client chunk.
  *
- * @module fresh-profile-install-smoke.test
+ * @module fresh-profile-install-smoke.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -14,7 +14,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import {
   assertBundledClientChunk,
@@ -41,7 +41,7 @@ function packFixture(directory) {
   }, null, 2)}\n`)
   const result = spawnSync(pnpmExecutable(), ['pack', '--config.ignore-scripts=true', '--pack-destination', '.'], {
     cwd: directory,
-    encoding: 'utf8',
+    encoding: 'utf8', timeout: 15_000,
   })
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
   return join(directory, `xmoon76-dsh-pi-tui-${SOURCE_VERSION}.tgz`)
@@ -59,17 +59,18 @@ test('the gate accepts only the qualified DSH pins and one positional candidate'
 })
 
 test('resolveFreshCandidate refuses a relative path and records the absolute SHA', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   assert.throws(() => resolveFreshCandidate('candidate.tgz'), /absolute path/u)
   const directory = life.tempDir('fresh-profile-accept-')
   const tarball = packFixture(directory)
   const result = resolveFreshCandidate(tarball)
   assert.equal(result.path, tarball)
+  assert.equal(result.manifest.version, SOURCE_VERSION)
   assert.equal(result.sha256, createHash('sha256').update(readFileSync(tarball)).digest('hex'))
 })
 
 test('the isolated work root refuses the checkout and an ancestor node_modules', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const checkout = life.tempDir('fresh-profile-checkout-')
   mkdirSync(join(checkout, 'node_modules'))
   mkdirSync(join(checkout, 'inside'))
@@ -88,10 +89,11 @@ test('the Daemon proof requires exactly one stable Host identity', () => {
   const first = assertSingleHost({ host: [{ pid: 1 }] }, undefined, 'first', identity)
   assert.deepEqual(first, { pid: 1, start: 'start-time' })
   assert.throws(() => assertSingleHost({ host: [{ pid: 2 }] }, first, 'replaced', identity), /was replaced/u)
+  assert.throws(() => assertSingleHost({ host: [{ pid: 1 }] }, first, 'reused PID', () => 'different-start-time'), /was replaced/u)
 })
 
 test('the bundled Client chunk must contain the Store and no external Store closure', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const profile = life.tempDir('fresh-profile-chunk-')
   const dist = join(profile, 'dist')
   mkdirSync(dist)
