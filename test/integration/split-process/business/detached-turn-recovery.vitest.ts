@@ -752,95 +752,86 @@ test('ignores a stale authenticated question peer result', async () => {
   }
 })
 
-for (const [scenario, decision, outcome] of [
-  ['approval-allow', 'y', 'allowed-once'],
-  ['approval-reject', 'n', 'rejected'],
-] as const) {
-  test(`reoffers a detached ${scenario === 'approval-allow' ? 'allow' : 'reject'} Approval exactly once`, async () => {
-    const scene = await createSplitProcessScene()
-    let host: SplitProcessHostHandle | undefined
-    let client: SplitProcessClient | undefined
-    let fresh: SplitProcessClient | undefined
-    let primary: unknown
-    try {
-      host = await scene.startHost({ scenario })
-      client = await scene.startClient({ label: `${scenario}-c1`, ...clientDirectories(scene, `${scenario}-c1`), terminal: 'business-kill' })
-      const sessionId = await openSession(scene, client, `${scenario} prompt`, scenario)
-      const asked = await scene.waitForSessionEvent(
-        sessionId,
-        0,
-        event => event.type === 'approval/asked',
-        `${scenario} approval/asked`,
-      )
-      const requestId = String(asked.data?.id)
-      const request = await fixtureHelpers.waitForC1WorkEvent(
-        host.workloadRoot!,
-        event => event.kind === 'approval-request',
-        `${scenario} Host Approval request`,
-      )
-      expect(request.toolName).toBe('bash')
-      await waitFrame(client, '[y] Allow once', `${scenario}-c1 Approval sheet`)
-      const before = await hostIdentity(scene, host)
-      await killBusinessClient(scene, client, `${scenario}-c1`)
-      await expectHostIdentityKept(scene, host, before, `${scenario} after business kill`)
-      expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
-        event => event.kind === 'approval-settled',
-      )).toBe(false)
+test('reoffers a detached allow Approval exactly once', async () => {
+  const scenario = 'approval-allow'
+  const scene = await createSplitProcessScene()
+  let host: SplitProcessHostHandle | undefined
+  let client: SplitProcessClient | undefined
+  let fresh: SplitProcessClient | undefined
+  let primary: unknown
+  try {
+    host = await scene.startHost({ scenario })
+    client = await scene.startClient({ label: `${scenario}-c1`, ...clientDirectories(scene, `${scenario}-c1`), terminal: 'business-kill' })
+    const sessionId = await openSession(scene, client, `${scenario} prompt`, scenario)
+    const asked = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'approval/asked',
+      `${scenario} approval/asked`,
+    )
+    const requestId = String(asked.data?.id)
+    const request = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-request',
+      `${scenario} Host Approval request`,
+    )
+    expect(request.toolName).toBe('bash')
+    await waitFrame(client, '[y] Allow once', `${scenario}-c1 Approval sheet`)
+    const before = await hostIdentity(scene, host)
+    await killBusinessClient(scene, client, `${scenario}-c1`)
+    await expectHostIdentityKept(scene, host, before, `${scenario} after business kill`)
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
+      event => event.kind === 'approval-settled',
+    )).toBe(false)
 
-      fresh = await scene.startClient({
-        label: `${scenario}-c2`,
-        ...clientDirectories(scene, `${scenario}-c2`),
-        sessionId,
-      })
-      await waitFrame(fresh, scenario === 'approval-allow' ? 'Allow once' : 'Reject', `${scenario}-c2 Approval sheet`)
-      await fresh.type(decision)
-      const decided = await scene.waitForSessionEvent(
-        sessionId,
-        0,
-        event => event.type === 'approval/decided' && String(event.data?.id) === requestId,
-        `${scenario} approval/decided`,
-      )
-      expect(decided.data?.outcome).toBe(outcome)
-      expect((scene.sessionEvents(sessionId) ?? []).filter(
-        event => event.type === 'approval/decided' && String(event.data?.id) === requestId,
-      )).toHaveLength(1)
-      const settled = await fixtureHelpers.waitForC1WorkEvent(
-        host.workloadRoot!,
-        event => event.kind === 'approval-settled' && event.outcome === outcome,
-        `${scenario} Approval settlement`,
-      )
-      expect(settled.outcome).toBe(outcome)
-      const marker = join(host.workloadRoot!, `${scenario}.marker`)
-      const toolResult = await scene.waitForSessionEvent(
-        sessionId,
-        0,
-        event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(request.callId),
-        `${scenario} tool result`,
-      )
-      if (scenario === 'approval-allow') {
-        expect(toolResult.data?.message?.isError).not.toBe(true)
-        expect(existsSync(marker)).toBe(true)
-        expectMarker(marker, 'c1-approval-allow')
-      } else {
-        expect(toolResult.data?.message?.isError).toBe(true)
-        expect(existsSync(marker)).toBe(false)
-      }
-      await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', `${scenario} turn/end`)
-      await exitClientNormally(fresh, `${scenario}-c2`)
-      await scene.stopHost(host)
-    } catch (error) {
-      primary = error
-      throw error
-    } finally {
-      try {
-        await scene.dispose()
-      } catch (cleanupError) {
-        if (primary !== undefined) throw new AggregateError([primary, cleanupError], `${scenario} failed and Scene cleanup also failed`)
-        throw cleanupError
-      }
+    fresh = await scene.startClient({
+      label: `${scenario}-c2`,
+      ...clientDirectories(scene, `${scenario}-c2`),
+      sessionId,
+    })
+    await waitFrame(fresh, 'Allow once', `${scenario}-c2 Approval sheet`)
+    await fresh.type('y')
+    const decided = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'approval/decided' && String(event.data?.id) === requestId,
+      `${scenario} approval/decided`,
+    )
+    expect(decided.data?.outcome).toBe('allowed-once')
+    expect((scene.sessionEvents(sessionId) ?? []).filter(
+      event => event.type === 'approval/decided' && String(event.data?.id) === requestId,
+    )).toHaveLength(1)
+    const settled = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-settled' && event.outcome === 'allowed-once',
+      `${scenario} Approval settlement`,
+    )
+    expect(settled.outcome).toBe('allowed-once')
+    const marker = join(host.workloadRoot!, `${scenario}.marker`)
+    const toolResult = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(request.callId),
+      `${scenario} tool result`,
+    )
+    expect(toolResult.data?.message?.isError).not.toBe(true)
+    expect(existsSync(marker)).toBe(true)
+    expectMarker(marker, 'c1-approval-allow')
+    await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', `${scenario} turn/end`)
+    await exitClientNormally(fresh, `${scenario}-c2`)
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], `${scenario} failed and Scene cleanup also failed`)
+      throw cleanupError
     }
-  })
-}
+  }
+})
 
 test('ignores a stale authenticated approval peer result', async () => {
   const scene = await createSplitProcessScene()
@@ -860,10 +851,19 @@ test('ignores a stale authenticated approval peer result', async () => {
       'stale-approval approval/asked',
     )
     const requestId = String(asked.data?.id)
+    const request = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-request' && event.sessionId === sessionId,
+      'stale-approval Host Approval request',
+    )
+    expect(request.toolName).toBe('bash')
     await waitFrame(client, '[y] Allow once', 'stale-approval-c1 Approval sheet')
     const before = await hostIdentity(scene, host)
     await killBusinessClient(scene, client, 'stale-approval-c1')
     await expectHostIdentityKept(scene, host, before, 'stale-approval after business kill')
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(
+      event => event.kind === 'approval-settled' && event.callId === request.callId,
+    )).toBe(false)
     peer = await startOldPeer(scene, 'approval', 'stale-approval')
 
     fresh = await scene.startClient({ label: 'stale-approval-c2', ...clientDirectories(scene, 'stale-approval-c2'), sessionId })
@@ -876,6 +876,20 @@ test('ignores a stale authenticated approval peer result', async () => {
       'stale-approval approval/decided',
     )
     expect(decided.data?.outcome).toBe('rejected')
+    const settled = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-settled' && event.callId === request.callId,
+      'stale-approval Host settlement',
+    )
+    expect(settled.outcome).toBe('rejected')
+    const result = await scene.waitForSessionEvent(
+      sessionId,
+      0,
+      event => event.type === 'tool/result' && String(event.data?.message?.toolCallId) === String(request.callId),
+      'stale-approval rejected command result',
+    )
+    expect(result.data?.message?.isError).toBe(true)
+    expect(existsSync(join(host.workloadRoot!, 'approval-allow.marker'))).toBe(false)
     await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', 'stale-approval rejected turn/end')
     const staleCut = scene.sessionEvents(sessionId)?.length ?? 0
     const stale = await scene.sendStalePeerResult(peer, 'approval')
