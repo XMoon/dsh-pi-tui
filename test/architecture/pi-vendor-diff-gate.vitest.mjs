@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -23,18 +23,19 @@ const GATE = join(ROOT, 'scripts', 'pi-vendor-diff-gate.mjs')
  * fallback hooks are explicitly REMOVED from the inherited env: a stray
  * PI_UPSTREAM_TARBALL/CURL would silently switch the branch under test. */
 function makeEnv(t, extra) {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('pi-vendor-diff-test-')
   const home = join(root, 'home')
   mkdirSync(home, { recursive: true })
   const env = { ...process.env, PI_UPSTREAM_REPO: join(root, 'no-such-repo'), HOME: home }
+  delete env.PI_VENDOR_MANIFEST
   delete env.PI_UPSTREAM_TARBALL
   delete env.PI_UPSTREAM_CURL
   return { root, env: { ...env, ...extra } }
 }
 
 function runGate(env) {
-  return spawnSync(process.execPath, [GATE], { cwd: ROOT, env, encoding: 'utf8' })
+  return spawnSync(process.execPath, [GATE], { cwd: ROOT, env, encoding: 'utf8', timeout: 20_000 })
 }
 
 /** Build a fake upstream tarball (root name irrelevant — the gate peels
@@ -56,7 +57,7 @@ function makeFakeUpstreamTarball(root) {
   return tarball
 }
 
-/** The fake upstream covers all but one of the real fork's files, so the
+/** The fake upstream matches only one of the real fork's files, so the
  * gate must FAIL with unaccounted divergences (exit 1) — NOT with an
  * extraction error (exit 2) — and must report utils.ts as UNCHANGED. */
 function assertGateRanComparison(result) {
@@ -97,23 +98,32 @@ test('the curl fallback passes gzip BINARY through to tar (PI_UPSTREAM_CURL)', (
   assertGateRanComparison(runGate({ ...env, PI_UPSTREAM_CURL: fakeCurl }))
 })
 
-test('strict mode rejects a stale active entry but ignores historical records', (t) => {
+test('strict mode rejects stale active source entries but ignores historical and packaging-only records', (t) => {
   const { root, env } = makeEnv(t, {})
   const tarball = makeMatchingUpstreamTarball(root)
-  const result = runGate({ ...env, PI_UPSTREAM_TARBALL: tarball, PI_UPSTREAM_REPO: join(root, 'no-such-repo') })
-  assert.equal(result.status, 0, 'default mode reports stale entries as warnings')
-  assert.ok(result.stdout.includes('STALE ledger: X004A'), 'active X004A must be reported stale')
-  assert.ok(!result.stdout.includes('STALE ledger: X003'), 'removed X003 must not be treated as an active source entry')
-  assert.ok(!result.stdout.includes('STALE ledger: X015'), 'absorbed X015 must not be treated as an active source entry')
-  assert.ok(!result.stdout.includes('STALE ledger: X001'), 'moved-to-host X001 must not be treated as an active source entry')
+  const manifestPath = join(root, 'manifest.json')
+  writeFileSync(manifestPath, JSON.stringify({
+    schemaVersion: 2,
+    divergences: {
+      X100: { status: 'ACTIVE', files: ['src/utils.ts'] },
+      X101: { status: 'REMOVED_UNUSED', files: ['src/utils.ts'] },
+      X102: { status: 'ABSORBED_UPSTREAM', files: ['src/utils.ts'] },
+      X103: { status: 'MOVED_TO_HOST', files: ['src/utils.ts'] },
+      X104: { status: 'ACTIVE', files: ['tsdown.config.ts'] },
+    },
+  }))
+  const fixtureEnv = { ...env, PI_UPSTREAM_TARBALL: tarball, PI_VENDOR_MANIFEST: manifestPath }
+  const result = runGate(fixtureEnv)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /STALE ledger: X100\b/u)
+  assert.doesNotMatch(result.stdout, /STALE ledger: X10[1-4]\b/u)
 
   const strict = spawnSync(process.execPath, [GATE, '--strict'], {
-    cwd: ROOT,
-    env: { ...env, PI_UPSTREAM_TARBALL: tarball, PI_UPSTREAM_REPO: join(root, 'no-such-repo') },
-    encoding: 'utf8',
+    cwd: ROOT, env: fixtureEnv, encoding: 'utf8', timeout: 20_000,
   })
-  assert.equal(strict.status, 1, 'strict mode must fail stale active entries')
-  assert.ok(strict.stdout.includes('WARN (strict: failing)'), 'strict output must identify promoted warnings')
+  assert.equal(strict.status, 1, strict.stderr)
+  assert.match(strict.stdout, /STALE ledger: X100\b/u)
+  assert.doesNotMatch(strict.stdout, /STALE ledger: X10[1-4]\b/u)
 })
 
 test('schema-v2 source coverage fails closed on missing status or files', (t) => {
