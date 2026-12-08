@@ -3,7 +3,7 @@
  * the searchable picker overlay driven through the virtual terminal.
  * Session derived state (titles, presets) is Host-owned and arrives through
  * the projection port — see session-reader-port.vitest.ts and
- * session-picker-projections.test.ts for those contracts.
+ * session-browser-read-owner.vitest.ts for those contracts.
  * @module @xmoon76/dsh-pi-tui/sessions.test
  */
 

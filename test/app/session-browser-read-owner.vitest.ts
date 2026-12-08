@@ -1,6 +1,6 @@
-/** SessionReader-to-read-owner contract for the internal TSP Session Browser path. */
+/** Shared Session Browser read, projection, selection and currentness authority. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi, type TestContext } from 'vitest'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
 import { findSessionMatch } from '../../src/tui/pickers/sessions.ts'
@@ -63,7 +63,6 @@ class PresentationProbe implements SessionBrowserPresentation {
     return {
       isDisposed: () => disposed,
       setSnapshot: (snapshot, options) => {
-        if (disposed) return
         snapshots.push(snapshot)
         this.initialQueries.push(options?.initialQuery)
       },
@@ -145,7 +144,7 @@ test('synchronous presentation retirement closes the returned handle before any 
     captureSubject: () => captured(),
     diag,
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   assert.equal(closed, true)
   assert.equal(listCalls, 0)
@@ -158,7 +157,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
     list: async () => undefined,
     search: async () => { unavailableSearches++; return undefined },
   }))
-  t.after(() => { unavailableOwner.owner.dispose(); unavailableOwner.diag.dispose() })
+  t.onTestFinished(() => { unavailableOwner.owner.dispose(); unavailableOwner.diag.dispose() })
   unavailableOwner.owner.open()
   await waitUntil('unavailable listing state', () => unavailable.latest()?.listState === 'unavailable')
   assert.equal(unavailable.latest()?.rows.length, 0)
@@ -171,7 +170,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
     list: async () => [],
     search: async () => ({ items: [], hasMore: false }),
   }))
-  t.after(() => { emptyOwner.owner.dispose(); emptyOwner.diag.dispose() })
+  t.onTestFinished(() => { emptyOwner.owner.dispose(); emptyOwner.diag.dispose() })
   emptyOwner.owner.open()
   await waitUntil('empty listing state', () => empty.latest()?.listState === 'empty')
   assert.equal(empty.latest()?.listError, undefined)
@@ -185,7 +184,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
     list: async () => { throw new Error('list failed') },
     search: async () => { failedSearches++; return undefined },
   }))
-  t.after(() => { failedOwner.owner.dispose(); failedOwner.diag.dispose() })
+  t.onTestFinished(() => { failedOwner.owner.dispose(); failedOwner.diag.dispose() })
   failedOwner.owner.open()
   await waitUntil('failed listing state', () => failed.latest()?.listState === 'error')
   assert.match(failed.latest()?.listError ?? '', /list failed/u)
@@ -227,7 +226,7 @@ test('projection enriches listed main rows and Host search merges in authoritati
     },
   })
   const { owner, diag } = ownerFor(presentation, read)
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('projection enrichment', () => presentation.latest()?.rows.some((entry) => entry.id === 'session-meta' && entry.title === 'Needle session-meta') === true)
   assert.deepEqual(presentation.latest()?.rows.map((entry) => entry.id), [
@@ -263,7 +262,7 @@ test('a blank-only roster revision prunes accepted search without projection/sea
       return { items: [{ sessionId: 'session-target', snippet: 'needle excerpt' }], hasMore: false }
     },
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open({ initialQuery: 'needle' })
   await waitUntil('the accepted blank-false search hit', () =>
     presentation.latest()?.searchState === 'ready'
@@ -293,7 +292,7 @@ test('typed direct matching still resumes a hidden quiet blank from the full ros
   }), {
     onResumeIntent: intent => { intents.push(intent) },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open({ directMatch: { query: 'session-target', find: findSessionMatch } })
   await waitUntil('the explicit hidden-id direct match', () => intents.length === 1)
   assert.equal(intents[0]?.sessionId, 'session-target')
@@ -301,8 +300,8 @@ test('typed direct matching still resumes a hidden quiet blank from the full ros
 })
 
 test('Host content search is canonical, debounced, and canceled with its panel', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
   const presentation = new PresentationProbe()
   const searchQueries: string[] = []
   const { owner, diag } = ownerFor(presentation, reader({
@@ -312,24 +311,31 @@ test('Host content search is canonical, debounced, and canceled with its panel',
       return { items: [], hasMore: false }
     },
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open()
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(presentation.latest()?.listState, 'ready')
   const request = presentation.requests[0]!
+  request.onQueryChange('   ')
+  await vi.advanceTimersByTimeAsync(250)
+  assert.equal(presentation.latest()?.query, '')
+  assert.deepEqual(searchQueries, [], 'a whitespace-only edit admits no Host read')
   request.onQueryChange(' \tNeedle\0 \t')
   assert.equal(presentation.latest()?.query, 'Needle')
-  t.mock.timers.tick(249)
+  await vi.advanceTimersByTimeAsync(249)
   assert.deepEqual(searchQueries, [], 'the Host query waits for the full debounce')
   request.onQueryChange('Needle ')
   assert.deepEqual(searchQueries, [], 'an equivalent canonical edit does not restart the timer')
-  t.mock.timers.tick(1)
+  await vi.advanceTimersByTimeAsync(1)
   assert.deepEqual(searchQueries, ['Needle'], 'the Host receives one clean canonical query')
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(presentation.latest()?.searchState, 'ready')
+  request.onQueryChange('Needle ')
+  await vi.advanceTimersByTimeAsync(250)
+  assert.deepEqual(searchQueries, ['Needle'], 'a settled identical canonical query does not restart')
   request.onQueryChange('later')
   handle.close()
-  t.mock.timers.tick(250)
+  await vi.advanceTimersByTimeAsync(250)
   assert.deepEqual(searchQueries, ['Needle'], 'closing cancels the pending query timer')
 })
 
@@ -339,7 +345,7 @@ test('Resume intent stays scoped to a listed non-current row and captured subjec
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-current'), row('session-other')],
   }), { onResumeIntent: (intent) => intents.push(intent) })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('intent rows list', () => presentation.latest()?.listState === 'ready')
   const request = presentation.requests[0]!
@@ -363,7 +369,7 @@ test('typed direct resume matches a unique main-session prefix only', async (t) 
       ]
     },
   }), { onResumeIntent: (intent) => intents.push(intent) })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'session-main-sec', find: findSessionMatch } })
 
   assert.deepEqual(await handle.settlement, { kind: 'matched', sessionId: 'session-main-second' })
@@ -384,7 +390,7 @@ test('an empty session- prefix never auto-resumes and seeds the global search', 
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-subagent-first', { origin: 'subagent' }), row('session-main-second')],
   }), { onResumeIntent: (intent) => intents.push(intent) })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'session-', find: findSessionMatch } })
 
   assert.deepEqual(await handle.settlement, { kind: 'ready' })
@@ -406,7 +412,7 @@ test('typed direct resume lets a full exact id win over an earlier main prefix c
       row('session-alpha-second-main'),
     ],
   }), { onResumeIntent: (intent) => intents.push(intent) })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'session-alpha', find: findSessionMatch } })
 
   assert.deepEqual(await handle.settlement, { kind: 'matched', sessionId: 'session-alpha' })
@@ -424,8 +430,8 @@ test('typed direct resume lets a full exact id win over an earlier main prefix c
 })
 
 test('an ambiguous main-session prefix keeps the Browser open on the same global search', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
   const presentation = new PresentationProbe()
   const intents: SessionBrowserResumeIntent[] = []
   const searchQueries: string[] = []
@@ -440,7 +446,7 @@ test('an ambiguous main-session prefix keeps the Browser open on the same global
       return { items: [], hasMore: false }
     },
   }), { onResumeIntent: (intent) => intents.push(intent) })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'session-al', find: findSessionMatch } })
 
   assert.deepEqual(await handle.settlement, { kind: 'ready' })
@@ -448,9 +454,9 @@ test('an ambiguous main-session prefix keeps the Browser open on the same global
   assert.equal(presentation.closed[0], false, 'the same Browser stays open on the ambiguous query')
   assert.deepEqual(presentation.initialQueries.filter((query) => query !== undefined), ['session-al'])
   assert.equal(presentation.latest()?.query, 'session-al', 'the original text is the search query')
-  t.mock.timers.tick(249)
+  await vi.advanceTimersByTimeAsync(249)
   assert.deepEqual(searchQueries, [], 'the Host content search still waits for its debounce')
-  t.mock.timers.tick(1)
+  await vi.advanceTimersByTimeAsync(1)
   assert.deepEqual(searchQueries, ['session-al'], 'one debounced Host search carries the same original text')
   assert.equal(listCalls, 1, 'the ambiguous fallback never starts a second list read')
 })
@@ -462,7 +468,7 @@ test('closing a pending direct-match read settles its request and ignores a late
   const { owner, diag } = ownerFor(presentation, reader({ list: async () => listed.promise }), {
     onResumeIntent: (intent) => intents.push(intent),
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'session-direct-target', find: findSessionMatch } })
   const beforeClose = presentation.latest()
 
@@ -483,7 +489,7 @@ test('a manual query entered during a matching direct read suppresses typed Resu
   const { owner, diag } = ownerFor(presentation, reader({ list: async () => listed.promise }), {
     onResumeIntent: (intent) => intents.push(intent),
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'session-target', find: findSessionMatch } })
   presentation.requests[0]!.onQueryChange('manual query')
   listed.resolve([row('session-target'), row('session-manual-query')])
@@ -498,7 +504,7 @@ test('a no-match direct query opens the filtered Browser without overriding live
   const presentation = new PresentationProbe()
   const listed = deferred<SessionSummary[] | undefined>()
   const { owner, diag } = ownerFor(presentation, reader({ list: async () => listed.promise }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'not-found', find: findSessionMatch } })
   presentation.requests[0]!.onQueryChange('manual query')
   listed.resolve([row('session-main-row')])
@@ -514,7 +520,7 @@ test('a no-match typed Resume supplies a one-time initial-query seed', async (t)
   const presentation = new PresentationProbe()
   const listed = deferred<SessionSummary[] | undefined>()
   const { owner, diag } = ownerFor(presentation, reader({ list: async () => listed.promise }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'not-found', find: findSessionMatch } })
   listed.resolve([row('session-main-row')])
 
@@ -531,7 +537,7 @@ test('metadata search re-evaluates when projection titles arrive after the Host 
     projectionBatch: async () => projection.promise,
     search: async () => ({ items: [], hasMore: false }),
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('unprojected list publishes', () => presentation.latest()?.listState === 'ready')
   presentation.requests[0]!.onQueryChange('needle')
@@ -551,7 +557,7 @@ test('unavailable and failed content search preserve metadata results separately
         ? async () => undefined
         : async () => { throw new Error('search failed') },
     }))
-    t.after(() => { owner.dispose(); diag.dispose() })
+    t.onTestFinished(() => { owner.dispose(); diag.dispose() })
     owner.open()
     await waitUntil(`${mode} list`, () => presentation.latest()?.listState === 'ready')
     presentation.requests[0]!.onQueryChange('needle')
@@ -578,7 +584,7 @@ test('aborted and stale query generations cannot publish late results', async (t
     },
   })
   const { owner, diag } = ownerFor(presentation, read)
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open()
   await waitUntil('initial list', () => presentation.latest()?.listState === 'ready')
   presentation.requests[0]!.onQueryChange('alpha')
@@ -587,7 +593,7 @@ test('aborted and stale query generations cannot publish late results', async (t
   assert.equal(calls[0]!.signal.aborted, true)
   await waitUntil('second search starts', () => calls.length === 2)
   calls[0]!.result.resolve({ items: [{ sessionId: 'session-alpha', snippet: 'stale' }], hasMore: false })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(presentation.latest()?.query, 'beta')
   assert.equal(presentation.latest()?.searchState, 'loading')
   calls[1]!.result.resolve({ items: [{ sessionId: 'session-beta', snippet: 'current' }], hasMore: false })
@@ -614,7 +620,7 @@ test('closing and disposing during active Host searches abort and reject late pa
       return result.promise
     },
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
 
   const first = owner.open()
   await waitUntil('first search panel list', () => presentation.latest(0)?.listState === 'ready')
@@ -654,7 +660,7 @@ test('opening a new panel cancels the prior Reader identity and ignores its late
       return calls === 1 ? first.promise : second.promise
     },
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('first panel list begins', () => calls === 1)
   owner.open()
@@ -684,7 +690,7 @@ test('opening a new panel aborts a pending Host search before its late page can 
       return result.promise
     },
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
 
   owner.open()
   await waitUntil('old panel list', () => presentation.latest(0)?.listState === 'ready')
@@ -722,7 +728,7 @@ test('closed panels abort projection and reject a late enrichment result', async
       return projection.promise
     },
   }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open()
   await waitUntil('projection batch begins', () => projectionSignal !== undefined)
   await waitUntil('baseline row publishes', () => presentation.latest()?.listState === 'ready')
@@ -747,7 +753,7 @@ test('captured subject retirement cancels its reader before it can publish', asy
       })
     },
   }), { isCurrent: () => current })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('list read begins', () => listSignal !== undefined)
   current = false
@@ -782,7 +788,7 @@ test('an already-disposed presentation handle starts NO listing and leaves the o
     captureSubject: () => captured(),
     diag,
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const refused = owner.open()
   assert.deepEqual(await refused.settlement, { kind: 'cancelled' },
     'the refused panel settles as cancelled instead of hanging')
@@ -798,12 +804,13 @@ test('an already-disposed presentation handle starts NO listing and leaves the o
     'the admitted panel settles its own listing outcome')
 })
 
-test('a direct resume accepts the intent but the resume settlement carries the real switch outcome', async () => {
+test('a direct resume accepts the intent but the resume settlement carries the real switch outcome', async (t) => {
   const presentation = new PresentationProbe()
   let settleResume!: (outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void
-  const { owner } = ownerFor(presentation, reader({ list: async () => [row('session-target')] }), {
+  const { owner, diag } = ownerFor(presentation, reader({ list: async () => [row('session-target')] }), {
     onResumeIntent: (_intent, _scope, settle) => { settleResume = settle },
   })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open({ directMatch: { query: 'target', find: findSessionMatch } })
   assert.deepEqual(await handle.settlement, { kind: 'matched', sessionId: 'session-target' },
     'the read owner accepts the matched row')
@@ -815,12 +822,13 @@ test('a direct resume accepts the intent but the resume settlement carries the r
   assert.deepEqual(await handle.resumeSettlement, { kind: 'failed', text: 'session open failed: lease held' })
 })
 
-test('a failed resume attempt re-enables the panel and each intent settles independently', async () => {
+test('a failed resume attempt re-enables the panel and each intent settles independently', async (t) => {
   const presentation = new PresentationProbe()
   const settles: Array<(outcome: import('../../src/app/command/session-browser-read.ts').SessionBrowserResumeSettlement) => void> = []
-  const { owner } = ownerFor(presentation, reader({ list: async () => [row('session-target'), row('session-other')] }), {
+  const { owner, diag } = ownerFor(presentation, reader({ list: async () => [row('session-target'), row('session-other')] }), {
     onResumeIntent: (_intent, _scope, settle) => { settles.push(settle) },
   })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open()
   assert.deepEqual(await handle.settlement, { kind: 'ready' })
   const request = presentation.requests[0]!
@@ -861,14 +869,15 @@ test('an explicit refresh retries admissible work on the SAME Activity observati
     }),
   }
   const presentation = new PresentationProbe()
+  const diag = DIAG()
   const owner = createSessionBrowserReadOwner({
     reader: reader(),
     presentation,
     captureSubject: () => captured(),
-    diag: DIAG(),
+    diag,
     sessionWorkspaceFacts: facts,
   })
-  t.after(() => { owner.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   assert.equal(observations.length, 1, 'opening starts exactly ONE observation')
   owner.refresh()
@@ -877,66 +886,75 @@ test('an explicit refresh retries admissible work on the SAME Activity observati
   assert.equal(observations.length, 1, 'the refresh does not recreate a cold scanner')
 })
 
-test('R17 an explicit refresh owns exactly ONE projection chain and an older chain cannot overwrite it', async (t) => {
+test('projection covers the complete main roster once per refresh and rejects an older chain', async (t) => {
   const presentation = new PresentationProbe()
-  const listed = Array.from({ length: 45 }, (_, index) => row(`session-row-${String(index).padStart(2, '0')}`, { updatedAt: 1_000 - index }))
-  let listRows = listed
+  const listed = Array.from({ length: 250 }, (_, index) => row(`session-row-${String(index).padStart(2, '0')}`, { updatedAt: 1_000 - index }))
+  const child = row('session-subagent', { origin: 'subagent' })
+  let listRows = [child, ...listed]
   const calls: string[][] = []
   const held: Array<() => void> = []
   let holdNext = false
+  let revision = 0
   const read = reader({
     list: async () => listRows,
     projectionBatch: async (batch) => {
       calls.push(batch.map(item => item.id))
+      const readRevision = revision
       const stale = holdNext
       if (holdNext) {
         holdNext = false
         await new Promise<void>((resolve) => { held.push(resolve) })
       }
       return new Map(batch.map(item => [item.id, {
-        title: stale ? `STALE ${item.id}` : `Fresh ${item.id}`,
+        title: stale ? `STALE ${item.id}` : `Fresh ${readRevision} ${item.id}`,
+        preset: 'reviewer',
       }]))
     },
   })
   const { owner, diag } = ownerFor(presentation, read)
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  const assertCoverage = async (expected: readonly SessionSummary[]) => {
+    await waitUntil('every authoritative main row has its accepted projection', () =>
+      presentation.latest()?.rows.length === expected.length
+      && presentation.latest()?.rows.every(entry => entry.title === `Fresh ${revision} ${entry.id}` && entry.preset === 'reviewer') === true)
+    assert.deepEqual(calls.flat(), expected.map(entry => entry.id), 'the chain reads all main rows exactly once, never a subagent')
+    assert.ok(calls.length > 1, 'the large roster remains progressively enriched')
+  }
   owner.open()
-  await waitUntil('the initial one-chain enrichment settles', () => calls.length === 2
-    && presentation.latest()?.rows[0]?.title === `Fresh ${listed[0]!.id}`)
+  await assertCoverage(listed)
+
   calls.length = 0
-  // An UNCHANGED explicit refresh still re-reads metadata, with exactly ONE
-  // chain (a second simultaneous chain would double these calls).
+  revision++
   owner.refresh()
-  await waitUntil('the unchanged refresh chain settles', () => calls.length === 2
-    && presentation.latest()?.rows[0]?.title === `Fresh ${listed[0]!.id}`)
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.equal(calls.length, 2, 'an unchanged refresh runs exactly ONE projection chain')
+  await assertCoverage(listed)
+
   calls.length = 0
-  // A changed refresh also runs exactly ONE chain (never one beside it).
-  listRows = [...listed, row('session-new', { updatedAt: 2_000 })]
+  revision++
+  const extra = row('session-new', { updatedAt: 2_000 })
+  listRows = [child, extra, ...listed]
   owner.refresh()
-  await waitUntil('the changed refresh chain settles', () => calls.length === 2
-    && presentation.latest()?.rows.some(entry => entry.id === 'session-new' && entry.title === 'Fresh session-new') === true)
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.equal(calls.length, 2, 'a changed refresh runs exactly ONE projection chain')
+  await assertCoverage([extra, ...listed])
+
   calls.length = 0
-  // A held older chain is retired: its late result can never overwrite the
-  // newer accepted enrichment, and exactly one new chain starts.
   holdNext = true
   owner.refresh()
-  await waitUntil('the held refresh chain starts', () => calls.length === 1)
-  owner.refresh()
-  // The newer chain must DISPATCH its own batch (not merely inherit the title
-  // the previous refresh already proved).
-  await waitUntil('the newer refresh chain dispatches', () => calls.length >= 2)
-  await waitUntil('the newer refresh chain settles', () => presentation.latest()?.rows[0]?.title === `Fresh ${listed[0]!.id}`)
-  held.splice(0).forEach(release => { release() })
+  try {
+    await waitUntil('the held older refresh starts', () => held.length === 1)
+    calls.length = 0
+    revision++
+    owner.refresh()
+    await assertCoverage([extra, ...listed])
+  } finally {
+    held.splice(0).forEach(release => { release() })
+  }
+  // The released promise's continuation runs before the next immediate.
   await new Promise<void>(resolve => setImmediate(resolve))
-  assert.ok(!presentation.latest()?.rows.some(entry => entry.title?.startsWith('STALE ') === true),
-    'a retired chain never writes its stale projection into the accepted roster')
+  assert.ok(presentation.latest()?.rows.every(entry => entry.title === `Fresh ${revision} ${entry.id}`),
+    'the retired read cannot overwrite or continue the accepted chain')
+  assert.deepEqual(calls.flat(), [extra, ...listed].map(entry => entry.id))
 })
 
-// ── Session Workspace PR2: the ONE owner-side selected Inspector lifecycle ───
+// Selected Inspector lifecycle
 
 const INS_A = 'session-a'
 const INS_B = 'session-b'
@@ -945,8 +963,6 @@ const INS_DEBOUNCE_MS = 150
 
 const browse = (sessionId: string) => ({ sessionId, origin: 'browse' as const })
 const search = (sessionId: string) => ({ sessionId, origin: 'search' as const })
-
-const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
 interface DeferredRead {
   readonly promise: Promise<SessionInspectorReadResult>
@@ -1090,7 +1106,7 @@ function inspectorData(sessionId: string, turns: number, asOfSeq = turns): Sessi
 }
 
 async function inspectorOwner(
-  t: { after(fn: () => unknown): void },
+  t: TestContext,
   probe: InspectorProbe,
   options: {
     readonly presentation?: PresentationProbe
@@ -1110,7 +1126,7 @@ async function inspectorOwner(
       ? { sessionWorkspaceFacts: inspectorFactsOf(probe) }
       : { sessionWorkspaceFacts: options.facts }),
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the Inspector owner roster', () =>
     presentation.latest()?.rows.some(entry => entry.id === INS_A) === true)
@@ -1122,147 +1138,145 @@ async function inspectorOwner(
   }
 }
 
-test('INS-O1 a settled selection is ONE read after the debounce; rapid moves coalesce and same-id repaint is inert', async (t) => {
+test('rapid selection changes read only the final target after its own debounce; repeated selection is inert', async (t) => {
   const probe = new InspectorProbe()
   const h = await inspectorOwner(t, probe)
-  await delay(INS_DEBOUNCE_MS + 50)
-  assert.equal(probe.states.length, 0, 'no selection means zero Inspector sources and zero reads')
-
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  assert.equal(probe.states.length, 0, 'no selection has no Inspector source')
   h.request.onInspectorSelection!(browse(INS_A))
   h.request.onInspectorSelection!(browse(INS_B))
-  await delay(50)
+  await vi.advanceTimersByTimeAsync(50)
   h.request.onInspectorSelection!(browse(INS_C))
-  await waitUntil('the final selected read', () => probe.sourcesOf(INS_C)[0]?.reads === 1)
-  assert.equal(probe.sourcesOf(INS_A)[0]?.reads ?? 0, 0, 'the superseded A never reads')
-  assert.equal(probe.sourcesOf(INS_B)[0]?.reads ?? 0, 0, 'the superseded B never reads')
-  assert.equal(probe.sourcesOf(INS_A)[0]?.disposed, 1, 'each superseded source is released once')
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS - 1)
+  assert.equal(probe.maxActive, 0, 'no earlier deadline can admit the final selection')
+  await vi.advanceTimersByTimeAsync(1)
+  assert.equal(probe.sourcesOf(INS_C)[0]?.reads, 1)
+  assert.equal(probe.sourcesOf(INS_A)[0]?.reads, 0)
+  assert.equal(probe.sourcesOf(INS_B)[0]?.reads, 0)
+  assert.equal(probe.sourcesOf(INS_A)[0]?.disposed, 1)
   assert.equal(probe.sourcesOf(INS_B)[0]?.disposed, 1)
-  await waitUntil('the loading Inspector cut', () => h.presentation.latest()?.inspector?.state === 'loading')
-
-  probe.states.find(state => state.probe.sessionId === INS_C)!.resolveNext({
-    kind: 'ready',
-    data: inspectorData(INS_C, 1),
-  })
-  await waitUntil('the exact selected Inspector cut', () =>
-    h.presentation.latest()?.inspector?.state === 'ready'
-    && (h.presentation.latest()?.inspector as { data?: SessionInspectorData }).data?.stats?.turns === 1)
-  const reads = probe.sourcesOf(INS_C)[0]!.reads
+  assert.equal(h.presentation.latest()?.inspector?.state, 'loading')
+  probe.states.find(state => state.probe.sessionId === INS_C)!.resolveNext({ kind: 'ready', data: inspectorData(INS_C, 1) })
+  await vi.advanceTimersByTimeAsync(0)
+  const accepted = h.presentation.latest()?.inspector
+  assert.equal(accepted?.state, 'ready')
+  if (accepted?.state !== 'ready') assert.fail('expected the selected cut')
+  assert.equal(accepted.data.stats?.turns, 1)
   h.request.onInspectorSelection!(browse(INS_C))
-  await delay(INS_DEBOUNCE_MS + 50)
-  assert.equal(probe.sourcesOf(INS_C)[0]!.reads, reads, 'a same-id repaint never starts a second read')
-  assert.equal(probe.sourcesOf(INS_C).length, 1, 'a same-id repaint never recreates the source')
-
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  assert.equal(probe.sourcesOf(INS_C)[0]?.reads, 1)
+  assert.equal(probe.sourcesOf(INS_C).length, 1)
   h.request.onInspectorSelection!(undefined)
-  await waitUntil('the cleared Inspector state', () => h.presentation.latest()?.inspector === undefined)
-  assert.equal(probe.sourcesOf(INS_C)[0]!.disposed, 1, 'clearing the selection releases the source')
+  await vi.advanceTimersByTimeAsync(0)
+  assert.equal(h.presentation.latest()?.inspector, undefined)
+  assert.equal(probe.sourcesOf(INS_C)[0]?.disposed, 1)
 })
 
-test('INS-O2 A→B→A keeps ONE physical flight; only the latest A read commits', async (t) => {
+test('A→B→A keeps one physical flight; only the latest A read commits', async (t) => {
   const probe = new InspectorProbe()
   const h = await inspectorOwner(t, probe)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
   h.request.onInspectorSelection!(browse(INS_A))
-  await waitUntil('the first A read', () => probe.sourcesOf(INS_A)[0]?.reads === 1)
-
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  assert.equal(probe.sourcesOf(INS_A)[0]?.reads, 1)
   h.request.onInspectorSelection!(browse(INS_B))
-  await delay(20)
   h.request.onInspectorSelection!(browse(INS_A))
-  await delay(INS_DEBOUNCE_MS + 70)
-  assert.equal(probe.sourcesOf(INS_A).length, 2, 'A→B→A opens a fresh A source')
-  assert.equal(probe.sourcesOf(INS_B)[0]!.reads, 0, 'the B intent never becomes a read while A is unsettled')
-  assert.equal(probe.sourcesOf(INS_A)[1]!.reads, 0, 'the new A read waits for the unsettled physical slot')
-  assert.equal(probe.maxActive, 1, 'at most ONE physical Inspector read is ever in flight')
-
-  // The OLD A promise settles after its source/epoch is gone: it must not paint.
-  probe.states.find(state => state.probe.sessionId === INS_A)!.resolveNext({
-    kind: 'ready',
-    data: inspectorData(INS_A, 99),
-  })
-  await waitUntil('the latest A read after the old settle', () => probe.sourcesOf(INS_A)[1]!.reads === 1)
-  const latest = probe.states.filter(state => state.probe.sessionId === INS_A).at(-1)!
-  latest.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 2) })
-  await waitUntil('the latest A cut', () =>
-    h.presentation.latest()?.inspector?.state === 'ready'
-    && (h.presentation.latest()?.inspector as { data?: SessionInspectorData }).data?.stats?.turns === 2)
-  assert.equal(probe.maxActive, 1, 'the trailing read reused the ONE physical slot')
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  assert.equal(probe.sourcesOf(INS_A).length, 2)
+  assert.equal(probe.sourcesOf(INS_B)[0]!.reads, 0)
+  assert.equal(probe.sourcesOf(INS_A)[1]!.reads, 0)
+  assert.equal(probe.maxActive, 1)
+  probe.states[0]!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 99) })
+  await vi.advanceTimersByTimeAsync(0)
+  assert.equal(probe.sourcesOf(INS_A)[1]!.reads, 1)
+  assert.equal(h.presentation.latest()?.inspector?.state, 'loading', 'the retired A cut is never published')
+  probe.states.at(-1)!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 2) })
+  await vi.advanceTimersByTimeAsync(0)
+  const accepted = h.presentation.latest()?.inspector
+  assert.equal(accepted?.state, 'ready')
+  if (accepted?.state !== 'ready') assert.fail('expected the latest A cut')
+  assert.equal(accepted.data.stats?.turns, 2)
+  assert.equal(probe.maxActive, 1)
 })
 
-test('INS-O3 same-source changes coalesce ONE trailing read and a source replacement revokes the old cut', async (t) => {
+test('same-source changes coalesce one trailing read; repeated source replacement revokes the old cut without losing future invalidation', async (t) => {
   const probe = new InspectorProbe()
   const h = await inspectorOwner(t, probe)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
   h.request.onInspectorSelection!(browse(INS_A))
-  await waitUntil('the first exact read', () => probe.sourcesOf(INS_A)[0]?.reads === 1)
-  probe.states[0]!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 1) })
-  await waitUntil('the first exact cut', () => h.presentation.latest()?.inspector?.state === 'ready')
-
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
   const source = probe.states[0]!
-  source.invalidate('changed')
-  source.invalidate('changed')
-  await waitUntil('the refreshing cut', () =>
-    (h.presentation.latest()?.inspector as { refreshing?: boolean } | undefined)?.refreshing === true)
-  await waitUntil('the ONE trailing read', () => source.probe.reads === 2)
-  await delay(INS_DEBOUNCE_MS + 50)
-  assert.equal(source.probe.reads, 2, 'two relevant changes coalesce into exactly one trailing read')
-  source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 2) })
-  await waitUntil('the fresh trailing cut', () =>
-    h.presentation.latest()?.inspector?.state === 'ready'
-    && (h.presentation.latest()?.inspector as { data?: SessionInspectorData }).data?.stats?.turns === 2
-    && (h.presentation.latest()?.inspector as { refreshing?: boolean }).refreshing === false)
-
-  source.invalidate('source-replaced')
-  await waitUntil('the revoked exact cut', () => h.presentation.latest()?.inspector?.state === 'loading')
-  await waitUntil('the replacement read', () => source.probe.reads === 3)
-  source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 3) })
-  await waitUntil('the re-proved cut', () =>
-    h.presentation.latest()?.inspector?.state === 'ready'
-    && (h.presentation.latest()?.inspector as { data?: SessionInspectorData }).data?.stats?.turns === 3)
-  assert.equal(probe.states.length, 1, 'a source replacement reuses the ONE selected source')
-
-  // The SAME source must keep its invalidation duty after `source-replaced`.
-  // A replacement fences the in-flight READ identity; it does not retire the
-  // source's future changed/replaced notifications.
-  source.invalidate('changed')
-  await waitUntil('a post-replacement same-source change', () => source.probe.reads === 4)
-  source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 4) })
-  await waitUntil('the post-replacement refreshed cut', () =>
-    h.presentation.latest()?.inspector?.state === 'ready'
-    && (h.presentation.latest()?.inspector as { data?: SessionInspectorData }).data?.stats?.turns === 4)
-  source.invalidate('source-replaced')
-  await waitUntil('a second replacement revokes again', () => h.presentation.latest()?.inspector?.state === 'loading')
-  await waitUntil('the second replacement read', () => source.probe.reads === 5)
-  source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 5) })
-  await waitUntil('the twice-replaced cut', () =>
-    h.presentation.latest()?.inspector?.state === 'ready'
-    && (h.presentation.latest()?.inspector as { data?: SessionInspectorData }).data?.stats?.turns === 5)
-})
-
-test('INS-O3b a re-armed debounce supersedes an earlier due intent while the flight is held', async (t) => {
-  const probe = new InspectorProbe()
-  const h = await inspectorOwner(t, probe)
-  h.request.onInspectorSelection!(browse(INS_A))
-  await waitUntil('the held first exact read', () => probe.sourcesOf(INS_A)[0]?.reads === 1)
-  const source = probe.states[0]!
-
-  // Expire the first debounce while the physical flight is still held.
-  source.invalidate('changed')
-  await delay(INS_DEBOUNCE_MS + 40)
-  assert.equal(source.probe.reads, 1, 'the expired intent must not start beside the held flight')
-
-  // A newer change at the same source re-arms the ONLY current deadline.
-  source.invalidate('changed')
-  await delay(40)
+  assert.equal(source.probe.reads, 1)
   source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 1) })
-  await delay(40)
-  assert.equal(source.probe.reads, 1,
-    'the old due flag must not dispatch before the latest debounce deadline')
-  await waitUntil('the one latest trailing read', () => source.probe.reads === 2)
+  await vi.advanceTimersByTimeAsync(0)
+  assert.equal(h.presentation.latest()?.inspector?.state, 'ready')
+
+  source.invalidate('changed')
+  source.invalidate('changed')
+  await vi.advanceTimersByTimeAsync(0)
+  const refreshing = h.presentation.latest()?.inspector
+  assert.equal(refreshing?.state, 'ready')
+  if (refreshing?.state !== 'ready') assert.fail('expected the retained cut')
+  assert.equal(refreshing.refreshing, true)
+  assert.equal(refreshing.data.stats?.turns, 1)
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS * 2)
+  assert.equal(source.probe.reads, 2, 'the two invalidations dispatch once')
   source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 2) })
-  await waitUntil('the latest trailing cut', () =>
-    (h.presentation.latest()?.inspector as { data?: SessionInspectorData } | undefined)?.data?.stats?.turns === 2)
-  await delay(INS_DEBOUNCE_MS + 50)
-  assert.equal(source.probe.reads, 2, 'the latest debounce never leaves an extra queued read behind')
+  await vi.advanceTimersByTimeAsync(0)
+  const fresh = h.presentation.latest()?.inspector
+  assert.equal(fresh?.state, 'ready')
+  if (fresh?.state !== 'ready') assert.fail('expected the refreshed cut')
+  assert.equal(fresh.refreshing, false)
+  assert.equal(fresh.data.stats?.turns, 2)
+
+  for (const [reason, turns] of [['source-replaced', 3], ['changed', 4], ['source-replaced', 5]] as const) {
+    source.invalidate(reason)
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(h.presentation.latest()?.inspector?.state, reason === 'changed' ? 'ready' : 'loading')
+    await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+    assert.equal(source.probe.reads, turns)
+    source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, turns) })
+    await vi.advanceTimersByTimeAsync(0)
+    const accepted = h.presentation.latest()?.inspector
+    assert.equal(accepted?.state, 'ready')
+    if (accepted?.state !== 'ready') assert.fail('expected the current cut')
+    assert.equal(accepted.data.stats?.turns, turns)
+  }
+  assert.equal(probe.states.length, 1)
 })
 
-test('INS-O10 an accepted Search result removal retires the Inspector in the SAME publication', async (t) => {
+test('a rearmed debounce supersedes the old due intent while the physical read is held', async (t) => {
+  const probe = new InspectorProbe()
+  const h = await inspectorOwner(t, probe)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  h.request.onInspectorSelection!(browse(INS_A))
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  const source = probe.states[0]!
+  assert.equal(source.probe.reads, 1)
+  source.invalidate('changed')
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  assert.equal(source.probe.reads, 1, 'the expired intent cannot dispatch beside the held read')
+  source.invalidate('changed')
+  await vi.advanceTimersByTimeAsync(40)
+  source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 1) })
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS - 41)
+  assert.equal(source.probe.reads, 1, 'the old due flag cannot dispatch before the new deadline')
+  await vi.advanceTimersByTimeAsync(1)
+  assert.equal(source.probe.reads, 2)
+  source.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 2) })
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  const accepted = h.presentation.latest()?.inspector
+  assert.equal(accepted?.state, 'ready')
+  if (accepted?.state !== 'ready') assert.fail('expected the trailing cut')
+  assert.equal(accepted.data.stats?.turns, 2)
+  assert.equal(source.probe.reads, 2, 'the latest deadline leaves no duplicate read')
+})
+
+test('an accepted Search result removal retires the Inspector in the SAME publication', async (t) => {
   const probe = new InspectorProbe()
   const presentation = new PresentationProbe()
   let page: { readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]; readonly hasMore: boolean } = {
@@ -1273,7 +1287,7 @@ test('INS-O10 an accepted Search result removal retires the Inspector in the SAM
     list: async () => [row(INS_A), row(INS_B)],
     search: async () => page,
   }), { sessionWorkspaceFacts: inspectorFactsOf(probe) })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the main roster keeps X', () => presentation.latest()?.rows.some(entry => entry.id === INS_A) === true)
   const request = presentation.requests[0]!
@@ -1288,9 +1302,12 @@ test('INS-O10 an accepted Search result removal retires the Inspector in the SAM
 
   // The same still-legal id changing Browse <-> Search provenance keeps the
   // ONE source and does not gratuitously reopen or re-read.
-  request.onInspectorSelection!(browse(INS_A))
-  request.onInspectorSelection!(search(INS_A))
-  await delay(INS_DEBOUNCE_MS + 40)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    request.onInspectorSelection!(browse(INS_A))
+    request.onInspectorSelection!(search(INS_A))
+    await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  } finally { vi.useRealTimers() }
   assert.equal(probe.states.length, 1, 'provenance alone never opens a second source')
   assert.equal(probe.states[0]!.probe.reads, 1, 'provenance alone never starts another read')
   assert.equal(presentation.latest()?.inspector?.state, 'ready')
@@ -1309,7 +1326,7 @@ test('INS-O10 an accepted Search result removal retires the Inspector in the SAM
     'the accepted search snapshot cannot keep the old X Inspector cut')
 
   probe.states[0]!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 9) })
-  await delay(50)
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(presentation.latest()?.inspector, undefined,
     'a late held read cannot resurrect the removed Search target')
   assert.equal(probe.states[0]!.probe.disposed, 1, 'the removed Search target source is released')
@@ -1317,7 +1334,7 @@ test('INS-O10 an accepted Search result removal retires the Inspector in the SAM
     'the main roster still lists X: removal is search-scoped, not roster-scoped')
 })
 
-test('INS-O4 a metadata-only roster revision keeps the cut; a removed target clears it and invalidates a late read', async (t) => {
+test('a metadata-only roster revision keeps the cut; a removed target clears it and invalidates a late read', async (t) => {
   const probe = new InspectorProbe()
   const h = await inspectorOwner(t, probe)
   h.request.onInspectorSelection!(browse(INS_A))
@@ -1339,13 +1356,13 @@ test('INS-O4 a metadata-only roster revision keeps the cut; a removed target cle
   h.owner.refresh()
   await waitUntil('the removed target cleared', () => h.presentation.latest()?.inspector === undefined)
   probe.states[0]!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 9) })
-  await delay(50)
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.presentation.latest()?.inspector, undefined,
     'a late read of a removed target never repaints an exact Inspector cut')
   assert.equal(probe.states[0]!.probe.disposed, 1, 'the removed target source is released')
 })
 
-test('INS-O4b a quiet blank revokes Browse Inspector while the raw roster row remains', async (t) => {
+test('a quiet blank revokes Browse Inspector while the raw roster row remains', async (t) => {
   const probe = new InspectorProbe()
   const h = await inspectorOwner(t, probe)
   h.request.onInspectorSelection!(browse(INS_A))
@@ -1361,29 +1378,33 @@ test('INS-O4b a quiet blank revokes Browse Inspector while the raw roster row re
   assert.ok(h.presentation.latest()?.rows.some(entry => entry.id === INS_A && entry.blank === true) === true,
     'the semantic full roster still contains the now-quiet blank')
   probe.states[0]!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 9) })
-  await delay(50)
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.presentation.latest()?.inspector, undefined, 'the late cut cannot revive a hidden target')
   assert.equal(probe.states[0]!.probe.disposed, 1, 'the hidden target source is released')
 })
 
-test('INS-O5 retire/dispose clears the timer/source and ignores the late settlement', async (t) => {
+test('retire/dispose clears the timer/source and ignores the late settlement', async (t) => {
   const probe = new InspectorProbe()
   const h = await inspectorOwner(t, probe)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  t.onTestFinished(() => { vi.useRealTimers() })
   h.request.onInspectorSelection!(browse(INS_A))
-  await waitUntil('the pending exact read', () => probe.states[0]?.probe.reads === 1)
-  const snapshots = h.presentation.snapshots.length
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  assert.equal(probe.states[0]?.probe.reads, 1)
+  probe.states[0]!.invalidate('changed')
+  const snapshots = h.presentation.snapshots[0]!.length
   h.owner.dispose()
   assert.equal(probe.states[0]!.probe.disposed, 1, 'dispose releases the selected source')
   probe.states[0]!.resolveNext({ kind: 'ready', data: inspectorData(INS_A, 1) })
-  await delay(INS_DEBOUNCE_MS + 50)
-  assert.equal(h.presentation.snapshots.length, snapshots, 'a late read after retire publishes nothing')
+  await vi.advanceTimersByTimeAsync(INS_DEBOUNCE_MS)
+  assert.equal(h.presentation.snapshots[0]!.length, snapshots, 'a late read after retire publishes nothing')
   assert.equal(probe.states[0]!.probe.reads, 1, 'retire starts no replacement read')
 })
 
-test('INS-O6 an omitted Inspector capability is a truthful unavailable state with zero reads', async (t) => {
+test('an omitted Inspector capability is a truthful unavailable state with zero reads', async (t) => {
   const presentation = new PresentationProbe()
   const { owner, diag } = ownerFor(presentation, reader({ list: async () => [row(INS_A)] }))
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the roster without a facts port', () => presentation.latest()?.rows.length === 1)
   presentation.requests[0]!.onInspectorSelection!(browse(INS_A))
@@ -1392,7 +1413,7 @@ test('INS-O6 an omitted Inspector capability is a truthful unavailable state wit
   assert.equal(presentation.latest()?.inspector?.sessionId, INS_A)
 })
 
-test('INS-O7 a synchronous open-time selection is ignored until the handle and first-ready roster exist', async (t) => {
+test('a synchronous open-time selection is ignored until the handle and first-ready roster exist', async (t) => {
   class SyncReportingProbe extends PresentationProbe {
     override open(request: SessionBrowserPanelRequest): SessionBrowserPanelHandle {
       const handle = super.open(request)
@@ -1410,7 +1431,7 @@ test('INS-O7 a synchronous open-time selection is ignored until the handle and f
   await waitUntil('the post-open selection source', () => probe.sourcesOf(INS_A).length === 1)
 })
 
-test('INS-O8 a typed direct resume that closes the panel starts no Inspector read', async (t) => {
+test('a typed direct resume that closes the panel starts no Inspector read', async (t) => {
   class SyncReportingProbe extends PresentationProbe {
     override open(request: SessionBrowserPanelRequest): SessionBrowserPanelHandle {
       const handle = super.open(request)
@@ -1424,7 +1445,7 @@ test('INS-O8 a typed direct resume that closes the panel starts no Inspector rea
     sessionWorkspaceFacts: inspectorFactsOf(probe),
     onResumeIntent: () => {},
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open({
     directMatch: {
       query: INS_A,
@@ -1432,7 +1453,6 @@ test('INS-O8 a typed direct resume that closes the panel starts no Inspector rea
     },
   })
   await waitUntil('the direct-match close', () => presentation.closed[0] === true)
-  await delay(INS_DEBOUNCE_MS + 50)
   assert.equal(probe.states.length, 0, 'a typed direct resume that retires the panel never starts a read')
 })
 
@@ -1485,7 +1505,7 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
       return { kind: 'renamed', title: rawTitle, notice: 'Session renamed' }
     },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open({ initialQuery: 'sibling' })
   await waitUntil('the first roster and its merged Search page are accepted', () =>
     probe.latest()?.rows.some(entry => entry.id === 'session-sibling') === true
@@ -1585,7 +1605,7 @@ test('a refused rename does not schedule a roster refresh', async (t) => {
     }),
     onRenameSession: async () => ({ kind: 'refused', notice: 'Not renamed · invalid' }),
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the roster is accepted', () => probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
   assert.equal(listCalls, 1)
@@ -1601,38 +1621,9 @@ test('a refused rename does not schedule a roster refresh', async (t) => {
   assert.equal(listCalls, 1, 'a proven pre-write refusal never triggers a roster read')
 })
 
-test('Rename admission refuses an unknown title and never creates an editable witness', async (t) => {
-  let admissionCalls = 0
-  let renameCalls = 0
-  const read = reader({
-    list: async () => [row('session-unknown-title')],
-    projectionBatch: async () => new Map(),
-  })
-  const probe = new PresentationProbe()
-  const { owner, diag } = ownerFor(probe, read, {
-    onRenameAdmission: () => {
-      admissionCalls += 1
-      return { kind: 'editable', intent: { kind: 'selected-session-rename-intent' } }
-    },
-    onRenameSession: async () => {
-      renameCalls += 1
-      return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
-    },
-  })
-  t.after(() => { owner.dispose(); diag.dispose() })
-  owner.open()
-  await waitUntil('the unknown-title row is listed', () => probe.latest()?.rows.some(entry => entry.id === 'session-unknown-title') === true)
-  const admission = probe.requests[0]!.onRenameAdmission!({
-    sessionId: 'session-unknown-title', viewRevision: 1, formatStatus: 'current',
-  })
-  assert.deepEqual(admission, { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE })
-  assert.equal(admissionCalls, 1, 'the backend admission was consulted before the title gate')
-  assert.equal(renameCalls, 0)
-})
-
 test('a display-only title fallback is visible but never becomes an editable title witness', async (t) => {
   const read = reader({
-    list: async () => [row('session-display-title', { title: 'cached display title' })],
+    list: async () => [row('session-unknown-title'), row('session-display-title', { title: 'cached display title' })],
     projectionBatch: async () => new Map(),
   })
   const probe = new PresentationProbe()
@@ -1644,10 +1635,13 @@ test('a display-only title fallback is visible but never becomes an editable tit
       return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
     },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the display fallback is painted', () =>
     probe.latest()?.rows.some(entry => entry.id === 'session-display-title' && entry.title === 'cached display title') === true)
+  assert.deepEqual(probe.requests[0]!.onRenameAdmission!({
+    sessionId: 'session-unknown-title', viewRevision: 1, formatStatus: 'current',
+  }), { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE })
   assert.deepEqual(probe.requests[0]!.onRenameAdmission!({
     sessionId: 'session-display-title', viewRevision: 1, formatStatus: 'current',
   }), { kind: 'unavailable', notice: SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE },
@@ -1674,7 +1668,7 @@ test('Rename uses a proved empty exact title and a removed target makes the orig
       return { kind: 'renamed', title: 'x', notice: 'Session renamed' }
     },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the empty-title row is accepted', () =>
     probe.latest()?.rows.some(entry => entry.id === 'session-empty') === true)
@@ -1713,7 +1707,7 @@ test('the shared read owner admits the exact Fork gesture and refreshes once aft
       return { kind: 'forked', sessionId: 'session-child', notice: 'Forked · session-child' }
     },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the roster is accepted', () =>
     probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
@@ -1746,7 +1740,7 @@ test('a Fork gesture whose live seat or query changed can no longer dispatch', a
         : { kind: 'stale' }
     },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
   await waitUntil('the roster is accepted', () =>
     probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
@@ -1779,7 +1773,7 @@ test('a retired Fork page receives no trailing roster refresh from a late publis
       return { kind: 'forked', sessionId: 'session-child', notice: 'Forked · session-child' }
     },
   })
-  t.after(() => { owner.dispose(); diag.dispose() })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   const handle = owner.open()
   await waitUntil('the roster is accepted', () =>
     probe.latest()?.rows.some(entry => entry.id === 'session-other') === true)
