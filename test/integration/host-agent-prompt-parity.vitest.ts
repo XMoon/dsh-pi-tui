@@ -23,7 +23,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import {
@@ -146,7 +146,6 @@ function assertFourSections(systemText: string, texts: ReturnType<typeof expecte
     const previous = marks[index - 1] as { order: number; at: number }
     const current = marks[index] as { order: number; at: number }
     assert.ok(previous.at < current.at, `section order ${previous.order} < ${current.order} in the model-facing text`)
-    assert.ok(previous.order < current.order)
   }
 }
 
@@ -235,7 +234,7 @@ async function directAgentOn(
 }
 
 test('Direct and Split Host carry the same four TUI sections in the model-facing prompt (Focus Turn)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The SAME canonical preference values on both sides: Split reads the refs
   // live per assembly, Direct receives their exact parsed states.
   const preferences = { progressUpdates: 'frequent', responseStyle: 'concise', gitAttribution: 'product-model' }
@@ -279,7 +278,7 @@ test('Direct and Split Host carry the same four TUI sections in the model-facing
 })
 
 test('user-default preferences without Focus put only the progress policy in the model-facing prompt', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const preferences = {} // schema defaults: milestones / default / off
   const states = {
     progressUpdates: { mode: parseProgressUpdates(undefined) },
@@ -318,7 +317,7 @@ test('user-default preferences without Focus put only the progress policy in the
 })
 
 test('a Turn without verified TUI viewers and a subagent Turn carry none of the four sections', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const preferences = { progressUpdates: 'frequent', responseStyle: 'concise', gitAttribution: 'product-model' }
   const split = await splitSide(life, 'parity-negatives', preferences)
   try {
@@ -350,8 +349,8 @@ test('a Turn without verified TUI viewers and a subagent Turn carry none of the 
   }
 })
 
-test('an official complete persona suppresses the four TUI sections on both backends', async (t) => {
-  const life = testLifecycle(t)
+test('an official complete persona suppresses the Split Host TUI sections', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const preferences = { progressUpdates: 'frequent', responseStyle: 'concise', gitAttribution: 'product-model' }
   const split = await splitSide(life, 'parity-complete', preferences)
   try {

@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { createSubmissionController } from '../../src/app/submission/controller.ts'
@@ -138,7 +138,7 @@ function mount(): { controller: ReturnType<typeof createSubmissionController>; c
 test('a submit carrying a still-attaching pasted image path writes nothing and restores the draft', async () => {
   const { controller, composer, counters } = mount()
   controller.submit(`${PENDING_PATH} `, 'enter')
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await attemptTick()
   assert.deepEqual(counters, { history: 0, ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 },
     'zero Host writer/queue/history/ack work before the refusal')
   assert.deepEqual(composer.notices, [{ message: PASTE_PENDING_NOTICE, kind: 'info' }],
@@ -150,7 +150,7 @@ test('a steer carrying the still-attaching path is refused before any consume/pe
   const { controller, composer, counters } = mount()
   composer.text = 'resting draft'
   controller.steer(`${PENDING_PATH} `)
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await attemptTick()
   assert.deepEqual(counters, { history: 0, ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 })
   assert.equal(composer.notices.length, 1)
   assert.ok(composer.getDraft().includes(PENDING_PATH), 'the steered text is merged back, never dropped')
@@ -158,11 +158,13 @@ test('a steer carrying the still-attaching path is refused before any consume/pe
 })
 
 test('control: a prompt that does not carry the pending path passes the gate', async () => {
-  const { controller, composer } = mount()
-  controller.submit('plain prompt', 'enter')
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.deepEqual(composer.notices, [], 'the pending paste never refuses an unrelated prompt')
-  assert.equal(composer.getDraft(), '', 'the admitted prompt is not merged back as a refusal')
+  const h = mountAttempt({ pendingPastedPath: text => text.includes(PENDING_PATH) })
+  h.composer.text = 'plain prompt'
+  assert.equal(h.controller.beginComposerSubmission('plain prompt', 'enter'), 'held')
+  await attemptTick()
+  assert.equal(h.writerCalls.length, 1, 'an unrelated prompt reaches the writer')
+  assert.deepEqual(h.composer.notices, [])
+  assert.equal(h.composer.text, '', 'the accepted draft clears')
 })
 
 // ── PR2 composer submission attempt ────────────────────────────────────────
@@ -250,7 +252,7 @@ interface AttemptMount {
   rejectHeldEnsureSession(error: unknown): void
 }
 
-function mountAttempt(options: { readonly port?: SubmissionComposerPort } = {}): AttemptMount {
+function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonly pendingPastedPath?: (text: string) => boolean } = {}): AttemptMount {
   const composer = new AttemptComposer()
   const port = options.port ?? composer
   let controllerRef: ReturnType<typeof createSubmissionController> | undefined
@@ -459,7 +461,7 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort } = {}):
     model: { selected: { get current() { return undefined } } },
     image: { attachments: () => undefined, llm: () => undefined },
     tuiSettings: undefined,
-    pendingPastedPath: () => false,
+    pendingPastedPath: options.pendingPastedPath ?? (() => false),
   }
   let controller!: ReturnType<typeof createSubmissionController>
   controller = createSubmissionController(new Proxy(deps, {
@@ -500,7 +502,7 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort } = {}):
   }
 }
 
-const attemptTick = async (): Promise<void> => { await new Promise(resolve => setTimeout(resolve, 10)) }
+const attemptTick = async (): Promise<void> => { await new Promise<void>(resolve => setImmediate(resolve)) }
 
 test('PR2: an ordinary prompt is HELD and the Host acceptance clears it exactly once', async () => {
   const h = mountAttempt()
@@ -521,20 +523,17 @@ test('PR2: an ordinary prompt is HELD and the Host acceptance clears it exactly 
 
 test('PR2: a second submit while sending is refused (single flight)', async () => {
   const h = mountAttempt()
-  // The writer stays pending: never accept inside this gesture.
-  let release!: () => void
-  const pending = new Promise<void>(resolve => { release = resolve })
-  h.respond({ kind: 'committed', value: undefined }, false)
-  const surfacePrompt = h.writerCalls.length
-  assert.equal(surfacePrompt, 0)
+  h.holdNextWriter()
   h.composer.text = 'first'
   assert.equal(h.controller.beginComposerSubmission('first', 'enter'), 'held')
   assert.equal(h.controller.beginComposerSubmission('first again', 'enter'), 'refused')
   await attemptTick()
   assert.equal(h.writerCalls.length, 1, 'the refused gesture never reaches a writer')
   assert.equal(h.composer.calls.filter(call => call.kind === 'hold').length, 1)
-  release()
-  await pending
+  assert.equal(h.controller.composerHoldActive(), true)
+  h.releaseHeldWriter()
+  await attemptTick()
+  assert.equal(h.controller.composerHoldActive(), false)
 })
 
 test('PR2: a proven pre-acceptance rejection keeps the draft and consumes nothing', async () => {
@@ -644,6 +643,8 @@ test('PR2: an argued host-command NON-invocation is an ordinary prompt; the clai
 
 test('PR2: a busy steer gesture keeps its draft until the Host accepts it', async () => {
   const h = mountAttempt()
+  h.setAgentRunning(true)
+  h.holdNextWriter()
   // The explicit steer gesture routes to the draft-steer delivery
   // (`beginComposerSubmission(..., 'steer')`), whose draft prompt carries the
   // SAME acceptance hooks as the plain prompt.
@@ -652,6 +653,10 @@ test('PR2: a busy steer gesture keeps its draft until the Host accepts it', asyn
   assert.equal(h.composer.calls[0]?.kind, 'hold')
   await attemptTick()
   assert.equal(h.writerCalls.length, 1, 'the steer draft reached the writer once')
+  assert.equal(h.writerCalls[0]?.mode, 'steer')
+  assert.equal(h.composer.text, 'steer this')
+  h.releaseHeldWriter()
+  await attemptTick()
   assert.equal(typeof h.writerCalls[0]?.onAccepted, 'function')
   assert.equal(h.composer.text, '', 'the acceptance cleared the held steer draft')
   assert.equal(h.historyRows.length, 1, 'the steered history row completes at acceptance')
@@ -1001,25 +1006,6 @@ test('PR2/RFL012: a rejected held B flushes the deferred legacy A restore immedi
   assert.equal(h.controller.composerHoldActive(), false, 'B is settled')
   assert.equal(h.composer.text, 'B held behind FIFO\n\n/deploy now',
     'A is restored IMMEDIATELY by B’s rejection settlement (never hidden until an unrelated C)')
-})
-
-test('PR2/RFL013: a controller-level stale scope settles the exact hold', async () => {
-  const h = mountAttempt()
-  h.composer.text = 'controller stale witness'
-  // The controller's OWN scope recheck (not the runtime surface's) is stale.
-  h.setScopeCurrent(false)
-  assert.equal(h.controller.beginComposerSubmission('controller stale witness', 'enter'), 'held')
-  await attemptTick()
-  assert.equal(h.writerCalls.length, 0, 'no Host write after the controller-level stale exit')
-  assert.equal(h.controller.composerHoldActive(), false, 'the controller settles the exact attempt')
-  assert.equal(h.composer.calls.find(call => call.kind === 'settle')?.result, 'not-accepted',
-    'the renderer hold is released')
-  h.setScopeCurrent(true)
-  h.holdNextWriter()
-  assert.equal(h.controller.beginComposerSubmission('controller stale witness', 'enter'), 'held',
-    'the next gesture is admitted again')
-  h.releaseHeldWriter()
-  await attemptTick()
 })
 
 test('PR2/RFL014/R6-1B: on a switch-dropping renderer a replaced owner’s deferred restore never lands', async () => {

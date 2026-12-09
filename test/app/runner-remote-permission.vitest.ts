@@ -249,6 +249,16 @@ test('stale permission: apply A → switch B before settle → NO B contaminatio
     clientUiStartup: { sessionId: sessionA },
   })
   life.defer(() => aggregate.selected.disposeTransport().catch(() => {}))
+  const permissions = aggregate.selected.backend.config.permissions as unknown as {
+    applyPermissionPreset(sessionId: string, presetId: string, signal: AbortSignal): Promise<unknown>
+  }
+  const originalApply = permissions.applyPermissionPreset
+  let applyOutcome: unknown
+  permissions.applyPermissionPreset = async function (sessionId, presetId, signal) {
+    const outcome = await originalApply.call(this, sessionId, presetId, signal)
+    applyOutcome = outcome
+    return outcome
+  }
 
   const vt = new VirtualTerminal(110, 32)
   const restoreTerminal = await import('../support/runner-harness.ts').then(m => m.installVirtualProcessTerminal(vt))
@@ -348,10 +358,13 @@ test('stale permission: apply A → switch B before settle → NO B contaminatio
 
   // 3. Release A's held apply: the write may commit on A, but B's surface
   //    must show NOTHING of it — no stale notice, no footer repaint.
+  notices.length = 0
   releasePermission?.()
-  await new Promise(resolve => setTimeout(resolve, 300))
-  const permissionNotices = notices.filter(text => text.includes('permission'))
-  assert.deepEqual(permissionNotices, [],
+  await waitFor('A permission apply actually settles', () => applyOutcome !== undefined, 20_000)
+  assert.deepEqual(applyOutcome, { kind: 'applied' }, 'A actually committed its permission write')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await vt.waitForRender()
+  assert.deepEqual(notices, [],
     `the stale A gesture must notify NOTHING on B's surface: ${JSON.stringify(notices)}`)
   assert.equal(app.statusStore.snapshot().access?.permissionPreset?.id, bPreset,
     'B\'s footer keeps B\'s own projection value (A\'s committed switch never repaints B)')
@@ -615,7 +628,7 @@ test('a real pending Remote Question survives reconnect — the same flow answer
   // The SAME question flow remains mounted and answerable after B: exactly
   // one overlay (no duplicate question surface), the Host ask still pending
   // (no fabricated settlement, no error surfaced by the transport rollover).
-  await new Promise(resolve => setTimeout(resolve, 800))
+  await vt.waitForRender()
   assert.equal(view().includes('Proceed with the reconnect probe?'), true,
     'the same question remains visible after the reconnect')
   assert.equal((app as unknown as { overlayGraphState(): { handles: number } }).overlayGraphState().handles, handlesBefore,
@@ -1120,7 +1133,8 @@ test('a same-session-id transport rollover suppresses the stale permission notic
     'the composed Remote permission port really settled the committed write')
   await waitFor('the replacement connection repaints the committed projection', () =>
     app.statusStore.snapshot().access?.permissionPreset?.id === next, 20_000)
-  await new Promise(resolve => setTimeout(resolve, 500))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await vt.waitForRender()
   // The cycle's own success/notice text does NOT contain the word
   // "permission" when the target is danger-full-access (it is the deliberate
   // `⚠ … — no approvals` warning). The stale gesture must emit NO notice at

@@ -26,6 +26,7 @@ import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { TuiApp } from '../../src/tui-app.ts'
+import { PreferencesConfig } from '../../src/app/config/schema.ts'
 import { startS4D3Application, type S4D3Application } from '../support/application-fixture.ts'
 import { skippedInstallationReason } from '../support/optional-bundle-fixture.ts'
 
@@ -155,7 +156,12 @@ async function startHarness(t: Parameters<typeof startS4D3Application>[0]): Prom
     presets: true,
     config: { fullscreen: 'on', displayPreset: 'full' },
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
-    prepareHost: host => { host.ctx.llm.registerAdapter(['scripted'], adapter) },
+    prepareHost: host => {
+      // This source-mounted runner has no Loader preference row. Set only
+      // this harness's required live presentation preferences.
+      host.ctx.provide('piTuiPreferences', PreferencesConfig({ fullscreen: 'on', displayPreset: 'full' } as never))
+      host.ctx.llm.registerAdapter(['scripted'], adapter)
+    },
   })
   const agent = await app.submitFirstPrompt('Qualify the plan review in this session')
   // The draft's first real turn must SETTLE before a `/plan` gesture: an idle

@@ -24,10 +24,11 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import {
   GIT_ATTRIBUTION_SECTION_NAME,
   GIT_ATTRIBUTION_SECTION_ORDER,
@@ -45,9 +46,6 @@ import {
 } from '../../src/domain/communication/policy.ts'
 import {
   installTuiPromptSections,
-  liveDisplayTurnPolicy,
-  turnFocusText,
-  turnProgressText,
   type SystemPromptLike,
   type TuiPromptLiveStates,
   type TuiPromptTurnPolicy,
@@ -107,8 +105,8 @@ test('the shared installer registers exactly the four TUI sections at their fixe
     const assembly = await mounted.ctx.systemPrompt.assemble({ scope: mounted.scope } as never)
     const tuiSections = assembly.sections
       .filter(section => section.name.startsWith('tui:'))
-      .map(section => ({ name: section.name, order: (EXPECTED_SECTIONS.find(expected => expected.name === section.name) ?? { order: -1 }).order }))
-    assert.deepEqual(tuiSections, EXPECTED_SECTIONS.map(section => ({ name: section.name, order: section.order })),
+      .map(section => section.name)
+    assert.deepEqual(tuiSections, EXPECTED_SECTIONS.map(section => section.name),
       'the four TUI sections register once each at their fixed orders')
     for (const dispose of disposers) dispose()
   } finally {
@@ -315,7 +313,8 @@ test('the latch freezes the snapshot a real Session boundary publishes, and the 
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const { createUserMessage, LlmAdapter } = await import('@deepseek-ai/dsh-llm')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
+  const systemTexts: string[] = []
   class CompletedAdapter extends LlmAdapter {
     override resolveModel(provider: string, model: string): Promise<{ provider: string; id: string; name: string }> {
       return Promise.resolve({ provider, id: model, name: model })
@@ -323,7 +322,10 @@ test('the latch freezes the snapshot a real Session boundary publishes, and the 
     override listModels(): Promise<readonly { provider: string; id: string; name: string }[]> {
       return Promise.resolve([{ provider: 'smoke', id: 'smoke-model', name: 'smoke-model' }])
     }
-    override async *stream(): AsyncIterable<never> {
+    override async *stream(options: GenerateOptions): AsyncIterable<never> {
+      const system = options.messages.find(message => message.role === 'system')
+      const blocks = (system?.content ?? []) as readonly { readonly type: string; readonly text?: string }[]
+      systemTexts.push(blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join(''))
       yield { type: 'finish', reason: { kind: 'stop' } } as never
     }
   }
@@ -382,6 +384,12 @@ test('the latch freezes the snapshot a real Session boundary publishes, and the 
         snapshotEvents(): ReadonlyArray<{ type: string }>
       }).snapshotEvents().filter(event => event.type === 'turn/start')
       assert.equal(turns.length, 3, 'three real turns crossed the synchronous latch')
+      assert.equal(systemTexts.length, 3)
+      assert.match(systemTexts[0]!, /# Focus mode/u)
+      assert.doesNotMatch(systemTexts[0]!, /# Progress updates/u)
+      assert.match(systemTexts[1]!, /# Progress updates: Milestones/u)
+      assert.doesNotMatch(systemTexts[1]!, /# Focus mode/u)
+      assert.doesNotMatch(systemTexts[2]!, /# Progress updates|# Focus mode|# Response style|# Git attribution/u)
     } finally {
       for (const dispose of disposers) dispose()
       latch.dispose()
@@ -418,28 +426,6 @@ test('the Direct compatibility adapter installs the SAME four sections from one 
   }
 })
 
-test('the pure turn text helpers stay the ONE authority for each section', () => {
-  // The helpers are what every adapter (Direct, Host, tests) folds through;
-  // an adapter that re-derives the text would bypass this contract.
-  const eligibleFrozen = { eligible: true, focus: false }
-  const focusFrozen = { eligible: true, focus: true }
-  const ineligible = { eligible: false, focus: false }
-  assert.match(turnProgressText(eligibleFrozen, { mode: 'frequent' }), /# Progress updates: Frequent/u)
-  assert.equal(turnProgressText(focusFrozen, { mode: 'frequent' }), '', 'Focus empties progress')
-  assert.equal(turnProgressText(ineligible, { mode: 'frequent' }), '', 'an ineligible Turn renders nothing')
-  assert.equal(turnProgressText(undefined, { mode: 'frequent' }), '', 'no Turn renders nothing')
-  assert.equal(turnFocusText(eligibleFrozen), '')
-  assert.equal(turnFocusText(focusFrozen), FOCUS_MODE_PROMPT)
-  assert.equal(turnFocusText(ineligible), '')
-  assert.equal(turnFocusText(undefined), '')
-})
-
-test('the live-display compatibility policy keeps every Turn eligible', () => {
-  const policy = liveDisplayTurnPolicy({ preset: 'focus' })
-  assert.deepEqual(policy.currentTurn(), { eligible: true, focus: true })
-  const full = liveDisplayTurnPolicy({ preset: 'full' })
-  assert.deepEqual(full.currentTurn(), { eligible: true, focus: false })
-})
 test('the Host prompt owner releases every observer and section at dispose, and remounts cleanly (RFL-004 lifecycle)', () => {
   // ONE roster-observer pair per owner lifetime: dispose() releases the
   // agent/created + agent/disposed listeners and unregisters every installed

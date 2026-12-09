@@ -1225,11 +1225,11 @@ its start. The durable `displayPreset` profile value is a startup preference
 only; it is never a Focus voter, and a Web/ACP-only Session stays on the
 official prompt.
 
-Regression anchors: `test/app/agent-prompt-sections.test.ts` (frozen Turn on
+Regression anchors: `test/app/agent-prompt-sections.vitest.ts` (frozen Turn on
 real Session boundaries),
 `test/app/pi-tui-prompt-presence-wire.vitest.ts` (ACK-after-commit, peer
 identity, stale revision, untrusted Session, peer retirement),
-`test/integration/host-agent-prompt-parity.test.ts` (Direct/Host model-facing
+`test/integration/host-agent-prompt-parity.vitest.ts` (Direct/Host model-facing
 parity and the negative cases).
 
 ### Subagent settings authority

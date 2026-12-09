@@ -26,7 +26,6 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Config as TuiConfig, apply as applyTui } from '../../src/index.ts'
-import { PreferencesConfig } from '../../src/app/config/schema.ts'
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { VirtualTerminal } from './virtual-terminal.ts'
 import { installVirtualProcessTerminal } from './runner-harness.ts'
@@ -112,9 +111,6 @@ async function mountApplication(
   // live Agent is never mistaken for it.
   const seededAgentIds = new Set(host.ctx.agents.list().map(candidate => String(candidate.session.id)))
   process.chdir(launch)
-  // The source-mounted runner has no Loader preference row. Use its real
-  // live schema here; durable preference writes are covered by the profile suite.
-  host.ctx.provide('piTuiPreferences', PreferencesConfig({ fullscreen: 'off', ...config } as never))
   host.ctx.provide('appExit', () => {})
   host.ctx.provide(TUI_STARTUP_SERVICE, {
     ...(sessionId === undefined ? {} : { sessionId }),
