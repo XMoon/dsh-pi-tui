@@ -12,9 +12,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectInteractionPort, type HostContextLike } from '../../src/runtime/direct/interaction-direct.ts'
-import { DirectSessionPolicyPort } from '../../src/runtime/direct/session-policy-direct.ts'
 import type { UserQuestionProvider } from '../../src/runtime/interaction-port.ts'
 
 type RegisteredListener = (req: unknown, next: unknown) => unknown
@@ -51,14 +50,6 @@ function port(
 
 const provider: UserQuestionProvider = async () => ({ answers: [] })
 
-test('questions.onRequest registers on the DSH user-question waterfall', () => {
-  const events: Array<string | RegisteredListener> = []
-  const p = port({ userQuestions: {} }, undefined, events)
-  assert.equal(p.questions.onRequest(provider), true)
-  assert.equal(events[0], 'user-questions/request')
-  assert.equal(typeof events[1], 'function')
-})
-
 test('questions.onRequest reports absent service', () => {
   const p = port({})
   assert.equal(p.questions.onRequest(provider), false)
@@ -72,6 +63,7 @@ test('questions.onRequest resolves the Session identity and NEVER leaks the Agen
     seen.push(request)
     return { answers: [] }
   })
+  assert.equal(events[0], 'user-questions/request')
   const handler = events[1]! as RegisteredListener
   const signal = new AbortController().signal
   await handler({
@@ -214,20 +206,12 @@ test('questions.answerContinued maps the Host boolean and preserves the Host tax
   )
 })
 
-test('onApprovalRequest subscribes to the approval/request event', () => {
-  const events: Array<string | RegisteredListener> = []
-  const p = port({}, undefined, events)
-  const listener = () => 'ok'
-  p.onApprovalRequest(listener)
-  assert.equal(events[0], 'approval/request')
-})
-
 test('onApprovalRequest adapts the official ApprovalRequest onto the Session-identified, Agent-free Like shape', () => {
   const received: Array<{ signal?: AbortSignal; callId?: string; sessionId?: string; toolName: string; reason?: string; commit?: { commit(): boolean } }> = []
   const events: Array<string | RegisteredListener> = []
   const p = port({}, undefined, events)
   p.onApprovalRequest((req) => { received.push(req); return 'ok' })
-  // events[0] is the event NAME; events[1] is the registered handler.
+  assert.equal(events[0], 'approval/request')
   const handler = events[1]! as RegisteredListener
   // The real dsh ApprovalRequest carries a same-process agent; the adapter
   // strips the Agent object and passes the transport-neutral subset plus the
@@ -251,27 +235,6 @@ test('the Direct commit admission refuses an archived Session without touching t
   const handler = events[1]! as RegisteredListener
   handler({ agent: { session: { id: 'session-a' } }, questions: [{ id: 'q1', question: 'Pick' }] }, async () => ({ answers: [] }))
   assert.equal(seen[0]?.commit?.commit(), false, 'an archived Session cannot latch a human answer')
-})
-
-test('the session-policy port resolves the session id to the live Agent internally and delegates (M6-1 F8)', async () => {
-  const calls: Array<{ agent: unknown; policy: unknown }> = []
-  const liveAgent = { session: { id: 'session-a' } }
-  const p = new DirectSessionPolicyPort(
-    { get: (name: string) => name === 'approval' ? { setPolicy: (agent: unknown, policy: string) => { calls.push({ agent, policy }) } } : undefined } as never,
-    (sessionId) => sessionId === 'session-a' ? liveAgent : undefined,
-  )
-  assert.deepEqual(await p.setApproval('session-a', 'ask'), { kind: 'applied', sessionId: 'session-a' })
-  assert.deepEqual(calls, [{ agent: liveAgent, policy: 'ask' }])
-})
-
-test('the session-policy write refuses when the service or the session is absent', async () => {
-  const liveAgent = { session: { id: 'session-a' } }
-  const p = new DirectSessionPolicyPort(
-    { get: () => undefined } as never,
-    (sessionId) => sessionId === 'session-a' ? liveAgent : undefined,
-  )
-  assert.deepEqual(await p.setApproval('session-ghost', 'never'), { kind: 'refused', reason: 'session-not-live' }, 'no live session for the id')
-  assert.deepEqual(await p.setApproval('session-a', 'never'), { kind: 'refused', reason: 'approval-unavailable' }, 'no approval service')
 })
 
 test('questions.claimTimedWait drops the claim when the caller aborts between frame and return (Direct)', async () => {

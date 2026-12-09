@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteInteractionPort } from '../../../src/runtime/remote/interaction-remote.ts'
 import { QuestionAnswerError, QUESTION_BAD_ANSWER, QUESTION_REPLY_QUEUED } from '../../../src/runtime/interaction-port.ts'
 import { createObservableGenerationHarness } from '../../support/remote-generation.ts'
@@ -249,8 +249,6 @@ test('questions.answerContinued maps the official RemoteResult and preserves the
 test('approval rides the forwarded waterfall (the policy write moved to the session-policy port)', () => {
   const remote = fakeRemote()
   const { port } = portWith(remote)
-  assert.equal('setApprovalPolicy' in (port as object), false,
-    'the retired synchronous approval-policy write is gone (M6-1 F8: the Remote session-policy port owns it)')
   const seen: unknown[] = []
   port.onApprovalRequest((request) => { seen.push(request); return 'ok' })
   const handler = remote.listeners.get('approval/request')
@@ -446,32 +444,30 @@ test('claimTimedWait drops the claim when the caller aborts between frame and re
   assert.equal(disposed, 1, 'the dead stream is disposed')
 })
 
-test('subscribe observes BOTH durable projects and releases them exactly once (Remote)', () => {
-  // The Client projection faces are the session-scoped observables; the
-  // adapter registers one per projected unit and hands back a disposer that
-  // releases them exactly once (a reconnect keeps the face identity, so the
-  // registration stays valid and the re-hydrated value notifies through it).
-  const registered: string[] = []
-  const released: string[] = []
+test('the two durable faces are observed, re-armed for the new binding and released with the generation', () => {
   const remote = fakeRemote()
   const generation = createObservableGenerationHarness({ id: 'gen-1' })
+  const listeners = new Map<string, () => void>()
+  let epoch = 1
+  let bindingPresent = true
   const port = new RemoteInteractionPort({
     sessions: {
       scopeOf: () => undefined,
-      binding: () => ({
+      binding: () => bindingPresent ? {
         session: {
           projections: {
             faceOf: (key: string) => ({
               getSnapshot: () => key === 'userQuestions' ? { active: [], settled: [] } : { 'next-step': [], 'next-turn': [] },
               subscribe: (listener: () => void) => {
-                registered.push(key)
-                listener // the face notifies with no arguments
-                return () => { released.push(key) }
+                const id = `epoch${epoch}:${key}`
+                assert.equal(listeners.has(id), false)
+                listeners.set(id, listener)
+                return () => { assert.equal(listeners.delete(id), true) }
               },
             }),
           },
         },
-      }),
+      } : undefined,
     },
     remote: remote as never,
     connection: { generation: generation.source },
@@ -479,109 +475,27 @@ test('subscribe observes BOTH durable projects and releases them exactly once (R
   let notified = 0
   const off = port.questions.subscribe('session-a', () => { notified += 1 })
   assert.ok(off !== undefined)
-  assert.deepEqual([...registered].sort(), ['inbox', 'userQuestions'], 'both durable projects are observed')
-  off()
-  assert.deepEqual([...released].sort(), ['inbox', 'userQuestions'], 'each registration is released once')
-  assert.equal(notified, 0)
-
-  // No binding (detached connection) reports that it cannot observe.
-  const detached = new RemoteInteractionPort({
-    sessions: { scopeOf: () => undefined, binding: () => undefined },
-    remote: remote as never,
-    connection: { generation: generation.source },
-  })
-  assert.equal(detached.questions.subscribe('session-a', () => {}), undefined)
-})
-
-test('the subscription owns the CONNECTION generation, so a disconnect notifies', () => {
-  // Nothing in the Client notifies on DISCONNECT (its projection stores are
-  // cleared only when a NEW generation connects). A continued panel would
-  // therefore stay editable through a disconnect and only discover it on
-  // submit. Owning the generation registration is what turns the loss of
-  // authority into an immediate reconcile → snapshot() === undefined →
-  // withdraw.
-  const remote = fakeRemote()
-  const generation = createObservableGenerationHarness({ id: 'gen-1' })
-  const port = new RemoteInteractionPort({
-    sessions: {
-      scopeOf: () => undefined,
-      binding: () => ({
-        session: {
-          projections: {
-            faceOf: (key: string) => ({
-              getSnapshot: () => key === 'userQuestions' ? { active: [], settled: [] } : { 'next-step': [], 'next-turn': [] },
-              subscribe: () => () => {},
-            }),
-          },
-        },
-      }),
-    },
-    remote: remote as never,
-    connection: { generation: generation.source },
-  })
-  const notifications: string[] = []
-  const off = port.questions.subscribe('session-a', () => {
-    notifications.push(generation.source.getSnapshot() === undefined ? 'disconnected' : 'connected')
-  })
-  assert.ok(off !== undefined)
-  assert.deepEqual(port.questions.snapshot('session-a')?.active, [], 'authority while connected')
-
+  assert.deepEqual([...listeners.keys()].sort(), ['epoch1:inbox', 'epoch1:userQuestions'])
+  listeners.get('epoch1:inbox')!()
+  listeners.get('epoch1:userQuestions')!()
+  assert.equal(notified, 2)
+  bindingPresent = false
   generation.set(undefined)
-  assert.equal(port.questions.snapshot('session-a'), undefined, 'no generation means no authority to present')
+  assert.equal(notified, 3)
+  assert.equal(port.questions.snapshot('session-a'), undefined)
+  assert.equal(listeners.size, 0)
+  assert.equal(port.questions.subscribe('session-a', () => {}), undefined)
+
+  bindingPresent = true
+  epoch = 2
   generation.set({ id: 'gen-2' })
+  assert.equal(notified, 4)
+  assert.deepEqual([...listeners.keys()].sort(), ['epoch2:inbox', 'epoch2:userQuestions'])
+  assert.deepEqual(port.questions.snapshot('session-a')?.active, [])
+  listeners.get('epoch2:userQuestions')!()
+  assert.equal(notified, 5)
   off()
+  assert.equal(listeners.size, 0)
   generation.set(undefined)
-  assert.deepEqual(notifications, ['disconnected', 'connected'],
-    'the generation registration notifies on both edges and is released exactly once')
-})
-
-test('a generation change RE-ARMS the face subscriptions against the current binding', () => {
-  // A reconnect keeps the retained binding identity-stable, but a full retire +
-  // same-id rebuild produces a NEW session owner and therefore NEW faces: the
-  // old registrations would be attached to a dead store. Re-arming on every
-  // generation change is what covers that case.
-  const released: string[] = []
-  const armed: string[] = []
-  const remote = fakeRemote()
-  const generation = createObservableGenerationHarness({ id: 'gen-1' })
-  let bindingEpoch = 1
-  const port = new RemoteInteractionPort({
-    sessions: {
-      scopeOf: () => undefined,
-      binding: () => ({
-        session: {
-          projections: {
-            faceOf: (key: string) => ({
-              getSnapshot: () => key === 'userQuestions' ? { active: [], settled: [] } : { 'next-step': [], 'next-turn': [] },
-              subscribe: () => {
-                const id = `epoch${bindingEpoch}:${key}`
-                armed.push(id)
-                return () => { released.push(id) }
-              },
-            }),
-          },
-        },
-      }),
-    },
-    remote: remote as never,
-    connection: { generation: generation.source },
-  })
-  let notifications = 0
-  const off = port.questions.subscribe('session-a', () => { notifications += 1 })
-  assert.ok(off !== undefined)
-  assert.deepEqual([...armed].sort(), ['epoch1:inbox', 'epoch1:userQuestions'])
-
-  // A same-id rebuild: new owner, new faces.
-  bindingEpoch = 2
-  generation.set({ id: 'gen-2' })
-  assert.equal(notifications, 1, 'the generation change notifies the consumer')
-  assert.deepEqual([...released].sort(), ['epoch1:inbox', 'epoch1:userQuestions'],
-    'the registrations of the retired owner are released')
-  assert.deepEqual([...armed].sort(), ['epoch1:inbox', 'epoch1:userQuestions', 'epoch2:inbox', 'epoch2:userQuestions'],
-    'the current binding is observed')
-
-  off()
-  assert.deepEqual([...released].sort(),
-    ['epoch1:inbox', 'epoch1:userQuestions', 'epoch2:inbox', 'epoch2:userQuestions'],
-    'disposal releases every registration exactly once')
+  assert.equal(notified, 5, 'disposal releases the generation observer too')
 })

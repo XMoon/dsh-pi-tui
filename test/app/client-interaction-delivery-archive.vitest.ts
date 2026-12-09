@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createSplitClientInteractionDelivery } from '../../src/app/remote-process/client-interaction-delivery.ts'
 
 /** One event-loop turn: the delivery's admission continuation runs on the
@@ -7,7 +7,7 @@ import { createSplitClientInteractionDelivery } from '../../src/app/remote-proce
 const turn = (): Promise<void> => new Promise(resolve => { setImmediate(resolve) })
 
 test('an archived Session clears the subject; Unarchive alone waits for an explicit reopen', async () => {
-  let archive: 'current' | 'archived' | 'unknown' = 'archived'
+  let archive: 'current' | 'archived' | 'unknown' = 'unknown'
   let questionListener: ((request: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
   const delivery = createSplitClientInteractionDelivery({
     remote: {
@@ -43,6 +43,10 @@ test('an archived Session clears the subject; Unarchive alone waits for an expli
   // The official invocation is held in the delivery ledger: no answer has been
   // fabricated, and the provider has not been presented.
   assert.equal(delivery.currentEligibleRequests().length, 1, 'the forwarded invocation is held')
+  await turn()
+  assert.equal(presented, 0, 'an unknown fact never presents a forwarded form')
+  archive = 'archived'
+  delivery.bindArchiveEligibility(() => archive)
   await turn()
   assert.equal(presented, 0, 'an archived Session never presents a forwarded form')
 
@@ -114,43 +118,6 @@ test('a pre-provider archive revoke re-enters the wait instead of presenting a s
   const result = await pending as { answers: readonly unknown[] }
   assert.equal(presented, 1, 'the legitimate current fact presents exactly once')
   assert.equal(result.answers.length, 1, 'the real provider result is forwarded once')
-  lifetime.abort()
-  delivery.dispose()
-})
-
-test('an unknown archive fact keeps a late forwarded Question un-presented', async () => {
-  let archive: 'current' | 'archived' | 'unknown' = 'unknown'
-  let questionListener: ((request: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
-  const delivery = createSplitClientInteractionDelivery({
-    remote: {
-      $on(event: string, listener: never) {
-        if (event === 'user-questions/request') questionListener = listener
-        return () => {}
-      },
-    } as never,
-    sessions: { scopeOf: () => 's1' },
-    generation: { getSnapshot: () => 1 as never, subscribe: () => () => {} },
-    archiveEligibility: () => archive,
-  })
-  let presented = 0
-  delivery.bindCommittedSession(() => 's1', () => () => {})
-  delivery.attachSurface(1, {
-    onQuestion: async () => { presented += 1; return { answers: [] } },
-    onApproval: async () => 'cancelled',
-  })
-  const lifetime = new AbortController()
-  const pending = questionListener!({
-    sessionId: 's1', callId: 'c1', timed: false,
-    questions: [{ id: 'q1', question: 'Proceed?', options: [{ label: 'Proceed' }] }],
-    signal: lifetime.signal,
-  }, async () => ({ answers: [] }))
-  assert.equal(delivery.currentEligibleRequests().length, 1, 'the unknown fact holds the invocation')
-  await turn()
-  assert.equal(presented, 0, 'unknown is not an admissible presentation fact')
-  archive = 'current'
-  delivery.bindArchiveEligibility(() => archive)
-  await pending
-  assert.equal(presented, 1, 'a proven-current revision presents the held Question')
   lifetime.abort()
   delivery.dispose()
 })
