@@ -43,7 +43,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, vi, type TestContext } from 'vitest'
 import { join } from 'node:path'
 import { Context, symbols } from '@deepseek-ai/cordis'
 import type SettingsForms from '@deepseek-ai/dsh-settings'
@@ -350,7 +350,7 @@ async function mountPermissionPrerequisites(ctx: Context): Promise<void> {
 }
 
 test('a real Settings Confirm of the permission default is what the NEXT Session samples', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
@@ -371,7 +371,7 @@ test('a real Settings Confirm of the permission default is what the NEXT Session
   assert.equal(presets.defaultPreset, 'workspace-write')
 
   const ui = mountSettingsUi(port)
-  t.after(() => ui.dispose())
+  t.onTestFinished(() => ui.dispose())
   ui.invoke('settings')
   await ui.vt.waitForRender()
   await selectSettingsCategory(ui.vt, 'Agent')
@@ -470,7 +470,7 @@ test('a real Approval policy Confirm is what THAT Session\'s next approval reque
   // So this drives the previous chain in the other direction: the approval row
   // writes `never` onto the CURRENT Session through the interaction port, and the
   // NEXT approval request of that SAME Session must consume it.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
@@ -526,7 +526,7 @@ test('a real Approval policy Confirm is what THAT Session\'s next approval reque
     agentFor: (sessionId: string) => sessionId === 'r3-approval-consumer' ? handle.agent : undefined,
     officialApproval: approval as unknown as { setPolicy(agent: unknown, policy: 'ask' | 'never'): void },
   })
-  t.after(() => ui.dispose())
+  t.onTestFinished(() => ui.dispose())
   ui.invoke('settings')
   await ui.vt.waitForRender()
   await selectSettingsCategory(ui.vt, 'Agent')
@@ -706,15 +706,16 @@ function recordOfficialSubagentMutations(ctx: Context, t: TestContext) {
   const official = proxy[symbols.original] ?? proxy
   const original = official.mutate
   const calls: Array<{ ns: string; ops: Parameters<SettingsForms['mutate']>[1]; revision: number | undefined }> = []
-  t.mock.method(official, 'mutate', function (this: SettingsForms, ...args: Parameters<SettingsForms['mutate']>) {
+  const spy = vi.spyOn(official, 'mutate').mockImplementation(function (this: SettingsForms, ...args: Parameters<SettingsForms['mutate']>) {
     calls.push({ ns: args[0], ops: structuredClone(args[1]), revision: args[2] })
     return original.apply(this, args)
   })
+  t.onTestFinished(() => { spy.mockRestore() })
   return { official, calls }
 }
 
 test('Subagent settings Save persists both namespaces and only new top-level Sessions sample selection changes', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -800,7 +801,7 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
 })
 
 test('a Root pointer journey stages both namespaces, saves to Host, and discards before exit', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -881,7 +882,7 @@ test('a Root pointer journey stages both namespaces, saves to Host, and discards
 })
 
 test('a Root pointer Save keeps an official partial result visible and lets the user Refresh and exit', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -920,8 +921,6 @@ test('a Root pointer Save keeps an official partial result visible and lets the 
   await clickPainted(ui, 'Refresh [R]', ui.vt.getViewport().length - 1)
   await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Refresh discards unsaved edits\./u.test(frame),
     () => ui.vt.waitForRender(), 'Refresh from a partial Save requests explicit draft discard')
-  // The second action is on the same cell; wait past PiTui's 500ms double-click window so it is a deliberate confirmation.
-  await new Promise<void>(resolve => setTimeout(resolve, 550))
   await clickPainted(ui, 'Refresh [R]', ui.vt.getViewport().length - 1)
   await waitForFrame(() => ui.vt.getViewport().join('\n'), frame => /Maximum depth\s+4/u.test(frame) && !/Could not confirm save/u.test(frame),
     () => ui.vt.waitForRender(), 'the painted Refresh action re-reads both official sections')
@@ -932,7 +931,7 @@ test('a Root pointer Save keeps an official partial result visible and lets the 
 })
 
 test('Subagent Reset sends official unset at the captured revision and verifies effective inheritance with USER materialization', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -990,7 +989,7 @@ test('Subagent Reset sends official unset at the captured revision and verifies 
 })
 
 test('a stale Subagent editor cannot overwrite a newer official profile revision', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -1023,7 +1022,7 @@ test('a stale Subagent editor cannot overwrite a newer official profile revision
 })
 
 test('a stale Limits namespace does not block a current Selection Save from the Root keyboard', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -1067,7 +1066,7 @@ test('a stale Limits namespace does not block a current Selection Save from the 
 })
 
 test('a stale Limits namespace does not hide the current Selection Save from the Root pointer', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -1111,7 +1110,7 @@ test('a stale Limits namespace does not hide the current Selection Save from the
 })
 
 test('a Subagent profile write blocked by a temporary home overlay stays unverified and preserves the document', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -1144,7 +1143,7 @@ test('a Subagent profile write blocked by a temporary home overlay stays unverif
 })
 
 test('a real Settings Confirm drives the Host registry and the next model request', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
@@ -1175,7 +1174,7 @@ test('a real Settings Confirm drives the Host registry and the next model reques
   assert.ok(before.includes('probe_unrelated_tool'))
 
   const ui = mountSettingsUi(port)
-  t.after(() => ui.dispose())
+  t.onTestFinished(() => ui.dispose())
   ui.invoke('settings')
   await ui.vt.waitForRender()
   await selectSettingsCategory(ui.vt, 'Tools')
@@ -1266,7 +1265,7 @@ async function clickUiPainted(ui: UiHarness, text: string, rowHint?: number): Pr
 }
 
 test('Root pointer journeys save the real Agent-loop and Shell-execution pages through the official plane', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   const port = await bootHostSectionsUi(ctx, life.tempDir('fr5b-ui-plane-'), {
@@ -1498,7 +1497,7 @@ test('Root pointer journeys save the real Agent-loop and Shell-execution pages t
 })
 
 test('the scoped Details Reset on the real Agent-loop tenant sends the official unset and reads the Host back', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   const port = await bootHostSectionsUi(ctx, life.tempDir('fr5b-ui-reset-plane-'), {

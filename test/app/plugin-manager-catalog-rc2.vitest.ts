@@ -576,9 +576,6 @@ test('the REAL Host -> Direct port -> controller -> workspace page install chain
   })
   const { vt, controller, panel } = harness
 
-  const settle = async (rounds = 10): Promise<void> => {
-    await harness.waitForFrame(rounds)
-  }
   const frame = (): string => plain(vt.getViewport())
   const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 60_000): Promise<void> => {
     const deadline = Date.now() + timeoutMs
@@ -591,13 +588,13 @@ test('the REAL Host -> Direct port -> controller -> workspace page install chain
     throw new Error(`timed out waiting for ${label}: ${frame()}`)
   }
 
-  await settle()
+  await vt.waitForRender()
   assert.match(frame(), /Settings · Plugins/)
 
   vt.sendInput('i')
-  await settle()
+  await vt.waitForRender()
   for (const character of seeded.bundleDir) vt.sendInput(character)
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('\r') // Inspect
   await waitFor(() => controller.installView()?.phase === 'confirm', 'the real Host inspection')
   // The controller's phase is set BEFORE it asks for a repaint, so the state
@@ -627,13 +624,13 @@ test('the REAL Host -> Direct port -> controller -> workspace page install chain
   // The SAME real chain now toggles and removes through the authoritative
   // reread and the visible list/detail (no direct controller shortcut).
   vt.sendInput('\x1b') // leave the install result view
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('/')
-  await settle()
+  await vt.waitForRender()
   for (const character of seeded.bundleName) vt.sendInput(character)
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('\r') // apply search
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('\r') // Details
   await waitFor(() => frame().includes('[Details]'), 'the Details focus frame')
   // Re-anchor the painted frame with the current authoritative model before the
@@ -657,11 +654,11 @@ test('the REAL Host -> Direct port -> controller -> workspace page install chain
   assert.match(frame(), /> Enable…/)
 
   vt.sendInput('\x1b[B') // Enable… -> Remove…
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('\r') // open confirmation
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('\x1b[A') // Cancel -> Remove
-  await settle()
+  await vt.waitForRender()
   const confirmFrame = plain(renderAt(panel, 120, 36))
   assert.match(confirmFrame, /> Remove/, 'the selected Remove action is painted before confirmation')
   await vt.waitForRender()

@@ -27,12 +27,14 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
-import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot'
+import { test } from 'vitest'
+import { getDshRuntimeVersion, loadProfileDirectory } from '@deepseek-ai/dsh-app-boot'
 import {
   S5_OPTIONAL_BUNDLE_IDS,
   profileSelectsBundle,
   skippedInstallationReason,
+  startOptionalBundleHost,
+  type OptionalBundleHost,
   type S5OptionalBundleId,
 } from '../support/optional-bundle-fixture.ts'
 import { startS4D3Application, type S4D3Application } from '../support/application-fixture.ts'
@@ -49,7 +51,7 @@ const LIVESHARE_ENV_KEYS = [
   'LIVESHARE_OWNER_CREDENTIAL_FILE',
 ] as const
 
-function isolateLiveshareEnvironment(t: TestContext): void {
+function isolateLiveshareEnvironment(t: Parameters<typeof startS4D3Application>[0]): void {
   const previous = new Map(LIVESHARE_ENV_KEYS.map(key => [key, process.env[key]]))
   for (const key of LIVESHARE_ENV_KEYS) delete process.env[key]
   t.after(() => {
@@ -58,6 +60,75 @@ function isolateLiveshareEnvironment(t: TestContext): void {
       else process.env[key] = value
     }
   })
+}
+
+const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
+
+test('the darwin-only CUA shipped Optional bundle is a REAL Host catalog platform negative', async t => {
+  const reason = skippedInstallationReason([])
+  if (reason) t.skip(reason)
+  const host = await startOptionalBundleHost({ after: t.onTestFinished }, { bundles: [] })
+  const bundles = await host.pluginManager.listBundles() as readonly {
+    readonly name: string
+    readonly official: boolean
+    readonly availability: string
+    readonly enabled: boolean
+    readonly installed: boolean
+    readonly listedByDefault?: boolean
+    readonly installTarget?: { readonly spec: string; readonly version: string }
+    readonly error?: { readonly code: string; readonly diagnostic?: string }
+  }[]
+  const cua = bundles.find(candidate => candidate.name === CUA_BUNDLE)
+  assert.ok(cua !== undefined, 'the real Host catalog carries the CUA shipped Optional bundle')
+  assert.equal(cua.official, true)
+  // rc.2 moved CUA from the on-demand catalog to the shipped Optional roster:
+  // it is installation-owned and has no install target.
+  assert.equal(cua.availability, 'installation')
+  assert.equal(cua.enabled, false)
+  assert.equal(cua.installTarget, undefined)
+  if (process.platform === 'darwin') {
+    // On its supported Host the platform refusal is absent; the native
+    // Accessibility/Consent/desktop operations remain EXTERNAL_NOT_QUALIFIED.
+    assert.equal(cua.error, undefined)
+    assert.equal(cua.listedByDefault, undefined)
+  } else {
+    assert.equal(cua.error?.code, 'unsupported-platform')
+    assert.equal(cua.listedByDefault, false, 'the Host hides a platform-refused entry from the default listing')
+  }
+  // This Host never selects the bundle: the case is a catalog/platform negative,
+  // not a native CUA qualification.
+  assert.equal(host.activeBundles.includes(CUA_BUNDLE), false)
+})
+
+/** The declared package rows must actually compose in the restarted Loader.
+ * Resolve the installed patch through the official reader, not a test roster. */
+function assertInstalledComposition(host: OptionalBundleHost, name: S5OptionalBundleId): void {
+  const manifest = JSON.parse(readFileSync(join(host.installation.nodeModules, name, 'package.json'), 'utf8'))
+  assert.equal(manifest.name, name)
+  assert.equal(manifest.version, TARGET_VERSION)
+  assert.match(typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url,
+    /deepseek-ai\/deepseek-harness/u)
+  assert.deepEqual([...host.activeBundles], ['@deepseek-ai/dsh-base', name])
+  interface Row { id?: unknown; group?: unknown; config?: readonly Row[] }
+  const profile = loadProfileDirectory('dsh', host.profileDir, join(host.root, 'installation', 'package.json')) as unknown as {
+    layers: readonly { packageName: string; patches: readonly { insert?: readonly Row[] }[] }[]
+    skippedBundles: readonly unknown[]
+  }
+  assert.deepEqual(profile.skippedBundles, [])
+  const layer = profile.layers.find(candidate => candidate.packageName === name)
+  assert.ok(layer)
+  const collect = (rows: readonly Row[]): string[] => rows.flatMap(row => [
+    ...(typeof row.id === 'string' ? [row.id] : []),
+    ...(row.group === true ? collect(row.config ?? []) : []),
+  ])
+  const declared = collect(layer.patches.flatMap(patch => patch.insert ?? []))
+  assert.ok(declared.includes(CORE_ROW[name]))
+  const entries = new Map(host.loaderEntries().map(entry => [entry.id, entry]))
+  for (const id of declared) {
+    const entry = entries.get(id)
+    assert.ok(entry, `${name}: the Loader carries ${id}`)
+    assert.equal(entry.error, undefined, `${name}: ${id} failed: ${String(entry.error)}`)
+  }
 }
 
 interface LiveshareOwnerState {
@@ -155,14 +226,14 @@ async function settleFrame(app: S4D3Application): Promise<void> {
   await app.settle()
 }
 
-/** Page the Detail until the frame really paints the wanted primary action. */
+/** Move the Details selection through the real keyboard route, then paint
+ * the current action. A visible label alone is not an action grant. */
 async function revealPrimaryAction(app: S4D3Application, label: 'Enable…' | 'Disable…'): Promise<void> {
-  for (let page = 0; page < 40; page += 1) {
-    if (app.view().includes(label)) return
-    app.vt.sendInput('\x1b[6~')
-    await settleFrame(app)
-  }
-  throw new Error(`the ${label} action was never painted:\n${app.view()}`)
+  app.vt.sendInput('\x1b[B') // select Back
+  await settleFrame(app)
+  app.vt.sendInput('\x1b[A') // select the primary action and reveal it
+  await settleFrame(app)
+  await app.waitFor(() => detailView(app).includes(`> ${label}`), `the selected ${label} action`)
 }
 
 const CASES = S5_OPTIONAL_BUNDLE_IDS.map(name => ({
@@ -173,9 +244,11 @@ const CASES = S5_OPTIONAL_BUNDLE_IDS.map(name => ({
 }))
 
 for (const { name, skip, title, coreRow } of CASES) {
-  test(title, { skip }, async t => {
-    if (name === '@deepseek-ai/dsh-experimental-liveshare') isolateLiveshareEnvironment(t)
-    let app = await startS4D3Application(t, { bundles: [], presets: true, installationBoot: true })
+  test(title, { timeout: 120_000 }, async t => {
+    if (skip) t.skip(skip)
+    const context = { after: t.onTestFinished }
+    if (name === '@deepseek-ai/dsh-experimental-liveshare') isolateLiveshareEnvironment(context)
+    let app = await startS4D3Application(context, { bundles: [], presets: true, installationBoot: true })
     let liveshareStateFile: string | undefined
     if (name === '@deepseek-ai/dsh-experimental-liveshare') {
       // This initial composition has LiveShare disabled. Give its later boot a
@@ -211,6 +284,7 @@ for (const { name, skip, title, coreRow } of CASES) {
     app.vt.sendInput('\r')
     // The official Host write completes and its restart-required outcome is
     // painted; the test never calls the plugin manager itself.
+    await app.waitFor(() => profileSelectsBundle(profileDir, name), 'the durable Host selection')
     await app.waitFor(() => /restart required/iu.test(app.view()), 'the painted restart-required outcome')
 
     assert.equal(profileSelectsBundle(app.host.profileDir, name), true,
@@ -224,6 +298,7 @@ for (const { name, skip, title, coreRow } of CASES) {
     assert.notEqual(app.host.ctx, previousContext, 'the restart boots a FRESH Host Context')
     assert.equal(app.host.profileDir, profileDir, 'the restart reuses the SAME profile root')
     assert.ok(app.host.activeBundles.includes(name), `the restarted Host selected ${name}`)
+    assertInstalledComposition(app.host, name)
     const entry = app.host.loaderEntries().find(candidate => candidate.id === coreRow)
     assert.ok(entry !== undefined, `the restarted Loader carries the ${coreRow} row from the published patch`)
     assert.equal(entry.error, undefined, `${coreRow} carries no failure: ${String(entry.error)}`)
@@ -253,6 +328,7 @@ for (const { name, skip, title, coreRow } of CASES) {
     assert.match(detailView(app), /Selected in profile Yes/u, 'the Detail paints the authoritative selected state')
     await revealPrimaryAction(app, 'Disable…')
     app.vt.sendInput('\r')
+    await app.waitFor(() => !profileSelectsBundle(profileDir, name), 'the durable Host deselection')
     await app.waitFor(() => /restart required/iu.test(app.view()), 'the painted disable outcome')
     assert.equal(profileSelectsBundle(app.host.profileDir, name), false,
       'the Host removed the exact bundle from the persisted profile selection')

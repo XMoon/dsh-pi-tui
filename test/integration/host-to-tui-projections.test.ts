@@ -269,15 +269,12 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
 
 // ── B10 Badge Skill ────────────────────────────────────────────────────────
 
-async function openSkillPicker(app: S4D3Application): Promise<void> {
-  for (const character of '/skill') app.vt.sendInput(character)
+const BADGE_PREFIX = '/dsh-badg'
+
+async function discoverBadge(app: S4D3Application): Promise<void> {
+  for (const character of BADGE_PREFIX) app.vt.sendInput(character)
   await app.settle()
-  app.vt.sendInput('\r')
-  await app.settle()
-  if (app.view().includes('❯ /skill')) {
-    app.vt.sendInput('\r')
-    await app.settle()
-  }
+  await app.waitFor(() => app.view().includes(BADGE_PREFIX), 'the typed skill prefix')
 }
 
 test('the real badge Skill provider reaches the /skill surface in a skills-capable preset', { skip: skippedInstallationReason([B10]) }, async t => {
@@ -293,10 +290,10 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   const agent = await app.submitFirstPrompt('Start the standard session')
   await agent.whenIdle()
   assert.equal(app.host.hasTool('skill', agent), true, 'standard exposes the preset-scoped skill tool')
-  await openSkillPicker(app)
-  await app.waitFor(() => app.view().includes('dsh-badge'), 'the real badge Skill in the /skill surface')
-  assert.match(app.view(), /dsh-badge/u)
-  app.vt.sendInput('\x1b') // close the picker; execute the official load path next
+  await discoverBadge(app)
+  await app.waitFor(() => app.view().includes('dsh-badge'), 'the real badge skill in slash completion')
+  app.vt.sendInput('\x1b') // close completion; clear the prefix before the explicit invocation
+  for (const _character of BADGE_PREFIX) app.vt.sendInput('\x7f')
   await app.settle()
 
   // The Host skill body is loadable and the provider name is the real one
@@ -316,9 +313,11 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   await app.settle()
   app.vt.sendInput('\r')
   await app.settle()
-  await app.waitFor(() => app.view().includes('skill dsh-badge loaded'), 'the official skill load result')
-  await app.waitFor(() => app.view().includes('Context injection dsh-badge'), 'the rendered skill context card')
   await agent.whenIdle()
+  await app.waitFor(() => (agent.session.snapshotEvents() as readonly { readonly type?: string; readonly data?: unknown }[])
+    .some(event => event.type === 'user/message'
+      && (event.data as { source?: { kind?: string; name?: string } }).source?.kind === 'skill-invocation'
+      && (event.data as { source?: { name?: string } }).source?.name === 'dsh-badge'), 'the committed skill invocation')
   const skillEvent = (agent.session.snapshotEvents() as readonly { readonly type?: string; readonly data?: unknown }[])
     .find(event => event.type === 'user/message'
       && (event.data as { source?: { kind?: string } }).source?.kind === 'skill-invocation')
@@ -337,7 +336,7 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   adapter.scripts.push({ kind: 'text', text: 'Restarted session.' })
   const after = await restarted.submitFirstPrompt('Start after the restart')
   await after.whenIdle()
-  await openSkillPicker(restarted)
+  await discoverBadge(restarted)
   await restarted.settle()
   assert.doesNotMatch(restarted.view(), /dsh-badge/u, 'the disabled bundle no longer contributes the skill')
 })
@@ -357,11 +356,9 @@ test('the minimal preset never gains a model skill tool (the human /skill surfac
   assert.equal(app.host.hasTool('skill', agent), false, 'minimal declares no model skill tool')
   assert.equal(app.host.hasTool('skill', undefined), false, 'B10 is a provider, not a global model tool')
   assert.equal(app.host.ctx.tools.schemas(agent).some(schema => schema.name === 'skill'), false)
-  // `/skill` is the HUMAN-invocable surface: the provider can list the skill
-  // there without granting the minimal model any skill tool.
-  await openSkillPicker(app)
-  await app.settle()
-  assert.match(app.view(), /Type to search/u, 'the human skill surface opens')
+  // Human slash completion is independent of the model's tool roster.
+  await discoverBadge(app)
+  await app.waitFor(() => app.view().includes('dsh-badge'), 'the provider-backed human skill completion')
 })
 
 // ── B11 Ralph ──────────────────────────────────────────────────────────────
@@ -398,6 +395,7 @@ test('a real bounded Ralph round reaches the transcript/Activity UI as a foregro
   const app = await startS4D3Application(t, {
     bundles: [B11],
     presets: true,
+    config: { displayPreset: 'full' },
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
     prepareHost: host => { host.ctx.llm.registerAdapter(['scripted'], adapter) },
   })

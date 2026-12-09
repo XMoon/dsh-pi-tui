@@ -72,6 +72,7 @@ test('official profile: native /model persists through ConfigEditor and survives
     )
     assert.equal(records.length, 1)
     restore()
+    // Await owned Loader/Host disposal; this is a lifecycle observation, not a timer.
     await fixture.settle()
     // This fresh Context owns a fresh Loader/default service. Its only input is
     // the real bundle/profile documents saved above, not the original service.
@@ -82,7 +83,11 @@ test('official profile: native /model persists through ConfigEditor and survives
     const reloaded = fresh.get('agentDefaultModel') as AgentDefaultModelConfig
     assert.notEqual(reloaded, defaultOwner)
     assert.deepEqual(reloaded.currentSelection(), next, 'the new composition reads the persisted default')
-  } finally { restore(); await fixture.settle() }
+  } finally {
+    restore()
+    // Await the actual lifecycle observation of disposal, not a timer.
+    await fixture.settle()
+  }
 })
 
 test('sessionless /model high effort reaches the first real Agent and request header', async t => {
@@ -153,7 +158,7 @@ test('sessionless /model high effort reaches the first real Agent and request he
       'the effort was an explicit choice, never an adapter-materialized default')
     await waitFor('scripted adapter received the request', () => fixture.modelCalls() > 0)
   } finally {
-    // Teardown only: the fixture's own bounded settle releases the Host/runner;
+    // Teardown only: the fixture's owned lifecycle releases the Host/runner;
     // no test fact waits on this window.
     await fixture.settle()
   }

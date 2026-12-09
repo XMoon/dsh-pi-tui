@@ -1188,37 +1188,32 @@ test('a configured custom provider stays visible and offers ONLY the deployment 
   assert.match(h.view(), /Current: Automatic/u, 'the read-back is the authority the page paints')
 })
 
-test('a billing write joins the SAME FIFO: no Web write overlaps another', async t => {
-  const h = setup()
+test('a queued billing decision refuses a changed Web dependency revision without dispatch', async t => {
+  const h = setup({ searchProvider: 'deepseek-search-api' })
   t.onTestFinished(h.dispose)
   const release = h.holdNextWrite()
   t.onTestFinished(release)
   await openWebPage(h)
-  // Queue the (slow) provider write first.
-  await openWebRow(h, 0)
-  await chooseCandidate(h, 2)
+  // Search Billing starts eligible; the independent Fetch write changes the
+  // shared Web revision without removing that eligibility.
+  await openWebRow(h, 1)
+  await chooseCandidate(h, 1)
   await key(h, ENTER)
-  await waitForFrame(() => h.view(), () => h.log.includes('begin:search:deepseek-search-api'), () => h.vt.waitForRender(), 'first setter entered')
-  // Then confirm a Search billing choice: with ONE owner FIFO the billing write
-  // starts only after the provider write settled.
+  await waitForFrame(() => h.view(), () => h.log.includes('begin:fetch:deepseek-fetch-api'), () => h.vt.waitForRender(), 'first setter entered')
   await webListTop(h)
-  await openWebRow(h, 4) // the Search Billing row
-  await chooseCandidate(h, 1) // Automatic -> Account
-  const markBilling = settledWritesMark(h)
+  await openWebRow(h, 4)
+  await chooseCandidate(h, 1)
   await key(h, ENTER)
-  await settlePainted(h, 'queued second intent', frame => frame.includes('Saving…'))
-  assert.deepEqual(h.log, ['begin:search:deepseek-search-api'])
+  await settlePainted(h, 'queued billing intent', frame => frame.includes('Saving…'))
+  assert.deepEqual(h.log, ['begin:fetch:deepseek-fetch-api'])
   release()
-  await awaitWriteSettlement(h, 'searchBilling:account', markBilling)
-  assert.deepEqual(h.log, [
-    'begin:search:deepseek-search-api',
-    'search:deepseek-search-api',
-    'begin:searchBilling:account',
-    'searchBilling:account',
-  ], 'the billing write does not even START until the pending selection settled')
-  assert.equal(h.maxConcurrentWrites(), 1, 'never two Web writes in flight at once')
+  await settlePainted(h, 'stale billing refusal', frame =>
+    frame.includes('Could not save') && !frame.includes('Saving…'))
+  assert.deepEqual(h.log, ['begin:fetch:deepseek-fetch-api', 'fetch:deepseek-fetch-api'])
+  assert.equal(h.store.web.api.searchBilling, 'auto')
   assert.equal(h.store.web.searchProvider, 'deepseek-search-api')
-  assert.equal(h.store.web.api.searchBilling, 'account')
+  assert.equal(h.store.web.fetchProvider, 'deepseek-fetch-api')
+  assert.equal(h.maxConcurrentWrites(), 1)
 })
 
 test('an unreadable authority after a successful read drops to Unavailable, never a stale current', async t => {
@@ -3542,7 +3537,7 @@ test('a real Remote A→B replacement refuses an old pointer with no page read, 
   // Explicit r publishes B; the fresh pointer Confirm writes exactly once.
   await key(h, 'r')
   await settlePainted(h, 'the fresh B count Detail', f => f.includes('Current: 10') && f.includes('Confirm [Enter]'))
-  await new Promise<void>(resolve => setTimeout(resolve, 550))
+  await settlePointerClick(h)
   const newPoint = paintedPoint(h, 'Confirm [Enter]')
   pressPoint(h, newPoint.row, newPoint.column + 1)
   releasePoint(h, newPoint.row, newPoint.column + 1)

@@ -534,8 +534,7 @@ const KEY = { down: '\x1b[B', home: '\x1b[H', enter: '\r', esc: '\x1b', clearLin
  * here instead of one per keypress.
  */
 async function renderFrames(app: S4D3Application): Promise<void> {
-  // Bounded render quiescence: the app exposes no settlement promise between a key and its frame.
-  await app.settle()
+  await app.vt.waitForRender()
 }
 
 /** The optional extra fields the real UI flow confirms (all DEFAULT off, so the
@@ -575,12 +574,14 @@ async function writeWebSettingsThroughTui(
   }
   await app.waitFor(() => app.view().includes('Web Search Provider') && !app.view().includes('Loading…'),
     'the real Web Search / Fetch page')
-  // Row 1: Enter opens the Detail, Down highlights DeepSeek Search API, Enter
-  // is the ONE explicit confirm. The painted Saved proves the read-back.
-  for (const key of [KEY.enter, KEY.down, KEY.enter]) {
+  // Automatic is first, followed by server-side and Search API. Select the
+  // explicit API rather than the adjacent server-side route.
+  for (const key of [KEY.enter, KEY.down, KEY.down]) {
     app.vt.sendInput(key)
     await renderFrames(app)
   }
+  await app.waitFor(() => /› DeepSeek Search API/u.test(app.view()), 'the selected Search API candidate')
+  app.vt.sendInput(KEY.enter)
   await app.waitFor(() => app.view().includes('Current: DeepSeek Search API') && app.view().includes('Saved'),
     'the saved search provider write')
   // Back to the list, then row 3 (Search API Result Count): 10 -> 20.
@@ -609,6 +610,7 @@ async function writeWebSettingsThroughTui(
     await listTop()
     await openRow(3) // Share Original Question
     app.vt.sendInput(KEY.down) // on -> off
+    await app.waitFor(() => /› off/u.test(app.view()), 'the selected off candidate')
     app.vt.sendInput(KEY.enter)
     await renderFrames(app)
     await app.waitFor(() => app.view().includes('Current: off') && app.view().includes('Saved'),
@@ -618,6 +620,7 @@ async function writeWebSettingsThroughTui(
     await listTop()
     await openRow(1) // Web Fetch Provider
     app.vt.sendInput(KEY.down) // HTTP -> DeepSeek Fetch API
+    await app.waitFor(() => /› DeepSeek Fetch API/u.test(app.view()), 'the selected Fetch API candidate')
     app.vt.sendInput(KEY.enter)
     await renderFrames(app)
     await app.waitFor(() => app.view().includes('Current: DeepSeek Fetch API') && app.view().includes('Saved'),
@@ -637,19 +640,19 @@ async function writeWebSettingsThroughTui(
 /** Open `/settings → Tools → Web Search / Fetch` and wait for its settled facts. */
 async function openWebPageInApp(app: S4D3Application): Promise<void> {
   for (const character of '/settings') app.vt.sendInput(character)
-  await app.settle()
+  await renderFrames(app)
   app.vt.sendInput(KEY.enter)
-  await app.settle()
+  await renderFrames(app)
   if (app.view().includes('❯ /settings')) {
     app.vt.sendInput(KEY.enter)
-    await app.settle()
+    await renderFrames(app)
   }
   await app.waitFor(() => app.view().includes('Settings ·'), 'the Settings workspace')
   await selectSettingsCategory(app.vt, 'Tools')
   // Tools rows: Visual tools -> Shell execution (FR5-B) -> Web Search / Fetch.
   for (const key of [KEY.enter, KEY.down, KEY.down, KEY.enter]) {
     app.vt.sendInput(key)
-    await app.settle()
+    await renderFrames(app)
   }
   await app.waitFor(() => app.view().includes('Web Search Provider') && !app.view().includes('Loading…'),
     'the Web Search / Fetch page')
@@ -695,7 +698,9 @@ async function closeSettingsInApp(app: S4D3Application): Promise<void> {
   await app.waitFor(() => !app.view().includes('Settings ·'), 'the Settings workspace closes')
 }
 
-test('an EXTERNAL custom provider installed after the page read is never overwritten', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
+test('an EXTERNAL custom provider installed after the page read is never overwritten', { timeout: 120_000 }, async t => {
+  const reason = skippedInstallationReason([])
+  if (reason) t.skip(reason)
   const adapter = new WebL6Adapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
@@ -714,7 +719,7 @@ test('an EXTERNAL custom provider installed after the page read is never overwri
   const config = new DirectWebProviderConfig(app.host.ctx as never)
   await openWebPageInApp(app)
   app.vt.sendInput(KEY.enter) // the search-provider row Detail
-  await app.settle()
+  await renderFrames(app)
   assert.match(app.view(), /Current: Automatic/u,
     'the page snapshot is the shipped base: no explicit search provider (Automatic routing)')
 
@@ -730,7 +735,7 @@ test('an EXTERNAL custom provider installed after the page read is never overwri
   // the command owner or overwrite the external custom route.
   app.vt.sendInput(KEY.down)
   app.vt.sendInput(KEY.enter)
-  await app.settle()
+  await renderFrames(app)
   await app.waitFor(() => /Last-known · read-only: Automatic/u.test(app.view()),
     'the stale Automatic observation demoted to last-known read-only')
   assert.doesNotMatch(app.view(), /Confirm \[Enter\]/u,
@@ -743,21 +748,28 @@ test('an EXTERNAL custom provider installed after the page read is never overwri
   // deployment restore, if the page offers one, remains legal and is not
   // asserted away here.
   app.vt.sendInput('r')
-  await app.settle()
+  await renderFrames(app)
   await app.waitFor(() => app.view().includes('Current: acme-search'),
     'the fresh read shows the external custom provider')
-  assert.doesNotMatch(app.view(), /Confirm \[Enter\]/u,
-    'a custom effective id has no confirmable explicit provider replacement')
+  assert.match(app.view(), /CUSTOM route/u)
+  assert.match(app.view(), /› Automatic · the Host selects per request/u,
+    'only the separate deployment reset is offered for the custom USER route')
+  assert.doesNotMatch(app.view(), /(?:› |  )DeepSeek (?:server-side search|Search API) · explicit/u,
+    'no explicit provider candidate is offered for the custom route')
+  assert.equal((await config.read())?.searchProvider, 'acme-search', 'refresh does not replace the custom route')
   assert.equal(transport.requests.length, 0, 'no HTTP request is made after the fresh custom read')
 })
 
-test('a TUI Web settings write reaches the NEXT real tool call and the mounted transcript', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
+test('a TUI Web settings write reaches the NEXT real tool call and the mounted transcript', { timeout: 120_000 }, async t => {
+  const reason = skippedInstallationReason([])
+  if (reason) t.skip(reason)
   const adapter = new WebL6Adapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     columns: 140,
     rows: 40,
+    config: { displayPreset: 'full' },
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
     prepareHost: async host => {
       host.ctx.llm.registerAdapter(['scripted'], adapter)
@@ -803,7 +815,9 @@ test('a TUI Web settings write reaches the NEXT real tool call and the mounted t
   assert.match(app.view(), /https:\/\/example\.test\/api/u)
 })
 
-test('a TUI Web settings write reaches the real search and fetch consumers with the confirmed payload', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
+test('a TUI Web settings write reaches the real search and fetch consumers with the confirmed payload', { timeout: 120_000 }, async t => {
+  const reason = skippedInstallationReason([])
+  if (reason) t.skip(reason)
   const adapter = new WebL6Adapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
@@ -876,7 +890,9 @@ test('a TUI Web settings write reaches the real search and fetch consumers with 
   assert.deepEqual(fetched.body, { kind: 'text', content: '# fetched page' })
 })
 
-test('the Web credential deeplink completes a real store set and clear and the page re-reads the fresh presence', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
+test('the Web credential deeplink completes a real store set and clear and the page re-reads the fresh presence', { timeout: 120_000 }, async t => {
+  const reason = skippedInstallationReason([])
+  if (reason) t.skip(reason)
   const adapter = new WebL6Adapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
@@ -985,7 +1001,9 @@ test('the Web credential deeplink completes a real store set and clear and the p
   assert.equal(transport.requests.length, requestsBeforeSearch, 'no silent fallback and no dispatched request')
 })
 
-test('the missing credential makes rc.1 withhold web_search and dispatch no request', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
+test('the missing credential makes rc.1 withhold web_search and dispatch no request', { timeout: 120_000 }, async t => {
+  const reason = skippedInstallationReason([])
+  if (reason) t.skip(reason)
   const adapter = new WebL6Adapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
