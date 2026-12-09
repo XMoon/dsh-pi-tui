@@ -762,7 +762,7 @@ cwd source is never re-chosen in the terminal adapter. Authority:
 | sibling surfaces | `test/domain/approval.test.ts`, `test/app/plugin-manager-classify.vitest.ts`, `test/app/plugin-manager-install.vitest.ts`, `test/tui/model-picker.test.ts`, `test/integration/job-output-viewer.test.ts`, `test/app/session-picker-content-search.vitest.ts` | no fake hint row via CR, no OSC in chrome, LF/CRLF/TAB/OSC folded onto ONE row per single-line field |
 | builtin footer + welcome chrome | `test/domain/footer-display-safety.test.ts`, `test/domain/rendering.test.ts` | hostile cwd/model/branch/project/preset/version rendered through the REAL default footer and welcome card: one physical row each, no OSC/C1 at the TTY, raw workspace authority untouched |
 | TSP interaction labels | `test/app/tern-tsp-interaction.test.ts` | approval tool identity / question header / option labels carry no LF or control in their SDK props; question body/detail and option descriptions stay multi-line |
-| negative controls | `test/tui/footer-ansi-sanitize.test.ts`, `test/tui/terminal-title.vitest.ts`, `test/client/history-panel.test.ts` | the specialized contracts above still work |
+| negative controls | `test/tui/footer-ansi-sanitize.test.ts`, `test/tui/terminal-title.vitest.ts`, `test/client/history-panel.vitest.ts` | the specialized contracts above still work |
 
 Minimal reproduction:
 

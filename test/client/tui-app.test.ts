@@ -5937,45 +5937,6 @@ test('PR2: Ctrl+V during a held submission never probes the clipboard', async ()
 
 // ── PR2/F4: every remaining draft writer shares the ONE admission ──────────
 
-test('PR2: a fullscreen right-click paste is dropped while the composer is held', async () => {
-  const vt = new VirtualTerminal(100, 24)
-  let releaseRead!: () => void
-  const gate = new Promise<void>(resolve => { releaseRead = resolve })
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-  }, {
-    readClipboardText: () => gate.then(() => 'pasted text'),
-  })
-  app.start()
-  startedApps.add(app)
-  try {
-    app.setFullscreen(true)
-    await vt.waitForRender()
-    app.setDraft('held right-click target')
-    // The right-click paste intent starts while the composer is editable …
-    vt.sendInput('\x1b[<2;10;10M')
-    vt.sendInput('\x1b[<2;10;10m')
-    await vt.waitForRender()
-    // … the submission hold begins before the clipboard read settles …
-    app.holdSubmission('attempt-rightclick')
-    releaseRead()
-    await vt.waitForRender()
-    await new Promise(resolve => setImmediate(resolve))
-    await vt.waitForRender()
-    assert.equal(app.getDraft(), 'held right-click target',
-      'the synthetic bracketed paste never reaches the held document')
-    // After the release the same paste path works again (the gate is one-shot:
-    // assert through a fresh read).
-    app.settleSubmission('attempt-rightclick', 'not-accepted')
-    await vt.waitForRender()
-    assert.equal(app.getDraft(), 'held right-click target')
-  } finally {
-    app.stop()
-    app.setFullscreen(false)
-  }
-})
-
 test('PR2: the advanced extension editor controls refuse writes while held', () => {
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })

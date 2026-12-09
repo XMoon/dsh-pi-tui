@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
@@ -28,7 +28,7 @@ test('advanced editor controls: get/set/cursor/insert/paste through the seat', a
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
-  const controls = app.advancedEditorControlsForTest()
+  const controls = app.advancedEditorControls()
   // getEditorState reflects the live seat.
   assert.deepEqual(controls.getEditorState(), { text: '', cursor: 0, focused: true, replacementId: undefined, composing: false })
   // setEditorText replaces the draft.
@@ -62,7 +62,7 @@ test('advanced editor controls: state is preserved across a plugin-editor seat h
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
-  const controls = app.advancedEditorControlsForTest()
+  const controls = app.advancedEditorControls()
   controls.setEditorText('draft before handoff')
   // A plugin editor wins the seat (the atomic handoff transfers the draft).
   let pluginText = ''
@@ -101,15 +101,18 @@ test('advanced editor controls: a disposed surface is inert', async () => {
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
-  const controls = app.advancedEditorControlsForTest()
+  const controls = app.advancedEditorControls()
+  controls.setEditorText('before disposal')
+  assert.equal(controls.getEditorState().text, 'before disposal')
   app.dispose()
+  const disposedState = controls.getEditorState()
   // Every control must be a safe no-op on the dead surface.
   controls.setEditorText('late')
   controls.setEditorCursor(1)
   controls.insertEditorText('x')
   controls.pasteToEditor('y')
   controls.requestEditorFocus()
-  assert.equal(controls.getEditorState().text, '')
+  assert.deepEqual(controls.getEditorState(), disposedState)
 })
 
 test('advanced editor controls: requestEditorFocus is a no-op while a capturing flow owns the seat', async () => {
@@ -120,7 +123,7 @@ test('advanced editor controls: requestEditorFocus is a no-op while a capturing 
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
-  const controls = app.advancedEditorControlsForTest()
+  const controls = app.advancedEditorControls()
   // An ADVANCED interactive overlay owns the seat: requestEditorFocus must
   // not steal focus from it.
   const lease = app.showAdvancedInteractiveOverlay({
@@ -132,5 +135,10 @@ test('advanced editor controls: requestEditorFocus is a no-op while a capturing 
   controls.requestEditorFocus()
   assert.equal(lease.focused, true, 'requestEditorFocus must not steal the overlay focus')
   lease.close()
+  await vt.waitForRender()
+  controls.requestEditorFocus()
+  vt.sendInput('restored')
+  assert.equal(controls.getEditorState().text, 'restored')
+  assert.equal(controls.getEditorState().focused, true)
   app.stop()
 })

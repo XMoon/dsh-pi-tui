@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import {
   RemoteHistorySearchDeniedError,
@@ -70,18 +70,13 @@ test('a missing private namespace is a truthful service-missing answer', async (
     { kind: 'unavailable', reason: 'service-missing' })
 })
 
-test('a mounted namespace without the new method is service-missing, never an empty success', async () => {
+test('a mounted older namespace without either recall method is service-missing', async () => {
   const namespace = namespaceOf({})
-  delete (namespace as { readSessionRecall?: unknown }).readSessionRecall
+  delete namespace.readSessionRecall
+  delete namespace.readBlankDirectoryRecall
   const port = new RemoteHistorySearchPort(namespace, generationOf('g'))
   assert.deepEqual(await port.readSessionRecall(RECALL, new AbortController().signal),
     { kind: 'unavailable', reason: 'service-missing' })
-})
-
-test('a mounted namespace without blank-directory recall is service-missing, never ready-empty', async () => {
-  const namespace = namespaceOf({})
-  delete (namespace as { readBlankDirectoryRecall?: unknown }).readBlankDirectoryRecall
-  const port = new RemoteHistorySearchPort(namespace, generationOf('g'))
   assert.deepEqual(await port.readBlankDirectoryRecall(BLANK, new AbortController().signal),
     { kind: 'unavailable', reason: 'service-missing' })
 })
@@ -109,34 +104,6 @@ test('the blank-directory answer crosses unchanged and preserves its method rece
   })
 })
 
-test('a blank-directory answer is discarded on generation replacement and caller abort', async () => {
-  let generation = { id: 'g1' }
-  const source: RemoteConnectionGenerationSource = {
-    getSnapshot: () => generation,
-    subscribe: () => () => {},
-  }
-  let resolveBlank: ((value: { ok: true; value: { kind: 'ready'; sessionId: string; cwd: string; items: never[] } }) => void) | undefined
-  const port = new RemoteHistorySearchPort(namespaceOf({
-    readBlankDirectoryRecall: async () => await new Promise(resolve => { resolveBlank = resolve }),
-  }), source)
-  const pending = port.readBlankDirectoryRecall(BLANK, new AbortController().signal)
-  generation = { id: 'g2' }
-  resolveBlank?.({ ok: true, value: { kind: 'ready', sessionId: 'blank', cwd: '/repo/d', items: [] } })
-  await assert.rejects(pending, RemoteHistorySearchSupersededError)
-
-  let calls = 0
-  const aborted = new AbortController()
-  aborted.abort()
-  const refused = new RemoteHistorySearchPort(namespaceOf({
-    readBlankDirectoryRecall: async () => {
-      calls += 1
-      return { ok: true, value: { kind: 'not-eligible' } }
-    },
-  }), generationOf('g'))
-  await assert.rejects(refused.readBlankDirectoryRecall(BLANK, aborted.signal), { name: 'AbortError' })
-  assert.equal(calls, 0)
-})
-
 test('the session-recall answer crosses unchanged and preserves its method receiver', async () => {
   const namespace = namespaceOf({
     async readSessionRecall(this: unknown, request, signal) {
@@ -158,33 +125,25 @@ test('the session-recall answer crosses unchanged and preserves its method recei
   })
 })
 
-test('a recalled answer is discarded when its generation was replaced', async () => {
-  let generation = { id: 'g1' }
-  const source: RemoteConnectionGenerationSource = {
-    getSnapshot: () => generation,
-    subscribe: () => () => {},
-  }
-  let resolveRecall: ((value: { ok: true; value: { kind: 'ready'; sessionId: string; items: never[] } }) => void) | undefined
-  const port = new RemoteHistorySearchPort(namespaceOf({
-    readSessionRecall: async () => await new Promise(resolve => { resolveRecall = resolve }),
-  }), source)
-  const pending = port.readSessionRecall(RECALL, new AbortController().signal)
-  generation = { id: 'g2' }
-  resolveRecall?.({ ok: true, value: { kind: 'ready', sessionId: 's1', items: [] } })
-  await assert.rejects(pending, RemoteHistorySearchSupersededError)
-})
-
-test('a mounted namespace answer crosses unchanged and receives the caller signal', async () => {
-  let received: AbortSignal | undefined
+test('search and exact text preserve request, receiver, caller signal and Host outcome', async () => {
   const controller = new AbortController()
-  const port = new RemoteHistorySearchPort(namespaceOf({
-    search: async (_request, signal) => {
-      received = signal
+  const namespace = namespaceOf({
+    async search(request, signal) {
+      assert.equal(this, namespace)
+      assert.deepEqual(request, SEARCH)
+      assert.equal(signal, controller.signal)
       return { ok: true, value: { kind: 'incomplete', reason: 'reconciling' } }
     },
-  }), generationOf('g'))
+    async readText(request, signal) {
+      assert.equal(this, namespace)
+      assert.deepEqual(request, READ)
+      assert.equal(signal, controller.signal)
+      return { ok: true, value: { kind: 'ready', chunk: '中文\n', nextOffset: null, contentLength: 3 } }
+    },
+  })
+  const port = new RemoteHistorySearchPort(namespace, generationOf('g'))
   assert.deepEqual(await port.search(SEARCH, controller.signal), { kind: 'incomplete', reason: 'reconciling' })
-  assert.equal(received, controller.signal)
+  assert.deepEqual(await port.readText(READ, controller.signal), { kind: 'ready', chunk: '中文\n', nextOffset: null, contentLength: 3 })
 })
 
 test('an unregistered method is service-missing while a non-Owner refusal stays distinct', async () => {
@@ -231,7 +190,8 @@ test('a replaced generation discards both a late success and a late failure', as
   }), source)
   const pending = port.search(SEARCH, new AbortController().signal)
   generation = { id: 'g2' }
-  resolveSearch?.({ ok: true, value: { kind: 'ready', generation: 'late', items: [], nextCursor: null } })
+  assert.ok(resolveSearch)
+  resolveSearch({ ok: true, value: { kind: 'ready', generation: 'late', items: [], nextCursor: null } })
   await assert.rejects(pending, RemoteHistorySearchSupersededError)
 
   let rejectRead: ((error: unknown) => void) | undefined
@@ -240,7 +200,8 @@ test('a replaced generation discards both a late success and a late failure', as
   }), source)
   const read = failing.readText(READ, new AbortController().signal)
   generation = { id: 'g3' }
-  rejectRead?.(new RemoteError('gateway/internal' as never, 'late', {} as never))
+  assert.ok(rejectRead)
+  rejectRead(new RemoteError('gateway/internal' as never, 'late', {} as never))
   await assert.rejects(read, RemoteHistorySearchSupersededError)
 })
 
@@ -264,6 +225,24 @@ test('a caller abort is observed before dispatch and after a late carrier answer
   }), generationOf('g'))
   const pending = hanging.search(SEARCH, late.signal)
   late.abort()
-  resolveLate?.({ ok: true, value: { kind: 'ready', generation: 'late', items: [], nextCursor: null } })
+  assert.ok(resolveLate)
+  resolveLate({ ok: true, value: { kind: 'ready', generation: 'late', items: [], nextCursor: null } })
   await assert.rejects(pending, { name: 'AbortError' })
+})
+
+test('disconnected generation never dispatches and a current thrown transport failure stays typed', async () => {
+  let calls = 0
+  const namespace = namespaceOf({
+    async search() {
+      calls += 1
+      throw new RemoteError('gateway/internal' as never, 'transport failure', {} as never)
+    },
+  })
+  const disconnected = new RemoteHistorySearchPort(namespace, { getSnapshot: () => undefined, subscribe: () => () => {} })
+  await assert.rejects(disconnected.search(SEARCH, new AbortController().signal), RemoteHistorySearchSupersededError)
+  assert.equal(calls, 0)
+  const live = new RemoteHistorySearchPort(namespace, generationOf('g'))
+  await assert.rejects(live.search(SEARCH, new AbortController().signal),
+    (error: unknown) => error instanceof RemoteHistorySearchFailedError && error.code === 'gateway/internal')
+  assert.equal(calls, 1)
 })

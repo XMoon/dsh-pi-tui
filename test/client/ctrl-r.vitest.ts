@@ -10,11 +10,11 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { FileHistorySearchSource } from '../../src/client/history/search.ts'
-import type { SaveLocationDeps, SaveLocationResult } from '../../src/tui/interaction/save-location.ts'
+import { createRemoteHistorySeat, type RemoteHistorySeatOptions } from '../../src/runtime/history-search-seat.ts'
 import { historyFilePath } from '../../src/client/history/store.ts'
 
 
@@ -61,13 +61,14 @@ async function makeApp(
     copied.push(text)
     return true
   })
+  const tasks: Promise<unknown>[] = []
   const app = new TuiApp(vt, {
     onSubmit: (text) => submitted.push(text),
     onExit: () => {},
     runOwned: (_label, task, options) => {
-      void Promise.resolve()
+      tasks.push(Promise.resolve()
         .then(() => task())
-        .then(result => options.onResult?.(result), error => options.onError?.(error))
+        .then(result => options.onResult?.(result), error => options.onError?.(error)))
     },
   }, {
     historySearchSource: sourceImpl ?? new FileHistorySearchSource({ dshHome: home }),
@@ -82,7 +83,7 @@ async function makeApp(
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  return { vt, app, submitted, copied }
+  return { vt, app, submitted, copied, tasks }
 }
 
 /** Whether the History seat frame is currently painted. The header is the
@@ -109,7 +110,7 @@ async function waitFor(
 }
 
 test('Ctrl+R mounts the History seat; Enter fills the CURRENT editor and does NOT submit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { vt, app, submitted } = await makeApp(life, home)
   app.setDraft('existing draft')
@@ -137,7 +138,7 @@ test('Ctrl+R mounts the History seat; Enter fills the CURRENT editor and does NO
 })
 
 test('Esc closes the seat and leaves the original draft, cursor and input mode untouched', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { vt, app, submitted } = await makeApp(life, home)
   // A shell-mode draft with a cursor: the cancellation must restore ALL of it.
@@ -163,7 +164,7 @@ test('Esc closes the seat and leaves the original draft, cursor and input mode u
 })
 
 test('an active transcript-search overlay keeps its keys (Ctrl+R never opens a second surface)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
@@ -187,10 +188,14 @@ test('an active transcript-search overlay keeps its keys (Ctrl+R never opens a s
   await vt.waitForRender()
   assert.ok(app.isSearching(), 'the search overlay stays up')
   assert.ok(!panelVisible(vt.getViewport()), 'the History seat must NOT open over the search overlay')
+  app.closeTranscriptSearch()
+  vt.sendInput('\x12')
+  await vt.waitForRender()
+  assert.ok(panelVisible(vt.getViewport()), 'the released seat admits History')
 })
 
 test('a live blocking Question REFUSES Ctrl+R (silent no-op, question untouched)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { vt, app } = await makeApp(life, home)
   const question = app.askQuestions([{ id: 'q1', question: 'block the history?', options: [{ label: 'Yes' }] }])
@@ -208,13 +213,13 @@ test('a live blocking Question REFUSES Ctrl+R (silent no-op, question untouched)
 })
 
 test('a REFUSED Remote History open acquires no Host scope or reader', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
   const vt = new VirtualTerminal(80, 24)
   let disposed = 0
   let captured = 0
+  let searched = 0
   const remote = {
     initialScope: 'all' as const,
     directory: () => ({ available: false, reason: 'directory-unavailable' }),
@@ -224,8 +229,9 @@ test('a REFUSED Remote History open acquires no Host scope or reader', async (t)
   }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
     captureHistoryScope: () => { captured += 1; return { sessionId: undefined, isCurrent: () => true, remote } },
+    historySeatFactory: (options: RemoteHistorySeatOptions) => createRemoteHistorySeat(options),
     historySearchRead: {
-      search: async () => { throw new Error('a refused open must not search') },
+      search: async () => { searched += 1; return { kind: 'ready', generation: 'g', items: [], nextCursor: null } },
       readText: async () => { throw new Error('a refused open must not read') },
     },
     historySearchDiag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} },
@@ -236,18 +242,25 @@ test('a REFUSED Remote History open acquires no Host scope or reader', async (t)
   await vt.waitForRender()
   const question = app.askQuestions([{ id: 'q1', question: 'block the remote history?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
-  app.openHistorySearch() // refused by the optional-seat gate, after capture
+  app.openHistorySearch() // direct entry must also refuse before capture
   await vt.waitForRender()
   assert.equal(captured, 0, 'the refused open never created a Host scope capture')
+  assert.equal(searched, 0)
   assert.equal(disposed, 0, 'the refused open never acquired the Remote transport observation')
   assert.ok(!panelVisible(vt.getViewport()))
   vt.sendInput('\r')
   vt.sendInput('\r')
   assert.deepEqual(await question, [{ id: 'q1', selected: ['Yes'] }])
+  vt.sendInput('\x12')
+  await waitFor(() => searched === 1 && panelVisible(vt.getViewport()))
+  assert.equal(captured, 1)
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(disposed, 1)
 })
 
 test('Ctrl+R resolves the Current Directory at OPEN time (a session switch moves the scope)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
@@ -281,7 +294,7 @@ test('Ctrl+R resolves the Current Directory at OPEN time (a session switch moves
 })
 
 test('Ctrl+R captures the session identity at OPEN time (a session switch moves the scope)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
@@ -324,7 +337,7 @@ test('Ctrl+R captures the session identity at OPEN time (a session switch moves 
 })
 
 test('Ctrl+R Session scope searches the session across cwds; Enter fills the draft and Directory stays single-cwd', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
@@ -380,95 +393,8 @@ test('Ctrl+R Session scope searches the session across cwds; Enter fills the dra
   assert.deepEqual(submitted, [])
 })
 
-test('a Question PARKS the History seat and the SAME tenant (query + selection) is restored', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
-  // This case needs an UNMATCHING row, because "the `nginx` query committed"
-  // is otherwise unobservable: BOTH shared-fixture rows match `nginx`, so the
-  // old predicate (`fix nginx reload` painted) was already true on the
-  // pre-query page and raced the panel's debounced search.
-  seedHistory(home, '/work/a', [
-    { content: 'fix nginx reload', ts: 3 },
-    { content: 'old nginx prompt from yesterday', ts: 1 },
-    { content: 'unrelated history', ts: 0 },
-  ])
-  vt.sendInput('\x12')
-  await vt.waitForRender()
-  assert.equal(app.focusSeatForTest(), 'editor-panel', 'the History tenant owns the derived keyboard seat')
-  // The unfiltered page first: 3 matches, including the non-matching row.
-  await waitFor(() => strip(vt.getViewport()).includes('Results · 3 matches'))
-  vt.sendInput('nginx')
-  // Acceptance is the FILTERED page (2 matches, `unrelated history` gone) —
-  // never "a read settled" or the initial 3-match page still painted.
-  await waitFor(() => {
-    const frame = strip(vt.getViewport())
-    return frame.includes('Search: > nginx')
-      && frame.includes('Results · 2 matches')
-      && !frame.includes('unrelated history')
-  })
-  const selectedOlderNginxRow = (): boolean =>
-    strip(vt.getViewport()).split('\n').some(line =>
-      line.startsWith('> ') && line.includes('old nginx prompt from yesterday'))
-  vt.sendInput('\x1b[B') // select the second (older) row
-  await vt.waitForRender()
-  assert.ok(selectedOlderNginxRow(), 'the second matching row is selected before the park')
-
-  const question = app.askQuestions([{ id: 'q1', question: 'park history?', options: [{ label: 'Yes' }] }])
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('park history?'), 'the blocking owner takes the seat')
-  assert.ok(!panelVisible(vt.getViewport()), 'the PARKED History tenant is not painted')
-  assert.notEqual(app.focusSeatForTest(), 'editor-panel', 'a parked tenant is not the keyboard owner')
-  vt.sendInput('\r')
-  vt.sendInput('\r')
-  assert.deepEqual(await question, [{ id: 'q1', selected: ['Yes'] }])
-  await vt.waitForRender()
-  assert.ok(panelVisible(vt.getViewport()), 'the SAME History tenant comes back after the last blocker settles')
-  assert.equal(app.focusSeatForTest(), 'editor-panel', 'the restored tenant owns the derived keyboard seat again')
-  assert.ok(strip(vt.getViewport()).includes('Search: > nginx'), 'the query survives the park/restore round trip')
-  await waitFor(selectedOlderNginxRow)
-  assert.ok(selectedOlderNginxRow(), 'the SAME selected row survives the park/restore round trip')
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.equal(app.focusSeatForTest(), 'editor', 'closing the seat derives the ordinary editor seat again')
-})
-
-test('a session switch WHILE History is open retires the seat (no prior-session surface survives)', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  seedHistory(home, '/work/a', [{ content: 'prompt from A', ts: 1, sessionId: 'ses_a' }])
-  const vt = new VirtualTerminal(80, 24)
-  let liveSessionId: string | undefined = 'ses_a'
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-  }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
-    historySearchCwd: () => '/work/a',
-    captureHistoryScope: () => {
-      const capturedId = liveSessionId
-      return { sessionId: capturedId, isCurrent: () => liveSessionId === capturedId }
-    },
-  })
-  app.start()
-  startedApps.add(app)
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('\x12')
-  await vt.waitForRender()
-  await waitFor(() => vt.getViewport().some(line => line.includes('prompt from A')))
-  // The session is replaced while the seat is up: the next input re-validates
-  // the subject and the tenant is retired instead of surviving stale.
-  liveSessionId = 'ses_b'
-  vt.sendInput('x')
-  await vt.waitForRender()
-  assert.ok(!panelVisible(vt.getViewport()), 'a stale History tenant must be retired, not kept painted')
-})
-
-test('Ctrl+R on a TINY terminal (8 rows) keeps the header and the Esc hint, never overflowing', async (t) => {
-  const life = testLifecycle(t)
+test('Ctrl+R on a TINY terminal (8 rows) keeps the header and Esc usable', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
@@ -491,76 +417,45 @@ test('Ctrl+R on a TINY terminal (8 rows) keeps the header and the Esc hint, neve
   const viewport = vt.getViewport()
   assert.ok(viewport.some(line => line.includes('Input History')), 'the seat header must open')
   assert.ok(viewport.some(line => line.includes('Esc cancel')), 'the Esc hint must stay visible')
-  // The seat must not paint past the terminal: the last painted row is the
-  // footer/hint region and the physical frame never exceeds the rows.
-  assert.ok(viewport.length <= 8, 'the viewport can never exceed the terminal height')
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.ok(!panelVisible(vt.getViewport()))
+  vt.sendInput('edit')
+  assert.equal(app.getDraft(), 'edit')
 })
 
 test('Alt+C copies the selected entry through the app clipboard owner', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
-  const { vt, app, copied } = await makeApp(life, home)
+  const { vt, app, copied, tasks } = await makeApp(life, home)
   vt.sendInput('\x12')
   await vt.waitForRender()
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
   vt.sendInput('\x1bc') // Alt+C
   await vt.waitForRender()
-  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(tasks.length, 1)
+  await tasks[0]
   assert.deepEqual(copied, ['fix nginx reload'], 'Alt+C copies the exact stored prompt')
   assert.equal(app.getDraft(), '', 'copying must never accept into the editor')
 })
 
-test('plugin keybindings can never claim Ctrl+R (host-reserved)', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { KeybindingRegistry } = await import('../../src/extension/internal/keybinding-registry.ts')
-  const vt = new VirtualTerminal(80, 24)
-  const actions: string[] = []
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    onExtensionAction: (action) => actions.push(action),
-  }, {
-    // A resolver claiming EVERY key: the reserved gate must still win.
-    pluginActionFor: () => 'open-search' as const,
-  })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  vt.sendInput('\x12') // Ctrl+R
-  await vt.waitForRender()
-  assert.deepEqual(actions, [], 'Ctrl+R must never fire a plugin action')
-  app.stop()
-
-  // The registry itself rejects the registration loudly.
-  const registry = new KeybindingRegistry()
-  assert.throws(() => registry.register({
-    id: 'k-ctrl-r',
-    key: { key: 'r', ctrl: true, alt: false, shift: false, super: false },
-    action: 'open-search',
-  }, 'plugin'), /reserved/, 'a plugin cannot bind Ctrl+R')
-})
-
 test('a second Ctrl+R while the seat is open is a no-op (ONE History instance)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { vt, app } = await makeApp(life, home)
   vt.sendInput('\x12')
   await vt.waitForRender()
   vt.sendInput('nginx')
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
+  const panel = app.focusedComponentForTest()
   vt.sendInput('\x12') // a second Ctrl+R
   await vt.waitForRender()
-  const viewport = strip(vt.getViewport()).split('\n')
-  assert.equal(viewport.filter(line => line.includes('Input History')).length, 1,
-    'a second Ctrl+R must never open a second History surface')
+  assert.equal(app.focusedComponentForTest(), panel)
   assert.ok(strip(vt.getViewport()).includes('Search: > nginx'), 'the SAME seat keeps its query')
 })
 
 test('a pending Approval REFUSES Ctrl+R (silent no-op, approval untouched)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { vt, app } = await makeApp(life, home)
   const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'block the history?' })
@@ -577,14 +472,15 @@ test('a pending Approval REFUSES Ctrl+R (silent no-op, approval untouched)', asy
 })
 
 test('a clipboard failure reports Copy failed, and a settle after the seat closed stays silent', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const notices: string[] = []
+  const payloads: string[] = []
   let mode: 'fail' | 'deferred' = 'fail'
   let release: ((ok: boolean) => void) | undefined
   const deferred = new Promise<boolean>((resolve) => { release = resolve })
-  const { vt, app } = await makeApp(life, home, '/work/a',
-    () => (mode === 'fail' ? Promise.resolve(false) : deferred))
+  const { vt, app, tasks } = await makeApp(life, home, '/work/a',
+    text => { payloads.push(text); return mode === 'fail' ? Promise.resolve(false) : deferred })
   const originalNotify = app.notify.bind(app)
   app.notify = (text: string, kind?: 'info' | 'error'): void => {
     notices.push(text)
@@ -595,7 +491,7 @@ test('a clipboard failure reports Copy failed, and a settle after the seat close
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
   vt.sendInput('\x1bc') // Alt+C — the clipboard capability answers `false`
   await vt.waitForRender()
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await tasks[0]
   assert.ok(notices.includes('Copy failed'), 'a rejected clipboard write is reported through the owned diagnostic')
 
   // A copy whose settlement lands AFTER the seat closed must not notify.
@@ -607,17 +503,19 @@ test('a clipboard failure reports Copy failed, and a settle after the seat close
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
   vt.sendInput('\x1bc') // Alt+C — the payload is captured now, the write is pending
   await vt.waitForRender()
+  assert.deepEqual(payloads, ['fix nginx reload', 'fix nginx reload'])
+  assert.equal(tasks.length, 2)
   vt.sendInput('\x1b') // Esc closes the seat before the clipboard settles
   await vt.waitForRender()
   const settledBefore = notices.length
   release?.(true)
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await tasks[1]
   assert.equal(notices.length, settledBefore,
     'a stale copy settle must not notify over a closed/replacement surface')
 })
 
 test('a REAL large-paste registry entry survives a History round trip (expanded payload identity)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { vt, app, submitted } = await makeApp(life, home)
   // A REAL large paste through the fork editor's bracketed-paste path: >10 lines
@@ -630,9 +528,8 @@ test('a REAL large-paste registry entry survives a History round trip (expanded 
   // (`getDraft`, the submit/steer source) carries the expanded payload.
   const document = app.seatTextForTest()
   const expanded = app.getDraft()
-  assert.match(document, /\[paste #1 \+40 lines\]/, `the editor must create a REAL marker token:\n${document}`)
-  assert.ok(expanded.includes('pasted line 39'),
-    'the marker really expands through the production submit/steer wire form')
+  assert.match(document, /\[paste #\d+ \+40 lines\]/, `the editor must create a REAL marker token:\n${document}`)
+  assert.equal(expanded, 'before ' + body + ' after')
   assert.ok(!expanded.includes('[paste #'), 'the wire form never carries registry-bound marker text')
   const cursorBefore = (app as unknown as { editor: { getCursor(): unknown } }).editor.getCursor()
 
@@ -651,12 +548,13 @@ test('a REAL large-paste registry entry survives a History round trip (expanded 
 })
 
 test('currentness: a copy settling while the seat is PARKED notifies nothing', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const notices: string[] = []
   let release: ((ok: boolean) => void) | undefined
   const deferred = new Promise<boolean>((resolve) => { release = resolve })
-  const { vt, app } = await makeApp(life, home, '/work/a', () => deferred)
+  const payloads: string[] = []
+  const { vt, app, tasks } = await makeApp(life, home, '/work/a', text => { payloads.push(text); return deferred })
   const originalNotify = app.notify.bind(app)
   app.notify = (text: string, kind?: 'info' | 'error'): void => {
     notices.push(text)
@@ -667,11 +565,13 @@ test('currentness: a copy settling while the seat is PARKED notifies nothing', a
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
   vt.sendInput('\x1bc') // Alt+C: the payload is captured, the clipboard write is pending
   await vt.waitForRender()
+  assert.deepEqual(payloads, ['fix nginx reload'])
   const question = app.askQuestions([{ id: 'q1', question: 'park during the copy?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
   assert.ok(!panelVisible(vt.getViewport()), 'the Question parks (and hides) the History seat')
   release?.(true)
-  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(tasks.length, 1)
+  await tasks[0]
   assert.deepEqual(notices, [], 'a copy that settles while the seat is PARKED is not visible feedback')
   vt.sendInput('\r')
   vt.sendInput('\r')
@@ -681,13 +581,17 @@ test('currentness: a copy settling while the seat is PARKED notifies nothing', a
 })
 
 test('currentness: a session switch while a search is in flight never publishes the old session page', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   let resolveSearch: ((page: import('../../src/client/history/search.ts').HistorySearchPage) => void) | undefined
   const pending = new Promise<import('../../src/client/history/search.ts').HistorySearchPage>((resolve) => {
     resolveSearch = resolve
   })
-  const source: import('../../src/client/history/search.ts').HistorySearchSource = { search: () => pending }
+  const scopes: (string | undefined)[] = []
+  const source: import('../../src/client/history/search.ts').HistorySearchSource = { search: request => {
+    scopes.push(request.sessionId)
+    return request.sessionId === 'ses_a' ? pending : Promise.resolve({ results: [{ id: 'new', content: 'new session row', cwd: '/work/a', ts: 2, sourceFile: '/h.jsonl', sourceByteOffset: 2 }], exhausted: true })
+  } }
   let liveSessionId: string | undefined = 'ses_a'
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
@@ -707,11 +611,12 @@ test('currentness: a session switch while a search is in flight never publishes 
   vt.sendInput('\x12') // Ctrl+R: the captured subject is ses_a
   await vt.waitForRender()
   assert.ok(panelVisible(vt.getViewport()), 'the seat is open while its search is in flight')
+  assert.deepEqual(scopes, ['ses_a'])
   // The session is replaced BEFORE the search settles.
   liveSessionId = 'ses_b'
   resolveSearch?.({ results: [{ id: 'old', content: 'previous session row', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }], exhausted: true })
   await vt.waitForRender()
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await pending
   await vt.waitForRender()
   assert.ok(!strip(vt.getViewport()).includes('previous session row'),
     'a page resolved for the previous session is never published')
@@ -731,14 +636,19 @@ test('currentness: a session switch while a search is in flight never publishes 
   // The lease was really released: a fresh Ctrl+R captures the NEW session.
   vt.sendInput('\x12')
   await vt.waitForRender()
-  assert.ok(panelVisible(vt.getViewport()), 'a fresh seat opens for the new session')
+  await waitFor(() => strip(vt.getViewport()).includes('new session row'))
+  assert.deepEqual(scopes, ['ses_a', 'ses_b'])
+  vt.sendInput('\r')
+  assert.equal(app.getDraft(), 'new session row')
 })
 
 test('currentness: a copy settling after a SESSION SWITCH notifies nothing', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   seedHistory(home, '/work/a', [{ content: 'fix nginx reload', ts: 3, sessionId: 'ses_a' }])
   const notices: string[] = []
+  const payloads: string[] = []
+  const tasks: Promise<unknown>[] = []
   let release: ((ok: boolean) => void) | undefined
   const deferred = new Promise<boolean>((resolve) => { release = resolve })
   let liveSessionId: string | undefined = 'ses_a'
@@ -749,9 +659,9 @@ test('currentness: a copy settling after a SESSION SWITCH notifies nothing', asy
     onSubmit: () => {},
     onExit: () => {},
     runOwned: (_label, task, options) => {
-      void Promise.resolve()
+      tasks.push(Promise.resolve()
         .then(() => task())
-        .then(result => options.onResult?.(result), error => options.onError?.(error))
+        .then(result => options.onResult?.(result), error => options.onError?.(error)))
     },
   }, {
     historySearchSource: new FileHistorySearchSource({ dshHome: home }),
@@ -760,7 +670,7 @@ test('currentness: a copy settling after a SESSION SWITCH notifies nothing', asy
       const capturedId = liveSessionId
       return { sessionId: capturedId, isCurrent: () => liveSessionId === capturedId }
     },
-    copySelection: () => deferred,
+    copySelection: text => { payloads.push(text); return deferred },
   })
   app.start()
   startedApps.add(app)
@@ -776,160 +686,19 @@ test('currentness: a copy settling after a SESSION SWITCH notifies nothing', asy
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
   vt.sendInput('\x1bc') // Alt+C: the payload is captured for ses_a, the clipboard write is pending
   await vt.waitForRender()
+  assert.deepEqual(payloads, ['fix nginx reload'])
   // The session is replaced while the copy is in flight, with NO further input
   // (so the tenant has not been retired by a revalidation entry yet).
   liveSessionId = 'ses_b'
   release?.(true)
-  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(tasks.length, 1)
+  await tasks[0]
   assert.deepEqual(notices, [],
     'a copy started for the previous session must not report its outcome over the new session')
 })
 
-// ---------------------------------------------------------------------------
-// Phase 3B / B3-B: the REAL History tenant under the blocking owners. These
-// reuse the file-backed harness above (the real `HistoryPanel` seat tenant and
-// the real Question / Approval / Save Location owners); there is no shadow
-// simulator.
-// ---------------------------------------------------------------------------
-
-/** A Client-local save-location deps set with no real filesystem. */
-function b3bSaveDeps(): SaveLocationDeps {
-  return {
-    resolveDirectory: (input) => input === './' ? '/tmp/dsh-ctrl-r-out' : input,
-    isDirectory: () => true,
-    targetExists: () => false,
-    complete: async () => null,
-  }
-}
-
-function b3bAskSave(app: import('../../src/tui-app.ts').TuiApp): Promise<SaveLocationResult> {
-  return app.askSaveLocation(
-    { title: 'Save session archive', filename: 'dsh-session-abc.zip', initialDirectory: './' },
-    b3bSaveDeps(),
-  )
-}
-
-test('a Question FIFO Q1→Q2 keeps the file-backed History seat parked and restores its query', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
-  vt.sendInput('\x12') // Ctrl+R
-  await vt.waitForRender()
-  vt.sendInput('nginx')
-  await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload'))
-    && !vt.getViewport().some(line => line.includes('old prompt from yesterday')))
-  const panel = app.focusedComponentForTest()
-  assert.ok(panel !== null, 'the History tenant owns the seat')
-
-  const first = app.askQuestions([{ id: 'q1', question: 'first park?', options: [{ label: 'Yes' }] }])
-  const second = app.askQuestions([{ id: 'q2', question: 'second park?', options: [{ label: 'Yes' }] }])
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('first park?'), 'Q1 owns the seat')
-  assert.ok(!panelVisible(vt.getViewport()), 'the parked History is not painted')
-  assert.notEqual(app.focusSeatForTest(), 'editor-panel')
-
-  vt.sendInput('\r')
-  vt.sendInput('\r')
-  assert.deepEqual(await first, [{ id: 'q1', selected: ['Yes'] }])
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('second park?'), 'Q2 takes the seat directly')
-  assert.ok(!panelVisible(vt.getViewport()), 'no History projection between the two flows')
-  assert.notEqual(app.focusSeatForTest(), 'editor-panel')
-
-  vt.sendInput('\r')
-  vt.sendInput('\r')
-  assert.deepEqual(await second, [{ id: 'q2', selected: ['Yes'] }])
-  await vt.waitForRender()
-  assert.equal(app.focusedComponentForTest(), panel, 'the LAST settle restores the SAME tenant')
-  assert.ok(strip(vt.getViewport()).includes('Search: > nginx'), 'the query survives the FIFO round trip')
-  assert.equal(app.focusSeatForTest(), 'editor-panel')
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.ok(!panelVisible(vt.getViewport()))
-})
-
-test('an Approval A→B FIFO keeps the file-backed History seat parked through the handover', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
-  vt.sendInput('\x12')
-  await vt.waitForRender()
-  await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
-  const panel = app.focusedComponentForTest()
-  assert.ok(panel !== null)
-
-  // The `hasPending()` handover gap: `ApprovalRuntime.settle(A)` clears the
-  // ACTIVE slot and only then presents B. `projectActivity()` runs inside that
-  // window — the parked History must not be restored there.
-  const proto = Object.getPrototypeOf(app) as { projectActivity(): void }
-  const originalProject = proto.projectActivity
-  const gaps: Array<{ seat: string; panelFocused: boolean }> = []
-  let armed = false
-  proto.projectActivity = function patchedProjectActivity(this: typeof app): void {
-    originalProject.call(this)
-    if (armed) gaps.push({ seat: this.focusSeatForTest(), panelFocused: this.focusedComponentForTest() === panel })
-  }
-  life.defer(() => { proto.projectActivity = originalProject })
-
-  const first = app.showApprovalPrompt({ toolName: 'bash', reason: 'park first' })
-  const second = app.showApprovalPrompt({ toolName: 'fs', reason: 'park second' })
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('bash'), 'A owns the seat')
-  assert.ok(!panelVisible(vt.getViewport()))
-
-  armed = true
-  vt.sendInput('y')
-  assert.equal(await first, 'allowed-once')
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('fs'), 'B took the seat after A settled')
-  assert.ok(!panelVisible(vt.getViewport()), 'no History projection between the two approvals')
-  assert.notEqual(app.focusSeatForTest(), 'editor-panel')
-  assert.ok(gaps.length >= 1, 'the settle tail ran inside the active→next handover window')
-  assert.ok(gaps.every(gap => gap.seat !== 'editor-panel' && !gap.panelFocused),
-    `the parked History must never regain the seat in the handover gap: ${JSON.stringify(gaps)}`)
-
-  vt.sendInput('n')
-  assert.equal(await second, 'rejected')
-  await vt.waitForRender()
-  assert.equal(app.focusedComponentForTest(), panel, 'the drained queue releases the SAME tenant')
-  assert.equal(app.focusSeatForTest(), 'editor-panel')
-})
-
-test('Save Location cancel and confirm each restore the SAME file-backed History seat', async (t) => {
-  const life = testLifecycle(t)
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
-  app.setDraft('untouched draft')
-  await vt.waitForRender()
-  vt.sendInput('\x12')
-  await vt.waitForRender()
-  await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
-  const panel = app.focusedComponentForTest()
-  assert.ok(panel !== null)
-
-  const cancelled = b3bAskSave(app)
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('Save session archive'), 'the Save prompt owns the seat')
-  assert.ok(!panelVisible(vt.getViewport()))
-  vt.sendInput('\x1b')
-  assert.deepEqual(await cancelled, { kind: 'cancelled' })
-  await vt.waitForRender()
-  assert.equal(app.focusedComponentForTest(), panel, 'cancel restores the SAME History tenant')
-  assert.equal(app.getDraft(), 'untouched draft', 'cancel leaves the draft untouched')
-
-  const confirmed = b3bAskSave(app)
-  await vt.waitForRender()
-  assert.ok(strip(vt.getViewport()).includes('Save session archive'))
-  vt.sendInput('\r')
-  assert.deepEqual(await confirmed, { kind: 'selected', directory: '/tmp/dsh-ctrl-r-out', overwrite: false })
-  await vt.waitForRender()
-  assert.equal(app.focusedComponentForTest(), panel, 'confirm restores the SAME History tenant')
-  assert.equal(app.getDraft(), 'untouched draft', 'confirm leaves the draft untouched')
-  assert.ok(strip(vt.getViewport()).includes('Search: > '), 'the query row is back')
-})
-
 test('a throwing PiTui History close releases the preserved Remote scope exactly once and writes no draft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')

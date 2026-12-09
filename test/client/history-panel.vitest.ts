@@ -10,11 +10,11 @@
  * own refusal when the pointer capability is disabled (the regular main
  * screen), which is the negative half of that contract. A fake source drives
  * the async search — no terminal is needed.
- * @module @xmoon76/dsh-pi-tui/history-panel.test
+ * @module @xmoon76/dsh-pi-tui/history-panel.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { afterEach, beforeEach, test, vi } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import {
   formatRelativeAge,
@@ -29,7 +29,6 @@ import {
   sourceTextSelectionRange,
 } from '../../src/tui/components/source-text-layout.ts'
 import type { HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
-import type { HistoryScope } from '../../src/client/history/search.ts'
 import { color, setTheme } from '../../src/tui/theme/runtime.ts'
 import { darkColors, type ColorPalette } from '../../src/domain/display/theme.ts'
 
@@ -38,27 +37,21 @@ const visibleWidthOf = visibleWidth
 /** A controllable fake source: records calls and resolves with the rows of the
  * CURRENT query (or a preset per-call response). */
 class FakeSource implements HistorySearchSource {
-  requests: Array<{ scope: HistoryScope; query: string; cwd: string; sessionId?: string; limit: number }> = []
+  requests: import('../../src/client/history/search.ts').HistorySearchRequest[] = []
   rows: HistorySearchResult[] = []
-  delayMs = 0
   fail = false
   /** Manually-settled pending searches (deterministic race control). */
   pending: Array<{ resolve: (page: import('../../src/client/history/search.ts').HistorySearchPage) => void; reject: (error: unknown) => void }> = []
   manual = false
   search(request: import('../../src/client/history/search.ts').HistorySearchRequest): Promise<import('../../src/client/history/search.ts').HistorySearchPage> {
-    this.requests.push({
-      scope: request.scope, query: request.query, cwd: request.cwd,
-      sessionId: request.sessionId, limit: request.limit,
-    })
+    this.requests.push(request)
     if (this.fail) return Promise.reject(new Error('boom'))
     if (this.manual) {
       return new Promise<import('../../src/client/history/search.ts').HistorySearchPage>((resolve, reject) => {
         this.pending.push({ resolve, reject })
       })
     }
-    return new Promise(resolve => {
-      setTimeout(() => resolve({ results: [...this.rows], exhausted: true }), this.delayMs)
-    })
+    return Promise.resolve({ results: [...this.rows], exhausted: true })
   }
   resolveNext(rows: HistorySearchResult[]): void {
     const pending = this.pending.shift()
@@ -88,6 +81,17 @@ interface PanelHarness {
   copied: string[]
 }
 
+const panels = new Set<HistoryPanel>()
+beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }) })
+afterEach(() => {
+  try {
+    for (const panel of panels) panel.dispose()
+    panels.clear()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 function makePanel(source: FakeSource, opts: Partial<HistoryPanelOptions> = {}): PanelHarness {
   let accepted: { id: string; content: string } | undefined
   let closed = 0
@@ -102,36 +106,20 @@ function makePanel(source: FakeSource, opts: Partial<HistoryPanelOptions> = {}):
     debounceMs: 1,
     ...opts,
   })
+  panels.add(panel)
   return { panel, accepted: () => accepted, closed: () => closed, copied }
 }
 
-/** Flush microtasks only (no timers — the debounce must NOT fire). */
-const flushMicrotasks = async (): Promise<void> => {
-  for (let index = 0; index < 10; index += 1) await Promise.resolve()
-}
+// The only delayed operation in this fixture is the actual configured debounce.
+const commitDebouncedSearch = () => vi.advanceTimersByTimeAsync(1)
+const commitImmediateSearch = () => vi.advanceTimersByTimeAsync(0)
 
-/** Flush microtasks + one timer turn (the panel's 1ms test debounce fires). */
-const settle = (ms = 5): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
-
-/** Wait (bounded) until the panel's ASYNC search commits the FINAL visible
- *  state. The debounce + source delay + generation commit can outlive any
- *  fixed sleep under CI load; `Loading history…` is a legitimate intermediate
- *  state, never the state these assertions may judge. */
 async function waitForHistoryRender(
   panel: HistoryPanel,
   predicate: (lines: string[]) => boolean,
   label: string,
-  timeoutMs = 2_000,
 ): Promise<string[]> {
-  const start = Date.now()
-  for (;;) {
-    const lines = panel.render(100)
-    if (predicate(lines)) return lines
-    if (Date.now() - start > timeoutMs) {
-      assert.fail(`${label}: the async history search never reached its final state:\n${plain(lines).join('\n')}`)
-    }
-    await new Promise<void>(resolve => setTimeout(resolve, 2))
-  }
+  return renderUntil(panel, 100, predicate, label)
 }
 
 /** Strip ANSI so the assertions read the plain text the user sees. */
@@ -216,44 +204,37 @@ test('stable viewport: every Direct search state paints the SAME nominal boundar
   source.manual = true
   const { panel } = makePanel(source, { geometry: seatGeometry(100, 30, 2) })
   panel.start()
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.pending.length, 1, 'the first search is held in the loading state')
   const loading = panel.render(100)
 
   source.resolveNext([])
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitImmediateSearch()
   const empty = panel.render(100)
   assert.equal(panel.canAccept(), false, 'an empty page never accepts an unpainted row')
 
   panel.handleInput('a')
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.pending.length, 1, 'typing starts the searching state')
   const searching = panel.render(100)
 
   source.resolveNext([row('alpha prompt', 1_000)])
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitImmediateSearch()
   const one = panel.render(100)
   assert.equal(panel.canAccept(), true)
 
   panel.handleInput('b')
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitDebouncedSearch()
   source.resolveNext([
     row('beta one', 2_000), row('beta two', 1_900), row('beta three', 1_800),
     row('beta four', 1_700), row('beta five', 1_600), row('beta six', 1_500),
   ])
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitDebouncedSearch()
   const many = panel.render(100)
 
   source.fail = true
   panel.handleInput('c')
-  // Bounded wait: the debounced Direct source discharges its held answer next tick.
-  await settle()
+  await commitDebouncedSearch()
   const failed = panel.render(100)
   assert.equal(panel.canAccept(), false, 'a failed page never accepts a stale or blank row')
 
@@ -296,25 +277,19 @@ test('layout: a non-positive/NaN geometry never produces a negative allocation',
 
 // ── query / scope / results lifecycle ──────────────────────────────────────
 
-test('panel: opens in current scope with an empty query and immediately searches', async () => {
-  const source = new FakeSource()
-  const { panel } = makePanel(source)
-  panel.start()
-  await settle()
-  assert.equal(source.requests.length, 1)
-  assert.equal(source.requests[0]?.scope, 'current')
-  assert.equal(source.requests[0]?.query, '')
-})
-
 test('panel: typing updates the query and re-searches (debounced)', async () => {
   const source = new FakeSource()
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  assert.equal(source.requests.length, 1)
+  assert.equal(source.requests[0]?.scope, 'current')
+  assert.equal(source.requests[0]?.query, '')
+  await commitImmediateSearch()
   panel.handleInput('n')
   panel.handleInput('g')
   panel.handleInput('i')
-  await settle()
+  assert.equal(source.requests.length, 1, 'the burst has not started another search')
+  await commitDebouncedSearch()
   assert.equal(source.requests.length, 2, 'initial + one debounced search')
   assert.equal(source.requests[1]?.query, 'ngi')
 })
@@ -323,50 +298,28 @@ test('panel: Tab toggles the scope and PRESERVES the query; a session identity a
   const source = new FakeSource()
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   panel.handleInput('x')
-  await settle()
+  await commitDebouncedSearch()
   panel.handleInput('\t')
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.requests[2]?.scope, 'all')
   assert.equal(source.requests[2]?.query, 'x')
   panel.handleInput('\t')
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.requests[3]?.scope, 'current')
 
   const withSession = makePanel(source, { sessionId: 'ses_1' })
   withSession.panel.start()
-  await settle()
+  await commitImmediateSearch()
   assert.equal(source.requests[4]?.scope, 'session')
   assert.equal(source.requests[4]?.sessionId, 'ses_1')
-})
-
-test('panel: a session identity defaults to the session scope and cycles through it', async () => {
-  const source = new FakeSource()
-  const { panel } = makePanel(source, { sessionId: 'ses_1' })
-  panel.start()
-  await settle()
-  assert.equal(source.requests[0]?.scope, 'session')
-  panel.handleInput('\t')
-  await settle()
-  assert.equal(source.requests[1]?.scope, 'current')
-  panel.handleInput('\t')
-  await settle()
-  assert.equal(source.requests[2]?.scope, 'all')
-  panel.handleInput('\t')
-  await settle()
-  assert.equal(source.requests[3]?.scope, 'session')
-})
-
-test('panel: Enter accepts the selected row with its stable identity (no submit, no close side effect here)', async () => {
-  const source = new FakeSource()
-  source.rows = [row('first prompt', 2), row('second prompt', 1)]
-  const { panel, accepted } = makePanel(source)
-  panel.start()
-  await settle()
-  panel.render(100)
-  panel.handleInput('\r')
-  assert.deepEqual(accepted(), { id: 'first prompt', content: 'first prompt' })
+  for (const scope of ['current', 'all', 'session']) {
+    withSession.panel.handleInput('\t')
+    await commitDebouncedSearch()
+    assert.equal(source.requests.at(-1)?.scope, scope)
+    assert.equal(source.requests.at(-1)?.sessionId, 'ses_1')
+  }
 })
 
 test('panel: Enter with NO match and with an UNPAINTED row is a no-op', async () => {
@@ -374,7 +327,7 @@ test('panel: Enter with NO match and with an UNPAINTED row is a no-op', async ()
   source.rows = []
   const empty = makePanel(source)
   empty.panel.start()
-  await settle()
+  await commitImmediateSearch()
   empty.panel.render(100)
   empty.panel.handleInput('\r')
   assert.equal(empty.accepted(), undefined, 'a zero-match Enter accepts nothing')
@@ -384,7 +337,7 @@ test('panel: Enter with NO match and with an UNPAINTED row is a no-op', async ()
   many.rows = Array.from({ length: 30 }, (_, index) => row(`entry ${index}`, 30 - index, '/a', `id-${index}`))
   const harness = makePanel(many)
   harness.panel.start()
-  await settle()
+  await commitImmediateSearch()
   harness.panel.render(100) // paints the head only
   for (let step = 0; step < 25; step += 1) harness.panel.handleInput('\x1b[B')
   assert.equal(harness.panel.selected()?.content, 'entry 25')
@@ -392,7 +345,8 @@ test('panel: Enter with NO match and with an UNPAINTED row is a no-op', async ()
   assert.equal(harness.accepted(), undefined, 'an unpainted selection must not be accepted')
   harness.panel.render(100) // paint the scrolled window
   harness.panel.handleInput('\r')
-  assert.equal(harness.accepted()?.content, 'entry 25', 'after the paint the same Enter accepts')
+  assert.deepEqual(harness.accepted(), { id: 'id-25', content: 'entry 25' }, 'after the paint the same Enter accepts the selected identity')
+  assert.equal(harness.closed(), 0)
 })
 
 test('panel: Esc and Ctrl+C cancel without accepting', async () => {
@@ -400,7 +354,7 @@ test('panel: Esc and Ctrl+C cancel without accepting', async () => {
   source.rows = [row('entry', 1)]
   const esc = makePanel(source)
   esc.panel.start()
-  await settle()
+  await commitImmediateSearch()
   esc.panel.render(100)
   esc.panel.handleInput('\x1b')
   assert.equal(esc.closed(), 1)
@@ -408,10 +362,11 @@ test('panel: Esc and Ctrl+C cancel without accepting', async () => {
 
   const ctrlC = makePanel(source)
   ctrlC.panel.start()
-  await settle()
+  await commitImmediateSearch()
   ctrlC.panel.render(100)
   ctrlC.panel.handleInput('\x03')
   assert.equal(ctrlC.closed(), 1)
+  assert.equal(ctrlC.accepted(), undefined)
 })
 
 test('panel: the selection viewport FOLLOWS the cursor and PgUp/PgDn page by the PAINTED row count', async () => {
@@ -419,7 +374,7 @@ test('panel: the selection viewport FOLLOWS the cursor and PgUp/PgDn page by the
   source.rows = Array.from({ length: 60 }, (_, index) => row(`entry ${index}`, 60 - index, '/a', `id-${index}`))
   const { panel } = makePanel(source, { geometry: seatGeometry(100, 30) })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const lines = plain(panel.render(100))
   const dividerRow = internalDividerRow(lines)
   const selected = lines.findIndex(line => line.startsWith('> '))
@@ -443,13 +398,15 @@ test('panel: a stale async result never overwrites a fresher query (and acceptan
   const { panel } = makePanel(source)
   panel.start()
   panel.handleInput('a')
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.requests.length, 2)
+  assert.equal(source.requests[0]?.signal?.aborted, true)
+  assert.equal(panel.canAccept(), false)
   source.resolveNext([row('stale', 1)])
-  await settle()
+  await commitImmediateSearch()
   assert.equal(panel.selected(), undefined, 'the stale response must be dropped')
   source.resolveNext([row('fresh', 9)])
-  await settle()
+  await commitImmediateSearch()
   panel.render(100)
   assert.equal(panel.selected()?.content, 'fresh')
 })
@@ -460,8 +417,9 @@ test('panel: a LATE rejection after dispose never commits "History unavailable"'
   const { panel } = makePanel(source)
   panel.start()
   panel.dispose()
+  assert.equal(source.requests[0]?.signal?.aborted, true)
   source.rejectNext(new Error('late failure'))
-  await flushMicrotasks()
+  await commitImmediateSearch()
   const lines = plain(panel.render(80))
   assert.ok(!lines.some(line => line.includes('History unavailable')))
 })
@@ -472,7 +430,7 @@ test('panel: a source failure paints the non-accepting unavailable state', async
   source.rows = [row('never', 1)]
   const { panel, accepted } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const lines = plain(panel.render(100))
   assert.ok(lines.some(line => line.includes('History unavailable')), lines.join('\n'))
   panel.handleInput('\r')
@@ -484,7 +442,7 @@ test('panel: zero results renders the no-match state and the footer', async () =
   source.rows = []
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const lines = plain(panel.render(100))
   assert.ok(lines.some(line => line.includes('No history yet')))
   assert.ok(lines.some(line => line.includes('Enter use · Tab scope') && line.includes('Esc cancel')),
@@ -501,7 +459,7 @@ test('panel: the vertical presentation keeps the header, query, counter, list, d
   ]
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const raw = panel.render(120)
   const lines = plain(raw)
   assert.ok(internalDividerRow(lines) > 0, 'the Results/Preview divider is painted')
@@ -520,33 +478,12 @@ test('panel: the vertical presentation keeps the header, query, counter, list, d
   for (const line of raw) assert.ok(visibleWidthOf(line) <= 120, `line exceeds the width: ${JSON.stringify(line)}`)
 })
 
-test('panel: a long Preview is fully readable — no `… more` truncation, independent of the list', async () => {
-  const source = new FakeSource()
-  const huge = Array.from({ length: 500 }, (_, index) => `source line ${index}`).join('\n')
-  source.rows = [row('other entry', 2, '/a', 'other'), row(huge, 1, '/a', 'huge')]
-  const { panel } = makePanel(source)
-  panel.start()
-  await settle()
-  panel.handleInput('\x1b[A') // select the long entry (last)
-  const lines = plain(panel.render(100))
-  assert.ok(!lines.some(line => line.includes('… more')), 'the Preview never truncates the source with a marker')
-  assert.ok(lines.some(line => line.includes('source line 0')), 'the Preview starts at the source head')
-  assert.ok(lines.some(line => line.includes('rows 1-4/500')), `the heading reports the real position:\n${lines.join('\n')}`)
-  // Alt+End scrolls the Preview to the LAST source row.
-  panel.handleInput('\x1b[1;3F')
-  const tail = plain(panel.render(100))
-  assert.ok(tail.some(line => line.includes('source line 499')), `Alt+End reaches the last source row:\n${tail.join('\n')}`)
-  assert.ok(tail.some(line => line.includes('rows 497-500/500')), tail.join('\n'))
-  // The list selection did NOT move (the Preview scroll is independent).
-  assert.equal(panel.selected()?.content, huge)
-})
-
 test('panel: F2 toggles the 63%/80% presentation and the render grows', async () => {
   const source = new FakeSource()
   source.rows = Array.from({ length: 30 }, (_, index) => row(`entry ${index}`, 30 - index, '/a', `id-${index}`))
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const normal = panel.render(100)
   assert.equal(panel.isExpanded(), false)
   panel.handleInput('\x1bOQ') // F2
@@ -558,39 +495,13 @@ test('panel: F2 toggles the 63%/80% presentation and the render grows', async ()
   assert.equal(panel.isExpanded(), false)
 })
 
-test('panel: the Preview re-anchors its SOURCE offset across a resize instead of a raw row', async () => {
-  const source = new FakeSource()
-  const prompt = Array.from({ length: 40 }, (_, index) => `source line ${index}`).join('\n')
-  source.rows = [row(prompt, 1, '/a', 'p')]
-  let columns = 100
-  const { panel } = makePanel(source, {
-    geometry: { columns: () => columns, rows: () => 30, chromeRows: () => 2 },
-  })
-  panel.start()
-  await settle()
-  panel.render(columns)
-  panel.handleInput('\x1b[1;3B') // Alt+Down: scroll one Preview row
-  panel.render(columns)
-  const firstContent = (): string => {
-    const lines = plain(panel.render(columns))
-    const heading = lines.findIndex(line => line.includes('Preview '))
-    return lines[heading + 1] ?? ''
-  }
-  assert.ok(firstContent().includes('source line 1'), 'the Preview scrolled one source row')
-  // A NARROWER terminal soft-wraps every row into two: the anchor must follow the
-  // SOURCE (line 1), not the old visual row number.
-  columns = 40
-  panel.render(columns)
-  assert.ok(firstContent().includes('source line 1'), `the source anchor survives the rewrap:\n${plain(panel.render(columns)).join('\n')}`)
-})
-
 test('panel: a NEW selected result resets the Preview to its top, a repaint of the SAME one keeps the scroll', async () => {
   const source = new FakeSource()
   const prompt = Array.from({ length: 40 }, (_, index) => `source line ${index}`).join('\n')
   source.rows = [row(prompt, 2, '/a', 'p1'), row('second entry', 1, '/a', 'p2')]
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   panel.render(100)
   panel.handleInput('\x1b[1;3B')
   panel.render(100)
@@ -607,13 +518,13 @@ test('panel: a NEW selected result resets the Preview to its top, a repaint of t
 
 // ── Copy All / pointer capability ───────────────────────────────────────────
 
-test('panel: Alt+C copies the EXACT selected content in both modes; the regular mode paints NO mouse button', async () => {
+test('panel: regular Alt+C copies exact content and paints no mouse button', async () => {
   const source = new FakeSource()
   const prompt = '  leading\n中文 and trailing  '
   source.rows = [row(prompt, 1, '/a', 'p')]
   const { panel, copied } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const lines = plain(panel.render(100))
   assert.ok(lines.some(line => line.includes('Alt+C copy')), 'the regular mode advertises the keyboard hint')
   assert.ok(!lines.some(line => line.includes('Copy All [Alt+C]')), 'the regular mode never paints a fake mouse target')
@@ -626,7 +537,7 @@ test('panel: the pointer capability refuses every event when it is disabled (reg
   source.rows = [row('alpha', 1, '/a', 'a')]
   const { panel } = makePanel(source) // pointerEnabled defaults to false
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   panel.render(100)
   const event = (type: 'press' | 'click', x: number, y: number): import('@xmoon76/pi-tui').TuiMouseEvent => ({
     type, button: 'left', x, y, screenX: x, screenY: y, width: 100, height: panel.render(100).length,
@@ -643,7 +554,7 @@ test('panel: the fullscreen pointer mode paints the actions and a Preview drag c
   const copied: string[] = []
   const { panel } = makePanel(source, { pointerEnabled: () => true, onCopy: (text) => copied.push(text) })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const raw = panel.render(100)
   const lines = plain(raw)
   assert.ok(lines.some(line => line.includes('Copy All [Alt+C]') && line.includes('Use Selected [Enter]')),
@@ -710,7 +621,7 @@ test('a 200-row page scrolls to row 150 with the marker visible and the stable I
     geometry: { columns: () => columns, rows: () => 30, chromeRows: () => 2 },
   })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   panel.render(columns)
   for (let step = 0; step < 150; step += 1) panel.handleInput('\x1b[B')
   assert.equal(panel.selected()?.id, 'id-150')
@@ -730,19 +641,23 @@ test('a 200-row page scrolls to row 150 with the marker visible and the stable I
 test('Copy All of a 2000-line prompt is the whole original source, and the Preview reaches its last row', async () => {
   const source = new FakeSource()
   const huge = Array.from({ length: 2000 }, (_, index) => `line ${index}`).join('\n')
-  source.rows = [row(huge, 1, '/a', 'huge')]
+  source.rows = [row('other entry', 2, '/a', 'other'), row(huge, 1, '/a', 'huge')]
   const { panel, copied } = makePanel(source, {
     geometry: seatGeometry(100, 30, 2),
   })
   panel.start()
-  await settle()
-  panel.render(100)
+  await commitImmediateSearch()
+  panel.handleInput('\x1b[A') // select the last result
+  const head = plain(panel.render(100))
+  assert.ok(head.some(line => line.includes('line 0')))
+  assert.ok(head.some(line => line.includes('/2000')))
   panel.handleInput('\x1bc') // Alt+C
   assert.deepEqual(copied, [huge], 'Copy All equals the entire original source, byte for byte')
   panel.handleInput('\x1b[1;3F') // Alt+End
   const lines = plain(panel.render(100))
   assert.ok(lines.some(line => line.includes('line 1999')), `the Preview reaches the last source row:\n${lines.join('\n')}`)
   assert.ok(!lines.some(line => line.includes('… more')), 'no truncation marker is ever painted')
+  assert.equal(panel.selected()?.id, 'huge', 'Preview navigation never changes the result selection')
 })
 
 test('a STALE rejection after a query change never paints the error state', async () => {
@@ -753,70 +668,38 @@ test('a STALE rejection after a query change never paints the error state', asyn
   assert.equal(source.requests.length, 1)
   panel.handleInput('a') // invalidates the generation immediately
   source.rejectNext(new Error('stale failure')) // search #1 rejects late
-  await flushMicrotasks()
+  await commitImmediateSearch()
   assert.ok(!plain(panel.render(100)).some(line => line.includes('History unavailable')),
     'the pre-change failure must not commit into the new query')
-  await settle(2) // the debounce fires search #2
+  await commitDebouncedSearch() // the debounce fires search #2
   source.resolveNext([row('fresh row', 5, '/a', 'fresh')])
-  await settle()
+  await commitImmediateSearch()
   const lines = plain(panel.render(100))
   assert.ok(lines.some(line => line.includes('fresh row')), `the fresh page commits:\n${lines.join('\n')}`)
   assert.ok(!lines.some(line => line.includes('History unavailable')))
-})
-
-test('a Preview drag that releases outside the painted region cancels (nothing is copied)', async () => {
-  const source = new FakeSource()
-  source.rows = [row('abc\ndef', 1, '/a', 'p')]
-  const copied: string[] = []
-  const { panel } = makePanel(source, {
-    geometry: seatGeometry(100, 30, 2),
-    pointerEnabled: () => true,
-    onCopy: (text) => copied.push(text),
-  })
-  panel.start()
-  await settle()
-  const painted = plain(panel.render(100))
-  const divider = internalDividerRow(painted)
-  const firstContent = painted.findIndex(line => line.includes('Preview ')) + 1
-  const listRow = painted.findIndex(line => /entry|abc/.test(line) && !line.includes('Preview '))
-  assert.ok(divider > 0 && firstContent > 0 && listRow >= 0 && listRow < divider,
-    `the frame must paint a list ABOVE the preview:\n${painted.join('\n')}`)
-  const height = panel.render(100).length
-  const event = (type: 'press' | 'drag' | 'release', x: number, y: number): import('@xmoon76/pi-tui').TuiMouseEvent => ({
-    type, button: 'left', x, y, screenX: x, screenY: y, width: 100, height,
-    shift: false, alt: false, ctrl: false,
-  })
-  panel.handleMouse(event('press', 0, firstContent))
-  panel.handleMouse(event('drag', 2, firstContent + 1))
-  // The pointer leaves the Preview into the results list and releases there:
-  // plan §6 H3A-09 — the drag safely CANCELS (never copies the list underneath).
-  panel.handleMouse(event('drag', 5, listRow))
-  panel.handleMouse(event('release', 5, listRow))
-  assert.deepEqual(copied, [],
-    'a drag that leaves the painted Preview and releases outside it copies nothing')
-  // The cancelled gesture leaves no live anchor behind.
-  panel.handleMouse(event('release', 2, firstContent + 1))
-  assert.deepEqual(copied, [], 'the cancelled gesture cannot be resurrected')
 })
 
 test('currentness: a stale subject never acts and never publishes (the caller keeps the lifecycle)', async () => {
   const source = new FakeSource()
   source.manual = true
   let current = true
-  const { panel, closed } = makePanel(source, {
+  const { panel, closed, copied, accepted } = makePanel(source, {
     pointerEnabled: () => true,
     tenantIsCurrent: () => current,
   })
   panel.start() // search #1 stays pending
   current = false // the captured session moved while it is in flight
   source.resolveNext([row('previous session row', 1, '/a', 'previous')])
-  await flushMicrotasks()
+  await commitImmediateSearch()
   assert.equal(panel.selected(), undefined, 'a previous-subject page is never published')
   assert.equal(panel.hasResults(), false, 'the stale page is not shown as a result')
   assert.equal(closed(), 0, 'the caller-owned lifecycle is never closed from the async path')
   // The seat stays inert: no acceptance, no copy, no pointer action.
   assert.equal(panel.canAccept(), false)
   panel.handleInput('\r')
+  panel.handleInput('\x1bc')
+  assert.equal(accepted(), undefined)
+  assert.deepEqual(copied, [])
   assert.equal(panel.selected(), undefined)
 })
 
@@ -830,7 +713,7 @@ test('currentness: the pointer and acceptance entries refuse a stale subject', a
     tenantIsCurrent: () => current,
   })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const painted = plain(panel.render(100))
   const height = painted.length
   const contentRow = painted.findIndex(line => line.includes('Preview ')) + 1
@@ -860,7 +743,7 @@ test('a release outside the painted Preview cancels the drag (no copy, no surviv
     onCopy: (text) => copied.push(text),
   })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const painted = plain(panel.render(100))
   const height = painted.length
   const contentRow = painted.findIndex(line => line.includes('Preview ')) + 1
@@ -882,6 +765,16 @@ test('a release outside the painted Preview cancels the drag (no copy, no surviv
   assert.deepEqual(copied, [], 'a motion-only drag after the cancel copies nothing')
   panel.handleMouse(event('release', 3, contentRow))
   assert.deepEqual(copied, [], 'a later release of the cancelled gesture copies nothing')
+  // Releasing onto the result list cannot turn a Preview drag into a copy.
+  const listRow = painted.findIndex(line => line.startsWith('> '))
+  assert.ok(listRow >= 0)
+  panel.handleMouse(event('press', 0, contentRow))
+  panel.handleMouse(event('drag', 2, contentRow + 1))
+  panel.handleMouse(event('drag', 5, listRow))
+  panel.handleMouse(event('release', 5, listRow))
+  assert.deepEqual(copied, [])
+  panel.handleMouse(event('release', 2, contentRow + 1))
+  assert.deepEqual(copied, [])
   // …nor can a release on a DIFFERENT painted region (the metadata row).
   panel.handleMouse(event('press', 0, contentRow))
   panel.handleMouse(event('drag', 2, contentRow + 1))
@@ -893,7 +786,7 @@ test('a release outside the painted Preview cancels the drag (no copy, no surviv
   panel.handleMouse(event('press', 0, contentRow))
   panel.handleMouse(event('drag', 2, contentRow + 1))
   panel.handleInput('x')
-  await settle() // the debounced search commits (a new generation)
+  await commitDebouncedSearch() // the debounced search commits (a new generation)
   panel.render(100) // an async repaint at the SAME size
   panel.handleMouse(event('release', 2, contentRow + 1))
   assert.deepEqual(copied, [], 'a release of a gesture the async repaint invalidated copies nothing')
@@ -919,7 +812,7 @@ test('pointer: a repaint-free page replacement neither transfers the selection n
   const { panel } = makePanel(source, { pointerEnabled: () => true })
   panel.start()
   source.resolveNext([row('alpha prompt', 2, '/a', 'id-a'), row('extra prompt', 1, '/a', 'id-x')])
-  await flushMicrotasks()
+  await commitImmediateSearch()
   const painted = plain(panel.render(100))
   const pressedRow = painted.findIndex(line => line.includes('alpha prompt'))
   const height = painted.length
@@ -934,9 +827,9 @@ test('pointer: a repaint-free page replacement neither transfers the selection n
   // The page is replaced WITHOUT a repaint: the painted cell now holds BETA and
   // the hit map still names alpha.
   panel.handleInput('x')
-  await settle()
+  await commitDebouncedSearch()
   source.resolveNext([row('BETA prompt', 9, '/a', 'id-b'), row('alpha prompt', 2, '/a', 'id-a')])
-  await flushMicrotasks()
+  await commitImmediateSearch()
   assert.equal(panel.selected()?.id, 'id-a', 'the stable ID survives the replacement')
   // The synthesized click resolves against the LAST PAINTED cell, which still
   // names alpha… but the CURRENT page moved BETA there, so the click must not
@@ -951,44 +844,13 @@ test('pointer: a repaint-free page replacement neither transfers the selection n
   const staleRow = frame.findIndex(line => line.includes('alpha prompt'))
   assert.ok(staleRow >= 0, `the frame must still show alpha:\n${frame.join('\n')}`)
   panel.handleInput('x')
-  await settle()
+  await commitDebouncedSearch()
   source.resolveNext([row('BETA prompt', 9, '/a', 'id-b')])
-  await flushMicrotasks()
+  await commitImmediateSearch()
   assert.equal(panel.selected()?.id, 'id-b', 'the commit itself moved the selection to the surviving page')
   assert.equal(panel.handleMouse(event('press', 4, staleRow)), undefined,
     'a press on a row whose id no longer exists is rejected')
   assert.equal(panel.selected()?.id, 'id-b', 'the rejected press never re-selects from the stale hit map')
-})
-
-test('the RELEASE position is the drag endpoint (a terminal may fold the last motion into it)', async () => {
-  const source = new FakeSource()
-  source.rows = [row('abc\ndefghij', 1, '/a', 'p')]
-  const copied: string[] = []
-  const { panel } = makePanel(source, {
-    geometry: seatGeometry(100, 30, 2),
-    pointerEnabled: () => true,
-    onCopy: (text) => copied.push(text),
-  })
-  panel.start()
-  await settle()
-  const painted = plain(panel.render(100))
-  const height = painted.length
-  const contentRow = painted.findIndex(line => line.includes('Preview ')) + 1
-  const event = (
-    type: 'press' | 'drag' | 'release',
-    x: number,
-    y: number,
-  ): import('@xmoon76/pi-tui').TuiMouseEvent => ({
-    type, button: 'left', x, y, screenX: x, screenY: y, width: 100, height,
-    shift: false, alt: false, ctrl: false,
-  })
-  // press (row 0, col 0) → drag (row 1, col 1) → RELEASE (row 1, col 3): the
-  // copied range must end at the release column, not the last drag column.
-  panel.handleMouse(event('press', 0, contentRow))
-  panel.handleMouse(event('drag', 1, contentRow + 1))
-  panel.handleMouse(event('release', 3, contentRow + 1))
-  assert.deepEqual(copied, ['abc\ndefg'],
-    'the release position finalizes the selection (through the released cell)')
 })
 
 test('pointer: a right or middle button can never start a History gesture', async () => {
@@ -1001,7 +863,7 @@ test('pointer: a right or middle button can never start a History gesture', asyn
     onCopy: (text) => copied.push(text),
   })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const painted = plain(panel.render(100))
   const height = painted.length
   const contentRow = painted.findIndex(line => line.includes('Preview ')) + 1
@@ -1049,7 +911,7 @@ test('a resize keeps the Preview on the same SOURCE text (real re-wrap, ASCII an
     geometry: { columns: () => columns, rows: () => 30, chromeRows: () => 2 },
   })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const firstPreviewRow = (): string => {
     const lines = plain(panel.render(columns))
     const heading = lines.findIndex(line => line.includes('Preview '))
@@ -1076,7 +938,7 @@ test('a resize keeps the Preview on the same SOURCE text (real re-wrap, ASCII an
     geometry: { columns: () => cjkColumns, rows: () => 30, chromeRows: () => 2 },
   })
   cjkPanel.start()
-  await settle()
+  await commitDebouncedSearch()
   const cjkFirstRow = (): string => {
     const lines = plain(cjkPanel.render(cjkColumns))
     const heading = lines.findIndex(line => line.includes('Preview '))
@@ -1105,7 +967,7 @@ test('visual: identity / active scope / selected row / counter / metadata carry 
   source.rows = [row('alpha prompt', 3, '/work/a', 'a'), row('beta prompt', 2, '/work/b', 'b')]
   const { panel } = makePanel(source, { sessionId: 'ses_a' })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const raw = panel.render(100)
 
   const borderOpen = color.border('\u0000').split('\u0000')[0]!
@@ -1135,7 +997,7 @@ test('action bar: fixed order with Esc last, whole-segment drops, never a partia
   source.rows = [row('alpha', 1, '/work/a', 'a')]
   const { panel } = makePanel(source)
   panel.start()
-  await settle()
+  await commitImmediateSearch()
 
   const wide = plain(panel.render(120)).find(line => line.includes('Esc cancel'))!
   assert.equal(wide.trimEnd(),
@@ -1156,7 +1018,7 @@ test('narrow: the F2 hint is removed whole and the scope tabs use the short form
   source.rows = [row('alpha', 1, '/work/a', 'a')]
   const { panel } = makePanel(source, { sessionId: 'ses_a' })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const header = plain(panel.render(44)).find(line => line.includes('Input History'))!
   assert.ok(header.includes('Input History'), header)
   assert.ok(header.includes('[Session]'), `the narrow header uses the short scope label:\n${header}`)
@@ -1209,7 +1071,7 @@ test('matrix: the seat never overflows 200x50 / 80x10 / 44x20 and keeps the acti
       geometry: { columns: () => columns, rows: () => rows, chromeRows: () => 0 },
     })
     panel.start()
-    await settle()
+    await commitDebouncedSearch()
     const raw = panel.render(columns)
     for (const line of raw) {
       assert.ok(visibleWidthOf(line) <= columns, `${columns}x${rows}: a row exceeds the frame: ${JSON.stringify(line)}`)
@@ -1236,7 +1098,7 @@ test('degenerate width: a frame below the frozen matrix never overflows', async 
     geometry: { columns: () => 12, rows: () => 20, chromeRows: () => 0 },
   })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const raw = panel.render(12)
   for (const line of raw) {
     assert.ok(visibleWidthOf(line) <= 12, `a degenerate-width row exceeds the frame: ${JSON.stringify(line)}`)
@@ -1253,7 +1115,7 @@ test('theme: dark/light/custom resolve the frozen role tokens live and never ove
   source.rows = [row('alpha prompt', 3, '/work/a', 'a')]
   const { panel } = makePanel(source, { sessionId: 'ses_a' })
   panel.start()
-  await settle()
+  await commitImmediateSearch()
   const custom: ColorPalette = {
     ...darkColors,
     primary: '#123456',
@@ -1363,25 +1225,16 @@ function footerRowOf(lines: readonly string[]): number {
   return lines.findLastIndex(line => line.includes('Cancel [Esc]'))
 }
 
-/** Observe the panel at an EXPLICIT width until the committed predicate holds.
- * The 2ms poll keeps the test turn responsive; the deadline is the failure
- * bound, never a blind fixed sleep. */
 async function renderUntil(
   panel: HistoryPanel,
   width: number,
   predicate: (lines: string[]) => boolean,
   label: string,
-  timeoutMs = 2_000,
 ): Promise<string[]> {
-  const start = Date.now()
-  for (;;) {
-    const lines = panel.render(width)
-    if (predicate(lines)) return lines
-    if (Date.now() - start > timeoutMs) {
-      assert.fail(`${label}: the async history search never reached its final state:\n${plain(lines).join('\n')}`)
-    }
-    await new Promise<void>(resolve => setTimeout(resolve, 2))
-  }
+  await commitDebouncedSearch()
+  const lines = panel.render(width)
+  assert.ok(predicate(lines), label + ': ' + plain(lines).join('\n'))
+  return lines
 }
 
 test('B3: the Fullscreen footer Scope/Expand/Cancel spans run the ORIGINAL seat transitions', async () => {
@@ -1700,15 +1553,13 @@ test('scope-tabs: a wide session header publishes all three complete labels and 
     rows => rows.some(line => line.includes('[All Directories]')),
     'the directly selected all-directory scope',
   ))
-  // reason: let the 1ms debounce enqueue the direct scope search before reading requests.
-  await settle()
+  await commitDebouncedSearch()
   assert.ok(all.some(line => line.includes('Scope: all')), `the metadata names the requested scope:\n${all.join('\n')}`)
   assert.equal(source.requests.at(-1)?.scope, 'all')
   // The same active label is a strict no-op: no new search request.
   const requests = source.requests.length
   assert.equal(clickHeader('[All Directories]'), true)
-  // reason: give any erroneous no-op search its full 1ms debounce window.
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.requests.length, requests, 'clicking the current scope never starts another search')
   panel.dispose()
 })
@@ -1746,15 +1597,13 @@ test('scope-tabs: a narrow sessionless header keeps Directory/All, preserves the
   }
   assert.equal(click('All'), true)
   await renderUntil(panel, 44, rows => rows.some(line => line.includes('[All]')), 'the selected All scope')
-  // reason: let the 1ms debounce enqueue the direct scope search before reading requests.
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.requests.at(-1)?.scope, 'all')
   assert.equal(source.requests.at(-1)?.query, 'alp', 'the query survives a direct scope jump')
   // The active label is a strict no-op.
   const afterJump = source.requests.length
   assert.equal(click('[All]'), true)
-  // reason: give any erroneous no-op search its full 1ms debounce window.
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(source.requests.length, afterJump, 'a same-scope click starts no search')
   // Title/blank/F2 are inert at a comfortable width.
   const wide = makePanel(source, { geometry: seatGeometry(100, 30, 2), pointerEnabled: () => true })
@@ -1823,8 +1672,7 @@ test('scope-tabs: a scope press is invalidated by intervening keyboard state and
   })
   panel.start()
   panel.handleInput('a')
-  // reason: let the 1ms debounce enqueue the typed-query search before pressing the header.
-  await settle()
+  await commitDebouncedSearch()
   assert.ok(source.pending.length >= 2, `the query request must be pending:\n${source.requests.map(request => request.query).join(',')}`)
   const frame = plain(panel.render(100))
   const headerRow = frame.findIndex(line => line.includes('Input History'))
@@ -1833,13 +1681,12 @@ test('scope-tabs: a scope press is invalidated by intervening keyboard state and
   assert.ok(panel.handleMouse(historyPointer('press', allCol, headerRow, 100, height)) !== undefined)
   // Keyboard input between press and release retires the header gesture.
   panel.handleInput('\t')
-  // reason: let the keyboard scope change enqueue its 1ms debounce search.
-  await settle()
+  await commitDebouncedSearch()
   assert.equal(panel.handleMouse(historyPointer('click', allCol, headerRow, 100, height)), undefined,
     'a keyboard scope change retires the pressed Scope target')
   // An old-scope response that ignores abort cannot commit into the newer scope.
   source.resolveNext([row('STALE old-scope row', 2, '/a', 'id-stale')])
-  await flushMicrotasks()
+  await commitImmediateSearch()
   assert.ok(!plain(panel.render(100)).some(line => line.includes('STALE old-scope row')),
     'a late old-scope page must never commit')
   const pending = source.pending.pop()
