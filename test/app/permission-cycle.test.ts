@@ -1,7 +1,7 @@
 /**
  * M3-4 PR4 Step 6 permission qualification (supporting mapper/owner unit; no
  * L1–L6 level — the REAL Remote runner composition lives in the separate
- * `test/app/runner-remote-permission.test.ts`):
+ * `test/app/runner-remote-permission.vitest.ts`):
  *
  * The projection mapper:
  * - the permissions projection view ({currentValue}) maps onto the status

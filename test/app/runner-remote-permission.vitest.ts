@@ -18,7 +18,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
@@ -43,8 +43,8 @@ class StubStreamingLlmAdapter extends LlmAdapter {
   override async *stream(): AsyncGenerator<never> {}
 }
 
-test('Remote permission cycle — projection current, one semantic apply, pushed projection repaints', async (t) => {
-  const life = testLifecycle(t)
+test('Remote permission cycle — projection current, one semantic apply, pushed projection repaints', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-perm'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
@@ -199,13 +199,13 @@ test('Remote permission cycle — projection current, one semantic apply, pushed
     'the cycle dispatched EXACTLY ONE official /permission command (no retry, no duplicate)')
 })
 
-test('stale permission: apply A → switch B before settle → NO B contamination', async (t) => {
+test('stale permission: apply A → switch B before settle → NO B contamination', { timeout: 120_000 }, async (t) => {
   // The race the fences exist for: the /permission apply for A is still
   // executing when the surface switches to B. The stale gesture's notice
   // must NEVER surface on B's surface, and B's pushed projection value
   // must remain its OWN baseline (the write may have committed on A — that
   // is A's business, never B's footer).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const sessionA = 'm3-4-pr4-perm-stale-a'
   const sessionB = 'm3-4-pr4-perm-stale-b'
   const presetId = 'm3-4-pr4-preset'
@@ -371,8 +371,8 @@ test('stale permission: apply A → switch B before settle → NO B contaminatio
   assert.notEqual(aPreset, undefined)
 })
 
-test('/yolo on a Remote live session reaches the semantic permission apply with NO Direct-Agent prerequisite', async (t) => {
-  const life = testLifecycle(t)
+test('/yolo on a Remote live session reaches the semantic permission apply with NO Direct-Agent prerequisite', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr5-yolo'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
@@ -472,8 +472,8 @@ test('/yolo on a Remote live session reaches the semantic permission apply with 
     'exactly ONE official /permission command ran (never retried, never duplicated)')
 })
 
-test('a real pending Remote Question survives reconnect — the same flow answers exactly once, no duplicate overlay, no answer replay', async (t) => {
-  const life = testLifecycle(t)
+test('a real pending Remote Question survives reconnect — the same flow answers exactly once, no duplicate overlay, no answer replay', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-6-pr2-q'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
@@ -626,7 +626,6 @@ test('a real pending Remote Question survives reconnect — the same flow answer
   // ── Answer through the MOUNTED question flow (the real single-select key
   // + submit): exactly one answer reaches the Host.
   vt.sendInput('1')
-  await new Promise(resolve => setTimeout(resolve, 300))
   await waitFor('the review page rendered', () => view().includes('Review your answer before submit'), 10_000)
   vt.sendInput('\r')
   const settled = await askSettled
@@ -642,14 +641,14 @@ test('a real pending Remote Question survives reconnect — the same flow answer
     'the question surface fully retired after the single answer')
 })
 
-test('a dispatched continued-answer settlement stays real across reconnect — classified from the Host result, never replayed', async (t) => {
+test('a dispatched continued-answer settlement stays real across reconnect — classified from the Host result, never replayed', { timeout: 120_000 }, async (t) => {
   // The §16.3 write-settlement window the live-waterfall case cannot reach:
   // the answer is dispatched through `answerContinued()` on generation A,
   // the Connection reconnects while the settlement is in flight, and the
   // PROVEN Host settlement (`ok: true` — the reply was accepted and queued)
   // must be reported truthfully (never reinterpreted as a transport
   // supersession), with exactly one Host answer admission and no replay.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-6-pr2-q2'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
@@ -822,7 +821,7 @@ test('a dispatched continued-answer settlement stays real across reconnect — c
   for (let step = 0; step <= 8; step += 1) {
     if (view().split('\n').some(line => line.includes('→') && line.includes('Ship the recovery?'))) break
     vt.sendInput('\x1b[B')
-    await new Promise(resolve => setTimeout(resolve, 80))
+    await vt.waitForRender()
   }
   vt.sendInput('\r')
   try {
@@ -836,7 +835,6 @@ test('a dispatched continued-answer settlement stays real across reconnect — c
   // ── Submit the answer on generation A: the write dispatches and its
   // settlement is HELD in flight.
   vt.sendInput('1')
-  await new Promise(resolve => setTimeout(resolve, 300))
   await waitFor('the review page rendered', () => view().includes('Review your answer before submit'), 10_000)
   vt.sendInput('\r')
   await waitFor('the answer write dispatched on generation A', () => answerDispatches === 1, 15_000)
@@ -862,7 +860,7 @@ test('a dispatched continued-answer settlement stays real across reconnect — c
   // WITNESS 1 — Host settlement authority: the reply was accepted exactly
   // once and never replayed. `hostAccepted` is the REAL Host service's own
   // verdict, captured before the wire settlement is released.
-  await new Promise(resolve => setTimeout(resolve, 800))
+  await waitFor('the continued answer settles through the production port', () => settledOutcomes.length > 0, 20_000)
   assert.equal(answerDispatches, 1,
     'exactly one answer admission — the settlement was never retried or replayed across the reconnect')
   assert.equal(hostAccepted, true,
@@ -883,18 +881,18 @@ test('a dispatched continued-answer settlement stays real across reconnect — c
   // notice text is deliberately NOT asserted here: it is presentation, and
   // the ownership fence legitimately suppresses it once the projection has
   // retired the entry (that side is covered by the F3 negatives in
-  // question-remote-lifecycle.test.ts).
+  // question-remote-lifecycle.vitest.ts).
   assert.deepEqual(settledOutcomes, ['queued'],
     `the controller observed exactly one truthful adapter settlement (no reclassification): ${JSON.stringify(settledOutcomes)}`)
 })
 
-test('a dispatched credential write stays real across reconnect — no reclassification, exactly one dispatch, no replay', async (t) => {
+test('a dispatched credential write stays real across reconnect — no reclassification, exactly one dispatch, no replay', { timeout: 120_000 }, async (t) => {
   // The /login handler writes through exactly this port
   // (`runner.config.credentials.setReference`). The shared fixture now mounts
   // the SAME writable provider the production base composition mounts
   // (`@deepseek-ai/dsh-credentials-local`), so this exercises the real chain:
   // official Remote → CredentialsController → real provider.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-6-pr2-cred'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
@@ -957,8 +955,8 @@ test('a dispatched credential write stays real across reconnect — no reclassif
     'the replacement generation converges on the stored credential')
 })
 
-test('a same-session-id transport rollover suppresses the stale permission notice and never retries', async (t) => {
-  const life = testLifecycle(t)
+test('a same-session-id transport rollover suppresses the stale permission notice and never retries', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'pr-a-perm-rollover'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
@@ -1140,8 +1138,8 @@ test('a same-session-id transport rollover suppresses the stale permission notic
     'the Host committed the switch; the replacement connection reads the official projection')
 })
 
-test('a post-dispatch Remote failure stays indeterminate, notifies once and never retries', async (t) => {
-  const life = testLifecycle(t)
+test('a post-dispatch Remote failure stays indeterminate, notifies once and never retries', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'pr-a-perm-indeterminate'
   const presetId = 'm3-4-pr4-preset'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')

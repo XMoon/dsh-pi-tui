@@ -26,7 +26,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { createSurfaceRuntime, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
 import { createSessionPresentation } from '../../src/app/surface/session-presentation.ts'
@@ -671,6 +671,8 @@ test('B: an in-turn compaction settles back to Working, and the real turn end th
   try {
     assertActivity(harness, 'idle', false, 'the complete idle window hydrates idle')
 
+    const afterHydrate = harness.reads()
+    assert.equal(afterHydrate, 1, 'the cold hydrate read the window exactly once')
     harness.publish(turnStart(2))
     assertActivity(harness, 'working', true, 'the live turn start opens the work')
     harness.publish(compactionStart('in-turn'))
@@ -685,6 +687,7 @@ test('B: an in-turn compaction settles back to Working, and the real turn end th
     assertActivity(harness, 'working', true,
       'the matched end must NOT clear a still-open turn (premature Idle direction)')
     await drawn('the work row', () => harness.runSegment()?.includes('work') === true)
+    assert.equal(harness.reads(), afterHydrate, 'matched settle and repaint do not read the full window again')
 
     const beforeTurnEnd = harness.activityCommits().length
     harness.publish(turnEnd(2))
@@ -818,29 +821,3 @@ test('F: a retired owner or replaced same-id binding never moves the new Dock; a
   }
 })
 
-// ── G: the matched settle performs no extra window read ─────────────────────
-
-test('G: a matched compaction settle triggers no full-window read (F4 falsifiable control)', async () => {
-  const harness = await mountLifecycleHarness({ window: [turnStart(1), turnEnd(1)] })
-  try {
-    const afterHydrate = harness.reads()
-    assert.equal(afterHydrate, 1, 'the cold hydrate read the window exactly once')
-
-    harness.publish(turnStart(2))
-    harness.publish(compactionStart('c-no-read'))
-    harness.publish(compactionSummary('c-no-read'))
-    harness.publish(compactionEnd('c-no-read'))
-    assert.equal(harness.reads(), afterHydrate,
-      'the matched settle must not start a background full-window read/clone')
-    // A deleted background task would have been INVOKED synchronously in the
-    // settle and settled within these microtask turns; a later one would still
-    // read the same counter.
-    await Promise.resolve()
-    await Promise.resolve()
-    assert.equal(harness.reads(), afterHydrate,
-      'no detached task may read the window after the settle either')
-    assertActivity(harness, 'working', true, 'the in-turn compaction still settles correctly')
-  } finally {
-    await harness.dispose()
-  }
-})
