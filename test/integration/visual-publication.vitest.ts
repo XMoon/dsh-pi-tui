@@ -308,6 +308,7 @@ test('the model reads a committed chart reference and a later step publishes it 
   assert.match(result.texts[0]!, /p50\s+42 ms/u)
   assert.match(result.texts[2]!, /^visual-v1:\{"version":1,"type":"chart"/u)
   assert.ok(harness.adapter.requests[1]!.promptText.includes(ref))
+  assert.match(harness.adapter.requests[1]!.promptText, /p50\s+42 ms/u, 'the readable chart value reaches the next model request')
   // The durable receipt is the model-facing result of the publishing call.
   const publishResult = toolResults(events).find(result => result.callId === 'call-present')
   assert.ok(publishResult !== undefined)
