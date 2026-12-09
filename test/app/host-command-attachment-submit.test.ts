@@ -8,7 +8,7 @@
  * contract. The genuine Host-origin claim input is supplied as a fixture
  * descriptor catalog (the same `{leadingInput, attachments}` declaration the
  * Host catalog exposes); the real catalog/registry routing is covered by the
- * mounted runner suite (`submit-hot-path.test.ts`).
+ * mounted runner suite (`submit-hot-path.vitest.ts`).
  *
  * @module @xmoon76/dsh-pi-tui/host-command-attachment-submit.test
  */

@@ -12079,7 +12079,7 @@ test('a Submit while busy confirm is readable through the runtime owner the view
   // boundary reads `deps.tuiSettings.get().busyEnter` directly
   // (`submission/controller.ts:1778`); this accessor serves the Subagent Viewer
   // path (`application-events.ts:704`). The joined main-submit proof lives in
-  // `test/app/submit-hot-path.test.ts` ("a Submit while busy settings write
+  // `test/app/submit-hot-path.vitest.ts` ("a Submit while busy settings write
   // reaches the REAL main-session submit route"), which drives the real
   // `/settings` confirm and then the real `SubmissionController.submit()`.
   const fixture = createDirectSettingsFixture({ theme: 'dark', busyEnter: 'queue' })

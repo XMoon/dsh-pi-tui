@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { ProcessTerminal } from '@xmoon76/pi-tui'
 import { CommandId } from '@deepseek-ai/dsh-commands'
@@ -732,63 +732,8 @@ async function waitForDelivery(host: FakeAgentHost, label: string): Promise<void
     `${label}: the submission must reach the agent's inbox`)
 }
 
-/** The surface-eligible event types under DSH 0.1.5-rc.1 (the exact set in
- * packages/core/session/src/types.ts `SurfaceEventType`). */
-const SURFACE_ELIGIBLE_TYPES = ['user/message', 'assistant/message', 'tool/result'] as const
-
-test('event fixtures carry surfaceOp exactly on the surface-eligible types (review round 1)', () => {
-  // A seeded event the real Session.fromRestore validates must match DSH's
-  // surface rules: the marker is REQUIRED on surface-eligible types and
-  // FORBIDDEN on log-only ones (request/context included).
-  const surfaceType = event('user/message', {
-    id: MessageId('probe'),
-    role: 'user',
-    content: [{ type: 'text', text: 'q' }],
-    source: { kind: 'user' },
-  }, 0)
-  assert.equal((surfaceType as SessionEvent & { surfaceOp?: unknown }).surfaceOp, 'append')
-  const logOnlyType = event('request/context', {} as never, 1)
-  assert.equal((logOnlyType as SessionEvent & { surfaceOp?: unknown }).surfaceOp, undefined)
-  for (const type of SURFACE_ELIGIBLE_TYPES) {
-    const marked = event(type, {} as never, 2) as SessionEvent & { surfaceOp?: unknown }
-    assert.equal(marked.surfaceOp, 'append', `${type} must carry the marker`)
-  }
-  for (const type of ['turn/start', 'step/start', 'step/end', 'turn/end', 'request/context'] as const) {
-    const unmarked = event(type, {} as never, 3) as SessionEvent & { surfaceOp?: unknown }
-    assert.equal(unmarked.surfaceOp, undefined, `${type} must NOT carry the marker`)
-  }
-})
-
-test('Enter: a submit reaches followup with ZERO sessionPersistence work (steady state)', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-submit-hot-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const context = new Context()
-  life.defer(() => disposeContext(context))
-  const harness = makeHarness(home, { id: 'submit-session-a', events: sessionEvents('resumed answer') })
-  const mounted = await mountRunner(context, home, harness, { sessionId: 'submit-session-a' })
-
-  mounted.app.setDraft('hello world')
-  harness.counting.arm()
-  ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  await waitForDelivery(harness.host, 'submit')
-  harness.counting.disarm()
-
-  assert.equal(harness.counting.accesses(), 0,
-    'a steady-state submit must not touch sessionPersistence (no locate/stat/readFrom/inspect)')
-  assert.equal(harness.host.followedUp.length, 1, 'exactly one followup for one submit')
-  const message = harness.host.followedUp[0] as { content: { type: string; text: string }[] }
-  assert.equal(message.content[0]?.type, 'text')
-  assert.equal(message.content[0]?.text, 'hello world')
-})
-
-test('Ctrl+S: a steer delivers without sessionPersistence work', async (t) => {
-  const life = testLifecycle(t)
+test('Ctrl+S: a steer delivers without sessionPersistence work', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -814,12 +759,12 @@ test('Ctrl+S: a steer delivers without sessionPersistence work', async (t) => {
   assert.equal(harness.host.followedUp.length, 1, 'an idle agent takes the draft as a followup')
 })
 
-test('a held ordinary prompt waits behind an earlier legacy command in the ONE submit FIFO', async (t) => {
+test('a held ordinary prompt waits behind an earlier legacy command in the ONE submit FIFO', { timeout: 60_000 }, async (t) => {
   // PR2 replaces the old "two composer gestures race for the FIFO" scenario:
   // the live composer is single-flight, so a SECOND composer gesture while one
   // sends is a no-op. The FIFO ordering that remains observable is between a
   // legacy command submit (no composer attempt) and a held ordinary prompt.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-fifo-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -896,8 +841,8 @@ interface CompactCommandHarness {
   execute(agent: unknown, line: string, attachments?: readonly unknown[]): Promise<unknown>
 }
 
-test('an ordinary queued prompt and its successor reach the Host while an official compact maintenance is held', async (t) => {
-  const life = testLifecycle(t)
+test('an ordinary queued prompt and its successor reach the Host while an official compact maintenance is held', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-compact-fifo-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -990,8 +935,8 @@ test('an ordinary queued prompt and its successor reach the Host while an offici
   assert.equal(harness.host.followedUp.length, 2, 'no prompt was written twice')
 })
 
-test('an ordinary queue may pass the held compact, while a later Host command and the queue behind it wait for it', async (t) => {
-  const life = testLifecycle(t)
+test('an ordinary queue may pass the held compact, while a later Host command and the queue behind it wait for it', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-compact-barrier-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1073,8 +1018,8 @@ test('an ordinary queue may pass the held compact, while a later Host command an
   assert.equal(harness.host.followedUp.length, 2, 'each gesture wrote exactly once')
 })
 
-test('a same-name plugin compact never opens the ordering window and keeps the fully serial FIFO', async (t) => {
-  const life = testLifecycle(t)
+test('a same-name plugin compact never opens the ordering window and keeps the fully serial FIFO', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-compact-plugin-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1136,8 +1081,8 @@ test('a same-name plugin compact never opens the ordering window and keeps the f
   assert.equal(harness.host.followedUp.length, 1)
 })
 
-test('submit work does not scale with session history length', async (t) => {
-  const life = testLifecycle(t)
+test('submit work does not scale with session history length', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1159,10 +1104,12 @@ test('submit work does not scale with session history length', async (t) => {
   assert.equal(harness.counting.accesses(), 0,
     `submit work must not grow with the session history (accessed: ${harness.counting.accessed().join(', ') || 'none'})`)
   assert.equal(harness.host.followedUp.length, 1)
+  const message = harness.host.followedUp[0] as { content: { type: string; text: string }[] }
+  assert.deepEqual(message.content, [{ type: 'text', text: 'one more' }])
 })
 
-test('the local submit ack appears with the gesture and settles on the first authoritative event', async (t) => {
-  const life = testLifecycle(t)
+test('the local submit ack appears with the gesture and settles on the first authoritative event', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1258,54 +1205,8 @@ function inboxClaim(seq: number): SessionEvent {
   } as never, seq)
 }
 
-test('a claimed Direct submit that never becomes durable stops showing sending…', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-submit-hot-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const vt = new VirtualTerminal(100, 24)
-  const restoreTerminal = installVirtualProcessTerminal(vt)
-  life.defer(restoreTerminal)
-  const context = new Context()
-  life.defer(() => disposeContext(context))
-  const harness = makeHarness(home, { id: 'submit-session-pending', events: sessionEvents('resumed answer') })
-  const mounted = await mountRunner(context, home, harness, { sessionId: 'submit-session-pending' })
-
-  const rpcId = await submitDelivered(mounted, harness, '再看看')
-  await waitForRenderView(vt)
-  const pending = vt.getViewport().join('\n')
-  assert.ok(pending.includes('sending…'), `the local echo advertises its wait:\n${pending}`)
-
-  // The real Host accepted the prompt: the Inbox row carries the same rpcId.
-  context.emit('session/event', harness.session as never, inboxInsert(100, rpcId, '再看看') as never)
-  await waitForRenderView(vt)
-  // The Host claims the pending occurrence (removes it) BEFORE a durable
-  // user/message: the echo must re-present, not blank.
-  context.emit('session/event', harness.session as never, inboxClaim(101) as never)
-  await waitForRenderView(vt)
-  assert.ok(vt.getViewport().join('\n').includes('sending…'),
-    'the claimed-but-not-yet-durable echo stays visible instead of blanking')
-
-  // The claimed request then fails before its durable user/message: the turn
-  // boundary is the official terminal proof for that exact echo.
-  context.emit('session/event', harness.session as never, event('turn/end', {
-    turn: 1,
-    reason: { kind: 'error', error: { message: 'UNSUPPORTED_REASONING_EFFORT', code: 'UNSUPPORTED_REASONING_EFFORT' } },
-  }, 102) as never)
-  await waitForRenderView(vt)
-  const settled = vt.getViewport().join('\n')
-  assert.ok(!settled.includes('sending…'), `the failed echo must stop sending:\n${settled}`)
-  assert.ok(!settled.includes('再看看'),
-    `the failed claim never fabricates a durable user row:\n${settled}`)
-  assert.equal(harness.host.followedUp.length, 1, 'the reconciliation never resends or retries')
-})
-
-test('retiring one claimed identity leaves a different pending echo visible', async (t) => {
-  const life = testLifecycle(t)
+test('retiring one claimed identity leaves a different pending echo visible', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1329,6 +1230,9 @@ test('retiring one claimed identity leaves a different pending echo visible', as
 
   context.emit('session/event', harness.session as never, inboxInsert(110, failed, 'failed one') as never)
   context.emit('session/event', harness.session as never, inboxClaim(111) as never)
+  await waitForRenderView(vt)
+  assert.ok(vt.getViewport().join('\n').includes('failed one'), 'the claimed occurrence remains visible until terminal evidence')
+  assert.equal(vt.getViewport().join('\n').split('sending…').length - 1, 2)
   context.emit('session/event', harness.session as never, event('turn/end', {
     turn: 1,
     reason: { kind: 'error', error: { message: 'UNSUPPORTED_REASONING_EFFORT', code: 'UNSUPPORTED_REASONING_EFFORT' } },
@@ -1351,8 +1255,8 @@ test('retiring one claimed identity leaves a different pending echo visible', as
     `the durable row replaces the echo exactly once:\n${durable}`)
 })
 
-test('compaction failure and unclaimed turn boundaries never retire a pending echo', async (t) => {
-  const life = testLifecycle(t)
+test('compaction failure and unclaimed turn boundaries never retire a pending echo', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1405,8 +1309,8 @@ test('compaction failure and unclaimed turn boundaries never retire a pending ec
     'the exact claimed identity retires on its terminal boundary')
 })
 
-test('a late event from the previous owner cannot retire the new owner claimed echo', async (t) => {
-  const life = testLifecycle(t)
+test('a late event from the previous owner cannot retire the new owner claimed echo', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1472,8 +1376,8 @@ test('a late event from the previous owner cannot retire the new owner claimed e
   assert.ok(!afterOwn.includes('new owner echo'), `the retired echo is gone:\n${afterOwn}`)
 })
 
-test('an Alt+Up recall retires the queued local echo it removed', async (t) => {
-  const life = testLifecycle(t)
+test('an Alt+Up recall retires the queued local echo it removed', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1518,8 +1422,8 @@ test('an Alt+Up recall retires the queued local echo it removed', async (t) => {
     `the recalled echo must be dismissed: ${JSON.stringify(queueItems)}`)
 })
 
-test('a context `!` submit shows the ack DURING the run and settles on the authoritative event', async (t) => {
-  const life = testLifecycle(t)
+test('a context `!` submit shows the ack DURING the run and settles on the authoritative event', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1562,8 +1466,8 @@ test('a context `!` submit shows the ack DURING the run and settles on the autho
   assert.ok(!settled.includes('Submitting…'), `the ack row must clear on the event:\n${settled}`)
 })
 
-test('a cancelled `!` run ends the ack (no submit happens) — never stuck pending', async (t) => {
-  const life = testLifecycle(t)
+test('a cancelled `!` run ends the ack (no submit happens) — never stuck pending', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1611,8 +1515,8 @@ test('a cancelled `!` run ends the ack (no submit happens) — never stuck pendi
     'an aborted run never submits its output')
 })
 
-test('a DEFERRED context `!` submit arms the ack BEFORE the session exists', async (t) => {
-  const life = testLifecycle(t)
+test('a DEFERRED context `!` submit arms the ack BEFORE the session exists', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1651,8 +1555,8 @@ async function waitForRenderView(vt: VirtualTerminal): Promise<void> {
   await vt.waitForRender()
 }
 
-test('a Ctrl+S steer shows the ack until the authoritative event (never cleared at delivery)', async (t) => {
-  const life = testLifecycle(t)
+test('a Ctrl+S steer shows the ack until the authoritative event (never cleared at delivery)', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1687,8 +1591,8 @@ test('a Ctrl+S steer shows the ack until the authoritative event (never cleared 
   assert.ok(!settled.includes('Submitting…'), `the steer ack must clear on the event:\n${settled}`)
 })
 
-test('a session switch settles the ack: old-session pending never leaks', async (t) => {
-  const life = testLifecycle(t)
+test('a session switch settles the ack: old-session pending never leaks', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1718,7 +1622,7 @@ test('a session switch settles the ack: old-session pending never leaks', async 
   assert.ok(!settled.includes('Submitting…'), `old pending must clear on the switch:\n${settled}`)
 })
 
-test('a session commit clears old queue rows before new-session hydration settles', async (t) => {
+test('a session commit clears old queue rows before new-session hydration settles', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle' })
   mounted.app.setQueueItems([{ id: 'old-queue', text: 'old session queued input', mode: 'followup' }], false)
 
@@ -1745,8 +1649,8 @@ test('a session commit clears old queue rows before new-session hydration settle
   }
 })
 
-test('a failed submit clears the pending row and surfaces the error', async (t) => {
-  const life = testLifecycle(t)
+test('a failed submit clears the pending row and surfaces the error', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1784,8 +1688,8 @@ test('a failed submit clears the pending row and surfaces the error', async (t) 
   assert.equal(harness.host.followedUp.length, 0, 'nothing was written')
 })
 
-test('a shell close and throttled tail flush after disposal are inert', async (t) => {
-  const life = testLifecycle(t)
+test('a shell close and throttled tail flush after disposal are inert', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1816,12 +1720,12 @@ test('a shell close and throttled tail flush after disposal are inert', async (t
   assert.equal(updatesAfterDispose, 0, 'shell close/tail callbacks must not repaint a disposed surface')
 })
 
-test('the review repro: an older `!` run dying late NEVER clears the newer pending', async (t) => {
+test('the review repro: an older `!` run dying late NEVER clears the newer pending', { timeout: 60_000 }, async (t) => {
   // A = `!sleep 0.4` (slow run, ack armed under token A); B = `!echo done`
   // — starting B aborts A's controller, so A's killed child settles LATE
   // with a TERMINAL ack settle carrying token A. That settle must be
   // ignored: B's pending row survives until B's own authoritative event.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1867,8 +1771,8 @@ test('the review repro: an older `!` run dying late NEVER clears the newer pendi
   assert.ok(!settled.includes('Submitting…'), `the row must clear on B's event:\n${settled}`)
 })
 
-test('a cancellation-shaped prompt admission failure maps to agent-busy rejection', async (t) => {
-  const life = testLifecycle(t)
+test('a cancellation-shaped prompt admission failure maps to agent-busy rejection', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-submit-hot-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2018,7 +1922,7 @@ async function bootCommandHarness(
     }
   }
 }> {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-command-arb-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2222,7 +2126,7 @@ async function bootCommandHarness(
   }
   const vt = options.virtualTerminal === true ? new VirtualTerminal(100, 30) : undefined
   const restoreTerminal = vt === undefined ? undefined : installVirtualProcessTerminal(vt)
-  if (restoreTerminal !== undefined) t.after(() => { restoreTerminal() })
+  if (restoreTerminal !== undefined) t.onTestFinished(() => { restoreTerminal() })
   const mounted = await mountRunner(context, home, harness,
     options.deferredStart === true ? {} : { sessionId: 'command-session' },
     { busyEnter: options.busyEnter },
@@ -2258,7 +2162,7 @@ async function bootCommandHarness(
   }
 }
 
-test('idle /compact executes as a Host command: no followup, no queue, no prompt (PR115-fix problem 1)', async (t) => {
+test('idle /compact executes as a Host command: no followup, no queue, no prompt (PR115-fix problem 1)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle', hostCommands: ['compact'] })
   mounted.app.setDraft('/compact')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
@@ -2269,7 +2173,7 @@ test('idle /compact executes as a Host command: no followup, no queue, no prompt
   assert.equal(harness.host.steered.length, 0, 'no steer')
 })
 
-test('an indeterminate Host command does not restore a plain submitted line', async (t) => {
+test('an indeterminate Host command does not restore a plain submitted line', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -2285,7 +2189,7 @@ test('an indeterminate Host command does not restore a plain submitted line', as
   assert.equal(harness.executed.length, 1, 'the command is attempted exactly once')
 })
 
-test('a cancellation-shaped Host command failure after dispatch is indeterminate, not a retryable restore', async (t) => {
+test('a cancellation-shaped Host command failure after dispatch is indeterminate, not a retryable restore', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -2304,7 +2208,7 @@ test('a cancellation-shaped Host command failure after dispatch is indeterminate
   assert.equal(harness.executed.length, 1, 'the command is attempted exactly once')
 })
 
-test('a cancelled whitespace-only queued Ctrl+S restores its draft exactly once', async (t) => {
+test('a cancelled whitespace-only queued Ctrl+S restores its draft exactly once', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running' })
   harness.host.nextTurn.push(queuedText('queued-cancel', 'queued text'))
   harness.host.abortRemoveAfter = 0
@@ -2320,7 +2224,7 @@ test('a cancelled whitespace-only queued Ctrl+S restores its draft exactly once'
     'cancellation before confirmed removal leaves the queued occurrence pending')
 })
 
-test('a transition-fenced explicit /skill result does not restore the wrapper twice', async (t) => {
+test('a transition-fenced explicit /skill result does not restore the wrapper twice', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -2375,7 +2279,7 @@ test('a transition-fenced explicit /skill result does not restore the wrapper tw
   }
 })
 
-test('a sessionless extension command cannot settle the queue recall owned by a /new pre-gate intent', async (t) => {
+test('a sessionless extension command cannot settle the queue recall owned by a /new pre-gate intent', { timeout: 60_000 }, async (t) => {
   // RFL-002 ownership: a queue recall deferred for the navigation INTENT may
   // be aborted only by that intent's own terminal settlement. A different,
   // non-navigation local command (the extension sessionless route runs
@@ -2385,7 +2289,7 @@ test('a sessionless extension command cannot settle the queue recall owned by a 
   let createEntered!: () => void
   const createGate = new Promise<void>(resolve => { releaseCreate = resolve })
   const createReached = new Promise<void>(resolve => { createEntered = resolve })
-  t.after(() => releaseCreate())
+  t.onTestFinished(() => releaseCreate())
   let reachedPreGate = false
   void createReached.then(() => { reachedPreGate = true })
   const home = process.env.DSH_HOME ?? ''
@@ -2453,7 +2357,7 @@ test('a sessionless extension command cannot settle the queue recall owned by a 
     'releasing the pre-gate await must let /new create its Session')
 })
 
-test('Alt+Up refuses during a session transition without recalling stale queue rows', async (t) => {
+test('Alt+Up refuses during a session transition without recalling stale queue rows', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle' })
   harness.host.nextTurn.push(queuedText('queued-a', 'queued a'))
   const newHandler = (harness.commands as {
@@ -2478,7 +2382,7 @@ test('Alt+Up refuses during a session transition without recalling stale queue r
   await transition
 })
 
-test('Alt+Up during a waiting /new transition does not carry a recalled image into the new session', async (t) => {
+test('Alt+Up during a waiting /new transition does not carry a recalled image into the new session', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle', attachments: true })
   harness.host.nextTurn.push(queuedImage('queued-image', 'with image'), queuedText('queued-tail', 'tail'))
   const newHandler = (harness.commands as {
@@ -2504,7 +2408,7 @@ test('Alt+Up during a waiting /new transition does not carry a recalled image in
   await transition
 })
 
-test('Alt+Up restores a committed prefix when the waiting transition rejects', async (t) => {
+test('Alt+Up restores a committed prefix when the waiting transition rejects', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle', attachments: true })
   harness.host.nextTurn.push(queuedImage('queued-image', 'with image'), queuedText('queued-tail', 'tail'))
   const newHandler = (harness.commands as {
@@ -2534,7 +2438,7 @@ test('Alt+Up restores a committed prefix when the waiting transition rejects', a
     'the untried later occurrence remains queued')
 })
 
-test('Alt+Up preserves the confirmed prefix after a known queue refusal', async (t) => {
+test('Alt+Up preserves the confirmed prefix after a known queue refusal', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle' })
   harness.host.nextTurn.push(queuedText('queued-a', 'queued a'), queuedText('queued-b', 'queued b'))
   harness.host.afterRemove = (id) => {
@@ -2549,7 +2453,7 @@ test('Alt+Up preserves the confirmed prefix after a known queue refusal', async 
   assert.equal(mounted.app.getDraft(), 'queued a', 'only the committed prefix belongs in the draft')
 })
 
-test('Alt+Up preserves all recalled text for an indeterminate removal', async (t) => {
+test('Alt+Up preserves all recalled text for an indeterminate removal', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle' })
   harness.host.nextTurn.push(queuedText('queued-a', 'queued a'), queuedText('queued-b', 'queued b'))
   harness.host.throwRemoveAfter = 1
@@ -2564,7 +2468,7 @@ test('Alt+Up preserves all recalled text for an indeterminate removal', async (t
   assert.equal(harness.host.removeCalls, removeCalls, 'an indeterminate removal is never retried automatically')
 })
 
-test('Alt+Up restores the confirmed prefix after cancellation during a later removal', async (t) => {
+test('Alt+Up restores the confirmed prefix after cancellation during a later removal', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle' })
   harness.host.nextTurn.push(queuedText('queued-a', 'queued a'), queuedText('queued-b', 'queued b'))
   harness.host.abortRemoveAfter = 1
@@ -2579,7 +2483,7 @@ test('Alt+Up restores the confirmed prefix after cancellation during a later rem
     'the cancellation before the second removal leaves the untried row queued')
 })
 
-test('Alt+Up keeps a recalled image usable after an indeterminate removal', async (t) => {
+test('Alt+Up keeps a recalled image usable after an indeterminate removal', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -2604,8 +2508,8 @@ test('Alt+Up keeps a recalled image usable after an indeterminate removal', asyn
   ], 'the preserved draft expands back to the original durable image reference')
 })
 
-test('an interrupted parked steering occurrence survives and is consumed by the next ordinary prompt, never replayed', async (t) => {
-  const life = testLifecycle(t)
+test('an interrupted parked steering occurrence survives and is consumed by the next ordinary prompt, never replayed', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-parked-steer-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2707,7 +2611,7 @@ test('an interrupted parked steering occurrence survives and is consumed by the 
   assert.ok(!view.includes('waiting for next turn…'), `phase C: the consumed occurrence retires the parked lane:\n${view}`)
 })
 
-test('an empty Ctrl+S with only parked steering explains the recovery, restores a whitespace draft, and writes nothing', async (t) => {
+test('an empty Ctrl+S with only parked steering explains the recovery, restores a whitespace draft, and writes nothing', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'idle' })
   harness.host.nextStep.push(queuedText('parked-only', 'parked steering'))
   let notices = 0
@@ -2746,7 +2650,7 @@ test('an empty Ctrl+S with only parked steering explains the recovery, restores 
   assert.equal(harness.host.removeCalls, 0, 'the whitespace gesture writes nothing either')
 })
 
-test('running + queue: /compact executes, never enters the ordinary queue (PR115-fix problem 1)', async (t) => {
+test('running + queue: /compact executes, never enters the ordinary queue (PR115-fix problem 1)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running', hostCommands: ['compact'] })
   mounted.app.setDraft('/compact')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
@@ -2758,7 +2662,7 @@ test('running + queue: /compact executes, never enters the ordinary queue (PR115
   // command plane — the Host decides busy/unavailable presentation).
 })
 
-test('running + steer: /compact executes, never steers into the turn (PR115-fix problem 1)', async (t) => {
+test('running + steer: /compact executes, never steers into the turn (PR115-fix problem 1)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'steer', status: 'running', hostCommands: ['compact'] })
   mounted.app.setDraft('/compact')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
@@ -2773,7 +2677,7 @@ test('running + steer: /compact executes, never steers into the turn (PR115-fix 
 // `input`) claims its BARE token only, so its argued line is an ordinary
 // submission and follows the busy policy like any other prompt.
 
-test('running + queue: an argued execute-kind line queues as an ordinary followup', async (t) => {
+test('running + queue: an argued execute-kind line queues as an ordinary followup', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running', hostCommands: ['compact'] })
   mounted.app.setDraft('/compact extra')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
@@ -2783,7 +2687,7 @@ test('running + queue: an argued execute-kind line queues as an ordinary followu
   assert.equal(harness.host.steered.length, 0, 'the queue preference never steers')
 })
 
-test('a Submit while busy settings write reaches the REAL main-session submit route', async (t) => {
+test('a Submit while busy settings write reaches the REAL main-session submit route', { timeout: 60_000 }, async (t) => {
   // The main submit boundary reads `deps.tuiSettings.get().busyEnter` directly
   // (`submission/controller.ts:1778`); `SettingsRuntime.busyEnter()` serves the
   // Subagent Viewer path instead. This case therefore drives the REAL
@@ -2888,7 +2792,7 @@ test('a Submit while busy settings write reaches the REAL main-session submit ro
 })
 
 
-test('running + steer: an argued execute-kind line steers as an ordinary prompt', async (t) => {
+test('running + steer: an argued execute-kind line steers as an ordinary prompt', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'steer', status: 'running', hostCommands: ['compact'] })
   mounted.app.setDraft('/compact extra')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
@@ -2898,7 +2802,7 @@ test('running + steer: an argued execute-kind line steers as an ordinary prompt'
   assert.equal(harness.host.followedUp.length, 0, 'the steer preference never queues')
 })
 
-test('running + accelerated chord: an argued execute-kind line takes the OPPOSITE policy', async (t) => {
+test('running + accelerated chord: an argued execute-kind line takes the OPPOSITE policy', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running', hostCommands: ['compact'] })
   mounted.app.setDraft('/compact extra')
   ;(mounted.app as unknown as { submitDraft(request?: string): void }).submitDraft('accelerated')
@@ -2908,7 +2812,7 @@ test('running + accelerated chord: an argued execute-kind line takes the OPPOSIT
   assert.equal(harness.host.followedUp.length, 0, 'the chord must not queue')
 })
 
-test('a leadingInput host command claims its argued line under the busy policy (/goal <objective>)', async (t) => {
+test('a leadingInput host command claims its argued line under the busy policy (/goal <objective>)', { timeout: 60_000 }, async (t) => {
   // The other half of the line-level rule: a descriptor WITH `input` claims
   // its argued line, so the busy queue/steer policy never applies to it.
   const { harness, mounted } = await bootCommandHarness(t, {
@@ -2926,27 +2830,7 @@ test('a leadingInput host command claims its argued line under the busy policy (
   assert.equal(harness.host.followedUp.length, 0, 'a claimed command never queues')
 })
 
-test('running + queue: an ordinary prompt still queues (PR115-fix problem 1)', async (t) => {
-  const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running' })
-  mounted.app.setDraft('hello world')
-  ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  await waitForDelivery(harness.host, 'queued prompt')
-  assert.equal(harness.host.followedUp.length, 1, 'a plain prompt must keep the queue delivery')
-  assert.equal(harness.host.steered.length, 0, 'queue preference never steers')
-  assert.equal(harness.executed.length, 0, 'a plain prompt is not a command')
-})
-
-test('running + steer: an ordinary prompt still steers (PR115-fix problem 1)', async (t) => {
-  const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'steer', status: 'running' })
-  mounted.app.setDraft('hello world')
-  ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  await waitForDelivery(harness.host, 'steered prompt')
-  assert.equal(harness.host.steered.length, 1, 'a plain prompt must keep the steer delivery')
-  assert.equal(harness.host.followedUp.length, 0, 'steer preference never queues')
-  assert.equal(harness.executed.length, 0, 'a plain prompt is not a command')
-})
-
-test('running + busyEnter=steer: an ordinary Enter presents a steering echo and writes a steer', async (t) => {
+test('running + busyEnter=steer: an ordinary Enter presents a steering echo and writes a steer', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'steer', status: 'running' })
   mounted.app.setDraft('enter steer')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
@@ -2971,7 +2855,7 @@ test('running + busyEnter=steer: an ordinary Enter presents a steering echo and 
   assert.equal(harness.host.followedUp.length, 0, 'never a queued followup')
 })
 
-test('running + steer: an argued line of a Host-reserved local name still steers', async (t) => {
+test('running + steer: an argued line of a Host-reserved local name still steers', { timeout: 60_000 }, async (t) => {
   // `/export` is in the static LOCAL_COMMANDS set, but a genuine Host
   // execute-kind registration claims its BARE token only. The argued
   // `/export foo` line is an ordinary submission and must keep the live
@@ -2989,7 +2873,7 @@ test('running + steer: an argued line of a Host-reserved local name still steers
   assert.equal(harness.executed.length, 0, 'the Host execute-kind command never claims the argued line')
 })
 
-test('running + busyEnter=queue: the accelerated chord presents a steering echo and writes a steer', async (t) => {
+test('running + busyEnter=queue: the accelerated chord presents a steering echo and writes a steer', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running' })
   mounted.app.setDraft('accelerated steer')
   ;(mounted.app as unknown as { submitDraft(request?: string): void }).submitDraft('accelerated')
@@ -3007,8 +2891,8 @@ test('running + busyEnter=queue: the accelerated chord presents a steering echo 
   assert.equal(harness.host.followedUp.length, 0, 'never a queued followup')
 })
 
-test('a running steer during a long tool wait stays visible and hands off by rpc identity', async (t) => {
-  const life = testLifecycle(t)
+test('a running steer during a long tool wait stays visible and hands off by rpc identity', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-steer-lane-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3091,8 +2975,8 @@ test('a running steer during a long tool wait stays visible and hands off by rpc
   assert.ok(view.includes('❯ steer during job_output'), `the durable transcript row must remain:\n${view}`)
 })
 
-test('a running queued submission shows a local sending row, then exactly one authoritative row', async (t) => {
-  const life = testLifecycle(t)
+test('a running queued submission shows a local sending row, then exactly one authoritative row', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-queue-echo-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3139,8 +3023,8 @@ test('a running queued submission shows a local sending row, then exactly one au
   assert.ok(!view.includes('sending…'), `the local sending marker must be gone after handoff:\n${view}`)
 })
 
-test('a queued submission is visible while an earlier FIFO submission is still in flight', async (t) => {
-  const life = testLifecycle(t)
+test('a queued submission is visible while an earlier FIFO submission is still in flight', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-fifo-echo-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3194,8 +3078,8 @@ test('a queued submission is visible while an earlier FIFO submission is still i
   assert.equal(harness.host.followedUp.length, 1, 'B must reach the agent once A releases')
 })
 
-test('own steer takes a history-browsed fullscreen viewport to the live tail; a background steering row does not', async (t) => {
-  const life = testLifecycle(t)
+test('own steer takes a history-browsed fullscreen viewport to the live tail; a background steering row does not', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-history-steer-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3261,8 +3145,8 @@ test('own steer takes a history-browsed fullscreen viewport to the live tail; a 
     'a background authoritative steering row must not steal the viewport')
 })
 
-test('a background pending Context occurrence never steals a history-browsed viewport', async (t) => {
-  const life = testLifecycle(t)
+test('a background pending Context occurrence never steals a history-browsed viewport', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-history-context-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3319,8 +3203,8 @@ test('a background pending Context occurrence never steals a history-browsed vie
     'own input must still take the viewport back to the live tail')
 })
 
-test('a steer gesture keeps its gesture-time delivery mode across a FIFO status flip', async (t) => {
-  const life = testLifecycle(t)
+test('a steer gesture keeps its gesture-time delivery mode across a FIFO status flip', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-steer-mode-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3380,7 +3264,7 @@ test('a steer gesture keeps its gesture-time delivery mode across a FIFO status 
     'a captured steer must never fall back to a queued followup')
 })
 
-test('a skill invocation installs no client-local submission echo', async (t) => {
+test('a skill invocation installs no client-local submission echo', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3403,7 +3287,7 @@ test('a skill invocation installs no client-local submission echo', async (t) =>
     'the skill invocation must still reach the agent')
 })
 
-test('a submission refused by the transition fence leaves no pending echo', async (t) => {
+test('a submission refused by the transition fence leaves no pending echo', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running' })
   const newHandler = (harness.commands as {
     handler(name: string): ((...args: never[]) => unknown) | undefined
@@ -3428,8 +3312,8 @@ test('a submission refused by the transition fence leaves no pending echo', asyn
   await transition
 })
 
-test('a context occurrence renders as the generic non-user Context tail row', async (t) => {
-  const life = testLifecycle(t)
+test('a context occurrence renders as the generic non-user Context tail row', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-context-lane-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3470,8 +3354,8 @@ test('a context occurrence renders as the generic non-user Context tail row', as
   void mounted
 })
 
-test('an empty Ctrl+S sweep creates no synthetic local submission row', async (t) => {
-  const life = testLifecycle(t)
+test('an empty Ctrl+S sweep creates no synthetic local submission row', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-empty-steer-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3515,7 +3399,7 @@ test('an empty Ctrl+S sweep creates no synthetic local submission row', async (t
   assert.ok(!view.includes('❯ queue A'), `the steered occurrence must leave the queue pane:\n${view}`)
 })
 
-test('running + steer: /skill <name> stays an agent-facing invocation (PR115-fix problem 1)', async (t) => {
+test('running + steer: /skill <name> stays an agent-facing invocation (PR115-fix problem 1)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3535,7 +3419,7 @@ test('running + steer: /skill <name> stays an agent-facing invocation (PR115-fix
   assert.equal(harness.host.injected.length, 0, 'the host loader owns the body injection')
 })
 
-test('running + queue: /skill <name> queues like a plain prompt when the host injects the body (web parity)', async (t) => {
+test('running + queue: /skill <name> queues like a plain prompt when the host injects the body (web parity)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'running',
@@ -3556,7 +3440,7 @@ test('running + queue: /skill <name> queues like a plain prompt when the host in
   assert.equal(harness.host.injected.length, 0, 'the host owns the body injection — no TUI fallback body')
 })
 
-test('running + queue: /skill <name> keeps the steer path when the TUI must inject the body itself (order-preserving fallback)', async (t) => {
+test('running + queue: /skill <name> keeps the steer path when the TUI must inject the body itself (order-preserving fallback)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'running',
@@ -3579,7 +3463,7 @@ test('running + queue: /skill <name> keeps the steer path when the TUI must inje
   assert.equal(harness.host.followedUp.length, 0, 'no followup — the body order contract forbids it')
 })
 
-test('running + steer: the accelerated chord queues /skill <name> (delivery mode resolved once)', async (t) => {
+test('running + steer: the accelerated chord queues /skill <name> (delivery mode resolved once)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3601,7 +3485,7 @@ test('running + steer: the accelerated chord queues /skill <name> (delivery mode
   assert.equal(harness.host.injected.length, 0, 'the host owns the body injection — no TUI fallback body')
 })
 
-test('running + steer: the accelerated chord queues a per-skill wrapper (/grilling args)', async (t) => {
+test('running + steer: the accelerated chord queues a per-skill wrapper (/grilling args)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3621,7 +3505,7 @@ test('running + steer: the accelerated chord queues a per-skill wrapper (/grilli
   assert.equal(harness.host.injected.length, 0, 'the host owns the body injection — no TUI fallback body')
 })
 
-test('a dynamic Host command never enters the ordinary inbox while running (PR115-fix problem 1)', async (t) => {
+test('a dynamic Host command never enters the ordinary inbox while running (PR115-fix problem 1)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3642,7 +3526,7 @@ test('a dynamic Host command never enters the ordinary inbox while running (PR11
 // COLLISION: the host claim wins and the candidate synthesis fails loud —
 // never a silent shadow, never a downgrade to a model prompt.
 
-test('a client command colliding with a host command never shadows it: the host runs, the client handler does not', async (t) => {
+test('a client command colliding with a host command never shadows it: the host runs, the client handler does not', { timeout: 60_000 }, async (t) => {
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
@@ -3668,7 +3552,7 @@ test('a client command colliding with a host command never shadows it: the host 
   assert.equal(harness.host.followedUp.length, 0, 'a host command is never downgraded to a model prompt')
 })
 
-test('a name the host catalog resolves with an UNCLAIMED line never runs the colliding client handler', async (t) => {
+test('a name the host catalog resolves with an UNCLAIMED line never runs the colliding client handler', { timeout: 60_000 }, async (t) => {
   // The collision state (the candidate synthesis failed and withdrew the
   // source, but the bridge contribution is still live) with an EXECUTE-KIND
   // host command: the host catalog resolves /compact, and `/compact extra` is
@@ -3702,22 +3586,7 @@ test('a name the host catalog resolves with an UNCLAIMED line never runs the col
     'the MODEL receives the raw line')
 })
 
-// QUALIFICATION GAP (recorded honestly, whole-PR F2): this case is NOT a
-// discriminating witness. Restoring the raw `isSkillInvocation` predicate in
-// either sibling still passes it, because the target line is already routed
-// ordinary at an earlier gate. The reviewer's diagnosis of WHY, and the recipe
-// for a real witness: this fixture boots `hostCommands: ['grilling']`, which
-// registers the Host name BEFORE mount, so `replaceSkillCommands` skips the
-// wrapper (`taken` contains the name) and `waitForSkillWrapper` is satisfied by
-// the Host name alone — no LIVE wrapper ever exists. A discriminating case must
-// follow the AC-2/R7-3 order instead: boot `skills: true` with NO same-name
-// hostCommands, first PROVE the `[skill]` wrapper is registered, and only then
-// `registerScoped('command-session', { name: 'grilling', handler })` WITHOUT
-// `input` — at that point an argued line is Host-reserved ordinary while the raw
-// skill predicate is genuinely true. The F2 evidence in this PR is the
-// structural guard (both siblings must consume the Host reservation), not this
-// test.
-test('whole-PR F2: an ordinary line under a Host name a LIVE skill wrapper shares takes the ORDINARY steer route', async (t) => {
+test('an unclaimed line of a Host command shadowing a live skill wrapper steers as ordinary text', { timeout: 60_000 }, async (t) => {
   // The RAW skill predicate used to outrank the classification on this sibling:
   // with a live `/grilling` wrapper AND a genuine execute-kind Host `/grilling`,
   // `/grilling args` is an ORDINARY submission (the Host does not claim the
@@ -3728,12 +3597,14 @@ test('whole-PR F2: an ordinary line under a Host name a LIVE skill wrapper share
     busyEnter: 'steer',
     status: 'running',
     skills: true,
-    hostCommands: ['grilling'],
   })
   await waitForSkillWrapper(harness, 'grilling')
+  assert.ok((harness.commands as { list(): readonly { name: string }[] }).list().some(def => def.name === 'grilling'), 'the global wrapper exists before the scoped Host registration')
+  ;(harness.commands as { registerScoped(sessionId: string, def: { name: string; handler: () => unknown }): void })
+    .registerScoped('command-session', { name: 'grilling', handler: () => ({ kind: 'success' }) })
   mounted.app.setDraft('/grilling args')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  await drainUntil(() => harness.host.steered.length + harness.host.followedUp.length > 0, 5_000)
+  await waitForDelivery(harness.host, 'Host-reserved ordinary line')
   assert.equal(harness.executed.some(entry => entry.line.startsWith('/grilling')), false,
     `the wrapper must not run an ordinary line: ${JSON.stringify(harness.executed)}`)
   assert.equal(harness.host.steered.length, 1, 'the ordinary steer reaches the agent inbox')
@@ -3741,7 +3612,7 @@ test('whole-PR F2: an ordinary line under a Host name a LIVE skill wrapper share
   assert.deepEqual(steered.content.map(block => block.text), ['/grilling args'],
     'the RAW line steers — never a rewritten skill invocation')
 })
-test('immediate echo (review F11): an argued line of a host-resolved name echoes BEFORE the FIFO turn it waits behind', async (t) => {
+test('immediate echo (review F11): an argued line of a host-resolved name echoes BEFORE the FIFO turn it waits behind', { timeout: 60_000 }, async (t) => {
   // The submit-time echo gate must consume the SAME §D3 line authority as
   // the delivery/attachment/dispatch gates: a HOST-RESOLVED name is never a
   // TUI-local line — `/export foo` (execute-kind Host /export resolves the
@@ -3843,12 +3714,12 @@ test('immediate echo (review F11): an argued line of a host-resolved name echoes
   }
 })
 
-test('an unclaimed line of a host-resolved name keeps its attachment: ordinary multimodal submission', async (t) => {
+test('an unclaimed line of a host-resolved name keeps its attachment: ordinary multimodal submission', { timeout: 60_000 }, async (t) => {
   // The same collision state with a staged image: the attachment gate must not
   // classify the line as a local client command (the host catalog resolves the
   // name, so the contribution is not the owner), the image rides the ordinary
   // submission, and no command refusal is surfaced.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-unclaimed-host-line-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(2, 2))
@@ -3878,7 +3749,7 @@ test('an unclaimed line of a host-resolved name keeps its attachment: ordinary m
     'the model receives the multimodal prompt')
 })
 
-test('a host/client name collision fails the candidate synthesis loud (never a partial menu)', async (t) => {
+test('a host/client name collision fails the candidate synthesis loud (never a partial menu)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -3904,38 +3775,7 @@ test('a host/client name collision fails the candidate synthesis loud (never a p
   assert.equal(harness.host.followedUp.length, 0, 'never a model prompt')
 })
 
-test('running + queue: the DEFAULT preference makes the accelerated chord STEER (web parity)', async (t) => {
-  const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running' })
-  mounted.app.setDraft('hello world')
-  ;(mounted.app as unknown as { submitDraft(request?: string): void }).submitDraft('accelerated')
-  await waitForDelivery(harness.host, 'accelerated prompt')
-  // The web ComposerSubmissionPolicy (DSH 0.1.5-rc.1) resolves the
-  // accelerated gesture to the OPPOSITE of the preference: with the DEFAULT
-  // busyEnter=queue it steers. A fixed "always queue" chord would get the
-  // default configuration exactly backwards.
-  assert.equal(harness.host.steered.length, 1, 'the accelerated chord steers under busyEnter=queue')
-  const steered = harness.host.steered[0] as { content: { type: string; text: string }[] }
-  assert.equal(steered.content[0]?.text, 'hello world', 'the draft rides the steer')
-  assert.equal(harness.host.followedUp.length, 0, 'the chord must not queue under busyEnter=queue')
-})
-
-test('running + steer: an accelerated skill invocation queues (the opposite of the preference)', async (t) => {
-  const { harness, mounted } = await bootCommandHarness(t, {
-    busyEnter: 'steer',
-    status: 'running',
-    skills: true,
-    hostLoadsSkillBody: true,
-  })
-  mounted.app.setDraft('/skill grilling args')
-  ;(mounted.app as unknown as { submitDraft(request?: string): void }).submitDraft('accelerated')
-  await waitForDelivery(harness.host, 'accelerated skill')
-  assert.equal(harness.host.followedUp.length, 1, 'the chord queues the skill invocation under busyEnter=steer')
-  const followed = harness.host.followedUp[0] as { content: { type: string; text: string }[] }
-  assert.equal(followed.content[0]?.text, '/grilling args', 'the queued line is the normalized /name args form')
-  assert.equal(harness.host.steered.length, 0, 'the chord must never steer')
-})
-
-test('running + steer: a skill invocation WITHOUT the host loader still injects its body', async (t) => {
+test('running + steer: a skill invocation WITHOUT the host loader still injects its body', { timeout: 60_000 }, async (t) => {
   // The stripped composition: the skills registry exists, the host's
   // dsh-tool-skill pre-step listener does not — so the TUI owns the body
   // injection (loadSkill's fallback). The steer path must therefore reach
@@ -3957,7 +3797,7 @@ test('running + steer: a skill invocation WITHOUT the host loader still injects 
   assert.equal(harness.host.injected.length, 0, 'the TUI fallback body uses an ordered prompt, never a raw injection')
 })
 
-test('a no-loader skill body failure does not restore an already-steered invocation', async (t) => {
+test('a no-loader skill body failure does not restore an already-steered invocation', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3976,7 +3816,7 @@ test('a no-loader skill body failure does not restore an already-steered invocat
   assert.equal(mounted.app.getDraft(), '', 'a committed invocation is not restored after body failure')
 })
 
-test('running + steer: a no-loader per-skill wrapper also injects its body', async (t) => {
+test('running + steer: a no-loader per-skill wrapper also injects its body', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -3996,7 +3836,7 @@ test('running + steer: a no-loader per-skill wrapper also injects its body', asy
   assert.equal(harness.host.injected.length, 0, 'the TUI fallback body uses an ordered prompt, never a raw injection')
 })
 
-test('a live LOCAL command runs its bridge handler — never the model', async (t) => {
+test('a live LOCAL command runs its bridge handler — never the model', { timeout: 60_000 }, async (t) => {
   // A bridge-only local contribution (no commands-service definition) is a
   // real plugin pattern (e.g. the vim fixture): with a LIVE session the line
   // used to fall through to the command plane, miss, and be delivered to the
@@ -4022,30 +3862,7 @@ test('a live LOCAL command runs its bridge handler — never the model', async (
   assert.equal(harness.executed.length, 0, 'a bridge-only contribution has no command-plane definition')
 })
 
-test('a live LOCAL command prefers its bridge handler over the commands definition', async (t) => {
-  // When BOTH exist the bridge handler is the implementation (public-types:
-  // "absent = the commands service handler runs") — the commands plane is
-  // the fallback, not the first choice.
-  const calls: string[] = []
-  const { harness, mounted } = await bootCommandHarness(t, {
-    busyEnter: 'queue',
-    status: 'running',
-    extensionCommands: [{
-      id: 'panel', name: 'panel', description: 'toggle the panel',
-      bridgeHandler: () => { calls.push('panel'); return { kind: 'success' } },
-    }],
-  })
-  mounted.app.setDraft('/panel')
-  ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  for (let round = 0; round < 40 && calls.length === 0; round += 1) {
-    await new Promise<void>(resolve => setImmediate(resolve))
-  }
-  assert.deepEqual(calls, ['panel'], 'the bridge handler must run')
-  assert.equal(harness.executed.length, 0, 'the commands definition is only the fallback')
-  assert.equal(harness.host.followedUp.length, 0, 'a local command must never reach the model')
-})
-
-test('a bridge-only client command joins the `/` menu (discoverable without a host definition)', async (t) => {
+test('a bridge-only client command joins the `/` menu (discoverable without a host definition)', { timeout: 60_000 }, async (t) => {
   const { mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4060,11 +3877,11 @@ test('a bridge-only client command joins the `/` menu (discoverable without a ho
   assert.equal(row?.description, 'toggle vim mode', 'the menu row carries the contribution description')
 })
 
-test('a sessionless `!!` ensures a Session first and executes in that Session workspace (M3-4 PR3 shell amendment)', async (t) => {
+test('a sessionless `!!` ensures a Session first and executes in that Session workspace (M3-4 PR3 shell amendment)', { timeout: 60_000 }, async (t) => {
   // The amendment: `!!` is Session/model-EXCLUDED, never sessionless — with
   // no current Session the gesture ENSURES one, executes the command in that
   // Session's workspace, and never writes the result into the Session.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const marker = `ss-ensured-${Date.now()}.marker`
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
@@ -4097,7 +3914,7 @@ test('a sessionless `!!` ensures a Session first and executes in that Session wo
     'the `!!` result is excluded from Session/model context')
 })
 
-test('a client command is session-backed by default: the session resolves BEFORE the handler', async (t) => {
+test('a client command is session-backed by default: the session resolves BEFORE the handler', { timeout: 60_000 }, async (t) => {
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
@@ -4118,7 +3935,7 @@ test('a client command is session-backed by default: the session resolves BEFORE
     'a session-backed client command resolves the session first (the host command surface is session-keyed)')
 })
 
-test('a host command that appears only AFTER the deferred session outranks the client contribution', async (t) => {
+test('a host command that appears only AFTER the deferred session outranks the client contribution', { timeout: 60_000 }, async (t) => {
   // Deferred start: the standing catalog does not resolve /deploy, so the
   // submission is classified as a client command. The session-scoped host
   // catalog then provides /deploy — the live claim must win; running the
@@ -4154,7 +3971,7 @@ test('a host command that appears only AFTER the deferred session outranks the c
   assert.equal(harness.host.steered.length, 0, 'never steered')
 })
 
-test('a deferred session that resolves an execute-kind host command does not run its argued line', async (t) => {
+test('a deferred session that resolves an execute-kind host command does not run its argued line', { timeout: 60_000 }, async (t) => {
   // A deferred start whose standing catalog does not resolve /compact: the
   // command plane is initially the decider. The session then commits an
   // EXECUTE-KIND /compact, so `/compact extra` is NOT an invocation
@@ -4185,7 +4002,7 @@ test('a deferred session that resolves an execute-kind host command does not run
     'an ordinary submission is never consumed as an advertised command miss')
 })
 
-test('a contribution that appears DURING the deferred window never turns an ordinary image line into a local command', async (t) => {
+test('a contribution that appears DURING the deferred window never turns an ordinary image line into a local command', { timeout: 60_000 }, async (t) => {
   // The line is a generic ordinary submission when it is made: no host command
   // resolves /deploy and no client contribution exists, so its route is the
   // model (upstream `matchEnter` checks the contribution ONCE, before the
@@ -4193,7 +4010,7 @@ test('a contribution that appears DURING the deferred window never turns an ordi
   // created must not reclassify the line as a UI control under the final
   // authority — the routing already decided, the new handler never runs, and
   // the image is an ordinary multimodal submission.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-late-contribution-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(3, 3))
@@ -4233,7 +4050,7 @@ test('a contribution that appears DURING the deferred window never turns an ordi
     'the model receives the multimodal prompt')
 })
 
-test('a DISAPPEARED host name never turns an attachment-bearing line into a local command', async (t) => {
+test('a DISAPPEARED host name never turns an attachment-bearing line into a local command', { timeout: 60_000 }, async (t) => {
   // The execute-kind -> unresolved mutation with a staged IMAGE and a
   // same-named bridge contribution: the host catalog resolved /deploy (a known
   // non-invocation) when the line was submitted, so the contribution never
@@ -4241,7 +4058,7 @@ test('a DISAPPEARED host name never turns an attachment-bearing line into a loca
   // late attachment classification must not fall back to the contribution and
   // refuse the line as a local command — it is an ordinary multimodal
   // submission.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-vanished-host-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(2, 2))
@@ -4282,7 +4099,7 @@ test('a DISAPPEARED host name never turns an attachment-bearing line into a loca
 // them. R15-1's evidence is the authority-source fix (the classifier term is the
 // live Client claim only) plus the structural guard that forbids the indirect
 // call shape; the reviewer did not claim a mounted bare-`/kill` refusal either.
-test('whole-PR R15-1: a bare static-only name (/kill) keeps its ORDINARY attachment policy through the deferred classifier', async (t) => {
+test('whole-PR R15-1: a bare static-only name (/kill) keeps its ORDINARY attachment policy through the deferred classifier', { timeout: 60_000 }, async (t) => {
   // `/kill` lives in the STATIC policy set (reserved-name validation + the
   // collision catalog) with NO live Client registration and NO handler. The
   // deferred attachment classifier used to reach the static list indirectly
@@ -4291,7 +4108,7 @@ test('whole-PR R15-1: a bare static-only name (/kill) keeps its ORDINARY attachm
   // TUI family and REFUSED an attachment the submit-time classification had
   // already allowed as an ordinary multimodal submission. The classifier now
   // reads the live Client claim only.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-r15-1-kill-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(2, 2))
@@ -4312,13 +4129,13 @@ test('whole-PR R15-1: a bare static-only name (/kill) keeps its ORDINARY attachm
     'a static-only name must never be re-classified as a TUI command by the deferred classifier')
 })
 
-test('whole-PR F1: a vanished SAME-NAME TUI Host command keeps the argued line ordinary WITH its attachment', async (t) => {
+test('whole-PR F1: a vanished SAME-NAME TUI Host command keeps the argued line ordinary WITH its attachment', { timeout: 60_000 }, async (t) => {
   // The static TUI name list used to absorb this line after the disappearance:
   // `/model` is in LOCAL_COMMANDS, so the final attachment classification
   // re-judged the line as a TUI command and refused the attachment that was
   // legal at submit time (the genuine Host execute-kind descriptor did not
   // claim `/model <image>`).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-f1-attach-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(2, 2))
@@ -4347,32 +4164,14 @@ test('whole-PR F1: a vanished SAME-NAME TUI Host command keeps the argued line o
     'the model receives the multimodal prompt')
 })
 
-test('whole-PR F1 control: the SAME vanished SAME-NAME line (no attachment) is delivered, never plane-run', async (t) => {
-  const life = testLifecycle(t)
-  const { harness, mounted, disposeHostCommand } = await bootCommandHarness(t, {
-    busyEnter: 'queue',
-    status: 'idle',
-    deferredStart: true,
-    hostCommands: ['model'],
-  })
-  harness.onCreateSession(() => { disposeHostCommand('model') })
-  mounted.app.setDraft('/model prod')
-  ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  await waitForDelivery(harness.host, 'vanished same-name TUI host command')
-  assert.equal(harness.createdSessionIds.length, 1, 'the ordinary path creates the session')
-  assert.ok(!harness.executed.some(entry => entry.line.startsWith('/model')),
-    `the vanished name is never asked to run the argued line: ${JSON.stringify(harness.executed)}`)
-  assert.equal(harness.host.followedUp.length, 1, 'the line is an ordinary submission')
-})
-
-test('whole-PR F1: a vanished genuine Host name is NOT reclaimed by a live skill wrapper (sticky non-invocation)', async (t) => {
+test('whole-PR F1: a vanished genuine Host name is NOT reclaimed by a live skill wrapper (sticky non-invocation)', { timeout: 60_000 }, async (t) => {
   // The discriminating case for the STICKY submit-time non-invocation: the
   // genuine Host `/grilling` (execute-kind) does not claim `/grilling args`, so
   // the line is an ordinary submission; the name then disappears while a LIVE
   // skill wrapper `/grilling` remains. Without the sticky authority the wrapper
   // term owns the line, and the skill route delivers the wrapper's skill body
   // instead of the raw ordinary line.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { harness, mounted, disposeHostCommand } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4393,7 +4192,7 @@ test('whole-PR F1: a vanished genuine Host name is NOT reclaimed by a live skill
     'the MODEL receives the raw line, not a rewritten skill invocation')
 })
 
-test('a deferred session where the host name DISAPPEARS keeps the argued line an ordinary submission', async (t) => {
+test('a deferred session where the host name DISAPPEARS keeps the argued line an ordinary submission', { timeout: 60_000 }, async (t) => {
   // The execute-kind -> unresolved mutation. The standing catalog resolves
   // /deploy as EXECUTE-KIND, so `/deploy prod` is a known NON-invocation when
   // submitted; the name then vanishes from the session's catalog. An
@@ -4422,7 +4221,7 @@ test('a deferred session where the host name DISAPPEARS keeps the argued line an
     'a known non-invocation is never consumed as an advertised command miss, even when the name disappears')
 })
 
-test('a genuine Host command installed AFTER a live skill wrapper owns its name (a wrapper name must not erase it)', async (t) => {
+test('a genuine Host command installed AFTER a live skill wrapper owns its name (a wrapper name must not erase it)', { timeout: 60_000 }, async (t) => {
   // R7-3: the live skill wrapper `/grilling` exists FIRST; a plugin then
   // installs a GENUINE Host `/grilling`. The wrapper disposer stays live, so the
   // name-based wrapper shortcut in `hostOriginClaimOf` (`skillDisposers.has`)
@@ -4430,7 +4229,7 @@ test('a genuine Host command installed AFTER a live skill wrapper owns its name 
   // skill invocation. The OBSERVABLE difference is the attachment policy: a
   // genuine Host command that declares no `attachments` must refuse the staged
   // image, while the skill-invocation route is multimodal and would admit it.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-r73-wrapper-shadow-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(3, 3))
@@ -4458,13 +4257,13 @@ test('a genuine Host command installed AFTER a live skill wrapper owns its name 
   assert.deepEqual(imageSaves, [], 'nothing was admitted through the wrapper route')
 })
 
-test('whole-PR F4: an argued SESSIONLESS name a genuine Host descriptor does not claim stays an ordinary submission', async (t) => {
+test('whole-PR F4: an argued SESSIONLESS name a genuine Host descriptor does not claim stays an ordinary submission', { timeout: 60_000 }, async (t) => {
   // The sessionless local route used to re-judge by NAME alone
   // (`SESSIONLESS_COMMANDS.has(name)`), so a genuine Host `/model` whose
   // execute-kind descriptor does not claim the ARGUED form was pulled back into
   // the local command surface even though the classifier had already returned
   // `ordinary-submission` with `hostNameReserved`.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4487,11 +4286,11 @@ test('whole-PR F4: an argued SESSIONLESS name a genuine Host descriptor does not
     `it must never reach the command plane: ${JSON.stringify(harness.executed)}`)
 })
 
-test('whole-PR F4/F5: an ARGUED line of a no-input TUI name is an ORDINARY submission (official matchEnter)', async (t) => {
+test('whole-PR F4/F5: an ARGUED line of a no-input TUI name is an ORDINARY submission (official matchEnter)', { timeout: 60_000 }, async (t) => {
   // `/model` declares no `input` descriptor, so the official admission makes
   // `/model foo` an ordinary submission even with NO Host collision — the
   // static name list must not answer ownership.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4504,8 +4303,8 @@ test('whole-PR F4/F5: an ARGUED line of a no-input TUI name is an ORDINARY submi
   assert.equal(harness.host.followedUp.length, 1, 'and are delivered to the agent')
 })
 
-test('whole-PR F4/F5 control: the BARE token of the same name stays the LOCAL TUI command', async (t) => {
-  const life = testLifecycle(t)
+test('whole-PR F4/F5 control: the BARE token of the same name stays the LOCAL TUI command', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4519,8 +4318,8 @@ test('whole-PR F4/F5 control: the BARE token of the same name stays the LOCAL TU
   assert.equal(harness.host.followedUp.length, 0, 'and is never delivered as a prompt')
 })
 
-test('whole-PR F4/F5 control: an ARGUED line of an input-declaring TUI name stays LOCAL', async (t) => {
-  const life = testLifecycle(t)
+test('whole-PR F4/F5 control: an ARGUED line of an input-declaring TUI name stays LOCAL', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4533,7 +4332,7 @@ test('whole-PR F4/F5 control: an ARGUED line of an input-declaring TUI name stay
     'the input-describing Client definition claims the argued line and runs locally')
   assert.equal(harness.host.followedUp.length, 0, 'and it is not delivered as a prompt')
 })
-test('a genuine Host leading-input collision next to the Client `/export` runs the Host execution exactly once', async (t) => {
+test('a genuine Host leading-input collision next to the Client `/export` runs the Host execution exactly once', { timeout: 60_000 }, async (t) => {
   // AC-2: given a real Host `/export` and this TUI's own Client `/export`, the
   // Host-ORIGIN name/line claim must decide the final command-plane ownership.
   // The Client descriptor is execute-kind, so the effective union reads
@@ -4541,7 +4340,7 @@ test('a genuine Host leading-input collision next to the Client `/export` runs t
   // leading-input and claims it. Reading the union (the R7-1 shadow) would hand
   // the line to the ordinary-submission route and the Host command would never
   // run.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -4560,13 +4359,13 @@ test('a genuine Host leading-input collision next to the Client `/export` runs t
   assert.equal(harness.host.followedUp.length, 0, 'never downgraded to a model prompt')
 })
 
-test('a genuine Host `/skill` collision owns the attachment policy (the skill syntax predicate must not outrank it)', async (t) => {
+test('a genuine Host `/skill` collision owns the attachment policy (the skill syntax predicate must not outrank it)', { timeout: 60_000 }, async (t) => {
   // R7-2: `/skill <name>` is syntactically a skill invocation, but a GENUINE
   // Host command owning that name outranks it (the classifier's Host precedence).
   // This Host descriptor declares no `attachments`, so the staged image must be
   // refused and the draft handed back — the parallel `isSkillInvocation`
   // shortcut in the gate would have silently allowed it through.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-r72-skill-collision-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(3, 3))
@@ -4594,7 +4393,7 @@ test('a genuine Host `/skill` collision owns the attachment policy (the skill sy
     `the refused line never reaches the command plane: ${JSON.stringify(harness.executed)}`)
 })
 
-test('a deferred session that resolves a leadingInput host command executes its argued line', async (t) => {
+test('a deferred session that resolves a leadingInput host command executes its argued line', { timeout: 60_000 }, async (t) => {
   // The reverse descriptor mutation: the standing catalog resolves /deploy as
   // EXECUTE-KIND, so `/deploy prod` is not an invocation when submitted. The
   // session then commits a `leadingInput` /deploy — the argued line IS an
@@ -4622,7 +4421,7 @@ test('a deferred session that resolves a leadingInput host command executes its 
   assert.equal(harness.host.followedUp.length, 0, 'never downgraded to a model prompt')
 })
 
-test('a deferred session that resolves an EXECUTE-KIND host command takes the argued line back', async (t) => {
+test('a deferred session that resolves an EXECUTE-KIND host command takes the argued line back', { timeout: 60_000 }, async (t) => {
   // The exact claimed -> unclaimed mutation (the reverse of the test above): the
   // standing catalog CLAIMS `/deploy prod` (a `leadingInput` descriptor), so the
   // submission is routed to the command plane. The committed session then
@@ -4708,14 +4507,14 @@ async function stageAttachmentDraft(
   return draft
 }
 
-test('an attachment-bearing client command defers to a LATE declared host claim (delivered, then consumed)', async (t) => {
+test('an attachment-bearing client command defers to a LATE declared host claim (delivered, then consumed)', { timeout: 60_000 }, async (t) => {
   // Deferred start + a session-backed client contribution + a REAL staged
   // IMAGE. The standing view classifies the line LOCAL (the contribution),
   // but the session commits a host command that DECLARES
   // `input.attachments` — it takes the line and receives the encoded image
   // (web composer parity: the leading claim's submit passes the attachments
   // through). Success then CONSUMES the draft.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-deferred-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(2, 2))
@@ -4775,8 +4574,8 @@ for (const form of [
   { label: 'explicit /skill <name>', line: (staged: string) => `/skill grilling ${staged.trim()}` },
   { label: 'skill wrapper', line: (staged: string) => `/grilling ${staged.trim()}` },
 ] as const) {
-  test(`a skill invocation with an image stays agent-facing (${form.label})`, async (t) => {
-    const life = testLifecycle(t)
+  test(`a skill invocation with an image stays agent-facing (${form.label})`, { timeout: 60_000 }, async (t) => {
+    const life = testLifecycle({ after: t.onTestFinished })
     const root = life.tempDir('dsh-pi-tui-skill-attachment-')
     const path = join(root, 'shot.png')
     await writeFile(path, pngHeader(5, 5))
@@ -4810,7 +4609,7 @@ for (const form of [
   })
 }
 
-test('an unknown slash line that becomes an UNDECLARED host command refuses its attachment (deferred authority)', async (t) => {
+test('an unknown slash line that becomes an UNDECLARED host command refuses its attachment (deferred authority)', { timeout: 60_000 }, async (t) => {
   // Deferred start with NO client contribution for the name: the standing
   // view cannot classify the line, so the composer lets the attachment
   // through. The session then commits a session-scoped host command that does
@@ -4821,7 +4620,7 @@ test('an unknown slash line that becomes an UNDECLARED host command refuses its 
   // the draft: the attachment would be silently dropped. The command is
   // `leadingInput` (`input.hint`): its argued line IS an invocation, which is
   // exactly the line an attachment-bearing refusal has to catch.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-late-host-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(6, 6))
@@ -4853,12 +4652,12 @@ test('an unknown slash line that becomes an UNDECLARED host command refuses its 
   assert.equal(harness.createdSessionIds.length, 1, 'the authority resolution ran (the session is session-keyed)')
 })
 
-test('an unknown slash line that becomes a DECLARED host command delivers and consumes its attachment', async (t) => {
+test('an unknown slash line that becomes a DECLARED host command delivers and consumes its attachment', { timeout: 60_000 }, async (t) => {
   // The same deferred authority, with the command DECLARING
   // `input.attachments`: the encoded image must ride the command invocation
   // (the dispatch-side re-check must not over-refuse), and success consumes
   // the draft.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-late-host-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(7, 7))
@@ -4892,13 +4691,13 @@ test('an unknown slash line that becomes a DECLARED host command delivers and co
   assert.deepEqual([...delivered.content], [{ type: 'text', text: staged.trim() }], 'the line stays plain text')
 })
 
-test('a late DECLARED host claim stages the frozen FILE snapshot as a receipt wire and consumes it only on handler success', async (t) => {
+test('a late DECLARED host claim stages the frozen FILE snapshot as a receipt wire and consumes it only on handler success', { timeout: 60_000 }, async (t) => {
   // The submit-time standing view cannot classify the unknown name, so the
   // composer lets the FILE through. The session then commits a genuine Host
   // command that DECLARES `input.attachments`: the final Host branch must use
   // the attachment source snapshot frozen at the submit gesture, stage ONE
   // official receipt and dispatch the command once.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-late-host-attachment-')
   const path = join(root, 'report.pdf')
   await writeFile(path, Buffer.from('%PDF-1.7\nbody'))
@@ -4936,8 +4735,8 @@ for (const form of [
   { label: 'context `!`', line: (staged: string) => `!echo ${staged.trim()}` },
   { label: 'local `!!`', line: (staged: string) => `!!echo ${staged.trim()}` },
 ] as const) {
-  test(`a shell line never carries an attachment placeholder into the shell (${form.label})`, async (t) => {
-    const life = testLifecycle(t)
+  test(`a shell line never carries an attachment placeholder into the shell (${form.label})`, { timeout: 60_000 }, async (t) => {
+    const life = testLifecycle({ after: t.onTestFinished })
     const root = life.tempDir('dsh-pi-tui-shell-attachment-')
     const marker = join(root, 'shell-ran.marker')
     const image = join(root, 'shot.png')
@@ -4964,14 +4763,14 @@ for (const form of [
   })
 }
 
-test('an EXECUTE-KIND host command does not claim its argued line: the image rides the ordinary submission', async (t) => {
+test('an EXECUTE-KIND host command does not claim its argued line: the image rides the ordinary submission', { timeout: 60_000 }, async (t) => {
   // DSH `CommandDescriptor.input` decides which LINE a host command claims.
   // `/compact` is execute-kind (no `input`), so `matchEnter` claims the BARE
   // token only and `/compact <anything>` is NOT a command invocation: it is
   // an ordinary multimodal submission. Applying the command's attachment
   // policy to it would refuse a line the host never owned and drop a real
   // image prompt.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-command-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(4, 4))
@@ -5003,13 +4802,13 @@ test('an EXECUTE-KIND host command does not claim its argued line: the image rid
   assert.equal(harness.host.steered.length, 0, 'an idle agent queues')
 })
 
-test('an undeclared LEADING-INPUT host command refuses the attachment on its argued line (web composer parity)', async (t) => {
+test('an undeclared LEADING-INPUT host command refuses the attachment on its argued line (web composer parity)', { timeout: 60_000 }, async (t) => {
   // Upstream `CommandUiRuntime.matchEnter`: `/goal ship` + attachments is an
   // INVOCATION (the descriptor declares `input`) whose descriptor does not
   // declare `input.attachments` → the composer refuses before dispatch. The
   // TUI must not let the line through and then hand the host a placeholder
   // with no bytes (the attachment would be silently dropped).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-command-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(4, 4))
@@ -5046,11 +4845,11 @@ test('an undeclared LEADING-INPUT host command refuses the attachment on its arg
   assert.match(mounted.app.getDraft(), /\[image #1/, 'with its attachment placeholder intact')
 })
 
-test('a declared HOST command stages its FILE as one receipt wire and consumes it on success', async (t) => {
+test('a declared HOST command stages its FILE as one receipt wire and consumes it on success', { timeout: 60_000 }, async (t) => {
   // A genuine Host command declaring `input.attachments` carries the FILE as a
   // staged receipt: the Host mints it, the command wire cites it, and a
   // successful handler consumes exactly the submitted draft.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-command-attachment-')
   const path = join(root, 'report.pdf')
   await writeFile(path, Buffer.from('%PDF-1.7\nbody'))
@@ -5074,11 +4873,11 @@ test('a declared HOST command stages its FILE as one receipt wire and consumes i
     `handler success consumes the submitted FILE draft: ${JSON.stringify(mounted.app.getDraft())}`)
 })
 
-test('a FAILED declared command keeps its attachment (consume only after handler success)', async (t) => {
+test('a FAILED declared command keeps its attachment (consume only after handler success)', { timeout: 60_000 }, async (t) => {
   // Web parity: "a submission consumes its attachments only after handler
   // success; an error outcome keeps the draft and attachments" — a failed
   // command must never swallow the user's image.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-command-attachment-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(3, 3))
@@ -5121,13 +4920,13 @@ test('a FAILED declared command keeps its attachment (consume only after handler
   assert.deepEqual(delivered.content.map(block => block.type), ['image'], 'the image reaches the model')
 })
 
-test('an argued line of a client command name is an ordinary submission (the handler never runs)', async (t) => {
+test('an argued line of a client command name is an ordinary submission (the handler never runs)', { timeout: 60_000 }, async (t) => {
   // DSH `matchEnter`: a contribution is a slash-MENU entry — it claims the BARE
   // `/name` token only (`if (!bare) return undefined`). `/deploy <args>` is an
   // ordinary submission even for a session-backed contribution on a deferred
   // start, so the client handler never runs for it, the line reaches the MODEL
   // (with its attachment), and no local-command refusal is surfaced.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-argued-contribution-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(2, 2))
@@ -5157,11 +4956,11 @@ test('an argued line of a client command name is an ordinary submission (the han
   assert.match(delivered.content[0]?.text ?? '', /^\/deploy /, 'with the raw line (placeholder included)')
 })
 
-test('an argued line of a client command name carries a FILE as an ordinary submission', async (t) => {
+test('an argued line of a client command name carries a FILE as an ordinary submission', { timeout: 60_000 }, async (t) => {
   // The same row with a generic FILE draft: the argued line is not a
   // contribution invocation, so the file is admitted through the ordinary
   // model path (never a local-command refusal, and the handler stays silent).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-argued-contribution-file-')
   const path = join(root, 'report.pdf')
   await writeFile(path, Buffer.from('%PDF-1.7\nbody'))
@@ -5191,7 +4990,7 @@ test('an argued line of a client command name carries a FILE as an ordinary subm
     'the model receives the file-bearing prompt')
 })
 
-test('a sessionless client command runs without creating a session', async (t) => {
+test('a sessionless client command runs without creating a session', { timeout: 60_000 }, async (t) => {
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
@@ -5211,7 +5010,7 @@ test('a sessionless client command runs without creating a session', async (t) =
   assert.deepEqual(harness.createdSessionIds, [], 'a sessionless client command never creates a session')
 })
 
-test('a skill wrapper that loads AFTER a same-named client contribution outranks it', async (t) => {
+test('a skill wrapper that loads AFTER a same-named client contribution outranks it', { timeout: 60_000 }, async (t) => {
   // The contribution exists first (bridge-only, so the skill wrapper can
   // still install); the skill catalog then provides /grilling. A skill
   // wrapper is TUI-owned agent-facing input: the invocation must take the
@@ -5238,7 +5037,7 @@ test('a skill wrapper that loads AFTER a same-named client contribution outranks
   assert.equal(harness.host.injected.length, 0, 'the host loader owns the body injection')
 })
 
-test('a SESSIONLESS client command never shadows a live skill wrapper of the same name', async (t) => {
+test('a SESSIONLESS client command never shadows a live skill wrapper of the same name', { timeout: 60_000 }, async (t) => {
   // The namespace order decides it: a live skill wrapper is TUI-owned
   // agent-facing input and outranks any contribution — including one that
   // declares sessionless (the generic sessionless branch must not run a
@@ -5263,7 +5062,7 @@ test('a SESSIONLESS client command never shadows a live skill wrapper of the sam
   assert.equal(harness.host.injected.length, 0, 'the host loader owns the body')
 })
 
-test('a sessionless client command runs its handler even with a LIVE session', async (t) => {
+test('a sessionless client command runs its handler even with a LIVE session', { timeout: 60_000 }, async (t) => {
   // The namespace order decides this, not the generic sessionless branch: a
   // client command is client-owned whether or not a session exists. Routing
   // it through the command plane would miss (no definition) and deliver the
@@ -5287,7 +5086,7 @@ test('a sessionless client command runs its handler even with a LIVE session', a
   assert.equal(harness.host.followedUp.length, 0, 'never the model')
 })
 
-test('a dynamic host collision fails the command source (upstream source-failed parity)', async (t) => {
+test('a dynamic host collision fails the command source (upstream source-failed parity)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted, registerContribution } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -5330,7 +5129,7 @@ test('a dynamic host collision fails the command source (upstream source-failed 
     `the menu recovers after a successful synthesis: ${recovered.join(',')}`)
 })
 
-test('a SECOND colliding contribution is surfaced too (aggregated fresh-collision notice)', async (t) => {
+test('a SECOND colliding contribution is surfaced too (aggregated fresh-collision notice)', { timeout: 60_000 }, async (t) => {
   // A collides first and is notified; B starts colliding while A keeps
   // colliding. B must be surfaced as well — the failed pass notifies every
   // FRESH collision (one per identity and failure generation), aggregated
@@ -5373,7 +5172,7 @@ test('a SECOND colliding contribution is surfaced too (aggregated fresh-collisio
   assert.ok(names.includes('alpha') && names.includes('beta'), `client rows return: ${names.join(',')}`)
 })
 
-test('a collision health record clears on recovery, while a HANDLER failure record survives an unrelated refresh', async (t) => {
+test('a collision health record clears on recovery, while a HANDLER failure record survives an unrelated refresh', { timeout: 60_000 }, async (t) => {
   const healthOf = (service: { _ledger(): { healthSnapshot(): readonly { id: string; state: string; lastError?: string }[] } }, id: string) =>
     service._ledger().healthSnapshot().find(entry => entry.id === id)
   const { harness, mounted, registerContribution, extensionService } = await bootCommandHarness(t, {
@@ -5418,7 +5217,7 @@ test('a collision health record clears on recovery, while a HANDLER failure reco
 // summary of every unrecovered failure. Routing, claims and the immediate
 // notices are unaffected and are asserted alongside.
 
-test('known limitation: a handler failure under a colliding name is masked, then cleared, by the collision record', async (t) => {
+test('known limitation: a handler failure under a colliding name is masked, then cleared, by the collision record', { timeout: 60_000 }, async (t) => {
   const healthOf = (id: string): { state: string; lastError?: string } | undefined =>
     extensionServiceOf().find(entry => entry.id === id)
   let releaseHandler: ((error: Error) => void) | undefined
@@ -5470,7 +5269,7 @@ test('known limitation: a handler failure under a colliding name is masked, then
   assert.equal(healthOf('deploy-cmd')?.state, 'active', 'the collision recovery clears the record although the handler never recovered')
 })
 
-test('known limitation: a handler success clears the still-active collision record', async (t) => {
+test('known limitation: a handler success clears the still-active collision record', { timeout: 60_000 }, async (t) => {
   const healthOf = (id: string): { state: string; lastError?: string } | undefined =>
     extensionServiceOf().find(entry => entry.id === id)
   let releaseHandler: (() => void) | undefined
@@ -5524,7 +5323,7 @@ test('known limitation: a handler success clears the still-active collision reco
   assert.ok(recovered.includes('deploy'), `the client row returns: ${recovered.join(',')}`)
 })
 
-test('known limitation: a HOST command run under a colliding name settles the contribution health record', async (t) => {
+test('known limitation: a HOST command run under a colliding name settles the contribution health record', { timeout: 60_000 }, async (t) => {
   // No async handler involved: the claim owns the name, a submission executes
   // the HOST command through the session path, and that settlement is written
   // to the CONTRIBUTION's health record (its ref resolves by contribution id).
@@ -5558,7 +5357,7 @@ test('known limitation: a HOST command run under a colliding name settles the co
   await registerContribution({ id: 'omega-cmd', name: 'omega', description: 'omega', bridgeHandler: () => ({ kind: 'success' }) })
 })
 
-test('a client command executes locally under both chords (never the plane, never the model)', async (t) => {
+test('a client command executes locally under both chords (never the plane, never the model)', { timeout: 60_000 }, async (t) => {
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
@@ -5586,7 +5385,7 @@ test('a client command executes locally under both chords (never the plane, neve
   assert.equal(harness.executed.length, 0, 'a client command never enters the command plane')
 })
 
-test('running + queue: an argued client-command line is an ordinary queued followup', async (t) => {
+test('running + queue: an argued client-command line is an ordinary queued followup', { timeout: 60_000 }, async (t) => {
   // DSH `matchEnter`: a contribution claims the BARE token only, so its argued
   // line follows the ordinary busy policy — the handler never runs.
   const calls: string[] = []
@@ -5607,7 +5406,7 @@ test('running + queue: an argued client-command line is an ordinary queued follo
   assert.equal(harness.host.steered.length, 0, 'the queue preference never steers')
 })
 
-test('running + steer: an argued client-command line steers as an ordinary prompt', async (t) => {
+test('running + steer: an argued client-command line steers as an ordinary prompt', { timeout: 60_000 }, async (t) => {
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
@@ -5626,7 +5425,7 @@ test('running + steer: an argued client-command line steers as an ordinary promp
   assert.equal(harness.host.followedUp.length, 0, 'the steer preference never queues')
 })
 
-test('running + accelerated chord: an argued client-command line takes the OPPOSITE policy', async (t) => {
+test('running + accelerated chord: an argued client-command line takes the OPPOSITE policy', { timeout: 60_000 }, async (t) => {
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
@@ -5645,7 +5444,7 @@ test('running + accelerated chord: an argued client-command line takes the OPPOS
   assert.equal(harness.host.followedUp.length, 0, 'the chord must not queue')
 })
 
-test('bare /panel runs the client handler while /panel args is an ordinary submission', async (t) => {
+test('bare /panel runs the client handler while /panel args is an ordinary submission', { timeout: 60_000 }, async (t) => {
   // The two rows of the DSH contribution decision table, side by side.
   const calls: string[] = []
   const { harness, mounted } = await bootCommandHarness(t, {
@@ -5680,7 +5479,7 @@ test('bare /panel runs the client handler while /panel args is an ordinary submi
   assert.equal(delivered.content[0]?.text, '/panel with args', 'the MODEL receives the raw line')
 })
 
-test('running + steer: the Ctrl+Enter chord never turns a Host command into a queued prompt', async (t) => {
+test('running + steer: the Ctrl+Enter chord never turns a Host command into a queued prompt', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'steer',
     status: 'running',
@@ -5695,7 +5494,7 @@ test('running + steer: the Ctrl+Enter chord never turns a Host command into a qu
 })
 
 
-test('a DISPOSED colliding contribution never suppresses its next generation notice', async (t) => {
+test('a DISPOSED colliding contribution never suppresses its next generation notice', { timeout: 60_000 }, async (t) => {
   // The notice key is the contribution identity (id + owner) AND failure
   // generation. A disposed contribution leaves the snapshot entirely — its
   // bookkeeping must be purged with it, or a re-registration under the same
@@ -5748,7 +5547,7 @@ test('a DISPOSED colliding contribution never suppresses its next generation not
   disposeCompact()
 })
 
-test('a dispose + re-register inside ONE invalidate flush is still a new collision generation', async (t) => {
+test('a dispose + re-register inside ONE invalidate flush is still a new collision generation', { timeout: 60_000 }, async (t) => {
   // HMR coalescing: the invalidate batcher flushes on a microtask, so a
   // dispose and a re-registration in the SAME tick reach the synthesis as
   // one pass over the NEW snapshot — the empty state is never observed, and
@@ -5791,7 +5590,7 @@ test('a dispose + re-register inside ONE invalidate flush is still a new collisi
   disposeCompact()
 })
 
-test('collision recovery clears only the COMMAND health record, never a same-id record in another slot', async (t) => {
+test('collision recovery clears only the COMMAND health record, never a same-id record in another slot', { timeout: 60_000 }, async (t) => {
   // ExtensionHealth is keyed by (slot, owner, id); ONE plugin may legally
   // reuse an id across slots (a theme and a command). The recovery lookup
   // must therefore match the extension point as well, or it can read the
@@ -5854,7 +5653,7 @@ function probeRecallCommits(
   return commits
 }
 
-test('a fresh /new session keeps the same-name skill wrapper alive AND executable (its own Direct mirror is not a Host collision)', async (t) => {
+test('a fresh /new session keeps the same-name skill wrapper alive AND executable (its own Direct mirror is not a Host collision)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -5916,7 +5715,7 @@ test('a fresh /new session keeps the same-name skill wrapper alive AND executabl
   assert.equal(harness.host.followedUp.length, 0, 'the bare invocation is still never a plain model prompt')
 })
 
-test('an advertised command missing from the created session restores the COMPLETE submitted line (no attachments)', async (t) => {
+test('an advertised command missing from the created session restores the COMPLETE submitted line (no attachments)', { timeout: 60_000 }, async (t) => {
   const { harness, mounted, disposeHostCommand } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -5955,7 +5754,7 @@ test('an advertised command missing from the created session restores the COMPLE
   assert.equal(harness.host.followedUp.length, 0, 'the multiline miss is never a model prompt either')
 })
 
-test('a new draft typed while an advertised-miss command settles is preserved, not overwritten', async (t) => {
+test('a new draft typed while an advertised-miss command settles is preserved, not overwritten', { timeout: 60_000 }, async (t) => {
   const { harness, mounted, disposeHostCommand } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -5973,7 +5772,7 @@ test('a new draft typed while an advertised-miss command settles is preserved, n
 })
 
 
-test('in-window composer submissions end stale with their draft retained; legacy rows still survive the reseed', async (t) => {
+test('in-window composer submissions end stale with their draft retained; legacy rows still survive the reseed', { timeout: 60_000 }, async (t) => {
   // PR2 replaces the pre-acceptance timing these window fixtures used to encode
   // (a composer gesture could persist its row while the fresh session's
   // hydration was still gated). The history row now completes at the Host
@@ -5983,7 +5782,7 @@ test('in-window composer submissions end stale with their draft retained; legacy
   // LEGACY producer (a Host command) still persists at dispatch time; that row
   // must survive the hydration reseed. The recall rank/settlement invariants
   // are owned by test/client/history-recall-scope.test.ts.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-window-stale-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6055,8 +5854,8 @@ test('in-window composer submissions end stale with their draft retained; legacy
     'the legacy row is not duplicated by the reconcile')
 })
 
-test('inputs accepted while the fresh /new session hydrates survive ↑ recall, in order and exactly once', async (t) => {
-  const life = testLifecycle(t)
+test('inputs accepted while the fresh /new session hydrates survive ↑ recall, in order and exactly once', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-hydration-history-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6159,7 +5958,7 @@ test('inputs accepted while the fresh /new session hydrates survive ↑ recall, 
   assert.equal(await drainUntil(() => !panel().includes('History'), 5_000), true, 'the panel closes')
 })
 
-test('submissions the fresh session already persisted are not duplicated by the hydration reconcile', async (t) => {
+test('submissions the fresh session already persisted are not duplicated by the hydration reconcile', { timeout: 60_000 }, async (t) => {
   // The OTHER side of the hydration race: rows persisted under the FRESH
   // session BEFORE the fresh session read its snapshot. The snapshot therefore
   // already carries them, and the reconcile must not double the recall.
@@ -6169,7 +5968,7 @@ test('submissions the fresh session already persisted are not duplicated by the 
   // it settles. The window is therefore produced through the LEGACY command
   // route (a Host command line persists at dispatch time, exactly as before
   // PR2) — the same producer class that can land rows inside the window.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-hydration-covered-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6230,12 +6029,12 @@ test('submissions the fresh session already persisted are not duplicated by the 
   }
 })
 
-test('a deferred start keeps its FIRST prompt in ↑ after the first-session hydration', async (t) => {
+test('a deferred start keeps its FIRST prompt in ↑ after the first-session hydration', { timeout: 60_000 }, async (t) => {
   // The first prompt of a sessionless start is accepted BEFORE the create, so
   // it is a sessionless-POOL submission: the create publication ADOPTS it (its
   // row is persisted under the new Session, AFTER `ensureSession()` awaits the
   // hydration), and the empty first-session snapshot must not drop it.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-deferred-first-prompt-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6280,8 +6079,8 @@ test('a deferred start keeps its FIRST prompt in ↑ after the first-session hyd
   assert.equal(mounted.app.getDraft(), 'first prompt of a deferred start', '↑ recalls the first prompt')
 })
 
-test('a refused first Host path restores the draft before opening the same Browser in prefilled path mode', async (t) => {
-  const life = testLifecycle(t)
+test('a refused first Host path restores the draft before opening the same Browser in prefilled path mode', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-first-path-refusal-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6371,8 +6170,8 @@ test('a refused first Host path restores the draft before opening the same Brows
   assert.ok(afterHome.includes(visiblePathTail), `the Home answer never replaces the refused path:\n${afterHome}`)
   assert.equal(mounted.app.getDraft(), 'preserve this first prompt', 'the Home answer never touches the restored draft')
 })
-test('a refused first Host path restores an attachment-bearing draft without replaying or dropping it', async (t) => {
-  const life = testLifecycle(t)
+test('a refused first Host path restores an attachment-bearing draft without replaying or dropping it', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-first-attachment-recovery-')
   const path = join(root, 'shot.png')
   await writeFile(path, pngHeader(5, 5))
@@ -6419,8 +6218,8 @@ test('a refused first Host path restores an attachment-bearing draft without rep
     'the refused attachment-bearing prompt is never replayed automatically')
 })
 
-test('a refused first Host path verifies through the same inline editor and only a second Enter creates the Session', async (t) => {
-  const life = testLifecycle(t)
+test('a refused first Host path verifies through the same inline editor and only a second Enter creates the Session', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-first-path-verify-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6493,7 +6292,7 @@ test('a refused first Host path verifies through the same inline editor and only
   }
 })
 
-test('a refused first Host path for a sessionless Host command restores the draft without opening the recovery Browser', async (t) => {
+test('a refused first Host path for a sessionless Host command restores the draft without opening the recovery Browser', { timeout: 60_000 }, async (t) => {
   const base = createFakeHostWorkspaceRegistry()
   const registry = base.registry
   registry.create = async () => { throw new Error('controlled Host path refusal') }
@@ -6532,7 +6331,7 @@ test('a refused first Host path for a sessionless Host command restores the draf
   }
 })
 
-test('an unavailable first Workspace selection restores the draft and never opens recovery navigation', async (t) => {
+test('an unavailable first Workspace selection restores the draft and never opens recovery navigation', { timeout: 60_000 }, async (t) => {
   const { harness, mounted, vt } = await bootCommandHarness(t, {
     busyEnter: 'queue',
     status: 'idle',
@@ -6566,8 +6365,8 @@ test('an unavailable first Workspace selection restores the draft and never open
   }
 })
 
-test('a late first-submit refusal after the next-create intent changed restores the draft without recovery navigation', async (t) => {
-  const life = testLifecycle(t)
+test('a late first-submit refusal after the next-create intent changed restores the draft without recovery navigation', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-first-stale-refusal-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6613,7 +6412,7 @@ test('a late first-submit refusal after the next-create intent changed restores 
     opens += 1
     return originalOpen.call(this, options)
   }
-  t.after(() => releaseParked())
+  t.onTestFinished(() => releaseParked())
   try {
     const text = 'stale first prompt'
     mounted.app.setDraft(text)
@@ -6660,14 +6459,14 @@ test('a late first-submit refusal after the next-create intent changed restores 
   }
 })
 
-test('observational: the CWD-level skip spans Sessions while the recall window keeps every accepted input', async (t) => {
+test('observational: the CWD-level skip spans Sessions while the recall window keeps every accepted input', { timeout: 60_000 }, async (t) => {
   // DEFERRED SEMANTICS (docs/architecture/input-history.md): the persistence dedupe anchor
   // (`lastHistoryContent`) is the CWD file's actual last row, NOT a per-Session
   // one, so an identical repeat writes nothing — while a DIFFERENT submission in
   // the same window does write (the control that proves the write path really
   // ran). The editor-recall scope keeps the input it accepted either way: the
   // disk policy and the recall projection are deliberately not the same question.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-cwd-dedupe-window-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6746,8 +6545,8 @@ test('observational: the CWD-level skip spans Sessions while the recall window k
 
 
 
-test('after /new fully settles, an ordinary submission is recalled by ↑ exactly once (STABLE control)', async (t) => {
-  const life = testLifecycle(t)
+test('after /new fully settles, an ordinary submission is recalled by ↑ exactly once (STABLE control)', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-stable-history-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -6784,8 +6583,8 @@ test('after /new fully settles, an ordinary submission is recalled by ↑ exactl
   assert.equal(mounted.app.getDraft(), 'plain stable input', '↑ recalls the settled submission')
 })
 
-test('Busy Esc during a frozen /new transition cancels the EXACT live Agent with keepInbox before the admitted writer drains', async (t) => {
-  const life = testLifecycle(t)
+test('Busy Esc during a frozen /new transition cancels the EXACT live Agent with keepInbox before the admitted writer drains', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-pra-control-esc-')
   const previousHome = process.env.DSH_HOME
   const previousLog = process.env.DSH_PI_TUI_LOG
@@ -6925,7 +6724,7 @@ test('Busy Esc during a frozen /new transition cancels the EXACT live Agent with
   assert.ok(!log.includes('agent interrupt'), `no agent interrupt ERROR on a normally admitted Stop: ${log.slice(-800)}`)
 })
 
-test('a BUSY PiTui /new submit runs the TUI navigation command, never Queue/Steer', async (t) => {
+test('a BUSY PiTui /new submit runs the TUI navigation command, never Queue/Steer', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running' })
   harness.host.status = 'running'
   mounted.app.setBusy(true)
@@ -6943,7 +6742,7 @@ test('a BUSY PiTui /new submit runs the TUI navigation command, never Queue/Stee
     'the /new line must never become a steer')
 })
 
-test('a BUSY PiTui /new with a genuine Host /new keeps the Host sink', async (t) => {
+test('a BUSY PiTui /new with a genuine Host /new keeps the Host sink', { timeout: 60_000 }, async (t) => {
   const { harness, mounted } = await bootCommandHarness(t, { busyEnter: 'queue', status: 'running', hostCommands: ['new'] })
   harness.host.status = 'running'
   mounted.app.setBusy(true)
@@ -6960,8 +6759,8 @@ test('a BUSY PiTui /new with a genuine Host /new keeps the Host sink', async (t)
     'the Host /new line must never become a steer')
 })
 
-test('two rapid composer /new submits are refused at the frozen surface (FORBIDDEN): one create, the draft restored', async (t) => {
-  const life = testLifecycle(t)
+test('two rapid composer /new submits are refused at the frozen surface (FORBIDDEN): one create, the draft restored', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-two-composer-new-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home

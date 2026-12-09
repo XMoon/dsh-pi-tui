@@ -526,7 +526,7 @@ test('an advertised Skill that is gone at execution is consumed with an explicit
   // submitted line is consumed — never re-sent to the model as a plain message —
   // and never mislabelled as an unsupported TSP TUI builtin. The advertised-miss
   // notice route belongs to names the TUI's own catalog does not own and stays
-  // covered by `test/app/submit-hot-path.test.ts`.
+  // covered by `test/app/submit-hot-path.vitest.ts`.
   const fixture = await createDirectTspFixture(life, {
     deltas: ['UNUSED'],
     skills: [{ name: 'fixture-skill', description: 'A fixture skill', body: 'Do the fixture thing.', unresolved: true }],
