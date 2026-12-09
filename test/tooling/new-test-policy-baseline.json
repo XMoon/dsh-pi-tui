@@ -2,7 +2,9 @@
   "schemaVersion": 1,
   "note": "The pre-existing fixed waits in the test tree, including the calls to the SHARED fixed-wait helpers (the helper names are derived from the support modules, so a new helper is covered automatically). The New Test Policy's deterministic-async rule governs NEW tests: the guard fails when a file that is NOT in this baseline introduces a fixed wait without a stated reason, and when a baseline file's wait count GROWS. The baseline is a floor, not a target.",
   "fixedWaits": {
+    "app/auto-review.vitest.ts": 21,
     "app/builtins.test.ts": 8,
+    "app/bundle-boundaries.test.ts": 20,
     "app/communication-policy.test.ts": 3,
     "app/compaction.test.ts": 3,
     "app/direct-command-origin.test.ts": 12,
@@ -17,8 +19,6 @@
     "app/runner-remote-races.test.ts": 4,
     "app/runner-remote-task-center.vitest.ts": 2,
     "app/runner-session-bootstrap.vitest.ts": 26,
-    "app/auto-review.vitest.ts": 21,
-    "app/bundle-boundaries.test.ts": 20,
     "app/settings-workspace-visual.test.ts": 3,
     "app/surface-lifecycle.test.ts": 6,
     "app/task-center-external-leaf.vitest.ts": 7,
@@ -43,10 +43,10 @@
     "extension/runner-remote-command-plane.test.ts": 23,
     "extension/surface-host-app.test.ts": 50,
     "extension/surface-state.test.ts": 5,
-    "integration/request-time-zone.test.ts": 13,
-    "integration/native-subagents.vitest.ts": 1,
     "integration/host-to-tui-projections.test.ts": 17,
     "integration/host-to-tui-tools.test.ts": 8,
+    "integration/native-subagents.vitest.ts": 1,
+    "integration/request-time-zone.test.ts": 13,
     "integration/tern-tsp-controller-stale.test.ts": 2,
     "integration/tern-tsp-direct-admission.test.ts": 28,
     "integration/tern-tsp-direct-application.test.ts": 5,
@@ -60,7 +60,7 @@
     "tui/model-picker.test.ts": 77,
     "tui/runner-remote-submission.vitest.ts": 1,
     "tui/runner-viewer-task-integration.vitest.ts": 134,
-    "tui/tern-tsp-submission.test.ts": 47,
+    "tui/tern-tsp-submission.test.ts": 1,
     "tui/viewer-subject-bar-fullscreen.test.ts": 1
   }
 }
