@@ -5782,7 +5782,7 @@ test('in-window composer submissions end stale with their draft retained; legacy
   // retry and neither a recall occurrence nor a disk row is fabricated. A
   // LEGACY producer (a Host command) still persists at dispatch time; that row
   // must survive the hydration reseed. The recall rank/settlement invariants
-  // are owned by test/client/history-recall-scope.test.ts.
+  // are owned by test/client/history-recall-scope.vitest.ts.
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-window-stale-')
   const previousHome = process.env.DSH_HOME

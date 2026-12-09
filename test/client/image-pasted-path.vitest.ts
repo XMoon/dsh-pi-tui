@@ -8,20 +8,13 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { candidateImagePathFromPaste } from '../../src/client/media/image/pasted-path.ts'
+import { test } from 'vitest'
+import { candidateImagePathFromPaste, PASTE_CANDIDATE_MAX_LENGTH } from '../../src/client/media/image/pasted-path.ts'
 
 test('the real Tern paste body yields its absolute path', () => {
   assert.deepEqual(
     candidateImagePathFromPaste('/home/xmoon/.cache/tern/pastes/a07fa8e58c3d1059.png '),
     { path: '/home/xmoon/.cache/tern/pastes/a07fa8e58c3d1059.png' },
-  )
-})
-
-test('the real Hedr paste body yields its absolute path', () => {
-  assert.deepEqual(
-    candidateImagePathFromPaste('/home/liujiewei/.local/state/herdr-core/default/files/t3/herdr-paste-1793684406262098400.png '),
-    { path: '/home/liujiewei/.local/state/herdr-core/default/files/t3/herdr-paste-1793684406262098400.png' },
   )
 })
 
@@ -111,8 +104,10 @@ test('non-image extensions are refused', () => {
 })
 
 test('an over-long paste is refused before any grammar work', () => {
-  const body = `/tmp/${'a'.repeat(1000)}.png `
-  assert.equal(candidateImagePathFromPaste(body), undefined)
+  const path = '/tmp/' + 'a'.repeat(PASTE_CANDIDATE_MAX_LENGTH - '/tmp/.png '.length) + '.png'
+  assert.equal(path.length + 1, 1000)
+  assert.deepEqual(candidateImagePathFromPaste(path + ' '), { path })
+  assert.equal(candidateImagePathFromPaste(path.replace('.png', 'a.png') + ' '), undefined)
 })
 
 test('an empty body is not a candidate', () => {

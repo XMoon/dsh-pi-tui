@@ -13,7 +13,7 @@
  * workspace files, and prove the bare route answers its authoritative empty WITHOUT a
  * Client-local fallback; the bare-fuzzy POSITIVE (a real provider ranking a fuzzy
  * query) cannot be proven against this stand-in and stays owned by
- * `test/domain/file-completion-convergence.test.ts` and
+ * `test/domain/file-completion-convergence.vitest.ts` and
  * `test/app/pi-tui-file-reference-host.vitest.ts`.
  *
  * Every case here boots the real Direct application (`support/direct-tsp-fixture.ts`:
@@ -1822,7 +1822,7 @@ test('an inline `/image` of an over-limit file and of an unreadable file both re
  * The read window is made deterministic with the intake’s OWN existing test seam
  * (`setImageReadForTest` in `src/client/media/image/intake.ts`, the seam
  * `test/app/inline-attachment-completion.test.ts`, `test/app/image-command.test.ts`
- * and `test/tui/terminal-pasted-image.test.ts` already use). The gate DELEGATES to
+ * and `test/tui/terminal-pasted-image.vitest.ts` already use). The gate DELEGATES to
  * `readImageFileUninjected`, so the real read still runs; the gate only holds the
  * window open and announces that the intake has entered it. No production-only port
  * was added for this test and nothing about the intake’s behaviour is replaced.

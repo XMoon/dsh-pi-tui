@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createApplicationEvents, type ApplicationEventsDeps } from '../../src/app/surface/application-events.ts'
 import type { SubmissionComposerPort } from '../../src/app/submission/composer-port.ts'
 import type { ClientActions } from '../../src/app/surface/client-actions.ts'
@@ -276,6 +276,7 @@ test('a session generation change before a queued probe drops its work without r
   await flush()
   assert.deepEqual(h.started, [0])
   h.bumpGeneration()
+  assert.equal(h.sessionId.value, 'session-a', 'same literal Session on a new generation')
   first.resolve(IMAGE_A)
   await h.drained()
 
@@ -285,21 +286,19 @@ test('a session generation change before a queued probe drops its work without r
   assert.deepEqual(h.seat.current.notices, [], 'no notice is published to the new generation')
 })
 
-test('a same session id on a new generation never receives old paste data', async () => {
+test('a session id change without a generation bump rejects stale paste', async () => {
   const h = harness()
   const first = h.scriptProbe()
   h.paste()
   await flush()
   assert.deepEqual(h.started, [0])
-  // Same literal session id: only the ownership generation moved.
-  assert.equal(h.sessionId.value, 'session-a')
-  h.bumpGeneration()
+  h.sessionId.value = 'session-b'
+  assert.equal(h.generation.value, 1)
   first.resolve(IMAGE_A)
   await h.drained()
-
-  assert.equal(h.store.size(), 0, 'the same-id new generation receives no staged image')
-  assert.equal(h.seat.current.getDraft(), '')
-  assert.deepEqual(h.seat.current.notices, [], 'the old intent publishes no notice')
+  assert.equal(h.store.size(), 0)
+  assert.deepEqual(h.composer.inserts, [])
+  assert.deepEqual(h.composer.notices, [])
 })
 
 test('a composer seat replacement without a session id change rejects stale paste', async () => {

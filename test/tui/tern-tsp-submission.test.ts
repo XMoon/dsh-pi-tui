@@ -913,7 +913,7 @@ test('the retired source\'s Preparing rows can never revive the Loading state', 
  *    business facts (no row, draft restored) are on the real Direct
  *    composition in `test/integration/tern-tsp-direct-admission.test.ts`.
  *  - NOT COVERED: the token's effect on the recall SNAPSHOT ORDER is a kernel
- *    fact proven in `test/client/history-recall-scope.test.ts`; TSP shows no
+ *    fact proven in `test/client/history-recall-scope.vitest.ts`; TSP shows no
  *    ↑/↓ recall yet, so no case here may be read as a visible-history or
  *    physical-GUI qualification (that is I-B).
  */

@@ -15,7 +15,7 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -186,7 +186,7 @@ async function waitForDropdownRow(vt: VirtualTerminal, needle: string, label: st
 }
 
 test('the installed /image completion answers natural typing with a menu', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = setup(life)
   await vt.waitForRender()
   vt.sendInput('/image sh')
@@ -195,22 +195,26 @@ test('the installed /image completion answers natural typing with a menu', async
   // path, with no duplicated basename + path description column.
   assert.ok(view.includes('shot.png'), 'the candidate row is visible')
   assert.equal(view.split('shot.png').length - 1, 1, 'the candidate path must appear once')
-  assert.ok(!app.getDraft().includes('shot.png'), 'typing alone must not apply anything')
+  assert.equal(app.getDraft(), '/image sh', 'typing alone must not apply anything')
+  vt.sendInput('\t')
+  assert.equal(app.getDraft(), '/image shot.png')
 })
 
 test('the installed /attach completion shares the local path chain', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = setup(life)
   await vt.waitForRender()
   vt.sendInput('/attach no')
   const view = await waitForDropdownRow(vt, 'notes.txt', 'attach natural typing')
   assert.ok(view.includes('notes.txt'), 'generic files are offered by /attach')
   assert.equal(view.split('notes.txt').length - 1, 1, 'the /attach candidate path must appear once')
-  assert.ok(!app.getDraft().includes('notes.txt'), 'typing alone must not apply anything')
+  assert.equal(app.getDraft(), '/attach no', 'typing alone must not apply anything')
+  vt.sendInput('\t')
+  assert.equal(app.getDraft(), '/attach notes.txt')
 })
 
 test('Tab on an empty /image argument lists the workspace through the real chain', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = setup(life)
   await vt.waitForRender()
   vt.sendInput('/image ')

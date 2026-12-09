@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { INPUT_RECALL_LIMIT } from '../../src/client/history/recall-scope.ts'
 import {
   createInputMemoryRecall,
@@ -20,14 +20,6 @@ import {
 const CARRIER = { connection: { id: 'conn-1' }, binding: { id: 'binding-1' } }
 const SCOPE_A: InputRecallScope = { carrier: CARRIER, sessionId: 'session-a' }
 const SCOPE_B: InputRecallScope = { carrier: CARRIER, sessionId: 'session-b' }
-
-function seeded(items: ReadonlyArray<{ messageId: string; text: string; rpcId?: string }>): ReadonlyArray<{
-  messageId: string
-  text: string
-  rpcId?: string
-}> {
-  return items
-}
 
 test('a fresh process memory is empty and normalizes each locally accepted input', () => {
   const memory = createInputMemoryRecall()
@@ -57,10 +49,19 @@ test('the scope is the exact carrier+Session; a different one clears and a same 
   assert.deepEqual([...memory.snapshot()], [], 'a different Session clears the outgoing list')
 
   memory.remember('B input')
-  const newCarrier = { connection: { id: 'conn-2' }, binding: { id: 'binding-2' } }
-  assert.equal(memory.bindScope({ carrier: newCarrier, sessionId: 'session-b' }), true)
-  assert.deepEqual([...memory.snapshot()], [], 'a different authenticated carrier clears even with the same Session id')
-  assert.deepEqual([...memory.snapshot()], [], 'a same-id A→B→A publish is a different scope, never inferred from the value')
+  memory.applySeed([{ messageId: 'a1', text: 'stale A host row' }], 'session-a')
+  assert.deepEqual(memory.snapshot(), ['B input'])
+  assert.equal(memory.bindScope(SCOPE_A), true)
+  assert.deepEqual(memory.snapshot(), [], 'A→B→A is not the old scope')
+  memory.applySeed([{ messageId: 'a2', text: 'current A seed' }], 'session-a')
+  assert.deepEqual(memory.snapshot(), ['current A seed'])
+  const changedConnection = { ...SCOPE_A, carrier: { ...CARRIER, connection: { id: 'conn-2' } } }
+  assert.equal(memory.bindScope(changedConnection), true)
+  assert.deepEqual(memory.snapshot(), [])
+  memory.remember('new connection')
+  const changedBinding = { ...changedConnection, carrier: { ...changedConnection.carrier, binding: { id: 'binding-2' } } }
+  assert.equal(memory.bindScope(changedBinding), true)
+  assert.deepEqual(memory.snapshot(), [])
 })
 
 test('Host acceptance is one scope epoch even before a Directory preference exists', () => {
@@ -81,39 +82,39 @@ test('a Host seed follows local occurrences and keeps the Host newest-first orde
   const memory = createInputMemoryRecall()
   memory.bindScope(SCOPE_A)
   memory.remember('local one')
-  memory.applySeed(seeded([
+  memory.applySeed([
     { messageId: 'host-1', text: 'host newest', rpcId: 'rpc-1' },
     { messageId: 'host-2', text: 'host older' },
-  ]), 'session-a')
+  ], 'session-a')
   assert.deepEqual([...memory.snapshot()], ['local one', 'host newest', 'host older'])
 })
 
 test('an official correlation identifies the SAME occurrence exactly once and local text wins', () => {
   const memory = createInputMemoryRecall()
   memory.bindScope(SCOPE_A)
-  memory.applySeed(seeded([
+  memory.applySeed([
     { messageId: 'host-1', text: 'Host projected text', rpcId: 'rpc-same' },
     { messageId: 'host-2', text: 'unrelated host row' },
-  ]), 'session-a')
+  ], 'session-a')
   // The local acceptance of the SAME official request replaces the Host row.
   memory.remember('  Local original text  ', 'rpc-same')
   assert.deepEqual([...memory.snapshot()], ['Local original text', 'unrelated host row'])
 
   // The next same-scope seed that still contains the occurrence does not
   // re-add it next to the local row.
-  memory.applySeed(seeded([
+  memory.applySeed([
     { messageId: 'host-1', text: 'Host projected text', rpcId: 'rpc-same' },
     { messageId: 'host-2', text: 'unrelated host row' },
-  ]), 'session-a')
+  ], 'session-a')
   assert.deepEqual([...memory.snapshot()], ['Local original text', 'unrelated host row'])
 
   // A local-only legacy occurrence has no fabricated correlation: it stays
   // local and is never matched by text.
   memory.remember('Local original text')
-  memory.applySeed(seeded([
+  memory.applySeed([
     { messageId: 'host-other', text: 'other host row' },
     { messageId: 'host-3', text: 'Local original text', rpcId: 'rpc-other' },
-  ]), 'session-a')
+  ], 'session-a')
   assert.deepEqual([...memory.snapshot()], ['Local original text', 'other host row', 'Local original text'],
     'a distinct Host row is never discarded by text: only an exact rpcId correlates')
 })
@@ -121,20 +122,16 @@ test('an official correlation identifies the SAME occurrence exactly once and lo
 test('a same-scope repeated seed replaces the seed rows instead of appending them', () => {
   const memory = createInputMemoryRecall()
   memory.bindScope(SCOPE_A)
-  const first = seeded([{ messageId: 'h1', text: 'one', rpcId: 'r1' }])
+  const first = [{ messageId: 'h1', text: 'one', rpcId: 'r1' }]
   memory.applySeed(first, 'session-a')
   memory.applySeed(first, 'session-a')
-  assert.deepEqual([...memory.snapshot()], ['one'], 'the previous seed is replaced, never appended twice')
+  assert.deepEqual(memory.snapshot(), ['one'], 'replaying the same seed does not duplicate it')
+  memory.remember('local row')
+  memory.applySeed([{ messageId: 'h2', text: 'two', rpcId: 'r2' }], 'session-a')
+  assert.deepEqual(memory.snapshot(), ['local row', 'two'], 'the new seed replaces old Host rows and keeps local entries')
 })
 
-test('a stale seed for another/previous scope never applies', () => {
-  const memory = createInputMemoryRecall()
-  memory.bindScope(SCOPE_A)
-  memory.remember('A local')
-  memory.bindScope(SCOPE_B)
-  memory.applySeed(seeded([{ messageId: 'a1', text: 'stale A host row', rpcId: 'ra' }]), 'session-a')
-  assert.deepEqual([...memory.snapshot()], [], 'an A response after B publication mutates nothing')
-})
+
 
 test('adjacent display compression never drops an identity a later seed still correlates', () => {
   // Local-first arrival: two distinct local occurrences share display text.
@@ -146,11 +143,11 @@ test('adjacent display compression never drops an identity a later seed still co
   memory.remember('Local original', 'rpc-1')
   memory.remember('Local original', 'rpc-2')
   assert.deepEqual([...memory.snapshot()], ['Local original'])
-  memory.applySeed(seeded([
+  memory.applySeed([
     { messageId: 'host-2', rpcId: 'rpc-2', text: 'Host projected second' },
     { messageId: 'host-x', text: 'peer row' },
     { messageId: 'host-1', rpcId: 'rpc-1', text: 'Host projected first' },
-  ]), 'session-a')
+  ], 'session-a')
   assert.deepEqual([...memory.snapshot()], ['Local original', 'peer row'],
     'both correlated Host rows are removed; the unassociated peer row remains')
 
@@ -159,11 +156,11 @@ test('adjacent display compression never drops an identity a later seed still co
   // erase the still-unassociated identity of the other occurrence.
   const reverse = createInputMemoryRecall()
   reverse.bindScope(SCOPE_A)
-  reverse.applySeed(seeded([
+  reverse.applySeed([
     { messageId: 'host-1', rpcId: 'rpc-1', text: 'Host projected first' },
     { messageId: 'host-x', text: 'peer row' },
     { messageId: 'host-2', rpcId: 'rpc-2', text: 'Host projected second' },
-  ]), 'session-a')
+  ], 'session-a')
   reverse.remember('Local original', 'rpc-1')
   reverse.remember('Local original', 'rpc-2')
   assert.deepEqual([...reverse.snapshot()], ['Local original', 'peer row'],
@@ -174,11 +171,11 @@ test('adjacent display compression never drops an identity a later seed still co
 test('distinct repeated text survives when non-adjacent and the shared cap evicts only the oldest', () => {
   const memory = createInputMemoryRecall()
   memory.bindScope(SCOPE_A)
-  memory.applySeed(seeded([
+  memory.applySeed([
     { messageId: 'h-a', text: 'same', rpcId: 'ra' },
     { messageId: 'h-b', text: 'middle' },
     { messageId: 'h-c', text: 'same', rpcId: 'rc' },
-  ]), 'session-a')
+  ], 'session-a')
   assert.deepEqual([...memory.snapshot()], ['same', 'middle', 'same'], 'non-adjacent repeats are legal history')
 
   for (let index = 1; index <= INPUT_RECALL_LIMIT + 1; index += 1) {
@@ -238,7 +235,7 @@ test('own local input wins without falsifying blank proof, while Host acceptance
   assert.deepEqual([...memory.snapshot()], ['/local'])
 })
 
-test('revocation removes borrowed rows, requests one empty-owner reseed and fences late answers', () => {
+test('revocation removes borrowed rows, requests one empty-owner reseed and refuses a foreign Session answer', () => {
   const memory = createInputMemoryRecall()
   memory.bindScope(SCOPE_A)
   memory.applyDirectory([
@@ -253,7 +250,7 @@ test('revocation removes borrowed rows, requests one empty-owner reseed and fenc
   ], 'session-b', '/repo/host')
   assert.deepEqual([...memory.snapshot()], [], 'an answer for another scope cannot revive a revoked projection')
 
-  memory.applySeed(seeded([{ messageId: 'own', text: 'own accepted' }]), 'session-a')
+  memory.applySeed([{ messageId: 'own', text: 'own accepted' }], 'session-a')
   memory.applyDirectory([
     { sessionId: 'peer', messageId: 'm3', firstEventSeq: 3, text: 'other peer' },
   ], 'session-a', '/repo/host')

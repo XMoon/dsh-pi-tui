@@ -16,7 +16,7 @@
  *  - the first line's leading command seat and the ordinary `@`/skill rows keep
  *    their behavior.
  *
- * The unit grammar is covered by inline-attachment-grammar.test.ts; the intake
+ * The unit grammar is covered by inline-attachment-grammar.vitest.ts; the intake
  * itself (limits/errors/staleness) by image-command.test.ts.
  * @module @xmoon76/dsh-pi-tui/inline-attachment-completion.test
  */

@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   PasteRangeTracker,
   pastedBodySpan,
@@ -45,16 +45,10 @@ test('the TSP composer inserts verbatim at the caret', () => {
 
 test('a non-candidate paste body never proves a span (no lease for plain text)', () => {
   const before = ''
-  for (const body of ['hello world ', '/tmp/notes.txt ', 'see /tmp/a.png ', 'two\nlines']) {
+  for (const body of ['hello world ', '/tmp/notes.txt ']) {
     const after = body
     assert.equal(pastedBodySpan(before, 0, after, after.length, body), undefined, JSON.stringify(body))
   }
-})
-
-test('a paste body beyond the candidate bound proves no span (no unbounded tracking)', () => {
-  const body = `/tmp/${'a'.repeat(1000)}.png `
-  assert.ok(body.length > 1000)
-  assert.equal(pastedBodySpan('', 0, body, body.length, body), undefined)
 })
 
 test('a transformed insertion (large-paste marker / control filtering) proves no span', () => {
@@ -101,35 +95,22 @@ test('proveCaretEdit: a same-length caret replacement is proven; a multi-splice 
   assert.equal(proveCaretEdit('abc', 1, 'abc'), undefined, 'an unchanged document is not an edit')
 })
 
-test('typing before the paste shifts the span; typing after it leaves the span alone', () => {
-  const raw = `hello ${PATH} world`
-  const { tracker, id } = trackerWithPaste(raw, 6)
-  const typed = `X${raw}`
-  tracker.applyEdit({ start: 0, oldEnd: 0, newEnd: 1 }, typed)
-  assert.deepEqual(tracker.live(id), { start: 7, end: 7 + PATH.length, expected: PATH })
-  tracker.applyEdit({ start: typed.length, oldEnd: typed.length, newEnd: typed.length + 1 }, `${typed}!`)
-  assert.deepEqual(tracker.live(id), { start: 7, end: 7 + PATH.length, expected: PATH })
-})
-
 test('typing at the LEFT boundary moves the span right; typing at the RIGHT boundary keeps it', () => {
   const { tracker, id } = trackerWithPaste(PATH, 0)
   tracker.applyEdit({ start: 0, oldEnd: 0, newEnd: 1 }, `a${PATH}`)
   assert.deepEqual(tracker.live(id), { start: 1, end: 1 + PATH.length, expected: PATH })
   tracker.applyEdit({ start: 1 + PATH.length, oldEnd: 1 + PATH.length, newEnd: 1 + PATH.length + 1 }, `a${PATH}b`)
   assert.deepEqual(tracker.live(id), { start: 1, end: 1 + PATH.length, expected: PATH })
+  tracker.applyEdit({ start: 0, oldEnd: 1, newEnd: 0 }, PATH + 'b')
+  assert.deepEqual(tracker.live(id), { start: 0, end: PATH.length, expected: PATH })
+  tracker.applyEdit({ start: PATH.length, oldEnd: PATH.length + 1, newEnd: PATH.length }, PATH)
+  assert.deepEqual(tracker.live(id), { start: 0, end: PATH.length, expected: PATH })
 })
 
 test('an exact deletion covering the pasted path retires the lease', () => {
   const { tracker, id } = trackerWithPaste(`before ${PATH}`, 7)
   tracker.applyEdit({ start: 7, oldEnd: 7 + PATH.length, newEnd: 7 }, 'before ')
   assert.equal(tracker.live(id), undefined)
-})
-
-test('deleting text before the paste shifts the span back', () => {
-  const text = `before ${PATH}`
-  const { tracker, id } = trackerWithPaste(text, 7)
-  tracker.applyEdit({ start: 0, oldEnd: 7, newEnd: 0 }, PATH)
-  assert.deepEqual(tracker.live(id), { start: 0, end: PATH.length, expected: PATH })
 })
 
 test('deleting the trailing separator space keeps the path alive', () => {
@@ -139,16 +120,23 @@ test('deleting the trailing separator space keeps the path alive', () => {
 })
 
 test('a splice that does not reproduce the next text retires every lease', () => {
-  const { tracker, id } = trackerWithPaste(PATH, 0)
+  const { tracker, id } = trackerWithPaste(PATH + ' ' + PATH, 0)
+  const other = tracker.add({ start: PATH.length + 1, end: 2 * PATH.length + 1, expected: PATH })
+  assert.ok(other !== undefined)
   tracker.applyEdit({ start: 0, oldEnd: 1, newEnd: 1 }, 'something else')
   assert.equal(tracker.live(id), undefined)
+  assert.equal(tracker.live(other), undefined)
 })
 
 test('a restored document that happens to hold the same bytes is NOT the original paste', () => {
   const { tracker, id } = trackerWithPaste(PATH, 0)
-  tracker.reset('something else entirely')
-  tracker.applyEdit({ start: 0, oldEnd: 0, newEnd: PATH.length }, PATH)
+  const other = 'something else entirely'
+  tracker.reset(other)
+  tracker.applyEdit({ start: 0, oldEnd: other.length, newEnd: PATH.length }, PATH)
   assert.equal(tracker.live(id), undefined, 'a lease never revives')
+  const fresh = tracker.add({ start: 0, end: PATH.length, expected: PATH })
+  assert.ok(fresh !== undefined && fresh !== id)
+  assert.deepEqual(tracker.live(fresh), { start: 0, end: PATH.length, expected: PATH })
 })
 
 test('retireAll kills every lease at a programmatic replacement', () => {

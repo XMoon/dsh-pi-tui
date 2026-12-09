@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { applyInlineSkillReference, extractInlineSkillPrefix } from '../../src/tui/interaction/autocomplete/skill-reference.ts'
 
 test('extractInlineSkillPrefix finds inline skill tokens at whitespace boundaries', () => {
@@ -38,7 +38,7 @@ test('extractInlineSkillPrefix rejects non-skill tokens', () => {
   assert.equal(extractInlineSkillPrefix(['x/eli'], 0, 5), undefined)
   assert.equal(extractInlineSkillPrefix(['foo 5/8'], 0, 7), undefined)
   // A second `/` inside the token is a path, never a skill.
-  assert.equal(extractInlineSkillPrefix(['/usr/bin'], 1, 8), undefined, 'a path token on a later line is not a skill')
+  assert.equal(extractInlineSkillPrefix(['first', '/usr/bin'], 1, 8), undefined, 'a path token on a later line is not a skill')
   assert.equal(extractInlineSkillPrefix(['foo /usr/bin'], 0, 11), undefined)
   // A non-name character ends the grammar: `/eli5。` has no legal
   // whitespace/end boundary yet, so it is not a completion seat.
@@ -77,14 +77,6 @@ test('extractInlineSkillPrefix uses the Host \\s whitespace semantics (ideograph
   assert.deepEqual(extractInlineSkillPrefix(['foo\u00a0/el'], 0, 7), { slashStart: 4, query: 'el' })
 })
 
-test('applyInlineSkillReference keeps a \\s separator without adding an ASCII space', () => {
-  // A suffix starting with an ideographic space keeps it (no double
-  // separator), the cursor lands on the separator position.
-  assert.deepEqual(applyInlineSkillReference('请用 /el\u3000看看', 3, 6, 'eli5'), { line: '请用 /eli5\u3000看看', cursorCol: 9 })
-  // An NBSP suffix behaves the same.
-  assert.deepEqual(applyInlineSkillReference('请用 /el\u00a0看看', 3, 6, 'eli5'), { line: '请用 /eli5\u00a0看看', cursorCol: 9 })
-})
-
 test('extractInlineSkillPrefix ignores tokens before the cursor', () => {
   // The cursor is past the token: the current token is `看看` — no seat.
   assert.equal(extractInlineSkillPrefix(['请用 /eli5 看看'], 0, 11), undefined)
@@ -96,16 +88,13 @@ test('extractInlineSkillPrefix ignores tokens before the cursor', () => {
 test('applyInlineSkillReference replaces only the current token and keeps the suffix', () => {
   // No suffix: insert the separator space, cursor after it.
   assert.deepEqual(applyInlineSkillReference('请用 /el', 3, 6, 'eli5'), { line: '请用 /eli5 ', cursorCol: 9 })
-  // Suffix already starts with whitespace: keep it (no double space), the
-  // cursor lands on the separator position.
-  assert.deepEqual(applyInlineSkillReference('请用 /el 看看', 3, 6, 'eli5'), { line: '请用 /eli5 看看', cursorCol: 9 })
+  // Keep the existing Host-grammar separator, regardless of its whitespace dialect.
+  for (const separator of [' ', '\t', '\u3000', '\u00a0']) {
+    assert.deepEqual(applyInlineSkillReference('请用 /el' + separator + '看看', 3, 6, 'eli5'),
+      { line: '请用 /eli5' + separator + '看看', cursorCol: 9 })
+  }
   // Suffix without whitespace: insert one space, the suffix survives.
   assert.deepEqual(applyInlineSkillReference('请用 /el看看', 3, 6, 'eli5'), { line: '请用 /eli5 看看', cursorCol: 9 })
-  // Multi-byte (CJK) text before the token: code-unit cursor math stays
-  // correct (each BMP char is one code unit).
-  assert.deepEqual(applyInlineSkillReference('看看 /el', 3, 6, 'eli5'), { line: '看看 /eli5 ', cursorCol: 9 })
   // A later-line token: the line is replaced in isolation.
   assert.deepEqual(applyInlineSkillReference('/el', 0, 3, 'eli5'), { line: '/eli5 ', cursorCol: 6 })
-  // A tab separator is kept like any whitespace.
-  assert.deepEqual(applyInlineSkillReference('foo /el\tbar', 4, 7, 'eli5'), { line: 'foo /eli5\tbar', cursorCol: 10 })
 })

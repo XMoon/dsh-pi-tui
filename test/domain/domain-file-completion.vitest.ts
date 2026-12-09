@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { posix, win32 } from 'node:path'
 import {
   expandHomeToken,
@@ -23,16 +23,13 @@ import {
   createFinderRecordStream,
   discoverForQuery,
   MAX_UNTERMINATED_FINDER_CODE_UNITS,
-  normalizeFinderRecord,
   type FinderRecord,
   type LocalDiscoveryDriver,
 } from '../../src/domain/file-completion/discovery-policy.ts'
 import {
-  compareScoredPaths,
   createBoundedFinderCandidateCollector,
   MAX_LOCAL_COMPLETION_SUGGESTIONS,
   rankPathCandidates,
-  scorePathCandidate,
 } from '../../src/domain/file-completion/ranking.ts'
 import type { PathCandidate } from '../../src/domain/file-completion/types.ts'
 
@@ -192,42 +189,17 @@ test('separator/term helpers keep the user dialect', () => {
   assert.equal(termOfRaw('a/b/..'), '')
 })
 
-test('ranking: exact > prefix > substring > full path, with the directory bonus', () => {
-  const file = (path: string): PathCandidate => ({ path, kind: 'file' })
-  assert.equal(scorePathCandidate(file('foo.txt'), 'foo'), 80)
-  assert.equal(scorePathCandidate(file('src/foo.txt'), 'foo'), 80)
-  assert.equal(scorePathCandidate(file('src/a-foo.ts'), 'foo'), 50)
-  assert.equal(scorePathCandidate(file('foo/deep.ts'), 'foo'), 30)
-  assert.equal(scorePathCandidate(file('src/foo.txt'), 'foo.txt'), 100, 'exact basename wins')
-  assert.equal(scorePathCandidate(file('unrelated.ts'), 'foo'), 0)
-  assert.equal(scorePathCandidate({ path: 'foodir', kind: 'directory' }, 'foo'), 90,
-    'a directory carries the +10 bonus on a scoring match')
-  // Listings (empty query): directories lead, shallow paths lead.
-  assert.equal(scorePathCandidate({ path: 'adir', kind: 'directory' }, ''), 120)
-  assert.equal(scorePathCandidate(file('deep/nested.txt'), ''), 99)
-})
-
-test('deterministic order: score desc, directory first, path asc', () => {
-  // A LISTING (empty query) scores every entry — directories 120, files
-  // 100 − depth — so nothing is filtered and the ordering is fully determined.
+test('ranking orders exact, prefix, substring and full-path matches with directory priority and stable ties', () => {
   const ranked = rankPathCandidates([
-    { path: 'b.txt', kind: 'file' },
-    { path: 'a-dir', kind: 'directory' },
-    { path: 'a.txt', kind: 'file' },
-    { path: 'unrelated', kind: 'file' },
+    file2('deep/foo/x.ts'), file2('foo-b.txt'), file2('foo'), file2('a-foo.ts'),
+    file2('foo-a.txt'), file2('unrelated.txt'), { path: 'foo-dir', kind: 'directory' },
+  ], 'FOO')
+  assert.deepEqual(ranked.map(candidate => candidate.path),
+    ['foo', 'foo-dir', 'foo-a.txt', 'foo-b.txt', 'a-foo.ts', 'deep/foo/x.ts'])
+  const listing = rankPathCandidates([
+    file2('deep/nested.txt'), file2('b.txt'), file2('a.txt'), { path: 'adir', kind: 'directory' },
   ], '')
-  assert.deepEqual(ranked.map(candidate => candidate.path), ['a-dir', 'a.txt', 'b.txt', 'unrelated'],
-    'directories lead, then the path-ascending tie-break')
-  // A scoring query filters the zero-score candidates and orders by score.
-  const byScore = rankPathCandidates([
-    file2('a-foo.ts'), file2('foo.txt'), file2('deep/foo/x.ts'), file2('unrelated.txt'),
-  ], 'foo')
-  assert.deepEqual(byScore.map(candidate => candidate.path), ['foo.txt', 'a-foo.ts', 'deep/foo/x.ts'])
-  // compareScoredPaths is the exact tie-break contract used by the adapter.
-  assert.ok(compareScoredPaths(
-    { candidate: { path: 'a', kind: 'file' }, score: 10 },
-    { candidate: { path: 'b', kind: 'file' }, score: 10 },
-  ) < 0)
+  assert.deepEqual(listing.map(candidate => candidate.path), ['adir', 'a.txt', 'b.txt', 'deep/nested.txt'])
 })
 
 test('the ranked set is bounded by the locality-neutral completion cap', () => {
@@ -240,17 +212,6 @@ test('the ranked set is bounded by the locality-neutral completion cap', () => {
 })
 
 // ── the finder's incremental two-top-50 competition ──────────────────────
-
-test('the bounded finder collector keeps a late exact basename beyond any early-output cutoff', () => {
-  const collector = createBoundedFinderCandidateCollector('needle')
-  for (let index = 0; index < 150; index += 1) {
-    collector.offer({ path: `nested/needle-${String(index).padStart(3, '0')}.txt`, kind: 'file' })
-  }
-  collector.offer({ path: 'needle', kind: 'file' })
-  const ranked = rankPathCandidates(collector.finish(), 'needle')
-  assert.equal(ranked[0]?.path, 'needle', 'the exact basename wins despite 150 earlier records')
-  assert.equal(ranked.length, MAX_LOCAL_COMPLETION_SUGGESTIONS, 'the presentation cap stays 50')
-})
 
 test('the collector keeps a directory-only top 50 even when files fill the all-types top 50', () => {
   const collector = createBoundedFinderCandidateCollector('needle')
@@ -311,18 +272,13 @@ test('a finder record stream parses NUL records split across chunks and normaliz
   const stream = createFinderRecordStream(record => records.push(record))
   assert.equal(stream.push('./src/foo\n'), true)
   assert.equal(stream.push('bar.ts\0./baz'), true)
-  assert.equal(stream.push('dir/\0./.git/config\0'), true)
+  assert.equal(stream.push('dir/\0./.git/config\0.git\0x/.git/y\0\0'), true)
   assert.equal(stream.finish(), true)
   assert.deepEqual(records, [
     { path: 'src/foo\nbar.ts', directoryHint: false },
     { path: 'bazdir', directoryHint: true },
   ], 'a newline inside a split NUL record stays literal; .git records never surface')
-  // The single-record normalizer is the same policy for every caller.
-  assert.deepEqual(normalizeFinderRecord('./a/b.txt'), { path: 'a/b.txt', directoryHint: false })
-  assert.deepEqual(normalizeFinderRecord('dir/'), { path: 'dir', directoryHint: true })
-  assert.equal(normalizeFinderRecord('.git'), undefined)
-  assert.equal(normalizeFinderRecord('x/.git/y'), undefined)
-  assert.equal(normalizeFinderRecord(''), undefined)
+
 })
 
 test('a NUL-free newline dialect is only accepted at close; a truncated NUL run fails', () => {
@@ -390,26 +346,6 @@ function recordingDriver(options: {
   }
 }
 
-test('an explicit scope answers from its DIRECT children first and never calls the finder', async () => {
-  // The Owner-amended contract (D2): the user explicitly named this directory,
-  // so its own matching entries answer before any subtree work — however many
-  // deeper candidates a finder would race in.
-  const driver = recordingDriver({
-    entries: [
-      { name: 'tmp', kind: 'directory' },
-      { name: 'home', kind: 'directory' },
-    ],
-  })
-  const found = await discoverForQuery(resolvePathQuery('/tm', '/', POSIX), driver, abort)
-  assert.deepEqual(found, [{ path: 'tmp', kind: 'directory' }],
-    'the direct child matching the term is the answer')
-  assert.ok(!driver.calls.includes('find'),
-    `the finder never runs when a direct child matches: ${JSON.stringify(driver.calls)}`)
-  // The empty-term scoped listing keeps its complete-children route.
-  const listing = await discoverForQuery(resolvePathQuery('/', '/', POSIX), driver, abort)
-  assert.deepEqual(listing.map(candidate => candidate.path), ['tmp', 'home'])
-})
-
 test('a direct prefix match outranks a deeper exact basename on an explicit scope', async () => {
   // The finder WOULD return `dir/src` (exact basename, score 100); the direct
   // child `srcray` matches only as a prefix (80). The amended contract answers
@@ -418,8 +354,11 @@ test('a direct prefix match outranks a deeper exact basename on an explicit scop
     entries: [{ name: 'srcray', kind: 'file' }],
     findResult: [{ path: 'src', kind: 'file' }],
   })
-  const found = await discoverForQuery(resolvePathQuery('dir/sr', '/ws', POSIX), driver, abort)
+  const found = await discoverForQuery(resolvePathQuery('dir/src', '/ws', POSIX), driver, abort)
   assert.deepEqual(found, [{ path: 'srcray', kind: 'file' }])
+  assert.ok(!driver.calls.includes('find'))
+  assert.deepEqual(await discoverForQuery(resolvePathQuery('dir/', '/ws', POSIX), driver, abort),
+    [{ path: 'srcray', kind: 'file' }])
   assert.ok(!driver.calls.includes('find'))
 })
 

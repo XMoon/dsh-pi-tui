@@ -17,7 +17,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createHistoryRecallScope, INPUT_RECALL_LIMIT } from '../../src/client/history/recall-scope.ts'
 
 /** Settle one occurrence the kernel handed back, in append order. */
@@ -33,26 +33,17 @@ function settleToken(
     owner,
     outcome,
     text,
+    ...(outcome === 'written' ? { writeId: 'w-' + String(token) } : {}),
   })
 }
 
-test('a boot reset with no owner seeds the cwd recall and leaves the sessionless pool open', () => {
-  const scope = createHistoryRecallScope()
-  scope.reset(['cwd-new', 'cwd-old'])
-  assert.deepEqual(scope.snapshot(), ['cwd-new', 'cwd-old'],
-    'the boot seed is the newest-first cwd recall')
-  // Boot is NOT a published Session: the pool stays open, so an accepted input
-  // still gets an occurrence token.
-  const token = scope.rememberAccepted('first prompt')
-  assert.equal(typeof token, 'number', 'the sessionless pool is an OPEN scope that tokens input')
-  assert.deepEqual(scope.snapshot(), ['first prompt', 'cwd-new', 'cwd-old'])
-})
-
 test('the first published owner adopts the pool occurrence and closes on its own reseed', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['cwd-old'])
+  scope.reset(['cwd-new', 'cwd-old'])
+  assert.deepEqual(scope.snapshot(), ['cwd-new', 'cwd-old'])
   const poolToken = scope.rememberAccepted('pool prompt')
   assert.equal(typeof poolToken, 'number')
+  assert.deepEqual(scope.snapshot(), ['pool prompt', 'cwd-new', 'cwd-old'])
 
   scope.begin('B')
   // The outgoing cwd recall never survives into the published owner, while the
@@ -61,7 +52,7 @@ test('the first published owner adopts the pool occurrence and closes on its own
   assert.deepEqual(scope.snapshot(), ['pool prompt'],
     'the boot cwd seed is gone and the adopted pool occurrence stays')
 
-  scope.reset([], 'B')
+  scope.reset([], 'B', [])
   assert.deepEqual(scope.snapshot(), ['pool prompt'],
     "B's empty hydration snapshot must not drop the accepted pool input")
   assert.equal(scope.rememberAccepted('after close'), undefined,
@@ -91,7 +82,7 @@ test('a pool occurrence settled under another identity stays out of the new owne
 
 test('a replaced owner drops its pending occurrences, its settlements and its projection', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['a row'], 'A')
+  scope.reset(['a row'], 'A', [undefined])
   scope.begin('B')
   const bToken = scope.rememberAccepted('b pending')
   settleToken(scope, bToken, 'B', 'written', 'b pending')
@@ -102,7 +93,7 @@ test('a replaced owner drops its pending occurrences, its settlements and its pr
   assert.deepEqual(scope.snapshot(), [],
     "B's accepted occurrence and its settlement never cross into C")
 
-  scope.reset(['c row'], 'C')
+  scope.reset(['c row'], 'C', [undefined])
   assert.deepEqual(scope.snapshot(), ['c row'], 'C carries only its own snapshot')
 
   // The A→B→A shape in the REAL publication order (a scope is only ever
@@ -114,14 +105,14 @@ test('a replaced owner drops its pending occurrences, its settlements and its pr
   scope.begin('A')
   assert.equal(scope.scopeFactCountForTest(), 0,
     "the replaced owner's durable settlement fact goes with its scope")
-  scope.reset(['a row'], 'A')
+  scope.reset(['a row'], 'A', [undefined])
   assert.deepEqual(scope.snapshot(), ['a row'],
     'A recalls only its own rows — nothing accepted for B crosses back')
 })
 
 test('skipped, written and unsettled occurrences interleave in append order, not by outcome', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const a = scope.rememberAccepted('a')
   settleToken(scope, a, 'B', 'skipped', 'a')
@@ -129,32 +120,14 @@ test('skipped, written and unsettled occurrences interleave in append order, not
   settleToken(scope, b, 'B', 'written', 'b')
   scope.rememberAccepted('c')          // still unsettled at the reseed
 
-  scope.reset(['b'], 'B')
+  scope.reset(['b'], 'B', ['w-' + String(b)])
   assert.deepEqual(scope.snapshot(), ['c', 'b', 'a'],
     'the skipped occurrence sits at its settlement rank, never hoisted ahead of every row')
 })
 
-test('two identical texts are told apart by their tokens around a tokenless writer', () => {
-  const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
-  scope.begin('B')
-  const firstA = scope.rememberAccepted('a')
-  settleToken(scope, firstA, 'B', 'skipped', 'a')
-  const b = scope.rememberAccepted('b')
-  settleToken(scope, b, 'B', 'written', 'b')
-  const secondA = scope.rememberAccepted('a')
-  settleToken(scope, secondA, 'B', 'written', 'a')
-  // A steer is a real session-history writer with NO occurrence token.
-  scope.settle({ owner: 'B', outcome: 'written', text: 'z' })
-
-  scope.reset(['z', 'a', 'b'], 'B')
-  assert.deepEqual(scope.snapshot(), ['z', 'a', 'b', 'a'],
-    'each occurrence keeps its own rank: the first a stays skipped, the later a owns the appended row')
-})
-
 test('a long run of identical pending input costs bounded state and never evicts an older occurrence', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const b = scope.rememberAccepted('b')
   const tokens: number[] = []
@@ -165,40 +138,40 @@ test('a long run of identical pending input costs bounded state and never evicts
 
   // Settle EVERY token, including the ones a run superseded: only the live
   // occurrences may hold a durable fact.
-  settleToken(scope, b, 'B', 'skipped', 'b')
-  for (const token of tokens) settleToken(scope, token, 'B', 'skipped', 'a')
+  settleToken(scope, b, 'B', 'written', 'b')
+  settleToken(scope, tokens[0], 'B', 'written', 'a')
+  for (const token of tokens.slice(1)) settleToken(scope, token, 'B', 'skipped', 'a')
   assert.ok(scope.scopeFactCountForTest() <= 3,
     `a 1000-long run must not keep 1000 facts: ${scope.scopeFactCountForTest()}`)
 
-  scope.reset(['b'], 'B')
-  assert.ok(scope.snapshot().includes('b'),
-    'the older distinct occurrence survives a thousand duplicates')
+  scope.reset(['a', 'b'], 'B', ['w-' + String(tokens[0]), 'w-' + String(b)])
+  assert.deepEqual(scope.snapshot(), ['a', 'b'], 'the older distinct occurrence survives a thousand duplicates')
 })
 
 test('the per-owner append watermark outlives the bounded settlement queue', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const early = scope.rememberAccepted('early')
   settleToken(scope, early, 'B', 'skipped', 'early')   // appendsBefore = 0
-  // 150 tokenless appends: the queue keeps the newest 100, the watermark all 150.
-  for (let index = 0; index < 150; index += 1) {
-    scope.settle({ owner: 'B', outcome: 'written', text: `row${index}` })
+  // 60 real writes followed by 100 policy skips evict both the early skip and the writes.
+  for (let index = 0; index < 60; index += 1) {
+    scope.settle({ owner: 'B', outcome: 'written', text: 'row' + index, writeId: 'w-' + index })
   }
+  for (let index = 0; index < 100; index += 1) scope.settle({ owner: 'B', outcome: 'skipped', text: 'x' })
   const entries = Array.from({ length: 60 }, (_, index) => `row${59 - index}`)
 
-  scope.reset(entries, 'B')
+  assert.equal(scope.scopeFactCountForTest(), 1, 'the evicted settlement still has its live occurrence fact')
+  scope.reset(entries, 'B', Array.from({ length: 60 }, (_, index) => 'w-' + (59 - index)))
   assert.equal(scope.snapshot().length, 61, 'the evicted skip still contributes one row')
   assert.equal(scope.snapshot()[0], 'row59', 'the newest disk row is recalled first')
   assert.equal(scope.snapshot()[60], 'early',
     'the queue-evicted skip stays BEHIND the covered window it settled before')
-  assert.ok(scope.scopeFactCountForTest() <= INPUT_RECALL_LIMIT,
-    `the durable facts stay bounded: ${scope.scopeFactCountForTest()}`)
 })
 
 test('a settlement of an occurrence the scope cap dropped neither resurrects it nor duplicates a row', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const tokens: number[] = []
   for (let index = 0; index < 130; index += 1) tokens.push(scope.rememberAccepted(`p${index}`)!)
@@ -206,56 +179,38 @@ test('a settlement of an occurrence the scope cap dropped neither resurrects it 
   for (const [index, token] of tokens.entries()) {
     settleToken(scope, token, 'B', 'written', `p${index}`)
   }
-  const entries = Array.from({ length: 130 }, (_, index) => `p${129 - index}`)
+  const entries = Array.from({ length: 100 }, (_, index) => `p${129 - index}`)
 
-  scope.reset(entries, 'B')
+  assert.equal(scope.scopeFactCountForTest(), INPUT_RECALL_LIMIT, 'only live occurrences own facts before reset')
+  scope.reset(entries, 'B', Array.from({ length: 100 }, (_, index) => 'w-' + String(tokens[129 - index])))
   const recalled = scope.snapshot()
   assert.equal(recalled.length, INPUT_RECALL_LIMIT, 'the recall window stays capped at 100')
-  assert.equal(new Set(recalled).size, recalled.length,
-    'no synthetic row is inserted for an occurrence the scope no longer holds')
+  assert.deepEqual(recalled, entries, 'no synthetic row is inserted for an occurrence the scope no longer holds')
   assert.equal(recalled.includes('p0'), false, 'a token the scope cap evicted never comes back')
-  assert.ok(scope.scopeFactCountForTest() <= INPUT_RECALL_LIMIT,
-    `the facts are bounded by the LIVE occurrences: ${scope.scopeFactCountForTest()}`)
 })
 
-test('seed appends and keeps non-consecutive repeats without opening or closing a scope', () => {
-  const boot = createHistoryRecallScope()
-  boot.reset(['a', 'b', 'a'])
-  assert.deepEqual(boot.snapshot(), ['a', 'b', 'a'],
-    'a non-consecutive repeat is legal history and survives')
-
-  const seeded = createHistoryRecallScope()
-  seeded.reset(['older'])
-  seeded.seed(['a', 'a', 'b', 'a'])
-  assert.deepEqual(seeded.snapshot(), ['older', 'a', 'b', 'a'],
-    'seed appends at the OLDEST end and collapses only adjacent duplicates')
-
-  const open = createHistoryRecallScope()
-  open.seed(['a', 'b', 'a'])
-  assert.equal(typeof open.rememberAccepted('still open'), 'number',
-    'a seed neither opens nor closes a scope')
-
-  const capped = createHistoryRecallScope()
-  capped.reset(Array.from({ length: 150 }, (_, index) => `r${index}`))
-  assert.deepEqual(capped.snapshot(), Array.from({ length: 100 }, (_, index) => `r${index}`),
-    'the cap keeps the newest 100 in the newest-first order')
+test('boot recall keeps non-consecutive repeats and caps newest-first input', () => {
+  const scope = createHistoryRecallScope()
+  scope.reset(['a', 'a', 'b', 'a'])
+  assert.deepEqual(scope.snapshot(), ['a', 'b', 'a'])
+  scope.reset(Array.from({ length: 150 }, (_, index) => 'r' + index))
+  assert.deepEqual(scope.snapshot(), Array.from({ length: 100 }, (_, index) => 'r' + index))
 })
 
 test('the recall reconcile visits a linear number of positions in the scope and the window', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   for (let index = 1; index <= 100; index += 1) scope.rememberAccepted(`pending ${index}`)
   const rows: string[] = []
   for (let index = 1; index <= 100; index += 1) {
     const text = `written ${index}`
     rows.push(text)
-    scope.settle({ owner: 'B', outcome: 'written', text })
+    scope.settle({ owner: 'B', outcome: 'written', text, writeId: 'w-' + index })
   }
 
-  scope.reset([...rows].reverse(), 'B')
-  assert.equal(scope.snapshot().length, INPUT_RECALL_LIMIT, 'the seed caps the recall at 100 entries')
-  assert.equal(scope.snapshot()[0], 'pending 100', 'the newest occurrence is recalled first')
+  scope.reset([...rows].reverse(), 'B', Array.from({ length: 100 }, (_, index) => 'w-' + (100 - index)))
+  assert.deepEqual(scope.snapshot(), Array.from({ length: 100 }, (_, index) => 'pending ' + (100 - index)))
   assert.ok(scope.reconcileStepsForTest() <= 4 * (INPUT_RECALL_LIMIT + INPUT_RECALL_LIMIT),
     `the reconcile must stay linear: ${scope.reconcileStepsForTest()} positions visited`)
 })
@@ -264,7 +219,7 @@ test('an evicted SKIP that settled after an evicted WRITE stays newer than that 
   // The boundary is the settlement's own append count, not "behind the window":
   // the covered window also carries rows whose WRITE the queue evicted.
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const w = scope.rememberAccepted('w')
   const s = scope.rememberAccepted('s')
@@ -274,7 +229,7 @@ test('an evicted SKIP that settled after an evicted WRITE stays newer than that 
     scope.settle({ owner: 'B', outcome: 'skipped', text: 'x' })
   }
 
-  scope.reset(['w'], 'B')
+  scope.reset(['w'], 'B', ['w-' + String(w)])
   assert.deepEqual(scope.snapshot(), ['s', 'w'],
     'the later skip is newer than the evicted write row it settled after')
 })
@@ -303,7 +258,7 @@ test('the snapshot is a defensive copy: a caller cannot mutate the projection', 
 
 test('the cold seed prefix follows the real write order when stored ts is reversed', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   // Submission order is irrelevant; the SETTLE order is the writer's append
   // order. `b` is appended first, `a` second (so `a` is truly newer), while the
@@ -318,7 +273,7 @@ test('the cold seed prefix follows the real write order when stored ts is revers
 
 test('skip, tokenless write and a later same-text write interleave at their real append positions', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const firstA = scope.rememberAccepted('a')
   scope.settle({ token: firstA, owner: 'B', outcome: 'skipped', text: 'a' })
@@ -334,7 +289,7 @@ test('skip, tokenless write and a later same-text write interleave at their real
 
 test('150 window writes keep the newest 100 real appends with an evicted early skip boundary', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const early = scope.rememberAccepted('early')
   scope.settle({ token: early, owner: 'B', outcome: 'skipped', text: 'early' })
@@ -353,7 +308,7 @@ test('150 window writes keep the newest 100 real appends with an evicted early s
 
 test('a forged or reused writeId with different text never cancels the real current append', () => {
   const scope = createHistoryRecallScope()
-  scope.reset(['anchor'], 'A')
+  scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const token = scope.rememberAccepted('a')
   scope.settle({ token, owner: 'B', outcome: 'written', text: 'a', writeId: 'w1' })

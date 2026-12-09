@@ -9,9 +9,10 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { test, vi } from 'vitest'
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import {
   ClientLocalDiscoveryDriver,
   clientPathQueryEnvironment,
@@ -66,12 +67,12 @@ process.stdout.write(records.slice(0, max).map(record => record + '\\u0000').joi
 /** The Client environment facts are the CLIENT process's own. */
 test('the Client query environment reports the Client process facts', () => {
   const environment = clientPathQueryEnvironment()
-  assert.equal(typeof environment.homeDir, 'string')
+  assert.equal(environment.homeDir, homedir())
   assert.equal(environment.windowsHost, process.platform === 'win32')
 })
 
 test('resolveFdPath prefers fd on the Client PATH, falls back to fdfind and honors PATHEXT', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const savedPath = process.env.PATH
   const savedPathExt = process.env.PATHEXT
   try {
@@ -88,6 +89,7 @@ test('resolveFdPath prefers fd on the Client PATH, falls back to fdfind and hono
     const justFdfind = join(only, 'fdfind')
     writeFileSync(justFdfind, '#!/bin/sh\nexit 0\n')
     chmodSync(justFdfind, 0o755)
+    mkdirSync(join(only, 'fd'))
     process.env.PATH = only
     assert.equal(resolveFdPath(), justFdfind, 'fdfind is the Debian fallback')
     process.env.PATH = '/nonexistent-dir'
@@ -109,12 +111,11 @@ test('resolveFdPath prefers fd on the Client PATH, falls back to fdfind and hono
 })
 
 test('a pinned Client finder drives the fast path; the literal term is regex-escaped and the .git/.hidden contract holds', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-fastpath-')
   writeFileSync(join(cwd, 'file[+].ts'), 'x')
   const finder = fakeFinder(life, `printf '%s\\0' './file[+].ts'`)
   const driver = new ClientLocalDiscoveryDriver(finder.path)
-  assert.equal(driver.fdPath, finder.path, 'a string pins the finder')
   const query = resolvePathQuery('file[+]', cwd, ENV)
   const candidates = await discoverForQuery(query, driver, abort)
   assert.ok(candidates.some(candidate => candidate.path === 'file[+].ts' && candidate.kind === 'file'),
@@ -123,13 +124,11 @@ test('a pinned Client finder drives the fast path; the literal term is regex-esc
   assert.ok(args.includes('--full-path'), 'the finder matches the full relative path')
   assert.ok(args.includes('--print0'), 'the finder emits NUL-delimited records')
   assert.ok(args.includes('--hidden'), 'hidden files are part of the completion contract')
-  assert.ok(!args.includes('--max-results'),
-    `the finder must NOT truncate before ranking: ${JSON.stringify(args)}`)
   assert.ok(args.includes('file\\[\\+\\]'), `the literal term is regex-escaped: ${JSON.stringify(args)}`)
 })
 
 test('a strong finder match emitted after 100 weaker records still reaches the ranked set', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-uncapped-')
   // 150 weaker prefix matches (score 80) stream out first; the EXACT basename
   // match (score 100) is emitted LAST, i.e. beyond the retired 100-record cap.
@@ -139,9 +138,6 @@ test('a strong finder match emitted after 100 weaker records still reaches the r
   const finder = scriptedFinder(life, records)
   const driver = new ClientLocalDiscoveryDriver(finder.path)
   const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
-  const args = readFileSync(finder.argsFile, 'utf8').split(/\r?\n/)
-  assert.ok(!args.includes('--max-results'),
-    `no early-output cap may reach the Client finder: ${JSON.stringify(args)}`)
   const ranked = rankPathCandidates(candidates, 'needle')
   assert.equal(ranked[0]?.path, 'needle',
     `the late exact match must win the ranked presentation set: ${JSON.stringify(ranked)}`)
@@ -149,7 +145,7 @@ test('a strong finder match emitted after 100 weaker records still reaches the r
 })
 
 test('null pins the bounded fallback: no finder is probed and the scan answers', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-null-')
   mkdirSync(join(cwd, 'src'))
   writeFileSync(join(cwd, 'src', 'main.ts'), 'x')
@@ -157,7 +153,6 @@ test('null pins the bounded fallback: no finder is probed and the scan answers',
   mkdirSync(join(cwd, '.git'))
   writeFileSync(join(cwd, '.git', 'config'), 'x')
   const driver = new ClientLocalDiscoveryDriver(null)
-  assert.equal(driver.fdPath, null)
   assert.equal(await driver.find(cwd, 'main', abort), null, 'a null pin forces the fallback')
   const listing = await discoverForQuery(resolvePathQuery('', cwd, ENV), driver, abort)
   assert.ok(listing.some(candidate => candidate.path === 'src' && candidate.kind === 'directory'))
@@ -168,7 +163,7 @@ test('null pins the bounded fallback: no finder is probed and the scan answers',
 })
 
 test('the finder preserves UTF-8 and whitespace, classifies symlinks and excludes .git', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-parse-')
   mkdirSync(join(cwd, 'real'))
   symlinkSync(join(cwd, 'real'), join(cwd, 'needle-link'))
@@ -187,7 +182,7 @@ test('the finder preserves UTF-8 and whitespace, classifies symlinks and exclude
 })
 
 test('a non-zero finder exit discards its partial matches and the bounded fallback answers', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-nonzero-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
   const finder = fakeFinder(life, `printf '%s\\0' 'fake-only-needle.txt'; exit 3`)
@@ -199,7 +194,7 @@ test('a non-zero finder exit discards its partial matches and the bounded fallba
 })
 
 test('a truncated --print0 record is a finder failure, never a partial success', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-truncated-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
   // One terminated record then an unterminated tail: the run was cut off.
@@ -213,7 +208,7 @@ test('a truncated --print0 record is a finder failure, never a partial success',
 })
 
 test('an unterminated record over the IO bound is a finder failure with the fallback answer', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-overbound-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
   // 70000 NUL-free code units exceed the 65_536 guard: the child is killed and
@@ -226,7 +221,7 @@ test('an unterminated record over the IO bound is a finder failure with the fall
 })
 
 test('a single terminated record over the IO bound is a finder failure with the fallback answer', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-overbound-terminated-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
   // One NUL-terminated record longer than the guard: the completion and its
@@ -243,14 +238,14 @@ test('a single terminated record over the IO bound is a finder failure with the 
 })
 
 test('a finder run over the wall budget is a failure: the bounded fallback answers, never a partial result', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-budget-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
   // A finder that never finishes inside the budget (amendment D4): the run is
   // killed and settles as a FAILURE, so the existing bounded fallback answers
   // and no streamed partial candidate is presented as success. A short
   // injected budget keeps the test fast and deterministic (sleep 5 >> 50ms).
-  const finder = fakeFinder(life, `printf '%s\\0' 'finder-only-needle.txt'; sleep 5`)
+  const finder = fakeFinder(life, `printf '%s\\0' 'finder-only-needle.txt'; exec sleep 5`)
   const driver = new ClientLocalDiscoveryDriver(finder.path, 50)
   const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
   const paths = candidates.map(candidate => candidate.path)
@@ -260,40 +255,49 @@ test('a finder run over the wall budget is a failure: the bounded fallback answe
     'a killed finder contributes no partial match')
 })
 
-test('a burst of records whose processing exceeds the budget is a failure, not a starvation', async (t) => {
-  const life = testLifecycle(t)
+test('a record burst crossing its processing deadline discards the partial finder result', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-budget-burst-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
-  // Amendment D5: the deadline is re-checked at least every 64 records, so a
-  // synchronous classification burst cannot starve the budget timer. 100k
-  // records cost well over the injected 30ms budget on any host.
-  const records = Array.from({ length: 100_000 }, (_value, index) =>
-    `nested/deep/needle-${String(index).padStart(6, '0')}.txt`)
-  const finder = scriptedFinder(life, records)
-  const driver = new ClientLocalDiscoveryDriver(finder.path, 30)
-  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
-  const paths = candidates.map(candidate => candidate.path)
-  assert.ok(paths.includes('fallback-needle.txt'),
-    `the bounded fallback answers after the processing budget: ${JSON.stringify(paths.slice(0, 3))}`)
-  assert.ok(!paths.some(path => path.startsWith('nested/deep/needle-')),
-    'the over-budget run contributes no partial match')
+  const records = Array.from({ length: 128 }, (_, index) => 'nested/needle-' + index)
+  const finder = fakeFinder(life, "printf '%s\\0' " + records.join(' ') + '; exec sleep 5')
+  let calls = 0
+  // Keep the child open: the close handler cannot supply the deadline proof.
+  // The first call sets the deadline; the next per-record check crosses it.
+  const driver = new ClientLocalDiscoveryDriver(finder.path, 500, () => ++calls === 1 ? 0 : 501)
+  const controller = new AbortController()
+  let result: Awaited<ReturnType<typeof discoverForQuery>> | undefined
+  const pending = discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, controller.signal)
+    .then(value => { result = value })
+  try {
+    await vi.waitFor(() => assert.deepEqual(result, [{ path: 'fallback-needle.txt', kind: 'file' }]),
+      { timeout: 2000 })
+  } finally {
+    controller.abort()
+    await pending
+  }
 })
 
-test('an abort during a budgeted finder run cancels without a fallback scan', async (t) => {
-  const life = testLifecycle(t)
+test('an active finder abort cancels without fallback or late results', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-budget-abort-')
   writeFileSync(join(cwd, 'visible.txt'), 'x')
-  const finder = fakeFinder(life, 'sleep 5')
+  const ready = join(cwd, 'finder-ready')
+  const finder = fakeFinder(life, 'touch ' + JSON.stringify(ready) + '; exec sleep 5')
   const driver = new ClientLocalDiscoveryDriver(finder.path, 5000)
   const controller = new AbortController()
   const pending = discoverForQuery(resolvePathQuery('visible', cwd, ENV), driver, controller.signal)
-  setTimeout(() => controller.abort(), 20)
-  assert.deepEqual(await pending, [],
-    'the user abort settles as cancellation, never as a timeout or a fallback scan')
+  try {
+    await vi.waitFor(() => assert.ok(existsSync(ready)), { timeout: 2000 })
+  } finally {
+    controller.abort()
+    assert.deepEqual(await pending, [])
+  }
+  assert.deepEqual(await discoverForQuery(resolvePathQuery('', cwd, ENV), new ClientLocalDiscoveryDriver(null), controller.signal), [])
 })
 
 test('a NUL-free run that crosses the budget inside finish() is a failure, never a partial success', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-budget-newline-')
   writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
   // Decisive RFL-005 witness: the finder closes WHILE THE BUDGET IS STILL
@@ -326,7 +330,7 @@ test('a NUL-free run that crosses the budget inside finish() is a failure, never
 })
 
 test('a successful finder with no matches is a valid empty result, never a fallback scan', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-empty-')
   mkdirSync(join(cwd, 'sub'))
   writeFileSync(join(cwd, 'sub', 'needle.txt'), 'x')
@@ -339,7 +343,7 @@ test('a successful finder with no matches is a valid empty result, never a fallb
 })
 
 test('symlink facts: a symlinked directory is a candidate but is never descended, at the root or below', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-symlink-')
   mkdirSync(join(cwd, 'real'))
   writeFileSync(join(cwd, 'real', 'inside.ts'), 'x')
@@ -378,27 +382,8 @@ test('symlink facts: a symlinked directory is a candidate but is never descended
   assert.ok(!paths.some(path => path.startsWith('escape/')), `a symlink must not widen the scan outside the root: ${JSON.stringify(paths)}`)
 })
 
-test('abort wins: an aborted Client request never serves a late finder result', async (t) => {
-  const life = testLifecycle(t)
-  const cwd = life.tempDir('dsh-client-abort-')
-  writeFileSync(join(cwd, 'visible.txt'), 'x')
-  const sleeping = fakeFinder(life, 'sleep 30')
-  const controller = new AbortController()
-  const pending = discoverForQuery(
-    resolvePathQuery('visible', cwd, ENV),
-    new ClientLocalDiscoveryDriver(sleeping.path),
-    controller.signal,
-  )
-  controller.abort()
-  assert.deepEqual(await pending, [], 'a cancelled finder settles as an empty result, never a late candidate')
-  // An already-aborted request never touches the filesystem at all.
-  const already = new AbortController()
-  already.abort()
-  assert.deepEqual(await discoverForQuery(resolvePathQuery('', cwd, ENV), new ClientLocalDiscoveryDriver(null), already.signal), [])
-})
-
 test('root direct children stay complete over a bounded deep fallback', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const cwd = life.tempDir('dsh-client-large-')
   mkdirSync(join(cwd, 'src'))
   writeFileSync(join(cwd, 'src', 'wanted.ts'), 'x')

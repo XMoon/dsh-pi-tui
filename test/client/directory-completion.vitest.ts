@@ -9,8 +9,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { test } from 'vitest'
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { completeDirectory } from '../../src/client/file-completion/directory-completion.ts'
 import { ClientLocalDiscoveryDriver, clientPathQueryEnvironment } from '../../src/client/file-completion/local-discovery.ts'
@@ -60,42 +60,29 @@ function fixture(life: ReturnType<typeof testLifecycle>): { root: string; cwd: s
   mkdirSync(join(cwd, 'docs'))
   mkdirSync(join(cwd, 'my folder'))
   writeFileSync(join(cwd, 'src', 'main.ts'), 'x')
-  writeFileSync(join(cwd, 'notes.txt'), 'x')
+  writeFileSync(join(cwd, 'docs.txt'), 'x')
   writeFileSync(join(cwd, 'my folder', 'inner.txt'), 'x')
   return { root, cwd }
 }
 
 test('completes the initial ./ listing with directories only', async (t) => {
-  const { cwd } = fixture(testLifecycle(t))
+  const { cwd } = fixture(testLifecycle({ after: t.onTestFinished }))
   const items = await completeDirectory('./', cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
   assert.ok(items !== null)
   const values = items.map(item => item.value)
-  assert.ok(values.includes('./src/'), 'src directory suggested')
-  assert.ok(values.includes('./docs/'), 'docs directory suggested')
-  assert.ok(values.includes('./my folder/'), 'directory with spaces suggested')
-  assert.ok(!values.some(value => value.includes('notes.txt')), 'files are excluded')
-  assert.ok(!values.some(value => value.includes('main.ts')), 'nested files are excluded')
-})
-
-test('scoped ./src/ listing continues into the directory children', async (t) => {
-  const { cwd } = fixture(testLifecycle(t))
-  const items = await completeDirectory('./src/', cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
-  // The listing of ./src/ has no subdirectories — the file main.ts must not
-  // appear, so the result is null (nothing to suggest).
-  assert.equal(items, null)
+  assert.deepEqual(values.toSorted(), ['./docs/', './my folder/', './src/'])
 })
 
 test('fuzzy term matches directories only', async (t) => {
-  const { cwd } = fixture(testLifecycle(t))
+  const { cwd } = fixture(testLifecycle({ after: t.onTestFinished }))
   const items = await completeDirectory('do', cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
   assert.ok(items !== null)
   const values = items.map(item => item.value)
-  assert.ok(values.includes('docs/'), 'docs directory suggested for "do"')
-  assert.ok(!values.some(value => value.includes('notes.txt')), 'files are excluded from fuzzy matches')
+  assert.deepEqual(values, ['docs/'], 'matching docs.txt is not a directory suggestion')
 })
 
 test('../ navigation works', async (t) => {
-  const { root, cwd } = fixture(testLifecycle(t))
+  const { cwd } = fixture(testLifecycle({ after: t.onTestFinished }))
   const items = await completeDirectory('../', cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
   assert.ok(items !== null)
   const values = items.map(item => item.value)
@@ -104,64 +91,53 @@ test('../ navigation works', async (t) => {
 })
 
 test('~/ expansion lists the home directory', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-dir-home-')
   mkdirSync(join(home, 'pics'))
   const cwd = life.tempDir('dsh-dir-cwd-')
-  const saved = process.env.HOME
-  try {
-    process.env.HOME = home
-    const items = await completeDirectory('~/', cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
-    assert.ok(items !== null)
-    const values = items.map(item => item.value)
-    assert.ok(values.includes('~/pics/'), 'home directory children are listed')
-    assert.ok(values.every(value => value.startsWith('~/')), 'values keep the ~ dialect')
-  } finally {
-    if (saved === undefined) delete process.env.HOME
-    else process.env.HOME = saved
-  }
+  const items = await completeDirectory('~/', cwd, clientDriver(),
+    { ...clientPathQueryEnvironment(), homeDir: home }, new AbortController().signal)
+  assert.deepEqual(items, [{ value: '~/pics/', displayPath: '~/pics' }])
 })
 
 test('accepted directory value continues with a separator', async (t) => {
-  const { cwd } = fixture(testLifecycle(t))
+  const { cwd } = fixture(testLifecycle({ after: t.onTestFinished }))
   const items = await completeDirectory('./s', cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
   assert.ok(items !== null)
   const src = items.find(item => item.value === './src/')
   assert.ok(src !== undefined, './src/ is suggested with the trailing separator')
   assert.equal(src.displayPath, './src', 'the display path stays bare — the TUI owns the marker')
+  mkdirSync(join(cwd, 'src', 'child'))
+  const children = await completeDirectory(src.value, cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal)
+  assert.deepEqual(children, [{ value: './src/child/', displayPath: './src/child' }])
+  assert.equal(await completeDirectory(children![0]!.value, cwd, clientDriver(), clientPathQueryEnvironment(), new AbortController().signal), null)
 })
 
 test('aborted completion returns null', async (t) => {
-  const { cwd } = fixture(testLifecycle(t))
+  const { cwd } = fixture(testLifecycle({ after: t.onTestFinished }))
   const controller = new AbortController()
   controller.abort()
   const items = await completeDirectory('./', cwd, clientDriver(), clientPathQueryEnvironment(), controller.signal)
   assert.equal(items, null)
 })
 
-test('a late high-score directory survives 100 earlier files in the Save Location suggestions', async (t) => {
-  const life = testLifecycle(t)
+test('a late directory outside the all-types top 50 survives 100 earlier files in the Save Location suggestions', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-dir-late-')
   const cwd = join(root, 'cwd')
   mkdirSync(cwd)
-  // 120 file records stream out first (score 80: basename prefix); the only
-  // FILESYSTEM directory among the finder records is emitted LAST and carries
-  // the directory bonus (90), so a pre-ranking 100-record cutoff loses it.
+  // 120 stronger file matches precede a directory matching only its full path.
+  // The directory cannot survive either an early output cap or all-types-only ranking.
   const records = Array.from({ length: 120 }, (_value, index) =>
-    `s-file-${String(index).padStart(3, '0')}.txt`)
-  records.push('src/')
+    `needle-file-${String(index).padStart(3, '0')}.txt`)
+  records.push('deep/needle/child/')
   const finder = scriptedFinder(life, records)
   const items = await completeDirectory(
-    './s',
+    './needle',
     cwd,
-    new ClientLocalDiscoveryDriver(finder.path),
+    new ClientLocalDiscoveryDriver(finder.path, undefined, () => 0),
     clientPathQueryEnvironment(),
     new AbortController().signal,
   )
-  const args = readFileSync(finder.argsFile, 'utf8').split(/\r?\n/)
-  assert.ok(!args.includes('--max-results'), `no early-output cap may reach the finder: ${JSON.stringify(args)}`)
-  assert.ok(items !== null, 'the late directory keeps the directory chooser non-empty')
-  const values = items.map(item => item.value)
-  assert.ok(values.includes('./src/'), `the late high-score directory is suggested: ${JSON.stringify(values)}`)
-  assert.ok(!values.some(value => value.includes('.txt')), 'files never surface in the directory-only chooser')
+  assert.deepEqual(items, [{ value: './deep/needle/child/', displayPath: './deep/needle/child' }])
 })

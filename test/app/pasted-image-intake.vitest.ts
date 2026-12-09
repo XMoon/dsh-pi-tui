@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { afterEach } from 'node:test'
+import { test, afterEach } from 'vitest'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { ImageInputError, ImageTooLargeError } from '../../src/domain/media/errors.ts'
@@ -170,7 +170,7 @@ function harness(life: TestLifecycle, images = new DraftImageStore()): Harness {
     authority,
     reads,
     release: async () => {
-      while (releases.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+      assert.ok(releases.length > 0, 'the real read has entered the synchronous hold seam')
       for (const release of releases.splice(0)) release()
       await drain()
     },
@@ -184,7 +184,7 @@ function successNotice(seat: RendererSeat): string | undefined {
 }
 
 test('a candidate paste stages the REAL bytes and replaces exactly the pasted span', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   h.seat.type('看看 ')
   h.owner.accept(h.seat.paste(`${h.imagePath} `))
@@ -195,6 +195,7 @@ test('a candidate paste stages the REAL bytes and replaces exactly the pasted sp
 
   const staged = h.images.values()
   assert.equal(staged.length, 1)
+  assert.deepEqual(staged[0]!.bytes, pngBytes())
   assert.equal(staged[0]!.width, 640)
   assert.equal(staged[0]!.height, 480)
   assert.equal(staged[0]!.mediaType, 'image/png')
@@ -209,10 +210,13 @@ test('a candidate paste stages the REAL bytes and replaces exactly the pasted sp
     'a converted path no longer blocks delivery')
 })
 
-test('a non-candidate paste is completely inert (no read, no pending, no error)', async (t) => {
-  const life = testLifecycle(t)
+test('a non-candidate or non-current receipt is inert (no read, no pending, no error)', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   h.owner.accept(h.seat.paste('see /tmp/notes.txt '))
+  const receipt = h.seat.paste(`${h.imagePath} `)
+  h.owner.accept({ ...receipt, seatCurrent: () => false })
+  h.owner.accept({ ...receipt, hasLivePath: () => false })
   await h.drain()
   assert.deepEqual(h.reads, [], 'the grammar gate ran before any filesystem read')
   assert.equal(h.images.size(), 0)
@@ -221,7 +225,7 @@ test('a non-candidate paste is completely inert (no read, no pending, no error)'
 })
 
 test('a read failure keeps the pasted path and reports the basename once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   setImageReadForTest(async () => { throw new ImageInputError('Image file not found: shot.png') })
   h.owner.accept(h.seat.paste(`${h.imagePath} `))
@@ -236,7 +240,7 @@ test('a read failure keeps the pasted path and reports the basename once', async
 })
 
 test('the delivery predicate ignores text that does not carry the pending path', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   h.owner.accept(h.seat.paste(`${h.imagePath} `))
   assert.equal(h.owner.blocksDelivery('an unrelated prompt'), false)
@@ -244,43 +248,8 @@ test('the delivery predicate ignores text that does not carry the pending path',
   await h.release()
 })
 
-test('a stale pending entry never blocks a later delivery of the same literal path: generation moved', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  assert.equal(h.owner.blocksDelivery(h.seat.composer.getDraft()), true,
-    'the CURRENT pending entry blocks while its read is in flight')
-  // A session/ownership transition moves the generation: the entry can never
-  // convert any more (the commit fence rejects it), so it must not block.
-  h.authority.generation += 1
-  assert.equal(h.owner.blocksDelivery(h.seat.composer.getDraft()), false,
-    'a generation-moved entry must not block a same-literal-path delivery')
-  await h.release()
-  assert.equal(h.images.size(), 0, 'and the stale read still converts nothing')
-})
-
-test('a stale pending entry never blocks a later delivery of the same literal path: composer replaced', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  h.authority.composer = new FakeComposer()
-  assert.equal(h.owner.blocksDelivery(`restored ${h.imagePath} `), false,
-    'an entry captured on another composer object must not block the new one')
-  await h.release()
-})
-
-test('a stale pending entry never blocks a later delivery of the same literal path: seat lost', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  h.seat.current = false
-  assert.equal(h.owner.blocksDelivery(h.seat.composer.getDraft()), false,
-    'an entry whose seat is no longer current must not block')
-  await h.release()
-})
-
 test('typing after the paste while the read is in flight preserves the typed text', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   h.owner.accept(h.seat.paste(`${h.imagePath} `))
   h.seat.type('这是啥')
@@ -290,65 +259,40 @@ test('typing after the paste while the read is in flight preserves the typed tex
   assert.equal(h.seat.composer.getDraft(), `${staged[0]!.placeholder} 这是啥`)
 })
 
-test('a generation bump while the read is in flight cancels the commit silently', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  h.authority.generation += 1
-  await h.release()
-  assert.equal(h.images.size(), 0)
-  assert.ok(h.seat.composer.getDraft().includes(h.imagePath))
-  assert.deepEqual(h.seat.composer.notices, [], 'a stale task never notifies the new owner')
-})
-
-test('a session id change while the read is in flight cancels the commit silently', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  h.authority.sessionId = 's2'
-  await h.release()
-  assert.equal(h.images.size(), 0)
-  assert.ok(h.seat.composer.getDraft().includes(h.imagePath))
-  assert.deepEqual(h.seat.composer.notices, [])
-})
-
-test('a composer replacement while the read is in flight cancels the commit silently', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  h.authority.composer = new FakeComposer()
-  await h.release()
-  assert.equal(h.images.size(), 0)
-  assert.ok(h.seat.composer.getDraft().includes(h.imagePath), 'the old composer keeps its text')
-  assert.deepEqual(h.seat.composer.notices, [])
-})
-
-test('a seat that is no longer current cancels the commit silently', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  h.seat.current = false
-  await h.release()
-  assert.equal(h.images.size(), 0)
-  assert.ok(h.seat.composer.getDraft().includes(h.imagePath))
-  assert.deepEqual(h.seat.composer.notices, [])
-})
-
-test('deleting the pasted path while the read is in flight cancels the commit and the block', async (t) => {
-  const life = testLifecycle(t)
-  const h = harness(life)
-  h.owner.accept(h.seat.paste(`${h.imagePath} `))
-  const before = h.seat.composer.text
-  h.seat.composer.text = '看看 '
-  h.seat.tracker.applyEdit({ start: 3, oldEnd: before.length, newEnd: 3 }, h.seat.composer.text)
-  await h.release()
-  assert.equal(h.images.size(), 0)
-  assert.equal(h.owner.blocksDelivery('anything'), false, 'the dead lease no longer blocks')
-  assert.deepEqual(h.seat.composer.notices, [])
-})
+for (const move of ['generation', 'session', 'composer', 'seat', 'span'] as const) {
+  test(`a pending paste loses delivery and commit authority when ${move} moves`, async (t) => {
+    const life = testLifecycle({ after: t.onTestFinished })
+    const h = harness(life)
+    const original = h.seat.composer
+    const pathText = `${h.imagePath} `
+    h.owner.accept(h.seat.paste(pathText))
+    assert.deepEqual(h.reads, [h.imagePath])
+    assert.equal(h.owner.blocksDelivery(pathText), true)
+    let expected = pathText
+    if (move === 'generation') h.authority.generation += 1
+    if (move === 'session') h.authority.sessionId = 's2'
+    if (move === 'composer') h.authority.composer = new FakeComposer()
+    if (move === 'seat') h.seat.current = false
+    if (move === 'span') {
+      expected = ' '
+      original.text = expected
+      h.seat.tracker.applyEdit({ start: 0, oldEnd: h.imagePath.length, newEnd: 0 }, expected)
+    }
+    assert.equal(h.owner.blocksDelivery(pathText), false, 'a stale entry cannot block the same literal path')
+    await h.release()
+    assert.equal(h.images.size(), 0)
+    assert.equal(original.getDraft(), expected)
+    assert.deepEqual(original.notices, [])
+    if (move === 'composer') {
+      assert.equal(h.authority.composer.getDraft(), '')
+      assert.deepEqual((h.authority.composer as FakeComposer).notices, [])
+    }
+    assert.equal(h.owner.blocksDelivery(pathText), false)
+  })
+}
 
 test('a store budget rejection keeps the path and surfaces the actionable error', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const tiny = new DraftImageStore(16, 8, 8, 8)
   const h = harness(life, tiny)
   h.owner.accept(h.seat.paste(`${h.imagePath} `))
@@ -361,7 +305,7 @@ test('a store budget rejection keeps the path and surfaces the actionable error'
 })
 
 test('replacePastedPath false drops the just-staged image and reports no success', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   const receipt = h.seat.paste(`${h.imagePath} `)
   h.owner.accept({ ...receipt, replacePastedPath: () => false })
@@ -372,7 +316,7 @@ test('replacePastedPath false drops the just-staged image and reports no success
 })
 
 test('a throwing replacement drops the un-tokenized image and reports the failure', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   const receipt = h.seat.paste(`${h.imagePath} `)
   h.owner.accept({ ...receipt, replacePastedPath: () => { throw new ImageTooLargeError(10, 1) } })
@@ -382,7 +326,7 @@ test('a throwing replacement drops the un-tokenized image and reports the failur
 })
 
 test('dispose retires every pending commit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = harness(life)
   h.owner.accept(h.seat.paste(`${h.imagePath} `))
   h.owner.dispose()

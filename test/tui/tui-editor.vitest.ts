@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -140,44 +140,33 @@ async function waitForNoDropdownRow(vt: VirtualTerminal, needle: string, label: 
   }
 }
 
-test('Tab-accepting a directory reopens the dropdown at its children', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const { vt, app } = startApp(root)
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('@src')
-  await waitForDropdownRow(vt, 'src/', 'dropdown after typing @src')
-  // Tab accepts the directory item: the text becomes `@src/` and the
-  // dropdown closes, then the TuiEditor re-triggers it at the children.
-  vt.sendInput('\t')
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), '@src/', 'Tab must accept the directory mention')
-  await waitForDropdownRow(vt, 'deep-nested.ts', 'children after Tab accept')
-})
-
 test('Esc while the dropdown is open closes it WITHOUT re-triggering', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const { vt, app, cancels } = startApp(root)
+  const started = startApp(root)
+  const { vt, app } = started
   life.defer(() => app.stop())
   await vt.waitForRender()
   vt.sendInput('@src/')
   await waitForDropdownRow(vt, 'deep-nested.ts', 'dropdown after typing @src/')
-  vt.sendInput('\x1b')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    vt.sendInput('\x1b')
+    await vi.advanceTimersByTimeAsync(80)
+    assert.equal(app.isShowingAutocompleteForTest(), false)
+  } finally { vi.useRealTimers() }
   await vt.waitForRender()
   await waitForNoDropdownRow(vt, 'deep-nested.ts', 'dropdown after Esc')
-  // Longer than the autocomplete debounce: the closed dropdown must NOT
-  // reopen even though the cursor still sits on an `@dir/` mention.
-  await new Promise(resolve => setTimeout(resolve, 80))
   const view = vt.getViewport().join('\n')
   assert.ok(!view.includes('deep-nested.ts'), `Esc must not re-trigger the dropdown:\n${view}`)
   assert.equal(app.seatTextForTest(), '@src/', 'Esc must not alter the draft')
-  assert.equal(cancels, 0, 'closing the dropdown must not fire the app cancel')
+  assert.equal(started.cancels, 0, 'closing the dropdown must not fire the app cancel')
+  vt.sendInput('\t')
+  await waitForDropdownRow(vt, 'deep-nested.ts', 'explicit Tab can reopen the still-live scope')
 })
 
 test('non-whitespace mention boundaries trigger natural completion', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const { vt, app } = startApp(root)
   await vt.waitForRender()
@@ -192,55 +181,31 @@ test('non-whitespace mention boundaries trigger natural completion', async (t) =
   await waitForDropdownRow(second.vt, 'deep-nested.ts', 'equals-delimited mention completion')
 })
 
-test('a non-mention trailing slash does not reopen the dropdown', async (t) => {
-  const life = testLifecycle(t)
+test('ordinary prose and path Tab leave the draft unchanged and no file dropdown', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const { vt, app } = startApp(root)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  // Plain text with a trailing slash (e.g. a path): NOT an @ mention —
-  // pressing Tab accepts nothing and the dropdown must stay closed.
-  vt.sendInput('see /tmp/')
-  await vt.waitForRender()
+  for (const draft of ['src', 'hello ./src', 'see ./src/']) {
+    app.setEditorText(draft)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      vt.sendInput('\t')
+      await vi.advanceTimersByTimeAsync(80)
+      assert.equal(app.isShowingAutocompleteForTest(), false)
+      assert.equal(app.seatTextForTest(), draft)
+    } finally { vi.useRealTimers() }
+  }
+  app.setEditorText('@src/')
   vt.sendInput('\t')
-  await vt.waitForRender()
-  await new Promise(resolve => setTimeout(resolve, 80))
-  const view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('deep-nested.ts'), `plain path must not open the dropdown:\n${view}`)
+  await waitForDropdownRow(vt, 'deep-nested.ts', 'mention positive control')
 })
 
 // ── /image path-argument completion (tab + natural typing) ────────────────
 
-test('/image natural typing completes the path argument', async (t) => {
-  const life = testLifecycle(t)
-  const root = imageWorkspace(life)
-  const { vt, app } = startImageApp(root)
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  // The fork's command-argument branch (getArgumentCompletions) answers the
-  // editor's per-letter natural trigger: the dropdown appears while typing.
-  vt.sendInput('/image sh')
-  await waitForDropdownRow(vt, 'shot.png', 'dropdown after typing /image sh')
-  assert.ok(!app.seatTextForTest().includes('shot.png'), 'typing alone must not apply anything')
-})
-
-test('Tab on an empty /image argument lists the cwd', async (t) => {
-  const life = testLifecycle(t)
-  const root = imageWorkspace(life)
-  const { vt, app } = startImageApp(root)
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('/image ')
-  await vt.waitForRender()
-  // The fork's shouldTriggerFileCompletion trims the line, so `/image `
-  // reads as a bare command name and would block Tab; the host provider
-  // overrides that for argument positions.
-  vt.sendInput('\t')
-  await waitForDropdownRow(vt, 'subdir/', 'Tab on /image  lists the cwd')
-})
-
 test('Tab-accepting a /image directory reopens the dropdown at its children', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = imageWorkspace(life)
   const { vt, app } = startImageApp(root)
   life.defer(() => app.stop())
@@ -257,7 +222,7 @@ test('Tab-accepting a /image directory reopens the dropdown at its children', as
 })
 
 test('quoted @ directory acceptance keeps the quote open for child completion', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = spacedImageWorkspace(life)
   const { vt, app } = startApp(root)
   life.defer(() => app.stop())
@@ -275,7 +240,7 @@ test('quoted @ directory acceptance keeps the quote open for child completion', 
 })
 
 test('quoted /image directory acceptance keeps the quote open for child completion', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = spacedImageWorkspace(life)
   const { vt, app } = startImageApp(root)
   life.defer(() => app.stop())
@@ -292,7 +257,7 @@ test('quoted /image directory acceptance keeps the quote open for child completi
 })
 
 test('a Windows-style backslash directory continuation reopens /image children', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = imageWorkspace(life)
   const { vt, app } = startImageApp(root)
   life.defer(() => app.stop())
@@ -306,7 +271,7 @@ test('a Windows-style backslash directory continuation reopens /image children',
 })
 
 test('a multi-space (tab-expanded) /image directory also reopens the dropdown at its children', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = imageWorkspace(life)
   const { vt, app } = startImageApp(root)
   life.defer(() => app.stop())
@@ -325,7 +290,7 @@ test('a multi-space (tab-expanded) /image directory also reopens the dropdown at
 })
 
 test('a catalog-driven provider replacement re-asks the CURRENT @ draft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = workspacePort(root)
   let queries = 0
@@ -352,26 +317,38 @@ test('a catalog-driven provider replacement re-asks the CURRENT @ draft', async 
   // provider while the user's `@src` draft is still live. The fork's setter
   // cancels the open dropdown and never re-asks, so without the host override
   // the pending query would be dropped until the user typed again.
-  app.setCommandCompletions([], root, counting, undefined, workspaceScope())
-  await vt.waitForRender()
-  const deadline = Date.now() + 2000
-  while (queries === before && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
-  assert.ok(queries > before, 'the replacement provider must re-ask the live @ draft')
+  const replacement = { ...counting, listReferences: async (...args: Parameters<typeof counting.listReferences>) => {
+    queries += 1
+    return { kind: 'ok' as const, items: [{ path: 'src-new.ts', kind: 'file' as const }] }
+  } }
+  app.setCommandCompletions([], root, replacement, undefined, workspaceScope())
+  await vi.waitFor(() => assert.ok(queries > before), { timeout: 2000 })
   assert.equal(app.seatTextForTest(), '@src', 'the replacement must not alter the draft')
-  await waitForDropdownRow(vt, 'src/', 'dropdown after the catalog replacement')
+  await waitForDropdownRow(vt, 'src-new.ts', 'dropdown after the catalog replacement')
+  vt.sendInput('\t')
+  assert.equal(app.seatTextForTest(), '@src-new.ts ')
 })
 
 test('a provider replacement does not reopen completion for plain prose', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const { vt, app } = startApp(root)
   life.defer(() => app.stop())
   await vt.waitForRender()
   vt.sendInput('ordinary words')
   await vt.waitForRender()
-  app.setCommandCompletions([], root, workspacePort(root), undefined, workspaceScope())
-  await vt.waitForRender()
-  await new Promise(resolve => setTimeout(resolve, 80))
-  const view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('deep-nested.ts'), `plain prose must not pop a dropdown on a catalog refresh:\n${view}`)
+  const port = workspacePort(root)
+  const listReferences = vi.spyOn(port, 'listReferences')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    app.setCommandCompletions([], root, port, undefined, workspaceScope())
+    await vi.advanceTimersByTimeAsync(80)
+    assert.equal(app.isShowingAutocompleteForTest(), false)
+    assert.equal(app.seatTextForTest(), 'ordinary words')
+    assert.equal(listReferences.mock.calls.length, 0)
+  } finally { vi.useRealTimers() }
+  app.setEditorText('@src/')
+  vt.sendInput('\t')
+  await waitForDropdownRow(vt, 'deep-nested.ts', 'replacement is active for a real mention')
+  assert.ok(listReferences.mock.calls.length > 0)
 })

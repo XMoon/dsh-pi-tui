@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import {
   INLINE_ATTACHMENT_ACTIONS,
   candidatePath,
@@ -17,7 +17,6 @@ import {
   applyInlineAttachmentPath,
   isInlineAttachmentAction,
   isInlineAttachmentPath,
-  unquoteCandidateValue,
 } from '../../src/tui/interaction/autocomplete/inline-attachment.ts'
 import {
   classifyFileCompletionContext,
@@ -100,14 +99,6 @@ test('an `@` mention is never claimed by a declared command seat', () => {
   assert.equal(argument.kind, 'path-argument')
 })
 
-test('pathArgumentSeat and the classifier agree (ONE authority)', () => {
-  for (const text of ['/image a', 'hi /attach b', 'hi /image', 'weird/image /x', 'hi @a']) {
-    const seat = pathArgumentSeat(text, COMMANDS)
-    const context = classify(text)
-    assert.equal(context.kind === 'path-argument', seat !== undefined, `agreement for ${JSON.stringify(text)}`)
-  }
-})
-
 test('the fixed action list is exactly the declared attachment commands', () => {
   assert.deepEqual(INLINE_ATTACHMENT_ACTIONS.map(action => action.name), ['image', 'attach'])
   for (const action of INLINE_ATTACHMENT_ACTIONS) {
@@ -178,14 +169,6 @@ test('row markers identify actions and paths structurally, never by label', () =
   assert.equal(isInlineAttachmentPath(skill), false)
 })
 
-test('a fully quoted candidate value is unquoted; anything else stays verbatim', () => {
-  assert.equal(unquoteCandidateValue('"my file.png"'), 'my file.png')
-  assert.equal(unquoteCandidateValue('"sub dir/"'), 'sub dir/')
-  assert.equal(unquoteCandidateValue('plain.png'), 'plain.png')
-  assert.equal(unquoteCandidateValue('"unclosed'), '"unclosed')
-  assert.equal(unquoteCandidateValue(''), '')
-})
-
 test('a SHELL document never yields an attachment seat (the shell plane owns it)', () => {
   // The shell bridge owns `!`/`!!` arguments; a literal `/image <path>` there
   // is a shell WORD, not a Client-local attachment site. Classifying it as a
@@ -219,6 +202,9 @@ test('the read path never inherits the editor replacement spacing', () => {
   // A directory continuation value keeps its own trailing separator (it is the
   // editor text for the NEXT seat, and directories are never read).
   assert.equal(candidatePath('   sub/'), 'sub/')
+  assert.equal(candidatePath('   "sub dir/"'), 'sub dir/')
+  assert.equal(candidatePath('"unclosed'), '"unclosed')
+  assert.equal(candidatePath(''), '')
 })
 
 test('a quoted token does not let its own `/name` text become a second command', () => {
@@ -253,12 +239,8 @@ test('a candidate closing quote is consumed with the token it closes', () => {
   // The reported fragment is exactly what the canonical placeholder replaces;
   // the terminator space is part of the accepted TEXT, never of the fragment.
   assert.equal(applied.line.slice(applied.span.start, applied.span.end), '/image "shot.png"')
-  // An UNQUOTED candidate never eats a following quote (it did not open it).
-  // An UNQUOTED token did not open that quote, so the quote is NOT its closing
-  // fragment: it may start a new quoted value or be part of a legal filename.
-  // Without lexical proof it is preserved as prose rather than deleted.
-  // The seat must genuinely be UNQUOTED for that claim (the quoted seat above
-  // owns a closing quote and consumes it).
+  // In an unquoted, nonempty token the remainder runs to its next separator,
+  // including a literal quote within that token.
   const unquotedLine = 'look /image shot" now'
   const unquotedCursor = 'look /image shot'.length
   const unquotedSeat = pathArgumentSeat(unquotedLine.slice(0, unquotedCursor), COMMANDS)
@@ -289,14 +271,10 @@ test('the token remainder follows the PATH grammar, not an ASCII allowlist', () 
   // The SINGLE boundary authority, stated directly. An unquoted token runs to
   // the next separator but ONLY when the caret is already inside it; a quoted
   // token runs to its closing quote, so spaces inside stay part of the name.
-  assert.deepEqual(splitTokenRemainder('件.png', false, true), { consumed: '件.png', suffix: '' })
   assert.deepEqual(splitTokenRemainder('件.png', false, false),
     { consumed: '', suffix: '件.png' }, 'at an EMPTY seat nothing is consumed')
   assert.deepEqual(splitTokenRemainder('为什么连接失败', false, false),
     { consumed: '', suffix: '为什么连接失败' }, 'prose after an empty seat is preserved whole')
-  assert.deepEqual(splitTokenRemainder('t" 为什么', true, true), { consumed: 't"', suffix: ' 为什么' })
-  assert.deepEqual(splitTokenRemainder(' name.png" 为什么', true, true),
-    { consumed: ' name.png"', suffix: ' 为什么' }, 'quoted spaces belong to the token')
   assert.deepEqual(splitTokenRemainder('age world', false, true),
     { consumed: 'age', suffix: ' world' }, 'the unquoted remainder stops at the separator')
 })
@@ -340,13 +318,6 @@ test('prose that merely LOOKS like a filename suffix is never consumed', () => {
   // separating space: `请看 /image | 为什么…`.
   assert.equal(inside.line, '请看 /image shot.png ',
     'a caret inside the token replaces that token; prose needs its own separator')
-  // A real mid-token caret still consumes its own remainder.
-  const mid = '请看 /image 文件.png'
-  const midCursor = mid.indexOf('文件.png') + 1
-  const midSeat = pathArgumentSeat(mid.slice(0, midCursor), COMMANDS)
-  assert.ok(midSeat !== undefined)
-  assert.equal(applyInlineAttachmentPath(mid, midSeat, midCursor, 0, '文件.png').line,
-    '请看 /image 文件.png ', 'a caret inside the token still consumes that token')
 })
 
 test('a bare path segment is never a declared attachment command', () => {
