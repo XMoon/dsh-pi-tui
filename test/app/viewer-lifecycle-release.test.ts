@@ -5,7 +5,7 @@
  * ingress. Two lifecycle rules cannot be observed from a pure unit harness —
  * they are end-of-life ordering rules across the composition root — so they are
  * pinned structurally here, next to the real-runner L6 that drives the positive
- * path (`test/app/runner-remote-task-center.test.ts`):
+ * path (`test/app/runner-remote-task-center.vitest.ts`):
  *
  * - F1: a PENDING open has already retained its child generation, so EVERY
  *   supersession/end path must ABORT the open controller, not merely invalidate

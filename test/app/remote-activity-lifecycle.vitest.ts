@@ -820,4 +820,3 @@ test('F: a retired owner or replaced same-id binding never moves the new Dock; a
     await harness.dispose()
   }
 })
-

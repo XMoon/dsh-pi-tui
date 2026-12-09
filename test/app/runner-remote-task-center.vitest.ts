@@ -1279,7 +1279,7 @@ test('a REAL delegated continuable child receives the viewer follow-up through t
 
 /** One REAL PNG's exact bytes. The real attachment backend strictly verifies
  *  format and CRC, so the bytes are sharp-generated through that backend's own
- *  dependency — the same recipe `test/tui/runner-remote-submission.test.ts` uses. */
+ *  dependency — the same recipe `test/tui/runner-remote-submission.vitest.ts` uses. */
 async function realPng(background: string, size: number): Promise<Uint8Array> {
   const require = createRequire(import.meta.url)
   const storeDir = dirname(require.resolve('@deepseek-ai/dsh-attachment-local/package.json'))

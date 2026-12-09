@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test } from 'vitest'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { LlmAdapter, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -189,9 +189,9 @@ async function compactThroughView(c4: C4Harness): Promise<{ stopReason: string }
   )
 }
 
-test('CMP-04: a synchronous ACP cancel inside the production observer never aborts a committed compaction (observer registered before it)', async (t: TestContext) => {
-  const life = testLifecycle(t)
-  const c4 = await startC4(life, 'before', 'compaction/summary')
+for (const order of ['before', 'after'] as const) test(`CMP-04: synchronous ACP cancel at the committed summary (${order} the production observer) is commit-wins`, { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const c4 = await startC4(life, order, 'compaction/summary')
   try {
     const reply = await compactThroughView(c4)
     assert.equal(reply.stopReason, 'end_turn', 'CMP-04: commit wins and the reply is end_turn')
@@ -210,25 +210,8 @@ test('CMP-04: a synchronous ACP cancel inside the production observer never abor
   }
 })
 
-test('CMP-04: the same synchronous cancel after the production observer is still commit-wins (observer registered after it)', async (t: TestContext) => {
-  const life = testLifecycle(t)
-  const c4 = await startC4(life, 'after', 'compaction/summary')
-  try {
-    const reply = await compactThroughView(c4)
-    assert.equal(reply.stopReason, 'end_turn', 'CMP-04: a later observer still returns end_turn')
-    const summaries = c4.events.filter(event => event.type === 'compaction/summary')
-    assert.equal(summaries.length, 1, 'CMP-04: a later observer still has one committed summary')
-    const id = compactionFact(summaries[0]!).id ?? ''
-    assert(c4.events.some(event => event.type === 'compaction/end'
-      && compactionFact(event).id === id && compactionFact(event).error === undefined),
-    'CMP-04: a later observer still keeps the own clean end')
-  } finally {
-    await c4.dispose()
-  }
-})
-
-test('CMP-04: a precommit cancel aborts without a summary and the next compact commits a new id', async (t: TestContext) => {
-  const life = testLifecycle(t)
+test('CMP-04: a precommit cancel aborts without a summary and the next compact commits a new id', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const c4 = await startC4(life, 'before', 'compaction/start')
   try {
     const reply = await compactThroughView(c4)

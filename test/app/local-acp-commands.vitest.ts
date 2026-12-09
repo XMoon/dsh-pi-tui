@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import {
   isAcpCompactAbort,
@@ -165,10 +165,6 @@ test('compact success requires the exact operation identity, and partial facts a
 })
 
 test('compact cancellation wins only before the summary; committed results never become cancelled', () => {
-  const cancelReason = Object.freeze({ acp: true })
-  const aborted = new AbortController()
-  aborted.abort(cancelReason)
-  assert.equal(aborted.signal.reason === cancelReason, true)
   // A precommit start + matching FAILED end + no summary/checkpoint is the
   // client's one truthful cancelled class.
   assert.deepEqual(classifyCompactOutcome({ kind: 'rejected', error: new Error('aborted') },
@@ -196,9 +192,6 @@ test('compact cancellation wins only before the summary; committed results never
     facts(), true)
   assert.equal(busy.kind === 'failure' ? busy.code : '', 'LOCAL_ACP_COMMAND_BUSY')
   // A summary followed by a failed end is a partial/unknown replacement.
-  assert.equal(classifyCompactOutcome({ kind: 'rejected', error: { name: 'ManualCompactionError', code: 'commit' } },
-    facts({ compactionId: 'c1', startSeq: 3, summarySeq: 4, endSeq: 5, endError: 'commit failed' }), false).kind,
-  'failure')
   const summaryFailed = classifyCompactOutcome({ kind: 'rejected', error: { name: 'ManualCompactionError', code: 'commit' } },
     facts({ compactionId: 'c1', startSeq: 3, summarySeq: 4, endSeq: 5, endError: 'commit failed' }), false)
   assert.equal(summaryFailed.kind === 'failure' ? summaryFailed.code : '', 'LOCAL_ACP_COMMAND_INDETERMINATE')
