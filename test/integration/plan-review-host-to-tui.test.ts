@@ -153,7 +153,7 @@ async function startHarness(t: Parameters<typeof startS4D3Application>[0]): Prom
   const app = await startS4D3Application(t, {
     bundles: [],
     presets: true,
-    config: { fullscreen: 'on' },
+    config: { fullscreen: 'on', displayPreset: 'full' },
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
     prepareHost: host => { host.ctx.llm.registerAdapter(['scripted'], adapter) },
   })

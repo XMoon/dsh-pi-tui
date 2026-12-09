@@ -24,9 +24,9 @@
 
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import type { TestContext } from 'node:test'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Config as TuiConfig, apply as applyTui } from '../../src/index.ts'
+import { PreferencesConfig } from '../../src/app/config/schema.ts'
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { VirtualTerminal } from './virtual-terminal.ts'
 import { installVirtualProcessTerminal } from './runner-harness.ts'
@@ -79,7 +79,7 @@ export interface S4D3Application {
  *  it; without one the runner paints the production draft surface and the
  *  first submitted prompt creates the Session. */
 export async function startS4D3Application(
-  t: TestContext,
+  t: Parameters<typeof testLifecycle>[0],
   options: S4D3ApplicationOptions,
 ): Promise<S4D3Application> {
   const { sessionId, presetId, columns = 120, rows = 40, config = {}, launchCwd, prepareHost, ...hostOptions } = options
@@ -102,7 +102,7 @@ export async function startS4D3Application(
 }
 
 async function mountApplication(
-  t: TestContext,
+  t: Parameters<typeof testLifecycle>[0],
   host: OptionalBundleHost,
   vt: VirtualTerminal,
   options: { readonly sessionId?: string; readonly presetId?: string; readonly config: Record<string, unknown>; readonly launch: string },
@@ -112,6 +112,9 @@ async function mountApplication(
   // live Agent is never mistaken for it.
   const seededAgentIds = new Set(host.ctx.agents.list().map(candidate => String(candidate.session.id)))
   process.chdir(launch)
+  // The source-mounted runner has no Loader preference row. Use its real
+  // live schema here; durable preference writes are covered by the profile suite.
+  host.ctx.provide('piTuiPreferences', PreferencesConfig({ fullscreen: 'off', ...config } as never))
   host.ctx.provide('appExit', () => {})
   host.ctx.provide(TUI_STARTUP_SERVICE, {
     ...(sessionId === undefined ? {} : { sessionId }),

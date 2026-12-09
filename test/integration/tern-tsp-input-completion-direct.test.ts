@@ -14,7 +14,7 @@
  * Client-local fallback; the bare-fuzzy POSITIVE (a real provider ranking a fuzzy
  * query) cannot be proven against this stand-in and stays owned by
  * `test/domain/file-completion-convergence.test.ts` and
- * `test/app/pi-tui-file-reference-host.test.ts`.
+ * `test/app/pi-tui-file-reference-host.vitest.ts`.
  *
  * Every case here boots the real Direct application (`support/direct-tsp-fixture.ts`:
  * real rc.2 Host services + live Agents, the real `CommandRuntime` catalog, the real

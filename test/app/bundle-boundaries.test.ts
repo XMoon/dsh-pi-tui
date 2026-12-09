@@ -562,7 +562,7 @@ test('the release Experimental members paint their real TUI surface and platform
   // representative same-name official:false package. The Host fact keeps it
   // Third-party, so it inherits neither the Experimental identity nor the new
   // release support copy; the mounted negative remains the existing
-  // plugin-manager-classify.test.ts same-name case.
+  // plugin-manager-classify.vitest.ts same-name case.
   const impostorName = '@deepseek-ai/dsh-experimental-forge-bundle'
   const impostorSnapshot = detachPluginManagerSnapshot({
     bundles: [{
@@ -607,7 +607,7 @@ test('the release Experimental members paint their real TUI surface and platform
   }
 })
 
-test('the mounted TUI keeps rc.2 base Team capability in the existing Tool/Activity views and invents no Team board', { skip: skippedInstallationReason([]) }, async t => {
+test('the mounted TUI keeps base Team capability in the Tool/Activity views and the shared Task Center', { skip: skippedInstallationReason([]) }, async t => {
   const adapter = new BoundaryAdapter()
   const app = await startS4D3Application(t, {
     // rc.2 moved Team to the base layer: no optional bundle is mounted.
@@ -761,8 +761,7 @@ test('the mounted TUI keeps rc.2 base Team capability in the existing Tool/Activ
   for (const character of '/tasks') app.vt.sendInput(character)
   await app.settle()
   app.vt.sendInput('\r')
-  await app.waitFor(() => app.view().includes('Tasks ['), 'the existing Task/Activity overlay')
-  assert.doesNotMatch(app.view(), /Team board|Team roster/u, 'no Team board page is invented')
+  await app.waitFor(() => /Tasks · \[Work\]\s+Team/u.test(app.view()), 'the shared Task Center opens on Work with the integrated Team tab')
 })
 
 test('the real Auto preset and the shared Plugin Manager danger confirmation work in the mounted TUI', { skip: skippedInstallationReason([B03]) }, async t => {

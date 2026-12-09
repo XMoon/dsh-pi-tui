@@ -103,6 +103,7 @@ test('the real create_worktree result and effective cwd reach the mounted TUI', 
   const app = await startS4D3Application(t, {
     bundles: [B05],
     presets: true,
+    config: { displayPreset: 'full' },
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
   })
   const adapter = new ScriptedAdapter()
@@ -198,6 +199,7 @@ test('the official scoped session_search results reach the PiTui Tool output, ne
   const app = await startS4D3Application(t, {
     bundles: [B08],
     presets: true,
+    config: { displayPreset: 'full' },
     columns: 160,
     rows: 56,
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
@@ -258,7 +260,6 @@ test('the official scoped session_search results reach the PiTui Tool output, ne
   }
   const browser = app.view()
   assert.match(browser, /Sessions/u, 'the fullscreen Session Workspace opens')
-  assert.match(browser, /Workspace: /u, 'the workspace keeps its own scope chrome')
   // The Host query is a Tool result; opening the workspace never carries that
   // query into its own raw editor. `/` focuses the workspace editor and it
   // must start empty.

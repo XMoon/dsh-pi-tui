@@ -23,7 +23,7 @@
  *
  * FIXTURE: the real command registration + TuiApp + VirtualTerminal.
  * STAND-IN: the Host config service behind the ConfigPort (the real official
- * settings plane is qualified by `web-provider-rc2-integration.test.ts`).
+ * settings plane is qualified by `web-provider-rc2-integration.vitest.ts`).
  * ABSENT: a real terminal (the tmux record is separate) and the TSP GUI.
  *
  * @module @xmoon76/dsh-pi-tui/settings-web-visual.test

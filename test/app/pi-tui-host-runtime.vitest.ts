@@ -72,7 +72,7 @@ async function hostContext(t: TestContext, options: HostContextOptions = {}): Pr
   }
   // The Host's own Loader is the official Web frontend toggle's ONLY authority.
   // This suite pins composition, so an empty Loader view is enough; the real
-  // `Entry.update` transitions live in `test/app/host/web-access.test.ts`.
+  // `Entry.update` transitions live in `test/app/host/web-access.vitest.ts`.
   if (options.loader !== false) {
     ctx.provide('loader', { entries: () => [], await: async () => undefined })
   }
