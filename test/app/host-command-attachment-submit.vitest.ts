@@ -427,7 +427,7 @@ function declareHost(harness: Harness, name: string, descriptor: HostDescriptor)
   harness.descriptors.set(name, descriptor)
 }
 
-test('a genuine declared Host command stages each FILE once and consumes only the submitted drafts on success', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a genuine declared Host command stages each FILE once and consumes only the submitted drafts on success', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -444,7 +444,7 @@ test('a genuine declared Host command stages each FILE once and consumes only th
   assert.equal(harness.draftText(), '', 'success restores nothing into the editor')
 })
 
-test('an IMAGE → FILE → IMAGE → FILE submission keeps its exact wire order and encoded image bytes', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('an IMAGE → FILE → IMAGE → FILE submission keeps its exact wire order and encoded image bytes', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -466,7 +466,7 @@ test('an IMAGE → FILE → IMAGE → FILE submission keeps its exact wire order
   ], 'the command wire preserves IMAGE/FILE interleaving exactly')
 })
 
-test('a changed second FILE aborts before dispatch, keeps every draft and stages nothing more', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a changed second FILE aborts before dispatch, keeps every draft and stages nothing more', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -484,7 +484,7 @@ test('a changed second FILE aborts before dispatch, keeps every draft and stages
   assert.equal(harness.files.values().length, 2, 'both FILE drafts stay available')
 })
 
-test('a recalled file or a recalled image without local bytes refuses with zero uploads', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a recalled file or a recalled image without local bytes refuses with zero uploads', { timeout: 30_000 }, async (t) => {
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
   const recalledFile = harness.files.add({
@@ -512,7 +512,7 @@ test('a recalled file or a recalled image without local bytes refuses with zero 
   assert.match(harness.notices.join('\n'), /recalled image cannot be attached to a command/)
 })
 
-test('an argued line of an execute-kind Host command stages nothing and falls back to the prompt', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('an argued line of an execute-kind Host command stages nothing and falls back to the prompt', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: false, attachments: true })
@@ -526,7 +526,7 @@ test('an argued line of an execute-kind Host command stages nothing and falls ba
   assert.equal(harness.files.values().length, 0, 'the ordinary prompt writer owns its own draft settlement')
 })
 
-test('the submit-time snapshot survives a concurrent draft-store change and binds the created Session id', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('the submit-time snapshot survives a concurrent draft-store change and binds the created Session id', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness()
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -545,7 +545,7 @@ test('the submit-time snapshot survives a concurrent draft-store change and bind
   ], 'the frozen gesture snapshot uploads the ORIGINAL source into the ACTUAL created Session')
 })
 
-test('a scope replaced during staging dispatches no command and mutates no draft', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a scope replaced during staging dispatches no command and mutates no draft', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -566,7 +566,7 @@ test('a scope replaced during staging dispatches no command and mutates no draft
   assert.deepEqual(harness.notices, [], 'no notice is published on the replacement surface')
 })
 
-test('a handler error keeps the draft while an indeterminate result never retries', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a handler error keeps the draft while an indeterminate result never retries', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -595,7 +595,7 @@ test('a handler error keeps the draft while an indeterminate result never retrie
   assert.match(harness.notices.join('\n'), /indeterminate/)
 })
 
-test('an advertised command missing from the created session restores the line without consuming attachments', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('an advertised command missing from the created session restores the line without consuming attachments', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -609,7 +609,7 @@ test('an advertised command missing from the created session restores the line w
   assert.match(harness.notices.join('\n'), /is not available in the created session/)
 })
 
-test('a non-advertised unmatched command falls back to ONE ordinary prompt', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a non-advertised unmatched command falls back to ONE ordinary prompt', { timeout: 30_000 }, async (t) => {
   const harness = startHarness({ sessionId: 'session-a' })
   harness.submit('/files inspect plain')
   await harness.settled()
@@ -618,7 +618,7 @@ test('a non-advertised unmatched command falls back to ONE ordinary prompt', { t
   assert.equal(harness.prompts.length, 1, 'the line falls back to exactly ONE ordinary prompt')
 })
 
-test('the same FILE placeholder twice stages two ordered receipts', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('the same FILE placeholder twice stages two ordered receipts', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -632,7 +632,7 @@ test('the same FILE placeholder twice stages two ordered receipts', { timeout: 3
   ])
 })
 
-test('an unknown handler result kind is never consumed as success', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('an unknown handler result kind is never consumed as success', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -652,7 +652,7 @@ test('an unknown handler result kind is never consumed as success', { timeout: 3
   assert.match(harness.notices.join('\n'), /unknown result kind/)
 })
 
-test('a shared FILE draft survives a sibling failure and is retired only by the last consumer', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a shared FILE draft survives a sibling failure and is retired only by the last consumer', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
@@ -689,7 +689,7 @@ test('a shared FILE draft survives a sibling failure and is retired only by the 
   assert.equal(harness.files.values().length, 0, 'the last successful consumer retires the draft')
 })
 
-test('a shared IMAGE draft follows the same ownership as a shared FILE', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('a shared IMAGE draft follows the same ownership as a shared FILE', { timeout: 30_000 }, async (t) => {
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })
   const image = harness.images.add({ bytes: new Uint8Array([7]), mediaType: 'image/png', width: 1, height: 1 })
@@ -718,7 +718,7 @@ test('a shared IMAGE draft follows the same ownership as a shared FILE', { timeo
   assert.equal(harness.images.values().length, 0, 'the last successful consumer retires the image')
 })
 
-test('the final declaration uses the frozen attachment fact, not the live draft store', { timeout: 30_000 }, { timeout: 30_000 }, async (t) => {
+test('the final declaration uses the frozen attachment fact, not the live draft store', { timeout: 30_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const harness = startHarness({ sessionId: 'session-a' })
   declareHost(harness, 'files', { leadingInput: true, attachments: true })

@@ -4747,7 +4747,7 @@ test('PO-4C C-L5-03: a slow reader is closed by the bounded chunked drain while 
   // proves the writer really waited for kernel drain instead of rejecting on
   // the frame cap, so every wait below uses immediate event-loop turns.
   vi.useFakeTimers({ toFake: ['setTimeout'] })
-  t.onTestFinished(() => vi.useRealTimers())
+  t.onTestFinished(() => { vi.useRealTimers() })
   const waitForImmediate = async <T>(read: () => T | undefined, label: string): Promise<T> => {
     for (let attempt = 0; attempt < 50_000; attempt += 1) {
       const value = read()
