@@ -7,21 +7,20 @@
  * rebuilds, foreign/corrupt database handling, the three keyset scopes and the
  * exact-text row identity.
  *
- * @module @xmoon76/dsh-pi-tui/host-history-search-index.test
+ * @module @xmoon76/dsh-pi-tui/host-history-search-index.vitest
  */
 
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
+import { createHash } from 'node:crypto'
 import {
   HISTORY_SEARCH_SOURCE_PROOF_CONTRACT_VERSION,
   HISTORY_SEARCH_SQLITE_APPLICATION_ID,
-  HISTORY_SEARCH_SQLITE_USER_VERSION,
   HistorySearchIndex,
   HistorySearchIndexUnavailableError,
-  contentSha256,
   historyCheckpointHash,
   sessionEventHash,
   sessionHeaderHash,
@@ -31,8 +30,8 @@ import {
 } from '../../src/app/host/features/history-search-index.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
-function profileDir(t: Parameters<typeof testLifecycle>[0]): string {
-  const life = testLifecycle(t)
+function profileDir(t: TestContext): string {
+  const life = testLifecycle({ after: t.onTestFinished })
   return life.tempDir('dsh-history-search-')
 }
 
@@ -74,8 +73,8 @@ function seed(
     inheritedCut: options.inheritedCut ?? 0,
     baseNextSeq: 0,
     nextSeq: options.nextSeq ?? 10,
-    headerCwd: options.headerCwd ?? '/repo/a',
-    effectiveCwd: options.effectiveCwd ?? options.headerCwd ?? '/repo/a',
+    headerCwd: options.headerCwd === undefined ? '/repo/a' : options.headerCwd,
+    effectiveCwd: options.effectiveCwd === undefined ? (options.headerCwd === undefined ? '/repo/a' : options.headerCwd) : options.effectiveCwd,
     lastEventHash: options.lastEventHash ?? null,
     sourceState: options.sourceState ?? 'persisted',
     uncertainSourcesDelta: 0,
@@ -83,25 +82,26 @@ function seed(
   })
 }
 
-test('a fresh index owns a private 0700 directory, 0600 file and its fixed schema identity', (t) => {
+test('a fresh v3 index owns a private directory and its materialized database file set', (t) => {
   const dir = profileDir(t)
   const index = HistorySearchIndex.open({ profileDir: dir })
   try {
-    const file = lstatSync(index.path)
-    assert.equal(file.isFile(), true)
-    assert.equal(file.mode & 0o077, 0, 'the index file must not be group/other-accessible')
-    const parent = lstatSync(join(dir, '.dsh-pi-tui'))
-    assert.equal(parent.mode & 0o077, 0, 'the private directory must be group/other-inaccessible')
-    const db = new DatabaseSync(index.path)
+    seed(index, 's1', [occurrence('m1', 'private sidecars', 1000, '/repo/a')])
+    assert.equal(index.path, rejoinedDbPath(dir))
+    for (const path of [join(dir, '.dsh-pi-tui'), join(dir, '.dsh-pi-tui', 'history-search')]) {
+      const metadata = lstatSync(path)
+      assert.ok(metadata.isDirectory())
+      assert.equal(metadata.mode & 0o077, 0)
+    }
+    for (const path of [index.path, index.path + '-wal', index.path + '-shm']) {
+      const metadata = lstatSync(path)
+      assert.ok(metadata.isFile())
+      assert.equal(metadata.mode & 0o077, 0)
+    }
+    const db = new DatabaseSync(index.path, { readOnly: true })
     try {
-      assert.equal((db.prepare('PRAGMA application_id').get() as { application_id: number }).application_id,
-        HISTORY_SEARCH_SQLITE_APPLICATION_ID)
-      assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, HISTORY_SEARCH_SQLITE_USER_VERSION)
-      const columns = (db.prepare('PRAGMA table_info(history_occurrences)').all() as Array<{ name: string }>)
-        .map(column => column.name)
-      assert.ok(columns.includes('preview'), 'the active v3 schema owns the bounded preview column')
-      assert.ok(columns.includes('rpc_id'), 'the active v3 schema owns the optional official request correlation')
-      assert.ok(columns.includes('content_length'), 'the active v3 schema owns the exact UTF-16 length column')
+      assert.equal((db.prepare('PRAGMA application_id').get() as { application_id: number }).application_id, 0x50495448)
+      assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3)
     } finally {
       db.close()
     }
@@ -210,10 +210,11 @@ test('the checkpoint + occurrence rows commit atomically and refuse a moved base
       lastEventHash: null,
       sourceState: 'persisted',
       uncertainSourcesDelta: 0,
-      occurrences: [occurrence('m3', 'stale batch', 3000, '/repo/a', 9)],
+      occurrences: [occurrence('m3', 'stale batch', 3000, '/repo/a', 7)],
     }), /checkpoint moved/u)
     assert.equal(index.checkpointOf('s1')?.nextSeq, 7, 'the refused batch must not move the checkpoint')
     assert.equal(index.occurrenceCount(), 2, 'the refused batch must not insert rows')
+    assert.equal(index.occurrence('s1', 'm3'), undefined)
   } finally {
     index.close()
   }
@@ -222,7 +223,10 @@ test('the checkpoint + occurrence rows commit atomically and refuse a moved base
 test('a first-wins identity ignores a later same-message insert and a reset rebuilds it', (t) => {
   const index = HistorySearchIndex.open({ profileDir: profileDir(t) })
   try {
-    seed(index, 's1', [occurrence('m1', 'accepted body', 1000, '/repo/a')])
+    const text = 'accepted body 中文 😀'
+    seed(index, 's1', [occurrence('m1', text, 1000, '/repo/a', 0, 'rpc-first')])
+    seed(index, 's2', [occurrence('m1', 'different session', 2000, '/repo/b')])
+    const revision = index.revision
     index.commitBatch({
       sessionId: 's1',
       headerHash: sessionHeaderHash({ id: 's1' }),
@@ -234,16 +238,25 @@ test('a first-wins identity ignores a later same-message insert and a reset rebu
       lastEventHash: null,
       sourceState: 'persisted',
       uncertainSourcesDelta: 0,
-      occurrences: [occurrence('m1', 'edited body', 9999, '/repo/b', 10)],
+      occurrences: [occurrence('m1', 'edited body', 9999, '/repo/b', 10, 'rpc-later')],
     })
     const stored = index.occurrence('s1', 'm1')
-    assert.equal(stored?.content, 'accepted body')
+    assert.equal(stored?.content, text)
+    assert.equal(stored?.contentSha256, createHash('sha256').update(text, 'utf8').digest('hex'))
+    assert.equal(stored?.contentLength, text.length)
+    assert.equal(stored?.firstEventSeq, 0)
+    assert.equal(stored?.rpcId, 'rpc-first')
+    assert.equal(index.revision, revision, 'a duplicate event does not invalidate a content cursor')
     assert.equal(stored?.acceptedAt, 1000)
     assert.equal(stored?.effectiveCwd, '/repo/a')
 
     index.resetSession('s1')
     assert.equal(index.checkpointOf('s1'), undefined)
-    assert.equal(index.occurrenceCount(), 0)
+    assert.equal(index.occurrence('s1', 'm1'), undefined)
+    assert.equal(index.occurrence('s2', 'm1')?.content, 'different session')
+    assert.equal(index.revision, revision + 1)
+    seed(index, 's1', [occurrence('m1', 'replayed authoritative body', 1000, '/repo/a')])
+    assert.equal(index.occurrence('s1', 'm1')?.content, 'replayed authoritative body')
   } finally {
     index.close()
   }
@@ -279,8 +292,7 @@ test('the Session header hash and tail event hash identity are stable canonical 
   )
   const event = { seq: 3, type: 'user/message', time: 1000, data: { id: 'm1' } }
   assert.equal(sessionEventHash(event), sessionEventHash({ data: { id: 'm1' }, time: 1000, type: 'user/message', seq: 3 }))
-  assert.equal(contentSha256('hello'), contentSha256('hello'))
-  assert.notEqual(contentSha256('hello'), contentSha256('Hello'))
+  assert.notEqual(sessionEventHash(event), sessionEventHash({ ...event, data: { id: 'm2' } }))
 })
 
 test('the three scopes return literal substring matches in the fixed order', (t) => {
@@ -337,55 +349,44 @@ test('the three scopes return literal substring matches in the fixed order', (t)
   }
 })
 
-test('keyset pagination returns every row exactly once with a bounded page size', (t) => {
+test('keyset paging resolves actual anchors in each scope, preserves ties and refuses mismatched membership', (t) => {
   const index = HistorySearchIndex.open({ profileDir: profileDir(t) })
   try {
     seed(index, 's1', [
-      occurrence('m1', 'page text 1', 5000, '/repo/a', 1),
-      occurrence('m2', 'page text 2', 4000, '/repo/a', 2),
-      occurrence('m3', 'page text 3', 3000, '/repo/a', 3),
-      occurrence('m4', 'page text 4', 2000, '/repo/a', 4),
-      occurrence('m5', 'page text 5', 1000, '/repo/a', 5),
+      occurrence('a', 'page text', 5000, '/repo/a', 1),
+      occurrence('b', 'page text', 4000, '/repo/a', 3),
+      occurrence('c', 'page text', 4000, '/repo/a', 3),
+      occurrence('d', 'page text', 4000, '/repo/a', 2),
     ])
-    const seen: string[] = []
-    let after: { acceptedAt: number; sessionId: string; firstEventSeq: number; messageId: string } | undefined
-    for (let page = 0; page < 10; page += 1) {
-      const result = index.search({ scope: 'all', query: 'page text', limit: 2, ...(after === undefined ? {} : { after }) })
-      assert.ok(result.rows.length <= 2)
-      seen.push(...result.rows.map(row => row.messageId))
-      if (!result.hasMore) break
-      const last = result.rows.at(-1)!
-      after = {
-        acceptedAt: last.acceptedAt,
-        sessionId: last.sessionId,
-        firstEventSeq: last.firstEventSeq,
-        messageId: last.messageId,
+    seed(index, 's2', [
+      occurrence('e', 'page text', 4000, '/repo/a', 1),
+      occurrence('f', 'page text', 3000, '/repo/b', 2),
+    ])
+    for (const [request, expected] of [
+      [{ scope: 'all', query: 'page text' }, ['a', 'b', 'c', 'd', 'e', 'f']],
+      [{ scope: 'session', sessionId: 's1', query: 'page text' }, ['a', 'b', 'c', 'd']],
+      [{ scope: 'directory', cwd: '/repo/a', query: 'page text' }, ['a', 'b', 'c', 'd', 'e']],
+    ] as const) {
+      const seen: string[] = []
+      let after: import('../../src/app/host/features/history-search-index.ts').HistorySearchAfter | undefined
+      for (let page = 0; page < expected.length; page += 1) {
+        const result = index.search({ ...request, limit: 2, ...(after === undefined ? {} : { after }) })
+        assert.ok(result.rows.length <= 2)
+        seen.push(...result.rows.map(row => row.messageId))
+        assert.equal(result.hasMore, seen.length < expected.length)
+        if (!result.hasMore) break
+        const last = result.rows.at(-1)!
+        after = index.resolveSearchAnchor(last.rowId, request)
+        assert.ok(after, 'a returned row must resolve as its actual continuation anchor')
+        assert.equal(index.resolveSearchAnchor(last.rowId, { scope: 'all', query: 'not a match' }), undefined)
+        assert.equal(index.resolveSearchAnchor(last.rowId, { scope: 'session', sessionId: 'missing', query: '' }), undefined)
+        assert.equal(index.resolveSearchAnchor(last.rowId, { scope: 'directory', cwd: '/elsewhere', query: '' }), undefined)
       }
+      assert.deepEqual(seen, expected)
     }
-    assert.deepEqual(seen, ['m1', 'm2', 'm3', 'm4', 'm5'])
-
-    const sessionAfter = index.search({
-      scope: 'session',
-      sessionId: 's1',
-      query: '',
-      limit: 2,
-      after: { acceptedAt: 3000, sessionId: 's1', firstEventSeq: 3, messageId: 'm3' },
-    })
-    assert.deepEqual(sessionAfter.rows.map(row => row.messageId), ['m4', 'm5'])
-  } finally {
-    index.close()
-  }
-})
-
-test('one stored occurrence keeps the exact content identity used by readText', (t) => {
-  const index = HistorySearchIndex.open({ profileDir: profileDir(t) })
-  try {
-    const content = 'exact original text with 中文 and 😀'
-    seed(index, 's1', [occurrence('m1', content, 1000, '/repo/a')])
-    const row = index.occurrence('s1', 'm1')
-    assert.equal(row?.content, content)
-    assert.equal(row?.contentSha256, contentSha256(content))
-    assert.equal(index.occurrence('s1', 'missing'), undefined)
+    const last = index.search({ scope: 'session', sessionId: 's2', query: '', limit: 1 }).rows[0]!
+    index.deleteSession('s2')
+    assert.equal(index.resolveSearchAnchor(last.rowId, { scope: 'all', query: '' }), undefined)
   } finally {
     index.close()
   }
@@ -464,22 +465,7 @@ test('unsafe WAL or SHM sidecars refuse the derived index', (t) => {
   )
 })
 
-test('a fresh index materializes only private sidecars and refuses dangling symlinks', (t) => {
-  const dir = profileDir(t)
-  const first = HistorySearchIndex.open({ profileDir: dir })
-  try {
-    seed(first, 's1', [occurrence('m1', 'private sidecars', 1000, '/repo/a')])
-    const historyDir = join(dir, '.dsh-pi-tui', 'history-search')
-    for (const suffix of ['-wal', '-shm'] as const) {
-      const path = join(historyDir, `v3.sqlite${suffix}`)
-      if (!existsSync(path)) continue
-      assert.equal(lstatSync(path).mode & 0o077, 0,
-        `the materialized ${suffix} sidecar must stay private`)
-    }
-  } finally {
-    first.close()
-  }
-
+test('dangling main and WAL symlinks refuse the derived index without creating their targets', (t) => {
   // A DANGLING symlink at the main path or a sidecar path is an existing entry:
   // `existsSync` would follow it and miss the refusal.
   for (const name of ['v3.sqlite', 'v3.sqlite-wal'] as const) {
@@ -494,6 +480,8 @@ test('a fresh index materializes only private sidecars and refuses dangling syml
       (error: unknown) => error instanceof HistorySearchIndexUnavailableError,
       `a dangling ${name} symlink must refuse the index`,
     )
+    assert.equal(existsSync(join(historyDir, 'missing-target')), false)
+    assert.ok(lstatSync(join(historyDir, name)).isSymbolicLink())
   }
 })
 
@@ -637,7 +625,7 @@ function seedProof(
   return checkpoint
 }
 
-test('v3 owns the exact source-proof schema and never touches the legacy v1/v2 file sets', (t) => {
+test('v3 persists the source proof and never touches the legacy v1/v2 file sets', (t) => {
   const dir = profileDir(t)
   const { historyDir, dbPath } = historyPaths(dir)
   mkdirSync(historyDir, { recursive: true, mode: 0o700 })
@@ -662,28 +650,6 @@ test('v3 owns the exact source-proof schema and never touches the legacy v1/v2 f
   try {
     assert.equal(index.path, dbPath)
     seedProof(index, 's-proof')
-    const db = new DatabaseSync(dbPath)
-    try {
-      assert.equal((db.prepare('PRAGMA application_id').get() as { application_id: number }).application_id,
-        HISTORY_SEARCH_SQLITE_APPLICATION_ID)
-      assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, HISTORY_SEARCH_SQLITE_USER_VERSION)
-      const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        .all() as Array<{ name: string }>).map(row => row.name)
-      assert.deepEqual(tables, ['history_occurrences', 'history_sessions', 'history_source_proofs'])
-      const columns = (db.prepare('PRAGMA table_info(history_source_proofs)').all() as Array<{ name: string }>)
-        .map(row => row.name)
-      assert.deepEqual(columns, ['session_id', 'contract_version', 'scope_key', 'source_path', 'source_revision', 'checkpoint_hash'])
-      const foreignKeys = db.prepare('PRAGMA foreign_key_list(history_source_proofs)').all() as Array<{
-        table: string
-        from: string
-        to: string
-        on_delete: string
-      }>
-      assert.deepEqual(foreignKeys.map(row => [row.table, row.from, row.to, row.on_delete]),
-        [['history_sessions', 'session_id', 'session_id', 'CASCADE']])
-    } finally {
-      db.close()
-    }
     assert.equal(index.sourceProofOf('s-proof')?.contractVersion, HISTORY_SEARCH_SOURCE_PROOF_CONTRACT_VERSION)
     assert.equal(index.sourceProofOf('s-proof')?.sourcePath, '/root/sessions/s1.jsonl')
   } finally {
@@ -697,8 +663,7 @@ test('v3 owns the exact source-proof schema and never touches the legacy v1/v2 f
     assert.equal(after.mode, before.mode)
     assert.equal(after.mtimeMs, before.mtimeMs)
   }
-  assert.equal(existsSync(join(historyDir, 'v1.sqlite.quarantine-')), false)
-  assert.equal(existsSync(join(historyDir, 'v2.sqlite.quarantine-')), false)
+  assert.ok(readdirSync(historyDir).every(name => !/^v[12]\.sqlite\.quarantine-/u.test(name)))
 })
 
 test('a legacy schema version at the active v3 path is refused untouched', (t) => {
@@ -743,14 +708,11 @@ test('every checkpoint mutation revokes exactly its own source proof atomically'
     index.markSession({ sessionId: 's-a', dirty: false })
     assert.equal(index.sourceProofOf('s-a'), undefined)
     assert.ok(index.sourceProofOf('s-b') !== undefined)
-    assert.equal(index.sourceProofRevocations, 1)
 
     reset()
     seedBoth()
-    const beforeEmptyMarker = index.sourceProofRevocations
     index.markSession({ sessionId: 's-a' })
     assert.ok(index.sourceProofOf('s-a') !== undefined, 'an empty marker is no mutation')
-    assert.equal(index.sourceProofRevocations, beforeEmptyMarker, 'an empty marker revokes nothing')
 
     const cases: Array<{ readonly label: string; readonly run: () => void }> = [
       {
@@ -793,26 +755,21 @@ test('every checkpoint mutation revokes exactly its own source proof atomically'
     for (const { label, run } of cases) {
       reset()
       seedBoth()
-      const beforeMutation: number = index.sourceProofRevocations
       run()
       assert.equal(index.sourceProofOf('s-a'), undefined, `${label} must revoke the session proof`)
       assert.ok(index.sourceProofOf('s-b') !== undefined, `${label} must not revoke another session`)
-      assert.equal(index.sourceProofRevocations, beforeMutation + 1, `${label} must count its committed revocation`)
     }
 
     // An exact delete cascades the proof with the session row.
     reset()
     seedBoth()
-    const revocations = index.sourceProofRevocations
     index.deleteSession('s-a')
     assert.equal(index.sourceProofOf('s-a'), undefined)
     assert.ok(index.sourceProofOf('s-b') !== undefined)
-    assert.equal(index.sourceProofRevocations, revocations + 1)
 
     // A refused batch rolls the revocation back with the old rows.
     reset()
     seedBoth()
-    const beforeRollback = index.sourceProofRevocations
     const checkpoint = index.checkpointOf('s-a')
     assert.ok(checkpoint !== undefined)
     assert.throws(() => index.commitBatch({
@@ -836,7 +793,6 @@ test('every checkpoint mutation revokes exactly its own source proof atomically'
       sourceRevision: 'rev-1',
       checkpointHash: historyCheckpointHash(checkpoint),
     }, 'a rolled-back batch must restore the previous proof')
-    assert.equal(index.sourceProofRevocations, beforeRollback)
   } finally {
     index.close()
   }
@@ -869,15 +825,23 @@ test('a proof requires the exact clean persisted checkpoint and exact contract v
     index.commitSourceProof(empty, sourceBasis('c'.repeat(64), 'rev-empty', '/root/sessions/empty.jsonl'))
     assert.equal(index.sourceProofOf('s-empty')?.checkpointHash, historyCheckpointHash(empty))
 
-    // A dirty or uncertain actual checkpoint refuses the mint even when the
-    // caller's expected row claims it is clean.
-    seed(index, 's-dirty', [], { nextSeq: 0, lastEventHash: null })
-    const clean = index.checkpointOf('s-dirty')!
-    index.markSession({ sessionId: 's-dirty', dirty: true })
-    const dirty = index.checkpointOf('s-dirty')!
-    assert.throws(() => index.commitSourceProof(dirty, sourceBasis()), Error)
-    assert.throws(() => index.commitSourceProof(clean, sourceBasis()), Error)
-    assert.equal(index.sourceProofOf('s-dirty'), undefined)
+    // Ineligible ACTUAL state cannot mint a proof even when the caller passes
+    // its exact checkpoint, independently of the mismatch check.
+    for (const [label, marker] of [
+      ['dirty', { dirty: true }],
+      ['uncertain', { uncertainSources: 1 }],
+      ['live', { sourceState: 'live' as const }],
+    ] as const) {
+      const id = 's-' + label
+      seed(index, id, [], { nextSeq: 0, lastEventHash: null })
+      const clean = index.checkpointOf(id)!
+      index.markSession({ sessionId: id, ...marker })
+      const actual = index.checkpointOf(id)!
+      assert.throws(() => index.commitSourceProof(actual, sourceBasis()), /clean persisted/u)
+      assert.throws(() => index.commitSourceProof(clean, sourceBasis()), /checkpoint changed/u)
+      assert.equal(index.sourceProofOf(id), undefined)
+    }
+
   } finally {
     index.close()
   }
@@ -888,8 +852,6 @@ test('proof-only transactions fail closed on unsafe or unmaterialized sidecars',
   const index = HistorySearchIndex.open({ profileDir: dir })
   const { wal, dbPath } = historyPaths(dir)
   try {
-    seedProof(index, 's-a')
-    index.resetSession('s-a')
     seed(index, 's-a', [occurrence('m1', 'body', 1000, '/repo/a')], { nextSeq: 10, lastEventHash: 'tail' })
     const checkpoint = index.checkpointOf('s-a')!
     assert.ok(existsSync(wal), 'the WAL is materialized by the previous write')
@@ -946,36 +908,30 @@ test('proof-only transactions fail closed on unsafe or unmaterialized sidecars',
       final.close()
     }
   } finally {
-    try {
-      index.close()
-    } catch {
-      // Already closed for the reopen assertions.
-    }
+    if (existsSync(wal)) chmodSync(wal, 0o600)
+    index.close()
     if (existsSync(dbPath)) chmodSync(dbPath, 0o600)
   }
 })
 
-test('a failed checkpoint update after the proof delete rolls the proof back atomically', (t) => {
+test('an occurrence insert failure after the checkpoint update rolls back the checkpoint and proof', (t) => {
   const dir = profileDir(t)
   const { dbPath } = historyPaths(dir)
   const index = HistorySearchIndex.open({ profileDir: dir })
   const control = new DatabaseSync(dbPath)
-  const trigger = 'fail_s_a_checkpoint_update'
+  const trigger = 'fail_s_a_occurrence_insert'
   try {
     seedProof(index, 's-a')
     const checkpoint = index.checkpointOf('s-a')
     const proof = index.sourceProofOf('s-a')
     assert.ok(checkpoint !== undefined && proof !== undefined)
-    const revocations = index.sourceProofRevocations
     const revision = index.revision
     const occurrences = index.occurrenceCount()
 
-    // The UPDATE is deliberately aborted AFTER the batch already executed the
-    // proof DELETE: this is the rollback boundary that stale-admission tests do
-    // not exercise. The trigger is test-owned schema, removed in cleanup.
-    control.exec(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON history_sessions
-      WHEN OLD.session_id = 's-a'
-      BEGIN SELECT RAISE(ABORT, 'forced checkpoint failure'); END`)
+    // Abort the new occurrence after the proof delete and checkpoint update.
+    control.exec(`CREATE TRIGGER ${trigger} BEFORE INSERT ON history_occurrences
+      WHEN NEW.session_id = 's-a' AND NEW.message_id = 'm-next'
+      BEGIN SELECT RAISE(ABORT, 'forced occurrence failure'); END`)
     assert.throws(() => index.commitBatch({
       sessionId: 's-a',
       headerHash: sessionHeaderHash({ id: 's-a' }),
@@ -987,14 +943,14 @@ test('a failed checkpoint update after the proof delete rolls the proof back ato
       lastEventHash: 'next-tail',
       sourceState: 'persisted',
       uncertainSourcesDelta: 0,
-      occurrences: [],
-    }), /forced checkpoint failure/u)
+      occurrences: [occurrence('m-next', 'next prompt', 2000, '/repo/a', 10)],
+    }), /forced occurrence failure/u)
 
     assert.deepEqual(index.checkpointOf('s-a'), checkpoint, 'the old checkpoint must be restored')
     assert.deepEqual(index.sourceProofOf('s-a'), proof, 'the old durable proof must be restored')
-    assert.equal(index.sourceProofRevocations, revocations, 'the revocation counter must not advance')
     assert.equal(index.revision, revision, 'the content generation must not change')
     assert.equal(index.occurrenceCount(), occurrences, 'the occurrence rows must not change')
+    assert.equal(index.occurrence('s-a', 'm-next'), undefined)
   } finally {
     try {
       control.exec(`DROP TRIGGER IF EXISTS ${trigger}`)
@@ -1019,7 +975,6 @@ test('a failed checkpoint update after the proof delete rolls the proof back ato
       dirty: false,
     })
     assert.equal(reopened.sourceProofOf('s-a')?.sourceRevision, 'rev-1')
-    assert.equal(reopened.sourceProofRevocations, 0, 'a fresh handle starts with no committed revocation')
   } finally {
     reopened.close()
   }

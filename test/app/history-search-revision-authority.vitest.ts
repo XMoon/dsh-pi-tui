@@ -22,18 +22,18 @@
  * - fake provider packages are deliberately non-official negatives
  *
  * DELIBERATELY ABSENT
- * - no OS process restart (this is the L3 classifier layer; the packed smoke
+ * - no OS process restart (this is an in-process composition; the packed smoke
  *   owns real OS processes)
  *
- * @module @xmoon76/dsh-pi-tui/history-search-revision-authority.test
+ * @module @xmoon76/dsh-pi-tui/history-search-revision-authority.vitest
  */
 
 import assert from 'node:assert/strict'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, symbols } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import { PluginPackages } from '@deepseek-ai/dsh-app-boot'
@@ -189,6 +189,9 @@ async function mountAuthorityFixture(
   }
 
   const ctx = new Context()
+  let disposal: Promise<void> | undefined
+  const dispose = () => disposal ??= ctx.fiber.dispose()
+  life.defer(dispose)
   await ctx.plugin(Loader, { baseUrl: pathToFileURL(join(baseRoot, 'package.json')).href })
   await ctx.plugin(PluginPackages)
   ctx.provide('profileContext', {
@@ -215,7 +218,7 @@ async function mountAuthorityFixture(
     ctx,
     persistence,
     entry: entry as unknown as AuthorityFixture['entry'],
-    dispose: () => ctx.fiber.dispose(),
+    dispose,
   }
 }
 
@@ -227,45 +230,8 @@ async function capture(fixture: AuthorityFixture): Promise<HistoryRevisionAuthor
   )
 }
 
-test('the real installed JSONL provider qualifies and a provider restart invalidates it', async (t) => {
-  const life = testLifecycle(t)
-  const persistenceRoot = life.tempDir('dsh-history-q-root-')
-  const fixture = await mountAuthorityFixture(life, { root: persistenceRoot, provider: 'real' })
-  try {
-    const captured = await capture(fixture)
-    assert.ok(captured !== undefined, 'the real rc.5 provider must qualify')
-    assert.equal(captured.root, persistenceRoot)
-    assert.equal(captured.codec, 'zstd')
-    assert.equal(captured.identity, (fixture.persistence as { identity: symbol }).identity)
-    assert.equal(captured.isCurrent(), true)
-    assert.equal(captured.scopeKey.length, 64)
-
-    // A REAL Loader/provider restart replaces the raw service and the official
-    // Symbol; the old pass authority must never qualify a later proof. The
-    // Loader exposes a PromiseLike wrapper, so the restart targets the real
-    // activation fiber the wrapper inherits from (the same object the provider
-    // ancestry names).
-    const activation = Object.getPrototypeOf(fixture.entry.fiber) as { restart(): Promise<void> }
-    assert.notEqual(activation, fixture.entry.fiber)
-    await activation.restart()
-    assert.equal(captured.isCurrent(), false)
-    const currentPersistence = fixture.ctx.reflect.get('sessionPersistence') as object
-    const recaptured = await captureHistoryRevisionAuthority(
-      fixture.ctx,
-      currentPersistence,
-      new AbortController().signal,
-    )
-    assert.ok(recaptured !== undefined, 'the new official instance may be qualified again')
-    assert.notEqual(recaptured.service, captured.service)
-    assert.notEqual(recaptured.identity, captured.identity)
-    assert.equal(recaptured.isCurrent(), true)
-  } finally {
-    await fixture.dispose()
-  }
-})
-
 test('an unsupported app pin, a relative root and a non-official provider are not qualified', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
 
   const unsupportedPin = await mountAuthorityFixture(life, {
     root: life.tempDir('dsh-history-q-pin-root-'),
@@ -301,7 +267,7 @@ test('an unsupported app pin, a relative root and a non-official provider are no
 })
 
 test('a same-name provider whose published bytes differ is not qualified', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountAuthorityFixture(life, {
     root: life.tempDir('dsh-history-q-fake-root-'),
     provider: 'fake',
@@ -315,11 +281,17 @@ test('a same-name provider whose published bytes differ is not qualified', async
 })
 
 
-test('a real Loader provider restart moves the actual history service to incomplete and the next pass rebuilds', async (t) => {
-  const life = testLifecycle(t)
+test('a qualified official source is replayed again after a real Loader provider restart', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const persistenceRoot = life.tempDir('dsh-history-q-h-root-')
   const fixture = await mountAuthorityFixture(life, { root: persistenceRoot, provider: 'real' })
   try {
+    const captured = await capture(fixture)
+    assert.ok(captured, 'the installed official provider qualifies')
+    assert.equal(captured.root, persistenceRoot)
+    assert.equal(captured.codec, 'zstd')
+    assert.equal(captured.identity, (fixture.persistence as { identity: symbol }).identity)
+    assert.equal(captured.isCurrent(), true)
     const persistence = fixture.persistence as HistorySearchPersistenceLike
     // The official JSONL writer extends the narrowed H read surface with the
     // production create handle; this qualification test owns a real source.
@@ -378,37 +350,52 @@ test('a real Loader provider restart moves the actual history service to incompl
     })
     try {
       const waitReady = async (label: string): Promise<void> => {
-        const deadline = Date.now() + 15_000
-        while (Date.now() < deadline) {
+        await vi.waitFor(async () => {
           const answer = await service.search({ scope: 'all', query: 'real provider restart', limit: 10 }, controller.signal)
-          if (answer.kind === 'ready') return
-          if (answer.kind === 'unavailable') throw new Error(`${label}: ${JSON.stringify(answer)}`)
-          await new Promise(resolve => setTimeout(resolve, 20))
-        }
-        throw new Error(`${label}: readiness timeout`)
+          assert.equal(answer.kind, 'ready', label + ': ' + JSON.stringify(answer))
+        }, { timeout: 15_000, interval: 20 })
       }
       await waitReady('real Q+H first pass')
       const first = await service.search({ scope: 'all', query: 'real provider restart', limit: 10 }, controller.signal)
       assert.equal(first.kind, 'ready')
       assert.ok(first.kind === 'ready' && first.items.length === 1)
+      assert.equal(first.items[0]?.messageId, 'q-h-restart-message')
+      // A real completed cold replay must mint a proof before the replacement
+      // can demonstrate that an otherwise usable proof is refused.
+      const projection = (service as unknown as { index: import('../../src/app/host/features/history-search-index.ts').HistorySearchIndex }).index
+      const proof = projection.sourceProofOf('q-h-restart-session')
+      assert.ok(proof, 'the first real cold replay committed a durable proof')
+      assert.equal(proof.scopeKey, captured.scopeKey)
 
       // The REAL official provider activation restarts in place. The derived
       // epoch must not answer from the old raw service/Symbol, and the next
       // owned full pass must replay the actual new handle.
       const activation = Object.getPrototypeOf(fixture.entry.fiber) as { restart(): Promise<void> }
       await activation.restart()
+      assert.equal(captured.isCurrent(), false)
+      const currentPersistence = fixture.ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike
+      const recaptured = await captureHistoryRevisionAuthority(fixture.ctx, currentPersistence, controller.signal)
+      assert.ok(recaptured, 'the replacement official provider qualifies independently')
+      assert.notEqual(recaptured.service, captured.service)
+      assert.notEqual(recaptured.identity, captured.identity)
+      assert.equal(recaptured.scopeKey, captured.scopeKey, 'the unchanged installation still has the same durable scope')
+      assert.equal(recaptured.isCurrent(), true)
+      const raw = (currentPersistence as unknown as { [symbols.original]?: HistorySearchPersistenceLike })[symbols.original] ?? currentPersistence
+      const open = vi.spyOn(raw, 'open')
       const stale = await service.search({ scope: 'all', query: 'real provider restart', limit: 10 }, controller.signal)
-      assert.notEqual(stale.kind, 'ready', 'the old epoch must not remain ready after the real provider restart')
+      assert.deepEqual(stale, { kind: 'incomplete', reason: 'reconciling' }, 'the old epoch cannot remain ready after the real provider restart')
+      assert.equal(open.mock.calls.length, 0, 'the Owner read must not itself replay a cold source')
       await (service as unknown as { verifySources(): Promise<void> }).verifySources()
       await waitReady('real Q+H recovered pass')
       const recovered = await service.search({ scope: 'all', query: 'real provider restart', limit: 10 }, controller.signal)
       assert.equal(recovered.kind, 'ready')
       assert.ok(recovered.kind === 'ready' && recovered.items.length === 1)
       assert.equal(recovered.items[0]?.preview, 'real provider restart accepted input')
-      const internals = service as unknown as { priorProofReuseAllowed: boolean }
-      assert.equal(internals.priorProofReuseAllowed, false,
-        'the real replacement must retire old proof reuse for this Host lifetime')
+      assert.ok(open.mock.calls.some(([id, mode]) => id === 'q-h-restart-session' && mode === 'read'),
+        'the real replacement requires an official source replay despite the matching durable proof')
+      open.mockRestore()
     } finally {
+      vi.restoreAllMocks()
       await service.dispose()
     }
   } finally {

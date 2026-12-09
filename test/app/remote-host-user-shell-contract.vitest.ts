@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   MAX_HOST_USER_SHELL_MESSAGE_BYTES,
   MAX_HOST_USER_SHELL_SPILL_PATH_BYTES,
+  PI_TUI_HOST_USER_SHELL_COMPLETE,
   PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE,
   PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT,
   PI_TUI_HOST_USER_SHELL_RUN,
@@ -13,7 +14,7 @@ import {
   PI_TUI_CLIENT_CONTRIBUTION,
   PI_TUI_HOST_CONTRIBUTION,
 } from '../../src/runtime/remote/pi-tui-remote-contribution.ts'
-import { MAX_HOST_USER_SHELL_STREAM_BYTES, HostUserShellOutcomeUnknownError } from '../../src/runtime/host-user-shell-port.ts'
+import { MAX_HOST_USER_SHELL_STREAM_BYTES } from '../../src/runtime/host-user-shell-port.ts'
 
 const settled = {
   kind: 'settled',
@@ -27,18 +28,24 @@ const settled = {
   },
 } as const
 
-test('the one-shot run descriptor is unary with cancellation and a strict result codec', () => {
-  assert.equal(PI_TUI_HOST_USER_SHELL_RUN.mode, undefined)
-  assert.equal(PI_TUI_HOST_USER_SHELL_RUN.uplink, undefined)
-  assert.deepEqual(PI_TUI_HOST_USER_SHELL_RUN.cancellation, { parameter: 'signal' })
-  assert.deepEqual(PI_TUI_HOST_USER_SHELL_RUN.parameters.map(parameter => parameter.name), [
-    'sessionId', 'expectedCwd', 'command', 'policy',
-  ])
-})
-
-test('a settled one-shot outcome carries both bounded streams, truncation and real exit facts', () => {
-  const parsed = parseHostUserShellRunOutcome(settled)
-  assert.deepEqual(parsed, settled)
+test('the registered shell methods are strict cancellable unary invocations', () => {
+  const namespace = 'piTuiHostUserShell'
+  for (const [descriptor, method, names] of [
+    [PI_TUI_HOST_USER_SHELL_RUN, 'run', ['sessionId', 'expectedCwd', 'command', 'policy']],
+    [PI_TUI_HOST_USER_SHELL_COMPLETE, 'complete', ['sessionId', 'request']],
+    [PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE, 'completeWorkspace', ['workspaceId', 'request']],
+  ] as const) {
+    assert.equal(descriptor.id, `@xmoon76/dsh-pi-tui#${namespace}/${method}`)
+    assert.equal(descriptor.namespace, namespace)
+    assert.equal(descriptor.method, method)
+    assert.equal(descriptor.mode, undefined)
+    assert.equal(descriptor.uplink, undefined)
+    assert.deepEqual(descriptor.cancellation, { parameter: 'signal' })
+    assert.deepEqual(descriptor.parameters.map(parameter => parameter.name), names)
+    assert.ok(descriptor.parameters.every(parameter => parameter.codec.mode === 'strict'))
+    assert.equal(descriptor.result.mode, 'strict')
+  }
+  assert.equal(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.id, PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT)
 })
 
 test('the registered run result codec preserves NUL, Unicode and control delimiters in both output streams', () => {
@@ -59,6 +66,7 @@ test('the registered run result codec preserves NUL, Unicode and control delimit
   assert.deepEqual(Buffer.from(parsed.result.stdout.text, 'utf8'), Buffer.from(stdout, 'utf8'))
   assert.deepEqual(Buffer.from(parsed.result.stderr.text, 'utf8'), Buffer.from(stderr, 'utf8'))
   assert.deepEqual(codec.decode?.(outcome), outcome)
+  assert.deepEqual(codec.create().parse(settled), settled)
 })
 
 test('a refused outcome is the only way to prove nothing executed', () => {
@@ -92,7 +100,7 @@ test('stream text is bounded by the shared semantic tail bound and output shapes
   const withResult = (result: object): object => ({ kind: 'settled', result })
   assert.throws(() => parseHostUserShellRunOutcome(withResult({
     ...settled.result,
-    stdout: { text: 'x'.repeat(MAX_HOST_USER_SHELL_STREAM_BYTES + 1), truncated: false },
+    stdout: { text: '中'.repeat(Math.floor(MAX_HOST_USER_SHELL_STREAM_BYTES / 3) + 1), truncated: false },
   })), /exceeds 65536 bytes/)
   assert.throws(() => parseHostUserShellRunOutcome(withResult({
     ...settled.result,
@@ -120,7 +128,7 @@ test('the Host-local spill path is bounded and cannot smuggle NUL', () => {
     kind: 'settled',
     result: {
       ...settled.result,
-      stdout: { text: 'x', truncated: true, spillPath: 'p'.repeat(MAX_HOST_USER_SHELL_SPILL_PATH_BYTES + 1) },
+      stdout: { text: 'x', truncated: true, spillPath: '中'.repeat(Math.floor(MAX_HOST_USER_SHELL_SPILL_PATH_BYTES / 3) + 1) },
     },
   }), /spillPath: exceeds 4096 bytes/)
   assert.throws(() => parseHostUserShellRunOutcome({
@@ -134,7 +142,10 @@ test('the Host-local spill path is bounded and cannot smuggle NUL', () => {
 
 test('refusal and failure messages are bounded', () => {
   assert.throws(() => parseHostUserShellRunOutcome({
-    kind: 'refused', reason: 'scope-unavailable', message: 'x'.repeat(MAX_HOST_USER_SHELL_MESSAGE_BYTES + 1),
+    kind: 'refused', reason: 'scope-unavailable', message: '中'.repeat(Math.floor(MAX_HOST_USER_SHELL_MESSAGE_BYTES / 3) + 1),
+  }), /exceeds 2048 bytes/)
+  assert.throws(() => parseHostUserShellRunOutcome({
+    kind: 'failed', phase: 'infrastructure', message: 'x'.repeat(MAX_HOST_USER_SHELL_MESSAGE_BYTES + 1),
   }), /exceeds 2048 bytes/)
 })
 
@@ -143,21 +154,9 @@ test('completion result parsing enforces item and byte bounds', () => {
     kind: 'ok', candidates: ['git'],
   })
   assert.throws(() => parseHostShellCompletionOutcome({ kind: 'ok', candidates: Array.from({ length: 51 }, () => 'git') }), /50/)
-  assert.throws(() => parseHostShellCompletionOutcome({ kind: 'ok', candidates: ['x'.repeat(4097)] }), /4 KiB/)
+  assert.throws(() => parseHostShellCompletionOutcome({ kind: 'ok', candidates: ['中'.repeat(1366)] }), /4 KiB/)
   assert.throws(() => parseHostShellCompletionOutcome({ kind: 'ok', candidates: ['git'], extra: true }), /unexpected/)
-})
-
-test('the sessionless completeWorkspace descriptor is one strict unary invocation', () => {
-  assert.equal(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.id, PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT)
-  assert.equal(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.id, '@xmoon76/dsh-pi-tui#piTuiHostUserShell/completeWorkspace')
-  assert.equal(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.namespace, 'piTuiHostUserShell')
-  assert.equal(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.method, 'completeWorkspace')
-  assert.deepEqual(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.cancellation, { parameter: 'signal' })
-  assert.deepEqual(
-    PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.parameters.map(parameter => parameter.name),
-    ['workspaceId', 'request'],
-    'only the Host-issued workspace id and the shared completion request cross the wire',
-  )
+  assert.throws(() => parseHostShellCompletionOutcome({ kind: 'ok', candidates: Array.from({ length: 17 }, () => 'x'.repeat(4096)) }), /64 KiB/)
 })
 
 test('the workspace id codec refuses an empty id before it reaches the Host business layer', () => {
@@ -190,10 +189,4 @@ test('both contributions register every private endpoint exactly once and in par
     assert.ok(id.startsWith('@xmoon76/dsh-pi-tui#'), `${id} is owned by this package`)
   }
   assert.equal(hostIds.filter(id => id === PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT).length, 1)
-})
-
-test('a lost started outcome has a distinct unknown-outcome error', () => {
-  const error = new HostUserShellOutcomeUnknownError('one-shot result was lost')
-  assert.equal(error.name, 'HostUserShellOutcomeUnknownError')
-  assert.match(error.message, /lost/)
 })

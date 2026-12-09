@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import type { ConfinedArgv } from '@deepseek-ai/dsh-sandbox'
@@ -219,7 +219,7 @@ test('a Windows Host without the official shell capability refuses truthfully af
 })
 
 test('a Windows Host runs the live official pwsh argv through the same one-shot core', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const installed = writeInstalledPwshFixture(life)
   let liveExecutable = installed.firstExecutable
   const subprocess = fakeSubprocess(() => fakeHandle())
@@ -255,7 +255,7 @@ test('a Windows Host runs the live official pwsh argv through the same one-shot 
 })
 
 test('a Windows Host sandbox accepts the official partial result and spawns the exact confined argv', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const installed = writeInstalledPwshFixture(life)
   const confined = fullConfined(['C:\\runner.exe', '--', installed.firstExecutable], { enforcement: 'partial' })
   const subprocess = fakeSubprocess(() => fakeHandle())
@@ -426,6 +426,7 @@ test('sandbox confines the RAW argv exactly once and spawns the EXACT returned a
   const session = { id: 'session-a' }
   const agent = { id: 'session-a', session }
   const confined: ConfinedArgv = fullConfined(['bash', '-c', 'touch /outside/file'], { denialSignatures: ['policy-denied: '] })
+  const resolvedSessions: unknown[] = []
   const resolvedPolicy = { mode: 'workspace-write' as const, workspaceRoot: process.cwd() }
   const confineCalls: { readonly argv: readonly string[]; readonly policy: unknown; readonly signal: AbortSignal }[] = []
   const sandbox: SandboxServiceLike = {
@@ -443,7 +444,7 @@ test('sandbox confines the RAW argv exactly once and spawns the EXACT returned a
     sessionFor: () => session,
     shellPolicy: () => 'sandbox',
     subprocess: () => subprocess.subprocess,
-    sandboxPolicy: () => ({ resolve: async () => resolvedPolicy }),
+    sandboxPolicy: () => ({ resolve: async input => { resolvedSessions.push(input.session); return resolvedPolicy } }),
     sandbox: () => sandbox,
   })
   const { service, ctx } = await mount(deps, ownerInvocation())
@@ -453,6 +454,8 @@ test('sandbox confines the RAW argv exactly once and spawns the EXACT returned a
     if (outcome.kind !== 'settled') throw new Error('expected a settled sandbox run')
     assert.equal(outcome.result.sandboxDenied, true)
     assert.deepEqual(outcome.result.exit, { kind: 'exit', code: 13 })
+    assert.equal(resolvedSessions.length, 1)
+    assert.strictEqual(resolvedSessions[0], session)
     assert.equal(confineCalls.length, 1, 'the official sandbox confine ran exactly once')
     assert.deepEqual(confineCalls[0]!.argv, ['bash', '-c', 'touch /outside/file'])
     assert.deepEqual(confineCalls[0]!.policy, resolvedPolicy)
@@ -491,6 +494,7 @@ test('sandbox partial enforcement fails closed BEFORE spawn (zero spawn) and nev
 })
 
 test('sandbox danger-full-access, missing providers, and confine failure refuse before spawn', async () => {
+  let forbiddenConfine = 0
   const cases: readonly {
     readonly label: string
     readonly sandboxPolicy?: SandboxPolicyServiceLike
@@ -499,7 +503,7 @@ test('sandbox danger-full-access, missing providers, and confine failure refuse 
     {
       label: 'danger-full-access',
       sandboxPolicy: { resolve: async () => ({ mode: 'danger-full-access', workspaceRoot: process.cwd() }) },
-      sandbox: { confine: async () => { throw new Error('must not confine danger-full-access') } },
+      sandbox: { confine: async () => { forbiddenConfine += 1; throw new Error('must not confine danger-full-access') } },
     },
     { label: 'missing policy provider' },
     {
@@ -531,6 +535,7 @@ test('sandbox danger-full-access, missing providers, and confine failure refuse 
       await ctx.fiber.dispose()
     }
   }
+  assert.equal(forbiddenConfine, 0)
 })
 
 test('runner-failure rules and denial signatures classify the collected STDERR only', async () => {
@@ -813,7 +818,7 @@ test('spawn and provider failures keep pre-start/refused and post-start/failed p
 })
 
 test('bounded collected output is clamped to the semantic tail and never becomes unbounded', async () => {
-  const text = `${'a'.repeat(MAX_HOST_USER_SHELL_STREAM_BYTES)}TAIL`
+  const text = `${'中'.repeat(MAX_HOST_USER_SHELL_STREAM_BYTES)}TAIL`
   const subprocess = fakeSubprocess(() => fakeHandle({
     stdout: text,
     stderr: 'small',
@@ -829,6 +834,7 @@ test('bounded collected output is clamped to the semantic tail and never becomes
     assert.equal(outcome.result.stdout.truncated, true)
     assert.equal(outcome.result.stdout.text.endsWith('TAIL'), true)
     assert.ok(Buffer.byteLength(outcome.result.stdout.text, 'utf8') <= MAX_HOST_USER_SHELL_STREAM_BYTES)
+    assert.equal(outcome.result.stdout.text, '中'.repeat(Math.floor((MAX_HOST_USER_SHELL_STREAM_BYTES - 4) / 3)) + 'TAIL')
     assert.equal(outcome.result.stdout.spillPath, '/host/spill/out')
     assert.equal(outcome.result.stderr.truncated, true)
   } finally {
@@ -922,26 +928,47 @@ test('a managed-range observation that cannot be confirmed is an explicit unknow
   }
 })
 
-test('cancellation aborts the spawn signal and dispose joins the active run', async () => {
-  const controller = new AbortController()
-  const subprocess = fakeSubprocess(spec => fakeHandle({ killOnAbort: true, signal: spec.signal }))
+test('disposing an active run aborts the official spawn and waits for the managed range', async () => {
+  let notifySpawn!: () => void
+  const spawned = new Promise<void>(resolve => { notifySpawn = resolve })
+  let notifyJoin!: () => void
+  const joining = new Promise<void>(resolve => { notifyJoin = resolve })
+  let releaseJoin!: () => void
+  const joined = new Promise<boolean>(resolve => { releaseJoin = () => resolve(true) })
+  const subprocess = fakeSubprocess(spec => {
+    notifySpawn()
+    return fakeHandle({
+      killOnAbort: true, signal: spec.signal,
+      waitForExit: async () => { notifyJoin(); return joined },
+    })
+  })
   const { deps } = hostDeps({ subprocess: () => subprocess.subprocess })
-  const { service, ctx } = await mount(deps, ownerInvocation(controller.signal))
+  const { service, ctx } = await mount(deps, ownerInvocation())
+  const pending = run(service)
   try {
-    const pending = run(service, { signal: controller.signal })
-    while (subprocess.spawns.length === 0) await new Promise(resolve => setImmediate(resolve))
-    const spawnedSignal = subprocess.spawns[0]!.signal
-    assert.ok(spawnedSignal !== undefined)
-    assert.equal(spawnedSignal!.aborted, false)
-    controller.abort()
-    assert.equal(spawnedSignal!.aborted, true, 'the caller abort reaches the official spawn signal')
-    const outcome = await pending
+    await spawned
+    const signal = subprocess.spawns[0]!.signal
+    assert.ok(signal && !signal.aborted)
+    let disposed = false
+    let completed = false
+    const disposal = service.dispose().then(() => { disposed = true })
+    const completion = pending.then(outcome => { completed = true; return outcome })
+    assert.equal(signal.aborted, true)
+    await joining
+    assert.equal(disposed, false, 'the service still owns the active managed range')
+    assert.equal(completed, false)
+    releaseJoin()
+    const outcome = await completion
+    await disposal
+    assert.equal(disposed, true)
     assert.equal(outcome.kind, 'settled')
-    if (outcome.kind !== 'settled') throw new Error('expected the killed run to settle')
+    assert.ok(outcome.kind === 'settled')
     assert.equal(outcome.result.aborted, true)
     assert.deepEqual(outcome.result.exit, { kind: 'signal', signal: 'SIGTERM' })
-    await service.dispose()
   } finally {
+    releaseJoin()
+    await service.dispose()
+    await pending
     await ctx.fiber.dispose()
   }
 })
@@ -976,18 +1003,20 @@ test('completion still uses the Host subprocess helper authority', async () => {
   }
 })
 
-test('Remote completion answers from the exact live Host Session workspace', async () => {
+test('Remote completion answers from the exact live Host Session workspace', async (t) => {
   const signal = new AbortController().signal
-  let calls = 0
+  const cwd = testLifecycle({ after: t.onTestFinished }).tempDir('host-shell-session-path-')
+  const calls: unknown[] = []
   const { deps } = hostDeps({
-    pathCompletion: { complete: async (_cwd, prefix) => { calls += 1; return { kind: 'ok', candidates: [`host:${prefix}`] } } },
+    workingDirectory: () => ({ get: () => cwd }),
+    pathCompletion: { complete: async (path, prefix) => { calls.push([path, prefix]); return { kind: 'ok', candidates: [`host:${prefix}`] } } },
   })
   const { service, ctx } = await mount(deps, ownerInvocation(signal))
   try {
     assert.deepEqual(await service.complete('session-a', { kind: 'paths', prefix: 'src/de' }, signal), {
       kind: 'ok', candidates: ['host:src/de'],
     })
-    assert.equal(calls, 1)
+    assert.deepEqual(calls, [[cwd, 'src/de']])
   } finally {
     await ctx.fiber.dispose()
   }
@@ -1011,10 +1040,11 @@ function fakeWorkspaceRegistry(pathOf: (id: string) => string | undefined) {
 }
 
 test('Workspace completion answers from the official registry path, not a Session or the Client', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const signal = new AbortController().signal
   const { Readable } = await import('node:stream')
   const spawns: SubprocessSpawnSpec[] = []
+  const pathCalls: unknown[] = []
   // A registered path DISTINCT from process.cwd() (and from the Session working
   // directory): a bug that used either would resolve the wrong directory.
   const workspacePath = life.tempDir('g14-registry-')
@@ -1024,6 +1054,7 @@ test('Workspace completion answers from the official registry path, not a Sessio
     sessionFor: () => { throw new Error('sessionless completion must not resolve a Host Session') },
     workingDirectory: () => { throw new Error('sessionless completion must not read a Session working directory') },
     workspaces: () => registry,
+    pathCompletion: { complete: async (cwd, prefix) => { pathCalls.push([cwd, prefix]); return { kind: 'ok', candidates: ['src/'] } } },
     subprocess: () => ({ spawn: spec => {
       spawns.push(spec)
       return {
@@ -1048,27 +1079,12 @@ test('Workspace completion answers from the official registry path, not a Sessio
     assert.deepEqual(spawns[0]!.argv.slice(0, 3), ['bash', '-c', 'compgen -A command -- "$1"'])
     assert.equal(spawns[0]!.cwd, workspacePath, 'the helper queries the REGISTERED Workspace path')
     assert.notEqual(spawns[0]!.cwd, process.cwd(), 'the path is not the process cwd (a cwd fallback would be visible)')
-  } finally {
-    await ctx.fiber.dispose()
-  }
-})
-
-test('Workspace path completion uses the same Host path bridge under the Workspace path', async (t) => {
-  const life = testLifecycle(t)
-  const signal = new AbortController().signal
-  const seen: string[] = []
-  const workspacePath = life.tempDir('g14-registry-')
-  const { registry } = fakeWorkspaceRegistry(() => workspacePath)
-  const { deps } = hostDeps({
-    workspaces: () => registry,
-    pathCompletion: { complete: async (cwd, prefix) => { seen.push(`${cwd}|${prefix}`); return { kind: 'ok', candidates: ['src/'] } } },
-  })
-  const { service, ctx } = await mount(deps, ownerInvocation(signal))
-  try {
     assert.deepEqual(await service.completeWorkspace('workspace-a', { kind: 'paths', prefix: 'sr' }, signal), {
       kind: 'ok', candidates: ['src/'],
     })
-    assert.deepEqual(seen, [`${workspacePath}|sr`])
+    assert.deepEqual(pathCalls, [[workspacePath, 'sr']])
+    assert.equal(spawns.length, 1)
+    assert.deepEqual(lookups, ['workspace-a', 'workspace-a', 'workspace-a', 'workspace-a'])
   } finally {
     await ctx.fiber.dispose()
   }
@@ -1131,15 +1147,16 @@ test('a non-owner invocation never consults the Workspace registry', async () =>
   }
 })
 
-test('a Workspace replaced during the completion retires the old answer', async () => {
+test('a Workspace replaced during the completion retires the old answer', async (t) => {
   const signal = new AbortController().signal
+  const nextPath = testLifecycle({ after: t.onTestFinished }).tempDir('host-shell-replacement-')
   let path: string | undefined = process.cwd()
   const { registry } = fakeWorkspaceRegistry(() => path)
   const { deps } = hostDeps({
     workspaces: () => registry,
     pathCompletion: {
       complete: async () => {
-        path = '/definitely/not/a/host/directory/m6-g14-replaced'
+        path = nextPath
         return { kind: 'ok', candidates: ['old-answer'] }
       },
     },
@@ -1158,10 +1175,13 @@ test('a Workspace replaced during the completion retires the old answer', async 
 test('aborting a Workspace completion rejects and drops the settled helper answer', async () => {
   const { Readable } = await import('node:stream')
   const controller = new AbortController()
+  const preAborted = new AbortController()
+  preAborted.abort()
+  let spawns = 0
   const registry = fakeWorkspaceRegistry(() => process.cwd())
   const { deps } = hostDeps({
     workspaces: () => registry.registry,
-    subprocess: () => ({ spawn: () => ({
+    subprocess: () => ({ spawn: () => { spawns += 1; return {
       stdin: undefined,
       control: undefined,
       collected: {},
@@ -1169,16 +1189,21 @@ test('aborting a Workspace completion rejects and drops the settled helper answe
       stderr: Readable.from([]),
       done: Promise.resolve({ exitCode: 0, signal: null }),
       terminate: () => {},
-      waitForExit: async () => true,
-    }) }),
+      waitForExit: async () => { controller.abort(); return true },
+    } } }),
   })
   const { service, ctx } = await mount(deps, ownerInvocation(controller.signal))
   try {
-    controller.abort()
+    await assert.rejects(
+      () => service.completeWorkspace('workspace-a', { kind: 'commands', prefix: 'gi' }, preAborted.signal),
+      (error: unknown) => error instanceof Error && error.name === 'AbortError',
+    )
+    assert.equal(spawns, 0)
     await assert.rejects(
       () => service.completeWorkspace('workspace-a', { kind: 'commands', prefix: 'gi' }, controller.signal),
       (error: unknown) => error instanceof Error && error.name === 'AbortError',
     )
+    assert.equal(spawns, 1, 'the late abort actually follows a helper run')
   } finally {
     await ctx.fiber.dispose()
   }

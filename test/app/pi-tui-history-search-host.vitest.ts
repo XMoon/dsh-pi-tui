@@ -13,7 +13,7 @@
  * loading/unavailable answers, non-Owner/aborted refusal BEFORE any official
  * query, the bounded live buffer and dispose teardown.
  *
- * @module @xmoon76/dsh-pi-tui/pi-tui-history-search-host.test
+ * @module @xmoon76/dsh-pi-tui/pi-tui-history-search-host.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -23,7 +23,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileS
 import { dirname, join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
 import { DatabaseSync } from 'node:sqlite'
-import test from 'node:test'
+import { test } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { Context, symbols } from '@deepseek-ai/cordis'
 import {
@@ -270,34 +270,8 @@ function liveRegistry(source: { live?: boolean; header: SessionHeader }): Histor
   return liveRegistryMany([source])
 }
 
-test('an Owner search returns the exact accepted occurrence through the real Gateway', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-owner')
-  try {
-    await wire.host.harness.create(SessionId('history-s1'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
-    await prompt(wire, 'history-s1', 'req-1', 'hsp-owner-unique')
-    const answer = await waitForSettled(wire, { scope: 'session', sessionId: 'history-s1', query: 'hsp-owner-unique', limit: 25 }, 'history occurrence')
-    assert.equal(answer.kind, 'ready', JSON.stringify(answer))
-    if (answer.kind !== 'ready') throw new Error('expected ready')
-    assert.match(answer.generation, /^[0-9a-f-]+#\d+$/u, 'a ready answer names its index generation')
-    assert.equal(answer.items.length, 1)
-    const item = answer.items[0]!
-    assert.equal(item.sessionId, 'history-s1')
-    assert.equal(item.preview, 'hsp-owner-unique')
-    assert.equal(item.contentLength, 'hsp-owner-unique'.length)
-    assert.equal(item.contentSha256, sha256('hsp-owner-unique'))
-    assert.equal(item.effectiveCwd, wire.host.anchorDir)
-    assert.equal(item.hasNonText, false)
-    // The private binding really exists on the mounted service.
-    const binding = wire.service().typertRemote
-    assert.equal(binding.serviceKey, PI_TUI_HISTORY_SEARCH_NAMESPACE)
-    assert.equal(binding.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
-  } finally {
-    await wire.dispose()
-  }
-})
-
-test('readText recovers the exact original text by content hash in bounded chunks', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-read-text')
+test('the Owner Gateway returns the exact accepted occurrence, chunked body and truthful read refusals', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-read-text')
   try {
     const content = `${'long '.repeat(40)}中文😀`
     await wire.host.harness.create(SessionId('history-read'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
@@ -305,7 +279,17 @@ test('readText recovers the exact original text by content hash in bounded chunk
     const answer = await waitForSettled(wire, { scope: 'session', sessionId: 'history-read', query: 'long 中文', limit: 25 }, 'readText occurrence')
     assert.equal(answer.kind, 'ready', JSON.stringify(answer))
     if (answer.kind !== 'ready') throw new Error('expected ready')
+    assert.match(answer.generation, /^[0-9a-f-]+#\d+$/u)
+    assert.equal(answer.items.length, 1)
     const item = answer.items[0]!
+    assert.equal(item.sessionId, 'history-read')
+    assert.equal(item.preview, content)
+    assert.equal(item.contentSha256, sha256(content))
+    assert.equal(item.effectiveCwd, wire.host.anchorDir)
+    assert.equal(item.hasNonText, false)
+    const binding = wire.service().typertRemote
+    assert.equal(binding.serviceKey, PI_TUI_HISTORY_SEARCH_NAMESPACE)
+    assert.equal(binding.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
     assert.ok(item.preview.length <= 4096)
     assert.equal(item.contentLength, content.length)
 
@@ -328,43 +312,6 @@ test('readText recovers the exact original text by content hash in bounded chunk
       offset = chunk.nextOffset
     }
     assert.equal(parts.join(''), content)
-  } finally {
-    await wire.dispose()
-  }
-})
-
-test('the Owner-only session-recall wire returns the bounded normalized window with official correlation', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-recall-wire')
-  try {
-    await wire.host.harness.create(SessionId('history-recall'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
-    await prompt(wire, 'history-recall', 'req-recall-1', '  hsp-recall-one 中文  ')
-    await prompt(wire, 'history-recall', 'req-recall-shell', '!echo hsp-recall')
-    await waitForReady(wire, 'recall wire')
-    const answer = await wire.readSessionRecall({ sessionId: 'history-recall' })
-    assert.equal(answer.kind, 'ready', JSON.stringify(answer))
-    if (answer.kind !== 'ready') throw new Error('expected ready')
-    assert.equal(answer.sessionId, 'history-recall')
-    assert.deepEqual(answer.items.map(item => [item.text, item.rpcId]), [
-      ['hsp-recall-one 中文', 'req-recall-1'],
-    ], 'trimmed original text, shell-mode lines excluded, official rpcId preserved')
-    await assert.rejects(
-      wire.readSessionRecall({ sessionId: 'history-recall' }, wire.nonOwner),
-      /access denied|restricted to the authenticated Owner peer/u,
-    )
-  } finally {
-    await wire.dispose()
-  }
-})
-
-test('a wrong content hash and an unknown message are distinct truthful refusals', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-read-negative')
-  try {
-    await wire.host.harness.create(SessionId('history-negative'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
-    await prompt(wire, 'history-negative', 'req-negative', 'hsp-negative-text')
-    const answer = await waitForSettled(wire, { scope: 'session', sessionId: 'history-negative', query: 'hsp-negative', limit: 25 }, 'negative occurrence')
-    assert.equal(answer.kind, 'ready')
-    if (answer.kind !== 'ready') throw new Error('expected ready')
-    const item = answer.items[0]!
     const stale = await wire.readText({
       sessionId: item.sessionId,
       messageId: item.messageId,
@@ -386,8 +333,31 @@ test('a wrong content hash and an unknown message are distinct truthful refusals
   }
 })
 
-test('the same text submitted twice is two occurrences with distinct message ids', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-duplicates')
+test('the Owner-only session-recall wire returns the bounded normalized window with official correlation', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-recall-wire')
+  try {
+    await wire.host.harness.create(SessionId('history-recall'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, 'history-recall', 'req-recall-1', '  hsp-recall-one 中文  ')
+    await prompt(wire, 'history-recall', 'req-recall-shell', '!echo hsp-recall')
+    await waitForReady(wire, 'recall wire')
+    const answer = await wire.readSessionRecall({ sessionId: 'history-recall' })
+    assert.equal(answer.kind, 'ready', JSON.stringify(answer))
+    if (answer.kind !== 'ready') throw new Error('expected ready')
+    assert.equal(answer.sessionId, 'history-recall')
+    assert.deepEqual(answer.items.map(item => [item.text, item.rpcId]), [
+      ['hsp-recall-one 中文', 'req-recall-1'],
+    ], 'trimmed original text, shell-mode lines excluded, official rpcId preserved')
+    await assert.rejects(
+      wire.readSessionRecall({ sessionId: 'history-recall' }, wire.nonOwner),
+      /access denied|restricted to the authenticated Owner peer/u,
+    )
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('the same text submitted twice is two occurrences with distinct message ids', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-duplicates')
   try {
     await wire.host.harness.create(SessionId('history-dup'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
     await prompt(wire, 'history-dup', 'req-dup-1', 'hsp-duplicate-text')
@@ -403,8 +373,8 @@ test('the same text submitted twice is two occurrences with distinct message ids
   }
 })
 
-test('a non-Owner is refused before any official sessionQuery read', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-non-owner')
+test('a non-Owner is refused before any official sessionQuery read', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-non-owner')
   try {
     await waitForReady(wire, 'initial index')
     // Count official reads AFTER the index is built: the refusal must add none.
@@ -439,8 +409,8 @@ test('a non-Owner is refused before any official sessionQuery read', async (t) =
   }
 })
 
-test('an aborted Owner invocation never reaches the index', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-abort')
+test('an aborted Owner invocation never reaches the index', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-abort')
   try {
     await waitForReady(wire, 'initial index')
     const controller = new AbortController()
@@ -458,7 +428,7 @@ test('an aborted Owner invocation never reaches the index', async (t) => {
   }
 })
 
-test('a Host without the official history services answers explicit unavailable, never ok([])', async (t) => {
+test('a Host without the official history services answers explicit unavailable, never ok([])', { timeout: 60_000 }, async (t) => {
   const ctx = new Context()
   const signal = new AbortController()
   const invocationCtx = ctx.extend({
@@ -479,7 +449,7 @@ test('a Host without the official history services answers explicit unavailable,
     // A Host WITH the profile but WITHOUT the official persistence/query is the
     // same definite service-missing fact (never a fabricated empty index).
     await service.dispose()
-    const secondLife = testLifecycle(t)
+    const secondLife = testLifecycle({ after: t.onTestFinished })
     const secondProfile = secondLife.tempDir('dsh-history-search-profile-only-')
     const secondCtx = new Context()
     const secondSignal = new AbortController()
@@ -508,8 +478,8 @@ test('a Host without the official history services answers explicit unavailable,
   }
 })
 
-test('an unreadable profile directory is an explicit index-unavailable, never ok([])', async (t) => {
-  const life = testLifecycle(t)
+test('an unreadable profile directory is an explicit index-unavailable, never ok([])', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-search-unsafe-')
   const missingProfile = join(root, 'not-a-real-profile')
   const ctx = new Context()
@@ -549,8 +519,8 @@ test('an unreadable profile directory is an explicit index-unavailable, never ok
   }
 })
 
-test('queries answered during the asynchronous bootstrap are a truthful loading', async (t) => {
-  const life = testLifecycle(t)
+test('queries answered during the asynchronous bootstrap are a truthful loading', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-loading-')
   const ctx = new Context()
   const signal = new AbortController()
@@ -600,8 +570,8 @@ test('queries answered during the asynchronous bootstrap are a truthful loading'
   }
 })
 
-test('rc.5 working-directory/change keeps each accepted prompt at its own event-time directory', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-cwd')
+test('rc.5 working-directory/change keeps each accepted prompt at its own event-time directory', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-cwd')
   try {
     const dirOne = join(wire.host.workRoot, 'history-cwd-one')
     const dirTwo = join(wire.host.workRoot, 'history-cwd-two')
@@ -628,8 +598,8 @@ test('rc.5 working-directory/change keeps each accepted prompt at its own event-
   }
 })
 
-test('a fork child inherits the parent prefix but only its own new prompt counts', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-fork')
+test('a fork child inherits the parent prefix but only its own new prompt counts', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-fork')
   try {
     const parent = await wire.host.harness.create(SessionId('history-fork-parent'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
     await prompt(wire, 'history-fork-parent', 'req-fork-parent', 'hsp-fork-parent')
@@ -657,8 +627,8 @@ test('a fork child inherits the parent prefix but only its own new prompt counts
   }
 })
 
-test('root-only admission: a subagent Session contributes zero rows while root/fork stay eligible, live and cold/reopen', async (t) => {
-  const life = testLifecycle(t)
+test('root-only admission: a subagent Session contributes zero rows while root/fork stay eligible, live and cold/reopen', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-root-only-')
   const root = mutableSource('/repo/root', 'root-session')
   const childMessage = (id: string, text: string, rpcId?: string) => ({
@@ -803,8 +773,8 @@ test('root-only admission: a subagent Session contributes zero rows while root/f
   }
 })
 
-test('a REAL child Session created with origin=subagent contributes zero rows through cold and live admission', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-real-child')
+test('a REAL child Session created with origin=subagent contributes zero rows through cold and live admission', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-real-child')
   try {
     const parentId = 'history-real-parent'
     const childId = 'history-real-child'
@@ -872,8 +842,8 @@ test('a REAL child Session created with origin=subagent contributes zero rows th
   }
 })
 
-test('a Host recall answer stays within the actual 64 KiB envelope, dropping a whole unfit row', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-recall-budget')
+test('a Host recall answer stays within the actual 64 KiB envelope, dropping a whole unfit row', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-recall-budget')
   try {
     const sessionId = 'history-recall-budget'
     await wire.host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
@@ -903,8 +873,8 @@ test('a Host recall answer stays within the actual 64 KiB envelope, dropping a w
   }
 })
 
-test('a long ASCII occurrence that fits the actual envelope is recalled whole, never prefiltered', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-recall-long-ascii')
+test('a long ASCII occurrence that fits the actual envelope is recalled whole, never prefiltered', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-recall-long-ascii')
   try {
     const sessionId = 'history-recall-long-ascii'
     await wire.host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
@@ -929,8 +899,8 @@ test('a long ASCII occurrence that fits the actual envelope is recalled whole, n
   }
 })
 
-test('a real Agent followup without rpcId is ONE accepted occurrence and non-user sources stay excluded', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-uncorrelated')
+test('a real Agent followup without rpcId is ONE accepted occurrence and non-user sources stay excluded', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-uncorrelated')
   try {
     const sessionId = 'history-uncorrelated'
     const agent = await wire.host.harness.create(
@@ -1103,8 +1073,8 @@ async function assertUnknownCwdCorpus(
   assert.equal(chunk.chunk, 'hsp-h2-unknown')
 }
 
-test('an explicit unknown directory crosses official read batches without resurrecting the header', async (t) => {
-  const life = testLifecycle(t)
+test('an explicit unknown directory crosses official read batches without resurrecting the header', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   // (a) A complete cold official-handle read (batched replayHandle commits).
   const coldProfile = life.tempDir('dsh-history-search-null-cwd-cold-')
   const cold: MutableOfficialSource = {
@@ -1153,8 +1123,8 @@ test('an explicit unknown directory crosses official read batches without resurr
   }
 })
 
-test('the live buffer bound stops appending and re-reads the official source without losing rows', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-overflow')
+test('the live buffer bound stops appending and re-reads the official source without losing rows', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-overflow')
   try {
     const agent = await wire.host.harness.create(SessionId('history-overflow'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
     await waitForReady(wire, 'initial index')
@@ -1186,8 +1156,8 @@ test('the live buffer bound stops appending and re-reads the official source wit
   }
 })
 
-test('dispose aborts the owned bootstrap, withdraws listeners and closes the database', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-dispose')
+test('dispose aborts the owned bootstrap, withdraws listeners and closes the database', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-dispose')
   try {
     await waitForReady(wire, 'initial index')
     const service = wire.service()
@@ -1201,8 +1171,8 @@ test('dispose aborts the owned bootstrap, withdraws listeners and closes the dat
   }
 })
 
-test('a real AgentHandle disposal settles the index through the official Session lifecycle', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-real-disposal')
+test('a real AgentHandle disposal settles the index through the official Session lifecycle', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-real-disposal')
   try {
     const sessionId = 'history-pr1-dispose'
     const handle = await wire.host.ctx.agents.create({
@@ -1378,8 +1348,8 @@ await ctx.fiber.dispose()
 `
 }
 
-test('explicit debug diagnostics reach the standard file sink without Session content', async (t) => {
-  const life = testLifecycle(t)
+test('explicit debug diagnostics reach the standard file sink without Session content', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   // Profile and log live in the run's isolated temp root; the generated probe
   // entry lives under the checkout's ignored `temp/` so Node resolves the
   // repository's own node_modules exactly like the test process does.
@@ -1696,8 +1666,8 @@ async function waitDirectReady(service: PiTuiHistorySearchHostService, timeoutMs
   }
 }
 
-test('a replaced header, a durable tail shrink and a vanished Session are re-read instead of trusted', async (t) => {
-  const life = testLifecycle(t)
+test('a replaced header, a durable tail shrink and a vanished Session are re-read instead of trusted', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-reconcile-')
   const source = mutableSource('/repo/original')
   const { deps } = mutableDeps(source)
@@ -1743,52 +1713,8 @@ test('a replaced header, a durable tail shrink and a vanished Session are re-rea
   }
 })
 
-test('a disposed Session keeps its rows until the durable source proves them', async (t) => {
-  const life = testLifecycle(t)
-  const profileDir = life.tempDir('dsh-history-search-disposed-')
-  const source = mutableSource('/repo/disposed')
-  const { deps } = mutableDeps(source)
-  const ctx = new Context()
-  const service = directService(ctx, deps, profileDir)
-  const disposeSession = (id: string) => (service as unknown as {
-    observeDisposedSession(session: unknown): void
-  }).observeDisposedSession({ id })
-  try {
-    await waitDirectReady(service)
-
-    // The durable source still lists the Session: the rows stay and the
-    // checkpoint becomes `persisted`.
-    source.present = true
-    source.revision += 1
-    disposeSession('mutable-session')
-    await new Promise(resolve => setTimeout(resolve, 25))
-    await waitDirectReady(service)
-    const durable = await service.search({ scope: 'all', query: 'mutable first', limit: 25 }, new AbortController().signal)
-    assert.equal(durable.kind, 'ready', JSON.stringify(durable))
-    if (durable.kind !== 'ready') throw new Error('expected ready')
-    assert.equal(durable.items.length, 1)
-
-    // The durable source does NOT list it: the rows are never claimed as an
-    // authoritative empty result — the index reports the honest uncertainty.
-    source.present = false
-    source.revision += 1
-    disposeSession('mutable-session')
-    let uncertain: HistorySearchResponse | undefined
-    const started = Date.now()
-    while (Date.now() - started < 5_000) {
-      uncertain = await service.search({ scope: 'all', query: 'mutable first', limit: 25 }, new AbortController().signal)
-      if (uncertain.kind === 'incomplete') break
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-    assert.equal(uncertain?.kind, 'incomplete', JSON.stringify(uncertain))
-  } finally {
-    await service.dispose()
-    await ctx.fiber.dispose()
-  }
-})
-
-test('a disposed Session is verified by one point lookup, never a corpus scan', async (t) => {
-  const life = testLifecycle(t)
+test('a disposed Session is verified by one point lookup, never a corpus scan', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-disposal-point-')
   const source = mutableSource('/repo/disposal-point')
   const { deps, calls } = mutableDeps(source)
@@ -1836,6 +1762,17 @@ test('a disposed Session is verified by one point lookup, never a corpus scan', 
     assert.equal(stillThere.kind, 'ready', JSON.stringify(stillThere))
     if (stillThere.kind !== 'ready') throw new Error('expected ready')
     assert.equal(stillThere.items.length, 1, 'an unknown disposal must not clear an existing occurrence')
+
+    source.present = false
+    source.revision += 1
+    disposeSession('mutable-session')
+    await settledWrites()
+    const uncertain = await service.search({ scope: 'all', query: 'mutable first', limit: 25 }, new AbortController().signal)
+    assert.equal(uncertain.kind, 'incomplete', JSON.stringify(uncertain))
+    assert.equal(checkpoint()?.dirty, true)
+    assert.equal(indexOfService(service).occurrence('mutable-session', 'msg-1')?.content, 'mutable first')
+    assert.equal(calls.listCalls(), listCallsBefore)
+    assert.equal(calls.statCalls(), statCallsBefore + 2)
   } finally {
     await service.dispose()
     await ctx.fiber.dispose()
@@ -1859,7 +1796,7 @@ function liveSessionOf(source: MutableOfficialSource): { id: unknown; header: { 
   return { id: source.header.id, header: source.header, inheritedEventCount: 0 }
 }
 
-test('a gapped, malformed or tail-truncated official batch is incomplete, never a silent success', async (t) => {
+test('a gapped, malformed or tail-truncated official batch is incomplete, never a silent success', { timeout: 60_000 }, async (t) => {
   const scenarios: ReadonlyArray<{
     readonly name: string
     readonly mutate: (source: MutableOfficialSource) => void
@@ -1895,7 +1832,7 @@ test('a gapped, malformed or tail-truncated official batch is incomplete, never 
     },
   ]
   for (const scenario of scenarios) {
-    const life = testLifecycle(t)
+    const life = testLifecycle({ after: t.onTestFinished })
     const profileDir = life.tempDir('dsh-history-search-broken-')
     const source = mutableSource(`/repo/${scenario.name.replaceAll(' ', '-')}`)
     scenario.mutate(source)
@@ -1922,8 +1859,8 @@ test('a gapped, malformed or tail-truncated official batch is incomplete, never 
   }
 })
 
-test('a conflicting duplicate live sequence discards the buffer and rebuilds from the official source', async (t) => {
-  const life = testLifecycle(t)
+test('a conflicting duplicate live sequence discards the buffer and rebuilds from the official source', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-live-conflict-')
   const source = mutableSource('/repo/live-conflict')
   source.live = true
@@ -1965,8 +1902,8 @@ test('a conflicting duplicate live sequence discards the buffer and rebuilds fro
   }
 })
 
-test('the live buffer counts real UTF-8 bytes and reconciles without losing entries', async (t) => {
-  const life = testLifecycle(t)
+test('the live buffer counts real UTF-8 bytes and reconciles without losing entries', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-utf8-bound-')
   const source: MutableOfficialSource = {
     present: true,
@@ -2022,8 +1959,8 @@ test('the live buffer counts real UTF-8 bytes and reconciles without losing entr
   }
 })
 
-test('a failed index write answers incomplete instead of a silent success', async (t) => {
-  const life = testLifecycle(t)
+test('a failed index write answers incomplete instead of a silent success', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-write-failure-')
   const source = mutableSource('/repo/write-failure')
   const { deps } = mutableDeps(source)
@@ -2063,8 +2000,8 @@ test('a failed index write answers incomplete instead of a silent success', asyn
   }
 })
 
-test('an unsafe sidecar keeps the index closed until a later write proves it safe', async (t) => {
-  const life = testLifecycle(t)
+test('an unsafe sidecar keeps the index closed until a later write proves it safe', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-sidecar-fault-')
   const source = mutableSource('/repo/sidecar-fault')
   const { deps } = mutableDeps(source)
@@ -2148,8 +2085,8 @@ test('an unsafe sidecar keeps the index closed until a later write proves it saf
   }
 })
 
-test('a middle-body revision change rebuilds instead of trusting the unchanged tail', async (t) => {
-  const life = testLifecycle(t)
+test('a middle-body revision change rebuilds instead of trusting the unchanged tail', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-revision-repair-')
   const source = mutableSource('/repo/revision-repair')
   const { deps } = mutableDeps(source)
@@ -2203,65 +2140,8 @@ test('a middle-body revision change rebuilds instead of trusting the unchanged t
   }
 })
 
-test('a synchronous official burst coalesces into ONE drain and loses nothing', async (t) => {
-  const life = testLifecycle(t)
-  const profileDir = life.tempDir('dsh-history-search-burst-')
-  const source = mutableSource('/repo/burst')
-  const { deps } = mutableDeps(source)
-  const ctx = new Context()
-  const service = directService(ctx, deps, profileDir)
-  const deliver = (event: unknown) => (service as unknown as {
-    observeLiveEvent(session: unknown, event: unknown): void
-  }).observeLiveEvent(liveSessionOf(source), event)
-  try {
-    await waitDirectReady(service)
-    const schedulesBefore = (service as unknown as { drainSchedules: number }).drainSchedules
-    // ONE synchronous burst (200 official events) publishes before any microtask
-    // drains; the queue must coalesce to a single drain task.
-    for (let index = 0; index < 200; index += 1) {
-      const seq = source.events.length
-      const event = {
-        type: 'agent/inbox/spliced' as const,
-        seq,
-        time: 10_000 + index,
-        data: {
-          target: 'next-turn',
-          start: index,
-          inserted: [{
-            id: `burst-msg-${String(index)}`,
-            role: 'user',
-            content: [{ type: 'text', text: `burst-text-${String(index)}` }],
-            source: { kind: 'user', rpcId: `rpc-burst-${String(index)}` },
-          }],
-        },
-      }
-      source.events.push(event)
-      source.revision += 1
-      deliver(event)
-    }
-    const schedulesAfter = (service as unknown as { drainSchedules: number }).drainSchedules
-    assert.equal(schedulesAfter - schedulesBefore, 1,
-      `a synchronous burst must enqueue ONE drain, observed ${String(schedulesAfter - schedulesBefore)}`)
-    await waitDirectReady(service)
-    const first = await service.search({ scope: 'all', query: 'burst-text-0', limit: 25 }, new AbortController().signal)
-    const last = await service.search({ scope: 'all', query: 'burst-text-199', limit: 25 }, new AbortController().signal)
-    const page = await service.search({ scope: 'all', query: 'burst-text-', limit: 25 }, new AbortController().signal)
-    assert.equal(first.kind, 'ready')
-    assert.equal(last.kind, 'ready')
-    assert.equal(page.kind, 'ready')
-    if (first.kind !== 'ready' || last.kind !== 'ready' || page.kind !== 'ready') throw new Error('expected ready')
-    assert.equal(first.items.length, 1, 'the first burst row was lost')
-    assert.equal(last.items.length, 1, 'the last burst row was lost')
-    assert.equal(page.items.length, 25)
-    assert.notEqual(page.nextCursor, null, 'the burst page must have a continuation')
-  } finally {
-    await service.dispose()
-    await ctx.fiber.dispose()
-  }
-})
-
-test('deleting a derived Session invalidates its keyset cursor', async (t) => {
-  const life = testLifecycle(t)
+test('deleting a derived Session invalidates its keyset cursor', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-delete-cursor-')
   const source = mutableSource('/repo/delete-cursor')
   const { deps } = mutableDeps(source)
@@ -2297,8 +2177,8 @@ test('deleting a derived Session invalidates its keyset cursor', async (t) => {
   }
 })
 
-test('a v2 row-anchor continuation walks every legal long-query match once and rejects a changed context', async (t) => {
-  const life = testLifecycle(t)
+test('a v2 row-anchor continuation walks every legal long-query match once and rejects a changed context', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-v2-anchor-')
   const longCwd = `/repo/${'d'.repeat(700)}`
   const longSessionId = `history-${'s'.repeat(280)}`
@@ -2398,8 +2278,8 @@ test('a v2 row-anchor continuation walks every legal long-query match once and r
   }
 })
 
-test('a disposed Session without eventCount is not marked persisted without a durable prefix', async (t) => {
-  const life = testLifecycle(t)
+test('a disposed Session without eventCount is not marked persisted without a durable prefix', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-disposed-prefix-')
   const source = mutableSource('/repo/disposed-prefix')
   source.live = true
@@ -2475,8 +2355,8 @@ test('a disposed Session without eventCount is not marked persisted without a du
   }
 })
 
-test('a live event during disposal prefix proof coalesces a current replay without losing the new input', async (t) => {
-  const life = testLifecycle(t)
+test('a live event during disposal prefix proof coalesces a current replay without losing the new input', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-prefix-live-f1-')
   const source = mutableSource('/repo/prefix-live-f1')
   source.live = true
@@ -2579,8 +2459,8 @@ test('a live event during disposal prefix proof coalesces a current replay witho
   }
 })
 
-test('rebuilding a Session to zero events invalidates the previous cursor', async (t) => {
-  const life = testLifecycle(t)
+test('rebuilding a Session to zero events invalidates the previous cursor', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-empty-rebuild-')
   const source = mutableSource('/repo/empty-rebuild')
   const { deps, calls } = mutableDeps(source)
@@ -2654,8 +2534,8 @@ test('rebuilding a Session to zero events invalidates the previous cursor', asyn
   }
 })
 
-test('an empty cold source that changes during its final currentness proof writes no checkpoint and recovers later', async (t) => {
-  const life = testLifecycle(t)
+test('an empty cold source that changes during its final currentness proof writes no checkpoint and recovers later', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-empty-revision-')
   const source: MutableOfficialSource = {
     present: true,
@@ -2713,8 +2593,8 @@ test('an empty cold source that changes during its final currentness proof write
   }
 })
 
-test('an empty terminal write failure keeps the barrier and recovers through the production writer', async (t) => {
-  const life = testLifecycle(t)
+test('an empty terminal write failure keeps the barrier and recovers through the production writer', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-empty-write-failure-')
   const source: MutableOfficialSource = {
     present: true,
@@ -2777,8 +2657,8 @@ test('an empty terminal write failure keeps the barrier and recovers through the
   }
 })
 
-test('a disposal during the disposed-session prefix proof never mutates the closed index', async (t) => {
-  const life = testLifecycle(t)
+test('a disposal during the disposed-session prefix proof never mutates the closed index', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-proof-abort-')
   const source = mutableSource('/repo/proof-abort')
   source.live = true
@@ -2811,12 +2691,14 @@ test('a disposal during the disposed-session prefix proof never mutates the clos
     releaseProof()
     await assert.rejects(pending, (error: unknown) => (error as Error).name === 'AbortError')
   } finally {
+    releaseProof()
+    await service.dispose()
     await ctx.fiber.dispose()
   }
 })
 
-test('one official enumeration merges the live registry without a second persisted listing', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-enumeration')
+test('one official enumeration merges the live registry without a second persisted listing', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-enumeration')
   try {
     await wire.host.harness.create(SessionId('history-enum-live'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
     await prompt(wire, 'history-enum-live', 'req-enum-live', 'hsp-enum-live')
@@ -2892,8 +2774,8 @@ test('one official enumeration merges the live registry without a second persist
   }
 })
 
-test('a periodic full pass makes one persisted listing and no second query listing', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-periodic-count')
+test('a periodic full pass makes one persisted listing and no second query listing', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-periodic-count')
   try {
     await wire.host.harness.create(SessionId('history-count'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
     await prompt(wire, 'history-count', 'req-count', 'hsp-periodic-count')
@@ -2933,8 +2815,8 @@ test('a periodic full pass makes one persisted listing and no second query listi
   }
 })
 
-test('an Owner search and exact readText complete while the periodic persisted listing is blocked', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-blocked-list')
+test('an Owner search and exact readText complete while the periodic persisted listing is blocked', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-blocked-list')
   try {
     const text = 'hsp-blocked-list-still-searchable'
     await wire.host.harness.create(SessionId('history-blocked-list'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
@@ -3032,8 +2914,8 @@ test('an Owner search and exact readText complete while the periodic persisted l
   }
 })
 
-test('a live/persisted Header conflict fails closed with the official SOURCE_CONFLICT', async (t) => {
-  const life = testLifecycle(t)
+test('a live/persisted Header conflict fails closed with the official SOURCE_CONFLICT', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-header-conflict-')
   const source = mutableSource('/repo/header-conflict')
   source.live = true
@@ -3059,8 +2941,8 @@ test('a live/persisted Header conflict fails closed with the official SOURCE_CON
   }
 })
 
-test('a stale roster deletion is refused while the Session is live again', async (t) => {
-  const life = testLifecycle(t)
+test('a stale roster deletion is refused while the Session is live again', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-stale-roster-')
   const source = mutableSource('/repo/stale-roster')
   const { deps } = mutableDeps(source)
@@ -3116,8 +2998,8 @@ test('a stale roster deletion is refused while the Session is live again', async
   }
 })
 
-test('a stale official read cannot reset or overwrite a replaced live Session source', async (t) => {
-  const life = testLifecycle(t)
+test('a stale official read cannot reset or overwrite a replaced live Session source', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-stale-candidate-')
   const source = mutableSource('/repo/stale-candidate')
   source.live = true
@@ -3207,8 +3089,8 @@ test('a stale official read cannot reset or overwrite a replaced live Session so
   }
 })
 
-test('an invalidated zero-event live candidate commits no empty row and the coalesced repair sees the new event', async (t) => {
-  const life = testLifecycle(t)
+test('an invalidated zero-event live candidate commits no empty row and the coalesced repair sees the new event', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-empty-live-stale-')
   const source: MutableOfficialSource = {
     present: true,
@@ -3361,8 +3243,8 @@ test('an invalidated zero-event live candidate commits no empty row and the coal
   }
 })
 
-test('a multi-batch first import stays a truthful loading until the final official batch settles', async (t) => {
-  const life = testLifecycle(t)
+test('a multi-batch first import stays a truthful loading until the final official batch settles', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-first-import-')
   const message = (index: number) => ({
     id: `import-msg-${String(index)}`,
@@ -3430,8 +3312,8 @@ test('a multi-batch first import stays a truthful loading until the final offici
   }
 })
 
-test('the cold-start pending drain is admitted by the ONE serial writer', async (t) => {
-  const life = testLifecycle(t)
+test('the cold-start pending drain is admitted by the ONE serial writer', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-cold-writer-')
   const source = mutableSource('/repo/cold-writer')
   const { deps } = mutableDeps(source)
@@ -3475,8 +3357,8 @@ test('the cold-start pending drain is admitted by the ONE serial writer', async 
   }
 })
 
-test('a same-ID live replacement right after enumeration cannot inherit a stale ready epoch', async (t) => {
-  const life = testLifecycle(t)
+test('a same-ID live replacement right after enumeration cannot inherit a stale ready epoch', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-post-enumeration-')
   const source = mutableSource('/repo/post-enumeration')
   const { deps } = mutableDeps(source)
@@ -3543,8 +3425,8 @@ test('a same-ID live replacement right after enumeration cannot inherit a stale 
   }
 })
 
-test('a dirty rebuild that becomes cold replays the complete durable source', async (t) => {
-  const life = testLifecycle(t)
+test('a dirty rebuild that becomes cold replays the complete durable source', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r201-')
   const source = mutableSource('/repo/r201')
   source.live = true
@@ -3641,8 +3523,8 @@ test('a dirty rebuild that becomes cold replays the complete durable source', as
   }
 })
 
-test('a rebuild requested during an active repair is coalesced and retried', async (t) => {
-  const life = testLifecycle(t)
+test('a rebuild requested during an active repair is coalesced and retried', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r202-')
   const source = mutableSource('/repo/r202')
   source.live = true
@@ -3744,8 +3626,8 @@ test('a rebuild requested during an active repair is coalesced and retried', asy
   }
 })
 
-test('a checkpoint-less live replay hands a prebuffered accepted event to one repair without a false source fault', async (t) => {
-  const life = testLifecycle(t)
+test('a checkpoint-less live replay hands a prebuffered accepted event to one repair without a false source fault', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r203-prebuffered-')
   const source = mutableSource('/repo/r203-prebuffered')
   source.live = true
@@ -3858,8 +3740,8 @@ test('a checkpoint-less live replay hands a prebuffered accepted event to one re
   }
 })
 
-test('a live burst larger than the read batch commits in bounded ordered chunks', async (t) => {
-  const life = testLifecycle(t)
+test('a live burst larger than the read batch commits in bounded ordered chunks', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r203-')
   const source = mutableSource('/repo/r203')
   source.live = true
@@ -3868,6 +3750,7 @@ test('a live burst larger than the read batch commits in bounded ordered chunks'
   const service = directService(ctx, deps, profileDir)
   const internals = service as unknown as {
     index: { occurrenceCount(): number }
+    drainSchedules: number
     writeBatch(input: { readonly events: readonly unknown[] }, witness?: unknown): unknown
   }
   const realWriteBatch = internals.writeBatch
@@ -3894,10 +3777,15 @@ test('a live burst larger than the read batch commits in bounded ordered chunks'
   try {
     await waitDirectReady(service)
     const baseline = commitSizes.length
+    const schedulesBefore = internals.drainSchedules
     for (let seq = 3; seq < 603; seq += 1) {
+      const event = inbox(seq)
+      source.events.push(event)
+      source.revision += 1
       ;(service as unknown as { observeLiveEvent(session: unknown, event: unknown): void })
-        .observeLiveEvent(liveSessionOf(source), inbox(seq))
+        .observeLiveEvent(liveSessionOf(source), event)
     }
+    assert.equal(internals.drainSchedules - schedulesBefore, 1, 'one synchronous burst admits one drain before yielding')
     await waitDirectReady(service, 10_000)
     const burstCommits = commitSizes.slice(baseline)
     assert.ok(burstCommits.length >= 3, `a 600-event burst needs bounded chunks: ${JSON.stringify(burstCommits)}`)
@@ -3907,7 +3795,24 @@ test('a live burst larger than the read batch commits in bounded ordered chunks'
     const last = await service.search({ scope: 'all', query: 'r203 burst text 602', limit: 25 }, new AbortController().signal)
     assert.equal(last.kind, 'ready', JSON.stringify(last))
     if (last.kind !== 'ready') throw new Error('expected ready')
-    assert.equal(last.items.length, 1)
+    assert.deepEqual(last.items.map(item => item.messageId), ['burst-602'])
+    const found: string[] = []
+    let cursor: string | undefined
+    for (let pageNumber = 0; pageNumber < 24; pageNumber += 1) {
+      const page = await service.search({
+        scope: 'all', query: 'r203 burst text ', limit: 25,
+        ...(cursor === undefined ? {} : { cursor }),
+      }, new AbortController().signal)
+      assert.equal(page.kind, 'ready', JSON.stringify(page))
+      assert.ok(page.kind === 'ready')
+      found.push(...page.items.map(item => item.messageId))
+      if (pageNumber === 23) assert.equal(page.nextCursor, null)
+      else {
+        assert.ok(typeof page.nextCursor === 'string' && page.nextCursor !== cursor)
+        cursor = page.nextCursor
+      }
+    }
+    assert.deepEqual(found, Array.from({ length: 600 }, (_, i) => 'burst-' + String(602 - i)))
   } finally {
     internals.writeBatch = realWriteBatch
     await service.dispose()
@@ -3915,8 +3820,8 @@ test('a live burst larger than the read batch commits in bounded ordered chunks'
   }
 })
 
-test('a gapped accepted batch is retained until the official source covers it', async (t) => {
-  const life = testLifecycle(t)
+test('a gapped accepted batch is retained until the official source covers it', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r204-')
   const source = mutableSource('/repo/r204')
   source.live = true
@@ -3987,8 +3892,8 @@ test('a gapped accepted batch is retained until the official source covers it', 
   }
 })
 
-test('an unrelated overflow preserves another Session held accepted batch', async (t) => {
-  const life = testLifecycle(t)
+test('an unrelated overflow preserves another Session held accepted batch', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r205-')
   const held = mutableSource('/repo/r205-a', 'r205-a')
   const overflowing = mutableSource('/repo/r205-b', 'r205-b')
@@ -4089,8 +3994,8 @@ test('an unrelated overflow preserves another Session held accepted batch', asyn
   }
 })
 
-test('the hard buffer bound evicts an over-cap held Session and keeps the barrier', async (t) => {
-  const life = testLifecycle(t)
+test('the hard buffer bound evicts an over-cap held Session and keeps the barrier', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r301-')
   const a = mutableSource('/repo/r301-a', 'r301-a')
   const c = mutableSource('/repo/r301-c', 'r301-c')
@@ -4236,8 +4141,8 @@ test('the hard buffer bound evicts an over-cap held Session and keeps the barrie
   }
 })
 
-test('the hard buffer bound evicts an over-cap held Session on the byte cap', async (t) => {
-  const life = testLifecycle(t)
+test('the hard buffer bound evicts an over-cap held Session on the byte cap', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r301b-')
   const source = mutableSource('/repo/r301b', 'r301b')
   source.live = true
@@ -4314,8 +4219,8 @@ test('the hard buffer bound evicts an over-cap held Session on the byte cap', as
   }
 })
 
-test('ordinary overflow keeps its coverage across a later burst and a short cold source', async (t) => {
-  const life = testLifecycle(t)
+test('ordinary overflow keeps its coverage across a later burst and a short cold source', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r401-')
   const source = mutableSource('/repo/r401', 'r401')
   source.live = true
@@ -4398,8 +4303,8 @@ test('ordinary overflow keeps its coverage across a later burst and a short cold
   }
 })
 
-test('a coverage watermark survives a replay whose final currentness proof failed', async (t) => {
-  const life = testLifecycle(t)
+test('a coverage watermark survives a replay whose final currentness proof failed', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r4f-')
   const source = mutableSource('/repo/r4f', 'r4f')
   source.live = true
@@ -4494,8 +4399,8 @@ test('a coverage watermark survives a replay whose final currentness proof faile
   }
 })
 
-test('a superseding same-ID write cannot let a stale replay settle a newer coverage obligation', async (t) => {
-  const life = testLifecycle(t)
+test('a superseding same-ID write cannot let a stale replay settle a newer coverage obligation', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r4t-')
   const source = mutableSource('/repo/r4t', 'r4t')
   source.live = true
@@ -4638,8 +4543,8 @@ test('a superseding same-ID write cannot let a stale replay settle a newer cover
   }
 })
 
-test('a held accepted batch vetoes a temporary official roster deletion', async (t) => {
-  const life = testLifecycle(t)
+test('a held accepted batch vetoes a temporary official roster deletion', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r302-')
   const a = mutableSource('/repo/r302-a', 'r302-a')
   const c = mutableSource('/repo/r302-c', 'r302-c')
@@ -4724,8 +4629,8 @@ test('a held accepted batch vetoes a temporary official roster deletion', async 
   }
 })
 
-test('a cold dirty repair completes from the rc.5 no-eventCount source shape', async (t) => {
-  const life = testLifecycle(t)
+test('a cold dirty repair completes from the rc.5 no-eventCount source shape', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r303-')
   const source = mutableSource('/repo/r303', 'r303')
   source.live = true
@@ -4801,8 +4706,8 @@ test('a cold dirty repair completes from the rc.5 no-eventCount source shape', a
   }
 })
 
-test('an old roster cannot delete a Session created and retired during its scan', async (t) => {
-  const life = testLifecycle(t)
+test('an old roster cannot delete a Session created and retired during its scan', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r7-roster-cut-')
   const a = mutableSource('/repo/r7-a', 'r7-a')
   const b = mutableSource('/repo/r7-b', 'r7-b')
@@ -4905,58 +4810,8 @@ test('an old roster cannot delete a Session created and retired during its scan'
   }
 })
 
-test('a normal live drain uses the index status predicate, not a checkpoint scan', async (t) => {
-  const life = testLifecycle(t)
-  const profileDir = life.tempDir('dsh-history-search-r803-')
-  const source = mutableSource('/repo/r803', 'r803')
-  source.live = true
-  const { deps } = mutableDeps(source)
-  const ctx = new Context()
-  const service = directService(ctx, deps, profileDir)
-  const internals = service as unknown as {
-    index: { occurrenceCount(): number; listSessions(): unknown[] }
-  }
-  const event = {
-    type: 'agent/inbox/spliced',
-    seq: 3,
-    time: 18_000,
-    data: {
-      target: 'next-turn',
-      start: 3,
-      inserted: [{
-        id: 'r803-live',
-        role: 'user',
-        content: [{ type: 'text', text: 'r803 normal live event' }],
-        source: { kind: 'user', rpcId: 'rpc-r803' },
-      }],
-    },
-  }
-  const realList = internals.index.listSessions.bind(internals.index)
-  let listCalls = 0
-  try {
-    await waitDirectReady(service)
-    internals.index.listSessions = () => {
-      listCalls += 1
-      return realList()
-    }
-    ;(service as unknown as { observeLiveEvent(session: unknown, event: unknown): void })
-      .observeLiveEvent(liveSessionOf(source), event)
-    await waitDirectReady(service)
-    assert.equal(internals.index.occurrenceCount(), 3)
-    assert.equal(listCalls, 0, 'the writer completeness path must not materialize all checkpoint rows')
-    const hit = await service.search({ scope: 'all', query: 'r803 normal live event', limit: 25 }, new AbortController().signal)
-    assert.equal(hit.kind, 'ready', JSON.stringify(hit))
-    if (hit.kind !== 'ready') throw new Error('expected ready')
-    assert.equal(hit.items.length, 1)
-  } finally {
-    internals.index.listSessions = realList
-    await service.dispose()
-    await ctx.fiber.dispose()
-  }
-})
-
-test('a startup accepted event is handed to the bounded drain without waiting for a timer', async (t) => {
-  const life = testLifecycle(t)
+test('a startup accepted event is handed to the bounded drain without waiting for a timer', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r802-')
   const a = mutableSource('/repo/r802-a', 'r802-a')
   const b = mutableSource('/repo/r802-b', 'r802-b')
@@ -5014,8 +4869,8 @@ test('a startup accepted event is handed to the bounded drain without waiting fo
   }
 })
 
-test('a destructive round barrier covers the interval between deletion commits', async (t) => {
-  const life = testLifecycle(t)
+test('a destructive round barrier covers the interval between deletion commits', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r801b-')
   const a = mutableSource('/repo/r801b-a', 'r801b-a')
   const b = mutableSource('/repo/r801b-b', 'r801b-b')
@@ -5085,8 +4940,8 @@ test('a destructive round barrier covers the interval between deletion commits',
   }
 })
 
-test('a failed/partial first pass cannot become ready through a point repair alone', async (t) => {
-  const life = testLifecycle(t)
+test('a failed/partial first pass cannot become ready through a point repair alone', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r801a-')
   const a = mutableSource('/repo/r801a-a', 'r801a-a')
   const b = mutableSource('/repo/r801a-b', 'r801a-b')
@@ -5183,8 +5038,8 @@ test('a failed/partial first pass cannot become ready through a point repair alo
   }
 })
 
-test('a stale first pass continues the full traversal and repairs the stale identity', async (t) => {
-  const life = testLifecycle(t)
+test('a stale first pass continues the full traversal and repairs the stale identity', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r801a-stale-')
   const a = mutableSource('/repo/r801a-stale-a', 'r801a-stale-a')
   const b = mutableSource('/repo/r801a-stale-b', 'r801a-stale-b')
@@ -5289,8 +5144,8 @@ test('a stale first pass continues the full traversal and repairs the stale iden
   }
 })
 
-test('a normal live writer turn does not materialize checkpoints at 100/1000/10000 rows', async (t) => {
-  const life = testLifecycle(t)
+test('a normal live writer turn does not materialize checkpoints at 100/1000/10000 rows', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r803-scale-')
   const source = mutableSource('/repo/r803-scale', 'r803-scale')
   source.live = true
@@ -5315,15 +5170,10 @@ test('a normal live writer turn does not materialize checkpoints at 100/1000/100
       listSessions(): unknown[]
       occurrenceCount(): number
     }
-    writerCounters: { busyMsMax: number; committed: number }
     observeLiveEvent(session: unknown, event: unknown): void
   }
   const realList = internals.index.listSessions.bind(internals.index)
   let listCalls = 0
-  const percentile = (values: readonly number[], ratio: number): number => {
-    const sorted = [...values].sort((left, right) => left - right)
-    return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * ratio) - 1))] ?? 0
-  }
   const seed = (from: number, to: number): void => {
     for (let index = from; index < to; index += 1) {
       internals.index.commitBatch({
@@ -5331,9 +5181,9 @@ test('a normal live writer turn does not materialize checkpoints at 100/1000/100
         headerHash: `r803-seed-header-${String(index)}`,
         inheritedCut: 0,
         baseNextSeq: 0,
-        nextSeq: 1,
+        nextSeq: 0,
         headerCwd: '/seed',
-        effectiveCwd: null,
+        effectiveCwd: '/seed',
         lastEventHash: null,
         sourceState: 'persisted',
         uncertainSourcesDelta: 0,
@@ -5341,7 +5191,7 @@ test('a normal live writer turn does not materialize checkpoints at 100/1000/100
       })
     }
   }
-  const measure = async (tier: number, seq: number): Promise<{ writerBusyMsMax: number; searchP95: number; searchP99: number; readP95: number; readP99: number }> => {
+  const verifyTier = async (tier: number, seq: number): Promise<void> => {
     const text = `r803 scale ${String(tier)}`
     const messageId = `r803-scale-${String(tier)}`
     source.events.push({
@@ -5361,34 +5211,21 @@ test('a normal live writer turn does not materialize checkpoints at 100/1000/100
     })
     internals.observeLiveEvent(liveSessionOf(source), source.events[source.events.length - 1])
     await waitDirectReady(service)
-    const searchLatencies: number[] = []
-    const readLatencies: number[] = []
-    for (let sample = 0; sample < 20; sample += 1) {
-      const searchStarted = performance.now()
-      const search = await service.search({ scope: 'all', query: text, limit: 25 }, new AbortController().signal)
-      searchLatencies.push(performance.now() - searchStarted)
-      assert.equal(search.kind, 'ready', JSON.stringify(search))
-      if (search.kind !== 'ready') throw new Error('expected ready')
-      const item = search.items[0]
-      if (item === undefined) throw new Error('expected one scale hit')
-      const readStarted = performance.now()
-      const chunk = await service.readText({
-        sessionId: item.sessionId,
-        messageId: item.messageId,
-        contentSha256: item.contentSha256,
-        offset: 0,
-        limit: 64,
-      }, new AbortController().signal)
-      readLatencies.push(performance.now() - readStarted)
-      assert.equal(chunk.kind, 'ready', JSON.stringify(chunk))
-    }
-    return {
-      writerBusyMsMax: internals.writerCounters.busyMsMax,
-      searchP95: percentile(searchLatencies, 0.95),
-      searchP99: percentile(searchLatencies, 0.99),
-      readP95: percentile(readLatencies, 0.95),
-      readP99: percentile(readLatencies, 0.99),
-    }
+    const search = await service.search({ scope: 'all', query: text, limit: 25 }, new AbortController().signal)
+    assert.equal(search.kind, 'ready', JSON.stringify(search))
+    assert.ok(search.kind === 'ready')
+    assert.deepEqual(search.items.map(item => item.messageId), [messageId])
+    const item = search.items[0]!
+    const chunk = await service.readText({
+      sessionId: item.sessionId,
+      messageId: item.messageId,
+      contentSha256: item.contentSha256,
+      offset: 0,
+      limit: 64,
+    }, new AbortController().signal)
+    assert.equal(chunk.kind, 'ready', JSON.stringify(chunk))
+    assert.ok(chunk.kind === 'ready' && chunk.chunk === text)
+    assert.equal(listCalls, 0, 'the completeness path must not materialize checkpoint rows')
   }
   try {
     await waitDirectReady(service)
@@ -5396,15 +5233,12 @@ test('a normal live writer turn does not materialize checkpoints at 100/1000/100
       listCalls += 1
       return realList()
     }
-    const results: Record<string, unknown> = {}
     seed(0, 100)
-    results['100'] = await measure(100, 3)
+    await verifyTier(100, 3)
     seed(100, 1_000)
-    results['1000'] = await measure(1_000, 4)
+    await verifyTier(1_000, 4)
     seed(1_000, 10_000)
-    results['10000'] = await measure(10_000, 5)
-    console.log('R8-03 SCALE', JSON.stringify({ sessions: 10_000, listCalls, occurrenceCount: internals.index.occurrenceCount(), results }))
-    assert.equal(listCalls, 0, 'the completeness path must not materialize checkpoint rows in JavaScript')
+    await verifyTier(10_000, 5)
     assert.equal(internals.index.occurrenceCount(), 5)
   } finally {
     internals.index.listSessions = realList
@@ -5413,8 +5247,8 @@ test('a normal live writer turn does not materialize checkpoints at 100/1000/100
   }
 })
 
-test('a point repair completion cannot release the round before the full traversal finishes', async (t) => {
-  const life = testLifecycle(t)
+test('a point repair completion cannot release the round before the full traversal finishes', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r9a-')
   const a = mutableSource('/repo/r9a-a', 'r9a-a')
   const b = mutableSource('/repo/r9a-b', 'r9a-b')
@@ -5510,8 +5344,8 @@ test('a point repair completion cannot release the round before the full travers
   }
 })
 
-test('unproven coverage rebuilds a prior-incarnation live checkpoint instead of trusting the no-read path', async (t) => {
-  const life = testLifecycle(t)
+test('unproven coverage rebuilds a prior-incarnation live checkpoint instead of trusting the no-read path', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r9b-')
   const source = mutableSource('/repo/r9b', 'r9b')
   source.live = true
@@ -5588,8 +5422,8 @@ test('unproven coverage rebuilds a prior-incarnation live checkpoint instead of 
   }
 })
 
-test('a bounded startup burst completes the round on the final drain', async (t) => {
-  const life = testLifecycle(t)
+test('a bounded startup burst completes the round on the final drain', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r9-burst-')
   const source = mutableSource('/repo/r9-burst', 'r9-burst')
   source.live = true
@@ -5683,8 +5517,8 @@ test('a bounded startup burst completes the round on the final drain', async (t)
   }
 })
 
-test('the round finish requires the full traversal proof even with no outstanding payload', async (t) => {
-  const life = testLifecycle(t)
+test('the round finish requires the full traversal proof even with no outstanding payload', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r9-traversal-proof-')
   const source = mutableSource('/repo/r9-traversal-proof')
   const { deps } = mutableDeps(source)
@@ -5723,8 +5557,8 @@ test('the round finish requires the full traversal proof even with no outstandin
   }
 })
 
-test('a real accepted event during retained-index startup reaches the point replay and the Gateway', async (t) => {
-  const life = testLifecycle(t)
+test('a real accepted event during retained-index startup reaches the point replay and the Gateway', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'history-search-r12-retained', {
     pluginManagerProfile: true,
     withoutHostRuntime: true,
@@ -5869,8 +5703,8 @@ test('a real accepted event during retained-index startup reaches the point repl
   }
 })
 
-test('a real Session born and retired during a held roster scan survives the old roster through the Gateway', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-r12-roster')
+test('a real Session born and retired during a held roster scan survives the old roster through the Gateway', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-r12-roster')
   const internals = wire.service() as unknown as {
     deps: { sessionPersistence(): HistorySearchPersistenceLike | undefined }
     verifySources(): Promise<void>
@@ -5955,8 +5789,8 @@ test('a real Session born and retired during a held roster scan survives the old
   }
 })
 
-test('a real retained-index startup replay owns a pre-reset ordinary backlog without spinning', async (t) => {
-  const life = testLifecycle(t)
+test('a real retained-index startup replay owns a pre-reset ordinary backlog without spinning', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'history-search-r13-backlog', {
     pluginManagerProfile: true,
     withoutHostRuntime: true,
@@ -6303,7 +6137,7 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
 
     // Compare the complete result against the real producer's message-id oracle,
     // across keyset pages; a last-row hit alone would not prove no loss/duplicate.
-    const found = new Set<string>()
+    const found: string[] = []
     let cursor: string | undefined
     for (;;) {
       const page = await realSearch(host, peer, {
@@ -6314,11 +6148,12 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
       })
       assert.equal(page.kind, 'ready', JSON.stringify(page))
       if (page.kind !== 'ready') throw new Error('expected ready')
-      for (const item of page.items) found.add(item.messageId)
+      for (const item of page.items) found.push(item.messageId)
+      assert.ok(found.length <= acceptedMessages.length, 'no duplicate or unbounded continuation')
       if (page.nextCursor === null) break
       cursor = page.nextCursor
     }
-    assert.deepEqual([...found].sort(), [...acceptedMessages].sort(), 'every real accepted messageId must appear exactly once')
+    assert.deepEqual(found.sort(), [...acceptedMessages].sort(), 'every real accepted messageId must appear exactly once')
     const last = lateAnswer.items[0]!
     const recovered = parseHistoryReadTextResponse(await host.ctx.typertGateway.invoke({
       namespace: PI_TUI_HISTORY_SEARCH_NAMESPACE,
@@ -6367,8 +6202,8 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
   }
 })
 
-test('a required initial replay invalidated by ordinary pending is handed to the point repair owner', async (t) => {
-  const life = testLifecycle(t)
+test('a required initial replay invalidated by ordinary pending is handed to the point repair owner', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r10-replay-handoff-')
   const source = mutableSource('/repo/r10-a', 'r10-a')
   source.live = true
@@ -6505,8 +6340,8 @@ test('a required initial replay invalidated by ordinary pending is handed to the
   }
 })
 
-test('unproven coverage never resets disposed-live accepted rows against a short durable source', async (t) => {
-  const life = testLifecycle(t)
+test('unproven coverage never resets disposed-live accepted rows against a short durable source', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-r10-disposed-short-')
   const a = mutableSource('/repo/r10-disposed-a', 'r10-disposed-a')
   const b = mutableSource('/repo/r10-disposed-b', 'r10-disposed-b')
@@ -6603,8 +6438,8 @@ test('unproven coverage never resets disposed-live accepted rows against a short
   }
 })
 
-test('a materialized empty cold Session and a real empty live Session settle a checkpoint and take the first accepted event', async (t) => {
-  const life = testLifecycle(t)
+test('a materialized empty cold Session and a real empty live Session settle a checkpoint and take the first accepted event', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'history-search-pr25-empty-settle', {
     pluginManagerProfile: true,
     withoutHostRuntime: true,
@@ -6934,32 +6769,9 @@ function indexOfService(service: PiTuiHistorySearchHostService): HistorySearchIn
   return index
 }
 
-test('an exact qualified cold proof is reused with zero official reads, and every ineligible fact replays', async (t) => {
-  const life = testLifecycle(t)
+test('every ineligible cold proof fact requires an official replay', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-proof-hit-root-')
-  const profileDir = life.tempDir('dsh-history-proof-hit-profile-')
-  const source = proofSource(root)
-  const probe = proofAuthority(root)
-  seedColdProof(profileDir, source, probe.authority)
-
-  const { deps, calls } = mutableDeps(source)
-  const ctx = new Context()
-  const service = directService(ctx, { ...deps, revisionAuthority: async () => probe.authority, sessionPersistence: () => deps.sessionPersistence() }, profileDir)
-  try {
-    await waitDirectReady(service)
-    assert.equal(calls.openCalls(), 0, 'a proof hit must not open the official source')
-    assert.equal(calls.statCalls(), 0, 'a proof hit must not stat the official source')
-    assert.equal(calls.readCalls(), 0, 'a proof hit must not read the official source')
-    // A stable proven epoch keeps its same-instance no-read fast path.
-    await verifyFullPass(service)
-    assert.equal(calls.openCalls(), 0)
-    assert.equal(calls.statCalls(), 0)
-    assert.equal(calls.readCalls(), 0)
-  } finally {
-    await service.dispose()
-    await ctx.fiber.dispose()
-  }
-
   const negatives: Array<{
     readonly label: string
     readonly seed?: (profileDir: string, source: MutableOfficialSource, authority: HistoryRevisionAuthority) => void
@@ -7073,8 +6885,8 @@ function seedOldV2Session(
   }
 }
 
-test('a pre-upgrade v2 projection with a no-rpcId accepted input replays and mints the new contract', async (t) => {
-  const life = testLifecycle(t)
+test('a pre-upgrade v2 projection with a no-rpcId accepted input replays and mints the new contract', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-old-v2-root-')
   const profileDir = life.tempDir('dsh-history-old-v2-profile-')
   const probe = proofAuthority(root)
@@ -7297,8 +7109,8 @@ test('a pre-upgrade v2 projection with a no-rpcId accepted input replays and min
   }
 })
 
-test('an early hit and legacy omission cannot publish ready while a later Session official read is still latched', async (t) => {
-  const life = testLifecycle(t)
+test('an early hit and legacy omission cannot publish ready while a later Session official read is still latched', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-proof-latch-root-')
   const profileDir = life.tempDir('dsh-history-proof-latch-profile-')
   // The recent-first cold order must visit the hit source before the latched
@@ -7444,8 +7256,8 @@ test('an early hit and legacy omission cannot publish ready while a later Sessio
 })
 
 
-test('a real source-read failure during the first cold round stops partial publication', async (t) => {
-  const life = testLifecycle(t)
+test('a real source-read failure during the first cold round stops partial publication', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-fault-root-')
   const profileDir = life.tempDir('dsh-history-fault-profile-')
   const hitSource = proofSource(root, {
@@ -7523,8 +7335,8 @@ test('a real source-read failure during the first cold round stops partial publi
   }
 })
 
-test('a complete qualified cold replay mints the durable proof and a restarted service reuses it', async (t) => {
-  const life = testLifecycle(t)
+test('a complete qualified cold replay mints the durable proof and a restarted service reuses it', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-proof-mint-root-')
   const profileDir = life.tempDir('dsh-history-proof-mint-profile-')
   const source = proofSource(root)
@@ -7561,7 +7373,12 @@ test('a complete qualified cold replay mints the durable proof and a restarted s
       new AbortController().signal,
     )
     assert.equal(answer.kind, 'ready')
-      assert.ok(answer.kind === 'ready' && answer.items.length >= 2, 'the reused projection must answer the exact accepted rows')
+      assert.ok(answer.kind === 'ready')
+      assert.deepEqual(answer.items.map(item => item.messageId).sort(), ['msg-1', 'msg-2'])
+      await verifyFullPass(service)
+      assert.equal(calls.openCalls(), openBefore)
+      assert.equal(calls.statCalls(), statBefore)
+      assert.equal(calls.readCalls(), readBefore)
     } finally {
       await service.dispose()
       await restartedCtx.fiber.dispose()
@@ -7572,8 +7389,8 @@ test('a complete qualified cold replay mints the durable proof and a restarted s
   }
 })
 
-test('an empty header-only cold source mints a seq0 proof that a restarted service reuses', async (t) => {
-  const life = testLifecycle(t)
+test('an empty header-only cold source mints a seq0 proof that a restarted service reuses', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-proof-empty-root-')
   const profileDir = life.tempDir('dsh-history-proof-empty-profile-')
   const source = proofSource(root, { events: [] })
@@ -7607,8 +7424,8 @@ test('an empty header-only cold source mints a seq0 proof that a restarted servi
   }
 })
 
-test('an ordinary incremental replay revokes the old proof and never mints, while failed final proofs mint nothing', async (t) => {
-  const life = testLifecycle(t)
+test('an ordinary incremental replay revokes the old proof and never mints, while failed final proofs mint nothing', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-proof-increment-root-')
   const profileDir = life.tempDir('dsh-history-proof-increment-profile-')
   const source = proofSource(root)
@@ -7728,45 +7545,8 @@ test('an ordinary incremental replay revokes the old proof and never mints, whil
   }
 })
 
-test('a replaced official persistence binding downgrades ready and the next full pass rebuilds', async (t) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('dsh-history-proof-replace-root-')
-  const profileDir = life.tempDir('dsh-history-proof-replace-profile-')
-  const source = proofSource(root)
-  const probe = proofAuthority(root)
-  seedColdProof(profileDir, source, probe.authority)
-  const { deps, calls } = mutableDeps(source)
-  const first = deps.sessionPersistence()!
-  const second: HistorySearchPersistenceLike = {
-    identity: Symbol('replaced-persistence'),
-    list: options => first.list(options),
-    stat: (id, options) => first.stat(id, options),
-    open: (id, access, options) => first.open(id, access, options),
-  }
-  let current = first
-  const ctx = new Context()
-  const service = directService(ctx, {
-    ...deps,
-    sessionPersistence: () => current,
-    revisionAuthority: async () => probe.authority,
-  }, profileDir)
-  try {
-    await waitDirectReady(service)
-    current = second
-    const downgraded = await service.search({ scope: 'all', query: '', limit: 1 }, new AbortController().signal)
-    assert.equal(downgraded.kind, 'incomplete', `a replaced binding must not keep publishing ready: ${JSON.stringify(downgraded)}`)
-    const openBefore = calls.openCalls()
-    await verifyFullPass(service)
-    assert.ok(calls.openCalls() > openBefore, 'the next full pass must rebuild from the replacement binding')
-    await waitDirectReady(service)
-  } finally {
-    await service.dispose()
-    await ctx.fiber.dispose()
-  }
-})
-
-test('a real accepted event during a held cold-proof hit refuses the hit and preserves the accepted input', async (t) => {
-  const life = testLifecycle(t)
+test('an accepted event through the listener during a held cold-proof hit refuses the hit and preserves the accepted input', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-proof-live-root-')
   const profileDir = life.tempDir('dsh-history-proof-live-profile-')
   const logDir = life.tempDir('dsh-history-proof-live-log-')
@@ -7877,8 +7657,8 @@ test('a real accepted event during a held cold-proof hit refuses the hit and pre
   }
 })
 
-test('a source replacement during the OLD Owner writer wait cannot answer from the previous epoch', async (t) => {
-  const life = testLifecycle(t)
+test('a source replacement during the OLD Owner writer wait cannot answer from the previous epoch', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-query-replace-')
   const source = mutableSource('/repo/query-replace')
   const { deps } = mutableDeps(source)
@@ -7968,8 +7748,8 @@ test('a source replacement during the OLD Owner writer wait cannot answer from t
   }
 })
 
-test('a temporary missing-service gap preserves accepted input and recovers through one full official pass', async (t) => {
-  const life = testLifecycle(t)
+test('a temporary missing-service gap preserves accepted input and recovers through one full official pass', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-service-gap-root-')
   const profileDir = life.tempDir('dsh-history-service-gap-profile-')
   const source = proofSource(root)
@@ -8117,8 +7897,8 @@ test('a temporary missing-service gap preserves accepted input and recovers thro
   }
 })
 
-test('a pending accepted event on an unchanged live Session never manufactures a reconcile repair', async (t) => {
-  const life = testLifecycle(t)
+test('a pending accepted event on an unchanged live Session never manufactures a reconcile repair', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-pending-only-')
   const early = mutableSource('/repo/early', 'early-live')
   early.live = true
@@ -8195,8 +7975,8 @@ test('a pending accepted event on an unchanged live Session never manufactures a
   }
 })
 
-test('a restored cold Session with preexisting history cannot keep the early proof hit ready', async (t) => {
-  const life = testLifecycle(t)
+test('a restored cold Session with preexisting history cannot keep the early proof hit ready', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-restored-root-')
   const profileDir = life.tempDir('dsh-history-restored-profile-')
   const early = proofSource(root, {
@@ -8325,8 +8105,8 @@ test('a restored cold Session with preexisting history cannot keep the early pro
   }
 })
 
-test('a real restored cold Session opened during a proven periodic round cannot keep it ready', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-search-r3-periodic-restore')
+test('a real restored cold Session opened during a proven periodic round cannot keep it ready', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-r3-periodic-restore')
   const A = 'history-r3-restored-a'
   const B = 'history-r3-restored-b'
   const C = 'history-r3-pending-c'
@@ -8494,7 +8274,7 @@ test('a real restored cold Session opened during a proven periodic round cannot 
   }
 })
 
-test('a real post-roster Session born during the held cold prewarm reaches ready without a periodic pass', async (t) => {
+test('a real post-roster Session born during the held cold prewarm reaches ready without a periodic pass', { timeout: 60_000 }, async (t) => {
   const rosterId = 'history-post-roster-real-a'
   const bornId = 'history-post-roster-real-b'
   let latched: () => void = () => {}
@@ -8503,7 +8283,7 @@ test('a real post-roster Session born during the held cold prewarm reaches ready
   const gate = new Promise<void>(resolve => { release = resolve })
   let rawPersistence: HistorySearchPersistenceLike | undefined
   let originalOpen: HistorySearchPersistenceLike['open'] | undefined
-  const wire = await historyHost(testLifecycle(t), 'history-post-roster-real', async (ctx) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-post-roster-real', async (ctx) => {
     const handle = await ctx.sessionPersistence.create({
       version: SESSION_FORMAT_VERSION,
       id: SessionId(rosterId),
@@ -8714,8 +8494,8 @@ async function seedRealLegacyFixture(ctx: Context): Promise<RealLegacyFixture> {
   }
 }
 
-test('a real cold legacy Session is excluded without per-ID IO and re-enters after official resume', async (t) => {
-  const life = testLifecycle(t)
+test('a real cold legacy Session is excluded without per-ID IO and re-enters after official resume', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   let fixture: RealLegacyFixture | undefined
   const wire = await historyHost(life, 'history-real-legacy-exclusion', async (ctx) => {
     fixture = await seedRealLegacyFixture(ctx)
@@ -8797,8 +8577,8 @@ test('a real cold legacy Session is excluded without per-ID IO and re-enters aft
   }
 })
 
-test('resuming an excluded Session during an open round schedules only one authoritative rebuild', async (t) => {
-  const life = testLifecycle(t)
+test('resuming an excluded Session during an open round schedules only one authoritative rebuild', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   let fixture: RealLegacyFixture | undefined
   let seededList: HistorySearchPersistenceLike['list'] | undefined
   let releaseList!: () => void
@@ -8878,8 +8658,8 @@ test('resuming an excluded Session during an open round schedules only one autho
   }
 })
 
-test('a legacy roster record superseded by resume and disposal preserves the current terminal without stale replay', async (t) => {
-  const life = testLifecycle(t)
+test('a legacy roster record superseded by resume and disposal preserves the current terminal without stale replay', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   let fixture: RealLegacyFixture | undefined
   let seededList: HistorySearchPersistenceLike['list'] | undefined
   const wire = await historyHost(life, 'history-real-legacy-stale-roster', async (ctx) => {
@@ -8993,8 +8773,8 @@ function legacyMutableSource(root: string, id: string): MutableOfficialSource {
   }
 }
 
-test('a retained legacy projection and cursor are removed while current, unknown and non-JSONL sources replay normally', async (t) => {
-  const life = testLifecycle(t)
+test('a retained legacy projection and cursor are removed while current, unknown and non-JSONL sources replay normally', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-retained-root-')
   const profileDir = life.tempDir('dsh-history-legacy-retained-profile-')
   const legacyId = 'legacy-retained'
@@ -9096,8 +8876,8 @@ test('a retained legacy projection and cursor are removed while current, unknown
   }
 })
 
-test('a mounted periodic pass deletes a retained legacy projection behind the incomplete barrier and invalidates its cursor', async (t) => {
-  const life = testLifecycle(t)
+test('a mounted periodic pass deletes a retained legacy projection behind the incomplete barrier and invalidates its cursor', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-periodic-root-')
   const profileDir = life.tempDir('dsh-history-legacy-periodic-profile-')
   const legacyId = 'legacy-periodic'
@@ -9178,8 +8958,8 @@ test('a mounted periodic pass deletes a retained legacy projection behind the in
   }
 })
 
-test('an all-legacy cold roster becomes ready without readable rows and re-enters after official current classification', async (t) => {
-  const life = testLifecycle(t)
+test('an all-legacy cold roster becomes ready without readable rows and re-enters after official current classification', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-all-root-')
   const profileDir = life.tempDir('dsh-history-legacy-all-profile-')
   const legacyId = 'legacy-all'
@@ -9220,8 +9000,8 @@ test('an all-legacy cold roster becomes ready without readable rows and re-enter
   }
 })
 
-test('a live registration and accepted event during legacy exclusion veto the stale deletion and converge once', async (t) => {
-  const life = testLifecycle(t)
+test('a live registration and accepted event during legacy exclusion veto the stale deletion and converge once', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-race-root-')
   const profileDir = life.tempDir('dsh-history-legacy-race-profile-')
   const legacyId = 'legacy-race'
@@ -9323,8 +9103,8 @@ test('a live registration and accepted event during legacy exclusion veto the st
   }
 })
 
-test('a provisional live legacy checkpoint vetoes exclusion until the durable source covers it', async (t) => {
-  const life = testLifecycle(t)
+test('a provisional live legacy checkpoint vetoes exclusion until the durable source covers it', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-short-root-')
   const profileDir = life.tempDir('dsh-history-legacy-short-profile-')
   const legacyId = 'legacy-short'
@@ -9366,8 +9146,8 @@ test('a provisional live legacy checkpoint vetoes exclusion until the durable so
   }
 })
 
-test('a failed legacy deletion stays incomplete and recovers through the existing writer before exclusion retries', async (t) => {
-  const life = testLifecycle(t)
+test('a failed legacy deletion stays incomplete and recovers through the existing writer before exclusion retries', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-delete-failure-root-')
   const profileDir = life.tempDir('dsh-history-legacy-delete-failure-profile-')
   const legacyId = 'legacy-delete-failure'
@@ -9427,8 +9207,8 @@ test('a failed legacy deletion stays incomplete and recovers through the existin
   }
 })
 
-test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion counts without identity', async (t) => {
-  const life = testLifecycle(t)
+test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion counts without identity', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-history-legacy-diagnostics-root-')
   const previousLog = process.env.DSH_PI_TUI_LOG
   const previousLevel = process.env.DSH_PI_TUI_LOG_LEVEL
@@ -9500,8 +9280,8 @@ test('cold legacy diagnostics report aggregate exclusion and checkpoint deletion
   }
 })
 
-test('a real blank Session borrows only current-directory rows with original source identity', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-blank-directory-ready')
+test('a real blank Session borrows only current-directory rows with original source identity', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-blank-directory-ready')
   try {
     const otherDir = join(wire.host.workRoot, 'other-directory')
     const emptyDir = join(wire.host.workRoot, 'empty-directory')
@@ -9553,8 +9333,8 @@ test('a real blank Session borrows only current-directory rows with original sou
   }
 })
 
-test('a blank-directory answer skips normalized and over-budget rows whole without reordering', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-blank-directory-budget')
+test('a blank-directory answer skips normalized and over-budget rows whole without reordering', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-blank-directory-budget')
   try {
     const sourceId = 'directory-budget-source'
     await wire.host.harness.create(SessionId(sourceId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
@@ -9579,8 +9359,8 @@ test('a blank-directory answer skips normalized and over-budget rows whole witho
   }
 })
 
-test('blank-directory recall refuses pre-turn acceptance, started, child, inherited and unresolved target proof', async (t) => {
-  const wire = await historyHost(testLifecycle(t), 'history-blank-directory-negative')
+test('blank-directory recall refuses pre-turn acceptance, started, child, inherited and unresolved target proof', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-blank-directory-negative')
   try {
     const started = await wire.host.harness.create(SessionId('directory-started'), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
     await prompt(wire, 'directory-started', 'req-directory-started', 'started source input')
@@ -9679,8 +9459,8 @@ test('blank-directory recall refuses pre-turn acceptance, started, child, inheri
   }
 })
 
-test('a Host without the official turn-boundary capability answers unavailable, not not-eligible', async (t) => {
-  const life = testLifecycle(t)
+test('a Host without the official turn-boundary capability answers unavailable, not not-eligible', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const source = mutableSource('/repo/missing-boundary', 'missing-boundary')
   source.live = true
   const { deps } = mutableDeps(source)

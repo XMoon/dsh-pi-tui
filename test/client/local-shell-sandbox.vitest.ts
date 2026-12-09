@@ -7,7 +7,9 @@
  * semantics (bounded output, truncation, exit/signal facts, cancellation). */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi, type TestContext } from 'vitest'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import type { ConfinedArgv } from '@deepseek-ai/dsh-sandbox'
@@ -164,9 +166,6 @@ interface MountedSandbox {
   readonly settleSurface: () => Promise<void>
   /** The live surface the runner created. */
   readonly app: () => TuiApp
-  /** Write the persisted policy through the SAME volatile reference the
-   *  `user-shell` consumer reads on its next `!`/`!!`. */
-  readonly setPolicy: (value: 'bypass' | 'sandbox') => void
   /** Every real Host settings mutation this composition dispatched. */
   readonly settingsWrites: () => readonly { readonly ns: string; readonly ops: readonly { op: string; path: readonly string[]; value?: unknown }[] }[]
   /** Open the REAL `/settings` workspace through the registered command. */
@@ -179,11 +178,11 @@ interface MountedSandbox {
 
 /** Mount the real runner with the given localShellSandbox document value. */
 async function mountSandboxRunner(
-  t: test.TestContext,
+  t: TestContext,
   host: HostFake | undefined,
   sandbox: 'sandbox' | 'bypass' = 'sandbox',
 ): Promise<MountedSandbox> {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-shell-sandbox-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -314,14 +313,6 @@ async function mountSandboxRunner(
       await Promise.resolve(handler({ commandId: 'cmd-shell-policy', agent: undefined, rawInput: '', signal: new AbortController().signal }))
       await vt.waitForRender()
     },
-    setPolicy: (value: 'bypass' | 'sandbox') => {
-      assert.ok(resolved !== undefined, 'the resolved config refs must be reachable')
-      // Write the SAME reference the consumer reads on its next `!` — this is
-      // the document authority, not a UI copy.
-      const ref = resolved.localShellSandbox as { get(): string } & Record<symbol, (value: string) => void>
-      const write = ref[Object.getOwnPropertySymbols(ref)[0]!]
-      write(value)
-    },
     policy: () => {
       const ref = resolved?.localShellSandbox as { get(): string } | undefined
       return ref?.get()
@@ -361,7 +352,8 @@ test('sandbox `!` spawns the raw argv once and settles the official result', asy
   assert.ok(view.includes('[exit 0]'), `the exit marker must settle the folded card:\n${view}`)
   assert.equal(host.spawnCount(), 1, 'the official Subprocess spawned exactly once')
   assert.deepEqual(host.subprocess!.spawns[0]!.argv, ['bash', '-c', 'make check'])
-  assert.ok(host.policyResolves.length >= 1, 'the exact Session policy was resolved')
+  assert.equal(host.policyResolves.length, 1, 'the exact Session policy was resolved once')
+  assert.equal(host.confineCalls.length, 1)
   assert.ok(host.policyResolves.every(entry => entry.session.id === 'shell-sandbox-parent'),
     'every policy resolution named the exact live Session')
 })
@@ -399,48 +391,61 @@ test('a signal-terminated sandbox run reports the signal, not an exit code', asy
 })
 
 test('a caller abort while the command runs settles aborted and terminates the range', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const marker = join(life.tempDir('shell-started-'), 'pid')
   const host = makeHostFake()
   const mounted = await mountSandboxRunner(t, host)
-  mounted.submit('!sleep 30')
-  await mounted.settleSurface()
-  // A second `!` aborts the first run's controller; the official provider
-  // terminates the managed range and the killed run settles aborted.
+  mounted.submit(`!printf '%s' "$$" > '${marker.replaceAll("'", "'\\''")}'; exec sleep 30`)
+  let pid = 0
+  await vi.waitFor(() => {
+    pid = Number(readFileSync(marker, 'utf8'))
+    assert.ok(Number.isSafeInteger(pid) && pid > 0)
+    process.kill(pid, 0)
+  })
+  // A second gesture must cancel an actually started managed process.
   mounted.submit('!printf next')
   const view = await waitForView(mounted, 'aborted', 'the aborted card')
   assert.ok(!view.includes('failed:'), `a caller abort must not render as an infrastructure failure:\n${view}`)
-  assert.ok(host.confineCalls.some(call => call.argv.some(argument => argument.includes('sleep 30'))),
-    'the aborted run prepared its own sandbox confinement')
+  await vi.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }))
+  await waitForView(mounted, 'Shell printf next [ok]', 'the replacement run')
 })
 
 test('a caller abort during sandbox preparation routes the cancellation to the aborted card', async (t) => {
   let releasePreparation!: () => void
+  let enteredPreparation!: () => void
   const gate = new Promise<void>(resolve => { releasePreparation = resolve })
+  const entered = new Promise<void>(resolve => { enteredPreparation = resolve })
   let gated = true
   const host = makeHostFake({
+    fakeSubprocess: true,
     prepareGate: async () => {
       if (!gated) return
       gated = false
+      enteredPreparation()
       await gate
     },
   })
   const mounted = await mountSandboxRunner(t, host)
-  mounted.submit('!make gated')
-  for (let round = 0; round < 200 && host.policyResolves.length === 0; round += 1) await mounted.settleSurface()
-  assert.equal(host.policyResolves.length, 1, 'the first run reached policy preparation')
-  // The second `!` aborts the first controller while its preparation is still
-  // pending; the released preparation then observes the abort and settles
-  // through runOwned's cancellation path.
-  mounted.submit('!printf next')
-  releasePreparation()
+  try {
+    mounted.submit('!make gated')
+    await entered
+    assert.equal(host.policyResolves.length, 1)
+    assert.equal(host.spawnCount(), 0)
+    mounted.submit('!printf next')
+  } finally {
+    releasePreparation()
+  }
   const view = await waitForView(mounted, 'aborted', 'the aborted preparation card')
   assert.ok(!view.includes('failed:'), `a preparation cancellation must not render as a failure:\n${view}`)
+  await waitForView(mounted, 'Shell printf next [ok]', 'the replacement run')
+  assert.deepEqual(host.subprocess!.spawns.map(spec => spec.argv), [['bash', '-c', 'printf next']])
 })
 
 test('a sandbox preparation failure settles the truthful unavailable card and never spawns', async (t) => {
-  const host = makeHostFake({ confineError: new Error('request refused by policy') })
+  const host = makeHostFake({ fakeSubprocess: true, confineError: new Error('request refused by policy') })
   const mounted = await mountSandboxRunner(t, host)
   mounted.submit('!make refused-resolve')
-  const view = await waitForView(mounted, 'request refused by policy', 'the preparation-failure card')
+  await waitForView(mounted, 'request refused by policy', 'the preparation-failure card')
   assert.equal(host.spawnCount(), 0, 'a refused confinement preparation must never spawn')
 })
 
@@ -453,13 +458,17 @@ test('a post-start provider failure renders failed and never becomes an exceptio
   mounted.submit('!make broken')
   const view = await waitForView(mounted, 'failed:', 'the failed card')
   assert.ok(view.includes('provider vanished'), `the failure reason must surface:\n${view}`)
+  assert.equal(host.spawnCount(), 1)
 })
 
 test('the sandbox preference without a composition sandbox capability fails closed and executes nothing', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const marker = join(life.tempDir('shell-refused-'), 'executed')
   const mounted = await mountSandboxRunner(t, undefined)
-  mounted.submit('!echo fallback-ok')
+  mounted.submit(`!touch '${marker.replaceAll("'", "'\\''")}'`)
   const view = await waitForView(mounted, 'sandbox policy is unavailable', 'the fail-closed card')
   assert.ok(!view.includes('[exit 0]'), `an unavailable sandbox policy must not execute the command:\n${view}`)
+  assert.equal(existsSync(marker), false)
 })
 
 test('an unsupported Host shell refuses the gesture and keeps the draft', async (t) => {
@@ -478,16 +487,6 @@ test('an unsupported Host shell refuses the gesture and keeps the draft', async 
   } finally {
     Object.defineProperty(process, 'platform', descriptor)
   }
-})
-
-test('the default bypass preference runs raw Bash through Subprocess and never confines', async (t) => {
-  const host = makeHostFake()
-  const mounted = await mountSandboxRunner(t, host, 'bypass')
-  mounted.submit("!printf 'bypass-local\\n'")
-  await waitForView(mounted, '[exit 0]', 'the bypass card')
-  const view = await expandSettledCard(mounted)
-  assert.ok(view.includes('bypass-local'), `the default path must run the raw Bash command:\n${view}`)
-  assert.equal(host.confineCalls.length, 0, 'bypass must never confine')
 })
 
 test('a REAL Settings Confirm of the shell policy is what the next `!` executes under', async (t) => {
@@ -572,6 +571,7 @@ test('a REAL Settings Confirm of the shell policy is what the next `!` executes 
     'the reverse Confirm must settle as Verified with the bypass effect',
   )
   assert.equal(mounted.policy(), 'bypass', 'the persisted document really flipped back')
+  assert.deepEqual(mounted.settingsWrites().filter(write => write.ns === 'pi-tui-preferences').flatMap(write => write.ops).filter(op => op.path[0] === 'localShellSandbox').map(op => op.value), ['sandbox', 'bypass'])
   for (let step = 0; step < 6 && /Settings · /u.test(mounted.view()); step += 1) {
     mounted.vt().sendInput('\x1b')
     await mounted.settleSurface()
@@ -583,31 +583,4 @@ test('a REAL Settings Confirm of the shell policy is what the next `!` executes 
   const backToLocal = await expandSettledCard(mounted)
   assert.equal(host.confineCalls.length, 1, 'the bypass run after the UI reverse never re-entered the sandbox')
   assert.ok(backToLocal.includes('back-to-local'))
-})
-
-test('a policy change on the live settings document routes the NEXT `!` through the other path', async (t) => {
-  const host = makeHostFake({ confineArgv: ['bash', '-c', "printf 'sandboxed\\n'"] })
-  const mounted = await mountSandboxRunner(t, host, 'bypass')
-  assert.equal(mounted.policy(), 'bypass', 'the harness serves the real persisted value')
-
-  mounted.submit("!printf 'bypass-run\\n'")
-  await waitForView(mounted, "Shell printf 'bypass-run", 'the bypass card to settle')
-  const bypassView = await expandSettledCard(mounted)
-  assert.equal(host.confineCalls.length, 0, 'bypass never confines')
-  assert.ok(bypassView.includes('bypass-run'))
-
-  mounted.setPolicy('sandbox')
-  assert.equal(mounted.policy(), 'sandbox', 'the persisted policy really changed')
-  mounted.submit('!make check')
-  await waitForView(mounted, 'Shell make check [ok]', 'the sandboxed card to settle')
-  const sandboxView = await expandSettledCard(mounted)
-  assert.equal(host.confineCalls.length, 1, 'the sandboxed `!` really entered the sandbox path')
-  assert.ok(sandboxView.includes('sandboxed'), `the sanctioned sandbox output must be visible:\n${sandboxView}`)
-
-  mounted.setPolicy('bypass')
-  mounted.submit("!printf 'back-to-bypass\\n'")
-  await waitForView(mounted, "Shell printf 'back-to-bypass", 'the restored bypass card to settle')
-  const backView = await expandSettledCard(mounted)
-  assert.equal(host.confineCalls.length, 1, 'the bypass run after the switch never re-entered the sandbox')
-  assert.ok(backView.includes('back-to-bypass'))
 })

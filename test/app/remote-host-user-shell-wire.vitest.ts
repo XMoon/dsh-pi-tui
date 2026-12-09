@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { RemoteHostShellCompletionPort } from '../../src/runtime/remote/host-shell-completion-remote.ts'
@@ -74,7 +74,7 @@ function shellQuote(value: string): string {
 }
 
 test('one authenticated one-shot Gateway invocation returns bounded output and the real exit fact', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-f1-real-gateway-shell')
   try {
     const sessionId = 'm6-f1-real-gateway-shell-session'
@@ -108,7 +108,7 @@ test('one authenticated one-shot Gateway invocation returns bounded output and t
 })
 
 test('raw Bash `$!`/`wait` and separate stdout/stderr FDs cross the Remote one-shot result', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-f1-real-gateway-shell-wait')
   try {
     const sessionId = 'm6-f1-real-gateway-shell-wait-session'
@@ -139,7 +139,7 @@ test('raw Bash `$!`/`wait` and separate stdout/stderr FDs cross the Remote one-s
 })
 
 test('a cancellation aborts the one-shot Host run and cleans up the managed range once', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-f1-real-gateway-shell-cancel')
   const scratch = life.tempDir('f1-wire-cancel-')
   const counter = join(scratch, 'invocations.txt')
@@ -166,18 +166,14 @@ test('a cancellation aborts the one-shot Host run and cleans up the managed rang
         policy: 'bypass',
         signal: controller.signal,
       })
-      for (let attempt = 0; attempt < 200 && !existsSync(childPidFile); attempt += 1) {
-        await new Promise(resolve => setTimeout(resolve, 25))
-      }
+      await waitFor('the Host publishes its child PID', () => existsSync(childPidFile) && /^\d+$/u.test(readFileSync(childPidFile, 'utf8').trim()), 5_000)
       assert.equal(existsSync(counter), true, 'the Host command really started once')
       const childPid = Number(readFileSync(childPidFile, 'utf8').trim())
       assert.ok(Number.isInteger(childPid) && childPid > 0, 'the background child pid was published')
       assert.equal(isAlive(childPid), true, 'the managed background child is alive before cancellation')
       controller.abort()
       await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError')
-      for (let attempt = 0; attempt < 400 && isAlive(childPid); attempt += 1) {
-        await new Promise(resolve => setTimeout(resolve, 25))
-      }
+      await waitFor('managed background child exits', () => !isAlive(childPid), 10_000)
       assert.equal(isAlive(childPid), false, 'the managed range (including the background child) was cleaned up')
       assert.equal(readFileSync(counter, 'utf8'), 'x', 'the cancelled Host command is never replayed')
     } finally {
@@ -189,18 +185,22 @@ test('a cancellation aborts the one-shot Host run and cleans up the managed rang
 })
 
 test('the official Gateway denies a real non-owner Peer before Host dispatch', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-f1-gateway-viewer-shell-refusal')
   const signal = new AbortController().signal
   const peer = wire.host.ctx.connection.createPeer({ principal: { kind: 'test-guest', guest: 'm6-f1-viewer' }, interactions: 'none' })
   assert.notEqual(peer.principal.kind, 'owner')
   try {
     const endpoint = 'piTuiHostUserShell/run'
+    const sessionId = 'shell-permission-target'
+    const cwd = await createSession(wire, sessionId)
+    const marker = join(life.tempDir('shell-permission-marker-'), 'owner-only')
+    const command = `printf x > ${shellQuote(marker)}`
     const payload = {
       args: {
-        sessionId: 'not-a-live-session',
-        expectedCwd: process.cwd(),
-        command: 'touch should-never-exist',
+        sessionId,
+        expectedCwd: cwd,
+        command,
         policy: 'bypass',
       },
     }
@@ -220,6 +220,10 @@ test('the official Gateway denies a real non-owner Peer before Host dispatch', a
     assert.ok(refusal instanceof Error, 'the real non-owner call is refused before Host dispatch')
     assert.equal((refusal as Error & { code?: string }).code, 'remote-access/denied')
     assert.match((refusal as Error).message, /piTuiHostUserShell\/run: access denied \(no-allow\)/u)
+    assert.equal(existsSync(marker), false)
+    const admitted = await wire.shell.execute({ sessionId, cwd, command, policy: 'bypass', signal })
+    assert.equal(admitted.kind, 'settled')
+    assert.equal(readFileSync(marker, 'utf8'), 'x')
   } finally {
     await peer.dispose()
     await wire.dispose()
@@ -227,7 +231,7 @@ test('the official Gateway denies a real non-owner Peer before Host dispatch', a
 })
 
 test('the same authenticated Host namespace answers read-only Host completion', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-f1-real-gateway-completion')
   const sessionId = 'm6-f1-real-gateway-completion-session'
   try {
@@ -260,7 +264,7 @@ test('the same authenticated Host namespace answers read-only Host completion', 
 })
 
 test('a sessionless Workspace target answers from the official Host workspaceRegistry without a Session', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-g14-real-gateway-completion-workspace')
   try {
     // The Workspace root is the fixture anchor; a unique Host-side file makes
@@ -440,8 +444,10 @@ test('the Remote adapter maps a refusal to unavailable and keeps the Host messag
 })
 
 test('a lost one-shot response is an unknown outcome, never a replay', async () => {
-  const port = new RemoteHostUserShellPort(fakeNamespace(async () => { throw new Error('carrier lost') }), generationOf())
+  let calls = 0
+  const port = new RemoteHostUserShellPort(fakeNamespace(async () => { calls++; throw new Error('carrier lost') }), generationOf())
   await assert.rejects(() => port.execute(requestOf()), HostUserShellOutcomeUnknownError)
+  assert.equal(calls, 1, 'an indeterminate execution must never replay')
   const gatewayFailure = new RemoteHostUserShellPort(fakeNamespace(async () => ({
     ok: false,
     error: { code: 'gateway/invocation-unavailable', message: 'unavailable' },
@@ -482,12 +488,14 @@ test('a settled reply that lands after the Connection generation changed is UNKN
 test('a settled one-shot result crosses the adapter unchanged and a disconnected Host is unavailable', async () => {
   const port = new RemoteHostUserShellPort(fakeNamespace(async () => ({ ok: true, value: settledOutcome })), generationOf())
   assert.deepEqual(await port.execute(requestOf()), { kind: 'settled', result: settledOutcome.result })
+  let dispatched = 0
   const disconnected = new RemoteHostUserShellPort(
-    fakeNamespace(async () => ({ ok: true, value: settledOutcome })),
+    fakeNamespace(async () => { dispatched++; return { ok: true, value: settledOutcome } }),
     { getSnapshot: () => undefined, subscribe: () => () => {} },
   )
   const outcome = await disconnected.execute(requestOf())
   assert.equal(outcome.kind, 'unavailable')
   if (outcome.kind !== 'unavailable') throw new Error('expected an unavailable disconnected Host')
   assert.equal(outcome.reason.reason, 'carrier-gap')
+  assert.equal(dispatched, 0)
 })
