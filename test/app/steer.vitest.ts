@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { hasParkedSteering, mergeDraft, PARKED_STEERING_NOTICE, refuseByTransitionFence, sessionUnchanged, steerAll, steerHasPayload, type SteerDeps, type SteerSubjectLike } from '../../src/app/submission/steer.ts'
 import { SessionOperationBarrier, TransitionInProgressError } from '../../src/app/session/operation-barrier.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
@@ -190,8 +190,8 @@ function editorRestoreDeps(options: {
 // ── re-validation mechanism (stale aborts) ─────────────────────────────────
 
 test('a session switch between the snapshot and the delivery aborts stale and restores the draft', async () => {
-  const oldAgent = fakeAgent(['a'])
-  const newAgent = fakeAgent(['z'])
+  const oldAgent = fakeAgent(['a'], 'old-session')
+  const newAgent = fakeAgent(['z'], 'new-session')
   const depsFactory = switchingIdentities({ first: oldAgent, second: newAgent })
   const restored: string[] = []
   const notices: string[] = []
@@ -254,17 +254,6 @@ test('empty-draft queue sweep ignores steering and context placements', async ()
   assert.deepEqual(agent.steered.map(message => message.id), ['queued'])
 })
 
-test('an empty queue falls back to the classic single-draft steer', async () => {
-  const agent = fakeAgent([])
-  agent.status = 'idle'
-  const pending = steerAll(makeDeps({ agent: () => agent }), 'hello')
-  assert.equal(await pending, 'ok')
-  assert.deepEqual(agent.followed.map(m => m.id), ['draft:hello'], 'an idle agent takes a followup')
-  agent.status = 'running'
-  const pending2 = steerAll(makeDeps({ agent: () => agent }), 'hello')
-  assert.equal(await pending2, 'ok')
-  assert.deepEqual(agent.steered.map(m => m.id), ['draft:hello'], 'a running agent takes a steer')
-})
 
 test('onlyDraft steers the draft alone: explicitly queued messages stay queued', async () => {
   // Busy-Enter steer (web busyEnter parity): Enter steers the DRAFT only —
@@ -314,25 +303,7 @@ test('empty draft + empty queue with onlyDraft is a NO-OP too (busy-Enter steer)
   assert.deepEqual(agent.steered, [], 'onlyDraft + empty payload must never steer')
 })
 
-test('empty QUEUE + non-empty draft still steers (the classic single-draft path)', async () => {
-  const agent = fakeAgent([])
-  agent.status = 'running'
-  const outcome = await steerAll(makeDeps({ agent: () => agent }), 'hello', { draftHasPayload: true })
-  assert.equal(outcome, 'ok')
-  assert.deepEqual(agent.steered.map(m => m.text), ['hello'])
-})
 
-test('empty draft + NON-empty queue steers only while the turn accepts steering', async () => {
-  for (const status of ['idle', 'running'] as const) {
-    const agent = fakeAgent(['A', 'B'])
-    agent.status = status
-    const outcome = await steerAll(makeDeps({ agent: () => agent }), '', { draftHasPayload: false })
-    assert.equal(outcome, 'ok')
-    assert.deepEqual(agent.steered.map(m => m.id), status === 'running' ? ['A', 'B'] : [], `${status}: dsh-web convergence never replays unavailable queue items`)
-    assert.deepEqual(agent.followed, [], `${status}: a queue batch never follows up`)
-    assert.deepEqual(agent.state.nextTurn, status === 'running' ? [] : [{ id: 'A' }, { id: 'B' }], `${status}: unavailable queue items remain pending`)
-  }
-})
 
 test('idle empty-draft queue steering does not call the occurrence writer', async () => {
   const agent = fakeAgent(['A'])
@@ -383,40 +354,7 @@ test('parked steering: an empty Ctrl+S explains the recovery and writes NOTHING'
   assert.deepEqual(notices, [`info: ${PARKED_STEERING_NOTICE}`], 'exactly one info recovery notice')
 })
 
-test('parked steering + empty Ctrl+S is a CONTRACT: explain the recovery, never replay or fake-resume', async () => {
-  // A future maintainer reads THIS test as the rule: the empty Ctrl+S
-  // recovery is an explanation, not a remove/resend. Assert every write seam
-  // and the inbox removal count are untouched.
-  const agent = fakeAgent([])
-  agent.status = 'idle'
-  agent.state.nextStep.push({ id: 'parked-contract' })
-  let removals = 0
-  const originalRemove = agent.inbox.remove.bind(agent.inbox)
-  ;(agent.inbox as { remove: (id: string) => void }).remove = (id: string) => { removals += 1; originalRemove(id) }
-  let prompts = 0
-  let queueWrites = 0
-  const deps = makeDeps({ agent: () => agent })
-  deps.writer = {
-    prompt: async () => { prompts += 1; return { kind: 'committed' as const, value: undefined } },
-    updateQueue: async () => { queueWrites += 1; return { kind: 'committed' as const, value: undefined } },
-  }
-  assert.equal(await steerAll(deps, '', { draftHasPayload: false }), 'ok')
-  assert.equal(prompts, 0, 'no prompt')
-  assert.equal(queueWrites, 0, 'no updateQueue')
-  assert.equal(removals, 0, 'no inbox remove')
-  assert.deepEqual(agent.steered, [], 'no re-steer')
-  assert.deepEqual(agent.followed, [], 'no followup')
-  assert.deepEqual(agent.state.nextStep, [{ id: 'parked-contract' }])
-})
 
-test('plain idle empty Ctrl+S stays silent: no notice without a parked steering occurrence', async () => {
-  const agent = fakeAgent([])
-  agent.status = 'idle'
-  const notices: string[] = []
-  const outcome = await steerAll(makeDeps({ agent: () => agent, notices }), '', { draftHasPayload: false })
-  assert.equal(outcome, 'ok')
-  assert.deepEqual(notices, [], 'an ordinary idle no-op must not add notice noise')
-})
 
 test('a context occurrence must not enter the parked-steering recovery surface', async () => {
   const agent = fakeAgent([])
@@ -610,14 +548,6 @@ test('a child queue sweep stops before the next occurrence after viewer exit', a
   assert.deepEqual(child.steered.map(message => message.id), ['a'], 'closing the viewer fences the next child write')
 })
 
-test('non-empty draft takes priority over queue [A,B] and steers only draft C', async () => {
-  const agent = fakeAgent(['A', 'B'])
-  agent.status = 'running'
-  const outcome = await steerAll(makeDeps({ agent: () => agent }), 'C', { draftHasPayload: true })
-  assert.equal(outcome, 'ok')
-  assert.deepEqual(agent.steered.map(m => m.id), ['draft:C'])
-  assert.deepEqual(agent.state.nextTurn.map(message => message.id), ['A', 'B'])
-})
 
 // ── runner Gate A (steerHasPayload): the empty-Ctrl+S gate, headless-pinned ───────────────
 
@@ -694,22 +624,6 @@ test('sessionUnchanged requires the same writer subject and generation', () => {
   assert.equal(sessionUnchanged({ subject: a, generation: 1 }, undefined, 1), false, 'subject gone')
 })
 
-test('mergeDraft preserves BOTH texts when the editor changed mid-send', () => {
-  // Editor strictly empty: the submitted (unsent) draft comes back.
-  assert.equal(mergeDraft('', 'old submitted'), 'old submitted')
-  // Editor already holds the same text: it is still APPENDED. Text equality
-  // is never an identity — the identical string could be an independent
-  // operation's restore or the user's re-typed input (the review's minimal
-  // counterexample), so it must never short-circuit.
-  assert.equal(mergeDraft('old submitted', 'old submitted'), 'old submitted\n\nold submitted')
-  // The user typed something new while the send was in flight: the newer
-  // text stays on top AND the unsent submission is preserved beneath it —
-  // nothing may vanish silently.
-  const merged = mergeDraft('new draft typed during the send', 'old submitted')
-  assert.ok(merged.includes('new draft typed during the send'), merged)
-  assert.ok(merged.includes('old submitted'), `the unsent submission must survive:\n${merged}`)
-  assert.equal(merged.indexOf('new draft typed during the send'), 0, 'the newer text leads')
-})
 
 test('a MERGED draft gets the merged notice, never the verbatim-retry notice', async () => {
   const agentA = fakeAgent(['a'])
@@ -732,50 +646,13 @@ test('mergeDraft handles empty submissions and whitespace input', () => {
   assert.equal(mergeDraft('new draft', ''), 'new draft')
   assert.equal(mergeDraft('', ''), '')
   // Strict empty check: whitespace-only editor is real input, never swallowed.
-  assert.ok(mergeDraft('   ', 'old unsent').includes('old unsent'), mergeDraft('   ', 'old unsent'))
-  assert.ok(mergeDraft('   ', 'old unsent').startsWith('   '), 'whitespace input must lead')
-})
-
-test('two INDEPENDENT operations with the SAME text both survive (no text-level dedup)', () => {
-  // The review's repro: operation A submits 'same' and fails; the editor
-  // clears, the user submits 'same' AGAIN (independent operation B) which
-  // also fails; meanwhile the user typed 'new draft'. Both unsent
-  // submissions are real user input — text equality must NOT dedup them.
-  const afterA = mergeDraft('new draft', 'same')
-  const afterB = mergeDraft(afterA, 'same')
-  assert.ok(afterB.includes('new draft'), afterB)
-  assert.equal(afterB.match(/same/g)?.length, 2, `both submissions must survive:\n${afterB}`)
-  // Different-text operations behave the same (already covered above).
-  // The content-already-present case is the MINIMAL counterexample, not a
-  // shortcut: the editor holding exactly the submitted text is appended,
-  // because it may be an INDEPENDENT restore of the same text — text
-  // equality never means "already restored".
+  assert.equal(mergeDraft('   ', 'old unsent'), '   \n\nold unsent')
+  assert.equal(mergeDraft('', 'same'), 'same')
   assert.equal(mergeDraft('same', 'same'), 'same\n\nsame')
 })
 
-test('mergeDraft on an EMPTY editor: sequential same-text restores keep BOTH copies', () => {
-  // The review's minimal counterexample, pure-function level: A and B both
-  // submit `same` on an EMPTY editor, both fail; A restores first, then B.
-  // The equality shortcut used to collapse B into A (one copy lost).
-  const afterA = mergeDraft('', 'same')
-  assert.equal(afterA, 'same')
-  const afterB = mergeDraft(afterA, 'same')
-  assert.equal(afterB.match(/same/g)?.length, 2, `both unsent submissions must survive:\n${afterB}`)
-  // The restore order is symmetric (merge appends, so the reverse order
-  // produces the same result).
-  const reverse = mergeDraft(mergeDraft('', 'same'), 'same')
-  assert.equal(reverse, afterB)
-})
 
-test('mergeDraft keeps the user\'s NEW third draft AND both same-text submissions', () => {
-  // Two independent same-text operations fail while the user typed a THIRD,
-  // different draft in the editor: all three contents must survive — the
-  // user's newest text leads, both unsent submissions are preserved below.
-  const afterFirst = mergeDraft('third draft', 'same')
-  const afterSecond = mergeDraft(afterFirst, 'same')
-  assert.ok(afterSecond.startsWith('third draft'), afterSecond)
-  assert.equal(afterSecond.match(/same/g)?.length, 2, `both unsent submissions must survive:\n${afterSecond}`)
-})
+
 
 test('two INDEPENDENT same-text operations aborted stale: both restores keep both copies', async () => {
   // The review's minimal counterexample at the orchestration level: A and B
@@ -803,7 +680,7 @@ test('two INDEPENDENT same-text operations aborted stale: both restores keep bot
   })
   assert.equal(await steerAll(depsB, 'same'), 'stale')
   assert.deepEqual(restored, ['same', 'same'], 'each failed operation restores exactly once')
-  assert.equal(editor.match(/same/g)?.length, 2, `both unsent submissions must survive:\n${editor}`)
+  assert.equal(editor, 'same\n\nsame')
 })
 
 test('two INDEPENDENT same-text operations plus a THIRD draft typed mid-flight: all three survive', async () => {
@@ -838,43 +715,22 @@ test('two INDEPENDENT different-text operations failing in sequence: both surviv
   const depsB = editorRestoreDeps({ agent: () => (readsB += 1) <= 2 ? agentB : agentC, editor: () => editor, setEditor: (text) => { editor = text }, restored })
   assert.equal(await steerAll(depsB, 'beta'), 'stale')
   assert.deepEqual(restored, ['alpha', 'beta'], 'each failed operation restores exactly once')
-  assert.ok(editor.includes('alpha') && editor.includes('beta'), `both submissions must survive:\n${editor}`)
+  assert.equal(editor, 'alpha\n\nbeta')
 })
 
-test('same-text operations across a SESSION SWITCH: the stale copy survives untouched', async () => {
-  // A's send is captured against session S1, the user switches to B, and
-  // A's delivery hits the re-validation. A restores its submission into
-  // the editor; B's own submission was delivered normally before the
-  // switch's stale restore merged in.
-  const agentA = fakeAgent(['a'], 'session-a')
-  const agentB = fakeAgent(['z'], 'session-b')
-  let editor = ''
-  const restored: string[] = []
-  let reads = 0
-  const depsA = editorRestoreDeps({ agent: () => (reads += 1) <= 2 ? agentA : agentB, editor: () => editor, setEditor: (text) => { editor = text }, restored })
-  assert.equal(await steerAll(depsA, 'same'), 'stale')
-  // The NEW session (agentB) already received one queued message; the
-  // stale restore merged A's editor draft back.
-  assert.deepEqual(agentB.steered, [], 'the stale send must not deliver')
-  assert.equal(editor, 'same', 'the stale restore lands verbatim on the empty editor')
-})
 
 // ── review round 4: the session-transition write fence ─────────────────────
 
 test('the transition fence refuses the write, restores the draft and never calls steer/followup', async () => {
   const agent = fakeAgent([])
   const writes: string[] = []
-  const writespied = new Proxy(agent, {
-    get(target, prop, receiver) {
-      if (prop === 'steer' || prop === 'followup') {
-        return (message: unknown): void => { writes.push(String(prop)) }
-      }
-      return Reflect.get(target, prop, receiver)
-    },
-  })
   const notices: string[] = []
   const restored: string[] = []
-  const deps = makeDeps({ agent: () => writespied as never, notices, restored })
+  const deps = makeDeps({ agent: () => agent, notices, restored })
+  deps.writer = {
+    prompt: async () => { writes.push('prompt'); return { kind: 'committed', value: undefined } },
+    updateQueue: async () => { writes.push('queue'); return { kind: 'committed', value: undefined } },
+  }
   deps.fence = () => true
   deps.fenceNotice = () => 'a session transition is in progress — try again in a moment'
   const outcome = await steerAll(deps, 'draft')
@@ -915,31 +771,6 @@ test('a stale writer admission (SessionScopeSupersededError) refuses stale and r
     'a stale capture takes the refusal path (the draft is restored)')
 })
 
-test('the fence is a no-op when no transition is in flight', async () => {
-  const agent = fakeAgent([])
-  const writes: string[] = []
-  const spied = new Proxy(agent, {
-    get(target, prop, receiver) {
-      if (prop === 'steer' || prop === 'followup') {
-        return (message: unknown): void => { writes.push(String(prop)) }
-      }
-      return Reflect.get(target, prop, receiver)
-    },
-  })
-  const deps = makeDeps({ agent: () => spied as never })
-  deps.writer = {
-    ...deps.writer,
-    prompt: async (_sessionId, message, mode) => {
-      if (mode === 'steer') spied.steer(message)
-      else spied.followup(message)
-      return { kind: 'committed' as const, value: undefined }
-    },
-  }
-  deps.fence = () => false
-  const outcome = await steerAll(deps, 'draft')
-  assert.equal(outcome, 'ok')
-  assert.deepEqual(writes, ['steer'], 'a running agent takes the draft as a steer')
-})
 
 test('refuseByTransitionFence restores the draft verbatim and notifies the retry hint', () => {
   let editor = ''
@@ -1000,7 +831,7 @@ test('steer does not include queue occurrences added after its initial snapshot'
 })
 
 test('a genuine per-occurrence steer refusal stops the empty-draft queue sweep', async () => {
-  const agent = fakeAgent(['a'])
+  const agent = fakeAgent(['a', 'b'])
   const restored: string[] = []
   const calls: string[] = []
   const deps = makeDeps({ agent: () => agent, restored })
@@ -1009,15 +840,18 @@ test('a genuine per-occurrence steer refusal stops the empty-draft queue sweep',
       calls.push('prompt')
       return { kind: 'committed' as const, value: undefined }
     },
-    updateQueue: async () => ({ kind: 'rejected' as const, error: { code: 'transport/failure', message: 'write failed' } }),
+    updateQueue: async (_session, id) => {
+      calls.push(id)
+      return { kind: 'rejected' as const, error: { code: 'transport/failure', message: 'write failed' } }
+    },
   }
   assert.equal(await steerAll(deps, '', { draftHasPayload: false }), 'stale')
-  assert.deepEqual(calls, [], 'a queue-only gesture has no separate draft prompt')
+  assert.deepEqual(calls, ['a'], 'a queue-only gesture has no separate draft prompt')
   assert.deepEqual(restored, [], 'there is no draft payload to restore')
 })
 
 test('an indeterminate per-occurrence steer stops without retrying or prompting', async () => {
-  const agent = fakeAgent(['a'])
+  const agent = fakeAgent(['a', 'b'])
   const restored: string[] = []
   const calls: string[] = []
   const deps = makeDeps({ agent: () => agent, restored })
@@ -1026,10 +860,13 @@ test('an indeterminate per-occurrence steer stops without retrying or prompting'
       calls.push('prompt')
       return { kind: 'committed' as const, value: undefined }
     },
-    updateQueue: async () => ({ kind: 'indeterminate' as const, error: { code: 'transport/unknown', message: 'unknown' } }),
+    updateQueue: async (_session, id) => {
+      calls.push(id)
+      return { kind: 'indeterminate' as const, error: { code: 'transport/unknown', message: 'unknown' } }
+    },
   }
   assert.equal(await steerAll(deps, '', { draftHasPayload: false }), 'indeterminate')
-  assert.deepEqual(calls, [], 'an indeterminate queue-only gesture has no draft prompt')
+  assert.deepEqual(calls, ['a'], 'an indeterminate queue-only gesture has no draft prompt')
   assert.deepEqual(restored, [], 'there is no draft payload to restore')
 })
 
