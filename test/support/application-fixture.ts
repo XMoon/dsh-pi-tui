@@ -24,7 +24,6 @@
 
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import type { TestContext } from 'node:test'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Config as TuiConfig, apply as applyTui } from '../../src/index.ts'
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
@@ -79,7 +78,7 @@ export interface S4D3Application {
  *  it; without one the runner paints the production draft surface and the
  *  first submitted prompt creates the Session. */
 export async function startS4D3Application(
-  t: TestContext,
+  t: Parameters<typeof testLifecycle>[0],
   options: S4D3ApplicationOptions,
 ): Promise<S4D3Application> {
   const { sessionId, presetId, columns = 120, rows = 40, config = {}, launchCwd, prepareHost, ...hostOptions } = options
@@ -102,7 +101,7 @@ export async function startS4D3Application(
 }
 
 async function mountApplication(
-  t: TestContext,
+  t: Parameters<typeof testLifecycle>[0],
   host: OptionalBundleHost,
   vt: VirtualTerminal,
   options: { readonly sessionId?: string; readonly presetId?: string; readonly config: Record<string, unknown>; readonly launch: string },

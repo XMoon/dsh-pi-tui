@@ -162,7 +162,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['client/herdr-reporter.test.ts', 12.7],
   ['domain/footer-command-runner.test.ts', 12.5],
   ['app/focus-ui.test.ts', 12.4],
-  ['integration/runner-remote-model-preset.test.ts', 12.3],
   ['integration/tern-tsp-remote-image-result.test.ts', 12.2],
   ['app/settings-auth-end-to-end.test.ts', 12.0],
   ['app/runner-remote-presentation.test.ts', 11.9],

@@ -11,7 +11,7 @@
  * `VirtualTerminal` frames. STAND-IN: the Host config service behind the
  * ConfigPort sub-domain (records the exact semantic calls and owns the store the
  * read-back returns) — the real official settings plane is qualified by
- * `web-provider-rc2-integration.test.ts`. ABSENT: a real Session, a real model,
+ * `web-provider-rc2-integration.vitest.ts`. ABSENT: a real Session, a real model,
  * the network.
  *
  * @module @xmoon76/dsh-pi-tui/settings-web-provider.test
@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import test, { afterEach } from 'node:test'
+import { test, afterEach, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
@@ -817,7 +817,7 @@ async function closeWorkspace(h: Harness): Promise<void> {
 
 test('the workspace row reports the configured providers and opens the Web page focused', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   h.invoke('settings')
   await h.vt.waitForRender()
   await selectSettingsCategory(h.vt, 'Tools')
@@ -877,7 +877,7 @@ test('the workspace row reports the configured providers and opens the Web page 
 
 test('a failed write is reported as Could not save and never claims a save', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   h.store.failNext = 'settings mutate rejected'
   await openWebRow(h, 0)
@@ -896,13 +896,15 @@ test('a failed write is reported as Could not save and never claims a save', asy
 
 test('two confirmed intents commit in FIFO order and never overlap', async t => {
   const h = setup()
-  t.after(h.dispose)
-  h.store.writeDelayMs = 150
+  t.onTestFinished(h.dispose)
+  const release = h.holdNextWrite()
+  t.onTestFinished(release)
   await openWebPage(h)
   // Intent A (search provider): dispatched, deliberately slow.
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
   await key(h, ENTER)
+  await waitForFrame(() => h.view(), () => h.log.includes('begin:search:deepseek-search-api'), () => h.vt.waitForRender(), 'first setter entered')
   // Intent B (count 10 -> 20) while A is still in flight: it joins the SAME
   // single FIFO, so it can only START after A settled.
   await webListTop(h)
@@ -910,6 +912,9 @@ test('two confirmed intents commit in FIFO order and never overlap', async t => 
   await chooseCandidate(h, 2) // 5,10,20,50 -> 20
   const markB = settledWritesMark(h)
   await key(h, ENTER)
+  await settlePainted(h, 'queued second intent', frame => frame.includes('Saving…'))
+  assert.deepEqual(h.log, ['begin:search:deepseek-search-api'])
+  release()
   await awaitWriteSettlement(h, 'count:20', markB)
   assert.deepEqual(h.log, [
     'begin:search:deepseek-search-api',
@@ -922,39 +927,9 @@ test('two confirmed intents commit in FIFO order and never overlap', async t => 
   assert.equal(h.store.web.api.count, 20)
 })
 
-test('a resolved provider mutation the Host does not commit is Could not confirm save, never a save', async t => {
-  const h = setup()
-  t.after(h.dispose)
-  await openWebPage(h)
-  h.store.keptProviderValue = 'deepseek-official'
-  await openWebRow(h, 0)
-  await chooseCandidate(h, 2)
-  await key(h, ENTER)
-  const refused = await settlePainted(h, 'the refused mutation to paint Could not confirm save', frame =>
-    frame.includes('Could not confirm save') && !frame.includes('Saving…'))
-  assert.deepEqual(h.writes, ['search:deepseek-search-api'], 'the mutation really ran')
-  assert.equal(h.store.web.searchProvider, 'deepseek-official', 'the Host kept its own value')
-  assert.match(detailPaneText(h.vt), /the Host readback does not confirm the requested search USER selection/u,
-    `the verdict states the readback could not prove the request:\n${refused}`)
-  assert.match(refused, /The change may have been saved/u, 'the warning is the accepted-but-unproven wording')
-  assert.match(refused, /Current: DeepSeek server-side search/u, 'the Detail reports the Host value, never the request')
-  assert.doesNotMatch(refused, /Saved/u)
-
-  // The highlight returns to the value the Host HOLDS: confirming again submits
-  // the OTHER candidate (deepseek-search-api), never the rejected intent twice.
-  await webListTop(h)
-  await openWebRow(h, 0)
-  const markSecond = settledWritesMark(h)
-  await chooseCandidate(h, 2)
-  await key(h, ENTER)
-  await awaitWriteSettlement(h, 'search:deepseek-search-api', markSecond)
-  assert.deepEqual(h.writes, ['search:deepseek-search-api', 'search:deepseek-search-api'],
-    'the selector sits on the Host value, not on the rejected intent')
-})
-
 test('two confirmed selections end on the Host value when the second is not committed', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
 
   // First: server-side -> DeepSeek Search API (verified).
@@ -979,6 +954,9 @@ test('two confirmed selections end on the Host value when the second is not comm
   const refused = await settlePainted(h, 'the refused second intent', frame =>
     frame.includes('Could not confirm save') && !frame.includes('Saving…'))
   assert.equal(h.store.web.searchProvider, 'deepseek-search-api', 'the Host keeps the first selection')
+  assert.deepEqual(h.writes, ['search:deepseek-search-api', 'search:deepseek-official'])
+  assert.match(refused, /The change may have been saved/u)
+  assert.doesNotMatch(refused, /Saved/u)
   assert.match(detailPaneText(h.vt), /the Host readback does not confirm the requested search USER selection/u,
     `the verdict states the readback could not prove the request:\n${refused}`)
 
@@ -999,7 +977,7 @@ test('two confirmed selections end on the Host value when the second is not comm
 
 test('the page deeplink is reachable and Esc cancels without a write', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 1) // Web Fetch Provider
   assert.match(h.view(), /Current: HTTP/u)
@@ -1028,7 +1006,7 @@ test('the page deeplink is reachable and Esc cancels without a write', async t =
 
 test('closing and reopening the page shows the committed values', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -1045,7 +1023,7 @@ test('closing and reopening the page shows the committed values', async t => {
 
 test('an unavailable section offers no write and no candidates', async t => {
   const h = setup({ available: false })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   const page = await openWebPage(h)
   assert.match(page, /Unavailable/u, 'the rows state the unreadable authority')
   assert.match(page, /the Host Web provider settings are not available on this backend/u, 'the Detail names the real reason')
@@ -1060,7 +1038,7 @@ test('an unavailable section offers no write and no candidates', async t => {
 
 test('the credential row shows the reference and hands the Models deeplink to the root', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 8)
   const detail = h.view()
@@ -1084,7 +1062,7 @@ test('the AUTOMATIC search state reads `Search: Automatic` and an explicit Confi
   // Search API default, no candidate painted as current), and the FIRST
   // explicit Confirm issues exactly ONE real Host write verified by read-back.
   const h = setup({ searchProvider: undefined })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openOtherRows(h)
   await highlightWebRow(h)
   assert.match(h.view(), /Search: Automatic/u, 'the launcher summary states the Automatic state')
@@ -1118,7 +1096,7 @@ test('the Search Billing row is inert while AUTOMATIC: a stale Confirm writes no
   // offers NO candidate and a stale Confirm produces ZERO Host writes while
   // the stored Billing mode stays untouched.
   const h = setup({ searchProvider: undefined })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 4) // the Search Billing row
   const detail = h.view()
@@ -1138,7 +1116,7 @@ test('a Billing confirm queued while writable is REFUSED after the Host moved th
   // a Host the stale presentation no longer describes — for the SAME value
   // and for a different one, with ZERO Host writes either way.
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 4) // the Search Billing row (writable: explicit Search API)
   assert.match(h.view(), /› Automatic/u, 'the Billing row offers its candidates')
@@ -1148,7 +1126,7 @@ test('a Billing confirm queued while writable is REFUSED after the Host moved th
   // old facts and BEFORE the commit's own fresh read R2 is issued — R2 (the
   // real gate base) then observes AUTOMATIC while the page offers candidates.
   const release = h.holdRead()
-  t.after(release)
+  t.onTestFinished(release)
   await key(h, 'r') // issue the held read R1
   h.store.web.searchProvider = undefined // another Host writer: explicit -> AUTOMATIC
   release() // R1 settles its stale snapshot back: the page is ready and writable again
@@ -1174,7 +1152,7 @@ test('a Billing confirm queued while writable is REFUSED after the Host moved th
   await settlePainted(h, 'the restored writable billing row', frame =>
     frame.includes('› Automatic [current] · follows the conversation route') && !frame.includes('Loading…'))
   const release2 = h.holdRead()
-  t.after(release2)
+  t.onTestFinished(release2)
   await key(h, 'r')
   h.store.web.advanced = { searchBaseURL: 'https://gateway.example.test/deepseek/v1' } // a Host YAML override lands
   release2()
@@ -1190,7 +1168,7 @@ test('a Billing confirm queued while writable is REFUSED after the Host moved th
 
 test('a configured custom provider stays visible and offers ONLY the deployment reset', async t => {
   const h = setup({ searchProvider: 'acme-search' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   const page = await openWebPage(h)
   assert.match(page, /acme-search/u, 'the custom route is reported as-is')
   await openWebRow(h, 0)
@@ -1212,13 +1190,15 @@ test('a configured custom provider stays visible and offers ONLY the deployment 
 
 test('a billing write joins the SAME FIFO: no Web write overlaps another', async t => {
   const h = setup()
-  t.after(h.dispose)
-  h.store.writeDelayMs = 150
+  t.onTestFinished(h.dispose)
+  const release = h.holdNextWrite()
+  t.onTestFinished(release)
   await openWebPage(h)
   // Queue the (slow) provider write first.
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
   await key(h, ENTER)
+  await waitForFrame(() => h.view(), () => h.log.includes('begin:search:deepseek-search-api'), () => h.vt.waitForRender(), 'first setter entered')
   // Then confirm a Search billing choice: with ONE owner FIFO the billing write
   // starts only after the provider write settled.
   await webListTop(h)
@@ -1226,6 +1206,9 @@ test('a billing write joins the SAME FIFO: no Web write overlaps another', async
   await chooseCandidate(h, 1) // Automatic -> Account
   const markBilling = settledWritesMark(h)
   await key(h, ENTER)
+  await settlePainted(h, 'queued second intent', frame => frame.includes('Saving…'))
+  assert.deepEqual(h.log, ['begin:search:deepseek-search-api'])
+  release()
   await awaitWriteSettlement(h, 'searchBilling:account', markBilling)
   assert.deepEqual(h.log, [
     'begin:search:deepseek-search-api',
@@ -1240,7 +1223,7 @@ test('a billing write joins the SAME FIFO: no Web write overlaps another', async
 
 test('an unreadable authority after a successful read drops to Unavailable, never a stale current', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   assert.match(h.view(), /\[current\]/u, 'the first read paints the verified state')
   await closeWorkspace(h)
@@ -1260,7 +1243,7 @@ test('an unreadable authority after a successful read drops to Unavailable, neve
 
 test('a mounted but MALFORMED Web section reads as unavailable and accepts no write', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   h.store.readUndefined = true
   const page = await openWebPage(h)
   assert.match(page, /Unavailable/u, 'an unreadable section is stated, never shown as current')
@@ -1274,13 +1257,13 @@ test('a mounted but MALFORMED Web section reads as unavailable and accepts no wr
 
 test('a workspace opened while the authority is pending paints Loading…, never the previous state', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   assert.match(h.view(), /\[current\]/u, 'the settled read paints the verified state')
   await closeWorkspace(h)
 
   const release = h.holdAllReads()
-  t.after(release)
+  t.onTestFinished(release)
   h.invoke('settings')
   await h.vt.waitForRender()
   await selectSettingsCategory(h.vt, 'Tools')
@@ -1307,7 +1290,7 @@ test('a workspace opened while the authority is pending paints Loading…, never
 
 test('a new read clears the previous read ERROR: pending, not a stale Unavailable', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   h.store.readThrows = true
   await openWebPage(h)
   assert.match(h.view(), /Unavailable/u, 'the failed read is stated')
@@ -1315,7 +1298,7 @@ test('a new read clears the previous read ERROR: pending, not a stale Unavailabl
 
   h.store.readThrows = false
   const release = h.holdAllReads()
-  t.after(release)
+  t.onTestFinished(release)
   h.invoke('settings')
   await h.vt.waitForRender()
   await selectSettingsCategory(h.vt, 'Tools')
@@ -1333,14 +1316,14 @@ test('a new read clears the previous read ERROR: pending, not a stale Unavailabl
 
 test('the workspace `r` refresh re-enters pending instead of repainting the cached summary', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await key(h, ESC) // list -> Tools rows (the Web row stays selected)
   assert.match(h.view(), /Settings · Tools/u, 'Esc restored the Workspace rows level')
   assert.match(h.view(), /Search: DeepSeek ser/u, 'the settled summary is visible on the rows level (the row value column truncates the long label with an ellipsis)')
 
   const release = h.holdAllReads()
-  t.after(release)
+  t.onTestFinished(release)
   await key(h, 'r')
   const pending = h.view()
   assert.match(pending, /Loading…/u, `the refresh enters the pending state:\n${pending}`)
@@ -1352,7 +1335,7 @@ test('the workspace `r` refresh re-enters pending instead of repainting the cach
 
 test('entering the Web page paints Loading…, never the last-known value', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   assert.match(h.view(), /\[current\]/u, 'the settled page paints the verified state')
   await key(h, ESC)
@@ -1360,7 +1343,7 @@ test('entering the Web page paints Loading…, never the last-known value', asyn
 
   // The page's own mount read is held: its first frame states Loading….
   const release = h.holdAllReads()
-  t.after(release)
+  t.onTestFinished(release)
   await key(h, ENTER)
   const pending = h.view()
   assert.match(pending, /Loading…/u, `the page starts pending:\n${pending}`)
@@ -1374,7 +1357,7 @@ test('entering the Web page paints Loading…, never the last-known value', asyn
 
 test('a page reopened after a FAILED read states Loading…, not the stale error', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   h.store.readThrows = true
   await openWebPage(h)
   assert.match(h.view(), /Unavailable/u, 'the failure is stated')
@@ -1382,7 +1365,7 @@ test('a page reopened after a FAILED read states Loading…, not the stale error
 
   h.store.readThrows = false
   const release = h.holdAllReads()
-  t.after(release)
+  t.onTestFinished(release)
   await key(h, ENTER)
   const pending = h.view()
   assert.match(pending, /Loading…/u, `the reopened page is pending:\n${pending}`)
@@ -1394,7 +1377,7 @@ test('a page reopened after a FAILED read states Loading…, not the stale error
 
 test('an OLD read settling after a write never repaints the page with the pre-write state', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   assert.match(h.view(), /Current: DeepSeek server-side search/u)
   await key(h, ESC) // list -> Tools rows
@@ -1402,7 +1385,7 @@ test('an OLD read settling after a write never repaints the page with the pre-wr
   // R1 observes the pre-write Host and is held; the page's own entry read (R2)
   // supersedes it before any write.
   const releaseR1 = h.holdRead()
-  t.after(releaseR1)
+  t.onTestFinished(releaseR1)
   await key(h, 'r')
   assert.match(h.view(), /Loading…/u, 'R1 is pending on the rows level')
   await key(h, ENTER)
@@ -1428,7 +1411,7 @@ test('an OLD read settling after a write never repaints the page with the pre-wr
 
 test('a SUPERSEDED write readback never decides the verdict', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
 
   // The queue-head pre-read stays readable; the write's readback R1 observes
@@ -1438,7 +1421,7 @@ test('a SUPERSEDED write readback never decides the verdict', async t => {
   await chooseCandidate(h, 2)
   const markMutation = settledWritesMark(h)
   const releaseR1 = await dispatchWithHeldUnreadableReadback(h, () => key(h, ENTER))
-  t.after(releaseR1)
+  t.onTestFinished(releaseR1)
   await awaitWriteSettlement(h, 'search:deepseek-search-api', markMutation)
   assert.match(h.view(), /Saving…/u, 'the write really issued its verification read (R1 is pending)')
 
@@ -1461,21 +1444,21 @@ test('a SUPERSEDED write readback never decides the verdict', async t => {
 
 test('a superseded readback settling while the newer read is STILL pending never judges', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
 
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
   const markR1Write = settledWritesMark(h)
   const releaseR1 = await dispatchWithHeldUnreadableReadback(h, () => key(h, ENTER))
-  t.after(releaseR1)
+  t.onTestFinished(releaseR1)
   await awaitWriteSettlement(h, 'search:deepseek-search-api', markR1Write)
   assert.match(h.view(), /Saving…/u, 'R1 is pending')
 
   // R2 is ALSO held, so it is pending when R1 settles.
   h.store.readUndefined = false
   const releaseR2 = h.holdAllReads()
-  t.after(releaseR2)
+  t.onTestFinished(releaseR2)
   await key(h, 'r')
   assert.match(h.view(), /Loading…/u, 'the newer read R2 is still pending')
 
@@ -1496,7 +1479,7 @@ test('a superseded readback settling while the newer read is STILL pending never
 
 test('a verified billing write reads back the committed mode on its own row', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 4) // the Search Billing row
   assert.match(h.view(), /Current: Automatic/u)
@@ -1514,7 +1497,7 @@ test('a verified billing write reads back the committed mode on its own row', as
 
 test('a settled unknown in the list is not a Detail task seat: a clean parent change retires the page', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 4) // Search Billing
   await chooseCandidate(h, 1)
@@ -1531,7 +1514,7 @@ test('a settled unknown in the list is not a Detail task seat: a clean parent ch
   // Force the write's verification readback unreadable, so the settled row is a
   // visible unknown rather than a save or a refusal.
   const releasePre = h.holdRead()
-  t.after(releasePre)
+  t.onTestFinished(releasePre)
   const readsBefore = h.readCount()
   await key(h, ENTER)
   await waitForFrame(() => h.view(), () => h.readCount() >= readsBefore + 1,
@@ -1589,7 +1572,7 @@ function supersededBillingCase(
   for (const [columns, rows] of SUPERSEDED_SIZES) {
     test(`a superseded billing readback is judged by the NEWEST read at ${columns}x${rows}: ${name}`, async t => {
       const h = setup({ columns, rows, searchProvider: 'deepseek-search-api' })
-      t.after(h.dispose)
+      t.onTestFinished(h.dispose)
       await openWebPage(h)
       await openWebRow(h, 4) // the Search Billing row
       await chooseCandidate(h, 1) // Automatic -> Account
@@ -1601,7 +1584,7 @@ function supersededBillingCase(
         () => h.vt.waitForRender(), 'the queue-head fresh pre-read to be issued')
       h.store.readUndefined = true
       const releaseR1 = h.holdRead()
-      t.after(releaseR1)
+      t.onTestFinished(releaseR1)
       releasePre()
       await waitForFrame(() => h.view(), () => h.readCount() >= readsBefore + 2,
         () => h.vt.waitForRender(), 'the write readback R1 to be issued')
@@ -1610,7 +1593,7 @@ function supersededBillingCase(
       h.store.readUndefined = false
       arrangeNewest(h)
       const releaseR2 = h.holdAllReads()
-      t.after(releaseR2)
+      t.onTestFinished(releaseR2)
       // Leave the Detail (zero write): the dispatched write keeps settling in
       // the command owner, and the page's own `r` then starts the NEWER read R2.
       await key(h, ESC)
@@ -1683,7 +1666,7 @@ supersededBillingCase(
 
 test('a stored count outside the presets stays readable and navigation never rewrites it', async t => {
   const h = setup({ count: 7 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 2)
   const frame = h.view()
@@ -1700,7 +1683,7 @@ test('a stored count outside the presets stays readable and navigation never rew
 
 test('Clear in Models… is painted as a disabled fact and is never focusable', async t => {
   const h = setup({ configured: false })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER)
@@ -1720,7 +1703,7 @@ test('Clear in Models… is painted as a disabled fact and is never focusable', 
 
 test('no credential action is offered when the store is unavailable, and the bar says so', async t => {
   const h = setup({ credentialStore: false })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER)
@@ -1735,7 +1718,7 @@ test('no credential action is offered when the store is unavailable, and the bar
 
 test('a stale backend keeps the readable facts but offers no candidate and dispatches nothing', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   h.setReadiness('stale')
   await key(h, 'r') // the read is still readable; the backend is not current
@@ -1760,7 +1743,7 @@ test('a stale backend keeps the readable facts but offers no candidate and dispa
 
 test('an external clear while the cursor sits on Clear clamps it to the still-enabled action', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER) // credential Detail
@@ -1784,7 +1767,7 @@ test('an external clear while the cursor sits on Clear clamps it to the still-en
 
 test('a resize that clips the credential actions removes the Enter affordance and the hit target', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER) // credential Detail
@@ -1809,7 +1792,7 @@ test('a resize that clips the credential actions removes the Enter affordance an
 
 test('an EXTERNAL provider change after the page read is never overwritten by a stale base', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   // The page's Detail was built from the official read...
   await openWebRow(h, 0)
@@ -1832,7 +1815,7 @@ test('an EXTERNAL provider change after the page read is never overwritten by a 
 
 test('a HOST error reason with ANSI/OSC/CR/LF is sanitized at the display boundary', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   h.store.readThrows = true
   h.store.readErrorMessage = 'bad \u001b[31mhost\u001b[0m \u001b]0;pwn\u0007 line\nbreak\rcr'
   await openWebPage(h)
@@ -1848,7 +1831,7 @@ test('a HOST error reason with ANSI/OSC/CR/LF is sanitized at the display bounda
 
 test('a HOST failure reason with control text is sanitized inside the billing verdict', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 4)
   await chooseCandidate(h, 1)
@@ -1898,7 +1881,7 @@ test('the wheel scrolls a cropped list by moving the visible selection (44 and 8
 
 test('a resize that crops the highlighted candidate removes the Confirm [Enter] affordance', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 2) // count Detail
   await key(h, DOWN) // 10 -> 20
@@ -1919,7 +1902,7 @@ test('a resize that crops the highlighted candidate removes the Confirm [Enter] 
 
 test('a list wheel re-anchors the Detail on the NEW row authoritative candidates', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0) // provider Detail keeps the keyboard
   await chooseCandidate(h, 2) // DeepSeek Search API highlighted, not confirmed
@@ -1957,8 +1940,9 @@ test('a list wheel re-anchors the Detail on the NEW row authoritative candidates
 
 test('a dispatched choice write never advertises Confirm [Enter] while it is saving', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
-  h.store.writeDelayMs = 300
+  t.onTestFinished(h.dispose)
+  const release = h.holdNextWrite()
+  t.onTestFinished(release)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -1968,6 +1952,7 @@ test('a dispatched choice write never advertises Confirm [Enter] while it is sav
   assert.match(saving, /Saving…/u, `the in-flight state is painted:\n${saving}`)
   assert.doesNotMatch(saving, /Confirm \[Enter\]/u, `no Confirm is advertised while saving:\n${saving}`)
   await key(h, ENTER) // must not dispatch a second intent
+  release()
   await awaitWriteSettlement(h, 'search:deepseek-search-api', mark)
   assert.equal(h.writes.length, 1, 'Enter while saving dispatched nothing')
   assert.match(h.view(), /Saved/u)
@@ -1977,7 +1962,7 @@ test('a dispatched choice write never advertises Confirm [Enter] while it is sav
 
 test('an Enter on a credential action invalidated by a fresh read is refused and repaints first', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER) // credential Detail
@@ -2004,7 +1989,7 @@ test('an Enter on a credential action invalidated by a fresh read is refused and
 
 test('a Detail scroll projection cannot advance the painted action before the frame', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER)
@@ -2028,7 +2013,7 @@ test('a Detail scroll projection cannot advance the painted action before the fr
 
 test('a list frame cannot retain the credential action a previous Detail painted', async t => {
   const h = setup({ columns: 44, rows: 20 }) // narrow: the list frame paints no Detail at all
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER) // credential Detail, Configure painted
@@ -2049,7 +2034,7 @@ test('a list frame cannot retain the credential action a previous Detail painted
 
 test('a mouse click on a credential action invalidated by a fresh read is refused', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 8)
   await key(h, ENTER)
@@ -2071,7 +2056,7 @@ test('a mouse click on a credential action invalidated by a fresh read is refuse
 test('a long custom provider id is wholly readable in the scrollable Detail', async t => {
   const longId = `acme-${'x'.repeat(220)}-TAIL-ID`
   const h = setup({ columns: 44, rows: 8, searchProvider: longId })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0) // the provider Detail (narrow, 4 body rows)
   // The anchor reveals the CURRENT (Automatic) option, so the FIRST viewport may
@@ -2094,7 +2079,7 @@ test('a long custom provider id is wholly readable in the scrollable Detail', as
 test('a long CJK custom provider id wraps cell-safely and stays wholly readable', async t => {
   const longId = `搜索-${'提供方'.repeat(40)}-尾部标记`
   const h = setup({ columns: 44, rows: 20, searchProvider: longId })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   let frame = h.view()
@@ -2109,7 +2094,7 @@ test('a long CJK custom provider id wraps cell-safely and stays wholly readable'
 test('a long Host failure reason is wholly readable in the Detail', async t => {
   const longReason = `mutate rejected ${'r'.repeat(600)} REASON-TAIL`
   const h = setup({ columns: 80, rows: 24 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   h.store.failNext = longReason
@@ -2129,7 +2114,7 @@ test('a long Host failure reason is wholly readable in the Detail', async t => {
 
 test('the page states the automatic routing facts, billing and read-only overrides', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   const compact = (): string => h.view().replace(/[\u2500-\u257f│]/gu, ' ').replace(/\s+/gu, ' ')
   const detail = (): string => detailPaneText(h.vt)
@@ -2693,7 +2678,7 @@ async function settlePointerClick(h: Harness): Promise<void> {
 
 test('a delegated mouse Confirm is the ONE write through the existing Web FIFO', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2) // server-side -> DeepSeek Search API (draft only)
@@ -2713,7 +2698,7 @@ test('a delegated mouse Confirm is the ONE write through the existing Web FIFO',
 
 test('a Host read between the Confirm press and release writes nothing', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -2741,7 +2726,7 @@ test('a Host read between the Confirm press and release writes nothing', async t
 
 test('two mouse Confirms join the ONE FIFO and never overlap', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   // Intent A (search provider): its Host setter STARTS and is held in flight.
   const releaseA = h.holdNextWrite()
@@ -2784,8 +2769,9 @@ test('two mouse Confirms join the ONE FIFO and never overlap', async t => {
 
 test('closing the page mid-write keeps the command-owned write settling without a false Saved', async t => {
   const h = setup()
-  t.after(h.dispose)
-  h.store.writeDelayMs = 300
+  t.onTestFinished(h.dispose)
+  const release = h.holdNextWrite()
+  t.onTestFinished(release)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -2794,6 +2780,7 @@ test('closing the page mid-write keeps the command-owned write settling without 
   await settlePainted(h, 'the saving phase', frame => frame.includes('Saving…'))
   // Close the whole workspace while the Host write is still in flight.
   await closeWorkspace(h)
+  release()
   await awaitWriteSettlement(h, 'search:deepseek-search-api', mark)
   assert.equal(h.store.web.searchProvider, 'deepseek-search-api',
     'the command-owned write still settles after its page was retired')
@@ -2802,7 +2789,7 @@ test('closing the page mid-write keeps the command-owned write settling without 
 
 test('a Saving row refuses the parent rail switch; an explicit Back hides it and the late result never replays', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   const release = h.holdNextWrite()
   await openWebPage(h)
   await openWebRow(h, 0)
@@ -2850,7 +2837,7 @@ test('a Saving row refuses the parent rail switch; an explicit Back hides it and
 
 test('the Search Detail restores the deployment default through ONE official unset and re-evaluates Billing', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   assert.match(h.view(), /Current: DeepSeek Search API/u)
@@ -2878,7 +2865,7 @@ test('the Search Detail restores the deployment default through ONE official uns
 
 test('the Fetch Detail restores the deployment HTTP default and the sibling Web fields are untouched', async t => {
   const h = setup({ fetchProvider: 'deepseek-fetch-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 1)
   assert.match(h.view(), /Current: DeepSeek Fetch API/u)
@@ -2922,7 +2909,7 @@ test('the rc.5 sibling residual is reported truthfully: the reset Verifies on th
     fetchProvider: 'deepseek-fetch-api',
     restoreSelection: providerLayers({ fetchBase: 'http', fetchUser: { id: 'http' } }),
   })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 1)
   await chooseCandidate(h, 0)
@@ -2945,7 +2932,7 @@ test('the rc.5 sibling residual is reported truthfully: the reset Verifies on th
 
 test('a stale restore gesture is refused with ZERO writes after another Writer moves the USER layer', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 0) // Automatic, observed against the old Search USER pin
@@ -2964,7 +2951,7 @@ test('a stale restore gesture is refused with ZERO writes after another Writer m
 
 test('a restore gesture is refused when the deployment selection changed under it', async t => {
   const h = setup({ searchProvider: 'deepseek-search-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 0) // Automatic under a deployment with no Search provider
@@ -2983,7 +2970,7 @@ test('a restore gesture is refused when the deployment selection changed under i
 
 test('a rejected restore is attributed from a fresh read and never claims Saved', async t => {
   const h = setup({ fetchProvider: 'deepseek-fetch-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 1)
   await chooseCandidate(h, 0)
@@ -3001,12 +2988,12 @@ test('a rejected restore is attributed from a fresh read and never claims Saved'
 
 test('a restore whose read-back is unreadable is Could not confirm save, never Saved', async t => {
   const h = setup({ fetchProvider: 'deepseek-fetch-api' })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 1)
   await chooseCandidate(h, 0)
   const releaseReadback = await dispatchWithHeldUnreadableReadback(h, () => key(h, ENTER))
-  t.after(releaseReadback)
+  t.onTestFinished(releaseReadback)
   releaseReadback()
   const unknown = await settlePainted(h, 'the unreadable restore read-back', frame =>
     frame.includes('Could not confirm save') && !frame.includes('Saving…'))
@@ -3024,7 +3011,7 @@ test('a deployment-composed official Search provider is restored through the off
       fetchBase: 'http',
     }),
   })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   assert.match(h.view(), /Current: DeepSeek Search API/u)
@@ -3058,7 +3045,7 @@ test('a custom deployment selection is restorable through its ONE "Use deploymen
       fetchBase: 'http',
     }),
   })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   const detail = h.view()
@@ -3082,7 +3069,7 @@ test('an inherited custom deployment route offers no reset and no write', async 
     searchProvider: 'acme-provider-v2',
     selection: providerLayers({ searchBase: 'acme-provider-v2', fetchBase: 'http' }),
   })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   const detail = h.view()
@@ -3108,7 +3095,7 @@ test('a USER value equal to the deployment base is still an override: choosing i
       fetchBase: 'http',
     }),
   })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   assert.match(h.view(), /Current: DeepSeek server-side search/u)
@@ -3295,7 +3282,7 @@ test('a mounted Web page binds the REAL RemoteConfigPort capture to the target n
   const remote = createRemoteWebPort()
   await remote.port.describe()
   const h = setup({ remoteConfig: remote.port })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2) // DeepSeek Search API
@@ -3330,7 +3317,7 @@ test('a replaced Remote Host with the SAME revisions never receives the stale de
   const remote = createRemoteWebPort()
   await remote.port.describe()
   const h = setup({ remoteConfig: remote.port })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -3377,7 +3364,7 @@ test('an accepted Remote write whose post-receipt Host was replaced is unverifie
   const remote = createRemoteWebPort()
   await remote.port.describe()
   const h = setup({ remoteConfig: remote.port })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -3463,7 +3450,7 @@ test('an invoked unknown receipt stays outcome-unconfirmed even when the write a
   const remote = createRemoteWebPort()
   await remote.port.describe()
   const h = setup({ remoteConfig: remote.port })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0) // provider
   await chooseCandidate(h, 2)
@@ -3490,7 +3477,7 @@ test('a real Remote unknown receipt held across page disposal is diagnosed once 
   const remote = createRemoteWebPort()
   await remote.port.describe()
   const h = setup({ remoteConfig: remote.port })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2)
@@ -3518,7 +3505,7 @@ test('a real Remote unknown receipt held across page disposal is diagnosed once 
 
 test('an accepted write whose postterminal observation was revoked is unverified', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 2) // count
   await chooseCandidate(h, 2) // 20
@@ -3537,7 +3524,7 @@ test('a real Remote A→B replacement refuses an old pointer with no page read, 
   const remote = createRemoteWebPort()
   await remote.port.describe()
   const h = setup({ remoteConfig: remote.port })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 2) // count
   await chooseCandidate(h, 2) // 20
@@ -3569,7 +3556,7 @@ test('a real Remote A→B replacement refuses an old pointer with no page read, 
 
 test('the unpainted rail/child handoff admits only the real Esc and never a second seat transfer', async t => {
   const h = setup({ columns: 80, rows: 24 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   const readsBefore = h.readCount()
   // From the painted child list, yield to the rail and send a second Tab BEFORE
@@ -3594,7 +3581,7 @@ test('the unpainted rail/child handoff admits only the real Esc and never a seco
 
 test('a rejected child click never steals the rail seat; a real row click does', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await key(h, '\x1b[Z') // painted rail, the child list is the passive preview
   assert.match(h.view(), /\[Categories \(10\)\]/u)
@@ -3630,7 +3617,7 @@ test('a rejected child click never steals the rail seat; a real row click does',
 
 test('a passive single-region wheel moves the visible list, never the hidden Detail', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await pageListSelect(h, 6) // the read-only Search API Override Detail
   await key(h, ENTER)
@@ -3662,7 +3649,7 @@ test('a passive single-region wheel moves the visible list, never the hidden Det
 
 test('an admitted pointer handoff keeps the real Esc valid before the child frame paints', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await key(h, '\x1b[Z') // the painted rail owns the keyboard
   assert.match(h.view(), /\[Categories \(10\)\]/u)
@@ -3686,7 +3673,7 @@ test('an admitted pointer handoff keeps the real Esc valid before the child fram
 
 test('a buffered region round-trip cannot replay a stale Confirm', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2) // the visible, genuinely changed candidate
@@ -3709,7 +3696,7 @@ test('a buffered region round-trip cannot replay a stale Confirm', async t => {
 
 test('an explicit Detail Back abandons the unsubmitted candidate', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 0)
   await chooseCandidate(h, 2) // DeepSeek Search API draft
@@ -3726,7 +3713,7 @@ test('an explicit Detail Back abandons the unsubmitted candidate', async t => {
 
 test('a buffered region round-trip cannot replay a stale credential Enter', async t => {
   const h = setup()
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 8) // the credential Detail with a visible Configure action
   assert.match(h.view(), /› Configure in Models…/u)
@@ -3744,7 +3731,7 @@ test('a buffered region round-trip cannot replay a stale credential Enter', asyn
 
 test('a new press on a retired credential body is refused', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 8) // active credential Detail with a visible Configure target
   assert.match(h.view(), /› Configure in Models…/u)
@@ -3760,7 +3747,7 @@ test('a new press on a retired credential body is refused', async t => {
 
 test('a new press on the retired physical Back does not close the workbench', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await openWebRow(h, 8) // active credential Detail; its bar paints Back
   assert.match(h.view(), /Back \[Esc\]/u)

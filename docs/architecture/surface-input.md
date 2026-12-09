@@ -413,8 +413,8 @@ large tree is made when the work does not finish in time.
 
 Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
 `src/app/host/features/file-reference.ts` and the private
-`piTuiFileReferences` contract. Proof: `test/client/host-file-port.test.ts`,
-`test/runtime/remote/remote-host-file-port.test.ts`.
+`piTuiFileReferences` contract. Proof: `test/client/host-file-port.vitest.ts`,
+`test/runtime/remote/remote-host-file-port.vitest.ts`.
 
 ## `!` / `!!` shell input
 

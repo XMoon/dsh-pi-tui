@@ -562,7 +562,7 @@ test('the release Experimental members paint their real TUI surface and platform
   // representative same-name official:false package. The Host fact keeps it
   // Third-party, so it inherits neither the Experimental identity nor the new
   // release support copy; the mounted negative remains the existing
-  // plugin-manager-classify.test.ts same-name case.
+  // plugin-manager-classify.vitest.ts same-name case.
   const impostorName = '@deepseek-ai/dsh-experimental-forge-bundle'
   const impostorSnapshot = detachPluginManagerSnapshot({
     bundles: [{
