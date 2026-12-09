@@ -21,7 +21,7 @@
  *   reaches only the settlement payload. `persistHistoryRecord` writes
  *   `v / content / cwd / ts / sessionId` and nothing else, so no file assertion
  *   can witness the token. The same-mount settlement and token are pinned in
- *   `test/app/tern-tsp-live-mount.test.ts`, where the test owns the mount and can
+ *   `test/app/tern-tsp-history-recall-composition.vitest.ts`, where the test owns the mount and can
  *   observe its display seam directly. PiTui's boot recall is a sibling lane's
  *   contract (`test/tui/input-experience.vitest.ts`, `test/client/tui-app.test.ts`),
  *   not this official Direct TSP qualification.
@@ -36,7 +36,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
 import { waitForEditableComposer, type ComposerProbeState } from '../support/tsp-composer-readiness.ts'
@@ -61,31 +61,8 @@ interface SeedRow {
 }
 
 /** The latest controlled editor text the wire carries for `dock.composer`. */
-function composerText(fixture: DirectTspFixture): string {
-  let text = ''
-  for (const match of fixture.pane.output.text().matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    const frame = JSON.parse(match[1]!) as { ops: unknown[][] }
-    for (const op of frame.ops) {
-      if (op[0] === 'add') {
-        const node = op[4] as { c?: Array<{ id?: string; p?: { text?: string } }> } | undefined
-        const editor = node?.c?.find(child => child.id === 'dock.composer')
-        if (editor?.p?.text !== undefined) text = editor.p.text
-      } else if (op[0] === 'set' && op[1] === 'dock.composer') {
-        const props = op[2] as { text?: string }
-        if (props.text !== undefined) text = props.text
-      } else if (op[0] === 'text' && op[1] === 'dock.composer') {
-        text = op[2] === 'append' ? text + (op[3] as string) : (op[3] as string)
-      }
-    }
-  }
-  return text
-}
-
-/** The UTF-16 caret the folded wire currently carries for `dock.composer`. */
-function composerCursor(fixture: DirectTspFixture): number {
-  const editor = wireNodes(fixture.pane).find(node => node.id === 'dock.composer')
-  return editor === undefined ? -1 : Number(editor.p.cursor ?? 0)
-}
+function composerText(fixture: DirectTspFixture): string { return composerState(fixture).text }
+function composerCursor(fixture: DirectTspFixture): number { return composerState(fixture).cursor }
 
 /**
  * The composer's `text`/`cursor` from ONE folded wire snapshot: the readiness
@@ -249,11 +226,12 @@ async function realPng(): Promise<Uint8Array> {
 }
 
 test('a real TSP Enter persists through the production owner with the FINAL session id, and an identical repeat is a policy SKIP with no second row or recall position', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'] })
   const prompts: Array<{ sessionId: string; mode: string }> = []
   const recorder = fixture.recordPrompts(call => { prompts.push({ sessionId: call.sessionId, mode: call.mode }) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     assert.deepEqual(historyRows(fixture.workRoot), [], 'the store starts empty')
 
@@ -261,11 +239,15 @@ test('a real TSP Enter persists through the production owner with the FINAL sess
     await waitFor('the first prompt write', () => prompts.length === 1, 30_000)
     // The write is synchronous inside the owner's detached task, so the row is
     // on disk once that submission settled.
+    await historyRowsFor(fixture, 'shared recall chain', prompts[0]!.sessionId)
     const afterFirst = historyRows(fixture.workRoot)
     assert.deepEqual(afterFirst.map(row => row.content), ['shared recall chain'],
       'the production owner appended exactly one real row')
     assert.equal(afterFirst[0]!.sessionId, prompts[0]!.sessionId,
       'the row carries the session the submission itself ensured — the deferred-start gate still holds through the TSP path')
+    const raw = afterFirst[0]! as Record<string, unknown>
+    assert.deepEqual(Object.keys(raw).sort(), ['content', 'cwd', 'sessionId', 'ts', 'v', 'writeId'], 'the persisted schema carries write provenance, not the occurrence token')
+    assert.equal(typeof raw.writeId, 'string')
 
     // The SECOND identical Enter is a real business submission (the writer runs,
     // the model turn happens) that the per-file consecutive dedupe SKIPS: one
@@ -288,75 +270,11 @@ test('a real TSP Enter persists through the production owner with the FINAL sess
     await arrow(fixture, DOWN, { text: 'my own draft', cursor: 12 })
     assert.deepEqual(historyRows(fixture.workRoot).map(row => row.content), ['shared recall chain'],
       'the skipped second occurrence did not materialize as a second file row')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
-
-test('an input that really carries a staged attachment is delivered but persists no plain-text row (the real policy, not an injected predicate)', async (t) => {
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['ok'], nativeImages: true })
-  const prepared: Array<{ content: unknown }> = []
-  const recorder = fixture.recordPrompts(call => { prepared.push(call.message as { content: unknown }) })
-  try {
-    const pastedPath = join(fixture.workRoot, 'staged-shot.png')
-    writeFileSync(pastedPath, await realPng())
-
-    await waitForInputDelivery(fixture.pane)
-    // ONE real terminal bracketed paste: the production intake owner reads the
-    // file, stages it and replaces exactly that span with the canonical token.
-    fixture.pane.input.type(`\u001b[200~${pastedPath} \u001b[201~`)
-    await waitFor('the composer to hold the canonical image token', () =>
-      /\[image #\d+ \(8×8\)\]/u.test(composerText(fixture)), 25_000)
-    const draft = composerText(fixture)
-    assert.equal(draft.includes(pastedPath), false, 'the raw client path is gone from the draft')
-
-    fixture.pane.input.type('\r')
-    await waitFor('the attached prompt write', () => recorder.calls() >= 1, 30_000)
-    // The business submission really ran, with a real image block…
-    const wire = JSON.stringify(prepared[0])
-    assert.ok(wire.includes('"type":"image"'), `a real image block was prepared (got ${wire.slice(0, 200)})`)
-    // …while the history owner refused any plain-text row for it.
-    assert.deepEqual(historyRows(fixture.workRoot), [],
-      'an attachment-bearing submission persists no plain-text recall row')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
-  }
-})
-
-test('the occurrence token is not a file-level fact: the row schema stays content/cwd/ts/sessionId/writeId', async (t) => {
-  // Pinned so this lane's boundary stays honest: the occurrence token rides only
-  // the settlement payload, which the JSONL never records. The v2 row carries
-  // only the optional per-append `writeId` (the recall provenance), never the
-  // occurrence token itself. If the schema ever gains an occurrence field, this
-  // is the case that must change — together with the claim above.
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['ok'] })
-  const recorder = fixture.recordPrompts(() => {})
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await submitLine(fixture, 'a schema-pinned row')
-    await historyRowsFor(fixture, 'a schema-pinned row')
-    const dir = join(fixture.workRoot, 'user-history')
-    const raw = readdirSync(dir).map(name => readFileSync(join(dir, name), 'utf8')).join('')
-    const keys = Object.keys(JSON.parse(raw.trim().split('\n')[0]!) as Record<string, unknown>).sort()
-    assert.deepEqual(keys, ['content', 'cwd', 'sessionId', 'ts', 'v', 'writeId'],
-      'the persisted row carries only the optional writeId provenance, never the occurrence token')
-    const row = JSON.parse(raw.trim().split('\n')[0]!) as { writeId?: unknown }
-    assert.equal(typeof row.writeId, 'string', 'the new row carries its own writeId')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
-  }
-})
+}, 60_000)
 
 test('a sessionless TSP boot recalls launch-cwd history with real ↑/↓, then the first Session Enter replaces that pool with its own row', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-tsp-recall-boot-')
   const launchCwd = process.cwd()
   seedHistoryRows(workRoot, launchCwd, [
@@ -366,7 +284,8 @@ test('a sessionless TSP boot recalls launch-cwd history with real ↑/↓, then 
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], workRoot })
   const prompts: Array<{ sessionId: string }> = []
   const recorder = fixture.recordPrompts(call => { prompts.push({ sessionId: call.sessionId }) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     assert.deepEqual(await sessionHeaders(fixture), [], 'the boot is sessionless')
     await composerReady(fixture)
@@ -388,15 +307,11 @@ test('a sessionless TSP boot recalls launch-cwd history with real ↑/↓, then 
     assert.deepEqual(historyRows(fixture.workRoot).map(row => row.content),
       ['legacy launch cwd row', 'older session cwd row', 'first session row'],
       'the file keeps the launch cwd rows while the live Session projects only its own')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
-test('a boot-seeded last row dedupes the first real Enter, and a startup resume with no own rows has no cwd recall candidate', async (t) => {
-  const life = testLifecycle(t)
+test('a boot-seeded last row dedupes the first real Enter', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-tsp-recall-boot-dedupe-')
   const launchCwd = process.cwd()
   const last = 'the boot-seeded last row'
@@ -404,7 +319,8 @@ test('a boot-seeded last row dedupes the first real Enter, and a startup resume 
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], workRoot })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     assert.deepEqual(await sessionHeaders(fixture), [], 'the boot is sessionless')
     await composerReady(fixture)
@@ -424,38 +340,12 @@ test('a boot-seeded last row dedupes the first real Enter, and a startup resume 
     await arrow(fixture, UP, { text: last, cursor: 0 })
     fixture.pane.input.type(UP)
     await arrow(fixture, DOWN, { text: 'user draft', cursor: 'user draft'.length })
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
 
-  // A SECOND clean `$DSH_HOME` with a startup-resumed, blank Session: the boot
-  // guard must not seed the launch-cwd rows into A's recall window. Its own
-  // hydration has no rows, so a real ↑ is a no-op rather than a cwd leak.
-  const resumeRoot = life.tempDir('dsh-tsp-recall-resume-guard-')
-  seedHistoryRows(resumeRoot, process.cwd(), [{ content: 'another window cwd row', version: 1 }])
-  const resumed = await createDirectTspFixture(life, {
-    deltas: ['ok'],
-    workRoot: resumeRoot,
-    persistedBlankSession: { id: 'ib-resume-guard-session' },
-    startup: { sessionId: 'ib-resume-guard-session' },
-  })
-  try {
-    await waitForInputDelivery(resumed.pane)
-    await waitFor('the resumed Session to own a live Agent', () =>
-      liveAgentIds(resumed).includes('ib-resume-guard-session'), 30_000)
-    await composerReady(resumed)
-    resumed.pane.input.type(UP)
-    await probeNoRecall(resumed, { text: '', cursor: 0 })
-  } finally {
-    // reason: resumed.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await resumed.settle()
-  }
-})
+}, 60_000)
 
 test('a browse opened on the boot cwd pool cannot survive the Enter that publishes the first Session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-tsp-recall-publish-')
   const submitted = 'older row submitted by the browse'
   const newest = 'newest boot row'
@@ -466,7 +356,8 @@ test('a browse opened on the boot cwd pool cannot survive the Enter that publish
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], workRoot })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     await composerReady(fixture)
 
@@ -505,15 +396,11 @@ test('a browse opened on the boot cwd pool cannot survive the Enter that publish
     assert.deepEqual(historyRows(fixture.workRoot).map(row => row.content),
       [submitted, newest, submitted],
       'the boot rows stay in the file while the live Session projects only its own')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 test('a startup resume does not seed launch-cwd rows into the mounted recall, and a real ↑ has no candidate before its own submit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-tsp-recall-resume-')
   const target = 'ib-startup-resume-target'
   seedHistoryRows(workRoot, workRoot, [{ content: 'startup cwd row for another session', sessionId: 'other-startup' }])
@@ -526,7 +413,8 @@ test('a startup resume does not seed launch-cwd rows into the mounted recall, an
   })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     assert.deepEqual(await sessionHeaders(fixture), [target], 'startup already owns a published Session')
     await waitFor('the resumed Session to own a live Agent', () => liveAgentIds(fixture).includes(target), 30_000)
@@ -543,21 +431,18 @@ test('a startup resume does not seed launch-cwd rows into the mounted recall, an
     await arrow(fixture, UP, { text: 'resumed session row', cursor: 0 })
     fixture.pane.input.type(UP)
     await arrow(fixture, DOWN, { text: 'keep this draft', cursor: 'keep this draft'.length })
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 test('a staged image draft refuses recall through the existing application admission and its submit writes no dead placeholder row', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-tsp-recall-image-')
   seedHistoryRows(workRoot, process.cwd(), [{ content: 'plain row before staged image' }])
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], nativeImages: true, workRoot })
   const prepared: Array<{ content: unknown }> = []
   const recorder = fixture.recordPrompts(call => { prepared.push(call.message as { content: unknown }) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     const pastedPath = join(fixture.workRoot, 'staged-no-placeholder.png')
     writeFileSync(pastedPath, await realPng())
 
@@ -578,26 +463,23 @@ test('a staged image draft refuses recall through the existing application admis
     assert.equal(composerText(fixture), staged, 'the staged image was not replaced by a recalled placeholder')
 
     fixture.pane.input.type('\r')
-    await waitFor('the attachment-bearing prompt write', () => recorder.calls() >= 1, 30_000)
+    await waitFor('the attachment-bearing prompt write', () => recorder.calls() === 1, 30_000)
     const wire = JSON.stringify(prepared[0])
     assert.ok(wire.includes('"type":"image"'), `the real image block was prepared (got ${wire.slice(0, 200)})`)
     assert.equal(historyRows(fixture.workRoot).some(row => typeof row.content === 'string'
       && row.content.includes('[image #')), false, 'no dead placeholder became a plain-text recall row')
     assert.deepEqual(historyRows(fixture.workRoot).map(row => row.content), ['plain row before staged image'],
       'the attachment submit added no row to the real history file')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 test('a real /new and /resume switch shows B’s own row in B and A’s own row again after returning', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], sessionBrowser: true })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     await submitLine(fixture, 'row owned by A')
     await waitFor('A’s first prompt write', () => prompts.length === 1, 30_000)
@@ -661,18 +543,14 @@ test('a real /new and /resume switch shows B’s own row in B and A’s own row 
     await arrow(fixture, UP, { text: 'row owned by A', cursor: 0 })
     fixture.pane.input.type(UP)
     await arrow(fixture, DOWN, { text: 'back in A', cursor: 'back in A'.length })
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 test('a refused `!` user-shell line restores its draft but never enters the ↑ recall surface', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'] })
   const line = '!echo refused shell'
-  try {
+  {
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type(line)
     await waitFor('the shell draft', () => composerText(fixture) === line, 25_000)
@@ -687,8 +565,5 @@ test('a refused `!` user-shell line restores its draft but never enters the ↑ 
     fixture.pane.input.type(UP)
     await arrow(fixture, DOWN, { text: line, cursor: line.length })
     assert.equal(composerText(fixture), line, 'a refused shell line never became an editor-recall entry')
-  } finally {
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)

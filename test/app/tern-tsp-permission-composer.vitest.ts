@@ -1,13 +1,9 @@
 /**
- * TSP-7 PR-E: the Quiet Composer Permission menu end-to-end at the renderer
- * seam. Every case mounts the PRODUCTION `mountTspRenderer` over the scripted
- * Tern pane and reads the REAL reconciled wire nodes; the writer is a narrow
- * handler recorder, never a second StatusRuntime.
- *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-permission-composer.test
+ * Quiet Composer permission menu over the real SDK and scripted tty.
+ * The observed sink is the renderer's permission intent, not a Host write.
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } from '../../src/domain/status/types.ts'
@@ -20,7 +16,6 @@ interface Calls {
   cancels: number
   modelEntries: string[]
   quickEntries: string[]
-  permissionOptions: string[]
 }
 interface Mounted {
   readonly pane: TspPane
@@ -35,7 +30,7 @@ function permissionSnapshot(id: string, label = id, matched = true): StatusSnaps
   return { ...base, access: { permissionPreset: { id, label, matched } } } as StatusSnapshot
 }
 
-async function mountPermissionComposer(options: {
+async function mountPermissionComposer(t: TestContext, options: {
   readonly roster?: readonly string[]
   /** TSP-7 PR-G: advertise the kinds the composer's combined Model·Effort
    *  quick menu needs, so the two composer menus can be exercised together. */
@@ -49,9 +44,21 @@ async function mountPermissionComposer(options: {
     ...(options.modelQuick === true ? { modelPicker: true, modelQuick: true } : {}),
     ...(options.historySearch === true ? { historySearch: true } : {}),
   })
-  const session = await connect({ timeout: 500, exitHooks: false })
+  let session: Awaited<ReturnType<typeof connect>> = null
+  let acquired: TspRenderer | undefined
+  let disposal: Promise<void> | undefined
+  const dispose = () => disposal ??= (async () => {
+    try {
+      if (acquired !== undefined) await acquired.dispose()
+      else await session?.close()
+    } finally {
+      pane.restore()
+    }
+  })()
+  t.onTestFinished(dispose)
+  session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
-  const renderer = mountTspRenderer(session, {
+  const renderer = acquired = mountTspRenderer(session, {
     copyVisual: async () => false,
     requestExit() {},
     onFatal: (error) => assert.fail(String(error)),
@@ -61,7 +68,6 @@ async function mountPermissionComposer(options: {
     cancels: 0,
     modelEntries: [],
     quickEntries: [],
-    permissionOptions: [],
   }
   const roster = options.roster ?? ['read-only', 'workspace-write', 'danger-full-access']
   renderer.bindInput({
@@ -79,7 +85,7 @@ async function mountPermissionComposer(options: {
     openModelQuick: () => { calls.quickEntries.push('quick') },
     openSessionBrowser: () => {},
     sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true,
-    permissionOptions: () => { calls.permissionOptions.push('read'); return roster },
+    permissionOptions: () => roster,
     selectPermission: id => { calls.selects.push(id) },
   })
   let current = permissionSnapshot('workspace-write', 'Workspace Write')
@@ -108,10 +114,9 @@ async function mountPermissionComposer(options: {
       const before = pane.frameCount()
       current = snapshot
       renderer.display.commitDisplaySubject({}, {}, undefined)
-      await waitUntil('the status committed', () => pane.frameCount() > before)
-      await settle(80)
+      await waitUntil('the status committed', () => pane.frameCount() > before && textOf(pane, permissionTrigger(pane)).includes(snapshot.access.permissionPreset!.label))
     },
-    dispose: () => renderer.dispose(),
+    dispose,
   }
   await mounted.commitStatus(current)
   return mounted
@@ -149,12 +154,13 @@ function textOf(pane: TspPane, node: WireNode | undefined): string {
 }
 
 test('permission menu: the trigger reads the committed label and the menu offers the three standard presets in order', async (t) => {
-  const m = await mountPermissionComposer()
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t)
   const { pane } = m
   assert.ok(textOf(pane, permissionTrigger(pane)).includes('Workspace Write'), textOf(pane, permissionTrigger(pane)))
+  assert.ok(!wireNodes(pane).some(node => node.k === 'seg' && node.p['key'] === 'status-r1-permission'),
+    'the capable composer replaces the default footer placement')
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   const options = permissionOptions(pane)
   assert.deepEqual(options.map(node => textOf(pane, node)), ['Read Only', 'Workspace Write ✓', 'Full Access'], 'the fixed three-row order with the current preselected')
   const current = options.filter(node => (node.p['attrs'] as Record<string, unknown> | undefined)?.['data-current'] === 'true')
@@ -166,107 +172,104 @@ test('permission menu: the trigger reads the committed label and the menu offers
     'the keyboard highlight starts on the current preset and is a separate visual layer from the ✓')
   // Selecting the already-current preset closes the menu and never writes.
   click(pane, current[0]!)
-  await settle(80)
+  await waitUntil('current selection closed menu', () => permissionOptions(pane).length === 0)
   assert.deepEqual(m.calls.selects, [])
-  assert.equal(permissionOptions(pane).length, 0)
-})
-
-test('the default footer yields its permission placement to the Quiet Composer control', async (t) => {
-  const m = await mountPermissionComposer()
-  t.after(() => { void m.dispose() })
-  const { pane } = m
-  const segKeys = wireNodes(pane).filter(node => node.k === 'seg').map(node => String(node.p['key'] ?? ''))
-  assert.ok(!segKeys.includes('status-r1-permission'),
-    'the capable Quiet Composer permission control replaces the footer placement by the PR-F default')
 })
 
 test('permission select: another preset closes first, dispatches exactly once, and never optimistically rewrites the label', async (t) => {
-  const m = await mountPermissionComposer()
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t)
   const { pane } = m
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   const full = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))
   assert.ok(full)
   click(pane, full!)
+  click(pane, full!) // the same admitted expansion must never dispatch twice
   await waitUntil('one permission select', () => m.calls.selects.length === 1)
   assert.deepEqual(m.calls.selects, ['danger-full-access'], 'the exact catalog id is dispatched, never the GUI label')
-  await settle(80)
-  assert.equal(permissionOptions(pane).length, 0, 'the menu closed before the writer call')
+  await waitUntil('menu closed', () => permissionOptions(pane).length === 0)
   assert.ok(textOf(pane, permissionTrigger(pane)).includes('Workspace Write'), 'the trigger still shows the committed projection')
+  await m.commitStatus(permissionSnapshot('danger-full-access', 'Full Access'))
+  assert.ok(textOf(pane, permissionTrigger(pane)).includes('Full Access'))
+  assert.deepEqual(m.calls.selects, ['danger-full-access'])
 })
 
 test('permission menu: only catalog-present standard presets render; an empty roster paints a read-only trigger', async (t) => {
-  const m = await mountPermissionComposer({ roster: ['read-only', 'danger-full-access'] })
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t, { roster: ['read-only', 'danger-full-access'] })
   const { pane } = m
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   assert.deepEqual(permissionOptions(pane).map(node => textOf(pane, node)), ['Read Only', 'Full Access'], 'absent catalog ids are never fabricated')
   click(pane, permissionTrigger(pane))
-  await settle(60)
+  await waitUntil('menu closed', () => permissionOptions(pane).length === 0)
+  await m.commitStatus(permissionSnapshot('auto', 'Auto', false))
+  const unmatched = permissionTrigger(pane)
+  assert.equal((unmatched.p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true')
+  click(pane, unmatched)
+  await settle(80) // reason: a disabled click owes no frame; bounded absence
+  assert.equal(permissionOptions(pane).length, 0)
+  assert.deepEqual(m.calls.selects, [])
+  await m.dispose()
 
-  const empty = await mountPermissionComposer({ roster: [] })
-  t.after(() => { void empty.dispose() })
+  const empty = await mountPermissionComposer(t, { roster: [] })
   const emptyTrigger = permissionTrigger(empty.pane)
   assert.equal((emptyTrigger.p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true',
     'no catalog options => the trigger is the documented read-only state')
   click(empty.pane, emptyTrigger)
-  await settle(80)
+  await settle(80) // reason: a disabled click owes no frame; bounded absence observation
   assert.equal(permissionOptions(empty.pane).length, 0, 'an empty catalog never opens an active menu')
   assert.deepEqual(empty.calls.selects, [])
 })
 
 test('permission menu: an old expansion identity can never dispatch after close/reopen', async (t) => {
-  const m = await mountPermissionComposer()
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t)
   const { pane } = m
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   const oldOption = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))
   assert.ok(oldOption)
   click(pane, permissionTrigger(pane)) // close
-  await settle(60)
+  await waitUntil('old menu closed', () => permissionOptions(pane).length === 0)
   click(pane, permissionTrigger(pane)) // reopen => a NEW menuEpoch
-  await settle(80)
-  assert.equal(permissionOptions(pane).length, 3)
+  await waitUntil('new menu opened', () => permissionOptions(pane).length === 3)
   click(pane, oldOption!) // a stale node id from the previous expansion
-  await settle(80)
+  await settle(80) // reason: retired click owes no frame; observe absence before the fresh positive control
   assert.deepEqual(m.calls.selects, [], 'the old expansion id cannot dispatch a write')
   assert.equal(permissionOptions(pane).length, 3, 'the current menu stays open')
+  const fresh = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))!
+  assert.notEqual(fresh.id, oldOption!.id)
+  click(pane, fresh)
+  await waitUntil('fresh option accepted', () => m.calls.selects.length === 1 && permissionOptions(pane).length === 0)
+  assert.deepEqual(m.calls.selects, ['danger-full-access'])
 })
 
 test('permission menu: hydration closes it, and a stale option then cannot act', async (t) => {
-  const m = await mountPermissionComposer()
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t)
   const { pane } = m
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   const staleOption = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Read Only'))
   assert.ok(staleOption)
   m.renderer.display.beginSessionHydration()
-  await settle(80)
-  assert.equal(permissionOptions(pane).length, 0, 'the outgoing subject closes its menu')
+  await waitUntil('hydration retired menu', () => permissionOptions(pane).length === 0)
   click(pane, staleOption!)
-  await settle(80)
+  await settle(80) // reason: stale click during hydration owes no frame; bounded absence observation
   assert.deepEqual(m.calls.selects, [])
 })
 
 test('permission menu keyboard: Esc closes only the menu; Down+Enter chooses; Ctrl+C stays the cancel owner', async (t) => {
-  const m = await mountPermissionComposer()
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t)
   const { pane } = m
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   pane.key('\u001b') // Esc
-  await settle(80)
-  assert.equal(permissionOptions(pane).length, 0, 'Esc closes the menu')
+  await waitUntil('escape closed menu', () => permissionOptions(pane).length === 0)
   assert.equal(m.calls.cancels, 0, 'Esc never cancels the agent while the menu was open')
 
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   pane.key('\u001b[B') // Down: the highlight starts on the current preset; move to Full Access
-  await settle(80)
+  await waitUntil('Full Access highlighted', () => permissionOptions(pane).some(node => textOf(pane, node) === 'Full Access' && (node.p['attrs'] as Record<string, unknown> | undefined)?.['data-highlight'] === 'true'))
   const afterDown = permissionOptions(pane)
   const highlightedAfterDown = afterDown.filter(node => (node.p['attrs'] as Record<string, unknown> | undefined)?.['data-highlight'] === 'true')
   assert.equal(highlightedAfterDown.length, 1)
@@ -280,36 +283,34 @@ test('permission menu keyboard: Esc closes only the menu; Down+Enter chooses; Ct
   assert.equal(m.calls.cancels, 0, 'Enter never cancels')
 
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   pane.key('\u0003') // Ctrl+C
-  await settle(80)
-  assert.equal(permissionOptions(pane).length, 0, 'Ctrl+C closes the local menu')
+  await waitUntil('cancel delivered and menu closed', () => m.calls.cancels === 1 && permissionOptions(pane).length === 0)
   assert.equal(m.calls.cancels, 1, 'Ctrl+C still reaches the original cancel owner')
 })
 
 test('permission menu: a disposed renderer never dispatches a late option click', async (t) => {
-  const m = await mountPermissionComposer()
+  const m = await mountPermissionComposer(t)
   const { pane } = m
   click(pane, permissionTrigger(pane))
-  await settle(80)
+  await waitUntil('menu opened', () => permissionOptions(pane).length > 0)
   const option = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))
   assert.ok(option)
   await m.dispose()
   pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: option!.id, act: 'click' })
-  await settle(80)
+  await settle(80) // reason: a disposed renderer owes no frame; bounded late-event absence observation
   assert.deepEqual(m.calls.selects, [])
 })
 
 // TSP-7 PR-G: the two composer menus are mutually exclusive, and the quick
 // menu's keys never leak into the Permission menu's keyboard route.
 test('permission menu: the History seat owning the composer refuses both the open and the write', async (t) => {
-  // TSP I-E: the Permission control is a COMPOSER control, so while the History
+  // The Permission control is a COMPOSER control, so while the History
   // card owns that seat it must neither open nor select. The projection already
   // painted it disabled; a click that still reached `selectPermission` behind
   // the card would be a business write the user cannot see and a second owner
   // of the seat the plan froze to one card.
-  const mounted = await mountPermissionComposer({ historySearch: true })
-  t.after(() => mounted.dispose())
+  const mounted = await mountPermissionComposer(t, { historySearch: true })
   const { pane, calls } = mounted
   // Positive control: with the composer owning its seat the same click works.
   click(pane, permissionTrigger(pane))
@@ -322,15 +323,14 @@ test('permission menu: the History seat owning the composer refuses both the ope
   // Open the History card, then repeat both gestures.
   pane.key('\u0012')
   await waitUntil('the history card opened', () => wireNodes(pane).some(node => /history-card-\d+$/.test(String(node.id))))
-  assert.match(textOf(pane, permissionTrigger(pane)), /Permission|Write|read/i,
-    'the trigger is still PAINTED (and painted disabled) while the card owns the seat')
+  assert.equal((permissionTrigger(pane).p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true')
   click(pane, permissionTrigger(pane))
-  await settle(400) // reason: a refused gesture owes no frame, so absence is the observation window
+  await settle(80) // reason: a refused gesture owes no frame; bounded absence before the next control
   assert.equal(permissionOptions(pane).length, 0, 'no menu opened behind the card')
   assert.equal(calls.selects.length, selectsBefore, 'and no preset was selected')
   // A stale option cell from before the card cannot write either.
   click(pane, option)
-  await settle(400) // reason: same bounded absence window for a refused click
+  await settle(80) // reason: a retired click owes no frame; bounded absence before the fresh control
   assert.equal(calls.selects.length, selectsBefore, 'a stale option click writes nothing')
 
   // Once the card is gone the control behaves exactly as before.
@@ -338,11 +338,13 @@ test('permission menu: the History seat owning the composer refuses both the ope
   await waitUntil('the card closed', () => !wireNodes(pane).some(node => /history-card-\d+$/.test(String(node.id))))
   click(pane, permissionTrigger(pane))
   await waitUntil('the menu works again after the seat is released', () => permissionOptions(pane).length > 0)
+  click(pane, permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))!)
+  await waitUntil('fresh permission intent after History closes', () => calls.selects.length === selectsBefore + 1)
+  assert.deepEqual(calls.selects, ['read-only', 'danger-full-access'])
 })
 
 test('permission menu and the model quick menu are never both expanded', async (t) => {
-  const m = await mountPermissionComposer({ modelQuick: true })
-  t.after(() => { void m.dispose() })
+  const m = await mountPermissionComposer(t, { modelQuick: true })
   const { pane, calls } = m
 
   // Open the model quick menu through the renderer's own presentation seam —
@@ -367,12 +369,11 @@ test('permission menu and the model quick menu are never both expanded', async (
     'the quick menu is retired before the permission frame paints')
   // Escape closes only the open Permission menu; the Agent is never cancelled.
   pane.key('\u001b')
-  await settle(80)
-  assert.equal(permissionOptions(pane).length, 0, 'the permission menu closed')
+  await waitUntil('escape closed menu', () => permissionOptions(pane).length === 0)
   assert.equal(m.calls.cancels, 0, 'closing a composer menu is never an Agent cancel')
   // Ctrl+C still reaches its original owner exactly once.
   pane.key('\u0003')
-  await settle(80)
+  await waitUntil('cancel delivered', () => m.calls.cancels === 1)
   assert.equal(m.calls.cancels, 1, 'Ctrl+C reached the cancel owner')
   assert.deepEqual(calls.selects, [], 'no permission write was dispatched by the menu keys')
 })

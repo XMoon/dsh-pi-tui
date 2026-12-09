@@ -14,12 +14,12 @@
  * and the application composition lane; this file owns the Remote-only state
  * contract (default scope, Down-at-tail More, failure Retry, exact-body gating,
  * stale-frame refusal and owner disposal).
- * @module @xmoon76/dsh-pi-tui/tern-tsp-history-remote.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-history-remote.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { View, type Key, type KeyName, type Node, type Tree } from '@stencil-hq/tern'
 import type {
   HistoryReadTextRequest,
@@ -81,17 +81,21 @@ function createScriptedPort(): ScriptedPort {
   const reads: Array<Pending<HistoryReadTextResponse, HistoryReadTextRequest>> = []
 
   const enqueue = <T, R>(queue: Array<Pending<T, R>>, request: R, signal: AbortSignal): Promise<T> => {
-    const entry = { ...deferred<T>(), request }
-    queue.push(entry)
-    const remove = (): void => {
+    const pending = deferred<T>()
+    const abort = (): void => {
       const at = queue.indexOf(entry)
       if (at >= 0) queue.splice(at, 1)
-    }
-    signal.addEventListener('abort', () => {
-      remove()
       entry.reject(new DOMException('aborted', 'AbortError'))
-    }, { once: true })
-    if (signal.aborted) remove()
+    }
+    const entry = {
+      ...pending,
+      request,
+      resolve(value: T) { signal.removeEventListener('abort', abort); pending.resolve(value) },
+      reject(error: unknown) { signal.removeEventListener('abort', abort); pending.reject(error) },
+    }
+    queue.push(entry)
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
     return entry.promise
   }
 
@@ -209,7 +213,7 @@ interface SeatHarness {
   sourceCalls(): number
 }
 
-function makeSeat(t: { after(fn: () => unknown): void }, options: SeatOptions = {}): SeatHarness {
+function makeSeat(t: TestContext, options: SeatOptions = {}): SeatHarness {
   const sessionId = options.sessionId === null ? undefined : options.sessionId ?? 'ses_a'
   const scopes: TestScope[] = []
   const port = createScriptedPort()
@@ -257,7 +261,7 @@ function makeSeat(t: { after(fn: () => unknown): void }, options: SeatOptions = 
     createRemoteSeat: createRemoteHistorySeat,
     diag,
   }, () => true)
-  t.after(() => { seat.retire() })
+  t.onTestFinished(() => { seat.retire() })
   return {
     seat,
     port,
@@ -436,21 +440,11 @@ test('a Remote open creates ONE shared owner, reads the Session default and comm
   assert.equal(h.sourceCalls(), 0)
 })
 
-test('the native More control runs the same one intent as the Down tail key', async (t) => {
-  const h = makeSeat(t)
-  h.seat.open()
-  await waitUntil('the first search', () => h.port.pendingSearches() === 1)
-  h.port.answerSearch(page([row(0, 'alpha')], 'cursor-1'))
-  await waitUntil('the settled page', () => h.seat.renderState()?.status === 'ready')
-  const before = h.port.searchRequests.length
-  clickRole(h.seat, HISTORY_SEARCH_ROLES.more)
-  await waitUntil('the More request', () => h.port.searchRequests.length === before + 1)
-  assert.equal(h.port.lastSearchRequest().cursor, 'cursor-1')
-})
+
 
 // ── B. More / Retry ──────────────────────────────────────────────────────────
 
-test('Down at the loaded tail requests More once; the in-flight and exhausted controls act zero times', async (t) => {
+test('Down and native More continue the Host cursor once; in-flight and exhausted controls do nothing', async (t) => {
   const h = makeSeat(t)
   h.seat.open()
   await waitUntil('the first search', () => h.port.pendingSearches() === 1)
@@ -481,16 +475,24 @@ test('Down at the loaded tail requests More once; the in-flight and exhausted co
   clickStaleRole(h.seat, loading, HISTORY_SEARCH_ROLES.more)
   h.seat.handleIntent({ kind: 'more', page: loading.page, serial: loading.serial, revision: loading.revision })
   h.seat.handleKey(key('down'))
+  // reason: bounded negative observation; a refused action owes no new request.
   await settle(60)
   assert.equal(h.port.searchRequests.length, before + 1, 'no second append was started')
-  h.port.answerSearch(page([row(2, 'gamma')], null))
+  h.port.answerSearch(page([row(2, 'gamma')], 'cursor-2'))
   await waitUntil('the appended page', () => h.seat.renderState()?.rows.length === 3)
+  clickRole(h.seat, HISTORY_SEARCH_ROLES.more)
+  await waitUntil('native More continued the next cursor', () => h.port.searchRequests.length === before + 2)
+  assert.equal(h.port.lastSearchRequest().cursor, 'cursor-2')
+  h.port.answerSearch(page([row(3, 'delta')], null))
+  await waitUntil('the final page', () => h.seat.renderState()?.rows.length === 4)
+  assert.deepEqual(h.seat.renderState()?.rows.map(row => row.summary), ['alpha', 'beta', 'gamma', 'delta'])
   const exhausted = h.seat.renderState()
   assert.ok(exhausted)
   assert.equal(exhausted.moreEnabled, false)
   h.seat.handleIntent({ kind: 'more', page: exhausted.page, serial: exhausted.serial, revision: exhausted.revision })
+  // reason: bounded negative observation; a refused action owes no new request.
   await settle(60)
-  assert.equal(h.port.searchRequests.length, before + 1, 'the last page has no More action')
+  assert.equal(h.port.searchRequests.length, before + 2, 'the last page has no More action')
 })
 
 test('Down in a failed Remote search retries the first page exactly once and searching is not retryable', async (t) => {
@@ -513,6 +515,7 @@ test('Down in a failed Remote search retries the first page exactly once and sea
   assert.equal(retry.cursor, undefined, 'Retry never continues the old cursor')
   // While the restarted round is searching, Down must not start a third read.
   h.seat.handleKey(key('down'))
+  // reason: bounded negative observation; a refused action owes no new request.
   await settle(60)
   assert.equal(h.port.searchRequests.length, before + 1)
   h.port.answerSearch(page([row(0, 'alpha')], null))
@@ -563,28 +566,14 @@ test('the bounded preview stays honest until the exact body is ready; Copy and R
   assert.equal(h.scope().disposeCount(), 1)
 })
 
-test('Down on a failed exact body retries the first page instead of browsing', async (t) => {
-  const h = makeSeat(t)
-  h.seat.open()
-  await waitUntil('the first search', () => h.port.pendingSearches() === 1)
-  h.port.answerSearch(page([row(0, 'alpha full text'), row(1, 'beta text')], 'cursor-1'))
-  await waitUntil('the body request', () => h.port.pendingReads() === 1)
-  h.port.failRead(new RemoteHistorySearchFailedError(undefined, 'the hash did not match'))
-  await waitUntil('the body failure',
-    () => h.seat.renderState()?.preview?.notice === 'History text failed')
-  const before = h.port.searchRequests.length
-  assert.equal(h.seat.handleKey(key('down')), true)
-  await waitUntil('the first-page retry', () => h.port.searchRequests.length === before + 1)
-  assert.equal(h.port.lastSearchRequest().cursor, undefined)
-  assert.equal(h.port.lastSearchRequest().query, '')
-})
+
 
 test('a failed exact body keeps the bounded preview, states the reason and Retry restarts the first page', async (t) => {
   const h = makeSeat(t)
   h.seat.open()
   await waitUntil('the first search', () => h.port.pendingSearches() === 1)
   const previewText = 'alpha preview only'
-  h.port.answerSearch(page([row(0, 'alpha full text', { preview: previewText })], null))
+  h.port.answerSearch(page([row(0, 'alpha full text', { preview: previewText }), row(1, 'beta text')], 'cursor-1'))
   await waitUntil('the body request', () => h.port.pendingReads() === 1)
   h.port.failRead(new RemoteHistorySearchFailedError(undefined, 'the hash did not match'))
   await waitUntil('the body failure',
@@ -601,6 +590,19 @@ test('a failed exact body keeps the bounded preview, states the reason and Retry
   await waitUntil('the retried first page', () => h.port.searchRequests.length === before + 1)
   assert.equal(h.port.lastSearchRequest().cursor, undefined)
   assert.equal(h.port.lastSearchRequest().query, '')
+  h.port.answerSearch(page([row(0, 'alpha full text', { preview: previewText }), row(1, 'beta text')], 'cursor-2'))
+  await waitUntil('the retried body request', () => h.port.pendingReads() === 1)
+  h.port.failRead(new RemoteHistorySearchFailedError(undefined, 'the hash did not match'))
+  await waitUntil('the repeated body failure', () => h.seat.renderState()?.preview?.notice === 'History text failed')
+  assert.equal(h.seat.handleKey(key('down')), true)
+  await waitUntil('Down retries instead of browsing', () => h.port.searchRequests.length === before + 2)
+  assert.equal(h.port.lastSearchRequest().cursor, undefined)
+  assert.equal(h.port.lastSearchRequest().query, '')
+  h.port.answerSearch(page([row(0, 'alpha full text')], null))
+  await waitUntil('the recovered body request', () => h.port.pendingReads() === 1)
+  h.port.answerRead(body('alpha full text'))
+  await waitUntil('the recovered exact body', () => h.seat.renderState()?.actionsEnabled === true)
+  assert.equal(h.seat.renderState()?.preview?.text, 'alpha full text')
 })
 
 // ── D. Query/scope and stale frames ──────────────────────────────────────────
@@ -611,6 +613,9 @@ test('query and scope edits start fresh Remote rounds with the query preserved a
   await waitUntil('the first search', () => h.port.pendingSearches() === 1)
   h.port.answerSearch(page([row(0, 'alpha'), row(1, 'beta about tern')], 'cursor-1'))
   await waitUntil('the first page', () => h.seat.renderState()?.rows.length === 2)
+  await waitUntil('the previous exact-body request', () => h.port.pendingReads() === 1)
+  h.port.answerRead(body('alpha'))
+  await waitUntil('the previous exact body is actionable', () => h.seat.renderState()?.actionsEnabled === true)
   const stale = h.seat.renderState()
   assert.ok(stale)
   assert.equal(stale.scope, 'Session')
@@ -650,6 +655,9 @@ test('query and scope edits start fresh Remote rounds with the query preserved a
   assert.equal(h.port.lastSearchRequest().query, 'beta')
   h.port.answerSearch(page([row(1, 'beta about tern')], null))
   await waitUntil('the All page', () => h.seat.renderState()?.status === 'ready')
+  await waitUntil('the current body is ready or requested', () => h.seat.renderState()?.actionsEnabled === true || h.port.pendingReads() === 1)
+  if (h.port.pendingReads() === 1) h.port.answerRead(body('beta about tern'))
+  await waitUntil('the current exact body is actionable', () => h.seat.renderState()?.actionsEnabled === true)
   const all = h.seat.renderState()
   assert.ok(all)
   // Every intent minted from the FIRST frame is now stale, including the real
@@ -669,6 +677,8 @@ test('query and scope edits start fresh Remote rounds with the query preserved a
   await settle(120)
   assert.equal(h.port.searchRequests.length, before, 'no stale frame started a round')
   assert.deepEqual(h.copies, [], 'no stale frame copied a newer row')
+  clickRole(h.seat, HISTORY_SEARCH_ROLES.copy)
+  assert.deepEqual(h.copies, [{ raw: 'beta about tern', live: true }], 'the actual current control works')
 })
 
 test('a sessionless Remote open starts on All and its Scope ring never offers Session', async (t) => {
@@ -778,17 +788,7 @@ test('typed Remote states paint the shared safe message and Down retries every r
 
 // ── E. Disposal ──────────────────────────────────────────────────────────────
 
-test('a dead Remote scope refuses render, actions and seat ownership', async (t) => {
-  const h = makeSeat(t)
-  h.seat.open()
-  await waitUntil('the first search', () => h.port.pendingSearches() === 1)
-  h.port.answerSearch(page([row(0, 'alpha')], null))
-  await waitUntil('the ready card', () => h.seat.renderState()?.status === 'ready')
-  h.scope().invalidate()
-  assert.equal(h.seat.renderState(), undefined, 'a dead Remote scope paints no card')
-  assert.equal(h.seat.holdsSeat(), false, 'a dead Remote scope withholds no Composer seat')
-  assert.equal(h.seat.handleKey(key('down')), false, 'a dead Remote scope consumes no key')
-})
+
 
 test('closing or losing the captured Host scope disposes the shared owner and commits nothing late', async (t) => {
   const h = makeSeat(t)
@@ -804,6 +804,7 @@ test('closing or losing the captured Host scope disposes the shared owner and co
   const requestsAfterRetire = h.port.searchRequests.length
   h.seat.handleKey(key('down'))
   h.seat.handleIntent({ kind: 'retry', serial: 1, revision: 1 })
+  // reason: bounded negative observation; a refused action owes no new request.
   await settle(60)
   assert.equal(h.port.searchRequests.length, requestsAfterRetire, 'a retired card acts on nothing')
   h.seat.retire()
@@ -821,6 +822,7 @@ test('closing or losing the captured Host scope disposes the shared owner and co
   assert.equal(second.disposeCount(), 1, 'the onRetire path disposes the shared owner once')
   assert.equal(h.seat.holdsSeat(), false)
   assert.equal(h.port.pendingReads(), 0, 'the invalidated owner aborted its body read')
+  assert.equal(h.seat.handleKey(key('down')), false, 'a dead Remote scope consumes no key')
   // reason: bounded negative observation window — a disposed owner writes nothing late.
   await settle(120)
   assert.equal(h.seat.renderState(), undefined)
@@ -866,6 +868,7 @@ test('a partial first page paints progress, enables exact actions and never offe
   await waitUntil('the partial selection move', () => h.seat.renderState()?.selectedId === second.sessionId + '\u0000' + second.messageId)
   assert.equal(h.port.searchRequests.length, beforeSearch, 'a partial selection move starts no page load')
   h.seat.handleKey(key('down'))
+  // reason: bounded negative observation; a refused action owes no new request.
   await settle(60)
   assert.equal(h.port.searchRequests.length, beforeSearch, 'Down at the partial tail never requests More')
 })

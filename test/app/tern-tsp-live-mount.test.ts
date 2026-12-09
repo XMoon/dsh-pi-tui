@@ -1282,7 +1282,7 @@ test('the surface withdraws the interaction owner BEFORE it starts the renderer 
  * substitution. That hop — the real controller, the real writer and the real
  * file, including an identical repeat taking the real policy SKIP and a
  * genuinely staged attachment persisting no row — is pinned on the official
- * Direct composition by `test/integration/tern-tsp-history-persist-direct.test.ts`.
+ * Direct composition by `test/integration/tern-tsp-history-persist-direct.vitest.ts`.
  * The occurrence token itself has no file-level witness (the persisted row
  * carries no occurrence identity), so the two lanes are the occurrence half and
  * the writer half of ONE contract, and neither is claimed as the other.

@@ -28,7 +28,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
 import { waitForEditableComposer, type ComposerProbeState } from '../support/tsp-composer-readiness.ts'
@@ -38,7 +38,6 @@ import { historyFilePath } from '../../src/client/history/store.ts'
 const CTRL_R = '\u0012'
 const ENTER = '\r'
 const TAB = '\t'
-const DOWN = '\u001b[B'
 const ALT_C = '\u001bc'
 
 interface SeedRow {
@@ -119,13 +118,6 @@ async function keyWithFrame(fixture: DirectTspFixture, bytes: string, label: str
   await waitFor(`${label} painted a frame`, () => fixture.pane.frameCount() > mark, 30_000)
 }
 
-async function observeNothing(fixture: DirectTspFixture): Promise<void> {
-  // A refused gesture writes no frame, and a pending debounced round settles
-  // inside this span; the SDK frame-credit ack cycle is covered by the frame
-  // waits above, so this is a bounded negative observation window, not a sleep.
-  await new Promise(resolve => setTimeout(resolve, 400)) // reason: bounded negative window
-}
-
 /** The live Agent ids the real Host currently owns. */
 function liveAgentIds(fixture: DirectTspFixture): string[] {
   const agents = fixture.ctx.get('agents') as unknown as { list(): Array<{ session: { id: string } }> }
@@ -162,17 +154,17 @@ async function waitForSessionHeaders(fixture: DirectTspFixture, expected: number
 // ── A. The decisive real chain: source → scope → UI → draft, with no prompt ──
 
 test('a real Ctrl+R over the production JSONL source restores the exact row into the ONE draft and writes no prompt', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], composerActions: true, historySearch: true })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     await submitLine(fixture, 'first real prompt to search')
     await waitFor('the real prompt write', () => prompts.length === 1, 30_000)
     const sessionA = prompts[0]!
-    assert.ok(allRows(fixture.workRoot).some(row => row.content === 'first real prompt to search'
-      && row.sessionId === sessionA), 'the production writer really recorded the row')
+    await waitFor('the real writer recorded the exact row', () => allRows(fixture.workRoot).some(row => row.content === 'first real prompt to search' && row.sessionId === sessionA), 30_000)
 
     await composerReady(fixture)
     await keyWithFrame(fixture, CTRL_R, 'the Ctrl+R chord')
@@ -194,21 +186,18 @@ test('a real Ctrl+R over the production JSONL source restores the exact row into
     fixture.pane.input.type(ENTER)
     await waitFor('the later Enter wrote one prompt', () => prompts.length === 2, 30_000)
     assert.equal(prompts[1], sessionA, 'into the same live Session')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 // ── B. Scope rules are the SOURCE's rules, read through the seat ────────────
 
 test('the Session scope hides v1 and foreign-session rows; Directory trusts them; All proves the cwd', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], composerActions: true, historySearch: true })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     await submitLine(fixture, 'mine in this session')
     await waitFor('the real prompt write', () => prompts.length === 1, 30_000)
@@ -216,6 +205,10 @@ test('the Session scope hides v1 and foreign-session rows; Directory trusts them
     const cwd = composerCwdOf(fixture)
     // Same file, three different truths: a legacy v1 row, a row owned by a
     // DIFFERENT session, and the live session's own row.
+    const ghostCwd = '/history-search/ghost-directory'
+    const otherCwd = '/history-search/provable-directory'
+    seedRows(fixture.workRoot, ghostCwd, [{ content: 'unprovable legacy row', version: 1 }])
+    seedRows(fixture.workRoot, otherCwd, [{ content: 'provable other cwd row', sessionId: 'ses_other' }])
     seedRows(fixture.workRoot, cwd, [
       { content: 'legacy v1 row', version: 1 },
       { content: 'row owned by another session', sessionId: 'ses_definitely_not_live' },
@@ -231,7 +224,7 @@ test('the Session scope hides v1 and foreign-session rows; Directory trusts them
 
     await keyWithFrame(fixture, TAB, 'Tab → Directory')
     await waitFor('the directory page settled',
-      () => dockTexts(fixture).some(text => text === 'Results · 3 shown'), 30_000)
+      () => dockTexts(fixture).includes('Scope: Directory ⌄') && dockTexts(fixture).includes('Results · 3 shown'), 30_000)
     const summaries = dockTexts(fixture)
       .filter(text => /^[ ›]/.test(text) && !text.startsWith('Results ·'))
       .map(text => text.replace(/^[ ›]+/, ''))
@@ -240,15 +233,15 @@ test('the Session scope hides v1 and foreign-session rows; Directory trusts them
 
     await keyWithFrame(fixture, TAB, 'Tab → All')
     await waitFor('the all-directory page settled',
-      () => dockTexts(fixture).some(text => text.startsWith('Results · 3 shown')), 30_000)
-    assert.ok(dockTexts(fixture).some(text => text === `Directory: ${cwd}`),
-      'the Preview names the directory the row was proven to come from (Rule 1/2)')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
+      () => dockTexts(fixture).includes('Scope: All ⌄') && dockTexts(fixture).includes('Results · 4 shown'), 30_000)
+    assert.ok(dockTexts(fixture).some(text => text.includes('provable other cwd row')))
+    assert.equal(dockTexts(fixture).some(text => text.includes('unprovable legacy row')), false)
+    assert.ok(existsSync(historyFilePath(fixture.workRoot, ghostCwd)), 'unprovable file remains on disk')
+    assert.ok(dockTexts(fixture).some(text => text === `Directory: ${cwd}` || text === `Directory: ${otherCwd}`),
+      'the Preview names a proven directory, not the legacy-only ghost')
+    assert.equal(prompts.length, 1, 'no scope gesture wrote a prompt')
   }
-})
+}, 60_000)
 
 /** The live session cwd the `current` scope keys its file by. */
 function composerCwdOf(fixture: DirectTspFixture): string {
@@ -261,51 +254,15 @@ function composerCwdOf(fixture: DirectTspFixture): string {
   return row.cwd as string
 }
 
-test('All directories never fabricates a cwd for a legacy file it cannot prove', async (t) => {
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['ok'], composerActions: true, historySearch: true })
-  const prompts: string[] = []
-  const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await submitLine(fixture, 'anchor row in the live cwd')
-    await waitFor('the real prompt write', () => prompts.length === 1, 30_000)
-    const liveCwd = composerCwdOf(fixture)
-    // A second, UNPROVABLE history file: its name hashes a cwd nobody knows and
-    // it holds only v1 rows. Rule 3 excludes it — the card must not invent a
-    // directory for it.
-    const ghostCwd = '/history-search/ghost-directory'
-    seedRows(fixture.workRoot, ghostCwd, [{ content: 'unprovable legacy row', version: 1 }])
-
-    await composerReady(fixture)
-    await keyWithFrame(fixture, CTRL_R, 'Ctrl+R')
-    await waitFor('the session page settled', () => dockTexts(fixture).some(text => text.startsWith('Results ·')), 30_000)
-    await keyWithFrame(fixture, TAB, 'Tab → Directory')
-    await keyWithFrame(fixture, TAB, 'Tab → All')
-    await waitFor('the All page settled', () => dockTexts(fixture).filter(text => text.startsWith('›')).length >= 1, 30_000)
-    const texts = dockTexts(fixture)
-    assert.equal(texts.some(text => text.includes('unprovable legacy row')), false,
-      'a legacy row with no cwd proof is excluded, never displayed under an invented directory')
-    assert.ok(texts.some(text => text.includes(liveCwd.split('/').slice(-1)[0]!)),
-      'the provable rows still name the directory they came from')
-    // And the file itself was not lost: the proof rule is about display honesty,
-    // not about the store.
-    assert.ok(existsSync(historyFilePath(fixture.workRoot, ghostCwd)), 'the unprovable file stays on disk untouched')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
-  }
-})
-
 // ── C. Copy carries the RAW bytes, not the painted row ──────────────────────
 
 test('Alt+C hands the Client-local copy policy the exact stored bytes including a painted-away newline', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], composerActions: true, historySearch: true })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     await submitLine(fixture, 'anchor prompt')
     await waitFor('the real prompt write', () => prompts.length === 1, 30_000)
@@ -318,8 +275,7 @@ test('Alt+C hands the Client-local copy policy the exact stored bytes including 
     await waitFor('the real draft holds the multi-line entry', () => composerState(fixture).text === raw, 30_000)
     fixture.pane.input.type(ENTER)
     await waitFor('the real multi-line prompt write', () => prompts.length === 2, 30_000)
-    assert.ok(allRows(fixture.workRoot).some(row => row.content === raw),
-      'the production writer stored the exact multi-line bytes in one row')
+    await waitFor('exact multi-line bytes persisted in one row', () => allRows(fixture.workRoot).some(row => row.content === raw), 30_000)
 
     await composerReady(fixture)
     await keyWithFrame(fixture, CTRL_R, 'Ctrl+R')
@@ -332,28 +288,26 @@ test('Alt+C hands the Client-local copy policy the exact stored bytes including 
 
     const beforeCopy = fixture.pane.output.text().length
     fixture.pane.input.type(ALT_C)
-    await waitFor('the Client-local copy policy emitted its payload',
-      () => fixture.pane.output.text().length > beforeCopy, 30_000)
+    const encoded = Buffer.from(raw, 'utf8').toString('base64')
+    await waitFor('the Client-local copy policy emitted its exact payload',
+      () => fixture.pane.output.text().slice(beforeCopy).includes(encoded), 30_000)
     const emitted = fixture.pane.output.text().slice(beforeCopy)
     assert.ok(emitted.includes(Buffer.from(raw, 'utf8').toString('base64')),
       'the copy payload carries the EXACT stored bytes, newline included')
     assert.equal(prompts.length, 2, 'and Copy wrote no prompt')
     assert.equal(composerState(fixture).text, '', 'and touched no draft')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 // ── D. A real publication retires the open card ─────────────────────────────
 
 test('a real /new after closing History scopes the next card to the new Session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], composerActions: true, historySearch: true, sessionBrowser: true })
   const prompts: string[] = []
   const recorder = fixture.recordPrompts(call => { prompts.push(call.sessionId) })
-  try {
+  life.defer(() => recorder.detach())
+  {
     await waitForInputDelivery(fixture.pane)
     await submitLine(fixture, 'row owned by the outgoing session')
     await waitFor('the real prompt write', () => prompts.length === 1, 30_000)
@@ -403,31 +357,20 @@ test('a real /new after closing History scopes the next card to the new Session'
     assert.equal((restore.p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true',
       'an empty page paints it disabled: no clickable control without a settled row')
     assert.equal(prompts.length, 1, 'and nothing was written by the whole switch')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)
 
 // ── E. A pane without the capability states the truth ───────────────────────
 
 test('a pane that never negotiated the card kinds consumes Ctrl+R with an explicit refusal and an intact draft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'], composerActions: true })
-  try {
-    await waitForInputDelivery(fixture.pane)
+  {    await waitForInputDelivery(fixture.pane)
     await typeDraft(fixture, 'draft before the chord')
-    await keyWithFrame(fixture, CTRL_R, 'Ctrl+R on an unsupported pane')
-    assert.ok(dockTexts(fixture).some(text => text === 'Input history search is unavailable in this Tern pane.'),
-      'the refusal is stated on the existing notice surface')
+    fixture.pane.input.type(CTRL_R)
+    await waitFor('the explicit unsupported-pane notice', () => dockTexts(fixture).includes('Input history search is unavailable in this Tern pane.'), 30_000)
     assert.equal(cardPainted(fixture), false, 'no half card appeared')
     assert.equal(composerState(fixture).text, 'draft before the chord',
       'and the chord inserted nothing into the draft')
-    await observeNothing(fixture)
-    assert.equal(composerState(fixture).text, 'draft before the chord', 'still untouched after the window')
-  } finally {
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
   }
-})
+}, 60_000)

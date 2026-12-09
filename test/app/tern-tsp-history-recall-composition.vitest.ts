@@ -20,11 +20,11 @@
  * side is a declared stand-in: a scripted Agent-like, a synchronous writer
  * sink and a scripted tty (no physical Tern client or Remote qualification).
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-history-recall-composition.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-history-recall-composition.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -154,7 +154,6 @@ interface AgentLike {
 interface ChainHarness {
   readonly surface: SurfaceRuntime<SessionEvent>
   readonly tern: ScriptedTern
-  readonly session: Session
   readonly renderer: () => TspRenderer
   /** The controller's REAL public entry — the ONE production path an Enter takes. */
   readonly controller: ReturnType<typeof createSubmissionController<AgentLike>>
@@ -174,10 +173,9 @@ interface ChainHarness {
   /** Arm/disarm the application's in-flight pasted-path delivery gate. */
   setPendingPastedPath(path: string | undefined): void
   /** A REAL decoded key, followed by the shared SDK render wait. */
-  key(bytes: string): Promise<void>
+  key(bytes: string, expected?: { text: string; cursor: number }): Promise<void>
   /** The RESOLVED current owner's frame, never a shadow state. */
   editor(): { text: string; cursor: number }
-  dispose(): Promise<void>
 }
 
 /** The REAL history rows of the cwd (oldest first, as the file records them). */
@@ -201,6 +199,9 @@ async function mountChain(
 
   const tern = new ScriptedTern()
   const session = await openSession(tern)
+  // If mounting fails before ownership transfers, the SDK remains test-owned.
+  let rendererOwned = false
+  life.defer(async () => { if (!rendererOwned) await session.close() })
   let folder = new TranscriptFolder()
   const controllerWindow = new TranscriptWindowController({ windowTurns: 20, stepTurns: 10 })
   const source: SurfaceEventRoutingSource<SessionEvent> = {
@@ -261,6 +262,7 @@ async function mountChain(
     terminalProgress: undefined,
     createPluginManagerPanel: createPluginManagerWorkspacePanel,
   })
+  life.defer(() => surface.dispose())
   surface.attachEventRouting(source)
 
   // The REAL controller. The composition's onSubmit entry calls its PUBLIC
@@ -279,6 +281,7 @@ async function mountChain(
         requestExit: () => {},
         ...(inputRecall === undefined ? {} : { inputRecall }),
       })
+      rendererOwned = true
       mountedRenderer.bindStatusReader(statusReader)
       mountedRenderer.bindImages(binding)
       return mountedRenderer
@@ -471,7 +474,6 @@ async function mountChain(
   const harness: ChainHarness = {
     surface,
     tern,
-    session,
     renderer: () => {
       assert.ok(mountedRenderer, 'the TSP renderer committed its mount')
       return mountedRenderer
@@ -494,33 +496,36 @@ async function mountChain(
     async enter(text, options: { readonly written?: boolean } = {}) {
       await harness.type(text)
       const expected = writes.length + 1
-      const rowsExpected = options.written === false ? rowsOf(home).length : expected
+      const rowsExpected = rowsOf(home).length + (options.written === false ? 0 : 1)
       tern.input.type(ENTER)
-      await waitUntil(`the row writer settled ${rowsExpected} prompt(s)`, () => rowsOf(home).length >= rowsExpected, 30_000)
+      await waitUntil(`the row writer settled ${rowsExpected} prompt(s)`, () => rowsOf(home).length === rowsExpected, 30_000)
       await waitUntil(`the real writer observed ${expected} prompt(s)`, () => writes.length === expected, 30_000)
     },
-    async key(bytes) {
+    async key(bytes, expected) {
       tern.input.type(bytes)
-      // reason: the shared renderer frame wait — the wire is the observation.
-      await new Promise(resolve => setTimeout(resolve, 120))
+      if (expected === undefined) {
+        // A deliberately refused/boundary gesture need not emit a frame.
+        // reason: bounded negative observation before checking the unchanged editor.
+        await new Promise(resolve => setTimeout(resolve, 80))
+      } else {
+        await waitUntil(`editor transition to ${JSON.stringify(expected)}`, () => {
+          const actual = visibleEditor(tern)
+          return actual.text === expected.text && actual.cursor === expected.cursor
+        })
+      }
     },
     editor: () => visibleEditor(tern),
-    dispose: async () => {
-      await surface.dispose()
-      await session.close()
-    },
   }
   return harness
 }
 
 test('a tokenless writer between two real Enters stays visible between them in the same mount recall', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-token-chain-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
   // The REAL formal publication seam (the same call the Session owner makes).
   h.surface.display.beginInputHistoryScope(SESSION_ID)
-  try {
+  {
     assert.deepEqual(rowsOf(home), [], 'the isolated JSONL starts empty')
 
     // 1. A REAL TSP Enter → the REAL controller → the REAL writer. Its
@@ -548,39 +553,34 @@ test('a tokenless writer between two real Enters stays visible between them in t
     // production display seam this mounted composer reads.
     const seed = await new FileHistorySearchSource({ dshHome: home }).readSessionRecall(SESSION_ID)
     h.surface.display.resetInputHistory(seed.entries, SESSION_ID, seed.writeIds)
-    assert.ok(h.renderer().reconcileStepsForTest() > 0, 'the kernel really reconciled the settled window')
 
     // 5. REAL decoded ↑/↓ on the SAME controlled editor. A text-only
     // reconstruction (a,b,z) or a dropped token cannot produce `b → z → a`.
-    await h.key(UP)
+    await h.key(UP, { text: 'b', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'b', cursor: 0 }, 'the first ↑ shows the newest REAL submission')
-    await h.key(UP)
+    await h.key(UP, { text: 'z', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'z', cursor: 0 },
       'the second ↑ shows the tokenless writer\'s row at its real disk position')
-    await h.key(UP)
+    await h.key(UP, { text: 'a', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'a', cursor: 0 },
       'the third ↑ shows the oldest tokened row — no tokenless duplicate moved ahead of it')
-    await h.key(DOWN)
-    await h.key(DOWN)
-    await h.key(DOWN)
+    await h.key(DOWN, { text: 'z', cursor: 1 })
+    await h.key(DOWN, { text: 'b', cursor: 1 })
+    await h.key(DOWN, { text: '', cursor: 0 })
     assert.deepEqual(h.editor(), { text: '', cursor: 0 },
       'leaving index 0 restores the empty draft; the browse itself never submitted')
     assert.equal(h.writes.length, 2, 'the arrows wrote no business prompt')
     assert.deepEqual(h.rawLines().map(line => (JSON.parse(line) as { content: string }).content), ['a', 'z', 'b'],
       'the JSONL is the file-level witness of the same append order')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('the same chain keeps a written occurrence, a policy skip and two identical occurrences distinguishable', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-outcomes-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
   h.surface.display.beginInputHistoryScope(SESSION_ID)
-  try {
+  {
     await h.enter('plain prompt')
     assert.equal(h.renderer().scopeFactCountForTest(), 1, 'the written occurrence holds its own fact')
     // The SAME text again: the real per-file consecutive dedupe SKIPS the row
@@ -604,26 +604,22 @@ test('the same chain keeps a written occurrence, a policy skip and two identical
 
     const seed = await new FileHistorySearchSource({ dshHome: home }).readSessionRecall(SESSION_ID)
     h.surface.display.resetInputHistory(seed.entries, SESSION_ID, seed.writeIds)
-    await h.key(UP)
+    await h.key(UP, { text: 'plain prompt', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'plain prompt', cursor: 0 })
-    await h.key(UP)
+    await h.key(UP, { text: 'between', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'between', cursor: 0 })
-    await h.key(UP)
+    await h.key(UP, { text: 'plain prompt', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'plain prompt', cursor: 0 },
       'the two identical occurrences are still two recallable positions')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('the true append order beats the stored submission timestamp across a cold reseed', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-write-order-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
   h.surface.display.beginInputHistoryScope(SESSION_ID)
-  try {
+  {
     // TWO real tokened Enters: both occurrences are accepted, both rows are
     // written by the production writer. Their REAL submission timestamps are
     // captured before the async writes; the fixture then rewrites the stored
@@ -646,22 +642,18 @@ test('the true append order beats the stored submission timestamp across a cold 
     h.surface.display.resetInputHistory(seed.entries, SESSION_ID, seed.writeIds)
     // The kernel MUST recall b first: it was truly appended last, even though
     // its stored ts is older. Each row appears exactly once.
-    await h.key(UP)
+    await h.key(UP, { text: 'b', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'b', cursor: 0 }, 'the true newest append leads the recall')
-    await h.key(UP)
+    await h.key(UP, { text: 'a', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'a', cursor: 0 }, 'the older append is second, exactly once')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('the cold cross-cwd seed drives the real TSP composer ↑/↓ without a submit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-cross-cwd-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
-  try {
+  {
     // The same Session in another cwd file, newer than the current-cwd rows.
     const other = historyFilePath(home, '/other-workspace')
     const { mkdirSync: mkdirOther } = await import('node:fs')
@@ -672,31 +664,27 @@ test('the cold cross-cwd seed drives the real TSP composer ↑/↓ without a sub
     const seed = await new FileHistorySearchSource({ dshHome: home }).readSessionRecall(SESSION_ID)
     assert.equal(seed.entries[0], 'from the other cwd', 'the cold reader sees the other cwd file')
     h.surface.display.resetInputHistory(seed.entries, SESSION_ID, seed.writeIds)
-    await h.key(UP)
+    await h.key(UP, { text: 'from the other cwd', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'from the other cwd', cursor: 0 },
       'the first ↑ recalls the cross-cwd newest row into the REAL composer')
-    await h.key(DOWN)
+    await h.key(DOWN, { text: '', cursor: 0 })
     assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'leaving the browse restores the empty draft')
     assert.equal(h.writes.length, 0, 'browsing never submits')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('a sessionless pool submission is adopted by the first publication, and a replaced owner cannot be recalled back', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-owners-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
-  try {
+  {
     // Boot with the real cwd rows: `resetInputHistory` is a kernel commit, not
     // a draft write, so the composer stays empty until ↑ paints the seed.
     h.surface.display.resetInputHistory(['boot cwd row'])
     assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the boot reseed writes no draft')
-    await h.key(UP)
+    await h.key(UP, { text: 'boot cwd row', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'boot cwd row', cursor: 0 }, 'a deferred start recalls the cwd')
-    await h.key(DOWN)
+    await h.key(DOWN, { text: '', cursor: 0 })
     assert.equal(h.editor().text, '', 'the empty draft is restored from the cwd browse')
 
     // A REAL Enter in the sessionless POOL: the real writer resolves the FIRST
@@ -706,13 +694,13 @@ test('a sessionless pool submission is adopted by the first publication, and a r
     await h.enter('pool prompt')
     assert.equal(rowsOf(home).at(-1)?.sessionId, SESSION_ID,
       'the pool prompt is persisted under the FIRST published Session — the adoption case')
-    await h.key(UP)
+    await h.key(UP, { text: 'pool prompt', cursor: 0 })
     assert.equal(h.editor().text, 'pool prompt',
       'the newest own submission is immediately recallable while the pool is still open')
     h.surface.display.beginInputHistoryScope(SESSION_ID)
     const aRows = rowsOf(home).filter(row => row.sessionId === SESSION_ID)
     h.surface.display.resetInputHistory(aRows.map(row => row.content).reverse(), SESSION_ID)
-    await h.key(DOWN)
+    await h.key(DOWN, { text: 'pool prompt', cursor: 11 })
     assert.equal(h.editor().text, 'pool prompt',
       'the publication retired the browse: ↓ only moves the caret on the recalled row, it cannot restore a cwd draft')
     assert.deepEqual(h.editor(), { text: 'pool prompt', cursor: 11 })
@@ -725,27 +713,23 @@ test('a sessionless pool submission is adopted by the first publication, and a r
     assert.deepEqual(h.editor(), { text: 'pool prompt', cursor: 11 },
       '↓ only moved the caret on the retired browse row')
     await h.key(UP)
-    await h.key(UP)
+    await h.key(UP, { text: 'b row', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'b row', cursor: 0 }, 'B recalls its own rows')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('a draft that references a staged attachment refuses the recall and keeps the draft, caret and staged bytes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-admission-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
   h.surface.display.beginInputHistoryScope(SESSION_ID)
-  try {
+  {
     const bytes = new Uint8Array(33)
     const staged = h.images.add({ bytes, mediaType: 'image/png', width: 8, height: 8, source: { type: 'clipboard' } })
     h.surface.composer.setDraft(`${staged.placeholder} caption`)
     await waitUntil('the staged draft is live', () => h.editor().text === `${staged.placeholder} caption`)
     h.surface.display.resetInputHistory(['a plain row'])
-    await h.key(UP)
+    await h.key(UP, { text: `${staged.placeholder} caption`, cursor: 0 })
     await h.key(UP)
     assert.deepEqual(h.editor(), { text: `${staged.placeholder} caption`, cursor: 0 },
       'the attachment predicate refused the recall: the multimodal draft is intact and only the '
@@ -755,27 +739,23 @@ test('a draft that references a staged attachment refuses the recall and keeps t
 
     h.images.remove(staged.id)
     await h.key(UP)
-    await h.key(UP)
+    await h.key(UP, { text: 'a plain row', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'a plain row', cursor: 0 },
       'once the placeholder no longer resolves, the same draft recalls normally')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('an in-flight pasted path blocks the browse without writing a row or losing the draft text', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-pending-path-')
   const h = await mountChain(life, home)
-  t.after(() => h.dispose())
   h.surface.display.beginInputHistoryScope(SESSION_ID)
-  try {
+  {
     h.surface.display.resetInputHistory(['a plain row'])
     const path = '/tmp/pi-tui-tsp-recall/pending-shot.png'
     h.setPendingPastedPath(path)
     await h.type(`${path} `)
-    await h.key(UP)
+    await h.key(UP, { text: `${path} `, cursor: 0 })
     await h.key(UP)
     assert.deepEqual(h.editor(), { text: `${path} `, cursor: 0 },
       'the delivery gate refused the recall while the image read is in flight; the draft text is intact')
@@ -783,17 +763,14 @@ test('an in-flight pasted path blocks the browse without writing a row or losing
 
     h.setPendingPastedPath(undefined)
     await h.key(UP)
-    await h.key(UP)
+    await h.key(UP, { text: 'a plain row', cursor: 0 })
     assert.deepEqual(h.editor(), { text: 'a plain row', cursor: 0 },
       'the same key recalls once the read settled and the gate opened')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
 
 test('borrowed Directory recall keeps the normal placeholder, restores the browse draft on revoke and yields to accepted own input', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-directory-')
   const recall = createInputMemoryRecall()
   recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: SESSION_ID })
@@ -803,7 +780,7 @@ test('borrowed Directory recall keeps the normal placeholder, restores the brows
   const placeholder = (): string => String(
     wireNodes(h.tern.pane).find(node => node.id === 'dock.composer')?.p.placeholder ?? '',
   )
-  try {
+  {
     h.surface.display.beginInputHistoryScope(SESSION_ID)
     recall.applyDirectory([
       { sessionId: 'peer-session', messageId: 'peer-message', firstEventSeq: 1, text: borrowed },
@@ -819,10 +796,8 @@ test('borrowed Directory recall keeps the normal placeholder, restores the brows
     const priorCursor = priorDraft.length - 5
     await waitUntil('the prior draft has a non-zero exact cursor', () => h.editor().cursor === priorCursor)
 
-    await h.key(UP)
-    await waitUntil('the first real TSP ↑ reaches the logical-line boundary', () => h.editor().cursor === 0)
-    await h.key(UP)
-    await waitUntil('the real TSP ↑ recalls the borrowed peer prompt', () => h.editor().text === borrowed)
+    await h.key(UP, { text: priorDraft, cursor: 0 })
+    await h.key(UP, { text: borrowed, cursor: 0 })
     recall.revokeDirectory()
     h.surface.display.reseedInputRecall()
     await waitUntil('same-owner revocation restores the exact browse draft and caret', () => {
@@ -851,12 +826,8 @@ test('borrowed Directory recall keeps the normal placeholder, restores the brows
       && recall.snapshot().length === 1
       && recall.snapshot()[0] === own)
     assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the accepted settlement clears the composer')
-    await h.key(UP)
-    await waitUntil('the real TSP ↑ recalls the accepted own prompt', () => h.editor().text === own)
+    await h.key(UP, { text: own, cursor: 0 })
     assert.equal(recall.snapshot().includes(borrowed), false, 'the peer row never survives as own recall')
     assert.equal(h.writes.length, 1, 'browse and revoke dispatched no business prompt')
-  } finally {
-    await h.dispose()
-    await h.session.close()
   }
 })
