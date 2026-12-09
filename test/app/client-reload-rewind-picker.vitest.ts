@@ -1,32 +1,10 @@
 /**
- * M4 PR4 RFL-007 regression — the rewind picker selection is an accepted
- * session mutation whose pre-fork `loadThrough` Host read runs AFTER the
- * `/rewind` handler returned and BEFORE `forkSession`/`trackFork`. The fix
- * registers the ONE controller-owned accepted-write lifetime in the selection
- * adoption callback (the REAL `application-events` owner) and releases it in
- * `finally` at the whole rewind task's settlement.
- *
- * The test drives the REAL surface:
- * - the REAL `createApplicationEvents` owner and its `openRewindPicker`
- *   selection callback (the REAL `app.openPicker` seam captured),
- * - a held `deps.rewind.loadThrough` (the pre-fork window) and a held
- *   `forkSession` (the post-fork window),
- * - the REAL `SubmissionController` lifetime via the public `beginClientWrite`
- *   seam and the REAL `createClientReloadCommandRequest` gate,
- * - the REAL `/reload-client` handler/notice.
- *
- * Asserts: during `loadThrough` the lifetime is open and `hasPendingForks`
- * (probed by the fork owner) is still false; reload is refused; the fork then
- * starts and the reload stays refused; after settlement the lifetime releases,
- * the fork ran exactly once and the next reload is accepted. Every terminal
- * path (undefined, throw, abort, superseded, fork error) releases; picker
- * cancellation registers NOTHING.
- *
- * @module @xmoon76/dsh-pi-tui/client-reload-rewind-picker.vitest
+ * The accepted rewind write owns the reload gate from its exact detail read
+ * through fork settlement. The real application-event and submission owners
+ * run with controlled read/write dependencies and the real reload command.
  */
-
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { onTestFinished, test } from 'vitest'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
@@ -165,6 +143,14 @@ function setup(mode: TerminalMode): Harness {
     },
   } as unknown as ApplicationEventsDeps
   const ownerEvents = createApplicationEvents(deps)
+  onTestFinished(async () => {
+    resolveLoad()
+    resolveFork({
+      kind: 'error', reason: 'fork-failed' as never, text: 'fixture teardown',
+      notificationNavigation: { sessionId: 'session-a', navigationEpoch: 0 },
+    })
+    await Promise.all(owned)
+  })
   const registry = createClientCommandRegistry(parseCommand)
   let requests = 0
   const gate = createClientReloadCommandRequest({
@@ -280,40 +266,44 @@ test('the rewind selection holds the reload gate from loadThrough through the fo
   assert.equal(harness.controller.hasUnsettledClientWrite(), false, '/reload-client never counts itself')
 })
 
-test('every rewind terminal path releases the lifetime; picker cancellation registers nothing', async () => {
-  for (const mode of ['undefined', 'throw', 'abort', 'superseded', 'fork-error'] as const) {
+test.each(['undefined', 'throw', 'abort', 'superseded', 'fork-error'] as const)(
+  'rewind %s releases the exact accepted-write lifetime without restoring a draft',
+  async (mode) => {
     const harness = setup(mode)
     harness.open()
     harness.select('6')
-    assert.equal(harness.controller.hasUnsettledClientWrite(), true, `${mode}: registered at acceptance`)
+    assert.equal(harness.controller.hasUnsettledClientWrite(), true, 'registered at acceptance')
     if (mode === 'throw') {
       harness.rejectLoad(new Error('loadThrough failed'))
     } else if (mode === 'undefined') {
       // loadThrough resolves undefined immediately.
-    } else if (mode === 'superseded') {
-      harness.resolveLoad()
-    } else if (mode === 'abort') {
-      harness.resolveLoad()
-    } else {
+    } else if (mode === 'fork-error') {
       harness.resolveLoad()
       await waitFor(() => harness.forkCalls.value === 1)
       harness.resolveFork({ kind: 'error', reason: 'fork-failed' as never, text: 'fork failed', notificationNavigation: { sessionId: 'session-a', navigationEpoch: 0 } })
+    } else {
+      harness.resolveLoad()
     }
     await harness.drain()
     assert.equal(harness.controller.hasUnsettledClientWrite(), false)
     const accepted = await harness.reload()
-    assert.equal(accepted.kind, 'success', `${mode}: no leaked lifetime`)
-    assert.equal(harness.forkCalls.value <= 1, true, `${mode}: never repeats the fork`)
-    assert.equal(harness.draft.value, '', `${mode}: no erroneous editor restoration`)
-    assert.equal(harness.notices.some(notice => notice.text.startsWith('rewound to turn')), false,
-      `${mode}: no success settlement on a failed/superseded rewind`)
-  }
+    assert.equal(accepted.kind, 'success', 'no leaked lifetime')
+    assert.equal(harness.requests, 1)
+    assert.equal(harness.forkCalls.value, mode === 'fork-error' ? 1 : 0, 'exact dispatch count')
+    assert.equal(harness.draft.value, '', 'no erroneous editor restoration')
+    assert.equal(harness.notices.some(notice => notice.text.startsWith('rewound to turn')), false)
+    if (mode === 'throw' || mode === 'fork-error') {
+      assert.ok(harness.notices.some(notice => notice.text === (mode === 'throw' ? 'loadThrough failed' : 'fork failed')))
+    }
+  },
+)
 
-  const cancelled = setup('success')
-  cancelled.open()
-  cancelled.cancel()
-  assert.equal(cancelled.controller.hasUnsettledClientWrite(), false, 'a cancelled picker is not an accepted action')
-  const accepted = await cancelled.reload()
-  assert.equal(accepted.kind, 'success')
-  assert.equal(cancelled.forkCalls.value, 0)
+test('cancelling the unaccepted rewind picker never opens the reload gate lifetime', async () => {
+  const harness = setup('success')
+  harness.open()
+  harness.cancel()
+  assert.equal(harness.controller.hasUnsettledClientWrite(), false)
+  assert.equal((await harness.reload()).kind, 'success')
+  assert.equal(harness.requests, 1)
+  assert.equal(harness.forkCalls.value, 0)
 })

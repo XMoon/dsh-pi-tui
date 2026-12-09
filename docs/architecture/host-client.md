@@ -2001,7 +2001,7 @@ identity.
 Regression anchors: `test/app/application-runtime-selection.vitest.ts` (one loader
 call, no Direct factory, no user selector),
 `test/runtime/remote/remote-plugin-manager.test.ts` (superseded mutation never paints success),
-`test/runtime/remote/remote-session-writer.test.ts` (post-dispatch generation replacement is
+`test/runtime/remote/remote-session-writer.vitest.ts` (post-dispatch generation replacement is
 indeterminate, never replayed), `test/runtime/remote/remote-client-runtime.vitest.ts` (one
 materialized generation and binding identity).
 
@@ -2609,12 +2609,12 @@ refuse. The official Markdown is the Host formatter's text contract, not a
 byte-for-byte reproduction of the TUI Transcript cards (Workflow/Context/visual
 card semantics stay display-only).
 
-Proof: `test/runtime/direct/session-markdown-direct.test.ts`,
-`test/runtime/remote/remote-session-markdown.test.ts`,
+Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
+`test/runtime/remote/remote-session-markdown.vitest.ts`,
 `test/app/remote-semantics-smoke.test.ts`, `test/app/export-command.test.ts`,
 `test/extension/runner-remote-command-plane.test.ts`,
-`test/tui/session-workspace-panel.test.ts` and
-`test/app/session-workspace-lifecycle.test.ts`.
+`test/tui/session-workspace-panel.vitest.ts` and
+`test/app/session-workspace-lifecycle.vitest.ts`.
 
 ## Host Schedule management
 

@@ -173,8 +173,6 @@ test('the shared rewind picker owner uses turnOutline + loadThrough only', () =>
     'the selected turn loads through the official jump')
   assert.equal(picker.includes('snapshotEvents'), false,
     'the shared picker never scans a full log')
-  assert.equal(picker.includes('collectRewindCandidates'), false,
-    'the shared picker never runs the legacy full-log fold')
 
   // The Remote adapter is projection-only (no snapshot fallback at all).
   const remoteReader = code('runtime/remote/session-reader-remote.ts')

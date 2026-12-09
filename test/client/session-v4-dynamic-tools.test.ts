@@ -39,7 +39,7 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { projectCompact } from '../../src/tui/transcript/compact-projection.ts'
 import { projectFocus } from '../../src/tui/transcript/focus-projection.ts'
 import { resultTextLines, writeFoldedPreview } from '../../src/tui/transcript/tool-presentation.ts'
-import { collectRewindCandidates } from '../../src/domain/session/rewind.ts'
+import { rewindCandidateOfLoadedWindow } from '../../src/domain/session/rewind.ts'
 import {
   transcriptSearchText,
   TranscriptFolder,
@@ -220,13 +220,11 @@ test('Ctrl+F search stays stable over the dynamic-tool transcript and matches or
   assert.ok(!searchable.includes('rc2_live_tool_probe tool'), 'no tool-addition declaration leaks into search')
 })
 
-test('rewind candidates ignore developer tool updates and keep the human-turn boundaries', () => {
-  const candidates = collectRewindCandidates(dynamicToolEvents())
-  // The first human turn has no completed predecessor (official fork omission
-  // means "latest boundary", not an empty prefix), so only turn 1 is
-  // rewindable — and the developer tool updates neither add nor break it.
-  assert.deepEqual(candidates.map(candidate => candidate.editorText), ['second question'])
-  assert.equal(candidates[0]!.turn, 1)
+test('selected rewind material ignores developer tool updates and keeps the predecessor boundary', () => {
+  const candidate = rewindCandidateOfLoadedWindow(dynamicToolEvents(), 10)
+  assert.equal(candidate?.editorText, 'second question')
+  assert.equal(candidate?.forkAtSeq, 9)
+  assert.equal(candidate?.turn, 1)
 })
 
 test('a long V4 session folds and still accepts the next ordinary prompt', () => {

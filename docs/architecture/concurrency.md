@@ -115,7 +115,7 @@ through the same gate).
 
 On top of the gate, ordinary session transitions share ONE transaction shape
 (`runner.transitionTo`), whose phase order — fixed in `src/app/session/transition.ts`
-(`runTransitionTo`, unit-tested) — is the whole point:
+(`runTransitionTo`, exercised through the Session runtime) — is the whole point:
 
 1. QUIESCE OLD — a `stop-and-quiesce` backend runs `old.whenIdle()` then the
    FINAL flush; a `detach-client` backend runs neither (the Host Turn it is

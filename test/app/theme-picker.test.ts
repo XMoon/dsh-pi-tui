@@ -130,7 +130,7 @@ test('ThemeSubmenu row ids ARE the source-qualified values and labels are unique
   assert.equal(new Set(labels).size, labels.length, `labels must be unique: ${labels}`)
   // The submenu constructor builds rows with id = value (rendered labels
   // come from the same rows); esc/settle behavior is exercised at the
-  // integration level (session-state.test.ts). Construction must not throw.
+  // integration level (session-state.vitest.ts). Construction must not throw.
   let doneValue: string | undefined = 'unset'
   const menu = new ThemeSubmenu('auto', registry, (picked) => { doneValue = picked })
   assert.ok(menu.render(80).length > 0, 'the submenu renders')

@@ -32,6 +32,7 @@ import {
   liveCommittedEnd,
   liveStart,
   modelEvent,
+  resetLiveStreamRevision,
 } from '../support/runner-session-fixtures.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -475,6 +476,7 @@ test('the parent Preparing projection and child viewer lifecycle rollover stay l
   // The main session owns the first preview before the viewer opens.
   context.emit('session/event', parent as never, event('turn/start', { turn: 1 }, 10))
   const parentAgent = liveAgentOf(harness, parent.id)
+  resetLiveStreamRevision()
   emitLiveStream(context, parentAgent, liveStart('p1', 1, 0))
   emitLiveStream(context, parentAgent, liveChunkFrame('p1', 0, {
     type: 'tool-call-delta', index: 0, id: '', name: 'edit', argumentsDelta: parentArguments,
