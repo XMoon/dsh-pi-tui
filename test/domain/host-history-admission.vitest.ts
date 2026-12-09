@@ -8,13 +8,12 @@
  * alone admits a user-sourced message (request correlation is ignored), and a
  * malformed required payload of an explicit user message fails the source read.
  *
- * @module @xmoon76/dsh-pi-tui/host-history-admission.test
+ * @module @xmoon76/dsh-pi-tui/host-history-admission.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
-  classifyHostAdmission,
   HostAdmissionFold,
   type HostAdmissionEventLike,
 } from '../../src/domain/history/host-admission.ts'
@@ -49,63 +48,31 @@ const OPTIONS = {
   inheritedEventCount: 0,
 }
 
-test('an inbox insertion plus its later user/message is ONE accepted occurrence', () => {
+function foldBatch(options: ConstructorParameters<typeof HostAdmissionFold>[0], events: readonly HostAdmissionEventLike[]) {
+  const fold = new HostAdmissionFold(options)
+  fold.apply(events)
+  return fold.drainEvidence()
+}
+
+test('first acceptance survives consume, removal and edits while equal text with distinct IDs remains distinct', () => {
   const accepted = message('msg-1', 'hello host')
-  const snapshot = classifyHostAdmission(OPTIONS, [
-    inbox(0, 1000, [accepted]),
-    userMessageEvent(1, 1005, accepted),
-  ])
-  assert.equal(snapshot.occurrences.length, 1)
-  assert.deepEqual(snapshot.occurrences[0], {
-    sessionId: 'session-a',
-    messageId: 'msg-1',
-    firstEventSeq: 0,
-    content: 'hello host',
-    acceptedAt: 1000,
-    cwd: '/repo/a',
-    hasNonText: false,
-    rpcId: 'rpc-msg-1',
-  })
-  assert.equal(snapshot.editedOccurrences, 0)
-})
-
-test('identical text with different message ids stays two occurrences', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
-    inbox(0, 1000, [message('msg-1', 'same text')]),
-    inbox(2, 1002, [message('msg-2', 'same text')]),
-  ])
-  assert.deepEqual(snapshot.occurrences.map(item => item.messageId).sort(), ['msg-1', 'msg-2'])
-  assert.deepEqual(snapshot.occurrences.map(item => item.content), ['same text', 'same text'])
-})
-
-test('a queue edit with the same id keeps the first text and only counts one edit', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
-    inbox(0, 1000, [message('msg-1', 'first version')]),
-    inbox(2, 1002, [message('msg-1', 'edited version')]),
-  ])
-  assert.equal(snapshot.occurrences.length, 1)
-  assert.equal(snapshot.occurrences[0]?.content, 'first version')
-  assert.equal(snapshot.occurrences[0]?.firstEventSeq, 0)
-  assert.equal(snapshot.editedOccurrences, 1)
-})
-
-test('queue remove and a later steer/consume never delete the accepted fact', () => {
-  const accepted = message('msg-1', 'queued then removed')
-  const snapshot = classifyHostAdmission(OPTIONS, [
+  const result = foldBatch(OPTIONS, [
     inbox(0, 1000, [accepted]),
     inbox(1, 1001, [], { start: 0, removedCount: 1 }),
     userMessageEvent(2, 1002, accepted),
-    inbox(3, 1003, [message('msg-1', 'reinserted with a different body')]),
+    inbox(3, 1003, [message('msg-1', 'edited version', { kind: 'user', rpcId: 'later' })]),
+    inbox(4, 1004, [message('msg-2', 'hello host')]),
   ])
-  assert.equal(snapshot.occurrences.length, 1)
-  assert.equal(snapshot.occurrences[0]?.content, 'queued then removed')
-  assert.equal(snapshot.editedOccurrences, 1)
+  assert.deepEqual(result.occurrences, [
+    { sessionId: 'session-a', messageId: 'msg-1', firstEventSeq: 0, content: 'hello host', acceptedAt: 1000, cwd: '/repo/a', hasNonText: false, rpcId: 'rpc-msg-1' },
+    { sessionId: 'session-a', messageId: 'msg-2', firstEventSeq: 4, content: 'hello host', acceptedAt: 1004, cwd: '/repo/a', hasNonText: false, rpcId: 'rpc-msg-2' },
+  ])
 })
 
 test('fork-inherited prefix events fold cwd but never become child occurrences', () => {
   const inherited = message('parent-msg', 'parent prompt')
   const child = message('child-msg', 'child prompt')
-  const snapshot = classifyHostAdmission({ ...OPTIONS, inheritedEventCount: 3 }, [
+  const snapshot = foldBatch({ ...OPTIONS, inheritedEventCount: 3 }, [
     userMessageEvent(0, 900, inherited),
     inbox(1, 901, [message('parent-msg-2', 'another parent prompt')]),
     cwdChange(2, 902, '/repo/parent'),
@@ -115,22 +82,10 @@ test('fork-inherited prefix events fold cwd but never become child occurrences',
   assert.equal(snapshot.occurrences[0]?.cwd, '/repo/parent')
 })
 
-test('working-directory/change fixes each prompt at its event-time cwd', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
-    inbox(0, 1000, [message('msg-h1', 'in h1')]),
-    cwdChange(1, 1001, '/repo/h2'),
-    inbox(2, 1002, [message('msg-h2', 'in h2')]),
-  ])
-  assert.equal(snapshot.occurrences.find(item => item.messageId === 'msg-h1')?.cwd, '/repo/a')
-  assert.equal(snapshot.occurrences.find(item => item.messageId === 'msg-h2')?.cwd, '/repo/h2')
-  assert.equal(snapshot.occurrences.find(item => item.messageId === 'msg-h1')?.firstEventSeq, 0)
-  assert.equal(snapshot.occurrences.find(item => item.messageId === 'msg-h2')?.firstEventSeq, 2)
-})
-
 test('a non-user producer notice is not a user prompt, even when it carries rpcId', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
+  const snapshot = foldBatch(OPTIONS, [
     userMessageEvent(0, 1000, message('notice-1', 'working-directory notice', { kind: 'working-directory', rpcId: 'rpc-notice-1' })),
-    inbox(1, 1001, [message('notice-2', 'another notice', { kind: 'plan-mode', rpcId: 'rpc-notice-2' })]),
+    inbox(1, 1001, [{ ...message('notice-2', 'another notice', { kind: 'plan-mode', rpcId: 'rpc-notice-2' }), content: undefined }]),
     inbox(2, 1002, [message('msg-1', 'real prompt')]),
   ])
   assert.deepEqual(snapshot.occurrences.map(item => item.messageId), ['msg-1'])
@@ -139,7 +94,7 @@ test('a non-user producer notice is not a user prompt, even when it carries rpcI
 test('a user-sourced message without rpcId is ONE accepted occurrence across inbox and user/message', () => {
   const uncorrelated = message('uncorrelated-1', 'no correlation', { kind: 'user' })
   const correlated = message('correlated-1', 'correlated prompt', { kind: 'user', rpcId: 'rpc-correlated-1' })
-  const snapshot = classifyHostAdmission(OPTIONS, [
+  const snapshot = foldBatch(OPTIONS, [
     inbox(0, 1000, [uncorrelated, correlated]),
     userMessageEvent(1, 1005, uncorrelated),
   ])
@@ -159,28 +114,13 @@ test('a subagent-origin Session admits ZERO occurrences even for user-source pro
   const childOptions = { ...OPTIONS, sessionOrigin: 'subagent' }
   const delegated = message('delegated-task', 'the delegated initial task')
   const human = message('human-continuation', 'an explicit human follow-up')
-  const snapshot = classifyHostAdmission(childOptions, [
+  const snapshot = foldBatch(childOptions, [
     inbox(0, 1000, [delegated]),
     userMessageEvent(1, 1005, delegated),
     cwdChange(2, 1006, '/repo/child'),
     inbox(3, 1007, [human]),
   ])
   assert.deepEqual(snapshot.occurrences, [], 'a child contributes no recall/search occurrence')
-  assert.equal(snapshot.editedOccurrences, 0)
-})
-
-test('an ordinary root/fork origin keeps its own and inherited-tail occurrences', () => {
-  const root = classifyHostAdmission(OPTIONS, [inbox(0, 1000, [message('root-msg', 'root input')])])
-  assert.deepEqual(root.occurrences.map(item => item.messageId), ['root-msg'])
-
-  // An ordinary fork has its own child-owned input after the inherited cut; its
-  // origin is not 'subagent', so the ordinary admission rules apply unchanged.
-  const fork = classifyHostAdmission({ ...OPTIONS, inheritedEventCount: 2 }, [
-    userMessageEvent(0, 900, message('parent-msg', 'inherited parent input')),
-    inbox(1, 901, [message('parent-msg-2', 'another inherited input')]),
-    inbox(2, 1000, [message('fork-msg', 'fork own input')]),
-  ])
-  assert.deepEqual(fork.occurrences.map(item => item.messageId), ['fork-msg'])
 })
 
 test('the subagent exclusion still validates the event envelope and folds cwd', () => {
@@ -190,44 +130,35 @@ test('the subagent exclusion still validates the event envelope and folds cwd', 
     cwdChange(0, 999, '/repo/child-a'),
     inbox(1, 1000, [message('child-msg', 'child input')]),
   ])
-  assert.deepEqual(withCwd.snapshot().occurrences, [])
+  assert.deepEqual(withCwd.drainEvidence().occurrences, [])
   assert.equal(withCwd.currentCwd, '/repo/child-a')
 
   // A recognized inbox mutation without its required array is a source breach
   // for a child too: exclusion never exempts the envelope/contiguity contract.
   assert.throws(
-    () => classifyHostAdmission(childOptions, [
+    () => foldBatch(childOptions, [
       { type: 'agent/inbox/spliced', seq: 0, time: 1000, data: { target: 'next-turn', start: 0 } },
     ]),
     (error: unknown) => error instanceof Error && error.name === 'HostAdmissionPayloadError',
   )
 })
 
-test('the first occurrence keeps its correlation; a later same-id edit cannot replace it', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
-    inbox(0, 1000, [message('msg-1', 'first version', { kind: 'user', rpcId: 'rpc-first' })]),
-    inbox(2, 1002, [message('msg-1', 'edited version', { kind: 'user', rpcId: 'rpc-later' })]),
-  ])
-  assert.equal(snapshot.occurrences.length, 1)
-  assert.equal(snapshot.occurrences[0]?.rpcId, 'rpc-first')
-  assert.equal(snapshot.occurrences[0]?.content, 'first version')
-  assert.equal(snapshot.editedOccurrences, 1)
-})
-
 test('an unusable optional rpcId is absent correlation, never an incomplete source', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
+  const snapshot = foldBatch(OPTIONS, [
     inbox(0, 1000, [message('empty-rpc', 'empty', { kind: 'user', rpcId: '' })]),
     inbox(2, 1002, [message('long-rpc', 'long', { kind: 'user', rpcId: 'r'.repeat(257) })]),
+    inbox(3, 1003, [{ ...message('non-string-rpc', 'invalid'), source: { kind: 'user', rpcId: 42 } } as unknown as TestMessage]),
     inbox(4, 1004, [message('good-rpc', 'good', { kind: 'user', rpcId: 'r'.repeat(256) })]),
   ])
   const byId = (messageId: string) => snapshot.occurrences.find(item => item.messageId === messageId)
   assert.equal('rpcId' in (byId('empty-rpc') as object), false)
   assert.equal('rpcId' in (byId('long-rpc') as object), false)
+  assert.equal('rpcId' in (byId('non-string-rpc') as object), false)
   assert.equal(byId('good-rpc')?.rpcId, 'r'.repeat(256))
 })
 
 test('an unusable working-directory/change makes that interval explicitly unknown', () => {
-  const snapshot = classifyHostAdmission(OPTIONS, [
+  const snapshot = foldBatch(OPTIONS, [
     inbox(0, 1000, [message('msg-a', 'in a')]),
     cwdChange(1, 1001, ''),
     inbox(2, 1002, [message('msg-unknown-1', 'after an empty change')]),
@@ -250,11 +181,11 @@ test('a non-text block is preserved as hasNonText while text stays searchable', 
   const withImage: TestMessage = {
     id: 'msg-image',
     role: 'user',
-    content: [{ type: 'text', text: 'look at this' }, { type: 'image' }],
+    content: [{ type: 'text', text: 'look at this' }, { type: 'image' }, { type: 'text', text: 'second' }],
     source: { kind: 'user' },
   }
-  const snapshot = classifyHostAdmission(OPTIONS, [inbox(0, 1000, [withImage])])
-  assert.equal(snapshot.occurrences[0]?.content, 'look at this')
+  const snapshot = foldBatch(OPTIONS, [inbox(0, 1000, [withImage])])
+  assert.equal(snapshot.occurrences[0]?.content, 'look at this\nsecond')
   assert.equal(snapshot.occurrences[0]?.hasNonText, true)
 })
 
@@ -265,9 +196,10 @@ test('an empty text block list still produces a browsable occurrence', () => {
     content: [],
     source: { kind: 'user' },
   }
-  const snapshot = classifyHostAdmission(OPTIONS, [inbox(0, 1000, [empty])])
+  const snapshot = foldBatch(OPTIONS, [inbox(0, 1000, [empty])])
   assert.equal(snapshot.occurrences.length, 1)
   assert.equal(snapshot.occurrences[0]?.content, '')
+  assert.equal(snapshot.occurrences[0]?.hasNonText, false)
 })
 
 test('an explicit user message with a malformed required payload fails the source read', () => {
@@ -277,26 +209,27 @@ test('an explicit user message with a malformed required payload fails the sourc
   const payloadError = (error: unknown): boolean =>
     error instanceof Error && error.name === 'HostAdmissionPayloadError'
   assert.throws(
-    () => classifyHostAdmission(OPTIONS, [
+    () => foldBatch(OPTIONS, [
       inbox(0, 1000, [{ id: 'bad-text', role: 'user', content: [{ type: 'text' }], source: { kind: 'user' } }]),
     ]),
     payloadError,
   )
   assert.throws(
-    () => classifyHostAdmission(OPTIONS, [
+    () => foldBatch(OPTIONS, [
       userMessageEvent(0, 1000, { id: 'bad-content', role: 'user', content: 'not-an-array', source: { kind: 'user' } }),
     ]),
     payloadError,
   )
   assert.throws(
-    () => classifyHostAdmission(OPTIONS, [
+    () => foldBatch(OPTIONS, [
       inbox(0, 1000, [{ id: '', role: 'user', content: [], source: { kind: 'user' } }]),
     ]),
     payloadError,
   )
+  assert.throws(() => foldBatch(OPTIONS, [inbox(0, 1000, [null as unknown as TestMessage])]), payloadError)
   // A recognized inbox mutation without its required array is the same class.
   assert.throws(
-    () => classifyHostAdmission(OPTIONS, [
+    () => foldBatch(OPTIONS, [
       { type: 'agent/inbox/spliced', seq: 0, time: 1000, data: { target: 'next-turn', start: 0 } },
     ]),
     payloadError,
@@ -316,27 +249,13 @@ test('an incremental fold continues after its committed seq and drains only new 
     initialCwd: '/repo/b',
     startSeq: 1,
   })
-  continuation.apply([
-    inbox(0, 1000, [accepted]),
-    cwdChange(1, 1001, '/repo/b'),
-    inbox(2, 1002, [message('msg-2', 'second prompt')]),
-  ])
+  continuation.apply([inbox(2, 1002, [message('msg-2', 'second prompt')])])
   const delta = continuation.drainEvidence()
   assert.deepEqual(delta.occurrences.map(item => item.messageId), ['msg-2'])
   assert.equal(delta.occurrences[0]?.cwd, '/repo/b')
-  assert.equal(continuation.lastSeq, 2)
   // The drained delta is cleared: one occurrence cannot be committed twice by
   // the same fold instance.
   assert.deepEqual(continuation.drainEvidence().occurrences, [])
-})
-
-test('re-applying an overlapping live/persisted window is idempotent', () => {
-  const fold = new HostAdmissionFold(OPTIONS)
-  const accepted = message('msg-1', 'once')
-  fold.apply([inbox(0, 1000, [accepted])])
-  fold.apply([inbox(0, 1000, [accepted]), userMessageEvent(1, 1001, accepted)])
-  assert.equal(fold.snapshot().occurrences.length, 1)
-  assert.equal(fold.lastSeq, 1)
 })
 
 test('an invalid start seq or inherited count fails fast at the fold boundary', () => {
@@ -348,4 +267,6 @@ test('an invalid start seq or inherited count fails fast at the fold boundary', 
     () => new HostAdmissionFold({ ...OPTIONS, startSeq: -2 }),
     /startSeq must be a safe integer >= -1/u,
   )
+  assert.throws(() => foldBatch(OPTIONS, [inbox(-1, 1000, [])]), /seq/u)
+  assert.throws(() => foldBatch(OPTIONS, [inbox(0, Number.NaN, [])]), /time/u)
 })

@@ -9,12 +9,12 @@
  *
  * Evidence level: L3 Remote panel composition over the real seat owner, not a
  * real Host/Gateway wire (that stays with the Host and packed lanes).
- * @module @xmoon76/dsh-pi-tui/history-panel-remote.test
+ * @module @xmoon76/dsh-pi-tui/history-panel-remote.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { test } from 'node:test'
+import { afterEach, beforeEach, test, vi } from 'vitest'
 import {
   createRemoteHistorySeat,
   type RemoteHistorySeat,
@@ -70,6 +70,7 @@ function geometry(columns: number, rows: number, chromeRows = 2): HistorySeatGeo
 class FakeReadPort implements HistorySearchReadPort {
   readonly searchCalls: HistorySearchRequest[] = []
   readonly settledSearches: HistorySearchRequest[] = []
+  readonly searchSignals: AbortSignal[] = []
   readonly readCalls: HistoryReadTextRequest[] = []
   items: HistorySearchItem[] = []
   pageSize = 2
@@ -97,11 +98,8 @@ class FakeReadPort implements HistorySearchReadPort {
 
   async search(request: HistorySearchRequest, signal: AbortSignal): Promise<HistorySearchResponse> {
     this.searchCalls.push(request)
+    this.searchSignals.push(signal)
     try {
-      if (this.holdSearch) {
-        this.holdSearch = false
-        await new Promise<void>((resolve) => { this.pendingSearch = resolve })
-      }
       if (signal.aborted) throw new DOMException('aborted', 'AbortError')
       if (this.loadingSearches > 0) {
         this.loadingSearches -= 1
@@ -112,15 +110,20 @@ class FakeReadPort implements HistorySearchReadPort {
         throw new RemoteHistorySearchFailedError(undefined, 'host search unavailable')
       }
       const scripted = this.responses.shift()
-      if (scripted !== undefined) return scripted
       const offset = request.cursor === undefined ? 0 : Number(request.cursor.slice('cursor-'.length))
       const next = offset + this.pageSize
-      return {
+      const response: HistorySearchResponse = scripted ?? {
         kind: 'ready',
         generation: this.generation,
         items: this.items.slice(offset, next),
         nextCursor: next < this.items.length ? `cursor-${String(next)}` : null,
       }
+      if (this.holdSearch) {
+        this.holdSearch = false
+        // Hold the response from this request even if its abort is ignored.
+        await new Promise<void>(resolve => { this.pendingSearch = resolve })
+      }
+      return response
     } finally {
       this.settledSearches.push(request)
     }
@@ -149,15 +152,17 @@ class FakeReadPort implements HistorySearchReadPort {
     return { kind: 'ready', sessionId: request.sessionId, items: [] }
   }
 
-  releaseSearch(): void {
+  releaseSearch(required = true): void {
     const release = this.pendingSearch
     this.pendingSearch = undefined
+    if (required) assert.ok(release, 'a real search is pending')
     release?.()
   }
 
-  releaseRead(): void {
+  releaseRead(required = true): void {
     const release = this.pendingRead
     this.pendingRead = undefined
+    if (required) assert.ok(release, 'a real body read is pending')
     release?.()
   }
 }
@@ -230,6 +235,23 @@ interface HarnessOptions {
   refreshMs?: number
 }
 
+const harnesses: Harness[] = []
+beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }))
+afterEach(async () => {
+  try {
+    for (const h of harnesses) {
+      h.panel.dispose()
+      h.seat.close()
+      h.port.releaseSearch(false)
+      h.port.releaseRead(false)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+  } finally {
+    harnesses.length = 0
+    vi.useRealTimers()
+  }
+})
+
 function makeHarness(options: HarnessOptions): Harness {
   const port = new FakeReadPort()
   const items = options.items.map((entry) => {
@@ -273,6 +295,7 @@ function makeHarness(options: HarnessOptions): Harness {
     onClose: () => { harness.closed += 1 },
     onResultsChanged: () => { harness.resultsChanged += 1 },
   })
+  harnesses.push(harness)
   return harness
 }
 
@@ -284,23 +307,17 @@ const plain = (lines: readonly string[]): string[] => lines.map(stripAnsi)
 const internalDividerRow = (lines: readonly string[]): number =>
   lines.findIndex((line, index) => index > 0 && index < lines.length - 1 && /^─+$/u.test(line.trim()))
 
-/** Wait for a PAINTED frame (never a raw sleep), bounded by a failure deadline. */
+// Immediate port results and explicit virtual-clock transitions; never poll a wall clock.
 async function renderUntil(
   panel: HistoryPanel,
   width: number,
   predicate: (lines: string[]) => boolean,
   label: string,
-  timeoutMs = 3_000,
 ): Promise<string[]> {
-  const start = Date.now()
-  for (;;) {
-    const lines = plain(panel.render(width))
-    if (predicate(lines)) return lines
-    if (Date.now() - start > timeoutMs) {
-      assert.fail(`${label}: the Remote panel never reached its committed frame:\n${lines.join('\n')}`)
-    }
-    await new Promise<void>(resolve => setTimeout(resolve, 2))
-  }
+  await vi.advanceTimersByTimeAsync(0)
+  const lines = plain(panel.render(width))
+  assert.ok(predicate(lines), label + ': ' + lines.join('\n'))
+  return lines
 }
 
 function pointer(
@@ -336,14 +353,14 @@ test('selecting the loaded tail requests one page, appends in order and clamps w
       { id: 'd', preview: 'delta prompt', text: 'delta prompt' },
       { id: 'e', preview: 'epsilon prompt', text: 'epsilon prompt' },
     ],
-    defaultScope: 'all',
+    defaultScope: 'session', sessionId: 'ses_a', initialQuery: 'prompt',
   })
   const { panel, port, seat } = harness
   panel.start()
   await renderUntil(panel, 120, lines => lines.some(line => line.includes('Results · 2 shown')), 'the first page')
 
   assert.equal(port.searchCalls.length, 1)
-  assert.deepEqual(port.searchCalls[0], { scope: 'all', query: '', limit: 25 })
+  assert.deepEqual(port.searchCalls[0], { scope: 'session', sessionId: 'ses_a', query: 'prompt', limit: 25 })
 
   port.holdSearch = true
   panel.handleInput('\x1b[B')
@@ -376,6 +393,7 @@ test('selecting the loaded tail requests one page, appends in order and clamps w
   port.releaseSearch()
   const exhausted = await renderUntil(panel, 120, lines => lines.some(line => line.includes('Results · 5 shown')), 'the exhausted page')
   assert.equal(panel.selected()?.id, 'ses_a\u0000d', 'the second append keeps its selected identity')
+  assert.deepEqual(seat.view().rows.map(row => row.messageId), ['a', 'b', 'c', 'd', 'e'])
   const labels = paintedListLabels(exhausted)
   for (const label of ['alpha prompt', 'beta prompt', 'gamma prompt', 'delta prompt', 'epsilon prompt']) {
     assert.equal(labels.filter(entry => entry.includes(label)).length, 1, `${label} appears exactly once: ${labels.join(' | ')}`)
@@ -630,7 +648,9 @@ test('a ready empty body offers no action and states why', async () => {
   assert.ok(!lines.some(line => line.includes('Copy All [Alt+C]')), 'an empty body paints no Copy action')
   assert.ok(lines.some(line => line.includes('Directory: Unknown')), 'an unproven event-time cwd is stated, never guessed')
   harness.panel.handleInput('\x1bc')
+  harness.panel.handleInput('\r')
   assert.deepEqual(harness.copied, [], 'an empty body copies nothing')
+  assert.deepEqual(harness.accepted, [], 'an empty body restores nothing')
 })
 
 // ── failure + Retry ─────────────────────────────────────────────────────────
@@ -676,6 +696,8 @@ test('a failed Host search offers Retry from the pointer and from PageDown', asy
   assert.equal(port.searchCalls.length, 3, 'PageDown Retry started exactly one new search')
   assert.ok(!recovered.some(line => line.includes('History request failed')), 'the recovered page clears the failure message')
   assert.ok(recovered.some(line => line.startsWith('> ') && line.includes('alpha prompt')))
+  panel.handleInput('\r')
+  assert.deepEqual(harness.accepted, [{ id: 'ses_a\u0000a', content: 'alpha prompt' }])
 })
 
 test('a Host-loading page offers PageDown Retry', async () => {
@@ -824,6 +846,7 @@ test('Directory unavailable at open is omitted from the tabs and the cycle', asy
     'no Directory tab without a proven Host path')
   assert.ok(!header.includes('Session'), 'a sessionless open paints no Session tab')
   panel.handleInput('\t')
+  await vi.advanceTimersByTimeAsync(1)
   panel.render(120)
   assert.equal(port.searchCalls.length, 1, 'Tab on a one-scope ring starts no search')
   assert.ok(port.searchCalls.every(call => call.scope === 'all'), 'Directory is never requested without proof')
@@ -848,8 +871,10 @@ test('an available Directory joins the Session/All ring while a sessionless open
   assert.equal((port.searchCalls.at(-1) as { cwd?: string }).cwd, '/srv/game')
   panel.handleInput('\t')
   await renderUntil(panel, 120, frame => frame.some(line => line.includes('Scope: all')), 'the All scope')
+  assert.deepEqual(port.searchCalls.at(-1), { scope: 'all', query: '', limit: 25 })
   panel.handleInput('\t')
   await renderUntil(panel, 120, frame => frame.some(line => line.includes('Scope: session')), 'the Session scope')
+  assert.deepEqual(port.searchCalls.at(-1), { scope: 'session', sessionId: 'ses_a', query: '', limit: 25 })
 })
 
 // ── async commit repaint ────────────────────────────────────────────────────
@@ -971,6 +996,8 @@ test('a failed exact-text read keeps the bounded preview and offers Retry', asyn
   assert.equal(port.searchCalls.length, 3, 'PageDown body Retry started exactly one new page')
   assert.equal(panel.selected()?.content, exactText)
   assert.ok(!recovered.some(line => line.includes('History text failed')))
+  panel.handleInput('\x1bc')
+  assert.deepEqual(harness.copied, [exactText])
 })
 
 // ── construction invariant ──────────────────────────────────────────────────
@@ -1019,17 +1046,17 @@ test('a first cold partial paints progress, keeps the selected body and clears o
   const bodyReads = port.readCalls.length
   const selected = panel.selected()?.id
   assert.ok(selected !== undefined)
+  await vi.advanceTimersByTimeAsync(50)
   const reordered = await renderUntil(panel, 120,
     lines => lines.some(line => line.includes('Indexing 2/3 (66%)')), 'the reordered partial page')
   assert.equal(panel.selected()?.id, selected, 'the same complete row identity keeps the selection')
   assert.equal(port.readCalls.length, bodyReads, 'a progress-only refresh never re-reads the exact body')
   assert.ok(reordered.some(line => line.includes('beta prompt')) && reordered.some(line => line.includes('alpha prompt')))
+  await vi.advanceTimersByTimeAsync(50)
   const ready = await renderUntil(panel, 120,
     lines => lines.some(line => line.includes('Results · 2 shown')) && !lines.some(line => line.includes('Indexing')), 'the ready page')
   assert.ok(!ready.some(line => line.includes('More · PgDn')), 'the exhausted ready page has no More')
-  const callsAtReady = port.searchCalls.length
-  await new Promise(resolve => setTimeout(resolve, 80))
-  assert.equal(port.searchCalls.length, callsAtReady, 'ready stops the warmup refresh')
+  // The shared seat owns the refresh timer stop proof.
 })
 
 test('a partial tail stays inert until a ready refresh, then the next downward intent requests More', async () => {
@@ -1054,6 +1081,7 @@ test('a partial tail stays inert until a ready refresh, then the next downward i
   assert.equal(panel.selected()?.id, 'ses_a\u0000b')
   assert.equal(port.searchCalls.length, 1, 'a partial tail has no continuation to request')
 
+  await vi.advanceTimersByTimeAsync(50)
   const ready = await renderUntil(panel, 120,
     lines => lines.some(line => line.includes('Results · 2 shown')) && lines.some(line => line.includes('More · PgDn')),
     'the ready page with a continuation')
@@ -1086,6 +1114,8 @@ test('a query change retires an automatic More request and its late settlement c
     ['x', 'y', 'z', 'w'].map(id => item(id, `${id === 'x' ? 'xi' : id} prompt`, `${id} prompt`)),
     new Map(['x', 'y', 'z', 'w'].map(id => [`ses_a\u0000${id}`, `${id} prompt`])),
   )
+  assert.equal(port.searchSignals[1]?.aborted, true)
+  await vi.advanceTimersByTimeAsync(1)
   await renderUntil(panel, 120,
     lines => lines.some(line => line.includes('xi prompt')) && lines.some(line => line.includes('y prompt')),
     'the replacement query page')
@@ -1094,12 +1124,8 @@ test('a query change retires an automatic More request and its late settlement c
   assert.deepEqual(seat.view().rows.map(row => row.messageId), ['x', 'y'])
 
   port.releaseSearch()
-  const deadline = Date.now() + 3_000
-  while (port.settledSearches.length < 3) {
-    if (Date.now() > deadline) assert.fail('the retired More request never settled')
-    await new Promise<void>(resolve => setTimeout(resolve, 2))
-  }
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await vi.advanceTimersByTimeAsync(0)
+  assert.equal(port.settledSearches.length, 3, 'the retired More request actually settled')
   assert.deepEqual(seat.view().rows.map(row => row.messageId), ['x', 'y'], 'the late old page cannot append into the new query')
   assert.equal(port.searchCalls.length, 3, 'the retired request starts no recovery or chained page')
   assert.equal(panel.selected()?.id, 'ses_a\u0000x')
@@ -1138,13 +1164,10 @@ test('an automatic Remote refresh cannot be acted on through its old painted fra
   // The seat's one warmup tick commits B as the new selected row (A left the
   // page) and reads B's exact body. Deliberately DO NOT render: the visible
   // frame still shows A selected.
-  const deadline = Date.now() + 3_000
-  for (;;) {
-    const view = harness.seat.view()
-    if (view.selectedId === 'ses_a\u0000b' && view.body.kind === 'ready' && view.body.row.id === 'ses_a\u0000b') break
-    if (Date.now() > deadline) assert.fail(`the refreshed selection/body never committed: ${JSON.stringify(view)}`)
-    await new Promise<void>(resolve => setTimeout(resolve, 5))
-  }
+  await vi.advanceTimersByTimeAsync(500)
+  const body = harness.seat.view().body
+  assert.equal(body.kind, 'ready')
+  assert.equal(body.row.id, 'ses_a\u0000b')
   assert.equal(panel.selected()?.id, 'ses_a\u0000b', 'the committed selection is B')
   assert.equal(panel.canAccept(), false, 'B is not accepted through A\'s old painted frame')
   panel.handleInput('\r') // Enter
@@ -1187,17 +1210,19 @@ test('a stale painted pointer row cannot select a different row after an automat
     'the initial painted page')
   const staleRow = painted.findIndex(line => line.includes('beta prompt'))
   assert.ok(staleRow >= 0, painted.join('\n'))
-  const deadline = Date.now() + 3_000
-  for (;;) {
-    const view = harness.seat.view()
-    if (view.selectedId === 'ses_a\u0000c' && view.body.kind === 'ready' && view.body.row.id === 'ses_a\u0000c') break
-    if (Date.now() > deadline) assert.fail(`the refreshed C selection/body never committed: ${JSON.stringify(view)}`)
-    await new Promise<void>(resolve => setTimeout(resolve, 5))
-  }
+  await vi.advanceTimersByTimeAsync(500)
+  const body = harness.seat.view().body
+  assert.equal(body.kind, 'ready')
+  assert.equal(body.row.id, 'ses_a\u0000c')
   assert.equal(panel.selected()?.id, 'ses_a\u0000c')
   assert.equal(panel.handleMouse(pointer('press', 2, staleRow, 120, painted.length)), undefined,
     'the old row hit is not resolved against the new page')
   assert.equal(panel.selected()?.id, 'ses_a\u0000c', 'the current selected row stays C')
+  const fresh = plain(panel.render(120))
+  const beta = fresh.findIndex(line => line.includes('beta prompt'))
+  assert.ok(beta >= 0)
+  assert.ok(panel.handleMouse(pointer('press', 2, beta, 120, fresh.length)) !== undefined)
+  assert.equal(panel.selected()?.id, 'ses_a\u0000b')
 })
 
 test('a partial empty page is distinct from ready empty and auto-refresh paints it without input', async () => {
@@ -1209,9 +1234,12 @@ test('a partial empty page is distinct from ready empty and auto-refresh paints 
   const partial = await renderUntil(panel, 120,
     lines => lines.some(line => line.includes('No matches yet — indexing…')), 'the partial empty page')
   assert.ok(partial.some(line => line.includes('No matches yet — indexing… (1/2)')), partial.join('\n'))
+  const before = harness.resultsChanged
+  await vi.advanceTimersByTimeAsync(50)
   const ready = await renderUntil(panel, 120,
     lines => lines.some(line => line.includes('No matches')) && !lines.some(line => line.includes('indexing')), 'the ready empty page')
   assert.ok(!ready.some(line => line.includes('No matches yet')), 'ready empty is not the partial empty state')
+  assert.ok(harness.resultsChanged > before, 'automatic refresh requested a repaint')
 })
 
 

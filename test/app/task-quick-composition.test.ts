@@ -19,7 +19,7 @@
  * - the pointer contract: the alt screen delivers a real SGR wheel to the
  *   painted window, while the ordinary main screen has NO application mouse at
  *   all (the accepted H3A-16 contract, guarded by
- *   `test/client/history-seat-mouse.test.ts`); painting / resizing / wheeling the
+ *   `test/client/history-seat-mouse.vitest.ts`); painting / resizing / wheeling the
  *   passive window acknowledges NOTHING; and a display seam without Task Center
  *   support mounts nothing.
  *

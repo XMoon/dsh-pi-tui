@@ -1610,7 +1610,7 @@ a real `TuiApp`/`VirtualTerminal`, Question/Approval FIFO park/restore, A→B→
 and same-id re-owner refusal, the failed/pre-commit switch, a deferred
 search/copy settling after a switch, and the reentrant accept), plus the
 existing `test/client/ctrl-r.vitest.ts`, `test/client/history-panel.vitest.ts`,
-`test/client/history-seat-mouse.test.ts` and `test/domain/editor-seat-optional-tenant.test.ts`
+`test/client/history-seat-mouse.vitest.ts` and `test/domain/editor-seat-optional-tenant.test.ts`
 suites.
 
 ## 12. The on-demand Task Quick accessory

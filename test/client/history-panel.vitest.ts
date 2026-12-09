@@ -5,7 +5,7 @@
  * presentation toggle, the responsive sizes and the exact original-source
  * selection mapping the Fullscreen Preview drag resolves against.
  *
- * The panel-level pointer contract is pinned in `history-seat-mouse.test.ts`
+ * The panel-level pointer contract is pinned in `history-seat-mouse.vitest.ts`
  * (real SGR bytes through the real `TuiApp`); this file pins the component's
  * own refusal when the pointer capability is disabled (the regular main
  * screen), which is the negative half of that contract. A fake source drives

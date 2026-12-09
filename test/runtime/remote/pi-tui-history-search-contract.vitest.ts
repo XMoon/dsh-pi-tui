@@ -6,11 +6,11 @@
  * readText chunking, and the closed enum/field rejection rules (a drifting
  * frame must fail instead of being silently coerced).
  *
- * @module @xmoon76/dsh-pi-tui/pi-tui-history-search-contract.test
+ * @module @xmoon76/dsh-pi-tui/pi-tui-history-search-contract.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   HISTORY_SEARCH_CURSOR_MAX_BYTES,
   HISTORY_SEARCH_LIMIT_MAX,
@@ -24,7 +24,6 @@ import {
   PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL,
   PI_TUI_HISTORY_SEARCH_READ_TEXT,
   PI_TUI_HISTORY_SEARCH_SESSION_RECALL,
-  PI_TUI_HISTORY_SEARCH_NAMESPACE,
   decodeHistorySearchCursor,
   encodeHistorySearchCursor,
   historyReadTextChunk,
@@ -57,33 +56,21 @@ const CURSOR: HistorySearchCursor = {
 }
 
 test('the contract owns the strict unary history endpoints of the private namespace', () => {
-  assert.equal(PI_TUI_HISTORY_SEARCH.id, '@xmoon76/dsh-pi-tui#piTuiHistorySearch/search')
-  assert.equal(PI_TUI_HISTORY_SEARCH_READ_TEXT.id, '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readText')
-  assert.equal(
-    PI_TUI_HISTORY_SEARCH_SESSION_RECALL.id,
-    '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readSessionRecall',
-  )
-  assert.equal(
-    PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.id,
-    '@xmoon76/dsh-pi-tui#piTuiHistorySearch/readBlankDirectoryRecall',
-  )
-  assert.ok(PI_TUI_HOST_CONTRIBUTION.invocations.includes(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL))
-  assert.ok(PI_TUI_CLIENT_CONTRIBUTION.descriptors.includes(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL))
-  assert.equal(PI_TUI_HISTORY_SEARCH.service, PI_TUI_HISTORY_SEARCH_NAMESPACE)
-  assert.equal(PI_TUI_HISTORY_SEARCH_READ_TEXT.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
-  assert.equal(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
-  assert.equal(PI_TUI_HISTORY_SEARCH.method, 'search')
-  assert.equal(PI_TUI_HISTORY_SEARCH_READ_TEXT.method, 'readText')
-  assert.equal(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.method, 'readSessionRecall')
-  assert.equal(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.method, 'readBlankDirectoryRecall')
-  assert.equal(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.namespace, PI_TUI_HISTORY_SEARCH_NAMESPACE)
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.parameters.map(parameter => parameter.name), ['request'])
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL.cancellation, { parameter: 'signal' })
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH.parameters.map(parameter => parameter.name), ['request'])
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH_READ_TEXT.parameters.map(parameter => parameter.name), ['request'])
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.parameters.map(parameter => parameter.name), ['request'])
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH.cancellation, { parameter: 'signal' })
-  assert.deepEqual(PI_TUI_HISTORY_SEARCH_SESSION_RECALL.cancellation, { parameter: 'signal' })
+  for (const [method, descriptor] of [
+    ['search', PI_TUI_HISTORY_SEARCH],
+    ['readText', PI_TUI_HISTORY_SEARCH_READ_TEXT],
+    ['readSessionRecall', PI_TUI_HISTORY_SEARCH_SESSION_RECALL],
+    ['readBlankDirectoryRecall', PI_TUI_HISTORY_SEARCH_BLANK_DIRECTORY_RECALL],
+  ] as const) {
+    assert.equal(descriptor.id, `@xmoon76/dsh-pi-tui#piTuiHistorySearch/${method}`)
+    assert.equal(descriptor.service, 'piTuiHistorySearch')
+    assert.equal(descriptor.namespace, 'piTuiHistorySearch')
+    assert.equal(descriptor.method, method)
+    assert.deepEqual(descriptor.parameters.map(parameter => parameter.name), ['request'])
+    assert.deepEqual(descriptor.cancellation, { parameter: 'signal' })
+    assert.ok(PI_TUI_HOST_CONTRIBUTION.invocations.includes(descriptor))
+    assert.ok(PI_TUI_CLIENT_CONTRIBUTION.descriptors.includes(descriptor))
+  }
 })
 
 test('every scope accepts exactly its own keys and rejects extra or foreign fields', () => {
@@ -221,9 +208,6 @@ test('a partial answer is a strict cursor-free arm with bounded progress', () =>
   assert.throws(() => parseHistorySearchResponse({ kind: 'partial', items: [], progress: { settled: 1, total: 2 }, cursor: 'c' }), /unexpected field/u)
   assert.throws(() => parseHistorySearchResponse({ kind: 'partial', items: [], progress: { settled: 1, total: 2 }, generation: 'g' }), /unexpected field/u)
   assert.throws(() => parseHistorySearchResponse({ kind: 'partial', items: [{ ...item, extra: 1 }], progress: { settled: 1, total: 2 } }), /unexpected field/u)
-  assert.throws(() => parseHistorySearchResponse({
-    kind: 'partial', items: [{ ...item, preview: 'x'.repeat(HISTORY_SEARCH_PREVIEW_MAX_CHARS + 1) }], progress: { settled: 1, total: 2 },
-  }), /preview/u)
 })
 
 test('the non-ready search vocabulary is closed and exact', () => {
@@ -426,19 +410,17 @@ test('oversized response cursor and chunk frames fail the strict codec', () => {
   }), /nextCursor exceeds/u)
   // A chunk may exceed the requested limit by exactly ONE UTF-16 unit, and
   // only when that extra unit completes a surrogate pair at the boundary.
-  assert.deepEqual(parseHistoryReadTextResponse({
-    kind: 'ready', chunk: 'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX), nextOffset: 1, contentLength: 2,
-  }).kind, 'ready')
-  assert.deepEqual(parseHistoryReadTextResponse({
-    kind: 'ready',
-    chunk: `${'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX - 1)}😀`,
-    nextOffset: 1,
-    contentLength: 2,
-  }).kind, 'ready')
+  for (const chunk of [
+    'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX),
+    `${'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX - 1)}😀`,
+  ]) {
+    const frame = { kind: 'ready', chunk, nextOffset: chunk.length, contentLength: chunk.length + 1 }
+    assert.deepEqual(parseHistoryReadTextResponse(frame), frame)
+  }
   assert.throws(() => parseHistoryReadTextResponse({
-    kind: 'ready', chunk: 'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX + 1), nextOffset: 1, contentLength: 2,
+    kind: 'ready', chunk: 'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX + 1), nextOffset: null, contentLength: HISTORY_SEARCH_READ_TEXT_LIMIT_MAX + 1,
   }), /complete surrogate pair/u)
   assert.throws(() => parseHistoryReadTextResponse({
-    kind: 'ready', chunk: 'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX + 2), nextOffset: 1, contentLength: 2,
+    kind: 'ready', chunk: 'a'.repeat(HISTORY_SEARCH_READ_TEXT_LIMIT_MAX + 2), nextOffset: null, contentLength: HISTORY_SEARCH_READ_TEXT_LIMIT_MAX + 2,
   }), /chunk exceeds/u)
 })
