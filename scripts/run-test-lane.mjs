@@ -150,7 +150,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['app/runner-remote-task-center.test.ts', 21.4],
   ['tui/tern-tsp-input-completion.test.ts', 19.6],
   ['app/tern-tsp-model-picker.test.ts', 16.4],
-  ['runtime/remote/runner-remote-job-viewer.test.ts', 15.8],
   ['integration/kitty-native-screen.test.ts', 15.3],
   ['domain/rendering.test.ts', 15.3],
   ['client/image-collapse.test.ts', 14.6],

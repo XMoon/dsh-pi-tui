@@ -43,7 +43,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -354,11 +355,15 @@ function stopKey(app: MountedApp): string {
 /** Walk the REAL Full Task Center selection onto one row label (no shortcut). */
 async function selectTaskRow(fx: JobViewerFixture, label: string): Promise<void> {
   await waitFor(`the Task Center rendered ${label}`, () => fx.view().includes(label), 20_000)
+  const selectedIndex = () => fx.view().split('\n').findIndex(line => /│\s*→\s/u.test(line))
   for (let step = 0; step <= 10; step += 1) {
-    const selected = fx.view().split('\n').some(line => line.includes('→') && line.includes(label))
-    if (selected) return
-    fx.fixture.vt.sendInput('\x1b[B')
-    await new Promise(resolve => setTimeout(resolve, 80))
+    const rows = fx.view().split('\n')
+    const selected = selectedIndex()
+    if (selected >= 0 && rows[selected]?.includes(label)) return
+    const target = rows.findIndex(line => line.includes(label))
+    assert.ok(selected >= 0 && target >= 0, 'the rendered job and selection must be present')
+    fx.fixture.vt.sendInput(target < selected ? '\x1b[A' : '\x1b[B')
+    await waitFor('the selection gesture painted its next row', () => selectedIndex() >= 0 && selectedIndex() !== selected)
   }
   throw new Error(`the Task Center never selected ${label}:\n${fx.view()}`)
 }
@@ -370,7 +375,7 @@ async function openJobRow(fx: JobViewerFixture, label: string): Promise<void> {
 }
 
 test('the REAL Job viewer observes the Remote stream, updates live without consuming `job_output`, and its Stop converges through the official roster', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
 
@@ -542,10 +547,10 @@ test('the REAL Job viewer observes the Remote stream, updates live without consu
   const restored = view()
   assert.match(restored, /bash · m3-5-pr3-build-one/u, `the parent browser must be preserved:\n${restored}`)
   assert.match(restored, /killed/u, `the restored browser row must show the converged status:\n${restored}`)
-})
+}, 30_000)
 
 test('a SECOND real Job stops through the Task-Center row confirmation (the SAME semantic operation) and the Job-detail observer is released and re-acquired exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
   const key = stopKey(app)
@@ -615,7 +620,7 @@ test('a SECOND real Job stops through the Task-Center row confirmation (the SAME
     'the observer counter must move on a real Job-detail open')
   assert.equal(fx.observeReleases(), fx.observeAcquires() - 1,
     'every observer except the currently mounted one must have been released')
-})
+}, 30_000)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // M3-6 PR2 §14.6: the OPEN selected-Job viewer recovers in place across a
@@ -627,7 +632,7 @@ test('a SECOND real Job stops through the Task-Center row confirmation (the SAME
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('the OPEN Job viewer recovers after reconnect — same detail, B output converges, one observer, post-B Stop kills exactly once, no replay', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
   const key = stopKey(app)
@@ -712,10 +717,10 @@ test('the OPEN Job viewer recovers after reconnect — same detail, B output con
     'exactly ONE Client kill dispatched after B (the post-B Stop), nothing else')
   assert.equal(fx.hostKillCalls(), hostKillsAtReconnect + 1,
     'exactly one Host kill admission served the post-B Stop')
-})
+}, 30_000)
 
 test('negative control 11(a): a `kind:subagent` Job with NO stable child id stays in the Job detail, never a guessed transcript', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
   const subagentJob = startJob(fx.jobs, {
@@ -757,10 +762,10 @@ test('negative control 11(a): a `kind:subagent` Job with NO stable child id stay
     'the rc.2 JobView carries no stable child id — the detail fallback is the only truthful path')
   fx.fixture.vt.sendInput('\x1b')
   await waitFor('the subagent Job workspace closed', () => !jobWorkspacePainted(view()), 10_000)
-})
+}, 30_000)
 
 test('a main-Session switch with a Stop in flight drops the stale settlement and releases the observer without mutating the replacement surface', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { host, app, view } = fx
 
@@ -815,24 +820,26 @@ test('a main-Session switch with a Stop in flight drops the stale settlement and
 
   // Release the held settlement: a stale stop result must dispatch NO notice.
   fx.killControl.resolveHeld?.()
-  await new Promise(resolve => setTimeout(resolve, 400))
+  // The held IJobs promise and the runOwned result/error consumer settle
+  // through microtasks; cross the next event-loop turn before asserting.
+  await nextTurn()
   const staleNotices = fx.notices.slice(noticesBefore).filter(message => message.includes(JOB_ONE_LABEL))
   assert.deepEqual(staleNotices, [],
     'a stop settlement resolving after the session switch must not notify the replacement surface')
 
   // A late observed snapshot (appended after the switch) must not repaint either.
+  await waitFor('the switch released the selected-Job observer', () =>
+    fx.observeReleases() === fx.observeAcquires(), 10_000)
   job.handle().append(JOB_ONE_APPENDED)
-  await new Promise(resolve => setTimeout(resolve, 500))
+  await fx.fixture.vt.waitForRender()
   assert.equal(view().includes(JOB_ONE_APPENDED.trim()), false,
     'a late observed snapshot from the retired session must not paint the replacement surface')
   assert.equal(app.statusStore.snapshot().workspace?.project, MAIN_B_DIR,
     'the replacement workspace must remain the new main Session')
-  await waitFor('the switch released the selected-Job observer', () =>
-    fx.observeReleases() === fx.observeAcquires(), 10_000)
-})
+}, 30_000)
 
 test('disposing the surface with a Stop in flight drops the stale settlement and releases the observer', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
   const job = startJob(fx.jobs, { owner: MAIN_ID, kind: 'bash', label: JOB_ONE_LABEL, text: JOB_ONE_INITIAL })
@@ -849,120 +856,75 @@ test('disposing the surface with a Stop in flight drops the stale settlement and
 
   await fx.fixture.dispose()
   fx.killControl.resolveHeld?.()
-  await new Promise(resolve => setTimeout(resolve, 400))
+  // The held IJobs promise and the runOwned result/error consumer settle
+  // through microtasks; cross the next event-loop turn before asserting.
+  await nextTurn()
   const staleNotices = fx.notices.slice(noticesBefore).filter(message => message.includes(JOB_ONE_LABEL))
   assert.deepEqual(staleNotices, [],
     'a stop settlement resolving after surface disposal must not notify the disposed surface')
   assert.equal(fx.observeReleases(), fx.observeAcquires(),
     'surface disposal must release the mounted selected-Job observer')
-})
+}, 30_000)
 
-test('a same-Session Job A -> Job B viewer replacement (with a browser close/reopen) drops A\'s stale Stop SUCCESS settlement and keeps the current viewer\'s Stop working', async (t) => {
-  const life = testLifecycle(t)
+test('same-Session viewer replacement drops stale Stop success and error; current Stop still works', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
   const jobA = startJob(fx.jobs, { owner: MAIN_ID, kind: 'bash', label: JOB_ONE_LABEL, text: 'pr3-a retained line\n' })
   const jobB = startJob(fx.jobs, { owner: MAIN_ID, kind: 'bash', label: JOB_TWO_LABEL, text: 'pr3-b retained line\n' })
-  submit(app, '/tasks')
-  await openJobRow(fx, JOB_ONE_LABEL)
-  await waitFor('the A workspace painted', () => jobWorkspacePainted(view()), 10_000)
-  await waitFor('the A body arrived', () => view().includes('pr3-a retained line'), 20_000)
   const key = stopKey(app)
-
-  // Dispatch A's Stop and HOLD its settlement in flight.
-  fx.killControl.mode = 'held'
-  fx.fixture.vt.sendInput(key)
-  await waitFor('A Stop is in flight', () => fx.killControl.resolveHeld !== undefined, 10_000)
-  const noticesBefore = fx.notices.length
-  const acquiresBefore = fx.observeAcquires()
-
-  // Close A, close the browser, reopen /tasks and mount Job B — all in the
-  // SAME main Session, so the ownership subject NEVER changes and only the
-  // viewer-instance fence can drop A's late settlement.
-  fx.fixture.vt.sendInput('\x1b')
-  await waitFor('the A workspace closed', () => !jobWorkspacePainted(view()), 10_000)
-  fx.fixture.vt.sendInput('\x1b')
-  await waitFor('the browser closed', () => app.overlayGraphState().handles === 0, 10_000)
   submit(app, '/tasks')
-  await waitFor('the browser re-opened', () => app.overlayGraphState().handles === 1, 10_000)
-  await openJobRow(fx, JOB_TWO_LABEL)
-  await waitFor('the B workspace painted', () => jobWorkspacePainted(view()), 10_000)
-  await waitFor('the B body arrived', () => view().includes('pr3-b retained line'), 20_000)
-  assert.equal(app.statusStore.snapshot().view?.subject?.kind, 'main',
-    'the same main Session owns the replacement viewer')
-  assert.equal(fx.observeAcquires(), acquiresBefore + 1,
-    'the replacement viewer acquires exactly one selected-Job observer')
+  for (const outcome of ['success', 'error'] as const) {
+    await openJobRow(fx, JOB_ONE_LABEL)
+    await waitFor('the A body arrived', () => view().includes('pr3-a retained line'), 20_000)
+    const acquiresBefore = fx.observeAcquires()
+    fx.killControl.mode = 'held'
+    fx.killControl.resolveHeld = undefined
+    fx.killControl.rejectHeld = undefined
+    fx.fixture.vt.sendInput(key)
+    await waitFor('A Stop is in flight', () => fx.killControl.resolveHeld !== undefined && fx.killControl.rejectHeld !== undefined, 10_000)
+    const noticesBefore = fx.notices.length
 
-  // Release A's settlement: it must not notify or paint the replacement viewer.
-  fx.killControl.resolveHeld?.()
-  await new Promise(resolve => setTimeout(resolve, 400))
-  assert.deepEqual(
-    fx.notices.slice(noticesBefore).filter(message => message.includes(JOB_ONE_LABEL)),
-    [],
-    'a Stop settlement for the CLOSED viewer A must not notify the replacement surface',
-  )
-  assert.match(view(), /pr3-b retained line/, 'the replacement viewer body must be unchanged')
-  assert.equal(view().includes('pr3-a retained line'), false, 'A output must not paint the replacement viewer')
+    // Keep the same Session; only the viewer-instance fence changes.
+    fx.fixture.vt.sendInput('\x1b')
+    await waitFor('the A workspace closed', () => !jobWorkspacePainted(view()), 10_000)
+    fx.fixture.vt.sendInput('\x1b')
+    await waitFor('the browser closed', () => app.overlayGraphState().handles === 0, 10_000)
+    submit(app, '/tasks')
+    await waitFor('the browser re-opened', () => app.overlayGraphState().handles === 1, 10_000)
+    await openJobRow(fx, JOB_TWO_LABEL)
+    await waitFor('the B body arrived', () => view().includes('pr3-b retained line'), 20_000)
+    assert.equal(app.statusStore.snapshot().view?.subject?.kind, 'main')
+    assert.equal(fx.observeAcquires(), acquiresBefore + 1)
+    assert.equal(fx.observeReleases(), fx.observeAcquires() - 1)
 
-  // Positive control: the CURRENT viewer's Stop still notifies and converges.
-  fx.killControl.mode = 'real'
-  fx.fixture.vt.sendInput(key)
-  await waitFor('the current viewer B converged', () => fx.rosterStatus(jobB.id) === 'killed', 20_000)
-  assert.equal(
-    fx.notices.slice(noticesBefore).some(message => message.includes(`stopping ${JOB_TWO_LABEL}`)),
-    true,
-    'the current viewer settlement must still notify — the instance fence is not over-broad',
-  )
-  assert.equal(fx.rosterStatus(jobA.id), 'running', 'the retired A Job must be untouched')
-})
+    if (outcome === 'success') fx.killControl.resolveHeld!()
+    else fx.killControl.rejectHeld!(new Error('injected carrier rejection'))
+    // Both runOwned settlement handlers run in the promise microtask chain.
+    await nextTurn()
+    assert.deepEqual(fx.notices.slice(noticesBefore).filter(message => message.includes(JOB_ONE_LABEL)), [])
+    assert.match(view(), /pr3-b retained line/)
+    assert.equal(view().includes('pr3-a retained line'), false)
+    assert.equal(fx.rosterStatus(jobA.id), 'running')
 
-test('a same-Session A -> B replacement drops A\'s stale Stop ERROR settlement, while the current viewer\'s stop ERROR still notifies', async (t) => {
-  const life = testLifecycle(t)
-  const fx = await mountJobViewerFixture(life)
-  const { app, view } = fx
-  startJob(fx.jobs, { owner: MAIN_ID, kind: 'bash', label: JOB_ONE_LABEL, text: 'pr3-a retained line\n' })
-  startJob(fx.jobs, { owner: MAIN_ID, kind: 'bash', label: JOB_TWO_LABEL, text: 'pr3-b retained line\n' })
-  submit(app, '/tasks')
-  await openJobRow(fx, JOB_ONE_LABEL)
-  await waitFor('the A workspace painted', () => jobWorkspacePainted(view()), 10_000)
-  await waitFor('the A body arrived', () => view().includes('pr3-a retained line'), 20_000)
-  const key = stopKey(app)
-
-  fx.killControl.mode = 'held'
-  fx.fixture.vt.sendInput(key)
-  await waitFor('A Stop is in flight', () => fx.killControl.rejectHeld !== undefined, 10_000)
-  const noticesBefore = fx.notices.length
-
-  // Same-Session replacement: A closes, the browser closes/reopens, B mounts.
-  fx.fixture.vt.sendInput('\x1b')
-  await waitFor('the A workspace closed', () => !jobWorkspacePainted(view()), 10_000)
-  fx.fixture.vt.sendInput('\x1b')
-  await waitFor('the browser closed', () => app.overlayGraphState().handles === 0, 10_000)
-  submit(app, '/tasks')
-  await waitFor('the browser re-opened', () => app.overlayGraphState().handles === 1, 10_000)
-  await openJobRow(fx, JOB_TWO_LABEL)
-  await waitFor('the B workspace painted', () => jobWorkspacePainted(view()), 10_000)
-  await waitFor('the B body arrived', () => view().includes('pr3-b retained line'), 20_000)
-
-  // Reject A's held settlement: the retired viewer's ERROR notice must be dropped.
-  fx.killControl.rejectHeld?.(new Error('injected carrier rejection'))
-  await new Promise(resolve => setTimeout(resolve, 400))
-  assert.deepEqual(
-    fx.notices.slice(noticesBefore).filter(message => message.includes(JOB_ONE_LABEL)),
-    [],
-    'a Stop ERROR settlement for the CLOSED viewer A must not notify the replacement surface',
-  )
-  assert.equal(view().includes('pr3-a retained line'), false, 'A output must not paint the replacement viewer')
-
-  // Positive control: the CURRENT viewer's stop ERROR still notifies.
+    if (outcome === 'success') {
+      fx.fixture.vt.sendInput('\x1b')
+      await waitFor('the B workspace closed', () => !jobWorkspacePainted(view()), 10_000)
+    }
+  }
   fx.killControl.mode = 'reject'
   fx.fixture.vt.sendInput(key)
   await waitFor('the current viewer stop error notified', () =>
-    fx.notices.slice(noticesBefore).some(message => message.includes(`could not stop ${JOB_TWO_LABEL}`)), 10_000)
-})
+    fx.notices.some(message => message.includes(`could not stop ${JOB_TWO_LABEL}`)), 10_000)
+  fx.killControl.mode = 'real'
+  fx.fixture.vt.sendInput(key)
+  await waitFor('the current viewer B converged', () => fx.rosterStatus(jobB.id) === 'killed', 20_000)
+  assert.equal(fx.notices.some(message => message.includes(`stopping ${JOB_TWO_LABEL}`)), true)
+  assert.equal(fx.rosterStatus(jobA.id), 'running')
+}, 30_000)
 
 test('the Remote Client roster label reaches the Command page and Copy All copies the ORIGINAL command without a Host read', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fx = await mountJobViewerFixture(life)
   const { app, view } = fx
 
@@ -1001,4 +963,4 @@ test('the Remote Client roster label reaches the Command page and Copy All copie
     'the Command page never consumes `ctx.jobs.read`')
   assert.equal(fx.hostReadCalls(), 0, 'no `ctx.jobs.read` may run on the Remote application path')
   assert.equal(fx.rosterStatus(job.id), 'running', 'the official Client roster really carries the copied job')
-})
+}, 30_000)

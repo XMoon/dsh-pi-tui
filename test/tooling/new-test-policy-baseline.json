@@ -73,7 +73,6 @@
     "runtime/direct/projections-workflow.test.ts": 2,
     "runtime/direct/tern-tsp-preset-runner.test.ts": 12,
     "runtime/direct/tern-tsp-session-browser-commands.vitest.ts": 3,
-    "runtime/remote/runner-remote-job-viewer.test.ts": 5,
     "tooling/new-test-policy.vitest.mjs": 2,
     "tui/activity-clock.test.ts": 2,
     "tui/focus-anchor.test.ts": 1,
