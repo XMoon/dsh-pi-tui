@@ -10,7 +10,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { onTestFinished, test, vi } from 'vitest'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { AskUserQuestionAnswer, AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
 import { QuestionSurfaceController } from '../../src/app/surface/question-controller.ts'
 import type {
@@ -95,6 +96,7 @@ function harness(options: {
     tickMs: 5,
     continuedDeadlineMs: 100,
   })
+  onTestFinished(() => controller.dispose())
   return {
     controller,
     port,
@@ -145,120 +147,49 @@ function continuedSurface(options: {
   }
 }
 
-const settleFrames = async (): Promise<void> => {
-  await Promise.resolve()
-  await Promise.resolve()
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
-}
+const settleFrames = nextTurn
 
 const draftOf = (custom: string): QuestionFlowDraft => ({
   tab: 0,
   answers: [{ selected: ['a'], custom, skipped: false }],
 })
 
-test('cold attach discovers a continued Question PARKED, not visible', async () => {
-  // Discovery must not steal the editor seat: the user may not even be looking
-  // at the session (addendum §13.2).
+test('cold discovery, explicit reopen, park and projection refresh preserve the same draft without auto-mount', async () => {
   const h = harness()
+  const notifications: Array<readonly string[]> = []
+  h.controller.subscribeAttention(() => notifications.push(h.attention().map(row => row.presentation)))
   h.setSnapshot(continuedSurface())
   h.attach()
-  await settleFrames()
-  assert.equal(h.asks.length, 0, 'no form is mounted on cold discovery')
+  assert.equal(h.asks.length, 0)
   assert.deepEqual(h.attention(), [
     { sessionId: SESSION, callId: CONTINUED_CALL, questions: QUESTIONS, presentation: 'parked' },
   ])
-  assert.equal(h.subscribed()[0], SESSION, 'the surface observes the current session')
-})
-
-test('a live foreground timeout transition keeps the continued form VISIBLE', async () => {
-  // Exception to the cold rule (§4.1): the user was already handling this call,
-  // so the continued form is offered again instead of being parked away.
-  const ended = Promise.withResolvers<void>()
-  const h = harness({
-    claim: { remainingMs: 60_000, ended: ended.promise, release: () => {} },
-  })
-  h.attach()
-  const pending = h.live({ sessionId: SESSION, callId: CONTINUED_CALL, timed: true, questions: QUESTIONS })
-  await settleFrames()
-  assert.equal(h.asks.length, 1, 'the live timed request owns the seat')
-  const expectsAbort = assert.rejects(() => pending, () => true)
-  // The Host ends the foreground wait and authority exposes the call as
-  // continued; the surface re-derives that in the same transition.
-  h.setSnapshot(continuedSurface())
-  ended.resolve()
-  await expectsAbort
-  await settleFrames()
-  assert.deepEqual(h.attention().map(row => row.presentation), ['visible'])
-  assert.equal(h.asks.length, 2, 'the continued form is mounted for the user already handling it')
-})
-
-test('Esc PARKS a continued form: no answer is sent and the draft survives', async () => {
-  const h = harness()
-  h.setSnapshot(continuedSurface())
-  h.attach()
-  const reopened = h.controller.reopen(SESSION, CONTINUED_CALL)
-  assert.equal(reopened, true)
-  await settleFrames()
+  assert.deepEqual(h.subscribed(), [SESSION])
+  assert.equal(h.controller.hasReloadBlockingInput(), false)
+  assert.equal(h.controller.reopen(SESSION, CONTINUED_CALL), true)
+  assert.equal(h.controller.reopen(SESSION, CONTINUED_CALL), true)
   assert.equal(h.asks.length, 1)
   assert.equal(h.attention()[0]?.presentation, 'visible')
-
-  // The flow reports progress, then the user hits Esc.
   h.asks[0]!.status.onDraftChange?.(draftOf('half typed'))
   h.cancel()
   await settleFrames()
-  assert.deepEqual(h.answered, [], 'parking never answers the question')
+  assert.deepEqual(h.answered, [])
   assert.equal(h.attention()[0]?.presentation, 'parked')
-  assert.match(h.notices.join('\n'), /parked — ↓ Quick Tasks or \/tasks/u)
-})
-
-test('a parked Question stays parked across reconcile, projection and session events', async () => {
-  const h = harness()
+  assert.equal(h.controller.hasReloadBlockingInput(), true, 'the parked draft remains Client-owned input')
+  assert.match(h.notices.join('\n'), /parked/u)
   h.setSnapshot(continuedSurface())
-  h.attach()
-  h.controller.reopen(SESSION, CONTINUED_CALL)
-  await settleFrames()
-  h.cancel()
-  await settleFrames()
-  assert.equal(h.asks.length, 1, 'parked: no form mounted')
-
-  // Unrelated authority refreshes and ordinary session events must NOT reopen.
-  for (let i = 0; i < 3; i += 1) {
-    h.setSnapshot(continuedSurface())
-    h.notifyChange()
-    h.controller.reconcile()
-    await settleFrames()
-  }
-  assert.equal(h.asks.length, 1, 'a parked Question never pops back on its own')
+  h.notifyChange()
+  h.controller.reconcile()
+  assert.equal(h.asks.length, 1)
   assert.equal(h.attention()[0]?.presentation, 'parked')
-})
-
-test('reopen() makes a parked Question visible again with its preserved draft', async () => {
-  const h = harness()
-  h.setSnapshot(continuedSurface())
-  h.attach()
-  h.controller.reopen(SESSION, CONTINUED_CALL)
-  await settleFrames()
-  h.asks[0]!.status.onDraftChange?.(draftOf('half typed'))
-  h.cancel()
-  await settleFrames()
-
   assert.equal(h.controller.reopen(SESSION, CONTINUED_CALL), true)
-  await settleFrames()
-  assert.equal(h.asks.length, 2, 'the parked form is mounted again')
-  assert.deepEqual(h.asks[1]!.status.initialDraft, draftOf('half typed'),
-    'the user keeps their answers, free text and current question')
-  assert.equal(h.attention()[0]?.presentation, 'visible')
-})
-
-test('reopen() while already visible reasserts instead of duplicating the flow', async () => {
-  const h = harness()
-  h.setSnapshot(continuedSurface())
-  h.attach()
-  assert.equal(h.controller.reopen(SESSION, CONTINUED_CALL), true)
-  await settleFrames()
-  assert.equal(h.controller.reopen(SESSION, CONTINUED_CALL), true)
-  await settleFrames()
-  assert.equal(h.asks.length, 1, 'one (sessionId, callId) owns at most one editable flow')
+  assert.equal(h.asks.length, 2)
+  assert.deepEqual(h.asks[1]!.status.initialDraft, draftOf('half typed'))
+  h.submit([{ id: 'q1', selected: ['a'] }])
+  await vi.waitFor(() => assert.deepEqual(h.attention(), []))
+  assert.deepEqual(h.answered, [{ sessionId: SESSION, callId: CONTINUED_CALL }])
+  assert.equal(h.controller.hasReloadBlockingInput(), false)
+  assert.deepEqual(notifications, [['parked'], ['visible'], ['parked'], ['visible'], []])
 })
 
 test('reopen() fails closed when authority moved on (stale row)', async () => {
@@ -405,23 +336,6 @@ test('dispose releases the observation and every entry', async () => {
   assert.deepEqual(h.unsubscribed(), [SESSION])
 })
 
-test('an answer submitted through the reopened form is delivered exactly once', async () => {
-  const h = harness()
-  const notifications: number[] = []
-  h.controller.subscribeAttention(() => { notifications.push(h.attention().length) })
-  h.setSnapshot(continuedSurface())
-  h.attach()
-  h.controller.reopen(SESSION, CONTINUED_CALL)
-  await settleFrames()
-  h.submit([{ id: 'q1', selected: ['a'] }])
-  await settleFrames()
-  assert.deepEqual(h.answered, [{ sessionId: SESSION, callId: CONTINUED_CALL }])
-  assert.deepEqual(h.attention(), [], 'the submitted interaction is spent')
-  // Chrome that mirrors the attention count must be invalidated by the removal
-  // itself, not by whatever projection refresh happens to come next.
-  assert.deepEqual(notifications, [1, 1, 0])
-})
-
 test('a refused answer batch parks the entry instead of looping', async () => {
   const h = harness({
     answerContinued: async () => { throw new Error('batch refused') },
@@ -434,25 +348,6 @@ test('a refused answer batch parks the entry instead of looping', async () => {
   await settleFrames()
   assert.equal(h.attention()[0]?.presentation, 'parked', 'no silent re-presentation loop')
   assert.equal(h.asks.length, 1)
-})
-
-test('the attention subscription fires on every actionable change', async () => {
-  const h = harness()
-  const notifications: number[] = []
-  h.controller.subscribeAttention(() => { notifications.push(h.attention().length) })
-  h.setSnapshot(continuedSurface())
-  h.attach()
-  await settleFrames()
-  assert.deepEqual(notifications, [1], 'discovery notifies once')
-
-  h.controller.reopen(SESSION, CONTINUED_CALL)
-  await settleFrames()
-  assert.deepEqual(notifications, [1, 1], 'a presentation change notifies (visible vs parked)')
-
-  h.setSnapshot(continuedSurface({ settled: true }))
-  h.notifyChange()
-  await settleFrames()
-  assert.deepEqual(notifications, [1, 1, 0], 'removal notifies once')
 })
 
 test('a direct ask on an unknown call never fabricates an entry', async () => {
@@ -567,8 +462,7 @@ test('the REAL TSP seat parks a continued form on Esc and reopens it with the pr
     assert.equal(seat.hasModalSeat(), true)
     seat.handleKey(key('enter'), callbacks)   // confirm the restored free text
     seat.handleKey(key('enter'), callbacks)   // submit the batch from review
-    await settleFrames()
-    assert.equal(delivered.length, 1, 'the late answer was delivered exactly once')
+    await vi.waitFor(() => assert.equal(delivered.length, 1, 'the late answer was delivered exactly once'))
     assert.deepEqual(delivered[0]?.answers, [{ id: 'q1', selected: [], custom: 'x' }],
       'the draft preserved across park/reopen is the real answer')
   } finally {

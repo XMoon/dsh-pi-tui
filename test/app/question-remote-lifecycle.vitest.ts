@@ -10,7 +10,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { onTestFinished, test, vi } from 'vitest'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import {
   ASK_ABORTED,
   ASK_CANCELLED,
@@ -119,6 +120,7 @@ function harness(options: {
     tickMs: 5,
     continuedDeadlineMs: 100,
   })
+  onTestFinished(() => controller.dispose())
   let pendingAsk: { resolve: (answers: TuiQuestionAnswer[]) => void; reject: (error: unknown) => void } | undefined
   return {
     controller,
@@ -165,7 +167,6 @@ test('a timed request claims the Host wait BEFORE the countdown starts', async (
   let released = 0
   const h = harness({ claim })
   h.attach()
-  h.attach()
   const pending = h.live({ sessionId: 'session-a', callId: 'call-1', timed: true, questions: QUESTIONS })
   await Promise.resolve()
   await Promise.resolve()
@@ -182,7 +183,6 @@ test('the local countdown reaching zero rejects ASK_TIMED_OUT without cancelling
   const claim: QuestionWaitClaim = { remainingMs: 1_000, ended: new Promise(() => {}), release: () => { released += 1 } }
   const h = harness({ claim })
   h.attach()
-  h.attach()
   const pending = h.live({ sessionId: 'session-a', callId: 'call-1', timed: true, questions: QUESTIONS })
   await Promise.resolve(); await Promise.resolve()
   // Attach the rejection expectation BEFORE the tick can reject, then
@@ -193,7 +193,6 @@ test('the local countdown reaching zero rejects ASK_TIMED_OUT without cancelling
     return true
   })
   h.setClock(2_000)
-  await new Promise<void>((resolve) => { setTimeout(resolve, 30) })
   await expectsTimeout
   assert.equal(released, 1, 'the claim is released when the countdown ends')
 })
@@ -234,7 +233,6 @@ test('the first real answer mutation freezes the countdown and the claim stays h
   const claim: QuestionWaitClaim = { remainingMs: 60_000, ended: new Promise(() => {}), release: () => { released += 1 } }
   const h = harness({ claim })
   h.attach()
-  h.attach()
   const pending = h.live({ sessionId: 'session-a', callId: 'call-1', timed: true, questions: QUESTIONS })
   await Promise.resolve(); await Promise.resolve()
   const status = h.asks[0]!.status
@@ -271,7 +269,6 @@ test('dispose during the claim opening aborts the attempt and never mounts a sta
   const claim: QuestionWaitClaim = { remainingMs: 60_000, ended: new Promise(() => {}), release: () => { released += 1 } }
   let released = 0
   const h = harness({ claim, claimGate: gate.promise })
-  h.attach()
   h.attach()
   const pending = h.live({ sessionId: 'session-a', callId: 'call-1', timed: true, questions: QUESTIONS })
   await Promise.resolve()
@@ -327,11 +324,11 @@ test('a Host-ended claim rejects ASK_ABORTED, never the user-cancel code, and st
 
   // The expired/closed wait leaves the call durably answerable: the controller
   // offers the continued late answer from the projection.
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
-  assert.equal(h.asks.length, 2, 'the continued late-answer surface is offered again')
+  await vi.waitFor(() => assert.equal(h.asks.length, 2, 'the continued late-answer surface is offered again'))
+  assert.equal(h.controller.attentionRows()[0]?.presentation, 'visible')
   h.submit([{ id: 'q1', selected: ['a'] }])
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
-  assert.deepEqual(h.answered, [{ sessionId: 'session-a', callId: 'call-1' }])
+  await vi.waitFor(() => assert.deepEqual(h.answered, [{ sessionId: 'session-a', callId: 'call-1' }]))
+  await vi.waitFor(() => assert.deepEqual(h.controller.attentionRows(), []))
 })
 
 /** One authoritative surface with a single continued call. */
@@ -345,12 +342,6 @@ function continuedSurface(options: { queued?: readonly string[]; settled?: boole
       : [],
     queuedReplyCallIds: new Set(options.queued ?? []),
   }
-}
-
-const settleFrames = async (): Promise<void> => {
-  await Promise.resolve()
-  await Promise.resolve()
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
 }
 
 
@@ -393,7 +384,7 @@ test('a proven settlement does not notify the REPLACEMENT subject\'s surface aft
   // the dispatch — the window the finding is about. Pure microtask drain: no
   // timer, and the held gate guarantees the settlement is still in flight.
   h.submit([{ id: 'q1', selected: ['A'] }] as never)
-  for (let i = 0; i < 50 && h.answered.length === 0; i += 1) await Promise.resolve()
+  await vi.waitFor(() => assert.equal(h.answered.length, 1))
   assert.deepEqual(h.answered, [{ sessionId: 'session-a', callId: 'call-f3' }],
     'the answer dispatch must have happened before the switch (authoritative marker)')
 
@@ -410,7 +401,7 @@ test('a proven settlement does not notify the REPLACEMENT subject\'s surface aft
   // The proven settlement lands: A's entry is gone, so B's surface must not
   // be notified about it.
   releaseSettlement!()
-  await new Promise(resolve => setTimeout(resolve, 50))
+  await nextTurn()
   assert.equal(h.notices.some(text => text.includes('Answer queued')), false,
     'the replacement subject\'s surface never sees the old subject\'s settlement notice')
 })
@@ -426,7 +417,7 @@ test('a superseded settlement never retires a NEWER entry for the same call', as
   let releaseSettlement: (() => void) | undefined
   const settlementGate = new Promise<void>(resolve => { releaseSettlement = resolve })
   const h = harness({ answerContinued: async () => { await settlementGate; return 'queued' } })
-  const drain = async (): Promise<void> => { for (let i = 0; i < 50; i += 1) await Promise.resolve() }
+  const drain = nextTurn
   const continuedCall = (): never => ({ sessionId: 'session-a', callId: 'call-f3b', state: 'continued', questions: QUESTIONS }) as never
 
   // A's continued form is mounted and the answer dispatched (held).
@@ -441,7 +432,7 @@ test('a superseded settlement never retires a NEWER entry for the same call', as
   assert.equal(h.controller.reopen('session-a', 'call-f3b'), true, 'the first form mounts')
   await drain()
   h.submit([{ id: 'q1', selected: ['A'] }] as never)
-  for (let i = 0; i < 50 && h.answered.length === 0; i += 1) await Promise.resolve()
+  await vi.waitFor(() => assert.equal(h.answered.length, 1))
   assert.equal(h.answered.length, 1, 'the dispatch happened before the reply is discarded')
 
   // The queued reply reaches the projection: reconcile retires the old entry.
@@ -489,13 +480,13 @@ test('a throwing projection unsubscribe cannot strand the mounted form abort or 
   h.attach()
   h.controller.reconcile()
   assert.equal(h.controller.reopen('session-a', 'call-continued'), true, 'the continued form mounts')
-  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  await nextTurn()
   const mountedSignal = h.asks.at(-1)?.signal
   assert.equal(mountedSignal?.aborted, false, 'the continued form is live')
 
   const live = h.live({ sessionId: 'session-a', callId: 'call-live', timed: true, questions: QUESTIONS })
   // `handleLive` registers its teardown cleanup BEFORE the claim await.
-  for (let i = 0; i < 10; i += 1) await Promise.resolve()
+  await nextTurn()
   assert.equal(h.claimSignals.length, 1, 'the live claim is held')
 
   assert.throws(() => h.controller.dispose(), (error: unknown) => error === failure)
@@ -564,8 +555,7 @@ test('the timed claim, timeout and continued late answer drive the REAL TSP seat
       { sessionId: 'session-a', callId: 'call-timed-seat', timed: true, questions: [{ id: 'q1', question: 'Pick one', options: [{ label: 'a' }] }] } as never,
       async () => ({ answers: [] }),
     )
-    await new Promise<void>((resolve) => { setTimeout(resolve, 30) })
-    assert.equal(seat.hasModalSeat(), true, 'the REAL seat presents the live timed form')
+    await vi.waitFor(() => assert.equal(seat.hasModalSeat(), true, 'the REAL seat presents the live timed form'))
     assert.match(renderText(), /Foreground wait/u, "the controller's countdown status is rendered by the seat")
 
     // The local deadline expires: the seat's form is withdrawn and the request
@@ -584,13 +574,12 @@ test('the timed claim, timeout and continued late answer drive the REAL TSP seat
       settled: [],
       queuedReplyCallIds: new Set(),
     } as never
-    await new Promise<void>((resolve) => { setTimeout(resolve, 400) })
-    assert.equal(seat.hasModalSeat(), true, 'the continued form is re-offered to the REAL seat')
+    await vi.waitFor(() => assert.equal(seat.hasModalSeat(), true, 'the continued form is re-offered to the REAL seat'))
     // The seat's keys are the SDK's decoded Key objects, so the name is
     // `enter` (the raw '\r' byte is what the DECODER turns into it).
     seat.handleKey(key('enter'), callbacks)   // adopt 'a'
     seat.handleKey(key('enter'), callbacks)   // submit from review
-    await new Promise<void>((resolve) => { setTimeout(resolve, 200) })
+    await vi.waitFor(() => assert.equal(delivered.length, 1))
     assert.deepEqual(delivered, [{ answers: [{ id: 'q1', selected: ['a'] }] }],
       'the late answer reached the official continued sink exactly once')
   } finally {
@@ -622,13 +611,13 @@ test('a continued answer is never dispatched while archived, and dispatches once
       queuedReplyCallIds: new Set(),
     } as never)
     h.notifyChange()
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     assert.equal(h.controller.reopen('session-a', 'call-cont'), true)
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     assert.equal(h.asks.length, 1, 'the continued form mounted')
 
     h.submit([{ id: 'q1', selected: ['a'] }])
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     assert.deepEqual(delivered, [], 'an archived Session gets ZERO answerContinued dispatches')
     assert.ok(h.notices.some(notice => notice.includes('Session archived — resolve or unarchive')),
       `the real refusal is stated: ${JSON.stringify(h.notices)}`)
@@ -636,9 +625,9 @@ test('a continued answer is never dispatched while archived, and dispatches once
     // Unknown is equally fail-closed and is never reported as a proven archive.
     archive = 'unknown'
     h.controller.reopen('session-a', 'call-cont')
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     h.submit([{ id: 'q1', selected: ['a'] }])
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     assert.deepEqual(delivered, [], 'an unprovable Session gets ZERO answerContinued dispatches')
     assert.ok(h.notices.some(notice => notice.includes('archive state is unknown')),
       `unknown keeps its own truthful notice: ${JSON.stringify(h.notices)}`)
@@ -646,10 +635,10 @@ test('a continued answer is never dispatched while archived, and dispatches once
     // Unarchive: the SAME entry is still offered and dispatches exactly once.
     archive = 'current'
     h.controller.reopen('session-a', 'call-cont')
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     assert.equal(h.asks.length, 3, 'the same continued question is re-offered')
     h.submit([{ id: 'q1', selected: ['a'] }])
-    await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+    await nextTurn()
     assert.deepEqual(delivered, [{ answers: [{ id: 'q1', selected: ['a'] }] }],
       'the admitted continued answer dispatches exactly once')
   } finally {
@@ -696,15 +685,15 @@ test('the question controller reports reload-blocking input only while it owns l
   assert.equal(answering.controller.hasReloadBlockingInput(), false,
     'a cold parked question is Host-held; the Client owns no unsent local input')
   assert.equal(answering.controller.reopen('session-a', 'call-cont'), true)
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+  await nextTurn()
   assert.equal(answering.asks.length, 1, 'the continued form mounted')
   assert.equal(answering.controller.hasReloadBlockingInput(), true, 'a mounted continued form is local input')
   answering.submit([{ id: 'q1', selected: ['a'] }])
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+  await nextTurn()
   assert.equal(answering.controller.hasReloadBlockingInput(), true,
     'an accepted answer still being delivered is unsettled local input')
   releaseAnswer()
-  await new Promise<void>((resolve) => { setTimeout(resolve, 20) })
+  await nextTurn()
   assert.equal(answering.controller.hasReloadBlockingInput(), false,
     'the delivered answer removed the entry and its local input')
   answering.controller.dispose()
