@@ -10,7 +10,7 @@
  * the query caret, scroll/reveal, selection identity and presentation.
  *
  * EVIDENCE LEVEL: seat + card projection. The real wire mount, the official
- * SDK and the native click dispatch are `test/tui/tern-tsp-history-search.test.ts`
+ * SDK and the native click dispatch are `test/tui/tern-tsp-history-search.vitest.ts`
  * and the application composition lane; this file owns the Remote-only state
  * contract (default scope, Down-at-tail More, failure Retry, exact-body gating,
  * stale-frame refusal and owner disposal).
