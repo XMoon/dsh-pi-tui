@@ -35,7 +35,7 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import test from 'node:test'
+import { test } from 'vitest'
 import { closeSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
@@ -336,33 +336,8 @@ function hostUserRows(fixture: Pr3Fixture, sessionId: string): string[] {
     })
 }
 
-test('prompt: an idle plain prompt reaches the Host durable log through the official wire (echo → prompt → durable, no duplicate)', async (t) => {
-  const life = testLifecycle(t)
-  const mainId = 'm3-4-pr3-plain'
-  const presetId = 'm3-4-pr3-preset'
-  const host = await mountHost(life, presetId)
-  await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  const fixture = await mountPr3Runner(life, { presetId, resumeSessionId: mainId, host })
-  await waitFor('mount paint', () => fixture.vt.getViewport().join('').length > 0, 10_000)
-  submitDraft(fixture, 'unique pr3 plain prompt alpha')
-  // The durable user row is the AUTHORITATIVE settlement: exactly one row,
-  // no duplicate identity (the official echo retired on it).
-  await waitFor('durable user row', () => hostUserRows(fixture, mainId).some(row => row.includes('unique pr3 plain prompt alpha')), 20_000)
-  const rows = hostUserRows(fixture, mainId).filter(row => row.includes('unique pr3 plain prompt alpha'))
-  assert.equal(rows.length, 1, `exactly one durable row (got ${rows.length})`)
-  assert.deepEqual([...recallOf(fixture)], ['unique pr3 plain prompt alpha'],
-    'the Host-accepted prompt is recalled exactly once from the process memory')
-  // The official pending echo list retired (the authoritative event replaced it).
-  await waitFor('official echo retired', () => {
-    const pending = fixture.aggregate.presentation.submissionPresentation.snapshot(mainId)
-    return pending !== undefined && pending.length === 0
-  }, 15_000)
-  // The stubbed model answers; the assistant row renders through the wire.
-  await waitFor('assistant answer rendered', () => fixture.vt.getViewport().join('').includes('remote reply'), 20_000)
-})
-
-test('prompt negative: an empty or whitespace-only draft dispatches nothing', async (t) => {
-  const life = testLifecycle(t)
+test('prompt: empty input never dispatches; accepted text settles through official wire, echo and durable history', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr3-empty'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -414,10 +389,17 @@ test('prompt negative: an empty or whitespace-only draft dispatches nothing', as
     'no official submission echo exists for an empty draft')
   assert.deepEqual([...recallOf(fixture)], ['after empty gamma'],
     'empty and whitespace-only submits never enter the process recall')
+  await waitFor('official echo retired', () => {
+    const snapshot = fixture.aggregate.presentation.submissionPresentation.snapshot(mainId)
+    return snapshot !== undefined && snapshot.length === 0
+  }, 15_000)
+  await waitFor('assistant answer rendered', () => fixture.vt.getViewport().join('').includes('remote reply'), 20_000)
+  assert.equal(promptCalls.length, 1)
+  assert.equal(hostUserRows(fixture, mainId).filter(row => row.includes('after empty gamma')).length, 1)
 })
 
-test('prompt: a sessionless first prompt creates the Session, then reaches the Host durable log', async (t) => {
-  const life = testLifecycle(t)
+test('prompt: a sessionless first prompt creates the Session, then reaches the Host durable log', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-preset'
   const fixture = await mountPr3Runner(life, { presetId })
   await waitFor('mount paint', () => fixture.vt.getViewport().join('').length > 0, 10_000)
@@ -437,8 +419,8 @@ test('prompt: a sessionless first prompt creates the Session, then reaches the H
     'a sessionless accepted prompt is process history exactly like a scoped one')
 })
 
-test('shell (Remote): `!!` and `!` execute in the effective Host working directory', async (t) => {
-  const life = testLifecycle(t)
+test('shell (Remote): `!!` and `!` execute in the effective Host working directory', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f1-remote-shell-writer'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -498,8 +480,8 @@ test('shell (Remote): `!!` and `!` execute in the effective Host working directo
   ], 'PiTui keeps its clear-first shell policy: both shell lines are recalled verbatim')
 })
 
-test('image: known staged bytes → PromptContentPart → Host durable attachment → official readAttachment byte equality', async (t) => {
-  const life = testLifecycle(t)
+test('image: known staged bytes → PromptContentPart → Host durable attachment → official readAttachment byte equality', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr3-image'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -589,8 +571,8 @@ test('image: known staged bytes → PromptContentPart → Host durable attachmen
     'an attachment-bearing submission is never recalled (its placeholder would die with the draft)')
 })
 
-test('generic file: the real /attach intake → official receipt → Host durable file block with byte equality', async (t) => {
-  const life = testLifecycle(t)
+test('generic file: the real /attach intake → official receipt → Host durable file block with byte equality', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-file'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -680,8 +662,8 @@ test('generic file: the real /attach intake → official receipt → Host durabl
     fixture.vt.getViewport().join('').includes('client-only-report.bin'), 30_000)
 })
 
-test('a 1 KiB /attach file reaches Host storage with the same hash and paints', async (t) => {
-  const life = testLifecycle(t)
+test('a 1 KiB /attach file reaches Host storage with the same hash and paints', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-file-small'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -725,8 +707,8 @@ test('a 1 KiB /attach file reaches Host storage with the same hash and paints', 
     fixture.vt.getViewport().join('').includes('small.bin'), 30_000)
 })
 
-test('generic file: a source changed after /attach is refused with no Host prompt', async (t) => {
-  const life = testLifecycle(t)
+test('generic file: a source changed after /attach is refused with no Host prompt', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-file-changed'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -764,8 +746,8 @@ test('generic file: a source changed after /attach is refused with no Host promp
   assert.equal(durableBefore, 0)
 })
 
-test('mixed file/image prompt: both file receipts and the image keep their source order in the Host row', async (t) => {
-  const life = testLifecycle(t)
+test('mixed file/image prompt: both file receipts and the image keep their source order in the Host row', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-file-mixed'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -845,8 +827,8 @@ test('mixed file/image prompt: both file receipts and the image keep their sourc
   assert.equal(content[2]?.attachment?.height, 1)
 })
 
-test('a human-invocable skill prompt carries its file through the same official writer', async (t) => {
-  const life = testLifecycle(t)
+test('a human-invocable skill prompt carries its file through the same official writer', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-skill-file'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -907,8 +889,8 @@ test('a human-invocable skill prompt carries its file through the same official 
   )
 })
 
-test('surface stop after the file upload but before dispatch makes zero prompt and restores the draft', async (t) => {
-  const life = testLifecycle(t)
+test('surface stop after the file upload but before dispatch makes zero prompt and restores the draft', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-file-stop'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -993,15 +975,15 @@ test('surface stop after the file upload but before dispatch makes zero prompt a
   // The submission settles through the writer's post-serialize fence: the
   // draft returns and the official prompt is never called.
   await waitFor('the stopped submission restores the draft', () => app.getDraft().includes(marker), 20_000)
-  for (let round = 0; round < 50; round += 1) await Promise.resolve()
+  await fixture.vt.waitForRender()
   assert.equal(promptCalls, 0, 'a surface stop after upload dispatches zero prompts')
   assert.equal(session.snapshotEvents().filter(event => event.type === 'user/message'
     && JSON.stringify(event.data).includes(marker)).length, 0,
   'the stopped surface leaves no durable prompt')
 })
 
-test('multi-file submission: a later source failure sends no prompt and restores both placeholders', async (t) => {
-  const life = testLifecycle(t)
+test('multi-file submission: a later source failure sends no prompt and restores both placeholders', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-remote-file-partial'
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
@@ -1053,8 +1035,8 @@ test('multi-file submission: a later source failure sends no prompt and restores
     && restored.includes(marker), `both placeholders and the text are restored: ${JSON.stringify(restored)}`)
 })
 
-test('queue/steer: a busy queue prompt lands as an official queued occurrence; a steer lands as steering', async (t) => {
-  const life = testLifecycle(t)
+test('queue/steer: a busy queue prompt lands as an official queued occurrence; a steer lands as steering', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr3-busy'
   const presetId = 'm3-4-pr3-preset'
   // A held-open first turn keeps the agent officially running.
@@ -1134,8 +1116,8 @@ test('queue/steer: a busy queue prompt lands as an official queued occurrence; a
   assert.ok(queuedRecall.includes('busy opener gamma'), 'the opener stays recalled')
 })
 
-test('a submit inside a session transition is refused, keeps the draft and dispatches nothing', async (t) => {
-  const life = testLifecycle(t)
+test('a submit inside a session transition is refused, keeps the draft and dispatches nothing', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
   await host.harness.create(SessionId('pr3-transition-a'), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
@@ -1221,8 +1203,8 @@ test('a submit inside a session transition is refused, keeps the draft and dispa
     'the outgoing Session\'s clear-first command is not imported into the new Session scope')
 })
 
-test('a Remote submit after /resume targets the replacement current Session, never the retired Session', async (t) => {
-  const life = testLifecycle(t)
+test('a Remote submit after /resume targets the replacement current Session, never the retired Session', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-preset'
   const host = await mountHost(life, presetId)
   await host.harness.create(SessionId('pr3-stale-a'), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
@@ -1281,8 +1263,8 @@ test('a Remote submit after /resume targets the replacement current Session, nev
 })
 
 
-test('busy steer: a steer gesture while running lands as next-step with its own rpcId (never next-turn, never queued)', async (t) => {
-  const life = testLifecycle(t)
+test('busy steer: a steer gesture while running lands as next-step with its own rpcId (never next-turn, never queued)', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr3-steer'
   const presetId = 'm3-4-pr3-preset'
   const llm = new StubStreamingLlmAdapter()
@@ -1345,8 +1327,8 @@ test('busy steer: a steer gesture while running lands as next-step with its own 
     `a real steer draft is recalled exactly once: ${JSON.stringify(steerRecall)}`)
 })
 
-test('busy steer with a file: the steered occurrence carries the Host file block into next-step and the durable row', async (t) => {
-  const life = testLifecycle(t)
+test('busy steer with a file: the steered occurrence carries the Host file block into next-step and the durable row', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-f4-busy-file-steer'
   const presetId = 'm3-4-pr3-preset'
   const llm = new StubStreamingLlmAdapter()
@@ -1444,8 +1426,8 @@ test('busy steer with a file: the steered occurrence carries the Host file block
   assert.equal(queuedFileBlock!.attachment!.bytes, 48 * 1024)
 })
 
-test('remote cancel: a real cancel gesture stops the running official turn and PRESERVES the queued next-turn work', async (t) => {
-  const life = testLifecycle(t)
+test('remote cancel: a real cancel gesture stops the running official turn and PRESERVES the queued next-turn work', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr3-cancel'
   const presetId = 'm3-4-pr3-preset'
   const llm = new StubStreamingLlmAdapter()
@@ -1547,8 +1529,8 @@ test('remote cancel: a real cancel gesture stops the running official turn and P
     'the wake produces exactly one Turn per delivered message (no extra/synthetic Turn)')
 })
 
-test('image resend: a SECOND submission citing the recalled durable image re-delivers the authorized bytes (mounted durable-image resend)', async (t) => {
-  const life = testLifecycle(t)
+test('image resend: a SECOND submission citing the recalled durable image re-delivers the authorized bytes (mounted durable-image resend)', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr5-image-resend'
   const presetId = 'm3-4-pr3-preset'
   const llm = new StubStreamingLlmAdapter()
@@ -1671,7 +1653,7 @@ test('image resend: a SECOND submission citing the recalled durable image re-del
     Buffer.from(pngBytes).toString('hex'),
     'the SECOND submission (citing the recalled durable image) re-delivered the ORIGINAL authorized bytes through the official attachment read')
   release()
-  await new Promise(resolve => setTimeout(resolve, 200))
+  await waitFor('resent turn settled', () => fixture.aggregate.presentation.sessionFacts.running(mainId) === false, 20_000)
 })
 
 // ── TS8-C D12: the Remote Client intake never reads the Direct Host policy ──
@@ -1805,8 +1787,8 @@ async function mountD12Fixture(life: TestLifecycle, options: { clipboard: boolea
   return { probe, store, pngBytes, pngPath, hugePath, clipLog, reads: () => hostLimitReads }
 }
 
-test('locality: Remote Client /image intake never reads the Direct Host image policy', async (t) => {
-  const life = testLifecycle(t)
+test('locality: Remote Client /image intake never reads the Direct Host image policy', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const d12 = await mountD12Fixture(life, { clipboard: false })
 
   // A) Client-local /image intake on the Remote composition: the Direct Host
@@ -1828,7 +1810,7 @@ test('locality: Remote Client /image intake never reads the Direct Host image po
   assert.equal(d12.reads(), 0, 'the refusal used the Client resident cap, not the Direct Host policy')
 })
 
-test('locality: Remote Ctrl+V clipboard image intake never reads the Direct Host image policy', async (t) => {
+test('locality: Remote Ctrl+V clipboard image intake never reads the Direct Host image policy', { timeout: 120_000 }, async (t) => {
   // The fake `wl-paste` witness is only sound where the REAL production probe
   // routes to Wayland: darwin/win32 select the native backend and WSL selects
   // PowerShell BEFORE the Wayland branch, and Termux is unsupported
@@ -1847,7 +1829,7 @@ test('locality: Remote Ctrl+V clipboard image intake never reads the Direct Host
     t.skip('the real clipboard probe is unsupported in Termux')
     return
   }
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const d12 = await mountD12Fixture(life, { clipboard: true })
 
   d12.probe.vt.sendInput('\x16')
