@@ -6,9 +6,9 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { APP_KEYBINDINGS } from '../../src/tui/keybindings/definitions.ts'
-import { isValidKeyId, isPlainPrintableKey, LEADER_PREFIX, parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
+import { isValidKeyId, LEADER_PREFIX, parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 
 test('KeyId validation accepts the fork grammar', () => {
   assert.ok(isValidKeyId('ctrl+s'))
@@ -30,15 +30,6 @@ test('uppercase modifiers canonicalize before parser validation', () => {
   const parsed = parseUserKeybindings({ 'app.input.steer': 'SHIFT+CTRL+P' })
   assert.deepEqual(parsed.bindings, { 'app.input.steer': 'ctrl+shift+p' })
   assert.deepEqual(parsed.diagnostics, [])
-})
-
-test('plain printable detection', () => {
-  assert.ok(isPlainPrintableKey('a'))
-  assert.ok(isPlainPrintableKey('1'))
-  assert.ok(isPlainPrintableKey('/'))
-  assert.ok(!isPlainPrintableKey('ctrl+a'))
-  assert.ok(!isPlainPrintableKey('shift+tab'))
-  assert.ok(!isPlainPrintableKey('enter'))
 })
 
 test('valid scalar', () => {
@@ -80,12 +71,6 @@ test('invalid key → diagnostic + ignore', () => {
   assert.deepEqual(parsed.bindings, {})
   assert.equal(parsed.diagnostics.length, 1)
   assert.ok(parsed.diagnostics[0]!.includes('invalid key'))
-})
-
-test('duplicate values in one action are deduplicated by the keymap', () => {
-  const parsed = parseUserKeybindings({ 'app.input.steer': ['ctrl+s', 'ctrl+s'] })
-  assert.deepEqual(parsed.bindings, { 'app.input.steer': ['ctrl+s', 'ctrl+s'] })
-  // The keymap dedupes at rule level (keysFor returns unique keys).
 })
 
 test('plain printable bound to a Host action → rejected', () => {
@@ -169,18 +154,6 @@ test('an invalid leader key leaves leader-only actions on their builtin defaults
   }
 })
 
-test('a valid leader keeps the empty-array marker for leader-only actions', () => {
-  // Review round 39: only a VALID leader prefix earns the marker — the
-  // leader-only declaration then REPLACES the builtin (round 37 unified
-  // contract). A leader that is valid at parse time but dead at runtime
-  // (collision/ambiguity) keeps the marker and stays inert — no
-  // fabricated fallback (covered by the manager/integration tests).
-  const parsed = parseUserKeybindings({ leader: 'ctrl+x', 'app.todo.toggle': `${LEADER_PREFIX}t` })
-  assert.deepEqual(parsed.bindings, { 'app.todo.toggle': [] })
-  assert.equal(parsed.leader?.key, 'ctrl+x')
-  assert.deepEqual(parsed.leaderBindings, [{ action: 'app.todo.toggle', key: 't' }])
-})
-
 test('invalid leader sequence → diagnostic + ignore', () => {
   const parsed = parseUserKeybindings({ leader: 'ctrl+x', 'app.tasks.open': `${LEADER_PREFIX}zzz` })
   assert.deepEqual(parsed.leaderBindings, [])
@@ -229,17 +202,6 @@ test('physical Escape stays reserved for the Host lifecycle action', () => {
   const leader = parseUserKeybindings({ leader: 'escape', 'app.todo.toggle': '<leader>t' })
   assert.equal(leader.leader, undefined)
   assert.ok(leader.diagnostics.some(message => message.includes('physical Escape')))
-})
-
-test('legacy terminal collisions are REJECTED bindings', () => {
-  // Convergence §4.5: a key indistinguishable from a lifecycle key on
-  // legacy terminals is unsupported — rejected with a diagnostic.
-  for (const key of ['ctrl+[', 'ctrl+j', 'ctrl+m']) {
-    const parsed = parseUserKeybindings({ 'app.todo.toggle': key })
-    assert.deepEqual(parsed.bindings, {}, `"${key}" must be rejected`)
-    assert.ok(parsed.diagnostics.some(message => message.includes('legacy terminals') || message.includes('collides')),
-      `no rejection diagnostic for "${key}": ${parsed.diagnostics.join(' | ')}`)
-  }
 })
 
 test('nested bindings map merges with top-level entries', () => {

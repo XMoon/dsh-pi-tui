@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { UnstableInputRegistry } from '../../src/extension/internal/unstable-input.ts'
 import type { UnstableRawInputEvent } from '../../src/extension/unstable-types.ts'
 
@@ -29,16 +29,17 @@ async function appWithUnstableRoute() {
   const { TuiApp } = await import('../../src/tui-app.ts')
   const vt = new VirtualTerminal(80, 24)
   const registry = new UnstableInputRegistry()
+  let releases = 0
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
     unstableInputRoute: (data, surfaceId) => registry.route({ data, surfaceId }),
     unstableInputsLive: () => registry.hasAny(),
     unstableInputsRevision: () => registry.revisionOf(),
-    unstableFailSafeRelease: () => registry.disposeAll(),
+    unstableFailSafeRelease: () => { releases += 1; registry.disposeAll() },
   })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
-  return { vt, app, registry }
+  return { vt, app, registry, releases: () => releases }
 }
 
 /** A recording raw capture. */
@@ -81,6 +82,7 @@ test('raw stage: a rewrite replaces the chunk for the Host decoder', async () =>
   vt.sendInput('a')
   await vt.waitForRender()
   assert.equal(app.seatTextForTest(), 'REWRITTEN', 'the editor received the REWRITTEN chunk')
+  assert.deepEqual(capture.events.map(event => event.data), ['a'], 'the replacement must not re-enter the raw capture chain')
   app.stop()
 })
 
@@ -116,11 +118,14 @@ test('emergency fail-safe: triple-Esc releases every capture even when one consu
   await vt.waitForRender()
   vt.sendInput('\x1b')
   await vt.waitForRender()
+  assert.deepEqual(capture.events.map(event => event.data), ['\x1b', '\x1b'])
+  assert.equal(registry.hasAny(), true)
   // The third Esc within the window triggers the fail-safe: the captures
   // are released and the chunk is consumed by the HOST.
   vt.sendInput('\x1b')
   await vt.waitForRender()
   assert.equal(registry.hasAny(), false, 'the fail-safe released every capture')
+  assert.deepEqual(capture.events.map(event => event.data), ['\x1b', '\x1b'], 'third Esc is intercepted before the capture')
   // Host input is restored: a normal key reaches the editor now.
   vt.sendInput('z')
   await vt.waitForRender()
@@ -128,25 +133,8 @@ test('emergency fail-safe: triple-Esc releases every capture even when one consu
   app.stop()
 })
 
-test('emergency fail-safe: the first two Esc presses pass through (a plugin surface may use Esc)', async () => {
-  const { vt, app, registry } = await appWithUnstableRoute()
-  const seen: string[] = []
-  registry.register({
-    id: 'spy',
-    mode: 'observe',
-    handle: (event) => { seen.push(event.data) },
-  }, 'owner')
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.equal(seen.length, 2, 'the first two Esc presses reached the captures')
-  assert.equal(registry.hasAny(), true, 'no release before the third Esc')
-  app.stop()
-})
-
 test('emergency fail-safe: not armed while no capture is live (ordinary Esc behavior unchanged)', async () => {
-  const { vt, app } = await appWithUnstableRoute()
+  const { vt, app, releases } = await appWithUnstableRoute()
   // No captures: three Esc presses must NOT trigger a release (there is
   // nothing to release) and must not be consumed by the fail-safe.
   vt.sendInput('\x1b')
@@ -155,8 +143,7 @@ test('emergency fail-safe: not armed while no capture is live (ordinary Esc beha
   await vt.waitForRender()
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  // The host's own Esc handling still works (no crash, no consumption
-  // assertion — the app remains responsive).
+  assert.equal(releases(), 0, 'a disarmed fail-safe must never run the host release callback')
   vt.sendInput('q')
   await vt.waitForRender()
   assert.equal(app.seatTextForTest(), 'q')

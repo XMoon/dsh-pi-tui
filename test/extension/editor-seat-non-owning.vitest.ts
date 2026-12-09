@@ -7,14 +7,14 @@
  * the QuestionFrame. mount/detach ≠ dispose; only handoff / final
  * teardown dispose (plan §2, §3, §4, §17).
  *
- * Every test here uses a REAL replacement editor through the public
- * editor registry + component compiler (never a mocked seat).
+ * Mounted replacement editor cases use the real registry and compiler.
+ * The mount and pre-paint dispatch cases isolate the physical component slot.
  * @module @xmoon76/dsh-pi-tui/editor-seat-non-owning.test
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { EditorSeatMount } from '../../src/tui/interaction/editor-seat.ts'
@@ -392,5 +392,12 @@ test('a click whose press was rejected before a seat repaint does not transfer t
   vt.sendInput(`\x1b[<0;2;${rowY + 1}m`)
   await vt.waitForRender()
   assert.deepStrictEqual(events, [], 'a click whose press was rejected before the repaint must not reach the new occupant')
+  // A fresh click in the painted replacement is admitted.
+  const freshRow = vt.getViewport().findIndex(line => line.includes('fresh occupant'))
+  assert.ok(freshRow >= 0)
+  vt.sendInput(`\x1b[<0;2;${freshRow + 1}M`)
+  vt.sendInput(`\x1b[<0;2;${freshRow + 1}m`)
+  await vt.waitForRender()
+  assert.deepEqual(events, ['click'])
   app.stop()
 })

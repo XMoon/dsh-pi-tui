@@ -298,11 +298,13 @@ runner therefore writes an agent-facing submission's history row AFTER the
 session exists, with the FINAL session id — the first prompt of a deferred
 start (`dsh --profile …` without `--session`) creates the session, and a
 row written before creation would carry no sessionId and vanish from
-`Current session`. Sessionless submissions (`/settings`,
-`/sessions`, `!!` shells) persist with `sessionId: undefined` and stay
-visible in `Current directory` / `All directories`. The ordering contract
-lives in `src/app/submission/history-persist.ts` (`persistAfterSession`), pinned by
-`test/app/history-persist.test.ts` (the merge gate).
+`Current session`. Sessionless submissions (such as `/settings`,
+`/sessions` and bare `!`) persist with `sessionId: undefined` and stay
+visible in `Current directory` / `All directories`. Shell commands with
+`!!` ensure a Session before execution and persist under that Session.
+The deferred Session resolution for history persistence is covered by
+`test/app/history-persist.vitest.ts`; submission ownership is covered by
+the actual submission and recall paths.
 
 ### Bounded recent-first scanning (the perf contract)
 
@@ -351,7 +353,7 @@ the kernel's newest-first snapshot directly at each arrow. The runner therefore
 reverses the loaded entries before seeding. (The Daemon/Split Client reads its
 Session-scoped recall authority newest-first and never seeds from this file;
 see its section below.) The first `↑` must recall the MOST RECENT submission —
-this is pinned by `test/tui/input-experience.test.ts` ("seeded input history
+this is pinned by `test/tui/input-experience.vitest.ts` ("seeded input history
 recalls entries with the up arrow"), `test/client/tui-app.test.ts` and the TSP
 composer tests.
 

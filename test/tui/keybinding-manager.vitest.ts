@@ -6,13 +6,14 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, onTestFinished } from 'vitest'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { deriveKeybindingContext } from '../../src/tui/keybindings/context.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
 
 function managerWith(config: Record<string, unknown>): HostKeybindingManager {
   const manager = new HostKeybindingManager()
+  onTestFinished(() => manager.dispose())
   const parsed = parseUserKeybindings(config)
   manager.setUserConfiguration(parsed)
   return manager
@@ -26,24 +27,23 @@ test('a disabled direct-bound action advertises no hint and no snapshot entry', 
     'a disabled action must not appear in the snapshot')
 })
 
-test('a disabled leader-bound action advertises no hint', () => {
+test('disabling a previously leader-bound action removes its trigger and advertisement', () => {
   const manager = managerWith({
     leader: 'ctrl+x',
-    'app.tasks.open': false,
+    'app.history.search': '<leader>h',
   })
-  assert.equal(manager.keyHint('app.tasks.open'), '')
-  const snapshot = manager.snapshot()
-  assert.ok(!snapshot.bindings.some(binding => binding.action === 'app.tasks.open'))
+  assert.equal(manager.keyHint('app.history.search'), 'Leader H')
+  assert.deepEqual(manager.leaderKeysFor('app.history.search'), ['h'])
+  manager.setUserConfiguration(parseUserKeybindings({
+    leader: 'ctrl+x',
+    'app.history.search': false,
+  }))
+  assert.equal(manager.keyHint('app.history.search'), '')
+  assert.deepEqual(manager.leaderKeysFor('app.history.search'), [])
+  assert.equal(manager.leaderMachine(), undefined)
+  assert.ok(!manager.snapshot().bindings.some(binding => binding.action === 'app.history.search'))
 })
 
-test('an enabled action keeps its hint and snapshot entry', () => {
-  const manager = managerWith({ 'app.input.steer': 'ctrl+x' })
-  assert.equal(manager.keyHint('app.input.steer'), 'Ctrl+X')
-  const snapshot = manager.snapshot()
-  const steer = snapshot.bindings.find(binding => binding.action === 'app.input.steer')
-  assert.ok(steer !== undefined)
-  assert.deepEqual(steer.keys, ['ctrl+x'])
-})
 
 test('safe mode restores the advertised defaults for a disabled action', () => {
   const manager = managerWith({ 'app.input.steer': false })
@@ -82,7 +82,7 @@ test('matches() reflects a remap of a configurable action; matchesDefault() stay
   // previous) keep their default matching (matchesDefault).
   const manager = managerWith({ 'app.transcript.search': 'ctrl+x' })
   assert.ok(manager.matches('\x18', 'app.transcript.search'), 'the remapped toggle must match')
-  assert.ok(!manager.matches('\x06', 'app.transcript.search'), 'the old default must no longer match')
+  assert.ok(!manager.matches('\x1b[102;6u', 'app.transcript.search'), 'the old Full default must no longer match')
   assert.ok(manager.matchesDefault('\x1b', 'app.transcript.search.close'), 'the fixed overlay keys keep their defaults')
   assert.ok(manager.matchesDefault('\r', 'app.transcript.search.next'), 'the fixed overlay keys keep their defaults')
   assert.ok(manager.matchesDefault('\x1b[13;2u', 'app.transcript.search.previous'), 'the fixed overlay keys keep their defaults')

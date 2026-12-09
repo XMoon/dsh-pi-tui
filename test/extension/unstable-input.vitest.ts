@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { UnstableInputRegistry } from '../../src/extension/internal/unstable-input.ts'
 import type { UnstableRawInputEvent, UnstableRawInputResult } from '../../src/extension/unstable-types.ts'
 
@@ -37,36 +37,21 @@ function capture(
 
 const event = (data: string): UnstableRawInputEvent => ({ data, surfaceId: 's1' })
 
-test('observe never consumes or rewrites; the chunk still reaches capture handlers', () => {
+test('observe cannot rewrite; a passing capture continues and a consuming capture stops the chain', () => {
   const registry = new UnstableInputRegistry()
-  const observer = capture('obs', 'observe')
-  const consumer = capture('cap', 'capture', { decide: { action: 'consume' } })
-  registry.register(observer.spec, 'owner')
-  registry.register(consumer.spec, 'owner')
-  assert.deepEqual(registry.route(event('a')), { action: 'consume' })
-  assert.equal(observer.events.length, 1, 'the observer saw the chunk')
-  assert.equal(consumer.events.length, 1, 'the capture saw the chunk')
-})
-
-test('a passing capture lets the chunk continue; a consuming one stops it', () => {
-  const registry = new UnstableInputRegistry()
-  const first = capture('first', 'capture')
-  const second = capture('second', 'capture', { decide: { action: 'consume' } })
-  registry.register(first.spec, 'owner')
+  const observer = capture('obs', 'observe', { decide: { action: 'rewrite', data: 'ignored' } })
+  const first = capture('a-pass', 'capture')
+  const second = capture('b-consume', 'capture', { decide: { action: 'consume' } })
+  const last = capture('c-unreached', 'capture')
+  registry.register(last.spec, 'owner')
   registry.register(second.spec, 'owner')
+  registry.register(first.spec, 'owner')
+  registry.register(observer.spec, 'owner')
   assert.deepEqual(registry.route(event('a')), { action: 'consume' })
-  assert.equal(first.events.length, 1, 'the first capture saw the chunk (it passed)')
-  assert.equal(second.events.length, 1, 'the second capture saw the chunk')
-})
-
-test('a rewrite replaces the chunk for the Host decoder (applied exactly once)', () => {
-  const registry = new UnstableInputRegistry()
-  const rewriter = capture('rewrite', 'capture', { decide: { action: 'rewrite', data: 'REPLACED' } })
-  registry.register(rewriter.spec, 'owner')
-  assert.deepEqual(registry.route(event('original')), { action: 'rewrite', data: 'REPLACED' })
-  // The rewritten data never re-enters the chain: a second route call is
-  // a NEW chunk (the Host applies the outcome once and continues).
-  assert.equal(rewriter.events.length, 1)
+  assert.deepEqual(observer.events, [event('a')])
+  assert.deepEqual(first.events, [event('a')])
+  assert.deepEqual(second.events, [event('a')])
+  assert.deepEqual(last.events, [])
 })
 
 test('priority ASC then id ASC is deterministic (load order never decides)', () => {
@@ -77,13 +62,19 @@ test('priority ASC then id ASC is deterministic (load order never decides)', () 
   const sameB = capture('b', 'capture', { priority: 5, decide: { action: 'consume' } })
   registry.register(sameB.spec, 'owner')
   registry.register(sameA.spec, 'owner')
-  registry.register(high.spec, 'owner')
+  const first = registry.register(high.spec, 'owner')
   registry.register(low.spec, 'owner')
   assert.deepEqual(registry.route(event('a')), { action: 'consume' })
   assert.equal(high.events.length, 1, 'priority 1 runs first')
   assert.equal(sameA.events.length, 0, 'the priority-5 id-ASC capture never ran (the winner decided)')
   assert.equal(sameB.events.length, 0)
   assert.equal(low.events.length, 0)
+  first.dispose()
+  assert.deepEqual(registry.route(event('b')), { action: 'consume' })
+  assert.deepEqual(sameA.events, [event('b')])
+  assert.deepEqual(sameB.events, [])
+  assert.deepEqual(low.events, [])
+
 })
 
 test('exclusive is the SOLE raw consumer; capture-mode captures are skipped', () => {
@@ -112,13 +103,14 @@ test('a second exclusive registration is an explicit error (never a load-order w
 
 test('a throwing handler is isolated and FAILS OPEN (the chunk passes through)', () => {
   const errors: string[] = []
+  const recovered: string[] = []
   const throwing = capture('a-thrower', 'capture', { decide: { action: 'consume' }, throwOn: 'x' })
   const fallback = capture('b-fallback', 'capture', { decide: { action: 'consume' } })
   const health = new UnstableInputRegistry(() => {}, {
     track: () => {},
     untrack: () => {},
     recordError: (id, _owner, message) => errors.push(`${id}:${message}`),
-    clearError: () => {},
+    clearError: id => recovered.push(id),
   })
   health.register(throwing.spec, 'owner')
   health.register(fallback.spec, 'owner')
@@ -129,7 +121,9 @@ test('a throwing handler is isolated and FAILS OPEN (the chunk passes through)',
   assert.equal(errors.length, 1)
   assert.ok(errors[0]!.includes('boom on x'))
   // A successful decision clears the failure.
-  health.route(event('y'))
+  recovered.length = 0
+  assert.deepEqual(health.route(event('y')), { action: 'consume' })
+  assert.deepEqual(recovered, ['a-thrower'])
   assert.equal(errors.length, 1, 'a successful decision clears the recorded error')
 })
 

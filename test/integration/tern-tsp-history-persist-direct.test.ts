@@ -23,7 +23,7 @@
  *   can witness the token. The same-mount settlement and token are pinned in
  *   `test/app/tern-tsp-live-mount.test.ts`, where the test owns the mount and can
  *   observe its display seam directly. PiTui's boot recall is a sibling lane's
- *   contract (`test/tui/input-experience.test.ts`, `test/client/tui-app.test.ts`),
+ *   contract (`test/tui/input-experience.vitest.ts`, `test/client/tui-app.test.ts`),
  *   not this official Direct TSP qualification.
  *
  * These lanes are the writer half and the occurrence half of ONE contract.

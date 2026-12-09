@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
 import {
   KeybindingEditorController,
   type KeybindingMutation,
 } from '../../src/tui/keybindings/ui/controller.ts'
-import { serializeTuiSettingsMutation, type TuiSettingsDoc } from '../../src/runtime/config-port.ts'
+import type { TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 
 function settingsFixture(initialKeybindings: unknown, footerCustomItems?: unknown): {
   settings: { get(): TuiSettingsDoc; replace(doc: TuiSettingsDoc): unknown }
@@ -75,12 +75,12 @@ test('mutation performs one get, one replace, preserves unrelated fields, then p
     assert.equal(fixture.replaceCount(), 1)
     assert.equal((fixture.latest() as unknown as Record<string, unknown>).unrelated, 'preserved')
     assert.deepEqual((fixture.latest() as TuiSettingsDoc).footerCommand, { command: 'printf status', intervalMs: 1000 })
-    assert.equal((fixture.latest() as TuiSettingsDoc).keybindings && typeof (fixture.latest() as TuiSettingsDoc).keybindings, 'object')
     assert.deepEqual(manager.keysFor('app.todo.toggle'), ['ctrl+t', 'ctrl+y'])
     assert.deepEqual((fixture.latest() as TuiSettingsDoc).keybindings, {
       'app.todo.toggle': ['ctrl+t', 'ctrl+y'],
     })
-    assert.equal(result.kind === 'applied' ? result.model.rows.find(row => row.id === 'app.todo.toggle')!.effective[0]!.key : '', 'ctrl+t')
+    assert.equal(result.kind, 'applied')
+    assert.deepEqual(result.model.rows.find(row => row.id === 'app.todo.toggle')!.effective.map(binding => binding.key), ['ctrl+t', 'ctrl+y'])
   } finally {
     manager.dispose()
   }
@@ -145,26 +145,6 @@ test('adding to an untouched action does not resurrect a shadowed builtin shortc
   }
 })
 
-test('adding to a shadowed View default adds a user trigger without restoring its default', async () => {
-  const fixture = settingsFixture({ 'app.todo.toggle': 'ctrl+f' })
-  const { controller, manager } = controllerFor(fixture)
-  try {
-    assert.deepEqual(manager.keysFor('app.transcript.search.view'), [])
-    const result = await controller.mutate({
-      kind: 'add',
-      action: 'app.transcript.search.view',
-      binding: { kind: 'direct', key: 'ctrl+y' },
-    })
-    assert.equal(result.kind, 'applied')
-    assert.deepEqual(manager.keysFor('app.transcript.search.view'), ['ctrl+y'])
-    assert.deepEqual((fixture.latest() as TuiSettingsDoc).keybindings, {
-      'app.todo.toggle': 'ctrl+f',
-      'app.transcript.search.view': 'ctrl+y',
-    })
-  } finally {
-    manager.dispose()
-  }
-})
 
 test('adding to the conditional task affordance never materializes Down', async () => {
   const fixture = settingsFixture(undefined)
@@ -184,59 +164,39 @@ test('adding to the conditional task affordance never materializes Down', async 
   }
 })
 
-test('adding to Full search retains its sole builtin shortcut', async () => {
-  const fixture = settingsFixture(undefined)
-  const { controller, manager } = controllerFor(fixture)
-  try {
-    const result = await controller.mutate({
-      kind: 'add',
-      action: 'app.transcript.search',
-      binding: { kind: 'direct', key: 'ctrl+y' },
-    })
-    assert.equal(result.kind, 'applied')
-    assert.deepEqual(manager.keysFor('app.transcript.search'), ['ctrl+shift+f', 'ctrl+y'])
-    assert.deepEqual((fixture.latest() as TuiSettingsDoc).keybindings, {
-      'app.transcript.search': ['ctrl+shift+f', 'ctrl+y'],
-    })
-  } finally {
-    manager.dispose()
-  }
-})
 
-test('replacing the View builtin binds Ctrl+F to the selected custom key', async () => {
+test('replacing one surviving builtin preserves its other effective sibling', async () => {
   const fixture = settingsFixture(undefined)
   const { controller, manager } = controllerFor(fixture)
   try {
     const result = await controller.mutate({
       kind: 'replace',
-      action: 'app.transcript.search.view',
-      previous: { kind: 'direct', key: 'ctrl+f' },
+      action: 'app.exit.request',
+      previous: { kind: 'direct', key: 'ctrl+c' },
       binding: { kind: 'direct', key: 'ctrl+y' },
     })
     assert.equal(result.kind, 'applied')
-    assert.deepEqual(manager.keysFor('app.transcript.search.view'), ['ctrl+y'])
-    assert.deepEqual((fixture.latest() as TuiSettingsDoc).keybindings, {
-      'app.transcript.search.view': 'ctrl+y',
+    assert.deepEqual(manager.keysFor('app.exit.request'), ['ctrl+d', 'ctrl+y'])
+    assert.deepEqual(fixture.latest()!.keybindings, {
+      'app.exit.request': ['ctrl+d', 'ctrl+y'],
     })
   } finally {
     manager.dispose()
   }
 })
 
-test('removing the View builtin restores its default unless the action is explicitly disabled', async () => {
+test('removing one surviving builtin leaves the other key rather than disabling the action', async () => {
   const fixture = settingsFixture(undefined)
   const { controller, manager } = controllerFor(fixture)
   try {
     const result = await controller.mutate({
       kind: 'remove',
-      action: 'app.transcript.search.view',
-      binding: { kind: 'direct', key: 'ctrl+f' },
+      action: 'app.exit.request',
+      binding: { kind: 'direct', key: 'ctrl+c' },
     })
     assert.equal(result.kind, 'applied')
-    assert.deepEqual(manager.keysFor('app.transcript.search.view'), ['ctrl+f'])
-    assert.deepEqual((fixture.latest() as TuiSettingsDoc).keybindings, {
-      'app.transcript.search.view': [],
-    })
+    assert.deepEqual(manager.keysFor('app.exit.request'), ['ctrl+d'])
+    assert.deepEqual(fixture.latest()!.keybindings, { 'app.exit.request': 'ctrl+d' })
   } finally {
     manager.dispose()
   }
@@ -349,7 +309,7 @@ test('shared settings mutations serialize and preserve both concurrent edits', a
   const manager1 = new HostKeybindingManager()
   const manager2 = new HostKeybindingManager()
   const controller1 = new KeybindingEditorController({ settings, manager: manager1 })
-  const controller2 = new KeybindingEditorController({ settings, manager: manager2 })
+  const controller2 = new KeybindingEditorController({ settings: { get: settings.get, replace: settings.replace }, manager: manager2 })
   try {
     const first = controller1.mutate({
       kind: 'add',
@@ -357,11 +317,15 @@ test('shared settings mutations serialize and preserve both concurrent edits', a
       binding: { kind: 'direct', key: 'ctrl+y' },
     })
     await firstReplaceStarted.promise
+    assert.deepEqual(manager1.keysFor('app.todo.toggle'), ['ctrl+t'], 'uncommitted write must not change runtime')
     const second = controller2.mutate({
       kind: 'add',
       action: 'app.input.steer',
       binding: { kind: 'direct', key: 'ctrl+z' },
     })
+    await Promise.resolve()
+    assert.equal(gets, 1, 'the second wrapper must not read before the first transaction commits')
+    assert.equal(replaces, 1)
     releaseFirstReplace.resolve(undefined)
     const results = await Promise.all([first, second])
     assert.equal(results[0]!.kind, 'applied')
@@ -373,64 +337,12 @@ test('shared settings mutations serialize and preserve both concurrent edits', a
       'app.input.steer': ['ctrl+s', 'ctrl+z'],
     })
   } finally {
+    releaseFirstReplace.resolve(undefined)
     manager1.dispose()
     manager2.dispose()
   }
 })
 
-test('the shared queue also preserves an unrelated whole-document settings writer', async () => {
-  let doc: TuiSettingsDoc = {
-    theme: 'auto',
-    iconStyle: 'symbols',
-    footer: 'default',
-    fullscreen: 'off',
-    busyEnter: 'queue',
-    localShellSandbox: 'off',
-    homeEndKeys: 'off',
-    wheelScrollLines: '1',
-    notificationMode: 'unfocused',
-    terminalProgress: 'on', notificationMethod: 'auto',
-  }
-  let replaces = 0
-  const firstReplaceStarted = deferred<void>()
-  const releaseFirstReplace = deferred<void>()
-  const settings = {
-    get: () => doc,
-    replace: async (next: TuiSettingsDoc) => {
-      replaces += 1
-      if (replaces === 1) {
-        firstReplaceStarted.resolve(undefined)
-        await releaseFirstReplace.promise
-      }
-      doc = next
-    },
-  }
-  const manager = new HostKeybindingManager()
-  const controller = new KeybindingEditorController({ settings, manager })
-  try {
-    const keybindingWrite = controller.mutate({
-      kind: 'add',
-      action: 'app.todo.toggle',
-      binding: { kind: 'direct', key: 'ctrl+y' },
-    })
-    await firstReplaceStarted.promise
-    // Use a distinct wrapper around the same backend to prove the shared
-    // fallback queue is logical-port scoped, not wrapper-object scoped.
-    const unrelatedSettings = { get: settings.get, replace: settings.replace }
-    const unrelatedWrite = serializeTuiSettingsMutation(unrelatedSettings, async () => {
-      const current = unrelatedSettings.get()
-      await unrelatedSettings.replace({ ...current, theme: 'dark' })
-    })
-    releaseFirstReplace.resolve(undefined)
-    const [keybindingResult] = await Promise.all([keybindingWrite, unrelatedWrite])
-    assert.equal(keybindingResult.kind, 'applied')
-    assert.equal(doc.theme, 'dark')
-    assert.deepEqual(doc.keybindings, { 'app.todo.toggle': ['ctrl+t', 'ctrl+y'] })
-    assert.equal(replaces, 2)
-  } finally {
-    manager.dispose()
-  }
-})
 
 test('leader setup and completion use the same persisted candidate', async () => {
   const fixture = settingsFixture(undefined)

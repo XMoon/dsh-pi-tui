@@ -6,25 +6,31 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, onTestFinished } from 'vitest'
 import { deriveKeybindingContext } from '../../src/tui/keybindings/context.ts'
-import { EffectiveKeymap } from '../../src/tui/keybindings/effective-keymap.ts'
-import { APP_KEYBINDINGS } from '../../src/tui/keybindings/definitions.ts'
+import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
+import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
+import type { PluginKeybindingRule } from '../../src/tui/keybindings/effective-keymap.ts'
+import { scopesOverlap } from '../../src/tui/keybindings/conflicts.ts'
 import type { KeybindingContext } from '../../src/tui/keybindings/types.ts'
 
-function keymap(options: Omit<ConstructorParameters<typeof EffectiveKeymap>[0], 'definitions'> = {}): EffectiveKeymap {
-  return new EffectiveKeymap({
-    definitions: APP_KEYBINDINGS,
-    // The HOST keymap resolves the non-capturing scopes only (the manager
-    // wires this); the focused-component actions never resolve here.
-    includeScopes: new Set(['global', 'editor', 'agent-running']),
-    // The empty-editor ↓ affordance (the manager's composition rule).
-    compositionRules: [{
-      action: 'app.tasks.open',
-      key: 'down',
-      predicate: (context) => context.focusedSeat === 'editor' && context.editorEmpty && context.tasksActive,
-    }],
-    ...options,
+function keymap(options: {
+  userBindings?: Record<string, unknown>
+  pluginRules?: readonly PluginKeybindingRule[]
+  safeMode?: boolean
+} = {}): HostKeybindingManager {
+  const manager = new HostKeybindingManager()
+  onTestFinished(() => manager.dispose())
+  manager.setUserConfiguration(parseUserKeybindings(options.userBindings ?? {}))
+  if (options.pluginRules) manager.setPluginRules(options.pluginRules)
+  if (options.safeMode) manager.setSafeMode(true)
+  return manager
+}
+
+function taskContext(overrides: Partial<Parameters<typeof deriveKeybindingContext>[0]> = {}) {
+  return deriveKeybindingContext({
+    focusedSeat: 'editor', editorEmpty: false, quickDownEligible: true,
+    tasksActive: true, ...overrides,
   })
 }
 
@@ -86,44 +92,46 @@ test('user override with multiple keys', () => {
 })
 
 test('false disables the action entirely', () => {
-  const km = keymap({ userBindings: { 'app.transcript.toggleThinking': false } })
-  assert.equal(km.resolve('\x1b[1;3t', editorContext), undefined) // alt+t
+  const km = keymap()
+  const raw = '\x1bt'
+  assert.equal(km.resolve(raw, editorContext)?.action, 'app.transcript.toggleThinking')
+  km.setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleThinking': false }))
+  assert.equal(km.resolve(raw, editorContext), undefined) // alt+t
   assert.deepEqual(km.keysFor('app.transcript.toggleThinking'), [])
 })
 
-test('user override beats builtin (source priority)', () => {
-  const km = keymap({ userBindings: { 'app.todo.toggle': 'ctrl+shift+t' } })
-  const resolution = km.resolve('\x1b[116;6u', editorContext) // ctrl+shift+t
-  assert.ok(resolution !== undefined)
-  assert.equal(resolution.action, 'app.todo.toggle')
-  assert.equal(resolution.source, 'user')
+test('user override beats builtin on the same physical key', () => {
+  const km = keymap({ userBindings: { 'app.todo.toggle': 'ctrl+s' } })
+  const resolution = km.resolve('\x13', editorContext)
+  assert.equal(resolution?.action, 'app.todo.toggle')
+  assert.equal(resolution?.source, 'user')
+  assert.deepEqual(km.keysFor('app.input.steer'), [])
 })
 
-test('plugin rules resolve last and never beat a host rule', () => {
-  const km = keymap({
-    pluginRules: [{ id: 'plugin-1', action: 'submit-draft', key: 'ctrl+alt+x' }],
-  })
-  // A plugin-only key resolves to the plugin action.
-  assert.equal(km.resolve('\x1b[120;7u', editorContext)?.action, 'submit-draft')
-  // A host key stays host-owned even when a plugin claims it.
-  const km2 = keymap({ pluginRules: [{ id: 'plugin-2', action: 'submit-draft', key: 'ctrl+s' }] })
-  assert.equal(km2.resolve('\x13', editorContext)?.action, 'app.input.steer')
+test('a Host remap wins over a plugin chord, which is otherwise available', () => {
+  const pluginRules = [{ id: 'plugin-1', action: 'submit-draft', key: 'ctrl+alt+x' }] as const
+  const raw = '\x1b[120;7u'
+  const km = keymap({ pluginRules })
+  assert.equal(km.resolve(raw, editorContext)?.action, 'submit-draft')
+  km.setUserConfiguration(parseUserKeybindings({ 'app.input.steer': 'ctrl+alt+x' }))
+  assert.equal(km.resolve(raw, editorContext)?.action, 'app.input.steer')
 })
 
-test('context predicate: the empty-editor ↓ affordance', () => {
+test('Down follows the actual Task Quick admission, including a nonempty final visual line', () => {
   const km = keymap()
-  const idle = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: true })
-  const busy = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: false, tasksActive: true })
-  const noTasks = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: false })
-  assert.equal(km.resolve('\x1b[B', idle)?.action, 'app.tasks.open') // down
-  assert.equal(km.resolve('\x1b[B', busy), undefined)
-  assert.equal(km.resolve('\x1b[B', noTasks), undefined)
+  assert.equal(km.resolve('\x1b[B', taskContext())?.action, 'app.tasks.open')
+  for (const overrides of [
+    { quickDownEligible: false }, { tasksActive: false },
+    { editorPromptMode: false }, { focusedSeat: 'overlay' as const },
+  ]) {
+    assert.equal(km.resolve('\x1b[B', taskContext(overrides)), undefined)
+  }
 })
 
 test('focused-component actions never resolve in the host keymap', () => {
   const km = keymap()
   // 'down' must resolve to the host affordance, never question.cursorDown.
-  const context = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: true })
+  const context = taskContext()
   assert.equal(km.resolve('\x1b[B', context)?.action, 'app.tasks.open')
   // 'e' (question.toggleExpand) and 'i' (tasks.interrupt) stay unbound.
   assert.equal(km.resolve('e', context), undefined)
@@ -144,28 +152,24 @@ test('keysFor / primaryKeyFor / keyHint reflect the effective map', () => {
   assert.equal(km.keyHint('app.transcript.toggleFullscreen'), '')
 })
 
-test('a user remap of a conditional action keeps its predicate', () => {
-  // Review round 1: a remap of app.tasks.open must NOT open the task
-  // browser with a non-empty editor or no active tasks — the user rule
-  // inherits the conditional predicate (the ↓ affordance stays too: it is
-  // a builtin conditional binding, and only `false` disables it).
+test('a Task Quick remap and Down share the actual admission predicate', () => {
   const km = keymap({ userBindings: { 'app.tasks.open': 'ctrl+x' } })
-  const idle = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: true })
-  const busy = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: false, tasksActive: true })
-  const noTasks = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: false })
-  assert.equal(km.resolve('\x18', idle)?.action, 'app.tasks.open') // ctrl+x
-  assert.equal(km.resolve('\x18', busy), undefined, 'a non-empty editor must not open the browser')
-  assert.equal(km.resolve('\x18', noTasks), undefined, 'no active tasks must not open the browser')
-  // The ↓ affordance remains conditional.
-  assert.equal(km.resolve('\x1b[B', idle)?.action, 'app.tasks.open')
-  assert.equal(km.resolve('\x1b[B', busy), undefined)
+  for (const raw of ['\x18', '\x1b[B']) {
+    assert.equal(km.resolve(raw, taskContext())?.action, 'app.tasks.open')
+    for (const overrides of [
+      { quickDownEligible: false }, { tasksActive: false },
+      { editorPromptMode: false }, { focusedSeat: 'overlay' as const },
+    ]) {
+      assert.equal(km.resolve(raw, taskContext(overrides)), undefined)
+    }
+  }
 })
 
 test('false disables the conditional composition rule too', () => {
   // Review round 1: `false` disables every source of the action's keys —
-  // including the empty-editor ↓ affordance.
+  // including the conditional Down affordance.
   const km = keymap({ userBindings: { 'app.tasks.open': false } })
-  const idle = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: true })
+  const idle = taskContext()
   assert.equal(km.resolve('\x1b[B', idle), undefined, 'the ↓ affordance must be disabled too')
   assert.deepEqual(km.keysFor('app.tasks.open'), [])
 })
@@ -188,7 +192,44 @@ test('question.toggleSelection (space) never resolves as a host action', () => {
   // anything else); the QuestionFlow's ownsFixedKey/component-keymap own
   // it while the flow holds the seat.
   const km = keymap()
-  const context = deriveKeybindingContext({ focusedSeat: 'editor', editorEmpty: true, tasksActive: true })
+  const context = taskContext()
   assert.equal(km.resolve(' ', context), undefined)
   assert.equal(km.resolve('\x1b[32;1u', context), undefined) // Kitty CSI-u space
+})
+
+test('a conflict deactivates only the shared key, reports both actions and preserves unrelated routes', () => {
+  const km = keymap({ userBindings: {
+    'app.history.search': ['ctrl+r', 'ctrl+shift+r'],
+    'app.todo.toggle': 'ctrl+r',
+    'app.input.steer': 'ctrl+x',
+  } })
+  assert.equal(km.resolve('\x12', editorContext), undefined)
+  assert.equal(km.resolve('\x1b[114;6u', editorContext)?.action, 'app.history.search')
+  assert.equal(km.resolve('\x18', editorContext)?.action, 'app.input.steer')
+  assert.equal(km.resolve('\x13', editorContext), undefined)
+  assert.equal(km.resolve('\x14', editorContext), undefined, 'no fabricated Todo fallback')
+  assert.deepEqual(km.keysFor('app.history.search'), ['ctrl+shift+r'])
+  assert.deepEqual(km.keysFor('app.todo.toggle'), [])
+  const conflicts = km.snapshot().conflicts
+  assert.equal(conflicts.length, 1)
+  assert.equal(conflicts[0]!.key, 'ctrl+r')
+  assert.deepEqual(new Set(conflicts[0]!.actions.map(action => action.action)),
+    new Set(['app.history.search', 'app.todo.toggle']))
+  assert.ok(km.diagnosticsList().some(message => message.includes('conflict')))
+})
+
+test('capturing scopes do not overlap other seats; host scopes can conflict', () => {
+  assert.ok(scopesOverlap('editor', 'agent-running'))
+  assert.ok(scopesOverlap('global', 'editor'))
+  assert.ok(scopesOverlap('question', 'question'))
+  assert.ok(!scopesOverlap('question', 'tasks'))
+  assert.ok(!scopesOverlap('search', 'viewer'))
+  assert.ok(!scopesOverlap('editor', 'question'))
+  assert.ok(!scopesOverlap('agent-running', 'search'))
+})
+
+test('a user chord on a fixed overlay key is legal outside the overlay', () => {
+  const km = keymap({ userBindings: { 'app.todo.toggle': 'shift+enter' } })
+  assert.equal(km.snapshot().conflicts.length, 0)
+  assert.equal(km.resolve('\x1b[13;2u', editorContext)?.action, 'app.todo.toggle')
 })

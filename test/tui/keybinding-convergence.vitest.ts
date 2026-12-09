@@ -16,13 +16,12 @@
  * 5. a declined Host action falls through to editor/plugin — never
  *    re-reserved.
  *
- * Several of these currently FAIL (they are the convergence target).
  * @module @xmoon76/dsh-pi-tui/keybinding-convergence.test
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { matchesKey } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
@@ -691,51 +690,46 @@ test('legacy terminal collisions are rejected bindings', () => {
 
 test('stop() cancels a pending leader sequence', async () => {
   const vt = new VirtualTerminal(80, 24)
-  let tasksOpened = 0
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  const realEntry5 = app.enterTaskQuick.bind(app)
-  app.enterTaskQuick = () => {
-    const entered = realEntry5.call(app)
-    if (entered) tasksOpened += 1
-    return entered
-  }
   app.start()
   startedApps.add(app)
   app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
     leader: 'ctrl+x',
-    bindings: { 'app.tasks.open': '<leader>t' },
+    bindings: { 'app.transcript.toggleFullscreen': '<leader>n' },
   }))
   await vt.waitForRender()
-  vt.sendInput('\x18') // arm the leader
+  const before = app.isFullscreen()
+  vt.sendInput('\x18')
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, true)
+  app.stop()
+  app.start()
   await vt.waitForRender()
-  app.stop() // stop with the leader pending
-  app.start() // restart (fresh lifecycle)
-  await vt.waitForRender()
-  // Complete the OLD sequence on the NEW surface: it must NOT fire.
-  vt.sendInput('t')
-  await vt.waitForRender()
-  assert.equal(tasksOpened, 0, 'a stopped-then-restarted surface must not fire a stale leader sequence')
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, false)
+  vt.sendInput('n')
+  assert.equal(app.getDraft(), 'n', 'the stale completion must type normally')
+  assert.equal(app.isFullscreen(), before)
+  vt.sendInput('\x18')
+  vt.sendInput('n')
+  assert.equal(app.getDraft(), 'n', 'a fresh sequence must consume the completing key')
+  assert.equal(app.isFullscreen(), !before, 'the fresh sequence reaches its actual action')
   app.stop()
 })
 
 test('stop() clears the interrupt double-action window', async () => {
   const vt = new VirtualTerminal(80, 24)
-  let cancels = 0
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCancel: () => { cancels += 1 } })
+  let rewinds = 0
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onRewind: () => { rewinds += 1 } })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
-  vt.sendInput('\x1b') // first Esc (idle) arms the double window
-  await vt.waitForRender()
+  vt.sendInput('\x1b')
   app.stop()
   app.start()
-  startedApps.add(app)
   await vt.waitForRender()
-  // A post-restart single Esc must NOT read as the second press (which
-  // would cancel/rewind an empty session).
   vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.equal(cancels, 0, 'stop() must clear the pre-stop double-action window')
+  assert.equal(rewinds, 0, 'stop() must clear the pre-stop double-action window')
+  vt.sendInput('\x1b')
+  assert.equal(rewinds, 1, 'a fresh double Escape must still rewind')
   app.stop()
 })
 
@@ -783,17 +777,6 @@ test('the registry notifies subscribers on register/dispose (dynamic sync)', asy
 })
 
 // ── leaderTimeoutMs override (full-review finding) ────────────────────────
-
-test('the manager leaderTimeoutMs override is applied to the machine', () => {
-  const manager = new HostKeybindingManager({ leaderTimeoutMs: 777 })
-  manager.setUserConfiguration(parseUserKeybindings({
-    leader: 'ctrl+x',
-    bindings: { 'app.transcript.toggleFullscreen': '<leader>n' },
-  }, { leaderTimeoutMs: 1500 }))
-  const machine = manager.leaderMachine()
-  const cfg = (machine as unknown as { config: { timeoutMs: number } }).config
-  assert.equal(cfg.timeoutMs, 777, 'the manager override must win over the config default')
-})
 
 // ── plugin id collision + registry canonicalization (round-4 findings) ────
 

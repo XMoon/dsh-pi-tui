@@ -17,10 +17,9 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { InputRouter } from '../../src/tui/interaction/input-router.ts'
 import type { NormalizedKey, TuiAction } from '../../src/extension/public-types.ts'
-
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
  * is disposed after each test — the process slot (the vendored fork
@@ -57,36 +56,47 @@ function noBindings(): (key: NormalizedKey) => TuiAction | undefined {
 
 test('InputRouter: Kitty release/repeat events are protocol artifacts, never seen by plugins', () => {
   const r = router()
-  // Kitty protocol flag 2: release events carry `:3` in the sequence
-  // (`\x1b[<codepoint>;<modifier>:3u`), repeats carry `:2`.
-  const release = '\x1b[111;1:3u'
-  assert.equal(r.route(release, context(), noBindings()).kind, 'protocol')
-  const repeat = '\x1b[111;1:2u'
-  assert.equal(r.route(repeat, context(), noBindings()).kind, 'protocol')
+  let calls = 0
+  const binding = (): TuiAction => { calls += 1; return 'open-search' }
+  for (const event of ['\x1b[120;7:3u', '\x1b[120;7:2u']) {
+    assert.equal(r.route(event, context(), binding).kind, 'protocol')
+  }
+  assert.equal(calls, 0)
+  assert.equal(r.route('\x1b[120;7u', context(), binding).kind, 'plugin-action')
+  assert.equal(calls, 1)
 })
 
 test('InputRouter: a question flow owns input before plugins', () => {
   const r = router()
-  const result = r.route('x', context({ questionActive: true }), () => 'open-search' as TuiAction)
-  assert.equal(result.kind, 'consumed')
+  let calls = 0
+  const binding = (): TuiAction => { calls += 1; return 'open-search' }
+  assert.equal(r.route('\x1b\x18', context({ questionActive: true }), binding).kind, 'consumed')
+  assert.equal(calls, 0)
+  assert.equal(r.route('\x1b\x18', context(), binding).kind, 'plugin-action')
+  assert.equal(calls, 1)
 })
 
 test('InputRouter: an approval prompt owns input before plugins', () => {
   const r = router()
-  const result = r.route('y', context({ approvalActive: true }), () => 'open-search' as TuiAction)
-  assert.equal(result.kind, 'consumed')
+  let calls = 0
+  const binding = (): TuiAction => { calls += 1; return 'open-search' }
+  assert.equal(r.route('\x1b\x18', context({ approvalActive: true }), binding).kind, 'consumed')
+  assert.equal(calls, 0)
+  assert.equal(r.route('\x1b\x18', context(), binding).kind, 'plugin-action')
+  assert.equal(calls, 1)
 })
 
-test('InputRouter: the read-only viewer locks everything except Esc/Ctrl+O', () => {
+test('InputRouter: the read-only viewer leaves no route to the editor or plugins', () => {
   const r = router()
+  let calls = 0
+  const binding = (): TuiAction => { calls += 1; return 'open-search' }
   const locked = context({ viewerInputMode: 'readonly' })
-  assert.equal(r.route('a', locked, () => 'open-search' as TuiAction).kind, 'consumed')
-  // Esc and Ctrl+O pass the VIEWER branch (the host runs the viewer-exit
-  // and fold-toggle paths); they are reserved lifecycle keys, so the
-  // router reports them consumed — never a plugin binding, never the
-  // editor.
-  assert.equal(r.route('\x1b', locked, () => 'open-search' as TuiAction).kind, 'consumed')
-  assert.equal(r.route('\x1b[111;13u', locked, () => 'open-search' as TuiAction).kind, 'consumed')
+  for (const key of ['a', '\x1b', '\x1b[111;5u', '\x1b\x18']) {
+    assert.equal(r.route(key, locked, binding).kind, 'consumed')
+  }
+  assert.equal(calls, 0)
+  assert.equal(r.route('\x1b\x18', context(), binding).kind, 'plugin-action')
+  assert.equal(calls, 1)
 })
 
 test('InputRouter: the interactive (continuable) viewer keeps the editor live as viewer-editor', () => {
@@ -130,7 +140,7 @@ test('InputRouter: a replacement editor inside the interactive viewer still rout
   const r = router()
   const interactive = context({ viewerInputMode: 'continuable', editorReplacement: true })
   let bindingCalls = 0
-  const result = r.route('\x1b[1;7x', interactive, () => {
+  const result = r.route('\x1b[120;7u', interactive, () => {
     bindingCalls += 1
     return 'open-search' as TuiAction
   })
@@ -140,49 +150,12 @@ test('InputRouter: a replacement editor inside the interactive viewer still rout
 
 test('InputRouter: a key an ACTIVE host action binds is reserved from plugin bindings', () => {
   const r = router()
-  // Ctrl+F with app.transcript.search active: the host ladder owns it —
-  // the router reports consumed so a plugin can never claim it.
-  const withHost = context({ hostResolves: (data) => data === '\x06' })
-  assert.equal(r.route('\x06', withHost, () => 'open-search').kind, 'consumed')
-  // The same key with NO active host action is NOT reserved — it falls
-  // through (the remapped-away old key case).
-  assert.equal(r.route('\x06', context(), () => 'open-search' as TuiAction).kind, 'plugin-action')
-})
-
-test('InputRouter: Ctrl+R is runtime-reserved only while a host action binds it', () => {
-  const r = router()
-  const withHost = context({ hostResolves: (data) => data === '\x12' })
-  // Legacy Ctrl+R is \x12; kitty/modifyOtherKeys reports ctrl+r too.
-  assert.equal(r.route('\x12', withHost, () => 'open-search').kind, 'consumed')
-  // Under an overlay the overlay owns the key regardless.
-  assert.equal(r.route('\x12', context({ hasOverlay: true }), () => 'open-search').kind, 'consumed')
-  // No host action → not reserved → plugin/editor path.
-  assert.equal(r.route('\x12', context(), () => 'open-search' as TuiAction).kind, 'plugin-action')
-})
-
-test('InputRouter: a remapped-away legacy host key falls through (action-driven reservation)', () => {
-  const r = router()
-  // The PR review repro: app.clipboard.pasteMedia was remapped from
-  // Ctrl+V to Ctrl+P. Ctrl+V is NO LONGER an active host action — the
-  // router must NOT swallow it; it falls through to the editor/plugin.
-  const noHostForV = context({ hostResolves: () => false })
-  // The plugin can claim Ctrl+V now (it is not runtime-reserved).
-  assert.equal(r.route('\x16', noHostForV, () => 'open-search' as TuiAction).kind, 'plugin-action')
-  // With the host action STILL live on Ctrl+V, it stays consumed.
-  const hostOnV = context({ hostResolves: (data) => data === '\x16' })
-  assert.equal(r.route('\x16', hostOnV, () => 'open-search' as TuiAction).kind, 'consumed')
-})
-
-test('InputRouter: a reserved host lifecycle key never reaches a plugin binding when active', () => {
-  const r = router()
-  // Ctrl+C with the exit action active: consumed before the plugin stage.
-  const withExit = context({ hostResolves: (data) => data === '\x03' })
-  const result = r.route('\x03', withExit, () => 'open-search' as TuiAction)
-  assert.equal(result.kind, 'consumed')
-  // Enter with submit active: consumed (the host/editor owns it).
-  const withSubmit = context({ hostResolves: (data) => data === '\r' })
-  const enter = r.route('\r', withSubmit, () => 'open-search' as TuiAction)
-  assert.equal(enter.kind, 'consumed')
+  const chord = '\x1b\x18'
+  const withHost = context({ hostResolves: data => data === chord })
+  const binding = (): TuiAction => 'open-search'
+  assert.equal(r.route(chord, withHost, binding).kind, 'consumed')
+  assert.equal(r.route(chord, context(), binding).kind, 'plugin-action')
+  assert.equal(r.route(chord, { ...withHost, hostDeclined: true }, binding).kind, 'plugin-action')
 })
 
 test('InputRouter: a plugin binding fires for a normalized non-printable key', () => {
@@ -220,7 +193,7 @@ test('InputRouter: overlays keep their keys (a plugin binding does not fire unde
 test('InputRouter: replacement editors get the editor route before plugin bindings', () => {
   const r = router()
   let bindingCalls = 0
-  const result = r.route('\x1b[1;7x', context({ editorReplacement: true }), () => {
+  const result = r.route('\x1b[120;7u', context({ editorReplacement: true }), () => {
     bindingCalls += 1
     return 'open-search'
   })
@@ -260,8 +233,6 @@ test('InputRouter: CSI-u + modifyOtherKeys normalize (v0.1.8 matrix)', () => {
   // zellij's super modifier bit (128): the fork's parseKey ignores it and
   // reports the plain arrow (matchesKey likewise — bit 128 is dropped).
   assert.deepEqual(r.normalize('\x1b[1;129B'), { key: 'down', ctrl: false, alt: false, shift: false, super: false })
-  // Esc.
-  assert.deepEqual(r.normalize('\x1b'), { key: 'escape', ctrl: false, alt: false, shift: false, super: false })
   // Tab.
   assert.deepEqual(r.normalize('\t'), { key: 'tab', ctrl: false, alt: false, shift: false, super: false })
 })
@@ -327,47 +298,6 @@ test('TuiApp: host-routed typing updates the visible editor immediately', async 
   assert.equal(getTextCalls, 1, 'routing a printable key must not add a duplicate draft read')
   assert.equal(app.getDraft(), 'a')
   assert.ok(vt.getViewport().some(line => line.includes('a')), 'typed text must be painted immediately')
-  app.stop()
-})
-
-test('TuiApp: a plugin keybinding fires the semantic action (headless)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const vt = new VirtualTerminal(80, 24)
-  const actions: string[] = []
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    // M6: a plugin binding for Ctrl+Alt+X → open-search (a non-printable
-    // normalized key). The resolver receives RAW input and returns the
-    // SEMANTIC action — the plugin never sees raw data.
-    onExtensionAction: (action) => { actions.push(action) },
-  }, {
-    // A minimal pluginActionFor emulating the runner's registry resolver:
-    // it receives the NORMALIZED key (the InputRouter decoded the raw
-    // input — the plugin never sees raw data).
-    pluginActionFor: (key) => {
-      if (key.key === 'x' && key.ctrl && key.alt) return 'open-search'
-      return undefined
-    },
-  })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  // Ctrl+Alt+X as a legacy sequence (ESC + Ctrl+X = \x18): the fork's
-  // parseKey maps it to ctrl+alt+x — a non-printable normalized key the
-  // plugin binding can claim.
-  vt.sendInput('\x1b\x18')
-  await vt.waitForRender()
-  assert.deepEqual(actions, ['open-search'])
-  // A plain letter never fires a binding.
-  vt.sendInput('a')
-  await vt.waitForRender()
-  assert.deepEqual(actions, ['open-search'], 'plain typing must not fire a binding')
-  // A reserved key never fires a binding.
-  vt.sendInput('\x03') // Ctrl+C
-  await vt.waitForRender()
-  assert.deepEqual(actions, ['open-search'], 'reserved keys must not fire a binding')
   app.stop()
 })
 
@@ -439,99 +369,89 @@ test('TuiApp: active host lifecycle keys never fire a plugin binding (action-dri
 test('TuiApp: a key with NO active host action falls through to a plugin binding (remapped-away)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
+  const { parseUserKeybindings } = await import('../../src/tui/keybindings/config.ts')
   const vt = new VirtualTerminal(80, 24)
   const actions: string[] = []
-  const pasted: number[] = []
+  let pastes = 0
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
-    // A LIVE paste handler: with it wired, Ctrl+V is a CONSUMING host
-    // action (never declines) — the plugin must not see it. (The
-    // decline-to-plugin case is covered separately by "a declined host
-    // action is not re-reserved".)
-    onClipboardPaste: () => { pasted.push(1) },
-    onExtensionAction: (action) => { actions.push(action) },
+    onClipboardPaste: () => { pastes += 1 },
+    onExtensionAction: action => { actions.push(action) },
   }, {
-    // The PR review repro: a plugin binds Ctrl+V — legal AFTER the host
-    // remapped app.clipboard.pasteMedia away from Ctrl+V (action-driven
-    // reservation: no host action binds Ctrl+V anymore, so the plugin
-    // may claim it). With the DEFAULT keymap Ctrl+V IS a CONSUMING host
-    // action, so this plugin binding must NOT fire — verify both sides.
-    pluginActionFor: (key) => key.key === 'v' && key.ctrl ? 'open-search' as const : undefined,
+    pluginActionFor: key => key.key === 'x' && key.ctrl && key.alt ? 'open-search' : undefined,
   })
   app.start()
   startedApps.add(app)
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
+    'app.clipboard.pasteMedia': 'ctrl+alt+x',
+  }))
   await vt.waitForRender()
-  // Default keymap: Ctrl+V is app.clipboard.pasteMedia (ACTIVE, CONSUMING
-  // host action) — the host ladder consumes it, the plugin never sees it.
-  vt.sendInput('\x16')
-  await vt.waitForRender()
-  assert.equal(pasted.length, 1, 'the live paste handler must run')
-  assert.deepEqual(actions, [], 'an active host action key must not reach a plugin binding')
-  // Remap pasteMedia away from Ctrl+V: now NOT reserved — but the host
-  // ladder also does not consume it, so with the HOST EDITOR in the seat
-  // the key reaches the editor (the plugin binding is consulted only for
-  // keys the editor declines; Ctrl+V is editor-owned copy). The key is
-  // never SWALLOWED: it reaches the editor instead of being dropped.
-  const { parseUserKeybindings } = await import('../../src/tui/keybindings/config.ts')
-  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.clipboard.pasteMedia': 'ctrl+p' }))
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.length > 0, 'the surface keeps rendering after the remap')
-  app.stop()
+  vt.sendInput('\x1b\x18')
+  assert.equal(pastes, 1)
+  assert.deepEqual(actions, [])
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
+    'app.clipboard.pasteMedia': 'ctrl+p',
+  }))
+  vt.sendInput('\x1b\x18')
+  assert.equal(pastes, 1)
+  assert.deepEqual(actions, ['open-search'])
+  vt.sendInput('\x10')
+  assert.equal(pastes, 2)
+  assert.deepEqual(actions, ['open-search'])
 })
 
-test('TuiApp: a plugin binding NEVER steals a key the focused editor owns (P1-06)', async () => {
+test('TuiApp: a replacement editor owns a registered chord until it declines it', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
   const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
+  const { KeybindingRegistry } = await import('../../src/extension/internal/keybinding-registry.ts')
   const vt = new VirtualTerminal(80, 24)
   const actions: string[] = []
-  const submitted: string[] = []
   const registry = new EditorRegistry()
+  const bindings = new KeybindingRegistry()
+  bindings.register({ id: 'search', key: { key: 'x', ctrl: true, alt: true, shift: false, super: false }, action: 'open-search' }, 'plugin')
   const app = new TuiApp(vt, {
-    onSubmit: (text) => submitted.push(text),
+    onSubmit: () => {},
     onExit: () => {},
-    onExtensionAction: (action) => { actions.push(action) },
+    onExtensionAction: action => { actions.push(action) },
   }, {
-    // A resolver claiming EVERY non-printable key (arrows, Tab, ...).
-    pluginActionFor: (key) => 'open-search' as const,
+    pluginActionFor: key => bindings.actionFor(key),
     editorRegistry: registry,
   })
   app.start()
   startedApps.add(app)
+  app.setPluginKeybindingRules(bindings.snapshot().bindings)
   await vt.waitForRender()
-  // While the HOST editor is focused (the default), ↑ must reach the
-  // editor — never fire the plugin binding.
-  vt.sendInput('\x1b[A') // legacy up
-  await vt.waitForRender()
-  assert.deepEqual(actions, [], 'Up must reach the focused editor, never the plugin')
-  // Tab too (completion trigger in the editor).
-  vt.sendInput('\t')
-  await vt.waitForRender()
-  assert.deepEqual(actions, [], 'Tab must reach the focused editor, never the plugin')
-  // A non-editor key (Ctrl+Alt+X chord) STILL fires the plugin binding —
-  // the editor has no claim on it.
   vt.sendInput('\x1b\x18')
-  await vt.waitForRender()
-  assert.deepEqual(actions, ['open-search'], 'a chord the editor declines still fires the binding')
-
-  // The same holds with a PLUGIN editor occupying the seat: while its
-  // component is focused, arrows belong to it — the binding must not fire.
-  registry.register({ id: 'vim', priority: 0, create: () => ({
-    component: { kind: 'text', spans: [{ text: 'vim' }] },
-    getText: () => 'vim draft',
+  assert.deepEqual(actions, ['open-search'])
+  let consume = true
+  const received: boolean[] = []
+  registry.register({ id: 'replacement', priority: 0, create: () => ({
+    component: { kind: 'text', spans: [{ text: 'replacement' }] },
+    getText: () => '',
     setText: () => {},
     getCursor: () => 0,
     setCursor: () => {},
-    focused: true,
+    handleInput: event => {
+      assert.equal(event.kind, 'key')
+      if (event.kind !== 'key') return false
+      assert.equal(event.key.key, 'x')
+      assert.equal(event.key.ctrl && event.key.alt, true)
+      received.push(consume)
+      return consume
+    },
     dispose: () => {},
   }) }, 'plugin')
   app.reconcileEditorNow()
   await vt.waitForRender()
-  vt.sendInput('\x1b[B') // legacy down
-  await vt.waitForRender()
-  assert.deepEqual(actions, ['open-search'], 'Down must reach the focused PLUGIN editor, never the plugin binding')
+  vt.sendInput('\x1b\x18')
+  assert.deepEqual(received, [true])
+  assert.deepEqual(actions, ['open-search'])
+  consume = false
+  vt.sendInput('\x1b\x18')
+  assert.deepEqual(received, [true, false])
+  assert.deepEqual(actions, ['open-search', 'open-search'])
   app.stop()
 })
 

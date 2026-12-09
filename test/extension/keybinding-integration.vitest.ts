@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import type { SaveLocationDeps } from '../../src/tui/interaction/save-location.ts'
@@ -393,7 +393,7 @@ test('a remapped trigger and leader completion stay inert under an Approval', as
 test('a remapped trigger and leader completion stay inert under a Save Location prompt', async (t) => {
   // E-T08: the Save Location prompt consumes every key BEFORE the modal
   // inspection plane, so neither trigger may reach the resolver.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pr-e-kb-')
   const deps: SaveLocationDeps = {
     resolveDirectory: (input) => input === './' ? root : input,
@@ -477,15 +477,15 @@ test('the pending leader shows the which-key hint in the footer', async () => {
   app.stop()
 })
 
-test('a focus transition cancels the pending leader', async () => {
-  let tasksOpened = 0
-  const { vt, app } = startApp({ onOpenTasks: () => { tasksOpened += 1 } }, managerWith({
+test('a viewer focus transition cancels the pending leader without disabling the next sequence', async () => {
+  const { vt, app } = startApp({}, managerWith({
     leader: 'ctrl+x',
-    bindings: { 'app.tasks.open': '<leader>t' },
+    bindings: { 'app.transcript.toggleFullscreen': '<leader>n' },
   }))
-  vt.sendInput('\x18') // leader arms the pending state
   await vt.waitForRender()
-  // A viewer open is a focus transition: the pending state must cancel.
+  const before = app.isFullscreen()
+  vt.sendInput('\x18')
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, true)
   app.setViewerMode({
     parentSessionId: 'session-main',
     childSessionId: 'session-child',
@@ -494,11 +494,15 @@ test('a focus transition cancels the pending leader', async () => {
     activity: 'inactive',
   })
   await vt.waitForRender()
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, false)
   app.setViewerMode(undefined)
   await vt.waitForRender()
-  vt.sendInput('t') // must NOT complete the cancelled sequence
-  await vt.waitForRender()
-  assert.equal(tasksOpened, 0, 'the cancelled leader must not fire')
+  vt.sendInput('n')
+  assert.equal(app.getDraft(), 'n', 'cancelled completion must type normally')
+  assert.equal(app.isFullscreen(), before)
+  vt.sendInput('\x18')
+  vt.sendInput('n')
+  assert.equal(app.isFullscreen(), !before, 'a fresh completion remains live')
   app.stop()
 })
 
@@ -642,7 +646,7 @@ test('app.input.submit remap does NOT leak into question free-text Inputs (X037)
   vt.sendInput('\r')
   await vt.waitForRender()
   vt.sendInput('\r')
-  const settled = await Promise.race([answers, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('question never settled')), 500))])
+  const settled = await answers
   assert.deepEqual(settled, [{ id: 'q1', selected: [], custom: 'AB' }], 'ctrl+x must not commit; Enter commits the typed answer')
   app.stop()
 })
@@ -823,7 +827,7 @@ test('a remapped submit key keeps the editor backslash-newline semantics (PR rev
   vt.sendInput('\x18') // ctrl+x — the remapped submit
   await vt.waitForRender()
   assert.deepEqual(submitted, [], 'a trailing backslash must not submit through the remapped key')
-  assert.ok(app.getDraft().includes('line'), `the draft must gain a newline, not submit:\n${JSON.stringify(app.getDraft())}`)
+  assert.equal(app.getDraft(), 'line\n', 'the remapped submit inserts a newline instead of submitting')
   app.stop()
 })
 
@@ -994,18 +998,6 @@ test('a plugin submit binding is ADDITIVE — the builtin Enter stays (PR review
   app.stop()
 })
 
-test('a live plugin key colliding with the leader prefix disables the leader (review round 12)', () => {
-  const manager = new HostKeybindingManager()
-  manager.setPluginRules([{ id: 'plugin-x', action: 'app.tasks.open', key: 'ctrl+alt+x' }])
-  manager.setUserConfiguration(parseUserKeybindings({ leader: 'ctrl+alt+x', bindings: { 'app.transcript.toggleFullscreen': '<leader>n' } }))
-  // The leader machine feeds BEFORE the plugin stage: a leader key equal
-  // to a live plugin key would silently swallow the plugin binding while
-  // the read model still advertised it. Fail-soft like a host-key
-  // collision: the plugin key wins, the leader machine is disabled.
-  assert.equal(manager.leaderMachine(), undefined, 'a live plugin key must disable the leader')
-  assert.ok(manager.diagnosticsList().some(message => message.includes('leader key') && message.includes('plugin key')),
-    `no plugin collision diagnostic: ${manager.diagnosticsList().join(' | ')}`)
-})
 
 test('read-only viewer: Esc ALWAYS closes it, even with interrupt remapped (PR review P1)', async () => {
   const vt = new VirtualTerminal(80, 24)

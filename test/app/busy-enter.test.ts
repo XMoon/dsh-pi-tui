@@ -7,7 +7,7 @@
  * real Settings workspace suite (`settings-workspace-visual.test.ts`); the
  * retired `Extensions → Configure extension settings…` copies were removed in
  * C2-R6. The steer-side semantics (steerAll onlyDraft) live in steer.test.ts;
- * the accelerated chord lives in input-experience.test.ts.
+ * the accelerated chord lives in input-experience.vitest.ts.
  * @module @xmoon76/dsh-pi-tui/busy-enter.test
  */
 

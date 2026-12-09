@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { AdvancedInputRegistry } from '../../src/extension/internal/advanced-input.ts'
 import { normalizeInputEvent } from '../../src/extension/internal/input-events.ts'
 import type { AdvancedInputEvent } from '../../src/extension/advanced-types.ts'
@@ -38,26 +38,21 @@ function capture(
   return { spec, events }
 }
 
-test('observe never consumes; the event still reaches capture handlers', () => {
+test('observe cannot consume; a passing capture continues and a consuming capture stops the chain', () => {
   const registry = new AdvancedInputRegistry()
-  const observer = capture('obs', 'observe')
-  const consumer = capture('cap', 'capture', { consume: true })
-  registry.register(observer.spec, 'owner')
-  registry.register(consumer.spec, 'owner')
-  assert.equal(registry.route('a', normalize), 'consumed')
-  assert.equal(observer.events.length, 1, 'the observer saw the event')
-  assert.equal(consumer.events.length, 1, 'the capture saw the event')
-})
-
-test('capture consumes; a non-consuming capture passes the event on', () => {
-  const registry = new AdvancedInputRegistry()
-  const first = capture('first', 'capture')
-  const second = capture('second', 'capture', { consume: true })
-  registry.register(first.spec, 'owner')
+  const observer = capture('obs', 'observe', { consume: true })
+  const first = capture('a-pass', 'capture')
+  const second = capture('b-consume', 'capture', { consume: true })
+  const last = capture('c-unreached', 'capture')
+  registry.register(last.spec, 'owner')
   registry.register(second.spec, 'owner')
+  registry.register(first.spec, 'owner')
+  registry.register(observer.spec, 'owner')
   assert.equal(registry.route('a', normalize), 'consumed')
-  assert.equal(first.events.length, 1, 'the first capture saw the event')
-  assert.equal(second.events.length, 1, 'the second capture saw the event (the first passed)')
+  assert.deepEqual(observer.events, [normalize('a')])
+  assert.deepEqual(first.events, [normalize('a')])
+  assert.deepEqual(second.events, [normalize('a')])
+  assert.deepEqual(last.events, [])
 })
 
 test('priority ASC then id ASC is deterministic (load order never decides)', () => {
@@ -69,13 +64,19 @@ test('priority ASC then id ASC is deterministic (load order never decides)', () 
   // Register in REVERSE order: the rules, not load order, must decide.
   registry.register(sameB.spec, 'owner')
   registry.register(sameA.spec, 'owner')
-  registry.register(high.spec, 'owner')
+  const first = registry.register(high.spec, 'owner')
   registry.register(low.spec, 'owner')
   assert.equal(registry.route('a', normalize), 'consumed')
   assert.equal(high.events.length, 1, 'priority 1 runs first')
   assert.equal(sameA.events.length, 0, 'the priority-5 id-ASC capture never ran (the winner consumed)')
   assert.equal(sameB.events.length, 0, 'the priority-5 id-B capture never ran')
   assert.equal(low.events.length, 0, 'the priority-10 capture never ran')
+  first.dispose()
+  assert.equal(registry.route('b', normalize), 'consumed')
+  assert.deepEqual(sameA.events, [normalize('b')])
+  assert.deepEqual(sameB.events, [])
+  assert.deepEqual(low.events, [])
+
 })
 
 test('exclusive is the SOLE capture consumer; capture-mode captures are skipped', () => {
@@ -138,6 +139,7 @@ test('the when gate controls consultation; a throwing gate is skipped and record
 
 test('a throwing handler is isolated and FAILS OPEN (the event continues)', () => {
   const errors: string[] = []
+  const recovered: string[] = []
   // 'a-thrower' sorts BEFORE 'b-fallback' (priority ASC, id ASC), so the
   // throwing capture is consulted first and must fail open to the fallback.
   const throwing = capture('a-thrower', 'capture', { consume: true, throwOn: 'x' })
@@ -146,7 +148,7 @@ test('a throwing handler is isolated and FAILS OPEN (the event continues)', () =
     track: () => {},
     untrack: () => {},
     recordError: (id, _owner, message) => errors.push(`${id}:${message}`),
-    clearError: () => {},
+    clearError: id => recovered.push(id),
   })
   health.register(throwing.spec, 'owner')
   health.register(fallback.spec, 'owner')
@@ -158,7 +160,9 @@ test('a throwing handler is isolated and FAILS OPEN (the event continues)', () =
   assert.ok(errors[0]!.includes('boom on x'))
   // A successful consume clears the failure (the next failure starts a
   // NEW error generation).
-  health.route('y', normalize)
+  recovered.length = 0
+  assert.equal(health.route('y', normalize), 'consumed')
+  assert.deepEqual(recovered, ['a-thrower'])
   assert.equal(errors.length, 1, 'a successful consume clears the recorded error')
 })
 

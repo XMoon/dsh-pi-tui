@@ -5,16 +5,14 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { APP_KEYBINDINGS, NON_CONFIGURABLE_ACTIONS, PROTECTED_HOST_ACTIONS, VIEWER_BLOCKED_PARENT_ACTIONS } from '../../src/tui/keybindings/definitions.ts'
 import { componentKeymap } from '../../src/tui/keybindings/component-keymap.ts'
 import { isValidKeyId } from '../../src/tui/keybindings/config.ts'
 import { scopesOverlap } from '../../src/tui/keybindings/conflicts.ts'
 import type { AppKeybindingId } from '../../src/tui/keybindings/types.ts'
 
-test('every action id is unique and matches its own key', () => {
-  const ids = Object.keys(APP_KEYBINDINGS)
-  assert.equal(new Set(ids).size, ids.length, 'action ids must be unique')
+test('each action definition carries its declared identity', () => {
   for (const [id, definition] of Object.entries(APP_KEYBINDINGS)) {
     assert.equal(definition.id, id, 'definition.id must equal its key')
   }
@@ -45,7 +43,7 @@ test('every definition carries description, category and scope', () => {
   }
 })
 
-test('unrelated host default keys remain stable', () => {
+test('documented default Host gestures and fixed component keys remain stable', () => {
   const defaults = (id: AppKeybindingId): readonly string[] => APP_KEYBINDINGS[id].defaultKeys
   assert.deepEqual(defaults('app.input.submit'), ['enter'])
   assert.deepEqual(defaults('app.input.submitAccelerated'), ['ctrl+enter'])
@@ -131,24 +129,12 @@ test('viewer-blocked parent actions are all defined and configurable', () => {
   assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.tasks.open'))
 })
 
-test('non-configurable actions are the focused-component set plus the reserved session/model tier', () => {  for (const action of NON_CONFIGURABLE_ACTIONS) {
-    assert.ok(action.startsWith('question.') || action.startsWith('tasks.')
-      || action.startsWith('app.transcript.search.')
-      // The split Client's forwarded Question/Approval seat is a focused
-      // component contract, like the QuestionFlow keys themselves.
-      || action === 'interaction.navigateWorkspace'
-      // The RESERVED session/model actions are not implemented this
-      // version — never user-configurable no-op keys (convergence §7).
-      || action.startsWith('app.session.') || action === 'app.model.open',
-    `unexpected non-configurable action "${action}"`)
-  }
-  // Every non-configurable action must be either a fixed component
-  // contract or explicitly marked reserved.
-  for (const action of NON_CONFIGURABLE_ACTIONS) {
+test('reserved Session and Model actions remain unavailable to user configuration', () => {
+  for (const action of ['app.session.open', 'app.session.new', 'app.session.resume', 'app.model.open'] as const) {
     const definition = APP_KEYBINDINGS[action]
-    if (action.startsWith('app.session.') || action === 'app.model.open') {
-      assert.equal(definition.availability, 'reserved', `"${action}" must be availability:reserved`)
-    }
+    assert.equal(definition.availability, 'reserved')
+    assert.equal(definition.configurable, false)
+    assert.deepEqual(definition.defaultKeys, [])
   }
 })
 

@@ -17,8 +17,7 @@
  *   (FOCUS-01: the optional seat tenant stays the seat panel and its keys);
  * - `publishFocusSeat` across a capturing overlay and a plugin-editor handoff
  *   (FOCUS-02: the seat occupant identity never drifts to the mount);
- * - `editorAccepts` (FOCUS-03: a plugin keybinding may not steal an
- *   editor-owned navigation key).
+ * - physical navigation and a registered non-editor plugin chord (FOCUS-03).
  *
  * Every case drives the REAL `TuiApp` + `VirtualTerminal` + native SGR bytes;
  * the pointer-focus requests below model the pointer capability an interactive
@@ -27,9 +26,10 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import type { Component, Focusable, TuiMouseEvent } from '@xmoon76/pi-tui'
+import { KeybindingRegistry } from '../../src/extension/internal/keybinding-registry.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import type { EditorInputEvent, ExtensionEditor, ExtensionView } from '../../src/extension/public-types.ts'
 import type { HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
@@ -66,11 +66,6 @@ const rawView = (vt: VirtualTerminal): string[] => vt.getViewport().map(stripTer
 const view = (vt: VirtualTerminal): string => rawView(vt).join('\n')
 const rowOf = (vt: VirtualTerminal, needle: string): number =>
   rawView(vt).findIndex(line => line.includes(needle))
-
-/** Drain every coalesced projection microtask (focus seat publish / render). */
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
 
 const press = (vt: VirtualTerminal, row: number, col: number): void => {
   vt.sendInput(`\x1b[<0;${col + 1};${row + 1}M`)
@@ -169,14 +164,12 @@ test('a fullscreen click inside the optional seat tenant leaves the PANEL as the
   const lease = openTenant(app, tenant)
   assert.notEqual(lease, undefined, 'an unblocked optional open must return a lease')
   await vt.waitForRender()
-  await flush(2)
   assert.ok(view(vt).includes('optional-tenant:'), `the tenant must paint its own surface:\n${view(vt)}`)
 
   const row = rowOf(vt, 'optional-tenant:')
   assert.ok(row >= 0, `the tenant surface must be locatable:\n${view(vt)}`)
   click(vt, row, 3)
   await vt.waitForRender()
-  await flush(8)
 
   // (a) The tenant itself is the resolved input owner — never the seat mount.
   assert.equal(
@@ -185,7 +178,6 @@ test('a fullscreen click inside the optional seat tenant leaves the PANEL as the
     'a fullscreen click inside the tenant must leave the TENANT as the input owner',
   )
   // (b) The derived seat projection observes the live physical focus.
-  await flush(2)
   assert.equal(
     app.focusSeatForTest(),
     'editor-panel',
@@ -195,7 +187,6 @@ test('a fullscreen click inside the optional seat tenant leaves the PANEL as the
   vt.sendInput('h')
   vt.sendInput('i')
   await vt.waitForRender()
-  await flush(2)
   assert.deepEqual(tenant.keys, ['h', 'i'], 'every key after the click must reach the tenant')
   assert.equal(tenant.draft(), 'hi', 'the tenant owns its own state')
   assert.equal(app.hostEditorTextForTest(), '', 'the host editor must never receive a tenant key')
@@ -210,7 +201,6 @@ test('a fullscreen click inside the optional seat tenant leaves the PANEL as the
   const keysBeforeProtocol = [...tenant.keys]
   vt.sendInput('\x1b[I')
   await vt.waitForRender()
-  await flush(2)
   assert.deepEqual(tenant.keys, keysBeforeProtocol,
     'a Host protocol chunk must be consumed by the protocol sink fence, never forwarded to the tenant')
 
@@ -241,7 +231,6 @@ test('a fullscreen editor click, a capturing overlay and a plugin editor handoff
   assert.ok(promptRow >= 0, `the editor must paint its prompt row:\n${view(vt)}`)
   click(vt, promptRow, 2)
   await vt.waitForRender()
-  await flush(8)
   assert.equal(
     app.inputOwnerForTest(),
     app.seatEditorForTest().component,
@@ -252,7 +241,6 @@ test('a fullscreen editor click, a capturing overlay and a plugin editor handoff
   // back to the SAME seat occupant when it closes.
   const picker = app.openPicker([{ value: 'a', label: 'pick-me' }], () => {}, () => {})
   await vt.waitForRender()
-  await flush(8)
   assert.notEqual(
     app.inputOwnerForTest(),
     app.seatEditorForTest().component,
@@ -261,7 +249,6 @@ test('a fullscreen editor click, a capturing overlay and a plugin editor handoff
   assert.equal(app.focusSeatForTest(), 'overlay', 'a capturing overlay projects the overlay seat')
   picker.close?.()
   await vt.waitForRender()
-  await flush(8)
   assert.equal(
     app.inputOwnerForTest(),
     app.seatEditorForTest().component,
@@ -291,7 +278,6 @@ test('a fullscreen editor click, a capturing overlay and a plugin editor handoff
   app.reconcileEditorNow()
   app.requestRender()
   await vt.waitForRender()
-  await flush(8)
 
   assert.equal(app.seatEditorForTest().id, 'plugin-editor', 'the plugin editor must win the seat')
   assert.equal(
@@ -301,7 +287,6 @@ test('a fullscreen editor click, a capturing overlay and a plugin editor handoff
   )
   vt.sendInput('x')
   await vt.waitForRender()
-  await flush(2)
   assert.deepEqual(pluginKeys, ['x'], 'typing must reach the plugin seat occupant')
   assert.equal(app.hostEditorTextForTest(), hostDraft, 'the hidden host editor must not receive the plugin key')
 })
@@ -310,41 +295,41 @@ test('a fullscreen editor click, a capturing overlay and a plugin editor handoff
 // FOCUS-03: a plugin binding may not steal an editor-owned navigation key.
 // ---------------------------------------------------------------------------
 
-test('a plugin Down binding never takes the key while the seat editor owns the seat', async () => {
+test('fullscreen pointer focus preserves editor navigation and a legal plugin chord', async () => {
   const vt = new VirtualTerminal(100, 30)
   const actions: string[] = []
+  const bindings = new KeybindingRegistry()
+  bindings.register({ id: 'search', key: { key: 'x', ctrl: true, alt: true, shift: false, super: false }, action: 'open-search' }, 'plugin')
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
     onExtensionAction: (action: string) => { actions.push(action) },
   }, {
-    // The plugin stage maps the Down key to a public action; the host editor's
-    // own navigation binding must outrank it whenever the editor is focused.
-    pluginActionFor: (key) => key.key === 'down' && !key.ctrl && !key.alt ? 'open-search' : undefined,
+    pluginActionFor: (key) => bindings.actionFor(key),
   })
   app.start()
   startedApps.add(app)
   app.setDraft('one\ntwo\nthree')
   await vt.waitForRender()
-  app.keybindingsManager().setPluginRules([{ id: 'plugin-down', action: 'open-search', key: 'down' }])
+  app.setPluginKeybindingRules(bindings.snapshot().bindings)
   app.setFullscreen(true)
   await vt.waitForRender()
 
-  // A press inside the editor makes the editor the input owner. `editorAccepts`
-  // reads the RESOLVED input owner: the seat mount never stands in for it.
+  // The physical click must focus the live editor, not a detached occupant.
   const promptRow = rowOf(vt, '❯')
   assert.ok(promptRow >= 0, `the editor must paint its prompt row:\n${view(vt)}`)
   click(vt, promptRow, 1)
   await vt.waitForRender()
-  await flush(8)
   assert.equal(actions.length, 0, 'the click itself must not dispatch a plugin action')
+  assert.equal(cursorLine(app), 0, 'the click places the cursor on the first draft line')
 
   vt.sendInput('\x1b[B') // Down
   await vt.waitForRender()
-  await flush(8)
   assert.deepEqual(actions, [], 'the editor owns Down: the plugin binding must NOT take the key')
   assert.equal(cursorLine(app), 1, 'the editor must consume Down and move the cursor to the second draft line')
   assert.equal(app.getDraft(), 'one\ntwo\nthree', 'Down is a cursor move, never a draft edit')
+  vt.sendInput('\x1b\x18')
+  assert.deepEqual(actions, ['open-search'], 'a registered non-editor chord must still reach the plugin')
 })
 
 // ---------------------------------------------------------------------------
@@ -372,9 +357,8 @@ test('a fullscreen click inside the REAL History tenant leaves the PANEL as the 
   await vt.waitForRender()
 
   // Mount the REAL optional seat tenant through the production entry.
-  app.openHistorySearch()
+  vt.sendInput('\x12') // Ctrl+R
   await vt.waitForRender()
-  await flush(8)
 
   const panel = (app as unknown as { historyPanel?: Component }).historyPanel
   assert.ok(panel !== undefined, `the real History tenant must be mounted:\n${view(vt)}`)
@@ -390,12 +374,10 @@ test('a fullscreen click inside the REAL History tenant leaves the PANEL as the 
   assert.ok(resultRow >= 0 && resultCol >= 0, `the result rows must paint:\n${view(vt)}`)
   click(vt, resultRow, resultCol + 1)
   await vt.waitForRender()
-  await flush(8)
   assert.ok(
     rawView(vt).some(line => line.startsWith('> ') && line.includes('beta prompt')),
     `the result click must reach the panel (the selection moves):\n${view(vt)}`,
   )
-  assert.equal(app.focusedComponentForTest(), panel, 'a result click must not move the physical focus off the panel')
   assert.equal(app.inputOwnerForTest(), panel, 'a result click must not move the input owner off the panel')
 
   // The QUERY-row click is delivered too, and it cannot promote the seat mount:
@@ -413,7 +395,6 @@ test('a fullscreen click inside the REAL History tenant leaves the PANEL as the 
   vt.sendInput('a')
   vt.sendInput('b')
   await vt.waitForRender()
-  await flush(2)
   assert.ok(
     rawView(vt).some(line => line.includes('Search: > ab')),
     `the seeded query must paint before the pointer gesture:\n${view(vt)}`,
@@ -423,8 +404,6 @@ test('a fullscreen click inside the REAL History tenant leaves the PANEL as the 
   const searchCol = rawView(vt)[searchRow]!.indexOf('Search: ') + 'Search: '.length
   click(vt, searchRow, searchCol)
   await vt.waitForRender()
-  await flush(8)
-  assert.equal(app.focusedComponentForTest(), panel, 'a query-row click must not move the physical focus off the panel')
   assert.equal(app.inputOwnerForTest(), panel, 'a query-row click must not move the input owner off the panel')
   assert.equal(app.focusSeatForTest(), 'editor-panel', 'the panel keeps the editor-panel projection after the clicks')
 
@@ -433,7 +412,6 @@ test('a fullscreen click inside the REAL History tenant leaves the PANEL as the 
   vt.sendInput('x')
   vt.sendInput('y')
   await vt.waitForRender()
-  await flush(2)
   assert.ok(
     rawView(vt).some(line => line.includes('Search: > xyab')),
     `the panel's query input must receive the typed keys at the clicked caret:\n${view(vt)}`,

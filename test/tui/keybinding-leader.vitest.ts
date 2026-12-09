@@ -6,7 +6,9 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, onTestFinished, vi } from 'vitest'
+import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
+import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { LeaderStateMachine } from '../../src/tui/keybindings/leader.ts'
 import type { LeaderBinding, LeaderConfig } from '../../src/tui/keybindings/types.ts'
 
@@ -29,6 +31,7 @@ function createMachine(
   })
   // The counter is exposed as a GETTER — a by-value copy would freeze at 0
   // (the AGENTS.md mutable-counter trap).
+  onTestFinished(() => machine.dispose())
   return { machine, activated, activatedKeys, stateChanges: () => stateChanges }
 }
 
@@ -75,6 +78,7 @@ test('a DECLINED action activation reports consumed: false (the key falls throug
     onActivate: () => false,
     onStateChange: () => {},
   })
+  onTestFinished(() => machine.dispose())
   machine.feed('\x18') // leader
   const result = machine.feed('p')
   assert.deepEqual(result, { kind: 'activated', action: 'app.clipboard.pasteMedia', consumed: false })
@@ -114,13 +118,36 @@ test('protocol artifacts (release/repeat) are ignored while pending', () => {
   assert.equal(machine.pending, true)
 })
 
-test('timeout cancels the pending state', async () => {
-  const { machine, stateChanges } = createMachine({ key: 'ctrl+x', timeoutMs: 20 })
-  machine.feed('\x18')
-  assert.equal(machine.pending, true)
-  await new Promise(resolve => setTimeout(resolve, 40))
-  assert.equal(machine.pending, false)
-  assert.ok(stateChanges() >= 2)
+test('the manager timeout override expires an armed sequence at its actual deadline', () => {
+  vi.useFakeTimers()
+  const activated: string[] = []
+  const manager = new HostKeybindingManager({
+    leaderTimeoutMs: 777,
+    onLeaderActivate: action => { activated.push(action); return true },
+  })
+  try {
+    manager.setUserConfiguration(parseUserKeybindings({
+      leader: 'ctrl+x',
+      bindings: { 'app.transcript.toggleFullscreen': '<leader>n' },
+    }, { leaderTimeoutMs: 1500 }))
+    const machine = manager.leaderMachine()!
+    assert.ok(machine)
+    assert.deepEqual(machine.feed('\x18'), { kind: 'consumed' })
+    vi.advanceTimersByTime(776)
+    assert.equal(machine.pending, true)
+    vi.advanceTimersByTime(1)
+    assert.equal(machine.pending, false)
+    assert.deepEqual(machine.feed('n'), { kind: 'passed' })
+    assert.deepEqual(activated, [])
+    machine.feed('\x18')
+    assert.deepEqual(machine.feed('n'), {
+      kind: 'activated', action: 'app.transcript.toggleFullscreen', consumed: true,
+    })
+    assert.deepEqual(activated, ['app.transcript.toggleFullscreen'])
+  } finally {
+    manager.dispose()
+    vi.useRealTimers()
+  }
 })
 
 test('no leader key: everything passes through', () => {

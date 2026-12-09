@@ -46,7 +46,6 @@
     "domain/runner-session-navigation.vitest.ts": 62,
     "extension/extension-focus-seat.test.ts": 92,
     "extension/extension-layout-budget.test.ts": 24,
-    "extension/keybinding-integration.test.ts": 1,
     "extension/runner-remote-command-plane.test.ts": 23,
     "extension/surface-host-app.test.ts": 50,
     "extension/surface-state.test.ts": 5,

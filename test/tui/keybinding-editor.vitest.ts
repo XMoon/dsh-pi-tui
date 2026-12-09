@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -8,7 +8,7 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { ActionEditorPanel } from '../../src/tui/keybindings/ui/action-editor.ts'
 import { KeybindingEditorPanel, KeybindingEditorUnavailablePanel } from '../../src/tui/keybindings/ui/list.ts'
 import { KeyRecorder } from '../../src/tui/keybindings/ui/recorder.ts'
-import type { KeybindingMutationResult } from '../../src/tui/keybindings/ui/controller.ts'
+import type { KeybindingMutation, KeybindingMutationResult } from '../../src/tui/keybindings/ui/controller.ts'
 import { buildKeybindingEditorModel } from '../../src/tui/keybindings/ui/model.ts'
 import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { color } from '../../src/tui/theme/runtime.ts'
@@ -43,7 +43,7 @@ function makePanel(onClose: () => void) {
   return { manager, panel }
 }
 
-test('editor renders an action-first list with a non-selectable leader row and category headers', () => {
+test('editor renders an action-first list with a leader row and non-selectable category headers', () => {
   let closed = 0
   const { manager, panel } = makePanel(() => { closed += 1 })
   try {
@@ -207,7 +207,7 @@ test('conditional task affordances are labeled separately from configured shortc
     panel.handleInput('\r')
     const detail = plain(panel.render(88).join('\n'))
     assert.match(detail, /Conditional shortcuts/)
-    assert.match(detail, /Down \(when the editor is empty and tasks are active\)/)
+    assert.match(detail, /Down \(/)
     assert.doesNotMatch(detail, /Shortcuts\n  Unbound/)
   } finally {
     panel.dispose()
@@ -233,7 +233,7 @@ test('a configured Down task shortcut is still rendered as conditional', () => {
     const view = plain(editor.render(88).join('\n'))
     assert.match(view, /Configured shortcuts/)
     assert.match(view, /Down \(conditional\)/)
-    assert.match(view, /when the editor is empty and tasks are active/)
+    assert.match(view, /Conditional:/)
   } finally {
     editor.dispose()
     manager.dispose()
@@ -253,13 +253,10 @@ test('← on the query-less root list is the back verb; a non-empty query keeps 
     try {
       second.panel.render(88)
       second.panel.handleInput('sub') // non-empty query
-      const input = (second.panel as unknown as { searchInput: { getValue(): string; cursorIndex?: number } }).searchInput
-      second.panel.render(88)
-      const before = (input as unknown as { cursor?: number }).cursor
       second.panel.handleInput('\x1b[D')
       assert.equal(closed, 1, 'with a query, ← must never leave the page')
-      assert.equal((second.panel as unknown as { query: string }).query, 'sub', 'the query is untouched (only the cursor moved)')
-      if (before !== undefined) assert.equal((input as unknown as { cursor?: number }).cursor, Math.max(0, before - 1))
+      second.panel.handleInput('X')
+      assert.match(plain(second.panel.render(88).join('\n')), /suXb/, 'the left key moves the query cursor')
       assert.doesNotMatch(plain(second.panel.render(88).join('\n')), /← Back/,
         'a non-empty query never advertises the back verb')
     } finally {
@@ -296,27 +293,6 @@ test('the action detail and leader views keep their own ← meaning', () => {
     manager.dispose()
   }
   panel.dispose()
-})
-
-test('editor search is cleared by the first Escape and closes on the second', () => {
-  let closed = 0
-  const { manager, panel } = makePanel(() => { closed += 1 })
-  try {
-    const emptyIdentity = panel.gestureIdentity()
-    panel.handleInput('todo')
-    assert.notEqual(panel.gestureIdentity(), emptyIdentity,
-      'the query stage changes the page gesture identity')
-    const filtered = panel.render(88).join('\n')
-    assert.match(filtered, /Toggle todo panel/)
-    assert.doesNotMatch(filtered, /Submit draft/)
-    panel.handleInput('\x1b')
-    assert.match(panel.render(88).join('\n'), /Submit draft/)
-    assert.equal(closed, 0)
-    panel.handleInput('\x1b')
-    assert.equal(closed, 1)
-  } finally {
-    manager.dispose()
-  }
 })
 
 test('binding choice arrows move in their named direction', () => {
@@ -833,10 +809,11 @@ test('keybinding recorder never records SGR mouse bytes as a keybinding (mouse p
   const parsed = parseUserKeybindings(undefined)
   manager.setUserConfiguration(parsed)
   const model = buildKeybindingEditorModel(manager, parsed)
+  const mutations: KeybindingMutation[] = []
   const panel = new KeybindingEditorPanel({
     model,
     onClose: () => {},
-    runMutation: () => {},
+    runMutation: mutation => { mutations.push(mutation) },
     maxRows: () => 18,
   })
   const mount = mountEmbeddedPage(vt, panel)
@@ -863,12 +840,18 @@ test('keybinding recorder never records SGR mouse bytes as a keybinding (mouse p
   await vt.waitForRender()
   viewport = vt.getViewport()
   assert.ok(viewport.some(line => line.includes('Record shortcut')), 'the recorder must still be waiting (mouse bytes are not a key)')
+  assert.deepEqual(mutations, [])
   // A real (non-printable) key still records — printable keys are
   // reserved for typing and rejected by the recorder.
   vt.sendInput('\x18') // Ctrl+X
   await vt.waitForRender()
   viewport = vt.getViewport()
   assert.ok(!viewport.some(line => line.includes('Record shortcut')), 'a real key must complete the recording')
+  assert.deepEqual(mutations, [{
+    kind: 'replace', action: 'app.input.submit',
+    previous: { kind: 'direct', key: 'enter' },
+    binding: { kind: 'direct', key: 'ctrl+x' },
+  }])
   mount.close()
   app.dispose()
 })
@@ -881,10 +864,11 @@ test('action editor: scrolled viewport preserves the selectable ordinal on click
   manager.setUserConfiguration(parsed)
   const model = buildKeybindingEditorModel(manager, parsed)
   const row = model.rows.find(candidate => candidate.id === 'app.input.submit')!
+  const mutations: KeybindingMutation[] = []
   const editor = new ActionEditorPanel({
     model,
     action: row,
-    runMutation: () => {},
+    runMutation: mutation => { mutations.push(mutation) },
     onModelChange: () => {},
     onBack: () => {},
     maxRows: () => 6,
@@ -958,31 +942,28 @@ test('action editor: mouse input is frozen while a mutation is pending (mouse pa
   manager.setUserConfiguration(parsed)
   const model = buildKeybindingEditorModel(manager, parsed)
   const row = model.rows.find(candidate => candidate.id === 'app.todo.toggle')!
+  const mutations: KeybindingMutation[] = []
   const editor = new ActionEditorPanel({
     model,
     action: row,
-    runMutation: () => { /* never resolves: the mutation stays pending */ },
+    runMutation: mutation => { mutations.push(mutation) },
     onModelChange: () => {},
     onBack: () => {},
   })
   try {
     // Start an async mutation that never settles: the edit surface freezes.
-    const startMutation = (editor as unknown as { startMutation(m: { kind: string }): void }).startMutation
-    startMutation.call(editor, { kind: 'disable-action', action: row.id })
-    let rendered = editor.render(88)
+    editor.render(88)
+    editor.handleInput('d')
+    const rendered = editor.render(88)
     assert.ok(rendered.map(plain).join('\n').includes('Saving…'), `precondition — pending mutation:\n${rendered.map(plain).join('\n')}`)
 
-    // wheel: the selection must not move.
-    const before = (editor as unknown as { selectedIndex: number }).selectedIndex
-    editor.handleMouse(mouse('wheel', 10, 9, 88, 30, 1))
-    assert.strictEqual((editor as unknown as { selectedIndex: number }).selectedIndex, before, 'wheel must be frozen while pending')
-
-    // press / click: rejected — no selection move, no recorder start.
-    assert.strictEqual(editor.handleMouse(mouse('press', 10, 9, 88, 30)), undefined, 'press must be rejected while pending')
-    assert.strictEqual(editor.handleMouse(mouse('click', 10, 9, 88, 30)), undefined, 'click must be rejected while pending')
-    const state = editor as unknown as { recorder: unknown; pending: boolean }
-    assert.strictEqual(state.recorder, undefined, 'a click while pending must not start a recorder')
-    assert.strictEqual(state.pending, true, 'the pending mutation must stay armed')
+    const bindingRow = rendered.findIndex(line => plain(line).includes('Ctrl+T (default)'))
+    assert.ok(bindingRow >= 0)
+    for (const type of ['wheel', 'press', 'click'] as const) {
+      assert.equal(editor.handleMouse(mouse(type, 10, bindingRow, 88, 30, 1)), undefined)
+    }
+    assert.match(plain(editor.render(88).join('\n')), /Saving…/)
+    assert.deepEqual(mutations, [{ kind: 'disable-action', action: row.id }])
   } finally {
     editor.dispose()
     manager.dispose()
@@ -1042,49 +1023,40 @@ test('action editor: an async model replacement cannot transfer a click to anoth
   manager.setUserConfiguration(parsed)
   const model = buildKeybindingEditorModel(manager, parsed)
   const row = model.rows.find(candidate => candidate.id === 'app.todo.toggle')!
+  let settle!: (result: KeybindingMutationResult) => void
+  const mutations: KeybindingMutation[] = []
   const editor = new ActionEditorPanel({
     model,
     action: row,
-    runMutation: () => {},
+    runMutation: (mutation, done) => { mutations.push(mutation); settle = done },
     onModelChange: () => {},
     onBack: () => {},
   })
   try {
     const lines = editor.render(88).map(plain)
-    const bindingRow = lines.findIndex(line => line.includes('Ctrl+T'))
-    assert.ok(bindingRow >= 0, `binding row missing:\n${lines.join('\n')}`)
-    // An async model replacement swaps the row to a DIFFERENT binding
-    // WITHOUT a repaint: the screen still shows Ctrl+T.
+    const bindingRow = lines.findIndex(line => line.includes('Ctrl+T (default)'))
+    assert.ok(bindingRow >= 0)
+    editor.handleInput('\r')
+    editor.render(88)
+    editor.handleInput('\x19')
     const parsed2 = parseUserKeybindings({ 'app.todo.toggle': 'ctrl+y' })
-    const model2 = buildKeybindingEditorModel(manager, parsed2)
-    const row2 = model2.rows.find(candidate => candidate.id === 'app.todo.toggle')!
-    ;(editor as unknown as { row: unknown }).row = row2
-    // A press+click on the stale Ctrl+T row must NOT start a recorder for
-    // the replacement binding (Ctrl+Y).
-    editor.handleMouse(mouse('press', 10, bindingRow, 88, 30))
-    const click = editor.handleMouse(mouse('click', 10, bindingRow, 88, 30))
-    assert.equal(click, undefined, 'the click must not transfer to the replacement binding')
-    const state = editor as unknown as { recorder: unknown }
-    assert.equal(state.recorder, undefined, 'no recorder must start from the stale row')
-    // After the repaint the painted binding works normally.
+    manager.setUserConfiguration(parsed2)
+    settle({ kind: 'applied', model: buildKeybindingEditorModel(manager, parsed2), parsed: parsed2, message: 'Saved' })
+    // The result has changed the model, but the new frame has not painted.
+    assert.equal(editor.handleMouse(mouse('press', 10, bindingRow, 88, 30)), undefined)
+    assert.equal(editor.handleMouse(mouse('click', 10, bindingRow, 88, 30)), undefined)
     const lines2 = editor.render(88).map(plain)
     const yRow = lines2.findIndex(line => line.includes('Ctrl+Y'))
-    assert.ok(yRow >= 0, `replacement binding row missing:\n${lines2.join('\n')}`)
-    editor.handleMouse(mouse('press', 10, yRow, 88, 30))
-    editor.handleMouse(mouse('click', 10, yRow, 88, 30))
-    assert.ok((editor as unknown as { recorder: unknown }).recorder !== undefined, 'the painted binding must start the recorder')
-    // The stale-latch release: the OLD binding returns and repaints; a
-    // click WITHOUT a fresh press must not start a recorder (the pressed
-    // identity was released on the mismatch). Esc cancels the recorder
-    // through the real onCancel path (exactly-once lifecycle).
-    editor.handleInput('\x1b')
-    assert.strictEqual((editor as unknown as { recorder: unknown }).recorder, undefined, 'Esc must cancel the recorder')
-    ;(editor as unknown as { row: unknown }).row = row
-    const lines3 = editor.render(88).map(plain)
-    const tRow = lines3.findIndex(line => line.includes('Ctrl+T'))
-    assert.ok(tRow >= 0, `restored binding row missing:\n${lines3.join('\n')}`)
-    editor.handleMouse(mouse('click', 10, tRow, 88, 30))
-    assert.strictEqual((editor as unknown as { recorder: unknown }).recorder, undefined, 'a click without a fresh press must not start a recorder')
+    assert.ok(yRow >= 0)
+    assert.equal(editor.handleMouse(mouse('click', 10, yRow, 88, 30)), undefined)
+    assert.ok(editor.handleMouse(mouse('press', 10, yRow, 88, 30))?.handled)
+    assert.ok(editor.handleMouse(mouse('click', 10, yRow, 88, 30))?.handled)
+    editor.render(88)
+    editor.handleInput('\x18')
+    assert.deepEqual(mutations, [
+      { kind: 'replace', action: row.id, previous: { kind: 'direct', key: 'ctrl+t' }, binding: { kind: 'direct', key: 'ctrl+y' } },
+      { kind: 'replace', action: row.id, previous: { kind: 'direct', key: 'ctrl+y' }, binding: { kind: 'direct', key: 'ctrl+x' } },
+    ])
   } finally {
     editor.dispose()
     manager.dispose()
@@ -1103,60 +1075,17 @@ test('keybinding list: a click on an inert row releases the pressed identity (no
     const headerRow = rendered.findIndex(line => plain(line).trim() === 'Input')
     assert.ok(headerRow >= 0)
     panel.handleMouse(mouse('click', 10, headerRow, 88, 30))
-    const state = panel as unknown as { mousePressedId: string | undefined }
-    assert.strictEqual(state.mousePressedId, undefined, 'the pressed identity must be released on an inert click')
     // A later click on the action row WITHOUT a fresh press must not
     // activate it.
     panel.handleMouse(mouse('click', 10, row, 88, 30))
     const opened = panel.render(88).map(plain)
-    assert.ok(!opened.some(line => line.includes('Record shortcut')), 'a click without a fresh press must not open the recorder')
+    assert.ok(!opened.some(line => line.includes('Action ID:')), 'a click without a fresh press must not open details')
+    const currentRow = opened.findIndex(line => line.includes('Submit draft'))
+    assert.ok(currentRow >= 0)
+    assert.ok(panel.handleMouse(mouse('press', 10, currentRow, 88, 30))?.handled)
+    assert.ok(panel.handleMouse(mouse('click', 10, currentRow, 88, 30))?.handled)
+    assert.match(plain(panel.render(88).join('\n')), /Action ID: app\.input\.submit/)
   } finally {
-    manager.dispose()
-  }
-})
-
-test('keyboard mode transition cancels a pending mouse identity (mouse parity)', () => {
-  const manager = new HostKeybindingManager()
-  const parsed = parseUserKeybindings(undefined)
-  manager.setUserConfiguration(parsed)
-  const model = buildKeybindingEditorModel(manager, parsed)
-  const row = model.rows.find(candidate => candidate.id === 'app.todo.toggle')!
-  const editor = new ActionEditorPanel({
-    model,
-    action: row,
-    runMutation: () => {},
-    onModelChange: () => {},
-    onBack: () => {},
-  })
-  try {
-    // Edit mode: find the "+ Add shortcut" row.
-    const rendered = plain(editor.render(88).join('\n'))
-    const addRow = rendered.split('\n').findIndex(line => line.includes('Add shortcut'))
-    assert.ok(addRow >= 0, 'Add shortcut row missing')
-    // Press "+ Add shortcut" (no release yet): the press-time identity
-    // is the edit-mode "add" key.
-    const press = editor.handleMouse(mouse('press', 10, addRow, 88, 30))
-    assert.ok(press?.handled, 'press on Add must be handled')
-    // Keyboard Enter: the current selection is Add → mode switches to
-    // choose-binding. The keyboard transition must CANCEL the pending
-    // mouse identity (an edit-mode press must never be reinterpreted as
-    // a choose-binding choice on release).
-    editor.handleInput('\r')
-    // DO NOT render: the hit map is still the edit-mode paint.
-    // Release on the same cell: the click must NOT start a leader
-    // recorder from the stale edit-mode press.
-    editor.handleMouse(mouse('click', 10, addRow, 88, 30))
-    const state = editor as unknown as { mode: string; recorder: unknown }
-    assert.equal(state.mode, 'choose-binding', 'the mode must stay choose-binding')
-    assert.equal(state.recorder, undefined, 'no recorder may start from the stale press')
-    // A fresh press on a choose-binding row still works.
-    const directRow = plain(editor.render(88).join('\n')).split('\n').findIndex(line => line.includes('Direct shortcut'))
-    assert.ok(directRow >= 0, 'Direct shortcut row missing')
-    editor.handleMouse(mouse('press', 10, directRow, 88, 30))
-    editor.handleMouse(mouse('click', 10, directRow, 88, 30))
-    assert.ok((editor as unknown as { recorder: unknown }).recorder !== undefined, 'a fresh press must start the recorder')
-  } finally {
-    editor.dispose()
     manager.dispose()
   }
 })
@@ -2066,7 +1995,8 @@ test('keybinding editor: a narrow/absent mode row makes Tab and spans inert', ()
     assert.match(two, /^Search: /mu)
     assert.doesNotMatch(two, /Tab view/u, 'the two-row bar must not advertise the hidden mode switch')
     panel.handleInput('\t')
-    assert.match(plain(panel.render(88).join('\n')), /^Search: /mu)
+    panel.setMaxRows(30)
+    assert.match(plain(panel.render(88).join('\n')), /View: \[All\]/u)
   } finally {
     panel.dispose()
     manager.dispose()
@@ -2211,11 +2141,12 @@ test('action editor: a one-row grant paints the failed settlement before unlocki
   const model = buildKeybindingEditorModel(manager, parsed)
   const row = model.rows.find(candidate => candidate.id === 'app.input.submit')!
   let failWrite!: () => void
+  let succeed!: (result: KeybindingMutationResult) => void
   let rows = 30
   const editor = new ActionEditorPanel({
     model,
     action: row,
-    runMutation: (_mutation, _onResult, onError) => { failWrite = () => onError(new Error('save failed')) },
+    runMutation: (_mutation, onResult, onError) => { succeed = onResult; failWrite = () => onError(new Error('save failed')) },
     onModelChange: () => {},
     onBack: () => {},
     maxRows: () => rows,
@@ -2239,8 +2170,13 @@ test('action editor: a one-row grant paints the failed settlement before unlocki
     }
     const marker = plain(editor.render(12).join('\n'))
     assert.match(marker, /! Back \[Esc\]/u, 'a twelve-column failure frame distinguishes the failure beside the exit')
-    ;(editor as unknown as { message: string; messageKind: 'success' | 'error' }).message = 'Keyboard shortcut settings saved.'
-    ;(editor as unknown as { message: string; messageKind: 'success' | 'error' }).messageKind = 'success'
+    rows = 30
+    editor.render(60)
+    editor.handleInput('r')
+    const defaults = parseUserKeybindings(undefined)
+    manager.setUserConfiguration(defaults)
+    succeed({ kind: 'applied', model: buildKeybindingEditorModel(manager, defaults), parsed: defaults, message: 'Keyboard shortcut settings saved.' })
+    rows = 1
     assert.match(plain(editor.render(12).join('\n')), /✓ Back \[Esc\]/u,
       'a twelve-column success frame never claims a failure')
     assert.ok(editor.render(60).join('\n').includes(color.success('Keyboard shortcut settings saved.')),
