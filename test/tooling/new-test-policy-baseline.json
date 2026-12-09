@@ -19,7 +19,7 @@
     "app/runner-remote-permission.test.ts": 6,
     "app/runner-remote-presentation.test.ts": 3,
     "app/runner-remote-races.test.ts": 4,
-    "app/runner-remote-task-center.test.ts": 8,
+    "app/runner-remote-task-center.vitest.ts": 2,
     "app/runner-remote-terminal-progress.test.ts": 1,
     "app/runner-session-bootstrap.vitest.ts": 26,
     "app/auto-review.test.ts": 21,

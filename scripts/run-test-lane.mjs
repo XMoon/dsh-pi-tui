@@ -147,7 +147,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['app/settings-web-visual.test.ts', 24.7],
   ['integration/sixel-direct-screen.test.ts', 23.4],
   ['app/plugin-manager-embedded.test.ts', 21.4],
-  ['app/runner-remote-task-center.test.ts', 21.4],
   ['tui/tern-tsp-input-completion.test.ts', 19.6],
   ['app/tern-tsp-model-picker.test.ts', 16.4],
   ['integration/kitty-native-screen.test.ts', 15.3],

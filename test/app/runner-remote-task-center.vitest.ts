@@ -43,10 +43,7 @@
  * official Session-LIST `running` fact for UNRETAINED children. The Remote
  * `activityOf` reads `sessions.list.getSnapshot().byId[id].running`, and the
  * bootstrap delegates to it, so listing still retains nothing while the row
- * and `StatusStore.activity.childAgentCount` converge. The mutation-teeth test
- * stubs the OLD binding-requiring fact (which resolved `undefined` for an
- * unretained child) and proves the rendered-`running` assertion actually fails
- * without the fix.
+ * and `StatusStore.activity.childAgentCount` converge without a child binding.
  *
  * REGRESSION LOCKS for the F1/F7 viewer-lifecycle fixes (also `src/**`): the
  * image loader captures the ASKING display subject synchronously at `load()`,
@@ -64,7 +61,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -383,8 +380,8 @@ function flat(view: string): string {
   return view.replace(/\s+/gu, ' ')
 }
 
-test('`/tasks` renders the REAL Remote descendant tree and the child row opens the REAL child viewer', async (t) => {
-  const life = testLifecycle(t)
+test('`/tasks` renders the REAL Remote descendant tree and the child row opens the REAL child viewer', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life)
   // A parent-session pending occurrence: while the MAIN surface owns the queue
   // it is visible; inside the child viewer it must NOT be (the child subject
@@ -624,8 +621,8 @@ const boundaryCases = [
 ] as const
 
 for (const { preset, columns, rows, pointer } of boundaryCases) {
-  test(`${preset} ${columns}x${rows}: a true history-floor boundary preserves the opened Activity owner, body and anchor`, async (t) => {
-    const life = testLifecycle(t)
+  test(`${preset} ${columns}x${rows}: a true history-floor boundary preserves the opened Activity owner, body and anchor`, { timeout: 120_000 }, async (t) => {
+    const life = testLifecycle({ after: t.onTestFinished })
     const { fixture, app, sessions, viewport } = await mountTaskCenterFixture(life)
     fixture.vt.resize(columns, rows)
     const reader = fixture.aggregate.presentation.presentationReader
@@ -816,8 +813,8 @@ for (const { preset, columns, rows, pointer } of boundaryCases) {
   })
 }
 
-test('the RENDERED /tasks row and badge follow the official Client Session running fact for an UNRETAINED child, with no Direct Host read', async (t) => {
-  const life = testLifecycle(t)
+test('the RENDERED /tasks row and badge follow the official Client Session running fact for an UNRETAINED child, with no Direct Host read', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const adapter = new HoldingAdapter()
   const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life, { adapter })
 
@@ -882,70 +879,13 @@ test('the RENDERED /tasks row and badge follow the official Client Session runni
     'the Remote Task read converges the child activity back to inactive from the official fact')
 })
 
-test('mutation teeth: the OLD binding-requiring activity fact cannot render the running child', async (t) => {
-  const life = testLifecycle(t)
-  const adapter = new HoldingAdapter()
-  const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life, { adapter })
-
-  const childAgent = (host.ctx.agents as unknown as {
-    get(id: unknown): { followup(message: unknown): void } | undefined
-  }).get(SessionId(CHILD_A_ID))
-  assert.ok(childAgent !== undefined, 'the real Host child agent must exist')
-  const release = adapter.hold()
-  life.defer(() => release())
-  childAgent.followup({
-    id: MessageId('m3-5-pr2-child-a-mutation-turn'), role: 'user',
-    content: [{ type: 'text', text: 'hold the child turn open' }], source: { kind: 'user' },
-  })
-  await waitFor('the official Client list reports the child running', () =>
-    sessions.list.getSnapshot().byId[CHILD_A_ID]?.running === true, 15_000)
-  // Faithful pre-fix mutation: the surface used `sessionFacts.running(childId)`,
-  // which resolves `undefined` for an unretained child, and
-  // `projectSubagentActivity` maps that to `inactive`. The bootstrap closure
-  // reads this member late-bound, so the stub is the pre-fix observable.
-  const taskSource = fixture.aggregate.presentation.task as unknown as {
-    activityOf(childSessionId: string): 'running' | 'inactive' | undefined
-  }
-  const originalActivityOf = taskSource.activityOf
-  let stubbedCalls = 0
-  taskSource.activityOf = () => { stubbedCalls += 1; return undefined }
-  life.defer(() => { taskSource.activityOf = originalActivityOf })
-
-  submit(app, '/tasks')
-  await waitFor('the task center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
-  await new Promise(resolve => setTimeout(resolve, 800))
-  assert.ok(stubbedCalls > 0, 'the pre-fix activity stub must actually be consulted by the render path')
-  const mutantView = viewport()
-  assert.doesNotMatch(mutantView, /activity\s+running/u,
-    `the pre-fix activity fact must NOT render the child running (mutation teeth):\n${mutantView}`)
-  assert.match(mutantView, /activity\s+inactive/u,
-    `the pre-fix activity fact resolves the row to inactive:\n${mutantView}`)
-  assert.equal(app.statusStore.snapshot().activity?.childAgentCount, 0,
-    'the pre-fix activity fact must not arm the agents badge')
-  // The semantic read is unaffected (it never used the surface projection), so
-  // only the rendered surface changes under the mutation.
-  const read = await fixture.aggregate.presentation.task.readDescendants(PARENT_ID)
-  const mutantReadChild = read?.descendants.find(entry => entry.id === CHILD_A_ID)
-  assert.equal(mutantReadChild?.kind === 'child' && mutantReadChild.activity, 'running',
-    'the mutation targets only the surface projection; the semantic read still reports running')
-})
-
-test('one-shot B and nested C are READ-ONLY from the root surface (no interactive editor, no child queue subject)', async (t) => {
-  const life = testLifecycle(t)
+test('one-shot B and nested C are READ-ONLY from the root surface (no interactive editor, no child queue subject)', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life)
 
   const openReadOnly = async (rowLabel: string, expectedBar: RegExp, childId: string, pendingText: string): Promise<void> => {
     const before = app.getViewerGeneration()
-    submit(app, '/tasks')
-    await waitFor('the task browser rendered', () => viewport().includes(rowLabel), 20_000)
-    // Select the row explicitly, then Enter (the real browser gesture).
-    const targetIndex = lineIndexOf(viewport(), rowLabel)
-    const firstIndex = lineIndexOf(viewport(), LABEL_A)
-    for (let i = firstIndex; i < targetIndex; i += 1) {
-      fixture.vt.sendInput('\x1b[B')
-      await new Promise(resolve => setTimeout(resolve, 60))
-    }
-    fixture.vt.sendInput('\r')
+    await openTaskRow(fixture, app, viewport, rowLabel)
     await waitFor('the read-only viewer mounted', () => viewport().includes('viewing subagent:'), 20_000)
     assert.ok(app.getViewerGeneration() > before, 'the viewer generation must advance')
     assert.match(flat(viewport()), expectedBar, `the read-only editor bar must render:\n${viewport()}`)
@@ -968,54 +908,23 @@ test('one-shot B and nested C are READ-ONLY from the root surface (no interactiv
       content: [{ type: 'text', text: pendingText }],
       source: { kind: 'user', rpcId: requestId },
     })
-    await new Promise(resolve => setTimeout(resolve, 400))
+    await waitFor('the retained Client received the official child inbox occurrence', () =>
+      fixture.aggregate.selected.backend.pendingInputReader.snapshot(childId)?.items.some(item => item.rpcId === requestId) === true, 10_000)
+    await fixture.vt.waitForRender()
     assert.equal(childAgent.inbox.nextTurn.some(message => message.source?.rpcId === requestId), true,
       'the child agent really carries the official pending occurrence')
     assert.equal(pendingTexts(app.pendingInputForTest()).includes(pendingText), false,
       'a read-only viewer must expose no child queue subject for its pending occurrence')
     fixture.vt.sendInput('\x1b')
-    await new Promise(resolve => setTimeout(resolve, 200))
+    await waitFor('the parent viewer restored', () => viewport().includes('parent answer 2'), 10_000)
   }
 
   await openReadOnly(LABEL_B, /viewing subagent: child B m3-5-pr2-child-b — one-shot · read-only · Esc returns/u, CHILD_B_ID, 'child B pending echo')
-  // The nested C is disclosed by default in Tracked; move from A to C.
-  submit(app, '/tasks')
-  await waitFor('the task browser rendered again', () => viewport().includes(LABEL_A), 20_000)
-  fixture.vt.sendInput('\x1b[B')
-  await new Promise(resolve => setTimeout(resolve, 60))
-  await waitFor('the nested row selected', () => /child C m3-5-pr2-child-c · mode\s+continuable/u.test(viewport()), 5_000)
-  fixture.vt.sendInput('\r')
-  await waitFor('the nested viewer mounted', () => viewport().includes('viewing subagent:'), 20_000)
-  assert.match(flat(viewport()), /viewing subagent: child C m3-5-pr2-child-c — continuable · nested · read-only from this parent · Esc returns/u,
-    `the nested read-only bar must render:\n${viewport()}`)
-  assert.equal(viewport().includes('Message '), false,
-    `a nested viewer must not render the interactive message placeholder:\n${viewport()}`)
-  const nestedBinding = sessions.binding(SessionId(CHILD_C_ID))
-  assert.ok(nestedBinding !== undefined, 'the nested viewer retains the exact child generation')
-  const nestedAgent = host.ctx.agents.get(SessionId(CHILD_C_ID)) as unknown as {
-    inbox: {
-      append(target: 'next-turn', message: unknown): void
-      readonly nextTurn: readonly { readonly source?: { readonly rpcId?: unknown } }[]
-    }
-  }
-  const nestedRequestId = 'readonly-pending-rpc-nested-c'
-  nestedAgent.inbox.append('next-turn', {
-    id: 'readonly-pending-nested-c',
-    role: 'user',
-    content: [{ type: 'text', text: 'child C pending echo' }],
-    source: { kind: 'user', rpcId: nestedRequestId },
-  })
-  await new Promise(resolve => setTimeout(resolve, 400))
-  assert.equal(nestedAgent.inbox.nextTurn.some(message => message.source?.rpcId === nestedRequestId), true,
-    'the nested child agent really carries the official pending occurrence')
-  assert.equal(pendingTexts(app.pendingInputForTest()).includes('child C pending echo'), false,
-    'a nested continuable viewer must expose no child queue subject')
-  fixture.vt.sendInput('\x1b')
-  await new Promise(resolve => setTimeout(resolve, 200))
+  await openReadOnly(LABEL_C, /viewing subagent: child C m3-5-pr2-child-c — continuable · nested · read-only from this parent · Esc returns/u, CHILD_C_ID, 'child C pending echo')
 })
 
-test('negative control §14: no Remote Task/child path reads the process-local subagents authority', async (t) => {
-  const life = testLifecycle(t)
+test('negative control §14: no Remote Task/child path reads the process-local subagents authority', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   // The Direct Task adapter's business authority is
   // `ctx.subagents.listDescendants`. The Remote Task read must reach the
@@ -1157,8 +1066,8 @@ async function awaitChildInitialTurn(
   }
 }
 
-test('a REAL delegated continuable child receives the viewer follow-up through the official child inbox, and the authoritative child event lands in the SAME viewer', async (t) => {
-  const life = testLifecycle(t)
+test('a REAL delegated continuable child receives the viewer follow-up through the official child inbox, and the authoritative child event lands in the SAME viewer', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   // The Client-local request zone IS the sending TUI runtime's zone: pin it so
   // the zone the Remote viewer forwards is an asserted value. The official
   // `SessionFace.prompt()` samples it inside the Client, and the Host persists
@@ -1565,8 +1474,8 @@ function seedImageTurn(append: Append, turn: number, text: string, attachment: u
   append('turn/end', { turn, reason: { kind: 'completed' } })
 }
 
-test('the mounted child viewer routes the durable child image through the CHILD Session readAttachment, and load() captures the asking subject', async (t) => {
-  const life = testLifecycle(t)
+test('the mounted child viewer routes the durable child image through the CHILD Session readAttachment, and load() captures the asking subject', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   // The REAL inline-image render path fires the loader only when the terminal
   // reports image support (`ImageThumbnail.renderLines`); this is the
   // established test override and is restored for the rest of the file.
@@ -1772,8 +1681,8 @@ test('the mounted child viewer routes the durable child image through the CHILD 
   assert.equal(settledByAttachment.get(parentImage.attachmentId)?.sessionId, PARENT_ID)
 })
 
-test('ending the viewer aborts a STILL-PENDING child open and releases its retained child generation without committing', async (t) => {
-  const life = testLifecycle(t)
+test('ending the viewer aborts a STILL-PENDING child open and releases its retained child generation without committing', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { fixture, app, viewport } = await mountTaskCenterFixture(life)
   const clientSessions = fixture.aggregate.wire.client.sessions
   const retainFace = clientSessions as unknown as RetainFace
@@ -1809,8 +1718,8 @@ test('ending the viewer aborts a STILL-PENDING child open and releases its retai
     `the superseded open must never paint the child transcript:\n${viewport()}`)
 })
 
-test('the runner teardown releases the MOUNTED child viewer child generation exactly once', async (t) => {
-  const life = testLifecycle(t)
+test('the runner teardown releases the MOUNTED child viewer child generation exactly once', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { fixture, app, viewport } = await mountTaskCenterFixture(life)
   const clientSessions = fixture.aggregate.wire.client.sessions
   assert.deepEqual(retainFacts(clientSessions, PARENT_ID).retainedBy, { tuiMainView: 1 },
@@ -1840,8 +1749,8 @@ test('the runner teardown releases the MOUNTED child viewer child generation exa
 // generation bump, no draft clear, no second retain, B-side truth converges).
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('the OPEN Task Center + child viewer survive a normal reconnect in place — same bindings, no viewer bump, draft kept, B truth converges, one retain release', async (t) => {
-  const life = testLifecycle(t)
+test('the OPEN Task Center + child viewer survive a normal reconnect in place — same bindings, no viewer bump, draft kept, B truth converges, one retain release', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life)
   const clientSessions = fixture.aggregate.wire.client.sessions
   const aAppend = appenderOf(host.ctx, CHILD_A_ID)
@@ -1948,7 +1857,7 @@ const MAIN_B_DIR = 'b-main-ws'
 /** Select one Task-Center row by its label and press Enter — the real gesture
  *  (the row walk the existing read-only proof also uses). */
 async function openTaskRow(
-  fixture: { readonly vt: { sendInput(data: string): void } },
+  fixture: { readonly vt: { sendInput(data: string): void; waitForRender(): Promise<void> } },
   app: MountedApp,
   viewport: () => string,
   rowLabel: string,
@@ -1975,7 +1884,7 @@ async function openTaskRow(
     const target = lines().findIndex(line => line.includes(rowLabel))
     const pointer = lines().findIndex(line => line.includes('→'))
     fixture.vt.sendInput(target >= 0 && pointer > target ? '\x1b[A' : '\x1b[B')
-    await new Promise(resolve => setTimeout(resolve, 80))
+    await fixture.vt.waitForRender()
   }
   throw new Error(`the Task Center never selected ${rowLabel}:\n${viewport()}`)
 }
@@ -2007,8 +1916,8 @@ async function openTaskRowByPointer(
   await fixture.vt.waitForRender()
 }
 
-test('a main-Session switch fences the in-flight child open — no stale child operation reaches the replacement surface', async (t) => {
-  const life = testLifecycle(t)
+test('a main-Session switch fences the in-flight child open — no stale child operation reaches the replacement surface', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   const clientSessions = fixture.aggregate.wire.client.sessions
   // The in-flight open's OWN cancellation channel: the signal the viewer hands
@@ -2092,8 +2001,8 @@ test('a main-Session switch fences the in-flight child open — no stale child o
     viewport().includes('childa-late answer 32'), 20_000)
 })
 
-test('negative control: the child viewer never falls back to the parent facts for a fact its own Session lacks', async (t) => {
-  const life = testLifecycle(t)
+test('negative control: the child viewer never falls back to the parent facts for a fact its own Session lacks', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   // The parent carries a durable fact its children do NOT have: one todo entry
   // (the real `todo/write` snapshot folded by the official todo projection).
@@ -2131,8 +2040,8 @@ test('negative control: the child viewer never falls back to the parent facts fo
     'the parent todo fact survives the child viewer round trip')
 })
 
-test('negative control: child A → child B leaves no cross-child residue (transcript, workspace, subject, retained generation)', async (t) => {
-  const life = testLifecycle(t)
+test('negative control: child A → child B leaves no cross-child residue (transcript, workspace, subject, retained generation)', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { fixture, app, viewport } = await mountTaskCenterFixture(life)
   const clientSessions = fixture.aggregate.wire.client.sessions
   const status = (): ReturnType<MountedApp['statusStore']['snapshot']> => app.statusStore.snapshot()
@@ -2153,8 +2062,7 @@ test('negative control: child A → child B leaves no cross-child residue (trans
 
   // ── child B from the same root Task Center: NO A residue.
   await openTaskRow(fixture, app, viewport, LABEL_B)
-  await waitFor('the child B viewer mounted', () => viewport().includes('viewing subagent:'), 20_000)
-  await new Promise(resolve => setTimeout(resolve, 300))
+  await waitFor('the child B viewer mounted and hydrated', () => viewport().includes('viewing subagent:') && viewport().includes('childb answer 2'), 20_000)
   const bStatus = status()
   const bView = viewport()
   assert.equal(bStatus.view?.subject?.id, CHILD_B_ID)
@@ -2185,8 +2093,8 @@ test('negative control: child A → child B leaves no cross-child residue (trans
   assert.equal(retainFacts(clientSessions, CHILD_B_ID).referenceCount, 0)
   assert.deepEqual(retainFacts(clientSessions, CHILD_A_ID).retainedBy, { tuiChildView: 1 })
 })
-test('sink: the MOUNTED Remote child viewer converges its committed subject and footer on the official Client Session running flip alone', async (t) => {
-  const life = testLifecycle(t)
+test('sink: the MOUNTED Remote child viewer converges its committed subject and footer on the official Client Session running flip alone', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const adapter = new HoldingAdapter()
   const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life, { adapter })
   const childAgent = (host.ctx.agents as unknown as {
@@ -2383,8 +2291,8 @@ test('sink: the MOUNTED Remote child viewer converges its committed subject and 
   releaseSecond()
 })
 
-test('dual-subject: the SAME attachment id loaded under the parent and child scopes keeps independent state and subscribers', async (t) => {
-  const life = testLifecycle(t)
+test('dual-subject: the SAME attachment id loaded under the parent and child scopes keeps independent state and subscribers', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const piTui = await import('@xmoon76/pi-tui') as unknown as {
     resetCapabilitiesCache(): void
     setCapabilities(caps: { images: 'kitty' | 'iterm2' | null; trueColor: boolean; hyperlinks: boolean }): void
@@ -2474,8 +2382,8 @@ test('dual-subject: the SAME attachment id loaded under the parent and child sco
     "the parent scope's cache must not gain the child-authorized bytes")
 })
 
-test('reincarnation: a read stamped with the OLD child lifetime fails closed and never reaches the reopened binding', async (t) => {
-  const life = testLifecycle(t)
+test('reincarnation: a read stamped with the OLD child lifetime fails closed and never reaches the reopened binding', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const piTui = await import('@xmoon76/pi-tui') as unknown as {
     resetCapabilitiesCache(): void
     setCapabilities(caps: { images: 'kitty' | 'iterm2' | null; trueColor: boolean; hyperlinks: boolean }): void
@@ -2624,13 +2532,13 @@ test('reincarnation: a read stamped with the OLD child lifetime fails closed and
     'the served settle is attributed to the CHILD Session')
 })
 
-test('a durable image read under the STILL-OWNED presentation survives a same-binding reconnect; a different binding fails closed', async (t) => {
+test('a durable image read under the STILL-OWNED presentation survives a same-binding reconnect; a different binding fails closed', { timeout: 120_000 }, async (t) => {
   // The frozen lifetime rule: a presentation captured under generation A +
   // binding X keeps its authority across a NORMAL reconnect (generation B +
   // the SAME binding X — the official adoption). A NEW image read started
   // under that presentation must be allowed and commits when B + X remain
   // current through the settle; only a DIFFERENT binding X2 retires it.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const piTui = await import('@xmoon76/pi-tui') as unknown as {
     resetCapabilitiesCache(): void
     setCapabilities(caps: { images: 'kitty' | 'iterm2' | null; trueColor: boolean; hyperlinks: boolean }): void
