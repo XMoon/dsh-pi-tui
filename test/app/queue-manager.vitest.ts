@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { QueueManagerController, type QueueManagerPresentation } from '../../src/app/queue/manager.ts'
 import { queueTextOf } from '../../src/app/surface/pending-presentation.ts'
 import type { PendingInputItem, PendingInputReader, PendingInputSnapshot } from '../../src/runtime/pending-input-reader-port.ts'
@@ -184,12 +184,12 @@ test('a text-only occurrence opens Edit with the official textOf projection and 
   assert.equal(h.controller.view().selectedId, 'occ-1')
 })
 
-test('an attachment-bearing occurrence cannot be edited (raw content, not the display summary)', () => {
+test('an attachment-bearing occurrence refuses edit but supports exact remove and echo dismissal', async () => {
   const h = harness({
-    items: [item('occ-file', [
+    items: [{ ...item('occ-file', [
       { type: 'text', text: '📄 not a real file block' },
       { type: 'file', attachment: { attachmentId: 'a1', name: 'report.pdf', bytes: 128 * 1024 } },
-    ])],
+    ]), rpcId: 'req-file' }],
   })
   h.controller.open()
   assert.equal(h.controller.view().rows[0]?.textOnly, false)
@@ -197,18 +197,12 @@ test('an attachment-bearing occurrence cannot be edited (raw content, not the di
   assert.equal(h.controller.view().mode, 'browse', 'the edit page must not open')
   assert.equal(h.controller.view().notice?.text, 'Contains attachments · Editing unavailable')
   assert.deepEqual(h.writes, [])
-})
-
-test('a file-bearing occurrence is still deletable with exactly one remove', async () => {
-  const h = harness({
-    items: [item('occ-file', [{ type: 'file', attachment: { attachmentId: 'a1', name: 'report.pdf', bytes: 1 } }])],
-  })
-  h.controller.open()
   h.controller.startDelete()
   assert.equal(h.controller.view().mode, 'confirm-delete')
   h.controller.confirmDelete()
   await h.drain()
   assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-file', kind: 'remove' }])
+  assert.deepEqual(h.dismissed(), ['req-file'])
   assert.equal(h.controller.view().mode, 'browse')
 })
 
@@ -271,43 +265,22 @@ test('a cross-client edit between open and save is refused instead of overwritin
   assert.match(h.controller.view().notice?.text ?? '', /changed/u)
 })
 
-test('a rejected edit keeps the draft and the edit page open', async () => {
+test.each([
+  [{ kind: 'rejected', error: { code: 'gateway/bad-request', message: 'nope' } }, /Could not update.*nope/u],
+  [{ kind: 'indeterminate', error: { code: 'gateway/unknown', message: 'unknown' } }, /unknown/u],
+  [{ kind: 'cancelled' }, /cancelled/u],
+] as const)('a %s settlement preserves the edit and does not retry', async (outcome, notice) => {
   const h = harness({ items: [item('occ-1', [{ type: 'text', text: 'hello' }])] })
-  h.setOutcome({ kind: 'rejected', error: { code: 'gateway/bad-request', message: 'nope' } })
+  h.setOutcome(outcome)
   h.controller.open()
   h.controller.startEdit()
   h.controller.setDraft('new text')
   h.controller.save()
   await h.drain()
+  assert.equal(h.writes.length, 1)
   assert.equal(h.controller.view().mode, 'edit')
   assert.equal(h.controller.view().draft, 'new text')
-  assert.match(h.controller.view().notice?.text ?? '', /Could not update/u)
-  assert.match(h.controller.view().notice?.text ?? '', /nope/u)
-})
-
-test('an indeterminate settlement says unknown and never retries automatically', async () => {
-  const h = harness({ items: [item('occ-1', [{ type: 'text', text: 'hello' }])] })
-  h.setOutcome({ kind: 'indeterminate', error: { code: 'gateway/unknown', message: 'unknown' } })
-  h.controller.open()
-  h.controller.startEdit()
-  h.controller.setDraft('new text')
-  h.controller.save()
-  await h.drain()
-  assert.equal(h.writes.length, 1, 'exactly one attempt — no automatic replay')
-  assert.equal(h.controller.view().mode, 'edit')
-  assert.match(h.controller.view().notice?.text ?? '', /unknown/u)
-})
-
-test('a cancelled write is stated as cancelled and keeps the draft', async () => {
-  const h = harness({ items: [item('occ-1', [{ type: 'text', text: 'hello' }])] })
-  h.setOutcome({ kind: 'cancelled' })
-  h.controller.open()
-  h.controller.startEdit()
-  h.controller.setDraft('new text')
-  h.controller.save()
-  await h.drain()
-  assert.equal(h.controller.view().mode, 'edit')
-  assert.match(h.controller.view().notice?.text ?? '', /cancelled/u)
+  assert.match(h.controller.view().notice?.text ?? '', notice)
 })
 
 test('a second intent while a write is in flight is refused (one writer call)', async () => {
@@ -316,8 +289,10 @@ test('a second intent while a write is in flight is refused (one writer call)', 
   h.controller.open()
   h.controller.startEdit()
   h.controller.setDraft('one')
+  const release = h.holdWrites()
   h.controller.save()
   h.controller.save()
+  release()
   await h.drain()
   assert.equal(h.writes.length, 1)
 })
@@ -332,15 +307,6 @@ test('cross-client deletion before confirmation reports no-longer-queued and nev
   assert.deepEqual(h.writes, [], 'the stale occurrence id is never re-pointed at the new row')
   assert.equal(h.controller.view().mode, 'browse')
   assert.equal(h.controller.view().notice?.text, 'This message is no longer queued')
-})
-
-test('removing a queued occurrence dismisses its client-local submission echo', async () => {
-  const h = harness({ items: [{ id: 'occ-1', placement: 'queued', content: [{ type: 'text', text: 'queued' }], rpcId: 'req-1' }] })
-  h.controller.open()
-  h.controller.startDelete()
-  h.controller.confirmDelete()
-  await h.drain()
-  assert.deepEqual(h.dismissed(), ['req-1'], 'the `sending…` echo of the removed occurrence is settled')
 })
 
 test('entering a subagent viewer retires the open queue panel', () => {
@@ -399,22 +365,6 @@ test('a session-owner change retires the panel and a stale result never notifies
   assert.deepEqual(h.writes, [])
 })
 
-test('a vanished Dock row while Browse is open drops the prior highlight', () => {
-  const h = harness({
-    items: [item('a', [{ type: 'text', text: 'a' }]), item('b', [{ type: 'text', text: 'b' }])],
-  })
-  h.controller.open()
-  assert.equal(h.controller.view().selectedId, 'a')
-  h.controller.open({ initialItemId: 'gone' })
-  assert.equal(h.controller.view().mode, 'browse')
-  assert.equal(h.controller.view().selectedId, undefined, 'the previous highlight is not reused')
-  assert.equal(h.controller.view().notice?.text, 'This message is no longer queued')
-  h.controller.startEdit()
-  assert.equal(h.controller.view().mode, 'browse', 'Enter cannot edit the old selection')
-  assert.equal(h.controller.view().notice?.text, 'Select a queued message')
-  assert.deepEqual(h.writes, [])
-})
-
 test('the Dock preselection uses the exact Host id and a vanished id opens Browse with a notice', () => {
   const h = harness({
     items: [item('a', [{ type: 'text', text: 'a' }]), item('b', [{ type: 'text', text: 'b' }])],
@@ -422,8 +372,6 @@ test('the Dock preselection uses the exact Host id and a vanished id opens Brows
   h.controller.open({ initialItemId: 'b' })
   assert.equal(h.controller.view().selectedId, 'b')
   assert.equal(h.controller.view().notice, undefined)
-  h.controller.close()
-
   h.controller.open({ initialItemId: 'gone' })
   assert.equal(h.controller.view().mode, 'browse')
   assert.equal(h.controller.view().selectedId, undefined, 'a stale click never falls back to the first live row')
