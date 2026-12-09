@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   RemoteJobObservationPort,
   type RemoteJobKillResult,
@@ -164,7 +164,7 @@ test('an unowned job acquires no roster watch', () => {
   assert.equal(snapshots[0]?.status, 'running')
 })
 
-test('output updates re-emit the official bounded tail, preserving gapBefore', () => {
+test('the official live and terminal snapshots preserve the bounded tail and gap', () => {
   const jobs = jobsFixture()
   jobs.setRows('s1', [row()])
   jobs.setObserved('job-1', observed())
@@ -174,22 +174,26 @@ test('output updates re-emit the official bounded tail, preserving gapBefore', (
   assert.equal(snapshots[1]?.text, 'line one\nline two\n')
   assert.equal(snapshots[1]?.gapBefore, true)
   assert.equal(snapshots[1]?.settled, false)
+  jobs.setRows('s1', [row({ status: 'completed', detail: 'exit 0' })])
+  jobs.setObserved('job-1', observed({ text: 'line one\nline two\n', gapBefore: true, streaming: false }))
+  assert.deepEqual(snapshots.at(-1), {
+    jobId: 'job-1', kind: 'bash', label: 'Run the thing', status: 'completed',
+    detail: 'exit 0', text: 'line one\nline two\n', gapBefore: true, settled: true,
+  })
 })
 
-test('a terminal observation settles, and a failed one reports the error WITHOUT settling', () => {
-  const jobs = jobsFixture()
-  jobs.setRows('s1', [row({ status: 'completed' })])
-  jobs.setObserved('job-1', observed({ streaming: false, text: 'done\n' }))
-  const { snapshots } = observe(new RemoteJobObservationPort(jobs), 's1')
-  assert.equal(snapshots[0]?.settled, true)
-  assert.equal(snapshots[0]?.error, undefined)
-
+test('an observation failure preserves the retained output without reporting settlement', () => {
   const failed = jobsFixture()
-  failed.setRows('s1', [row({ status: 'failed' })])
-  failed.setObserved('job-1', observed({ streaming: false, error: 'stream reset' }))
+  failed.setRows('s1', [row()])
+  failed.setObserved('job-1', observed({ text: 'retained tail', gapBefore: true, streaming: false, error: 'stream broke' }))
   const failing = observe(new RemoteJobObservationPort(failed), 's1')
-  assert.equal(failing.snapshots[0]?.settled, false, 'an observation failure is not a settlement')
-  assert.equal(failing.snapshots[0]?.error, 'stream reset')
+  assert.deepEqual(failing.snapshots[0], {
+    jobId: 'job-1', kind: 'bash', label: 'Run the thing', status: 'running',
+    text: 'retained tail', gapBefore: true, settled: false, error: 'stream broke',
+  })
+  failed.setRows('s1', [row({ status: 'failed' })])
+  assert.equal(failing.snapshots.at(-1)?.settled, false, 'terminal roster status alone does not prove a successful follow settlement')
+  failing.close()
 })
 
 test('row metadata updates are reflected, and a roster that drops the row keeps the last metadata', () => {

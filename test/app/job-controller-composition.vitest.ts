@@ -1,21 +1,7 @@
-/**
- * rc.2 real-composition JobController proof (implementation plan §12.3).
- *
- * The pi-tui bundle mounts the official `job-controller` row
- * (`@deepseek-ai/dsh-api-job-controller`, asserted from `cordis.patch.yml` by
- * the adapter suite). This test composes the REAL upstream job stack — the
- * official `LocalJobRegistry` + `JobController` host service — and drives the
- * TUI's `DirectJobObservationPort` against it:
- *
- * - `ctx.jobController` exists and `follow()` opens for a real registered job;
- * - the observer is NON-CONSUMING: the model-side `jobs.read()` cursor is
- *   untouched, so the model still receives every unread byte afterwards.
- *
- * @module @xmoon76/dsh-pi-tui/job-controller-composition.test
- */
+/** Direct observation and Stop against the official non-consuming JobController and registry. */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
@@ -29,15 +15,14 @@ import type { JobHandle, JobOutcome } from '@deepseek-ai/dsh-jobs'
 import { DirectJobObservationPort } from '../../src/runtime/direct/job-observation-direct.ts'
 import type { JobObservedSnapshot } from '../../src/runtime/job-observation-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
 
-async function flush(times = 12): Promise<void> {
-  for (let index = 0; index < times; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
-
-test('the real job stack composes ctx.jobController and observation is non-consuming', async () => {
+test('independent Direct observers leave the model cursor intact and converge on the real Stop', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
+  life.defer(() => ctx.fiber.dispose())
   // DSH 0.2.2: AgentRegistry injects `sessionProjections` (it registers the
   // turn-boundary projection in its own init), so the registry must be mounted
   // for the `agents` service to activate.
@@ -51,6 +36,7 @@ test('the real job stack composes ctx.jobController and observation is non-consu
   // Register a live agent for the observing session (the registry fences reads
   // by owning session, so a real caller identity must exist).
   const scopeFiber = ctx.plugin(() => {})
+  life.defer(() => scopeFiber.dispose())
   const id = SessionId('job-composition-session')
   const agent: Agent = {
     id,
@@ -90,28 +76,40 @@ test('the real job stack composes ctx.jobController and observation is non-consu
   })
   handle.append('retained line one\n')
   handle.append('retained line two\n')
-
-  const controller = (ctx as unknown as { jobController: unknown }).jobController
-  assert.ok(controller !== undefined, 'the real composition exposes ctx.jobController')
+  life.defer(() => { settle({ status: 'killed' }) })
 
   const port = new DirectJobObservationPort(ctx as never, diag)
   const seen: JobObservedSnapshot[] = []
   const close = port.open('job-composition-session', String(jobId), snapshot => seen.push(snapshot))
-  await flush()
-  const observed = seen.at(-1)
-  assert.ok(observed !== undefined, 'follow() opens for a real registered job')
-  assert.equal(observed.label, 'composition probe')
-  assert.equal(observed.text, 'retained line one\nretained line two\n')
+  life.defer(close)
+  const second: JobObservedSnapshot[] = []
+  const closeSecond = port.open(String(id), String(jobId), snapshot => second.push(snapshot))
+  life.defer(closeSecond)
+  const expected = {
+    jobId: String(jobId), kind: 'bash', label: 'composition probe', status: 'running',
+    text: 'retained line one\nretained line two\n', gapBefore: false, settled: false,
+  }
+  await vi.waitFor(() => {
+    assert.deepEqual(seen.at(-1), expected)
+    assert.deepEqual(second.at(-1), expected)
+  })
+  close()
+  const closedSnapshot = seen.at(-1)
+  handle.append('live output\n')
+  await vi.waitFor(() => assert.equal(second.at(-1)?.text, expected.text + 'live output\n'))
+  assert.equal(seen.at(-1), closedSnapshot, 'closing one observer does not close the other')
 
   // The observer read only the retained ring: the model-facing consuming read
   // is untouched and still hands out every byte.
   const modelRead = ctx.jobs.read(jobId, id)
-  assert.equal(modelRead.chunks.map(chunk => chunk.text).join(''), 'retained line one\nretained line two\n',
+  assert.equal(modelRead.chunks.map(chunk => chunk.text).join(''), expected.text + 'live output\n',
     'the model cursor is unchanged by the TUI observation')
 
-  close()
-  settle({ status: 'completed', result: 'done' })
-  await flush()
-  await scopeFiber.dispose()
-  await ctx.fiber.dispose()
+  assert.deepEqual(await port.stop(String(id), String(jobId)), { kind: 'requested' })
+  await vi.waitFor(() => assert.deepEqual(second.at(-1), {
+    ...expected, status: 'killed', detail: 'cancelled by the user',
+    text: expected.text + 'live output\n', settled: true,
+  }))
+  assert.deepEqual(await port.stop(String(id), String(jobId)), { kind: 'already-finished' })
+  assert.deepEqual(await port.stop(String(id), 'missing-job'), { kind: 'not-found' })
 })
