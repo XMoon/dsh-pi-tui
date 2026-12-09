@@ -640,12 +640,12 @@ reading that same snapshot on demand. A renderer that presents no recall UI
 keeps the same projection without painting it. The hydration reseed reconciles
 them:
 
-- the scope is OPEN FROM CONSTRUCTION: the SESSIONLESS POOL is a real scope (a
-  deferred start, and the Remote startup resume whose `remote.read` await leaves
-  the terminal accepting input). The first published owner ADOPTS the pool's
-  entries — a pool submission's row is written under the new Session, so the
-  snapshot cannot carry it yet — and the resume publication needs no call at all
-  (the pool is already open; that owner's reseed commits it);
+- the scope is OPEN FROM CONSTRUCTION: the SESSIONLESS POOL is a real scope
+  for a deferred start. The first published owner ADOPTS the pool's entries
+  whose submission belongs to that Session. A startup Resume publishes before
+  mount, so the application binds the mounted Direct recall scope to that
+  Session before the asynchronous cold read. Its accepted inputs are never
+  sessionless pool entries;
 - `beginInputHistoryScope(owner)` runs at the synchronous publication seam of the
   ordinary transition, the fork adoption and the first-session creation. A
   REPLACED owner's entries are dropped with the scope, so Session A's input can

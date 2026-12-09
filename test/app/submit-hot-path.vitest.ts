@@ -28,6 +28,7 @@ import { apply as applyExtensionHost, PI_TUI_EXTENSIONS_SERVICE } from '../../sr
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
+import { FileHistorySearchSource } from '../../src/client/history/search.ts'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -5637,19 +5638,19 @@ test('collision recovery clears only the COMMAND health record, never a same-id 
 // an advertised command the fresh session's catalog really lacks must hand the
 // COMPLETE submitted line back to the editor instead of dropping it.
 
-/** Wrap the editor-recall reseed so every hydration commit's snapshot AND the
- *  recall it commits are captured at that exact moment: a later reseed can
+/** Wrap the editor-recall reseed so each owner's committed recall is captured
+ *  at that exact moment: a later reseed can
  *  otherwise repair an earlier loss and hide it, so the decisive assertion must
  *  read the commit that actually dropped (or kept) the input. */
 function probeRecallCommits(
   app: TuiApp,
-): { readonly entries: readonly string[]; readonly recall: readonly string[] }[] {
-  const commits: { readonly entries: readonly string[]; readonly recall: readonly string[] }[] = []
+): { readonly owner: string | undefined; readonly recall: readonly string[] }[] {
+  const commits: { readonly owner: string | undefined; readonly recall: readonly string[] }[] = []
   const original = app.resetInputHistory.bind(app)
-  app.resetInputHistory = ((entries: readonly string[], owner?: string) => {
-    original(entries, owner)
-    commits.push({ entries: [...entries], recall: [...app.getInputHistory()] })
-  }) as typeof app.resetInputHistory
+  app.resetInputHistory = (...args: Parameters<typeof app.resetInputHistory>) => {
+    original(...args)
+    commits.push({ owner: args[1], recall: [...app.getInputHistory()] })
+  }
   return commits
 }
 
@@ -5825,7 +5826,7 @@ test('in-window composer submissions end stale with their draft retained; legacy
     releaseNewWhenIdle()
   }
   if (transition !== undefined) await transition
-  assert.equal(await drainUntil(() => hydrationCommits.length > 0, 5_000), true,
+  assert.equal(await drainUntil(() => hydrationCommits.some(commit => commit.owner === harness.createdSessionIds[0]), 5_000), true,
     'the fresh session hydration committed')
   // The stale rule: the attempt is refused by the write admission it was
   // waiting on (the transition barrier) — the draft stays and no row or recall
@@ -5854,7 +5855,7 @@ test('in-window composer submissions end stale with their draft retained; legacy
     'the legacy row is not duplicated by the reconcile')
 })
 
-test('inputs accepted while the fresh /new session hydrates survive ↑ recall, in order and exactly once', { timeout: 60_000 }, async (t) => {
+test('switching from a resumed Session with pending recall to /new keeps accepted input scoped and recalled exactly once', { timeout: 60_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-new-hydration-history-')
   const previousHome = process.env.DSH_HOME
@@ -5869,7 +5870,25 @@ test('inputs accepted while the fresh /new session hydrates survive ↑ recall, 
   const context = new Context()
   life.defer(() => disposeContext(context))
   const harness = makeHarness(home, { id: 'history-session-a', events: sessionEvents('resumed answer') })
+  // Hold only A's real cold read. A can accept input before the detached
+  // read commits, and /new must not adopt A's occurrences as a sessionless pool.
+  let releaseOldRecall!: () => void
+  const oldRecallGate = new Promise<void>(resolve => { releaseOldRecall = resolve })
+  let oldRecallSignal: AbortSignal | undefined
+  const readRecall = FileHistorySearchSource.prototype.readSessionRecall
+  FileHistorySearchSource.prototype.readSessionRecall = async function (sessionId, signal) {
+    if (sessionId === 'history-session-a') {
+      oldRecallSignal = signal
+      await oldRecallGate
+    }
+    return readRecall.call(this, sessionId, signal)
+  }
+  life.defer(() => {
+    FileHistorySearchSource.prototype.readSessionRecall = readRecall
+    releaseOldRecall()
+  })
   const mounted = await mountRunner(context, home, harness, { sessionId: 'history-session-a' })
+  assert.ok(oldRecallSignal, 'the resumed Session has a pending cold recall read')
   assert.deepEqual([...mounted.app.getInputHistory()], [], 'the resumed session starts with no recalled input')
   // One row OWNED by session A, so the Ctrl+R scopes have an exclusion witness.
   mounted.app.setDraft('session A only')
@@ -5877,6 +5896,8 @@ test('inputs accepted while the fresh /new session hydrates survive ↑ recall, 
   assert.equal(await drainUntil(() => loadHistoryRecords(historyFilePath(home, home))
     .some(row => row.content === 'session A only' && row.sessionId === 'history-session-a'), 10_000), true,
   'session A owns its own recall row')
+  assert.equal(await drainUntil(() => mounted.app.getInputHistory().includes('session A only'), 5_000), true,
+    'the accepted input is recallable in A before its cold read commits')
 
   // The hydration-commit probe (the repo's real-consumer patch pattern): record
   // every editor-recall reseed the presentation owner commits, so the test can
@@ -5897,9 +5918,10 @@ test('inputs accepted while the fresh /new session hydrates survive ↑ recall, 
     // fresh owner was already PUBLISHED while its hydration has not committed.
     assert.equal(await drainUntil(() => harness.host.cancelCalls >= 1, 5_000), true,
       'the /new transition must retire the old owner after publishing the fresh one')
-    assert.equal(hydrationCommits.length, 0, 'the fresh session hydration must still be pending')
-    // The publication→hydration window: the editor accepts a submission for the
-    // FRESH session, and the UI recall records it synchronously.
+    assert.equal(hydrationCommits.length, 0, 'both cold recall commits are still pending')
+    assert.ok(!mounted.app.getInputHistory().includes('session A only'),
+      'publication immediately retires A recall even before B hydrates')
+    // The publication→hydration window: submit for the FRESH session.
     mounted.app.setDraft('/wf longer-than-one-line prompt')
     ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
     // PR2: the recall occurrence completes at the Host ACCEPTANCE, not at the
@@ -5916,18 +5938,21 @@ test('inputs accepted while the fresh /new session hydrates survive ↑ recall, 
   assert.ok(sessionId !== undefined, 'the fresh session must be created')
   // The fresh session's hydration has COMMITTED (the recall was reseeded from its
   // disk snapshot) …
-  assert.equal(await drainUntil(() => hydrationCommits.length > 0, 5_000), true,
+  assert.equal(await drainUntil(() => hydrationCommits.some(commit => commit.owner === sessionId), 5_000), true,
     'the fresh session hydration must commit')
+  assert.equal(oldRecallSignal.aborted, true, 'B hydration cancels A cold recall')
+  releaseOldRecall()
   // PR2: the hydration commit runs BEFORE the submission's acceptance (the
   // write waits behind the transition), so its snapshot may legitimately be
   // empty; the decisive fact is the acceptance-boundary recall projection,
   // which must hold the input exactly once (never duplicated by the reseed).
-  assert.ok(!hydrationCommits[0]!.recall.includes('session A only'),
-    `the previous Session's row never leaks into the fresh recall: ${JSON.stringify(hydrationCommits[0]?.recall)}`)
+  const freshCommit = hydrationCommits.find(commit => commit.owner === sessionId)!
+  assert.ok(!freshCommit.recall.includes('session A only'),
+    `the previous Session's row never leaks into the fresh recall: ${JSON.stringify(freshCommit.recall)}`)
   assert.equal(await drainUntil(() =>
     [...mounted.app.getInputHistory()].includes('/wf longer-than-one-line prompt'), 10_000), true,
   'the released submission reaches the UI recall at its acceptance boundary')
-  assert.deepEqual([...mounted.app.getInputHistory()].filter(entry => entry === '/wf longer-than-one-line prompt'),
+  assert.deepEqual([...mounted.app.getInputHistory()],
     ['/wf longer-than-one-line prompt'],
     `the accepted input stays in the recall exactly once: ${JSON.stringify(mounted.app.getInputHistory())}`)
   // H1 sink: the REAL ↑ gesture recalls it into the editor.
@@ -6016,7 +6041,7 @@ test('submissions the fresh session already persisted are not duplicated by the 
     releaseNewWhenIdle()
   }
   if (transition !== undefined) await transition
-  assert.equal(await drainUntil(() => hydrationCommits.length > 0, 5_000), true,
+  assert.equal(await drainUntil(() => hydrationCommits.some(commit => commit.owner === harness.createdSessionIds[0]), 5_000), true,
     'the fresh session hydration committed')
   // The reconcile invariant: every covered row appears exactly once in the
   // recall window and exactly once on disk (no doubled projection).
@@ -6059,7 +6084,7 @@ test('a deferred start keeps its FIRST prompt in ↑ after the first-session hyd
     'the deferred start created its Session')
   const sessionId = harness.createdSessionIds[0]
   assert.ok(sessionId !== undefined, 'the created Session id is known')
-  assert.equal(await drainUntil(() => hydrationCommits.length > 0, 5_000), true,
+  assert.equal(await drainUntil(() => hydrationCommits.some(commit => commit.owner === sessionId), 5_000), true,
     'the first-session hydration committed')
   assert.equal(await drainUntil(() => harness.host.followedUp.length > 0, 5_000), true,
     'the first prompt reached the fresh agent')
@@ -6519,7 +6544,7 @@ test('observational: the CWD-level skip spans Sessions while the recall window k
   // The CONTROL: a different text in the same window writes a row.
   mounted.app.setDraft('fresh text')
   ;(mounted.app as unknown as { submitDraft(): void }).submitDraft()
-  assert.equal(await drainUntil(() => hydrationCommits.length > 0, 5_000), true,
+  assert.equal(await drainUntil(() => hydrationCommits.some(commit => commit.owner === harness.createdSessionIds[0]), 5_000), true,
     'the fresh session hydration committed')
   const freshSessionId = harness.createdSessionIds[0]
   assert.ok(freshSessionId !== undefined, 'the fresh session id is known')
@@ -6569,7 +6594,7 @@ test('after /new fully settles, an ordinary submission is recalled by ↑ exactl
   // The whole /new transaction settles: the fresh session exists, its hydration
   // reseeded ↕ recall, and the command plane recorded the execution.
   assert.equal(await drainUntil(() => harness.createdSessionIds.length === 1, 5_000), true, 'the fresh session exists')
-  assert.equal(await drainUntil(() => hydrationCommits.length > 0 && harness.executed.length === 1, 5_000), true,
+  assert.equal(await drainUntil(() => hydrationCommits.some(commit => commit.owner === harness.createdSessionIds[0]) && harness.executed.length === 1, 5_000), true,
     'the fresh session hydration and the /new command settlement completed')
 
   mounted.app.setDraft('plain stable input')
