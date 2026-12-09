@@ -5503,13 +5503,13 @@
     "test/tui-app.test.ts: fullscreen todo: a session switch resets the click-coalescing window (a fresh click in the new session must never be swallowed by the old session's window)",
     "test/workflow-ui.vitest.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)",
     "test/domain/transcript-rendering.vitest.ts: a PTC sub-call press cannot transfer after a sibling settle reflow (per-row semantic hit identity)",
-    "test/image-collapse.test.ts: an attachment press cannot transfer to a sibling after an async image growth (per-row semantic hit identity)",
-    "test/image-collapse.test.ts: an async image load that settles between frames repaints automatically (the thumbnail's loader-notify clears the cache AND schedules the next frame)",
-    "test/image-collapse.test.ts: a live out-of-order image close cannot transfer collapse state to the earlier occurrence (stable occurrence rank: open opaque image blocks reserve a rank)",
-    "test/image-collapse.test.ts: a live out-of-order image close cannot transfer a press to the earlier occurrence (the press fence shares the stable occurrence rank)",
+    "test/client/image-collapse.vitest.ts: an attachment press cannot transfer to a sibling after an async image growth (per-row semantic hit identity)",
+    "test/client/image-collapse.vitest.ts: an async image load that settles between frames repaints automatically (the thumbnail's loader-notify clears the cache AND schedules the next frame)",
+    "test/client/image-collapse.vitest.ts: a live out-of-order image close cannot transfer collapse state to the earlier occurrence (stable occurrence rank: open opaque image blocks reserve a rank)",
+    "test/client/image-collapse.vitest.ts: a live out-of-order image close cannot transfer a press to the earlier occurrence (the press fence shares the stable occurrence rank)",
     "test/transcript.vitest.ts: live projection follows first-seen stream order, not numeric index order (canonical BlockAssembler parity)",
-    "test/image-collapse.test.ts: a later first-seen lower-index image cannot inherit an earlier occurrence's collapse (first-seen occurrence rank)",
-    "test/image-collapse.test.ts: a later first-seen lower-index image cannot receive a stale press (first-seen occurrence rank)"
+    "test/client/image-collapse.vitest.ts: a later first-seen lower-index image cannot inherit an earlier occurrence's collapse (first-seen occurrence rank)",
+    "test/client/image-collapse.vitest.ts: a later first-seen lower-index image cannot receive a stale press (first-seen occurrence rank)"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6040,7 +6040,7 @@
       "The PR #230 ownership lifecycle is preserved: while the TuiApp does not own the terminal the desired state is only folded, and every screen (re)start re-asserts the CURRENT effective state.",
       "The terminalProgress preference gates only the physical write: setTerminalProgressEnabled(false) asserts one clear and then suppresses active/paused writes while the desired logical state keeps folding; (re)enabling reprojects the current effective state immediately, and an acquisition while disabled asserts clear. It is a presentation gate, never a second Agent-state authority."
      ],
-     "notes": "Guarded by test/terminal-progress-lifecycle.test.ts (the Tern waiting_input section: the real Agent-port positives, the /login local negative, the CONTINUED live->continued handover negative, the FIFO handover flips and the lifecycle restores; plus the terminalProgress on/off gate) and test/tern-terminal.test.ts (the pure mapping)."
+     "notes": "Guarded by test/app/terminal-progress-lifecycle.vitest.ts (the Tern waiting_input section: the real Agent-port positives, the /login local negative, the CONTINUED live->continued handover negative, the FIFO handover flips and the lifecycle restores; plus the terminalProgress on/off gate) and test/app/tern-terminal.vitest.ts (the pure mapping)."
     },
     "publicExtension": {
      "audited": true,
@@ -6080,8 +6080,8 @@
     "packages/pi-tui/test/terminal.test.ts: stop() clears a one-shot indeterminate state and leaves no timer (X059)",
     "packages/pi-tui/test/terminal.test.ts: stop() clears an ACTIVE heartbeat state and leaves no interval (X059)",
     "packages/pi-tui/test/terminal.test.ts: stop() after an explicit clear writes no second clear (X059)",
-    "test/tern-terminal.test.ts: the Tern progress state needs a wait phase AND a proven Agent-blocking wait",
-    "test/terminal-progress-lifecycle.test.ts: the Tern waiting_input section (real Agent approval/question positives, plan review, parked attention, the /login local negative, the CONTINUED live->continued handover negative, the FIFO handover flips, owner fence, stop/$EDITOR/fullscreen restores), the terminalProgress on/off presentation gate (disable asserts one clear and suppresses active/paused writes, re-enable reprojects the current truth, acquisition while off asserts clear, the desired state keeps folding while suppressed) and the real-OSC disposal case pinned to Ghostty (heartbeat interval + teardown)",
+    "test/app/tern-terminal.vitest.ts: the Tern progress state needs a wait phase AND a proven Agent-blocking wait",
+    "test/app/terminal-progress-lifecycle.vitest.ts: the Tern waiting_input section (real Agent approval/question positives, parked attention, the /login local negative, the CONTINUED live->continued handover negative, the FIFO handover flips, owner fence, stop/$EDITOR/fullscreen restores), the terminalProgress on/off presentation gate (disable asserts one clear and suppresses active/paused writes, re-enable reprojects the current truth, acquisition while off asserts clear, the desired state keeps folding while suppressed) and the real-OSC disposal case pinned to Ghostty (heartbeat interval + teardown)",
     "test/terminal-progress-settings.test.ts: the terminalProgress parser default/invalid fallbacks and the /settings row (default render, invalid fallback, immediate runtime setter, whole-document persistence, reopen)"
    ],
    "upstream": {
@@ -6586,7 +6586,7 @@
    },
    "tests": [
     "packages/pi-tui/test/editor.test.ts: submitValue reserves before the clear and releases after the synchronous dispatch; a throwing hook aborts before any clear; a throwing onSubmit still releases exactly once; onUndoHistoryRetired fires after the undo clear and before onChange (Enter + the host clear seam) and never for clearHistory/setText; replaceTextUndoable records one real edit (Undo restores the removed text, surviving paste entries keep their content, unchanged text records nothing); undoImagePlaceholders reports canonical raw-text and paste-body references, ignores hand-edited tokens, drops popped/retired placeholders, and its paste cache is bounded, image-only and recomputed on a miss.",
-    "test/client/draft-image-preview-tui.test.ts: the app/store lifecycle matrix (Enter/Ctrl+Enter bridge, x→Undo→x lease idempotency, x immediately after insertion is undoable, successful Ctrl+S steer retires the history and cannot resurrect a consumed image, failed steer restores real bytes, bounded retention eviction through the owner, live-vs-retention classification, seat handoff, session switch, dispose).",
+    "test/client/draft-image-preview-tui.vitest.ts: the app/store lifecycle matrix (Enter/Ctrl+Enter bridge, x→Undo→x lease idempotency, x immediately after insertion is undoable, successful Ctrl+S steer retires the history and cannot resurrect a consumed image, failed steer restores real bytes, bounded retention eviction through the owner, live-vs-retention classification, seat handoff, session switch, dispose).",
     "test/client/draft-image-submit-lifecycle.test.ts: the REAL Editor→TuiApp→SubmissionController→bindSubmissionRuntime→preparePrompt→writer path for nine pinned images (success), accelerated submit, async writer rejection and deferred session-create failure (restore before release)."
    ],
    "upstream": {
@@ -6682,8 +6682,8 @@
    },
    "tests": [
     "packages/pi-tui/test/terminal-image.test.ts: the existing registrar/reader round-trip and the metadata-driven crop assertions still pass unchanged (the export adds no behaviour).",
-    "test/tui/kitty-native-protocol.test.ts: the managed anchor keeps its `c`/`r`/`i` controls, so the registered row and the painted row cannot disagree.",
-    "test/integration/kitty-native-screen.test.ts: the managed placement on a real TuiMainScreen/TuiAltScreen keeps the Core as the only upload/retirement authority after registration."
+    "test/tui/kitty-native-protocol.vitest.ts: the managed anchor keeps its `c`/`r`/`i` controls, so the registered row and the painted row cannot disagree.",
+    "test/integration/kitty-native-screen.vitest.ts: the managed placement on a real TuiMainScreen/TuiAltScreen keeps the Core as the only upload/retirement authority after registration."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6775,7 +6775,7 @@
    },
    "tests": [
     "packages/pi-tui/test/stop-exception-safety.test.ts: each step still runs when an earlier one throws, the first failure wins, a recovery-only failure is reported, and the success path keeps its order.",
-    "test/integration/kitty-native-screen.test.ts: a real TuiAltScreen whose global cleanup write fails still calls showCursor/terminal.stop, still emits ?1049l, keeps the original error and leaves the Core ownership uncommitted (both preserveScreen modes); a normal main-screen stop is unaffected."
+    "test/integration/kitty-native-screen.vitest.ts: a real TuiAltScreen whose global cleanup write fails still calls showCursor/terminal.stop, still emits ?1049l, keeps the original error and leaves the Core ownership uncommitted (both preserveScreen modes); a normal main-screen stop is unaffected."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6879,7 +6879,7 @@
    },
    "tests": [
     "packages/pi-tui/test/layout.test.ts: a marked clipped anchor is relocated once onto the first visible placeholder row with the exact bytes; a visible marked anchor is not duplicated and its marker is stripped; a complete unmarked foreign virtual image is never moved; a managed/foreign adjacent pair moves only the managed anchor; marker/anchor id mismatch and malformed markers fail fast; identity-color mismatch, bare anchors, fully invisible images and the 297-row boundary are covered.",
-    "test/integration/kitty-tmux-screen.test.ts: a real TuiAltScreen + ScrollView first mounts the TmuxKittyImage while already mid-content; the first visible frame carries a=t before exactly one a=p,U=1 and real placeholder cells; Main first paint strips the marker through the facade; a complete foreign virtual image stays unrelocated; the marker never leaks across every split byte; the same image component's revoked fallback plus a queued retirement still writes.",
+    "test/integration/kitty-tmux-screen.vitest.ts: a real TuiAltScreen + ScrollView first mounts the TmuxKittyImage while already mid-content; the first visible frame carries a=t before exactly one a=p,U=1 and real placeholder cells; Main first paint strips the marker through the facade; a complete foreign virtual image stays unrelocated; the marker never leaks across every split byte; the same image component's revoked fallback plus a queued retirement still writes.",
     "External E3 evidence (repo-external): the real-Screen first-middle path in a real Kitty 0.41.1 + tmux 3.5a window, with outer raw, stage offsets, a screenshot of pixels on the first visible frame and zero provenance-marker bytes in terminal/outer/pane streams."
    ],
    "upstream": {
@@ -7185,7 +7185,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: X070 — a kitty instance override emits Kitty placement cleanup while the process capability remains unchanged; no override keeps the static capability behavior.",
-    "test/integration/kitty-zellij-screen.test.ts: a delayed Zellij OK with fork images null/iterm2 enters Alt first, then paints; Alt image removal emits an own-id placement delete, Alt stop releases the own id, no global delete/2J/foreign id is emitted, repeated Main↔Alt entries stay managed, and a denied live query stays payload-free."
+    "test/integration/kitty-zellij-screen.vitest.ts: a delayed Zellij OK with fork images null/iterm2 enters Alt first, then paints; Alt image removal emits an own-id placement delete, Alt stop releases the own id, no global delete/2J/foreign id is emitted, repeated Main↔Alt entries stay managed, and a denied live query stays payload-free."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -7284,7 +7284,7 @@
    },
    "tests": [
     "packages/pi-tui/test/terminal.test.ts: X071 - the DA1 the keyboard sentinel consumes still yields exactly one positive observation; 14/42 without a whole 4 token is negative; a late subscriber receives the known answer; a repeated answer does not notify twice; stop()/start() keeps one physical-terminal fact; unsubscribe is idempotent; CSI 16t, OSC 11 and plain keys never change the observation; a fragmented DA1 is reassembled into one observation and never leaks to the editor.",
-    "test/tui/sixel-capability.test.ts: the real ProcessTerminal DA1 stream drives createDirectSixelCapability through the production hook (positive, negative, and no-reply), and static denials (PI_IMAGE_PROTOCOL none/0, explicit legacy, detected legacy, tmux/Zellij/Screen/Herdr) attach no observer."
+    "test/tui/sixel-capability.vitest.ts: the real ProcessTerminal DA1 stream drives createDirectSixelCapability through the production hook (positive, negative, and no-reply), and static denials (PI_IMAGE_PROTOCOL none/0, explicit legacy, detected legacy, tmux/Zellij/Screen/Herdr) attach no observer."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -7302,7 +7302,7 @@
    "retirement": {
     "conditions": [
      "Retire when upstream exposes an equivalent passive terminal-capability observation on the DA1 parse boundary, or when the Direct SIXEL capability path is removed and no host consumer reads the hook.",
-     "Retirement must re-run the X071 fork group in packages/pi-tui/test/terminal.test.ts and the production-path cases in test/tui/sixel-capability.test.ts."
+     "Retirement must re-run the X071 fork group in packages/pi-tui/test/terminal.test.ts and the production-path cases in test/tui/sixel-capability.vitest.ts."
     ],
     "replacementMapping": [],
     "evidence": []
@@ -7389,9 +7389,9 @@
    "tests": [
     "packages/pi-tui/test/tui-cell-size-input.test.ts: X072 - queryCellSizeForSixel() sends nothing before start() and exactly one `CSI 16t` after it; the real `CSI 6;40;20t` reply reaches an observer once with the parsed value; unsubscribe stops delivery; the single parser still updates getCellDimensions().",
     "packages/pi-tui/test/tui-sixel-main.test.ts: an unregistered DCS is never treated as an image (the fallback/overlay cases), and a registered one is never normalized.",
-    "test/client/sixel-image.test.ts: the registry answers only exact encoded strings; an unrelated well-formed DCS is refused.",
-    "test/client/sixel-image.test.ts: a candidate is a per-occurrence identity bound BEFORE any encode; a forged token-like text is never a candidate (per-owner nonce); a frame that demands only the 17th occurrence releases the sixteen off-screen records and paints it; seventeen visible blocks keep the hard budget with the newest winning; a released occurrence's ready crop record is unregistered too (registry returns to baseline).",
-    "test/integration/sixel-direct-screen.test.ts: exiting fullscreen replays the fallback text, never the internal marker; 24 distinct images through the real app chain."
+    "test/client/sixel-image.vitest.ts: the registry answers only exact encoded strings; an unrelated well-formed DCS is refused.",
+    "test/client/sixel-image.vitest.ts: a candidate is a per-occurrence identity bound BEFORE any encode; a forged token-like text is never a candidate (per-owner nonce); a frame that demands only the 17th occurrence releases the sixteen off-screen records and paints it; seventeen visible blocks keep the hard budget with the newest winning; a released occurrence's ready crop record is unregistered too (registry returns to baseline).",
+    "test/integration/sixel-direct-screen.vitest.ts: exiting fullscreen replays the fallback text, never the internal marker; 24 distinct images through the real app chain."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -7410,7 +7410,7 @@
    "retirement": {
     "conditions": [
      "Retire when upstream exposes a physical-Screen hook that distinguishes an owner-encoded raster from untrusted text, or when the Direct SIXEL product path is removed.",
-     "Retirement must re-run the X072 case in packages/pi-tui/test/tui-cell-size-input.test.ts plus the sixel cases of tui-sixel-main.test.ts and test/client/sixel-image.test.ts."
+     "Retirement must re-run the X072 case in packages/pi-tui/test/tui-cell-size-input.test.ts plus the sixel cases of tui-sixel-main.test.ts and test/client/sixel-image.vitest.ts."
     ],
     "replacementMapping": [],
     "evidence": []
@@ -7609,7 +7609,7 @@
     "packages/pi-tui/test/tui-alt-screen.test.ts and layout.test.ts upstream groups: the Kitty crop, virtual-placement and iTerm2 cases stay green without a port.",
     "packages/pi-tui/test/tui-alt-screen.test.ts: X074 review-round guards — a DCS wider than the terminal keeps its ST through the width clamp; the jump-to-end indicator yields an anchor row instead of splicing it; a press-drag selection across a block never rewrites the anchor row and never copies it; and the search INDEX never contains a trusted DCS, so a command substring finds nothing (the row is kept empty to preserve every other row's index).",
     "packages/pi-tui/test/tui-alt-screen.test.ts: a candidate block covered by a scrollbar/overlay yields (its demand is dropped from the grant set); search indexes candidate rows as empty; copy skips them.",
-    "test/integration/sixel-direct-screen.test.ts: 24 distinct transcript images — the newest visible image paints on both screens, scrolling to the top re-encodes the first source after its record was released, and scrolling back down paints the newest again; exiting fullscreen replays fallback text, never a candidate marker. packages/pi-tui/test/tui-alt-screen.test.ts keeps the clear-vs-rewrite and crop/paint-order regressions on the candidate path."
+    "test/integration/sixel-direct-screen.vitest.ts: 24 distinct transcript images — the newest visible image paints on both screens, scrolling to the top re-encodes the first source after its record was released, and scrolling back down paints the newest again; exiting fullscreen replays fallback text, never a candidate marker. packages/pi-tui/test/tui-alt-screen.test.ts keeps the clear-vs-rewrite and crop/paint-order regressions on the candidate path."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -7936,12 +7936,12 @@
    "tests": [
     "packages/pi-tui/test/tui-render.test.ts: X077 - a native placement covered on its anchor row yields the overlay and restores after close; a body-row hit yields the whole placement; an uncovered block above the changed range is neither deleted nor repainted; a legacy `a=T` Image line follows the same preemption; upload-only, virtual, iTerm2 and plain lines keep their exact bytes and their existing compositing; a visible overlay renders once per frame and opening/closing emits no `CSI 2J`/`CSI 3J`; a frame with no visible overlay, only hidden overlays or a zero-height overlay emits no extra Kitty APC and no destructive clear.",
     "packages/pi-tui/test/tui-alt-screen.test.ts: X077 - a displayed native placement covered on a body row is cleared with `deleteAllKittyPlacements()`, is not placed in that frame and returns with the same image id after the overlay closes; no `d=I` and no overlay text survives.",
-    "test/tui/kitty-graphics-owner.test.ts: X077 - the real NativeKittyImage -> TuiMainScreen -> KittyTerminalFacade -> terminal chain transmits once, turns the writer delete into a scoped `a=d,d=i`, paints the overlay text, restores the same id and placement without re-transmission, and never claims a foreign id.",
+    "test/tui/kitty-graphics-owner.vitest.ts: X077 - the real NativeKittyImage -> TuiMainScreen -> KittyTerminalFacade -> terminal chain transmits once, turns the writer delete into a scoped `a=d,d=i`, paints the overlay text, restores the same id and placement without re-transmission, and never claims a foreign id.",
     "packages/pi-tui/test/tui-render.test.ts: X077 - a preempted `a=p` placement is removed by placement only and never frees its data; a changed `a=p` line keeps its data only while the same placement is still shown and is re-placed in the same frame, and a genuinely removed placement keeps the upstream hard delete.",
-    "test/tui/kitty-graphics-owner.test.ts: X077 - a preempted FOREIGN `a=p` placement (uploaded outside the Core) is removed by placement only, no data-free or global delete reaches the wire, and the same placement is written again after close.",
+    "test/tui/kitty-graphics-owner.vitest.ts: X077 - a preempted FOREIGN `a=p` placement (uploaded outside the Core) is removed by placement only, no data-free or global delete reaches the wire, and the same placement is written again after close.",
     "packages/pi-tui/test/tui-render.test.ts: X077 - one image id with two placements: covering one removes only the covered placement (addressed by placement id), never the image-wide form and never the data, and never leaves the sibling removed (it is re-placed within the same frame when the rewrite range includes it); an `a=p` anchor without a positive placement id (absent or `p=0`) keeps its pre-existing behaviour; a same-identity changed placement keeps its data, a removed placement keeps the hard delete.",
-    "test/tui/kitty-graphics-owner.test.ts: X077 - one foreign image id with two placements: covering p=1 emits only `a=d,d=i,i=<id>,p=1`, never the image-wide form or `d=I`, and both placements are present after close.",
-    "test/tui/kitty-graphics-owner.test.ts: X077 - NEGATIVE control through the real TuiMainScreen -> KittyTerminalFacade -> terminal chain: a foreign `p=0` placement covered on its anchor row is never preempted, emits no image command and never frees its data (no `d=I`, no delete at all, no global delete)."
+    "test/tui/kitty-graphics-owner.vitest.ts: X077 - one foreign image id with two placements: covering p=1 emits only `a=d,d=i,i=<id>,p=1`, never the image-wide form or `d=I`, and both placements are present after close.",
+    "test/tui/kitty-graphics-owner.vitest.ts: X077 - NEGATIVE control through the real TuiMainScreen -> KittyTerminalFacade -> terminal chain: a foreign `p=0` placement covered on its anchor row is never preempted, emits no image command and never frees its data (no `d=I`, no delete at all, no global delete)."
    ],
    "upstream": {
     "equivalence": "NO",
@@ -7959,7 +7959,7 @@
    "retirement": {
     "conditions": [
      "Retire when upstream's overlay compositor can guarantee the same native-placement occlusion, erase and same-image restore without a destructive clear or a second image owner.",
-     "Retirement must re-run the X077 group in packages/pi-tui/test/tui-render.test.ts, packages/pi-tui/test/tui-alt-screen.test.ts and test/tui/kitty-graphics-owner.test.ts."
+     "Retirement must re-run the X077 group in packages/pi-tui/test/tui-render.test.ts, packages/pi-tui/test/tui-alt-screen.test.ts and test/tui/kitty-graphics-owner.vitest.ts."
     ],
     "replacementMapping": [],
     "evidence": []
@@ -8243,8 +8243,8 @@
     "packages/pi-tui/test/tui-alt-screen.test.ts: X080 — iTerm2 emits OSC 1337 and does not emit Kitty/OSC133 zone commands.",
     "packages/pi-tui/test/tui-alt-screen.test.ts: X080 — AltScreen leaves the process capability unchanged across an instance Kitty override.",
     "packages/pi-tui/test/tui-render.test.ts: X080 — a visible overlay preempts a covered Direct iTerm2 image block and the image returns after close.",
-    "test/client/svg-viewer.test.ts: live capability revocation hides Retry and starts no new raster.",
-    "test/client/transcript-image-viewer.test.ts: Direct iTerm2 preserves original JPEG MIME and exact OSC 1337 payload bytes.",
+    "test/client/svg-viewer.vitest.ts: live capability revocation hides Retry and starts no new raster.",
+    "test/client/transcript-image-viewer.vitest.ts: Direct iTerm2 preserves original JPEG MIME and exact OSC 1337 payload bytes.",
     "packages/pi-tui/test/tui-alt-screen.test.ts: X080 — an AltScreen overlay preempts a covered Direct iTerm2 image block and the image is re-emitted after close."
    ],
    "upstream": {

@@ -18,7 +18,7 @@
  * from source-mode decorators, never generated, never a second literal.
  *
  * DOWNLINK CODEC HONESTY (R0 probe evidence, see
- * `test/remote-terminal-progress-wire.test.ts`): the Client stream handle
+ * `test/app/remote-terminal-progress-wire.vitest.ts`): the Client stream handle
  * (`ClientStreamHandle.iterate()` in `@deepseek-ai/dsh-api-gateway`) yields
  * every downlink item RAW — `yield next.value` — so the `result` codec is NOT
  * applied to stream items (only unary results are decoded, in `invoke()`). The

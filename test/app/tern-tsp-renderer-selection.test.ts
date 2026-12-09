@@ -430,7 +430,7 @@ test('SDK connect null falls back to the PiTui mount (opt-in present)', async ()
     // Tern's PiTui fallback is a Direct Kitty-capable terminal: the shared
     // fork detector classifies it and the production composition creates the
     // ONE managed graphics handle. The real image sink is covered by the
-    // integration media suite (test/integration/kitty-native-screen.test.ts).
+    // integration media suite (test/integration/kitty-native-screen.vitest.ts).
     assert.equal(getCapabilities().images, 'kitty', 'the fork really classifies TERM_PROGRAM=tern as Kitty')
     const graphics = (harness.surface.app as unknown as {
       graphics: { mode: string; canPaint(): boolean } | undefined
