@@ -8,13 +8,13 @@
  *   diagnostic sink instead of escaping as a next-tick `uncaughtException`.
  *
  * The terminal F4 `throw undefined` case is LAST: a failed final dispose keeps
- * the process slot claimed, and node:test runs each file in its own process.
+ * the process slot claimed, and Vitest isolates each test file.
  * @module @xmoon76/dsh-pi-tui/interaction-settlement-hardening.test
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test, type TestContext } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { runOwned } from '../../src/runtime/process/tasks.ts'
@@ -98,13 +98,12 @@ function startAppWithRealRunOwned(lines: string[]): { app: TuiApp; vt: VirtualTe
 
 /** One abort-routed settlement failure with a real owned sink; returns its log line. */
 async function runAbortRoutedFailure(
-  t: TestContext,
   failure: Error,
 ): Promise<string | undefined> {
   const lines: string[] = []
   const { app } = startAppWithRealRunOwned(lines)
   let armed = false
-  t.mock.method(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures', () => {
+  vi.spyOn(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures').mockImplementation(() => {
     if (!armed) return
     armed = false
     throw failure
@@ -117,20 +116,20 @@ async function runAbortRoutedFailure(
     'the approval promise still settles through the abort route')
   // Flush the owned-runner microtask chain that records the diagnostic.
   await new Promise(resolve => setImmediate(resolve))
-  t.mock.restoreAll()
+  vi.restoreAllMocks()
   // Release the process slot so the next subcase can start its own app.
   app.dispose()
   startedApps.delete(app)
   return lines.find(entry => entry.includes('approval abort settlement'))
 }
 
-test('a cleanup failure is recorded as an ERROR through the real owned sink (never as a cancellation)', async (t) => {
+test('a cleanup failure is recorded as an ERROR through the real owned sink (never as a cancellation)', async () => {
   for (const failure of [
     new Error('plain cleanup failed'),
     Object.assign(new Error('abort-shaped cleanup failed'), { name: 'AbortError' }),
     Object.assign(new Error('code-shaped cleanup failed'), { code: 'ABORT_ERR' }),
   ]) {
-    const line = await runAbortRoutedFailure(t, failure)
+    const line = await runAbortRoutedFailure(failure)
     assert.ok(line, `the owned sink recorded the settlement failure for ${failure.message}`)
     assert.match(line, / ERROR /, `recorded at error level: ${line}`)
     assert.match(line, new RegExp(failure.message), 'the exact failure message reached the sink')
@@ -139,19 +138,19 @@ test('a cleanup failure is recorded as an ERROR through the real owned sink (nev
   }
 })
 
-test('multiple settlement cleanup failures aggregate in execution order', async (t) => {
+test('multiple settlement cleanup failures aggregate in execution order', async () => {
   const observed: unknown[] = []
   const { app } = startApp((_label, error) => observed.push(error))
   const failureA = new Error('cleanup A failed')
   const failureB = new Error('cleanup B failed')
   let armedA = false
   let armedB = false
-  t.mock.method(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures', () => {
+  vi.spyOn(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures').mockImplementation(() => {
     if (!armedA) return
     armedA = false
     throw failureA
   })
-  t.mock.method(app as unknown as { projectActivity(): void }, 'projectActivity', () => {
+  vi.spyOn(app as unknown as { projectActivity(): void }, 'projectActivity').mockImplementation(() => {
     if (!armedB) return
     armedB = false
     throw failureB
@@ -168,7 +167,7 @@ test('multiple settlement cleanup failures aggregate in execution order', async 
   const aggregate = observed[0]
   assert.ok(aggregate instanceof AggregateError, 'multiple failures surface as an AggregateError')
   assert.deepEqual(aggregate.errors, [failureA, failureB], 'failures aggregate in execution order')
-  t.mock.restoreAll()
+  vi.restoreAllMocks()
 })
 
 test('a queued question synchronously cancelled during handover is never mounted', async () => {
@@ -204,10 +203,10 @@ test('a queued question synchronously cancelled during handover is never mounted
 })
 
 /* TERMINAL fail-closed case — keep LAST in this file. */
-test('a settlement cleanup that throws undefined is not swallowed (fail-closed slot)', async (t) => {
+test('a settlement cleanup that throws undefined is not swallowed (fail-closed slot)', async () => {
   const { app } = startApp()
   let armed = false
-  t.mock.method(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures', () => {
+  vi.spyOn(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures').mockImplementation(() => {
     if (!armed) return
     armed = false
     throw undefined
@@ -226,5 +225,5 @@ test('a settlement cleanup that throws undefined is not swallowed (fail-closed s
     'the approval promise still settles')
   assert.equal(liveTuiCountForTest(), 1,
     'fail-closed: the failed final dispose keeps the process TUI slot claimed')
-  t.mock.restoreAll()
+  vi.restoreAllMocks()
 })

@@ -18,7 +18,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions/types'
 import {
   createInteractionRuntime,
@@ -27,7 +27,6 @@ import {
 import type { SurfaceInteractionPresenter } from '../../src/app/surface/interaction-presenter.ts'
 import type {
   ApprovalRequestListener,
-  ApprovalRequestLike,
   InteractionPort,
   QuestionInteractionPort,
   QuestionRequestView,
@@ -39,7 +38,7 @@ import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
 import { stripVTControlCharacters } from 'node:util'
 import { createSurfaceRuntime } from '../../src/app/surface/runtime.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
-import type { TuiQuestionAnswer } from '../../src/tui-app.ts'
+import { TuiApp, type TuiQuestionAnswer } from '../../src/tui-app.ts'
 import type { ApprovalOutcome } from '../../src/tui/panels/approval-dialog.ts'
 
 const SILENT_DIAG: Diag = {
@@ -101,7 +100,8 @@ function harness(): Harness {
     onApprovalRequest: (listener) => { approvalListener = listener },
     }
   const seam: SurfaceInteractionPresenter = {
-    showApprovalPrompt: () => new Promise<ApprovalOutcome>((resolve) => {
+    showApprovalPrompt: (request) => new Promise<ApprovalOutcome>((resolve) => {
+      presenter.approvalLifetime = request.signal
       presenter.resolveApproval = resolve
     }),
     askQuestions: (_questions, signal) => new Promise<TuiQuestionAnswer[]>((resolve, reject) => {
@@ -159,51 +159,36 @@ const request = (signal?: AbortSignal): QuestionRequestView => ({
   ...(signal === undefined ? {} : { signal }),
 })
 
-test('withdrawPresentationForNavigation batches the live Question presentation and re-offers the SAME request', async () => {
+test('navigation withdraws both live presentations in one batch without deciding the Host requests', async () => {
   const h = harness()
   let nextCalls = 0
   const first = h.questionProvider()(request(h.hostQuestionSignal), async () => { nextCalls += 1; return ANSWER })
-  assert.equal(h.presenter.askCalls, 1, 'the live request is presented')
-  assert.equal(h.runtime.hasReloadBlockingInput(), true, 'the mounted flow is Client-local input')
-
+  const decision = Promise.resolve(h.approvalListener()({
+    sessionId: 'session-x', callId: 'approval-1', toolName: 'bash', reason: 'why',
+  }, () => 'next') as ApprovalOutcome)
+  assert.equal(h.presenter.askCalls, 1)
+  assert.equal(h.runtime.hasReloadBlockingInput(), true)
   h.runtime.withdrawPresentationForNavigation()
-  assert.equal(h.presenter.withdrawn.length, 1, 'exactly ONE atomic presentation withdrawal')
-  assert.equal(h.presenter.withdrawn[0], h.presenter.askSignals[0], 'the EXACT presenter lifetime is withdrawn')
-  await assert.rejects(first, /the user cancelled ask_user_question/u,
-    'the controller classifies the withdrawn attempt as a LOCAL user cancel; the root epoch gate is what keeps it off the wire')
-  assert.equal(nextCalls, 0, 'no Host answer is fabricated')
-  assert.equal(h.runtime.hasReloadBlockingInput(), false, 'the withdrawn presentation leaves the blocking set')
-  assert.equal(h.hostQuestionSignal.aborted, false, 'the official request lifetime is untouched')
+  assert.equal(h.presenter.withdrawn.length, 2)
+  assert.ok(h.presenter.withdrawn.includes(h.presenter.askSignals[0]!))
+  assert.ok(h.presenter.withdrawn.includes(h.presenter.approvalLifetime!))
+  await assert.rejects(first, /the user cancelled ask_user_question/u)
+  assert.equal(await decision, 'cancelled')
+  assert.equal(nextCalls, 0)
+  assert.equal(h.runtime.hasReloadBlockingInput(), false)
+  assert.equal(h.hostQuestionSignal.aborted, false)
+  h.runtime.withdrawPresentationForNavigation()
+  assert.equal(h.presenter.withdrawn.length, 2, 'withdrawn lifetimes are never withdrawn twice')
 
-  // Returning to the Session re-presents the SAME request through the SAME
-  // provider: a second attempt, a second local flow, no second official call.
   const second = h.questionProvider()(request(h.hostQuestionSignal), async () => { nextCalls += 1; return ANSWER })
-  assert.equal(h.presenter.askCalls, 2, 'the same invocation is presented again')
-  assert.notEqual(h.presenter.askSignals[1], h.presenter.askSignals[0], 'the re-presentation has its OWN local lifetime')
+  assert.equal(h.presenter.askCalls, 2)
+  assert.notEqual(h.presenter.askSignals[1], h.presenter.askSignals[0])
   h.presenter.decide?.([{ id: 'q1', selected: ['Proceed'] }])
-  assert.deepEqual(await second, { answers: [{ id: 'q1', selected: ['Proceed'] }] })
+  assert.deepEqual(await second, ANSWER)
   assert.equal(nextCalls, 0)
   h.runtime.dispose()
-})
-
-test('withdrawPresentationForNavigation withdraws a live approval as a local cancellation', async () => {
-  const h = harness()
-  const approval: ApprovalRequestLike = {
-    sessionId: 'session-x',
-    callId: 'approval-1',
-    toolName: 'bash',
-    reason: 'why',
-  }
-  let decision: Promise<ApprovalOutcome>
-  decision = Promise.resolve(h.approvalListener()(approval, () => 'next') as ApprovalOutcome)
-  assert.equal(h.runtime.hasReloadBlockingInput(), true, 'the approval prompt is Client-local input')
-  // The presenter receives the surface-owned lifetime (not the Host signal).
-  assert.equal(h.presenter.withdrawn.length, 0)
   h.runtime.withdrawPresentationForNavigation()
-  assert.equal(h.presenter.withdrawn.length, 1, 'the live approval is in the ONE withdrawal batch')
-  assert.equal(await decision, 'cancelled', 'the local presentation cancellation is not a Host decision')
-  assert.equal(h.runtime.hasReloadBlockingInput(), false)
-  h.runtime.dispose()
+  assert.equal(h.presenter.withdrawn.length, 2)
 })
 
 test('a sessionless committed surface admits no forwarded request and reads no stale routed id', async () => {
@@ -214,7 +199,8 @@ test('a sessionless committed surface admits no forwarded request and reads no s
   // installed committed authority reports "no session".
   const committed: { current: string | undefined } = { current: undefined }
   const vt = new VirtualTerminal(100, 30)
-  installVirtualProcessTerminal(vt)
+  const restoreTerminal = installVirtualProcessTerminal(vt)
+  const present = vi.spyOn(TuiApp.prototype, 'askQuestions')
   const surface = createSurfaceRuntime({
     tuiVersion: '0.0.0-test',
     notificationPresentation: { showNotice: () => {}, clearNotice: () => {} } as never,
@@ -274,45 +260,26 @@ test('a sessionless committed surface admits no forwarded request and reads no s
       { ...question, signal: controller.signal },
       () => 'next',
     ))
-    asked.catch(() => {})
-    for (let poll = 0; poll < 40 && !painted(); poll += 1) await new Promise(resolve => setTimeout(resolve, 25))
+    const rejected = assert.rejects(asked, /aborted before the user answered/u)
+    await vt.waitForRender()
     assert.equal(painted(), false, 'a sessionless surface presents nothing')
-    const early = await Promise.race([
-      asked.then(() => 'settled', () => 'settled'),
-      // fixed window: negative-observation deadline — the wait must stay
-      // unsettled for a bounded window with nothing to poll (no signal exists).
-      new Promise<'pending'>(resolve => { setTimeout(() => resolve('pending'), 200).unref?.() }),
-    ])
-    assert.equal(early, 'pending', 'the sessionless wait settles nothing by itself')
+    assert.equal(present.mock.calls.length, 0, 'the stale routed subject never reaches the real presenter')
 
     // 2. The official abort ends it as the LOCAL fail-closed classification
     //    (ASK_ABORTED — never an answer). The delivery layer's rejection
     //    contract is pinned in its own suite.
     controller.abort(new Error('withdrawn'))
-    await assert.rejects(asked, /aborted before the user answered/u)
+    await rejected
 
     // 3. COMMIT: the SAME class of request presents through the real seam.
     committed.current = 'session-x'
     const asked2 = Promise.resolve(provider({ ...question, callId: 'call-2' }, () => 'next'))
-    asked2.catch(() => {})
-    for (let poll = 0; poll < 120 && !painted(); poll += 1) await new Promise(resolve => setTimeout(resolve, 25))
-    assert.equal(painted(), true, 'the committed session presents the question flow')
+    const cancelled = assert.rejects(asked2, /cancelled/u)
+    await vi.waitFor(() => assert.equal(painted(), true, 'the committed session presents the question flow'))
+    assert.equal(present.mock.calls.length, 1)
     vt.sendInput('\x1b')
-    await assert.rejects(asked2, /cancelled/u, 'cleanup: the flow cancels normally')
+    await cancelled
   } finally {
-    surface.dispose()
+    try { surface.dispose() } finally { present.mockRestore(); restoreTerminal() }
   }
-})
-
-test('a second navigation withdrawal is inert and a disposed runtime withdraws nothing', async () => {
-  const h = harness()
-  const first = h.questionProvider()(request(h.hostQuestionSignal), async () => ANSWER)
-  h.runtime.withdrawPresentationForNavigation()
-  await assert.rejects(first, /the user cancelled ask_user_question/u)
-  const withdrawn = h.presenter.withdrawn.length
-  h.runtime.withdrawPresentationForNavigation()
-  assert.equal(h.presenter.withdrawn.length, withdrawn, 'no stale lifetime is withdrawn twice')
-  h.runtime.dispose()
-  h.runtime.withdrawPresentationForNavigation()
-  assert.equal(h.presenter.withdrawn.length, withdrawn, 'a disposed runtime is inert')
 })

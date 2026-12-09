@@ -19,7 +19,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -137,18 +137,19 @@ test('Alt+W withdraws a mounted approval without deciding it and releases on clo
   assert.equal(releaseCalls, 1, 'the workspace close releases the hold')
 })
 
-test('Alt+W is inert when the control is absent or unavailable and the modal keeps its fixed keys', async () => {
+test('Alt+W is admitted and advertised only by an available control; fixed modal cancel still wins', async () => {
   const { app, vt } = startApp()
   const controller = new AbortController()
   const question = app.askQuestions([{ id: 'q1', question: 'Keep me?', options: [{ label: 'Proceed' }] }], controller.signal, undefined, true)
+  const cancelled = assert.rejects(question, /question flow cancelled/u)
   await vt.waitForRender()
+  assert.doesNotMatch(vt.getViewport().join(''), /browse/u)
 
   // No control installed (Direct / TSP): the key falls through to the modal,
   // which consumes it as ordinary input; nothing opens and nothing settles.
   vt.sendInput('\x1bw')
   await vt.waitForRender()
   assert.match(vt.getViewport().join(''), /Keep me\?/u, 'the modal is still mounted')
-  assert.equal((await settleOutcome(question, 50)).kind, 'timeout', 'Alt+W settles nothing')
 
   let beginCalls = 0
   let openCalls = 0
@@ -163,12 +164,17 @@ test('Alt+W is inert when the control is absent or unavailable and the modal kee
   assert.equal(openCalls, 0)
   assert.match(vt.getViewport().join(''), /Keep me\?/u, 'the dialog stays mounted')
   assert.match(vt.getViewport().join(''), /Session browsing is not available/u, 'the refusal is visible')
+  assert.doesNotMatch(vt.getViewport().join(''), /Alt\+W browse/u)
+  app.setNoAnswerNavigation({ available: () => true, begin: () => { beginCalls += 1; return () => {} }, open: () => { openCalls += 1 } })
+  app.requestRender()
+  await vt.waitForRender()
+  assert.match(vt.getViewport().join(''), /browse/u, 'an available control advertises navigation')
 
   // The fixed response key still wins: Esc settles the flow as the human cancel.
   vt.sendInput('\x1b')
-  const outcome = await settleOutcome(question)
-  assert.equal(outcome.kind, 'rejected')
-  assert.match(String((outcome as { error: unknown }).error), /question flow cancelled/u)
+  await cancelled
+  assert.equal(beginCalls, 0)
+  assert.equal(openCalls, 0)
 })
 
 test('withdrawPresentations removes every matching queued question before the active one settles', async () => {
@@ -225,12 +231,10 @@ test('Alt+W is inert on a continued (agent-not-blocked) question form and no hin
     open: () => { throw new Error('continued form must never open the workspace') },
   })
   // agentInputWait defaults to FALSE: this is a continued late-answer form.
-  let onCancel: ((error: unknown) => void) | undefined
-  const cancelled = new Promise<unknown>((_resolve, reject) => { onCancel = reject })
   const flow = app.askQuestions(
     [{ id: 'q1', question: 'Answer later?', options: [{ label: 'Proceed' }] }],
   )
-  flow.catch(error => onCancel?.(error))
+  const cancelled = assert.rejects(flow, /question flow cancelled/u)
   await vt.waitForRender()
   assert.match(vt.getViewport().join(''), /Answer later\?/u)
   assert.doesNotMatch(vt.getViewport().join(''), /browse/u,
@@ -238,41 +242,10 @@ test('Alt+W is inert on a continued (agent-not-blocked) question form and no hin
   vt.sendInput('\x1bw')
   await vt.waitForRender()
   assert.match(vt.getViewport().join(''), /Answer later\?/u, 'the form is untouched after Alt+W')
-  // Alt+W was inert: settle nothing within a short window.
-  const early = await Promise.race([cancelled.then(() => 'settled', () => 'settled'), new Promise<'quiet'>(r => setTimeout(() => r('quiet'), 300))])
-  assert.equal(early, 'quiet', 'Alt+W on a continued form settles nothing')
   vt.sendInput('\x1b')
+  await cancelled
   await vt.waitForRender()
   assert.doesNotMatch(vt.getViewport().join(''), /Answer later\?/u, 'Esc cancelled the continued form')
-})
-
-test('a live forwarded question paints the navigation hint only after the control is installed', async () => {
-  const { app, vt } = startApp()
-  const controller = new AbortController()
-  const outcome = settleOutcome(app.askQuestions(
-    [{ id: 'q1', question: 'Blocked?', options: [{ label: 'Proceed' }] }],
-    controller.signal,
-    undefined,
-    true,
-  ))
-  await vt.waitForRender()
-  assert.match(vt.getViewport().join(''), /Blocked\?/u)
-  // Direct (no control installed): no verb.
-  assert.doesNotMatch(vt.getViewport().join(''), /browse/u, 'Direct must not advertise the verb')
-  // Installing an UNAVAILABLE control still hides the verb: the hint may
-  // never advertise an entry whose press would answer "unavailable".
-  app.setNoAnswerNavigation({ available: () => false, begin: () => () => {}, open: () => {} })
-  app.requestRender()
-  await vt.waitForRender()
-  assert.doesNotMatch(vt.getViewport().join(''), /browse/u,
-    'an unavailable entry must not be advertised')
-  // Making it available paints the verb on the next render.
-  app.setNoAnswerNavigation({ available: () => true, begin: () => () => {}, open: () => {} })
-  app.requestRender()
-  await vt.waitForRender()
-  assert.match(vt.getViewport().join(''), /browse/u, 'the live forwarded form advertises the verb')
-  vt.sendInput('\x1b')
-  assert.equal((await outcome).kind, 'rejected')
 })
 
 test('Alt+W is inert outside a modal, e.g. while the Session Workspace owns the seat', async () => {

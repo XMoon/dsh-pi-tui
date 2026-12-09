@@ -492,9 +492,9 @@ Authority: `src/app/remote-process/client-interaction-delivery.ts`,
 `src/tui-app.ts`.
 
 Proof: `test/app/remote-process-client-interaction-delivery.vitest.ts`
-(root admission, epoch, hold, re-offer), `test/app/no-answer-navigation.test.ts`
+(root admission, epoch, hold, re-offer), `test/app/no-answer-navigation.vitest.ts`
 (Alt+W seat withdrawal and workspace-close release),
-`test/app/interaction-navigation-yield.test.ts` (surface collect/atomic
+`test/app/interaction-navigation-yield.vitest.ts` (surface collect/atomic
 withdraw/settle), and the real two-PTY split-process cases
 `reoffers the same Question after navigating away without answering and handles peer settlement or exit during hold` and
 `reoffers the same Approval after navigating away without deciding it` in

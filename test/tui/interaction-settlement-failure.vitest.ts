@@ -10,14 +10,14 @@
  * settlement path (stop() / the Settings lease closer) so the process live-TUI
  * slot stays releasable; the LAST test is the TERMINAL fail-closed approval case
  * (a failed final `dispose()` keeps the slot claimed) and must therefore stay
- * last — node:test runs each file in its own process, so nothing after it is
+ * last — Vitest isolates each test file, so nothing after it is
  * poisoned.
  * @module @xmoon76/dsh-pi-tui/interaction-settlement-failure.test
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import type { EmbeddedPluginPage } from '../../src/tui/plugin-manager/workspace.ts'
 import { liveTuiCountForTest } from '../../src/tui/process-slot.ts'
@@ -119,12 +119,12 @@ test('a throwing plugin page dispose still fires the one-shot Settings lease not
   assert.equal(disposeCalls, 1, 'a repeated close does not re-dispose the child')
 })
 
-test('a throwing question presentation cleanup still rejects the question promise', async (t) => {
+test('a throwing question presentation cleanup still rejects the question promise', async () => {
   const app = startApp()
   const failure = new Error('question cleanup failed')
   const pending = app.askQuestions([{ id: 'q1', question: 'proceed?', options: [{ label: 'yes' }] }])
   // A REAL final-restoration step in settleQuestions.
-  t.mock.method(app as unknown as { mountSeatChild(): void }, 'mountSeatChild', () => {
+  vi.spyOn(app as unknown as { mountSeatChild(): void }, 'mountSeatChild').mockImplementation(() => {
     throw failure
   })
 
@@ -132,14 +132,14 @@ test('a throwing question presentation cleanup still rejects the question promis
   const outcome = await settleOutcome(pending)
   assert.equal(outcome.kind, 'rejected', 'the question promise settled')
   assert.match(String((outcome as { error: unknown }).error), /question flow cancelled/)
-  t.mock.restoreAll()
+  vi.restoreAllMocks()
 })
 
-test('a throwing SaveLocationPrompt.dispose() still settles the save-location promise', async (t) => {
+test('a throwing SaveLocationPrompt.dispose() still settles the save-location promise', async () => {
   const app = startApp()
   const failure = new Error('save location prompt dispose failed')
   // The REAL prompt disposer in the save-location settlement batch.
-  t.mock.method(SaveLocationPrompt.prototype, 'dispose', () => {
+  vi.spyOn(SaveLocationPrompt.prototype, 'dispose').mockImplementation(() => {
     throw failure
   })
 
@@ -151,18 +151,18 @@ test('a throwing SaveLocationPrompt.dispose() still settles the save-location pr
   assert.deepEqual(await settleOutcome(pending), { kind: 'resolved', value: { kind: 'cancelled' } },
     'the save-location promise settles cancelled')
 
-  t.mock.restoreAll()
+  vi.restoreAllMocks()
 })
 
 /* TERMINAL fail-closed case — keep LAST in this file. */
-test('a throwing approval presentation cleanup still settles the approval promise (fail-closed slot)', async (t) => {
+test('a throwing approval presentation cleanup still settles the approval promise (fail-closed slot)', async () => {
   const app = startApp()
   const failure = new Error('approval cleanup failed')
   let armed = false
   // A REAL presentation cleanup step in the active-approval branch. It must not
   // fire during the MOUNT (showNextApproval also calls it), so it is armed only
   // after the approval is active; then exactly one settlement call throws.
-  t.mock.method(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures', () => {
+  vi.spyOn(app as unknown as { clearFullscreenPointerGestures(): void }, 'clearFullscreenPointerGestures').mockImplementation(() => {
     if (!armed) return
     armed = false
     throw failure
@@ -178,5 +178,5 @@ test('a throwing approval presentation cleanup still settles the approval promis
   assert.equal(liveTuiCountForTest(), 1,
     'fail-closed: the failed final TuiApp dispose keeps the process slot claimed')
 
-  t.mock.restoreAll()
+  vi.restoreAllMocks()
 })
