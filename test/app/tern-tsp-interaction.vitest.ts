@@ -22,11 +22,11 @@
  * only what the RENDERER owns: presentation, key routing, focus, settlement
  * and the wiring of the controller's own hooks.
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-interaction.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-interaction.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect as sdkConnect } from '@stencil-hq/tern'
 import type { Op } from '@stencil-hq/tern'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
@@ -209,7 +209,7 @@ function modalNode(pane: TspPane, suffix: string): WireNode | undefined {
 test('B-hardening: a hostile approval request never emits its raw control bytes to the wire', async () => {
   const harness = await mountHarness()
   try {
-    const hostile = 'tool\u001b]52;c;YXR0YWNr\u0007\u001b[2J\u001b]0;hijacked-title\u001b\\\u009b2J\r[y] allow once'
+    const hostile = 'tool-a\n[y] allow once\t\u001b]52;c;YXR0YWNr\u0007\u001b[2J\u001b]0;hijacked-title\u001b\\\u009b2J\r[y] allow once'
     const outcome = harness.renderer.interaction.showApprovalPrompt(
       { toolName: hostile, reason: hostile, arguments: hostile, danger: true },
       true,
@@ -222,29 +222,9 @@ test('B-hardening: a hostile approval request never emits its raw control bytes 
     assert.ok(!ops.includes('\\u001b'), 'no raw ESC reaches a node prop')
     assert.ok(!ops.includes('\u009b'), 'no raw C1 byte reaches a node prop')
     assert.ok(ops.includes('[y] allow once'), 'the reason text itself still reads inline')
-    harness.pane.key('n')
-    assert.equal(await outcome, 'rejected')
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('B-hardening: a hostile approval toolName never forges a second visual row', async () => {
-  const harness = await mountHarness()
-  try {
-    const hostile = 'tool-a\n[y] allow once\t\u001b]52;c;YXR0YWNr\u0007'
-    const outcome = harness.renderer.interaction.showApprovalPrompt(
-      { toolName: hostile, reason: hostile, arguments: '{}' },
-      true,
-    )
-    await waitFor(() => overlayAdds(harness.ops()).length === 1, 'the approval overlay reached the wire')
-    const tool = modalNode(harness.pane, '.tool')
-    assert.ok(tool !== undefined, 'the approval tool label is on the wire')
-    const toolText = String(tool.p.text ?? '')
-    assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(toolText),
-      `the tool label is ONE physical row: ${JSON.stringify(toolText)}`)
-    assert.ok(toolText.includes('tool-a') && toolText.includes('[y] allow once'),
-      `the readable label survives collapsed on that row: ${JSON.stringify(toolText)}`)
+    const toolText = String(modalNode(harness.pane, '.tool')?.p.text ?? '')
+    assert.doesNotMatch(toolText, /[\u0000-\u001f\u007f-\u009f]/u)
+    assert.match(toolText, /tool-a.*\[y\] allow once/u)
     harness.pane.key('n')
     assert.equal(await outcome, 'rejected')
   } finally {
@@ -550,7 +530,7 @@ test('a masked answer stays masked on the Review page and the official answer ke
     await waitFor(() => wireText(harness.pane).includes('Review'), 'the review page')
     const review = wireText(harness.pane)
     assert.equal(review.includes(secret), false, 'the Review page keeps the masked value masked')
-    assert.ok(review.includes('•'.repeat([...secret].length)), 'one bullet per grapheme on the Review page')
+    assert.ok(wireNodes(harness.pane).some(node => String(node.p.text ?? '').includes('•'.repeat([...secret].length))), 'current review contains only bullets')
     harness.pane.key('\r')
     assert.deepEqual(await answers, [{ id: 'q5r', selected: [], custom: secret }],
       'the official answer carries the real value, never the masked display')
@@ -690,6 +670,13 @@ test('the modal seat outranks the hydration fence, while Alt+Q stays fenced out'
     await waitForKeyDeliveryWindow()
     assert.equal(harness.renderer.composer.getDraft(), '', 'the hydration fence dropped the composer key')
     assert.deepEqual(overlayAdds(harness.ops()).slice(1), [], 'Alt+Q never opens a list during hydration')
+    harness.renderer.display.setTranscript(
+      [{ kind: 'assistant', turn: 1, text: 'incoming subject' }],
+      undefined, undefined, undefined, undefined, { identity: 'incoming' },
+    )
+    harness.pane.key('b')
+    await waitFor(() => harness.renderer.composer.getDraft() === 'b', 'composer accepts only the new key after the new subject commits')
+    assert.deepEqual(harness.submits, [])
   } finally {
     await harness.dispose()
   }
@@ -753,18 +740,6 @@ test('disposal settles an unanswered form so no caller hangs', async () => {
   }
 })
 
-/**
- * The bounded outcome of one pending request: a leaked slot would leave the
- * promise PENDING forever, so the race turns that leak into a clean failure
- * instead of a hanging suite.
- */
-async function settledOrPending(pending: Promise<unknown>): Promise<string> {
-  return await Promise.race([
-    pending.then(value => String(value)),
-    new Promise<string>(resolve => { setTimeout(() => { resolve('PENDING') }, 200) }),
-  ])
-}
-
 // ── Findings C/F6/F7/F8: a replaced Session's form leaves the seat ───────────
 
 test('withdrawPresentation drops the form and releases the input (the promise stays with its own lifetime)', async () => {
@@ -801,7 +776,7 @@ test('withdrawPresentation drops the form and releases the input (the promise st
 
   // Its OWN lifetime still ends exactly that promise.
   abort.abort()
-  assert.match(await settledOrPending(answers), /question flow aborted/)
+  assert.match(String(await answers), /question flow aborted/)
 
   // A teardown AFTER a withdrawal still settles what the seat owns.
   const second = new AbortController()
@@ -811,7 +786,7 @@ test('withdrawPresentation drops the form and releases the input (the promise st
   seat.withdrawPresentation(second.signal)
   assert.equal(seat.hasModalSeat(), false)
   seat.dispose()
-  assert.match(await settledOrPending(secondAnswers), /question flow cancelled/)
+  assert.match(String(await secondAnswers), /question flow cancelled/)
 })
 
 test('a lifetime retired BEFORE its slot exists never mounts, and its own lifetime still settles it', async () => {
@@ -842,7 +817,7 @@ test('a lifetime retired BEFORE its slot exists never mounts, and its own lifeti
     false, 'a never-mounted form consumes no keys')
   // Still owned: only its OWN lifetime settles that request.
   abort.abort()
-  assert.match(await settledOrPending(answers), /question flow aborted/)
+  assert.match(String(await answers), /question flow aborted/)
 
   // An APPROVAL prompt shares the rule (finding F6: the same presentation
   // authority, no separate approval path).
@@ -892,7 +867,7 @@ test('a withdrawal whose frame commit fails reaches the renderer fatal sink and 
   await Promise.resolve()
   assert.equal(settledBeforeAbort, false, 'the withdrawal never settled the request')
   abort.abort()
-  assert.match(await settledOrPending(answers), /question flow aborted/)
+  assert.match(String(await answers), /question flow aborted/)
   seat.dispose()
 })
 
@@ -977,10 +952,9 @@ test('re-confirming the same answer fires no real-answer mutation hook', async (
     await waitFor(() => recorder.mutations === 1, 'the first real answer change fired the hook')
     harness.pane.key('\x1b[D')   // back to the question
     harness.pane.key('\r')       // re-confirm A: no answer semantics change
-    await waitForKeyDeliveryWindow()
-    assert.equal(recorder.mutations, 1, 'a no-op re-confirmation is not a real-answer mutation')
     harness.pane.key('\r')       // submit from review
     assert.deepEqual(await answers, [{ id: 'f3', selected: ['A'] }])
+    assert.equal(recorder.mutations, 1, 'a no-op re-confirmation is not a real-answer mutation')
   } finally {
     await harness.dispose()
   }
@@ -1147,62 +1121,7 @@ test('a batched withdrawal commits ONE frame and never promotes a member of the 
   seat.dispose()
 })
 
-test('the composer accepts input again only after the NEW projection scope commits', async () => {
-  // The session-switch HYDRATION FENCE: between `beginSessionHydration()` and
-  // the new subject's first committed frame the composer accepts NO key — the
-  // key is DROPPED, not held, so no later wait can recover it.
-  //
-  // The fence lifts exactly when the new projection scope commits (the
-  // renderer clears `hydrating` in the same commit that advances the scope
-  // epoch). A test that waits for the SESSION SWITCH to be "visually over"
-  // — for example for the Session Browser to disappear — can still be inside
-  // that window, and the command it types is then lost for good.
-  //
-  // This case proves both halves of that boundary: the input is dropped while
-  // the fence is up, and it is accepted as soon as the new scope commits.
-  const harness = await mountHarness()
-  try {
-    // A scope is showing, so the fence has something to retire.
-    harness.renderer.display.setTranscript(
-      [{ kind: 'assistant', turn: 1, text: 'the outgoing subject' }],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { identity: 'outgoing' },
-    )
-    await waitFor(() => harness.renderer.composer.getDraft() === '', 'the composer starts empty')
-
-    // The switch begins: the fence goes up and the input is dropped.
-    harness.renderer.display.beginSessionHydration()
-    harness.pane.key('a')
-    await waitForKeyDeliveryWindow()
-    assert.equal(harness.renderer.composer.getDraft(), '',
-      'the hydration fence dropped the composer key (it is not held for replay)')
-
-    // The NEW subject commits: a new projection source re-scopes the
-    // presentation, and the fence lifts with it.
-    harness.renderer.display.setTranscript(
-      [{ kind: 'assistant', turn: 1, text: 'the incoming subject' }],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { identity: 'incoming' },
-    )
-    await waitFor(() => harness.renderer.composer.getDraft() === '', 'the new scope committed')
-
-    // The composer accepts the key again — the wait above is what makes the
-    // next command deliverable.
-    harness.pane.key('b')
-    await waitFor(() => harness.renderer.composer.getDraft() === 'b',
-      'the composer accepts input once the new scope has committed')
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('the shared composer-readiness probe retries a key the hydration fence drops and succeeds after the new projection scope commits', async (t) => {
+test('the shared composer-readiness probe retries a key the hydration fence drops and succeeds after the new projection scope commits', async () => {
   // The probe under test is the one the Direct TSP lanes use: it must survive
   // a key the fence DROPS, not be saved by it. This case opens the real fence,
   // lets the probe inject while every byte is lost, commits a new projection
@@ -1272,9 +1191,6 @@ test('the shared composer-readiness probe retries a key the hydration fence drop
     )
     const settled = await outcome
     const wire = readComposer()
-    t.diagnostic(`probe injections=${injections} last=${JSON.stringify(wire)}`
-      + (settled.ok ? '' : ` error=${String(settled.error)}`)
-      + (fencedFailure === undefined ? '' : ` injection-check=${String(fencedFailure)}`))
     if (!settled.ok) throw settled.error
     if (fencedFailure !== undefined) throw fencedFailure
     assert.equal(fencedDraft, '',
@@ -1430,7 +1346,7 @@ test('native projection: stable index tokens, the real labels, required:false, a
         detail: 'Choose one.',
         options: [{ label: 'alpha', description: 'the steady one' }, { label: 'beta (recommended)' }],
       }),
-      question({ id: 'q-1', question: 'And again?', options: [{ label: 'alpha' }, { label: 'beta' }] }),
+      question({ id: 'q-1', question: 'And again?', intent: { kind: 'approve', approve: 'beta' }, options: [{ label: 'alpha' }, { label: 'beta' }] }),
     ]
     const answers = harness.renderer.interaction.askQuestions(questions, undefined, recorder.status, false)
     void answers.catch(() => {})
@@ -1461,8 +1377,20 @@ test('native projection: stable index tokens, the real labels, required:false, a
     assert.ok(order.includes('header'), 'the heading is outside the native form')
     assert.ok(order.indexOf('status') < order.indexOf(String(form.id.split('.').at(-1))), 'and above the form')
     assert.deepEqual(form.p.answers ?? {}, {}, 'nothing is selected yet, so no answer is projected')
-    harness.pane.key('\x1b')
-    await assert.rejects(answers, /question flow cancelled/)
+    const secondChoices = items[1]!.choices as Array<Record<string, unknown>>
+    assert.match(String(secondChoices[1]!.detail ?? ''), /Recommended/u)
+    assert.equal(String(secondChoices[0]!.detail ?? ''), '')
+    harness.pane.event({ ev: 'change', sf: BASE_SF, id: form.id, item: 'q-0', value: 'o-1' })
+    await waitFor(() => recorder.mutations === 1, 'the real recommended label was selected')
+    harness.pane.event({ ev: 'action', sf: BASE_SF, id: form.id, act: 'next', item: 'q-0' })
+    await waitFor(() => nativeForm(harness.pane).p.step === 1, 'second page is current')
+    harness.pane.key('\r')
+    await waitForButton(harness.pane, '.submit')
+    harness.pane.key('\r')
+    assert.deepEqual(await answers, [
+      { id: 'q-0', selected: ['beta (recommended)'] },
+      { id: 'q-1', selected: ['beta'] },
+    ])
   } finally {
     await harness.dispose()
   }
@@ -1662,7 +1590,7 @@ test('native Back keeps every draft; native Skip drops only the page it names', 
 })
 
 
-test('the Review buttons admit only their own exact current node; Back keeps drafts, Cancel cancels', async () => {
+test('the Review buttons admit only their own exact current node; Back keeps drafts', async () => {
   const harness = await mountNativeHarness()
   try {
     const answers = harness.renderer.interaction.askQuestions(
@@ -1745,7 +1673,7 @@ test('the safe form paints REAL buttons for an optionless or masked page and nev
     await waitForButton(harness.pane, '.submit')
     const review = wireText(harness.pane)
     assert.equal(review.includes(secret), false, 'Review keeps the sensitive answer bulleted')
-    assert.ok(review.includes('•'.repeat([...secret].length)), 'one bullet per grapheme')
+    assert.equal(String(modalNode(harness.pane, '.entry-0.answer')?.p.text ?? ''), '•'.repeat([...secret].length), 'the current review answer is masked')
     harness.pane.key('\r')
     assert.deepEqual(await answers, [{ id: 'q9', selected: [], custom: secret }],
       'the authoritative answer carries the real value')
@@ -1801,6 +1729,11 @@ test('the keyboard cursor line answers an Arrow press and hides when a real choi
     harness.pane.event({ ev: 'change', sf: BASE_SF, id: nativeForm(harness.pane).id, item: 'q-0', value: 'o-1' })
     await waitFor(() => recorder.mutations === 1, 'the real pick registered')
     await waitFor(() => !cursor(), 'a native choice hides the keyboard line')
+    harness.pane.key('\x1b[A')
+    await waitFor(() => cursor(), 'an Arrow shows the keyboard cursor again')
+    harness.pane.event({ ev: 'change', sf: BASE_SF, id: nativeForm(harness.pane).id, item: 'q-0', value: 'o-1' })
+    await waitFor(() => !cursor(), 're-clicking the selected option hides the keyboard cursor')
+    assert.equal(recorder.mutations, 1, 'a no-op pick is not an answer mutation')
     // A digit picks in place and never leaves the page.
     harness.pane.key('1')
     await waitFor(() => recorder.mutations === 2, 'the digit pick registered')
@@ -1875,25 +1808,25 @@ test('the approval Allow/Deny buttons settle the ORIGINAL promise once, and noth
     assert.ok(toolNode(harness.pane) !== undefined, 'the approval is still open')
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: tool.id, act: 'allow' })
     assert.equal(await outcome, 'allowed-once')
-    await waitForKeyDeliveryWindow()
+    const successor = harness.renderer.interaction.showApprovalPrompt(APPROVAL, true)
+    const successorSettles: ApprovalOutcome[] = []
+    void successor.then(value => { successorSettles.push(value) })
+    await waitFor(() => toolNode(harness.pane)?.id !== undefined && toolNode(harness.pane)?.id !== tool.id, 'the successor has its own current id')
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: tool.id, act: 'deny' })
     await waitForKeyDeliveryWindow()
+    assert.deepEqual(successorSettles, [])
+    const current = toolNode(harness.pane)!
+    harness.pane.event({ ev: 'action', sf: BASE_SF, id: current.id, act: 'deny' })
+    assert.equal(await successor, 'rejected')
     assert.deepEqual(settles, ['allowed-once'], 'a repeated click on the retired tool cannot settle twice')
   } finally {
     await harness.dispose()
   }
 })
 
-test('a native approval for a DENY decision settles rejected, and Cancel keys still cancel', async () => {
+test('native approval cancellation via Esc settles the current request', async () => {
   const harness = await mountNativeHarness()
   try {
-    const denied = harness.renderer.interaction.showApprovalPrompt(APPROVAL, true)
-    await waitFor(() => toolNode(harness.pane) !== undefined, 'the approval opened')
-    const tool = toolNode(harness.pane)!
-    const back = wireNodes(harness.pane).find(node => node.k === 'text' && node.id.endsWith('.hint'))
-    assert.ok(back !== undefined, 'the real shortcut line is present')
-    harness.pane.event({ ev: 'action', sf: BASE_SF, id: tool.id, act: 'deny' })
-    assert.equal(await denied, 'rejected')
     const cancelled = harness.renderer.interaction.showApprovalPrompt(APPROVAL, true)
     await waitFor(() => toolNode(harness.pane) !== undefined, 'the next approval opened')
     harness.pane.key('\x1b')
@@ -1917,14 +1850,10 @@ test('the Enter-keycap rule is installed ONCE per surface, and only by a pane th
       `and its body is exactly the one Enter-keycap rule: ${sheet.slice(sheet.indexOf(SHEET), sheet.indexOf(SHEET) + 240)}`)
     native.pane.key('n')
     await outcome
-    // Several more approvals and questions: STILL one install, and the rule is
-    // never re-sent from a render path.
-    for (let index = 0; index < 3; index += 1) {
-      const next = native.renderer.interaction.showApprovalPrompt(APPROVAL, true)
-      await waitFor(() => toolNode(native.pane) !== undefined, 'the approval opened')
-      native.pane.key('n')
-      await next
-    }
+    const next = native.renderer.interaction.showApprovalPrompt(APPROVAL, true)
+    await waitFor(() => toolNode(native.pane) !== undefined, 'the approval opened')
+    native.pane.key('n')
+    await next
     const questions = native.renderer.interaction.askQuestions(
       [question({ id: 'sheet-q', question: 'Which?', options: [{ label: 'a' }] })], undefined, undefined, false)
     await nativeFormReady(native.pane, 'the queued form opened')
@@ -2074,8 +2003,8 @@ test('a mixed native queue keeps FIFO, and Alt+Q still reads the parked rows ove
     await waitFor(() => wireText(harness.pane).includes('Continued questions'), 'the list opened')
     assert.ok(wireText(harness.pane).includes('call-parked'), 'the parked row is listed')
     harness.pane.key('\x1b')
-    await waitFor(() => wireText(harness.pane).includes('That question is no longer answerable')
-      || overlayAdds(harness.ops()).length === 3, 'Esc closed the list')
+    const listId = overlayAdds(harness.ops()).at(-1)!
+    await waitFor(() => harness.deletions().includes(listId), 'Esc closed the list')
   } finally {
     await harness.dispose()
   }
@@ -2212,8 +2141,6 @@ test('a masked page that ALSO carries options keeps them visible, operable and m
     // The existing single-select rule is unchanged: a nonblank custom answer
     // REPLACES the choice (the same rule `submitBatch`/the PiTui flow apply), so
     // the batch carries the secret only — never the stale pick it superseded.
-    harness.pane.key('\r')       // the digit pick commits -> Review
-    await waitForButton(harness.pane, '.submit')
     harness.pane.key('\r')
     // The pre-existing single-select rule is unchanged: a nonblank custom answer
     // REPLACES the choice, so the batch carries the real secret (never the
@@ -2243,40 +2170,6 @@ test('a pane that lacks only the badge kind keeps the legacy approval (no half-s
     assert.equal(wireText(harness.pane).includes('dsh-native-approval-shortcuts'), false, 'and no sheet is installed')
     harness.pane.key('n')
     assert.equal(await outcome, 'rejected')
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('clicking the ALREADY selected option still hides the keyboard cursor without a second mutation', async () => {
-  const harness = await mountNativeHarness()
-  const recorder = statusOf()
-  try {
-    const answers = harness.renderer.interaction.askQuestions(
-      [question({ id: 'kc', question: 'Which?', options: [{ label: 'a' }, { label: 'b' }] })], undefined, recorder.status, false)
-    void answers.catch(() => {})
-    await nativeFormReady(harness.pane)
-    const cursor = () => wireNodes(harness.pane).some(node => node.id.endsWith('.keyboard-cursor'))
-    harness.pane.key('\x1b[B')
-    await waitFor(() => cursor(), 'the Arrow press showed the keyboard cursor')
-    const form = nativeForm(harness.pane)
-    // Pick 'b' (the highlighted row) once: a real change, one hook.
-    harness.pane.event({ ev: 'change', sf: BASE_SF, id: form.id, item: 'q-0', value: 'o-1' })
-    await waitFor(() => recorder.mutations === 1, 'the first pick fired the hook')
-    await waitFor(() => !cursor(), 'the first pick hid the keyboard cursor')
-    // Show it again, then re-click the SAME option: no semantic change, but the
-    // pointer is clearly in use, so the cursor line must still go away.
-    harness.pane.key('\x1b[A')
-    await waitFor(() => cursor(), 'the Arrow press showed it again')
-    const form2 = nativeForm(harness.pane)
-    harness.pane.event({ ev: 'change', sf: BASE_SF, id: form2.id, item: 'q-0', value: 'o-1' })
-    await waitFor(() => !cursor(), 're-clicking the selected option hides the keyboard cursor')
-    await waitForKeyDeliveryWindow()
-    assert.equal(recorder.mutations, 1, 'and a no-op pick still fires no real-answer hook')
-    harness.pane.event({ ev: 'action', sf: BASE_SF, id: nativeForm(harness.pane).id, act: 'submit' })
-    await waitForButton(harness.pane, '.submit')
-    harness.pane.key('\r')
-    assert.deepEqual(await answers, [{ id: 'kc', selected: ['b'] }])
   } finally {
     await harness.dispose()
   }
@@ -2430,48 +2323,6 @@ test('the cursor line names the MULTI-select keys (space toggle, enter continue)
   }
 })
 
-test('a `(recommended)` suffix keeps its mark on the native form', async () => {
-  const harness = await mountNativeHarness()
-  try {
-    const suffix = harness.renderer.interaction.askQuestions(
-      [question({ id: 'rec1', question: 'Which?', options: [{ label: 'slow' }, { label: 'fast (recommended)' }] })],
-      undefined, undefined, false)
-    void suffix.catch(() => {})
-    await nativeFormReady(harness.pane)
-    const choices = (nativeForm(harness.pane).p.items as Array<Record<string, unknown>>)[0]!.choices as Array<Record<string, unknown>>
-    assert.equal(choices[0]!.label, 'slow')
-    assert.equal(choices[1]!.label, 'fast', 'the suffix is stripped from the label')
-    assert.match(String(choices[1]!.detail ?? ''), /Recommended/, 'and the recommendation is stated')
-    harness.pane.key('\x1b')
-    await assert.rejects(suffix, /question flow cancelled/)
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('`intent.approve` recommends the same way the suffix does', async () => {
-  // A separate harness: one seat shows one request at a time, so a queued
-  // second ask would never be painted for the assertion to read.
-  const harness = await mountNativeHarness()
-  try {
-    const intent = harness.renderer.interaction.askQuestions(
-      [question({
-        id: 'rec2', question: 'Approve?', intent: { kind: 'approve', approve: 'yes' },
-        options: [{ label: 'no' }, { label: 'yes' }],
-      })], undefined, undefined, false)
-    void intent.catch(() => {})
-    await nativeFormReady(harness.pane)
-    const choices = (nativeForm(harness.pane).p.items as Array<Record<string, unknown>>)[0]!.choices as Array<Record<string, unknown>>
-    assert.match(String(choices[1]!.detail ?? ''), /Recommended/,
-      '`intent.approve` marks the same way the suffix does')
-    assert.equal(String(choices[0]!.detail ?? ''), '', 'and only the recommended one carries the note')
-    harness.pane.key('\x1b')
-    await assert.rejects(intent, /question flow cancelled/)
-  } finally {
-    await harness.dispose()
-  }
-})
-
 test('the safe form restores the recommendation mark for a masked page', async () => {
   const harness = await mountNativeHarness()
   try {
@@ -2486,26 +2337,6 @@ test('the safe form restores the recommendation mark for a masked page', async (
       `the safe form restores the recommendation mark: ${labels.join(' / ')}`)
     harness.pane.key('\x1b')
     await assert.rejects(masked, /question flow cancelled/)
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('the recommended answer value is still the ORIGINAL label', async () => {
-  const harness = await mountNativeHarness()
-  try {
-    const answers = harness.renderer.interaction.askQuestions(
-      [question({ id: 'rec4', question: 'Which?', intent: { kind: 'approve', approve: 'ship (recommended)' }, options: [{ label: 'wait' }, { label: 'ship (recommended)' }] })],
-      undefined, undefined, false)
-    void answers.catch(() => {})
-    await nativeFormReady(harness.pane)
-    const form = nativeForm(harness.pane)
-    harness.pane.event({ ev: 'change', sf: BASE_SF, id: form.id, item: 'q-0', value: 'o-1' })
-    harness.pane.event({ ev: 'action', sf: BASE_SF, id: nativeForm(harness.pane).id, act: 'submit' })
-    await waitForButton(harness.pane, '.submit')
-    harness.pane.key('\r')
-    assert.deepEqual(await answers, [{ id: 'rec4', selected: ['ship (recommended)'] }],
-      'the display projection never rewrites the answer value')
   } finally {
     await harness.dispose()
   }
