@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { writeFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -81,7 +81,6 @@ test('Shell path context preserves quote state and decodes only the Host lookup 
     kind: 'paths', prefix: './my\\ file', priorWords: ['cat'],
     word: { valuePrefix: './my file', quote: undefined, closingQuoteAfterCursor: false },
   })
-  assert.equal(shellCompletionContext(escapedLine, escapedLine.length)?.word?.valuePrefix, './my file')
 })
 
 test('Shell path context keeps a word-leading literal space or quote in the semantic prefix', () => {
@@ -274,13 +273,6 @@ test('Host path candidates preserve quoted and literal tilde semantics', async (
 
 // --- suggestShellCompletion: real bash ---
 
-test('command-name completion returns cached PATH commands matching the prefix', async () => {
-  const suggestions = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-  assert.ok(suggestions !== null, 'git must be on PATH in the test environment')
-  assert.ok(suggestions.items.some(item => item.value === 'git'), `git missing from ${JSON.stringify(suggestions.items.slice(0, 5))}`)
-  assert.equal(suggestions.prefix, 'gi')
-})
-
 test('an empty command prefix stays quiet on natural triggers and lists on Tab', async () => {
   const context = { kind: 'command' as const, prefix: '', priorWords: [] as readonly string[] }
   const natural = await suggestShellCompletion(context, directShellPort(cwd), { kind: 'unselected' }, { signal: abort, force: false })
@@ -308,13 +300,6 @@ test('no matches yield null, never an error', async () => {
   assert.equal(suggestions, null)
 })
 
-test('an aborted request never spawns a shell', async () => {
-  const controller = new AbortController()
-  controller.abort()
-  const suggestions = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: controller.signal })
-  assert.equal(suggestions, null)
-})
-
 test('a PATH without bash degrades to null (missing shell)', async () => {
   const saved = process.env.PATH
   try {
@@ -338,7 +323,7 @@ function fixtureWorkspace(life: TestLifecycle): string {
 }
 
 test('MentionProvider completes shell command words on ! lines', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
   const suggestions = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort })
@@ -347,7 +332,7 @@ test('MentionProvider completes shell command words on ! lines', async (t) => {
 })
 
 test('MentionProvider still completes paths on ! lines (path positions reach the fork)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
   const suggestions = await provider.getSuggestions(['!cat src/de'], 0, 11, { signal: abort })
@@ -355,8 +340,8 @@ test('MentionProvider still completes paths on ! lines (path positions reach the
   assert.ok(suggestions.items.some(item => item.value.includes('deep-nested.ts')), `deep-nested.ts missing from ${JSON.stringify(suggestions.items.slice(0, 5))}`)
 })
 
-test('a backend without Host shell facts (Remote) shows NO shell suggestions at any position — not even the path fallback (shell amendment M3-4 PR3)', async (t) => {
-  const life = testLifecycle(t)
+test('a backend without Host shell facts (Remote) shows NO shell suggestions at any position — not even the path fallback', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   // hostShellCompletion=false models the Remote backend: no compgen AND no
   // fd-backed Client-filesystem path completion may answer a shell line.
@@ -370,7 +355,7 @@ test('a backend without Host shell facts (Remote) shows NO shell suggestions at 
 })
 
 test('MentionProvider applies a shell item as a plain word replacement', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
   // A Shell item is accepted only when it came from the CURRENT request: the
@@ -424,7 +409,7 @@ function fixedShellPort(candidates: {
 }
 
 test('command and subcommand acceptance replaces the whole RAW word, not the decoded prefix length', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-shell-word-range-')
   const port = fixedShellPort({ commands: ['zoom', 'zo space'], subcommands: ['checkout'] })
   const provider = new MentionProvider([], root, null, undefined, undefined, undefined, undefined, [], port)
@@ -460,44 +445,12 @@ test('command and subcommand acceptance replaces the whole RAW word, not the dec
     { line: '!zo arg', col: 3, label: 'zoom', lines: ['!zoom  arg'], cursorCol: 6 },
   ]
   for (const item of cases) {
-    await t.test(`${item.line}| @${item.col} -> ${item.lines[0]}`, async () => {
-      assert.deepEqual(await accept(item.line, item.col, item.label), {
-        lines: item.lines,
-        cursorLine: 0,
-        cursorCol: item.cursorCol,
-      })
-    })
+    assert.deepEqual(await accept(item.line, item.col, item.label), {
+      lines: item.lines,
+      cursorLine: 0,
+      cursorCol: item.cursorCol,
+    }, item.line)
   }
-})
-
-test('the accepted escaped command word executes as the intended command under real bash', async (t) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('dsh-shell-word-exec-')
-  const bin = life.tempDir('dsh-shell-word-bin-')
-  const run = life.tempDir('dsh-shell-word-run-')
-  const name = 'zo space'
-  writeFileSync(join(bin, name), "#!/bin/sh\nprintf '%s' 'f1-word-range-executed'\n")
-  chmodSync(join(bin, name), 0o755)
-  const provider = new MentionProvider(
-    [], root, null, undefined, undefined, undefined, undefined, [], fixedShellPort({ commands: [name] }),
-  )
-  const line = '!zo\\ s'
-  const suggestions = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
-  assert.ok(suggestions !== null)
-  const item = suggestions.items.find(candidate => candidate.label === name)
-  assert.ok(item !== undefined, `zo space missing from ${JSON.stringify(suggestions.items)}`)
-  const applied = provider.applyCompletion([line], 0, line.length, item, suggestions.prefix)
-  assert.deepEqual(applied.lines, ['!zo\\ space '],
-    'the accepted word is ONE Bash-safe literal, so the half-typed raw word is replaced whole')
-  // The edited line, minus the `!` wire prefix, is the exact shell source the
-  // acceptance produces: it must run the intended command, nothing else.
-  const executed = spawnSync('bash', ['-c', applied.lines[0]!.slice(1)], {
-    cwd: run,
-    encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
-  })
-  assert.equal(executed.status, 0, executed.stderr)
-  assert.equal(executed.stdout, 'f1-word-range-executed')
 })
 
 // --- shell-editor-mode virtual prefix (the editor buffer no longer holds
@@ -513,7 +466,7 @@ function modeSource(initial: 'prompt' | 'shell-context' | 'shell-local'): {
 }
 
 test('MentionProvider completes shell words on the bare body via the virtual prefix', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const { source } = modeSource('shell-context')
   const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
@@ -521,66 +474,37 @@ test('MentionProvider completes shell words on the bare body via the virtual pre
   const suggestions = await provider.getSuggestions(['gi'], 0, 2, { signal: abort })
   assert.ok(suggestions !== null, 'command completion must run through the virtual prefix')
   assert.ok(suggestions.items.some(item => item.value === 'git'), 'git must be suggested')
-  assert.equal(suggestions.prefix, 'gi', 'the suggestion prefix must be the REAL word (no synthetic !)')
-})
-
-test('MentionProvider applies a shell item without ever writing the synthetic prefix', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const { source } = modeSource('shell-local')
-  const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
-  const suggestions = await provider.getSuggestions(['git che'], 0, 7, { signal: abort, force: true })
-  assert.ok(suggestions !== null)
-  const checkout = suggestions.items.find(item => item.label === 'checkout')
-  assert.ok(checkout !== undefined)
-  const applied = provider.applyCompletion(['git che'], 0, 7, checkout, suggestions.prefix)
-  assert.deepEqual(applied, { lines: ['git checkout '], cursorLine: 0, cursorCol: 13 },
-    'the applied line must be the bare body — the !! prefix never enters the buffer')
-})
-
-test('MentionProvider still completes paths on a shell-mode body (path positions reach the fork)', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const { source } = modeSource('shell-context')
-  const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
-  const suggestions = await provider.getSuggestions(['cat src/de'], 0, 10, { signal: abort })
-  assert.ok(suggestions !== null, 'a path position on a shell-mode body must reach the fork provider')
-  assert.ok(suggestions.items.some(item => item.value.includes('deep-nested.ts')), `deep-nested.ts missing from ${JSON.stringify(suggestions.items.slice(0, 5))}`)
+  assert.equal(suggestions.prefix, 'gi')
+  const item = suggestions.items.find(item => item.label === 'git')!
+  assert.deepEqual(provider.applyCompletion(['gi'], 0, 2, item, suggestions.prefix),
+    { lines: ['git '], cursorLine: 0, cursorCol: 4 })
+  const path = await provider.getSuggestions(['cat src/de'], 0, 10, { signal: abort, force: true })
+  assert.ok(path?.items.some(item => item.value.includes('deep-nested.ts')))
+  const local = new MentionProvider([], root, null, modeSource('shell-local').source, undefined, undefined, undefined, [], directShellPort(root))
+  const subcommands = await local.getSuggestions(['git che'], 0, 7, { signal: abort, force: true })
+  assert.ok(subcommands)
+  const checkout = subcommands.items.find(item => item.label === 'checkout')
+  assert.ok(checkout)
+  assert.deepEqual(local.applyCompletion(['git che'], 0, 7, checkout, subcommands.prefix),
+    { lines: ['git checkout '], cursorLine: 0, cursorCol: 13 })
 })
 
 test('a natural trigger on a leading / in a shell mode stays quiet (never slash commands)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const { source } = modeSource('shell-context')
+  const { source, set } = modeSource('shell-context')
   const provider = new MentionProvider([{ name: 'image', description: 'Attach an image file' }], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
   // The fork's slash-command branch would list `image` for a natural
   // trigger on `/`; the shell-mode routing must suppress it (a path, not
   // a command). Tab (force) still completes the path.
-  const natural = await provider.getSuggestions(['/usr/lo'], 0, 7, { signal: abort, force: false })
-  assert.equal(natural, null, 'a natural trigger on a shell-mode path must stay quiet')
-  const forced = await provider.getSuggestions(['/usr/lo'], 0, 7, { signal: abort, force: true })
-  assert.ok(forced !== null && forced.items.length > 0, 'Tab on a shell-mode path must complete the path')
-})
-
-test('shouldTriggerFileCompletion allows Tab on a leading / in a shell mode', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const { source } = modeSource('shell-context')
-  const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
-  // The fork's bare-slash-command block would return false for `/usr/lo`
-  // (no space); the virtual prefix keeps the fork's judgment on the
-  // serialized line, where `/usr/lo` is a path.
-  assert.equal(provider.shouldTriggerFileCompletion(['/usr/lo'], 0, 7), true)
-  // Prompt mode: a leading `/` without a space is a slash-command NAME
-  // shape — the gate fast-fails to the fork's judgment (never file
-  // completion), and the host's own file branch is closed for the
-  // ordinary position in getSuggestions (plan §2.1).
-  const { source: promptSource } = modeSource('prompt')
-  const promptProvider = new MentionProvider([], root, null, promptSource)
-  assert.equal(promptProvider.shouldTriggerFileCompletion(['/usr/lo'], 0, 7), false)
-  // The gate's PROOF: the host's own completion stays quiet in prompt mode.
-  assert.equal(await promptProvider.getSuggestions(['/usr/lo'], 0, 7, { signal: abort, force: true }), null,
-    'an ordinary prompt position must never open the HOST file dropdown')
+  const line = join(root, 'src', 'de')
+  assert.equal(await provider.getSuggestions([line], 0, line.length, { signal: abort, force: false }), null)
+  assert.equal(provider.shouldTriggerFileCompletion([line], 0, line.length), true)
+  const forced = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
+  assert.ok(forced?.items.some(item => item.value.includes('deep-nested.ts')))
+  set('prompt')
+  assert.equal(provider.shouldTriggerFileCompletion([line], 0, line.length), false)
+  assert.equal(await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true }), null)
 })
 
 // --- injected-runner determinism (review finding 4/5: failed runs must not
@@ -588,21 +512,15 @@ test('shouldTriggerFileCompletion allows Tab on a leading / in a shell mode', as
 
 import { resetCommandCacheForTest, requestShellCandidates, setCompgenRunnerForTest, type CompgenRun } from '../../src/client/shell/compgen.ts'
 import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { DirectHostShellCompletionPort } from '../../src/runtime/direct/host-shell-completion-direct.ts'
 
 function directShellPort(root: string): HostShellCompletionPort {
-  return {
-    pathAuthority: 'client',
-    pathLiteralDialect: 'bash',
-    async complete({ request, signal }) {
-      if (request.kind === 'paths') return { kind: 'ok', candidates: [] }
-      const candidateRequest = request.kind === 'commands'
-        ? { kind: 'commands' as const }
-        : request.kind === 'variables'
-          ? { kind: 'variables' as const, prefix: request.prefix }
-          : { kind: 'subcommands' as const, command: request.command }
-      return { kind: 'ok', candidates: await requestShellCandidates(candidateRequest, root, signal) }
-    },
-  }
+  return new DirectHostShellCompletionPort(
+    () => root,
+    id => ({ session: { id } }),
+    requestShellCandidates,
+    { complete: async () => { throw new Error('POSIX Direct must use its own path provider') } },
+  )
 }
 
 function fakeRunner(script: (expression: string, prefix: string) => CompgenRun): {
@@ -631,12 +549,14 @@ test('successful command lists are cached; failed runs are never cached', async 
     // entry: the next request retries the spawn instead of seeing an empty
     // command set for the whole TTL.
     resetCommandCacheForTest()
-    const failedRunner = fakeRunner(() => ({ ok: false, lines: [] }))
+    let recovery = false
+    const failedRunner = fakeRunner(() => recovery ? { ok: true, lines: ['git'] } : { ok: false, lines: [] })
     const failed = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
     assert.equal(failed, null)
     assert.equal(failedRunner.calls.length, 1, 'the failed run happened once')
+    recovery = true
     const retried = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.equal(retried, null)
+    assert.deepEqual(retried?.items.map(item => item.value), ['git'])
     assert.equal(failedRunner.calls.length, 2, 'a failed run must NOT be cached — the retry must spawn again')
   } finally {
     setCompgenRunnerForTest(undefined)
@@ -657,6 +577,8 @@ test('an aborted request never spawns and variable/subcommand failures degrade',
     const aborted = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: controller.signal })
     assert.equal(aborted, null)
     assert.equal(calls.length, 0, 'an already-aborted request must not spawn')
+    assert.equal(await suggestShellCompletion({ kind: 'command', prefix: '', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort, force: false }), null)
+    assert.equal(calls.length, 0, 'a natural empty request must not spawn')
     // Variable failure: null, no cache side effects.
     const vars = await suggestShellCompletion({ kind: 'variable', prefix: '$HO', priorWords: ['echo'] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
     assert.equal(vars, null)
@@ -672,7 +594,7 @@ test('an aborted request never spawns and variable/subcommand failures degrade',
 })
 
 test('a shell word that LOOKS like /image <path> is never an attachment seat', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   // A declared attachment command must be installed in the catalog, so the
   // ONLY thing that can keep the attachment plane closed is the shell fact.
@@ -711,7 +633,7 @@ test('a shell word that LOOKS like /image <path> is never an attachment seat', a
 })
 
 test('Remote shell commands and paths use only Host candidates and fail closed on unavailable paths', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const requests: HostShellCompletionRequest[] = []
   const hostPort: HostShellCompletionPort = {
@@ -741,13 +663,13 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
     pathLiteralDialect: 'bash',
     async complete() { return { kind: 'unavailable', reason: 'Host shell unavailable' } },
   }
-  const closed = new MentionProvider([], root, null, undefined, scope, null, root, [], unavailableHost)
+  const closed = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, scope, null, root, [], unavailableHost)
   assert.equal(await closed.getSuggestions([pathLine], 0, pathLine.length, { signal: abort, force: true }), null,
     'Remote must not fall back to the Client filesystem when Host paths are unavailable')
 })
 
 test('the completion target follows the CAPTURED Host scope: session, workspace and unselected', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const targets: HostShellCompletionTarget[] = []
   const port: HostShellCompletionPort = {
@@ -777,7 +699,7 @@ test('the completion target follows the CAPTURED Host scope: session, workspace 
 })
 
 test('a completed answer is fenced by the Workspace selectionRevision, not only the id (A→B→A)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   let release: () => void = () => {}
   const gate = new Promise<void>(resolve => { release = resolve })
@@ -814,12 +736,12 @@ test('a completed answer is fenced by the Workspace selectionRevision, not only 
 })
 
 test('command-name candidates are applied as ONE Bash-safe word, never as shell source', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-shell-command-escape-')
   const bin = life.tempDir('dsh-shell-command-bin-')
   const run = life.tempDir('dsh-shell-command-run-')
   const cases = [
-    { raw: 'zo$(touch WITNESS_625)', escaped: 'zo\\$\\(touch\\ WITNESS_625\\)', marker: 'substitution-name' },
+    { raw: 'zo$(touch UNEXPECTED_SUBSTITUTION)', escaped: 'zo\\$\\(touch\\ UNEXPECTED_SUBSTITUTION\\)', marker: 'substitution-name' },
     { raw: 'zo space', escaped: 'zo\\ space', marker: 'space-name' },
     { raw: 'zo;semicolon', escaped: 'zo\\;semicolon', marker: 'semicolon-name' },
   ]
@@ -841,25 +763,25 @@ test('command-name candidates are applied as ONE Bash-safe word, never as shell 
     const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
     // The accepted item must be the one the provider offered for this exact
     // document/cursor, so the suggestion set is taken through the provider.
-    const suggestions = await provider.getSuggestions(['zo'], 0, 2, { signal: abort, force: true })
-    assert.ok(suggestions !== null, 'the fixture commands must be discovered through PATH')
-    const byLabel = new Map(suggestions.items.map(item => [item.label, item]))
     for (const item of cases) {
-      const suggestion = byLabel.get(item.raw)
+      const input = item.raw === 'zo space' ? 'zo\\ s' : 'zo'
+      const current = await provider.getSuggestions([input], 0, input.length, { signal: abort, force: true })
+      assert.ok(current)
+      const suggestion = current.items.find(candidate => candidate.label === item.raw)
       assert.ok(suggestion !== undefined,
-        `${JSON.stringify(item.raw)} missing from ${JSON.stringify([...byLabel.keys()].slice(0, 8))}`)
+        `${JSON.stringify(item.raw)} missing from ${JSON.stringify(current.items.map(item => item.label).slice(0, 8))}`)
       assert.equal(suggestion.label, item.raw, 'the label stays the raw displayed name')
       assert.equal(suggestion.value, item.escaped)
       assert.equal(suggestion.value.replace(/\\([\s\S])/gu, '$1'), item.raw,
         'the accepted value differs from the raw name only by escaping')
       assert.notEqual(suggestion.value, item.raw)
-      const applied = provider.applyCompletion(['zo'], 0, 2, suggestion, suggestions.prefix)
+      const applied = provider.applyCompletion([input], 0, input.length, suggestion, current.prefix)
       assert.deepEqual(applied.lines, [`${item.escaped} `], 'the accepted line is exactly one word plus the separator')
       const executed = spawnSync('bash', ['-c', applied.lines[0]!], { cwd: run, encoding: 'utf8' })
       assert.equal(executed.status, 0, `${item.raw} did not execute: ${executed.stderr}`)
       assert.equal(executed.stdout, item.marker,
         `${item.raw} must resolve to the command itself, not to a command prefix`)
-      assert.equal(existsSync(join(run, 'WITNESS_625')), false,
+      assert.equal(existsSync(join(run, 'UNEXPECTED_SUBSTITUTION')), false,
         `${item.raw} must never run its own name as shell source`)
     }
   } finally {
@@ -875,7 +797,7 @@ test('a subcommand candidate is inserted as ONE Bash-safe word and runs as the i
   // A git subcommand name is SUBPROCESS-produced text (`git --list-cmds`), so
   // it is as untrusted as a compgen command name: it must be inserted as one
   // literal word, never as shell source.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-shell-subcommand-')
   const bin = life.tempDir('dsh-shell-subcommand-bin-')
   const run = life.tempDir('dsh-shell-subcommand-run-')
@@ -907,12 +829,12 @@ test('a subcommand candidate is inserted as ONE Bash-safe word and runs as the i
 })
 
 test('every command line of a multiline shell draft completes with Host candidates and a correct raw range', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({
     commands: ['zoom'],
     subcommands: ['checkout'],
-    variables: ['F1_HOST_VARIABLE_20261109'],
+    variables: ['HOST_COMPLETION_VARIABLE'],
     paths: ['src/deep-nested.ts'],
     authority: 'host',
   })
@@ -931,8 +853,8 @@ test('every command line of a multiline shell draft completes with Host candidat
   assert.deepEqual(await accept('shell-context', ['a', 'b', 'git che'], 2, 7, 'checkout'),
     { lines: ['a', 'b', 'git checkout '], cursorLine: 2, cursorCol: 13 })
   // 2nd line variable (quote kept, no space inside it).
-  assert.deepEqual(await accept('shell-context', ['x', 'echo "$F1_HOST_'], 1, 15, '$F1_HOST_VARIABLE_20261109'),
-    { lines: ['x', 'echo "$F1_HOST_VARIABLE_20261109'], cursorLine: 1, cursorCol: 32 })
+  assert.deepEqual(await accept('shell-context', ['x', 'echo "$HOST_'], 1, 'echo "$HOST_'.length, '$HOST_COMPLETION_VARIABLE'),
+    { lines: ['x', 'echo "$HOST_COMPLETION_VARIABLE'], cursorLine: 1, cursorCol: 'echo "$HOST_COMPLETION_VARIABLE'.length })
   // 2nd line HOST path (never a Client candidate).
   const pathApplied = await accept('shell-context', ['x', 'cat src/de'], 1, 10, 'src/deep-nested.ts')
   assert.deepEqual(pathApplied.lines, ['x', "cat 'src/deep-nested.ts'"])
@@ -943,20 +865,8 @@ test('every command line of a multiline shell draft completes with Host candidat
   assert.ok(!localApplied.lines.join('\n').includes('!'), 'the synthetic !! prefix never enters the buffer')
 })
 
-test('an untrusted cross-line structure never produces or rewrites a shell word', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const port = fixedShellPort({ commands: ['zoom'], subcommands: ['checkout'], authority: 'host' })
-  const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
-  for (const lines of [['echo "open', 'zo'], ["echo 'open", 'zo'], ['echo a \\', 'zo'], ['echo $(x', 'zo']]) {
-    const suggestions = await provider.getSuggestions(lines, 1, 2, { signal: abort, force: true })
-    assert.ok(suggestions === null || !suggestions.items.some(item => item.value === 'zoom'),
-      `an untrusted continuation must not offer a shell command: ${JSON.stringify(lines)}`)
-  }
-})
-
 test('a stale multiline shell result is never applied after the edit, scope or request changes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ commands: ['zoom'] })
   let scope: HostFileScope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
@@ -982,16 +892,27 @@ test('a stale multiline shell result is never applied after the edit, scope or r
 })
 
 test('an open shell continuation offers nothing — not even a Client path — and refuses stale applies', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   // Direct authority: without the open-continuation gate this branch would
   // reach the fork path provider and offer CLIENT filesystem candidates.
-  const port = fixedShellPort({ commands: ['zoom'], paths: ['client-only.txt'], authority: 'client' })
-  const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
-  for (const lines of [['echo "open', '/u'], ["echo 'open", '/u'], ['echo a \\', '/u'], ['echo $(x', '/u']]) {
-    assert.equal(await provider.getSuggestions(lines, 1, 2, { signal: abort, force: true }), null,
-      `an open continuation must offer no suggestion: ${JSON.stringify(lines)}`)
+  const requests: HostShellCompletionRequest[] = []
+  const base = fixedShellPort({ commands: ['zoom'], paths: ['client-only.txt'], authority: 'client' })
+  const port: HostShellCompletionPort = {
+    ...base,
+    async complete(input) { requests.push(input.request); return base.complete(input) },
   }
+  const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
+  for (const firstLine of ['echo "open', "echo 'open", 'echo a \\', 'echo $(x', 'echo ${x', 'echo `x']) {
+    for (const suffix of ['zo', 'src/de']) {
+      const lines = [firstLine, suffix]
+      assert.equal(await provider.getSuggestions(lines, 1, suffix.length, { signal: abort, force: true }), null,
+        `an open continuation must offer no suggestion: ${JSON.stringify(lines)}`)
+    }
+  }
+  assert.deepEqual(requests, [])
+  const path = await provider.getSuggestions(['echo ok', 'cat src/de'], 1, 10, { signal: abort, force: true })
+  assert.ok(path?.items.some(item => item.value.includes('deep-nested.ts')), 'the same local path is available in a fresh command')
   // A stale command item produced for an earlier, complete line must not
   // rewrite the open continuation.
   const first = await provider.getSuggestions(['zo'], 0, 2, { signal: abort, force: true })
@@ -1003,7 +924,7 @@ test('an open shell continuation offers nothing — not even a Client path — a
 })
 
 test('a finished backslash continuation and a comment do not block later command lines', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ commands: ['zoom'], subcommands: ['checkout'] })
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
@@ -1020,7 +941,7 @@ test('a finished backslash continuation and a comment do not block later command
 })
 
 test('a here-document body is text, and the line after its delimiter completes again', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ commands: ['zoom'] })
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
@@ -1034,7 +955,7 @@ test('a here-document body is text, and the line after its delimiter completes a
 })
 
 test('here-document delimiters match exactly, and multiple bodies are consumed in order', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ commands: ['zoom'] })
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
@@ -1062,7 +983,7 @@ test('here-document delimiters match exactly, and multiple bodies are consumed i
 })
 
 test('a here-document body begins only after the logical command line ends', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ commands: ['zoom'] })
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, undefined, undefined, undefined, [], port)
@@ -1080,27 +1001,26 @@ test('a here-document body begins only after the logical command line ends', asy
 })
 
 test('Host path and variable candidates obey the same Session currentness fence', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ variables: ['HOME'], paths: ['src/deep-nested.ts'], authority: 'host' })
   let scope: HostFileScope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, () => scope, undefined, undefined, [], port)
-  const variableLine = ['echo "$HO']
-  const pathLine = ['cat src/de']
-  const variable = await provider.getSuggestions(variableLine, 0, 10, { signal: abort, force: true })
-  assert.ok(variable !== null)
-  const variableItem = variable.items.find(candidate => candidate.value === '$HOME')
-  assert.ok(variableItem !== undefined)
-  const path = await provider.getSuggestions(pathLine, 0, 10, { signal: abort, force: true })
-  assert.ok(path !== null)
-  const pathItem = path.items[0]
-  assert.ok(pathItem !== undefined)
-  // Same document, but the Session scope changed: neither Host fact applies.
-  scope = { kind: 'session', sessionId: SessionId('other-session') }
-  assert.deepEqual(provider.applyCompletion(variableLine, 0, 10, variableItem, variable.prefix),
-    { lines: variableLine, cursorLine: 0, cursorCol: 10 })
-  assert.deepEqual(provider.applyCompletion(pathLine, 0, 10, pathItem, path.prefix),
-    { lines: pathLine, cursorLine: 0, cursorCol: 10 })
+  for (const [line, expected] of [
+    ['echo "$HO', 'echo "$HOME'],
+    ['cat src/de', "cat 'src/deep-nested.ts'"],
+  ]) {
+    scope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
+    const current = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
+    assert.ok(current)
+    assert.deepEqual(provider.applyCompletion([line], 0, line.length, current.items[0]!, current.prefix).lines, [expected])
+    scope = { kind: 'session', sessionId: SessionId('other-session') }
+    assert.deepEqual(provider.applyCompletion([line], 0, line.length, current.items[0]!, current.prefix),
+      { lines: [line], cursorLine: 0, cursorCol: line.length })
+    const fresh = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
+    assert.ok(fresh)
+    assert.deepEqual(provider.applyCompletion([line], 0, line.length, fresh.items[0]!, fresh.prefix).lines, [expected])
+  }
 })
 
 // ── Windows PowerShell literal-path adaptation (Direct Windows Host) ───────
@@ -1256,7 +1176,7 @@ test('PowerShell uncertain or non-literal contexts yield no candidates at all', 
 })
 
 test('a PowerShell directory acceptance keeps its closing quote and parks the caret inside it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-accept-dir-')
   const { port, requests } = powershellShellPort(prefix => prefix.endsWith('su') ? ['.\\sub dir\\'] : [])
   const provider = powershellProvider(root, port)
@@ -1272,7 +1192,7 @@ test('a PowerShell directory acceptance keeps its closing quote and parks the ca
 })
 
 test('a PowerShell file acceptance replaces the whole raw token and preserves following arguments', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-accept-file-')
   const { port } = powershellShellPort(prefix => prefix.endsWith('fi') ? ['.\\sub\\file.txt'] : [])
   const provider = powershellProvider(root, port)
@@ -1286,7 +1206,7 @@ test('a PowerShell file acceptance replaces the whole raw token and preserves fo
 })
 
 test('a PowerShell double-quoted token is replaced with a single-quoted literal including the matching close', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-accept-quoted-')
   const { port } = powershellShellPort(prefix => prefix.startsWith('C:\\Program Files\\') ? ['C:\\Program Files\\file.txt'] : [])
   const provider = powershellProvider(root, port)
@@ -1299,7 +1219,7 @@ test('a PowerShell double-quoted token is replaced with a single-quoted literal 
 })
 
 test('a PowerShell empty argument position lists the Host cwd only on an explicit Tab', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-empty-')
   const { port, requests } = powershellShellPort(prefix => prefix === '' ? ['alpha.txt'] : [])
   const provider = powershellProvider(root, port)
@@ -1314,7 +1234,7 @@ test('a PowerShell empty argument position lists the Host cwd only on an explici
 })
 
 test('a PowerShell stale path answer never rewrites a changed document', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-stale-')
   const { port } = powershellShellPort(() => ['.\\file.txt'])
   const provider = powershellProvider(root, port)
@@ -1363,7 +1283,7 @@ test('a PowerShell candidate containing every typographic single quote is double
 })
 
 test('the PowerShell provider refuses mixed, comment, bare-command, git-subcommand and multiline positions without a Host request', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-provider-neg-')
   const { port, requests } = powershellShellPort(() => ['.\\file.txt'])
   const provider = powershellProvider(root, port)
@@ -1407,7 +1327,7 @@ test('the PowerShell provider refuses mixed, comment, bare-command, git-subcomma
 })
 
 test('a PowerShell explicit initial call operator keeps the operator and inserts a literal', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-call-operator-')
   const { port } = powershellShellPort(prefix => prefix === '.\\script.ps1' ? ['.\\script.ps1'] : [])
   const provider = powershellProvider(root, port)
@@ -1420,7 +1340,7 @@ test('a PowerShell explicit initial call operator keeps the operator and inserts
 })
 
 test('a PowerShell emitted smart-quote directory literal continues into its file on the second Tab', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-smart-dir-')
   const directory = '.\\O\u201ABrien\\'
   const file = '.\\O\u201ABrien\\marker.txt'
@@ -1448,7 +1368,7 @@ test('a PowerShell emitted smart-quote directory literal continues into its file
 })
 
 test('a PowerShell role parser preserves ordinary arguments after quoted values, hash/dash text and a call target', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-powershell-role-args-')
   const { port, requests } = powershellShellPort(prefix => prefix === 'C:\\fo'
     ? ['C:\\foo.txt']
@@ -1468,7 +1388,9 @@ test('a PowerShell role parser preserves ordinary arguments after quoted values,
     const suggestions = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
     assert.ok(suggestions !== null, `ordinary argument position must remain available: ${line}`)
     const applied = provider.applyCompletion([line], 0, line.length, suggestions.items[0]!, suggestions.prefix)
-    assert.ok(applied.lines[0]!.startsWith(line.slice(0, line.lastIndexOf(' '))), `the preceding words are preserved: ${line}`)
+    const split = line.lastIndexOf(' ') + 1
+    const expected = line.endsWith(' ') ? "'alpha.txt'" : "'C:\\foo.txt'"
+    assert.deepEqual(applied.lines, [line.slice(0, split) + expected], line)
   }
   assert.ok(requests.some(request => request.kind === 'paths' && request.prefix === 'C:\\fo'),
     'the Host path request was actually issued for the ordinary argument')

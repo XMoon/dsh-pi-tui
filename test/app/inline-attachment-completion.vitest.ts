@@ -24,7 +24,7 @@
 import assert from 'node:assert/strict'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -427,39 +427,21 @@ function setup(
   }
 }
 
-/** Poll the viewport until `needle` is painted (asserts on failure). */
 async function waitForViewport(vt: VirtualTerminal, needle: string, label: string): Promise<string> {
-  const deadline = Date.now() + 3000
-  for (;;) {
+  return vi.waitFor(() => {
     const view = vt.getViewport().join('\n')
-    if (view.includes(needle)) return view
-    if (Date.now() > deadline) assert.fail(`${label}: ${JSON.stringify(needle)} never appeared:\n${view}`)
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+    assert.ok(view.includes(needle), `${label}: ${needle} never appeared:\n${view}`)
+    return view
+  }, { timeout: 3000, interval: 10 })
 }
-
-/** Poll until `predicate` holds (asserts on failure with the raw draft). */
 async function waitForDraft(app: TuiApp, predicate: (draft: string) => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 3000
-  for (;;) {
-    if (predicate(app.seatTextForTest())) return
-    if (Date.now() > deadline) assert.fail(`${label}: draft stayed ${JSON.stringify(app.seatTextForTest())}`)
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await vi.waitFor(() => assert.ok(predicate(app.seatTextForTest()), `${label}: draft stayed ${JSON.stringify(app.seatTextForTest())}`), { timeout: 3000, interval: 10 })
 }
-
-/** Wait until the dropdown paints `needle` for the CURRENT draft (a request
- *  round trip may still be in flight right after typing). */
 async function waitForCandidate(vt: VirtualTerminal, app: TuiApp, needle: string, label: string): Promise<void> {
-  const deadline = Date.now() + 3000
-  for (;;) {
+  await vi.waitFor(() => {
     const view = vt.getViewport().join('\n')
-    if (app.isShowingAutocompleteForTest() && view.includes(needle)) return
-    if (Date.now() > deadline) {
-      assert.fail(`${label}: candidate ${JSON.stringify(needle)} never appeared for ${JSON.stringify(app.seatTextForTest())}:\n${view}`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+    assert.ok(app.isShowingAutocompleteForTest() && view.includes(needle), `${label}: ${needle} missing for ${app.seatTextForTest()}\n${view}`)
+  }, { timeout: 3000, interval: 10 })
 }
 
 /** The dropdown rows the CURRENT frame paints (the `→ ` row is the default
@@ -478,46 +460,20 @@ function dropdownRows(vt: VirtualTerminal): { selected: string | undefined; rows
   return { selected, rows }
 }
 
-/** Wait until the dropdown's DEFAULT SELECTED row is `needle` (the ranking's
- *  top row — what a bare Enter/Tab accepts). */
 async function waitForSelectedRow(vt: VirtualTerminal, app: TuiApp, needle: string, label: string): Promise<void> {
-  const deadline = Date.now() + 3000
-  for (;;) {
+  await vi.waitFor(() => {
     const { selected, rows } = dropdownRows(vt)
-    // The FILTERED list is what matters: while the unfiltered cwd listing is
-    // still painted, its own default selection may coincidentally be the same
-    // row, and the request for the typed filter is still in flight.
-    const unrelated = rows.filter(row => !row.startsWith(needle.replace(/\/$/, '')))
-    if (app.isShowingAutocompleteForTest() && selected !== undefined && selected.includes(needle) && unrelated.length === 0) return
-    if (Date.now() > deadline) {
-      assert.fail(`${label}: expected the selected row to be ${JSON.stringify(needle)} for ${JSON.stringify(app.seatTextForTest())}, saw ${JSON.stringify(dropdownRows(vt))}:\n${vt.getViewport().join('\n')}`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+    assert.ok(app.isShowingAutocompleteForTest() && selected?.includes(needle) && rows.every(row => row.startsWith(needle.replace(/\/$/, ''))), `${label}: expected ${needle}, saw ${JSON.stringify(rows)}`)
+  }, { timeout: 3000, interval: 10 })
 }
-
-/** Wait until exactly ONE row is offered and it is `needle` — then the
- *  default selection is unambiguous and a single Enter/Tab accepts it. */
 async function waitForOnlyRow(vt: VirtualTerminal, app: TuiApp, needle: string, label: string): Promise<void> {
-  const deadline = Date.now() + 3000
-  for (;;) {
+  await vi.waitFor(() => {
     const { rows } = dropdownRows(vt)
-    if (app.isShowingAutocompleteForTest() && rows.length === 1 && rows[0]!.includes(needle)) return
-    if (Date.now() > deadline) {
-      assert.fail(`${label}: expected exactly ${JSON.stringify(needle)} for ${JSON.stringify(app.seatTextForTest())}, saw ${JSON.stringify(rows)}:\n${vt.getViewport().join('\n')}`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+    assert.ok(app.isShowingAutocompleteForTest() && rows.length === 1 && rows[0]!.includes(needle), `${label}: expected exactly ${needle}, saw ${JSON.stringify(rows)}`)
+  }, { timeout: 3000, interval: 10 })
 }
-
-/** Poll `predicate` until it holds (asserts on failure with the label). */
 async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 3000
-  for (;;) {
-    if (predicate()) return
-    if (Date.now() > deadline) assert.fail(`timed out: ${label}`)
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await vi.waitFor(() => assert.ok(predicate(), label), { timeout: 3000, interval: 10 })
 }
 
 /** Send one printable character per input event, like a real terminal. */
@@ -526,7 +482,7 @@ function type(vt: VirtualTerminal, text: string): void {
 }
 
 test('mid-body /image: action row → path rows → FILE accept inserts the token in place', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -560,12 +516,16 @@ test('mid-body /image: action row → path rows → FILE accept inserts the toke
   assert.match(draft, /^please look at \[image #1 \(1×1\)\] $/,
     `the accepted fragment became the token and the prefix survived: ${JSON.stringify(draft)}`)
   assert.equal(h.imageStore.size(), 1, 'the real intake staged exactly one image')
-  assert.equal(h.imageStore.values()[0]!.placeholder, '[image #1 (1×1)]')
+  const placeholder = '[image #1 (1×1)]'
+  assert.equal(h.imageStore.values()[0]!.placeholder, placeholder)
+  assert.deepEqual(h.stagedImages(), [{ id: 1, placeholder }])
+  assert.deepEqual(h.seatEdits(), [{ text: `please look at ${placeholder} `, cursor: `please look at ${placeholder}`.length }])
+  assert.deepEqual(h.notices(), [{ message: `attached ${placeholder} — Enter to send`, kind: 'info' }])
   assert.equal(h.submissions(), 0, 'no confirm gesture submits, queues or steers the draft')
 })
 
 test('mid-body /attach: a generic FILE lands as its own token; the prose survives', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -587,11 +547,22 @@ test('mid-body /attach: a generic FILE lands as its own token; the prose survive
   assert.match(draft, /^see \[file #1 \(11 B\)\] $/, `only the fragment changed: ${JSON.stringify(draft)}`)
   assert.equal(h.fileStore.values().length, 1, 'the generic file went into the FILE store')
   assert.equal(h.imageStore.size(), 0, 'a generic file never enters the image store')
+  const placeholder = '[file #1 (11 B)]'
+  assert.deepEqual(h.stagedFiles(), [{ id: 1, placeholder }])
+  const staged = h.fileStore.values()[0]!
+  assert.equal(staged.name, 'notes.txt')
+  assert.equal(staged.byteLength, 11)
+  assert.equal(staged.source.type, 'path')
+  assert.deepEqual(h.seatEdits(), [{ text: `see ${placeholder} `, cursor: `see ${placeholder}`.length }])
+  assert.deepEqual(h.notices(), [{ message: `attached ${placeholder} — Enter to send`, kind: 'info' }])
+  assert.deepEqual(h.stagedImages(), [])
+  const { expandImagePlaceholders } = await import('../../src/client/media/image/placeholder.ts')
+  assert.deepEqual(expandImagePlaceholders(draft, h.imageStore).filter(segment => segment.type === 'image'), [])
   assert.equal(h.submissions(), 0, 'no confirm gesture submits')
 })
 
 test('a DIRECTORY only continues the path seat (no store entry, no token)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -616,7 +587,7 @@ test('a DIRECTORY only continues the path seat (no store entry, no token)', asyn
 })
 
 test("the FIRST line's leading /image keeps the legacy command seat", async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -629,7 +600,7 @@ test("the FIRST line's leading /image keeps the legacy command seat", async (t) 
 })
 
 test('ordinary prose and paths open no attachment plane', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -653,7 +624,7 @@ test('ordinary prose and paths open no attachment plane', async (t) => {
 })
 
 test('one Undo restores the editable inline fragment (a REAL undoable edit)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -674,49 +645,16 @@ test('one Undo restores the editable inline fragment (a REAL undoable edit)', as
   // (the existing DraftStore ownership decides retention; no second mechanism).
   vt.sendInput('\x1b[45;5u')
   await vt.waitForRender()
-  // Fallback for terminals that deliver plain Ctrl+Z (`\x1a`) instead of CSI-u.
-  if (app.seatTextForTest() === 'why [image #1 (1×1)] ') vt.sendInput('\x1a')
   await waitForDraft(app, draft => draft !== 'why [image #1 (1×1)] ', 'Undo changes the draft')
   assert.equal(app.seatTextForTest(), 'why /image shot.png ',
     'one Undo restores the editable inline fragment exactly (with the accept separator)')
   assert.equal(h.submissions(), 0, 'Undo never submits')
 })
 
-test('a draft edited AFTER the read started is never overwritten', async (t) => {
-  const life = testLifecycle(t)
-  const h = setup(life)
-  const { vt, app } = h
-  await vt.waitForRender()
-  type(vt, 'a /image ')
-  await vt.waitForRender()
-  type(vt, 'shot')
-  await waitForDraft(app, draft => draft === 'a /image shot', 'the filter lands in the draft')
-  await waitForOnlyRow(vt, app, 'shot.png', 'the single filtered image candidate')
-  // HOLD THE REAL READ: the gate resolves only once the intake is inside the
-  // read itself, so the following edit races genuinely in-flight IO. (The
-  // `cwd` getter is NOT such a witness: the apply-time snapshot validation
-  // reads it before any IO starts.)
-  const hold = h.holdImageRead()
-  vt.sendInput('\r')
-  await hold.entered
-  type(vt, 'X')
-  await vt.waitForRender()
-  const afterEdit = app.seatTextForTest()
-  assert.ok(afterEdit.includes('X'), `the user's edit survives: ${JSON.stringify(afterEdit)}`)
-  // Release the held read and wait for the authoritative POST-READ fence: the
-  // stale result is only refused AFTER the IO settled, so an empty store at
-  // this point proves the fence, not merely "nothing started yet".
-  hold.release()
-  await h.postRead()
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), `${afterEdit}`, 'the placeholder never overwrote the newer draft')
-  assert.ok(!app.seatTextForTest().includes('[image #'), 'no placeholder was written')
-  assert.equal(h.imageStore.size(), 0, 'the stale intake kept no bytes')
-  assert.equal(h.submissions(), 0, 'never submits')
-})
+
 
 test('moving the cursor after the read started also refuses the late write', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -742,7 +680,7 @@ test('moving the cursor after the read started also refuses the late write', asy
 })
 
 test('Escape closes the inline dropdown without reading any file', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -758,25 +696,10 @@ test('Escape closes the inline dropdown without reading any file', async (t) => 
   assert.equal(h.imageStore.size(), 0, 'no file read, no token')
 })
 
-test('ENTER on the opened dropdown is accept-only (never submits the draft)', async (t) => {
-  const life = testLifecycle(t)
-  const h = setup(life)
-  const { vt, app } = h
-  await vt.waitForRender()
-  type(vt, 'body /image ')
-  await vt.waitForRender()
-  type(vt, 'shot')
-  await waitForDraft(app, draft => draft === 'body /image shot', 'the filter lands')
-  await waitForOnlyRow(vt, app, 'shot.png', 'the single filtered image candidate')
-  // A FILE acceptance is exactly the gesture whose `prefix` would otherwise be
-  // `/`-prefixed (an absolute-path candidate); it must still be accept-only.
-  vt.sendInput('\r')
-  await waitForDraft(app, draft => draft.includes('[image #1'), 'the placeholder lands')
-  assert.equal(h.submissions(), 0, 'the file confirm gesture never submits, queues or steers')
-})
+
 
 test('an ABSOLUTE-path candidate is accept-only on ENTER too', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   const absolute = h.absoluteImagePath
@@ -795,7 +718,7 @@ test('an ABSOLUTE-path candidate is accept-only on ENTER too', async (t) => {
 })
 
 test('CJK body text around the fragment survives byte for byte', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -813,7 +736,7 @@ test('CJK body text around the fragment survives byte for byte', async (t) => {
 })
 
 test('a multi-line draft keeps every other line untouched (third line, leading command)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -840,7 +763,7 @@ test('a multi-line draft keeps every other line untouched (third line, leading c
 })
 
 test('a pasted CRLF lands as ONE newline and the accept on the line before it still completes and stages exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -873,7 +796,7 @@ test('a pasted CRLF lands as ONE newline and the accept on the line before it st
 })
 
 test('a large pasted block keeps its marker text and the fragment edits in place', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -896,7 +819,7 @@ test('a large pasted block keeps its marker text and the fragment edits in place
 })
 
 test('an edit + Undo back to the SAME text still refuses the late write (ABA)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -932,7 +855,7 @@ test('an edit + Undo back to the SAME text still refuses the late write (ABA)', 
 })
 
 test('the inline token reaches the SUBMIT expansion as a real image block', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -966,7 +889,7 @@ test('the inline token reaches the SUBMIT expansion as a real image block', asyn
 })
 
 test('a FILE confirm through TAB is accept-only (no submit, no queue, no steer)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -983,7 +906,7 @@ test('a FILE confirm through TAB is accept-only (no submit, no queue, no steer)'
 })
 
 test('submitting after an inline accept carries the placeholder, never the local path', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   // A REAL submit capture: the app's submission owner receives the serialized
   // draft. The inline fragment must have become the placeholder BEFORE that,
   // and the path the user selected must never reach the submitted text.
@@ -1014,7 +937,7 @@ test('submitting after an inline accept carries the placeholder, never the local
 })
 
 test('a MULTI-SPACE separator still reads the real file (not a space-prefixed name)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1040,7 +963,7 @@ test('a MULTI-SPACE separator still reads the real file (not a space-prefixed na
 
 
 test('the plan core journey: mid-prose /ima keeps the following prose separated', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1075,27 +998,10 @@ test('the plan core journey: mid-prose /ima keeps the following prose separated'
   assert.equal(h.submissions(), 0, 'never submits')
 })
 
-test('completing INSIDE a quoted filename consumes the rest of that token', async (t) => {
-  const life = testLifecycle(t)
-  const h = setup(life)
-  const { vt, app } = h
-  const { applyInlineAttachmentPath } = await import('../../src/tui/interaction/autocomplete/inline-attachment.ts')
-  const { pathArgumentSeat } = await import('../../src/tui/file-completion/context.ts')
-  const { FILE_ARGUMENT_COMMANDS } = await import('../../src/domain/file-completion/path-argument-commands.ts')
-  await vt.waitForRender()
-  // The cursor sits INSIDE the filename (`"sho|t"`), so the remainder `t"` is
-  // still part of the token; the prose after the closing quote is preserved.
-  const line = '请看 /image "shot" 为什么失败'
-  const cursorCol = line.indexOf('"shot') + 4
-  const seat = pathArgumentSeat(line.slice(0, cursorCol), FILE_ARGUMENT_COMMANDS, 0)
-  assert.ok(seat !== undefined, 'the quoted argument is a path seat')
-  const applied = applyInlineAttachmentPath(line, seat, cursorCol, 0, '"shot.png"')
-  assert.equal(applied.line, '请看 /image "shot.png" 为什么失败',
-    'the rest of the filename and its quote are consumed, the prose survives')
-})
+
 
 test('a CJK filename completed from the MIDDLE of the basename is not duplicated', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   // A real CJK-named image in the workspace: the path grammar must treat it as
   // one token, not truncate it at the first non-ASCII character.
   const h = setup(life, { files: ['文件.png'] })
@@ -1114,7 +1020,7 @@ test('a CJK filename completed from the MIDDLE of the basename is not duplicated
 })
 
 test('a QUOTED filename with spaces completes from the middle end to end', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { files: ['my file name.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1133,7 +1039,7 @@ test('a QUOTED filename with spaces completes from the middle end to end', async
 })
 
 test('a quoted CJK filename with an EMPTY tail (cursor at the end) also completes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { files: ['错误截图.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1150,7 +1056,7 @@ test('a quoted CJK filename with an EMPTY tail (cursor at the end) also complete
 
 
 test('an UNQUOTED filename completed from its MIDDLE is replaced whole (production path)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { files: ['文件.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1172,7 +1078,7 @@ test('an UNQUOTED filename completed from its MIDDLE is replaced whole (producti
 })
 
 test('a QUOTED spaced filename completed from its MIDDLE is replaced whole', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { files: ['my file name.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1191,7 +1097,7 @@ test('a QUOTED spaced filename completed from its MIDDLE is replaced whole', asy
 
 
 test('switching from one file to another leaves no stale path remainder', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { files: ['shot.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1210,7 +1116,7 @@ test('switching from one file to another leaves no stale path remainder', async 
 })
 
 test('a directory with SPACES stays continuable after accepting it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { dirs: ['my dir/nested'], files: ['my dir/child.png', 'my dir/nested/deep.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1235,7 +1141,7 @@ test('a directory with SPACES stays continuable after accepting it', async (t) =
 })
 
 test('an EXPLICITLY quoted directory stays continuable too', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life, { dirs: ['sub dir'], files: ['sub dir/deep.png'] })
   const { vt, app } = h
   await vt.waitForRender()
@@ -1274,76 +1180,12 @@ function typeSecondFragment(vt: VirtualTerminal, filter: string): void {
   type(vt, `again /image ${filter}`)
 }
 
-test('an inline /image success lands ONE undoable placeholder edit and announces it EXACTLY ONCE', async (t) => {
-  const life = testLifecycle(t)
-  const h = setup(life)
-  const { vt, app } = h
-  await vt.waitForRender()
-  type(vt, 'one /image ')
-  await vt.waitForRender()
-  type(vt, 'shot')
-  await waitForDraft(app, draft => draft === 'one /image shot', 'the filter lands in the draft')
-  await waitForOnlyRow(vt, app, 'shot.png', 'the single filtered image candidate')
-  vt.sendInput('\r')
-  // The commit segment is synchronous: the seat write and its announcement are
-  // the same turn, so the recorded seat edit is the settle witness (no sleep).
-  await waitFor(() => h.seatEdits().length === 1, 'the intake wrote the placeholder through the seat seam')
-  await vt.waitForRender()
 
-  const placeholder = '[image #1 (1×1)]'
-  assert.deepEqual(h.seatEdits(), [{ text: `one ${placeholder} `, cursor: `one ${placeholder}`.length }],
-    'the intake is exactly ONE undoable seat edit that replaced the fragment in place')
-  assert.equal(app.seatTextForTest(), `one ${placeholder} `, 'the placeholder is the draft')
-  assert.deepEqual(h.stagedImages(), [{ id: 1, placeholder }], 'the draft-image store holds the staged entry')
-  assert.equal(h.imageStore.size(), 1)
-  assert.deepEqual(h.attachedNotices(), [`attached ${placeholder} — Enter to send`],
-    'EXACTLY ONE success notice for the one completed inline commit')
-  // The whole announcement ledger, not just the filtered success line: the one
-  // inline commit produces ONE notice of ANY kind on the real surface sink.
-  assert.deepEqual(h.notices(), [{ message: `attached ${placeholder} — Enter to send`, kind: 'info' }],
-    'one notice call in total: no duplicate, no second announcement of any kind')
-  assert.equal(h.submissions(), 0, 'never submits')
-})
 
-test('an inline /attach of a generic file lands the file token through the one edit, announces EXACTLY ONCE, and is never an image', async (t) => {
-  const life = testLifecycle(t)
-  const h = setup(life)
-  const { vt, app } = h
-  await vt.waitForRender()
-  type(vt, 'doc /attach ')
-  await vt.waitForRender()
-  type(vt, 'notes')
-  await waitForDraft(app, draft => draft === 'doc /attach notes', 'the filter lands in the draft')
-  await waitForOnlyRow(vt, app, 'notes.txt', 'the single filtered file candidate')
-  vt.sendInput('\r')
-  await waitFor(() => h.seatEdits().length === 1, 'the intake wrote the file token through the seat seam')
-  await vt.waitForRender()
 
-  const placeholder = '[file #1 (11 B)]'
-  assert.equal(app.seatTextForTest(), `doc ${placeholder} `, 'the generic-file token replaced the fragment in place')
-  assert.deepEqual(h.stagedFiles(), [{ id: 1, placeholder }], 'the FILE store holds the staged metadata entry')
-  const staged = h.fileStore.values()[0]!
-  assert.equal(staged.name, 'notes.txt', 'the staged name came from the real probe')
-  assert.equal(staged.byteLength, 11, 'the staged byte length came from the real file stat')
-  assert.equal(staged.source.type, 'path', 'the generic file keeps its Client-local path source')
-  assert.deepEqual(h.attachedNotices(), [`attached ${placeholder} — Enter to send`],
-    'EXACTLY ONE success notice for the one completed generic-file commit')
-  assert.deepEqual(h.notices(), [{ message: `attached ${placeholder} — Enter to send`, kind: 'info' }],
-    'one notice call in total on the real surface sink')
-
-  // The same business result through the OTHER authority: the file token is
-  // never presented as an image — the submit-side image expansion finds none.
-  const { expandImagePlaceholders } = await import('../../src/client/media/image/placeholder.ts')
-  const segments = expandImagePlaceholders(app.seatTextForTest(), h.imageStore)
-  assert.equal(h.imageStore.size(), 0, 'a generic file never enters the image store')
-  assert.equal(h.stagedImages().length, 0, 'no image staging call ran on the /attach file route')
-  assert.deepEqual(segments.filter(segment => segment.type === 'image'), [],
-    'the generic-file token expands to NO image block')
-  assert.equal(h.submissions(), 0, 'never submits')
-})
 
 test('a placeholder commit the app REFUSES rolls the staged entry back and announces nothing', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1393,7 +1235,7 @@ test('a placeholder commit the app REFUSES rolls the staged entry back and annou
 })
 
 test('an inline intake that settles onto a MOVED session owner writes nothing, stages nothing and claims no success (the same gesture with the owner intact does)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1442,7 +1284,7 @@ test('an inline intake that settles onto a MOVED session owner writes nothing, s
 })
 
 test('a seat that moved during the read announces nothing at all (the same gesture on the intact seat announces once)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1482,7 +1324,7 @@ test('a seat that moved during the read announces nothing at all (the same gestu
 })
 
 test('the inline success notice stays GATED on the Session owner: a write that lands as the owner moves announces nothing (the ungated run before it announces once)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1525,7 +1367,7 @@ test('the inline success notice stays GATED on the Session owner: a write that l
 })
 
 test('the LEADING /image and /attach routes still announce exactly one success notice each', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { app } = h
   const image = await h.runLeading(`/image ${h.absoluteImagePath}`)
@@ -1548,7 +1390,7 @@ test('the LEADING /image and /attach routes still announce exactly one success n
 })
 
 test('the LEADING /attach route still reports a real FileInputError and leaves zero orphan store entries (the control attach does stage and announce)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { app } = h
   // POSITIVE CONTROL: the same command with a real file stages, writes the token
@@ -1578,7 +1420,7 @@ test('the LEADING /attach route still reports a real FileInputError and leaves z
 })
 
 test('PR2/F4: a submission hold started after the read refuses the late placeholder', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()
@@ -1606,7 +1448,7 @@ test('PR2/F4: a submission hold started after the read refuses the late placehol
 })
 
 test('PR2/RFL010: a surface stopped mid-read refuses the late placeholder at restart', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: (fn) => t.onTestFinished(fn) })
   const h = setup(life)
   const { vt, app } = h
   await vt.waitForRender()

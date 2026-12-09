@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { OverlayBroker } from '../../src/tui/interaction/overlay-broker.ts'
 import type { OverlayHandle } from '@xmoon76/pi-tui'
 
@@ -21,6 +21,7 @@ interface DisposableApp { isDisposed(): boolean; dispose(): void }
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<DisposableApp>()
 afterEach(() => {
   disposeStartedApps()
+  fakeFocused = undefined
 })
 
 interface FakeHandle extends OverlayHandle {
@@ -113,6 +114,9 @@ test('OverlayBroker: a capturing overlay suppresses visible roots and restores t
   broker.close(bHandle)
   assert.equal(a.isHidden(), false, 'a restored after b closes')
   assert.equal(a.isFocused(), true, 'a reclaims the keyboard')
+  assert.equal(broker.graphState().handles, 1)
+  assert.equal(broker.graphState().dependents, 0)
+  broker.assertForest()
 })
 
 test('OverlayBroker: nonCapturing mounts neither suppress siblings nor steal focus', () => {
@@ -126,53 +130,29 @@ test('OverlayBroker: nonCapturing mounts neither suppress siblings nor steal foc
   assert.equal(broker.graphState().dependents, 0)
 })
 
-test('OverlayBroker: an explicit focus() makes a nonCapturing overlay the keyboard owner', () => {
-  const broker = new OverlayBroker()
-  const hud = fakeHandle('hud')
-  const wrapped = mountOverlay(broker, hud, { nonCapturing: true })
-  assert.equal(broker.hasFocusedOverlay(), false, 'a nonCapturing notice does not auto-focus')
-  wrapped.focus()
-  assert.equal(hud.isFocused(), true)
-  assert.equal(broker.hasFocusedOverlay(), true, 'an explicit focus() is a real keyboard owner')
-  assert.equal(broker.hasVisibleModalOverlay(), false, 'but it is still not a modal overlay')
-})
-
-test('OverlayBroker: Question suspends visible roots and the broker restores them', () => {
-  const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
-  const broker = new OverlayBroker({ question: () => suspension })
-  const a = fakeHandle('a')
-  mountOverlay(broker, a)
-  broker.suspendVisibleRoots(suspension)
-  assert.equal(a.isHidden(), true)
-  assert.equal(suspension.suspendedOverlays.size, 1)
-  broker.resumeSuspendedRoots(suspension)
-  assert.equal(a.isHidden(), false)
-  assert.equal(a.isFocused(), true, 'the previously focused root reclaims the keyboard')
-})
-
-test('OverlayBroker: Save Location suspension is symmetric', () => {
-  const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
-  const broker = new OverlayBroker({ saveLocation: () => suspension })
-  const a = fakeHandle('a')
-  mountOverlay(broker, a)
-  broker.suspendVisibleRoots(suspension)
-  assert.equal(a.isHidden(), true)
-  broker.resumeSuspendedRoots(suspension)
-  assert.equal(a.isHidden(), false)
-  assert.equal(a.isFocused(), true)
-})
-
-test('OverlayBroker: a new overlay mounted under a modal joins its DIRECT suspension (no topology copy)', () => {
-  const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
-  const broker = new OverlayBroker({ saveLocation: () => suspension })
-  const a = fakeHandle('a')
-  mountOverlay(broker, a)
-  broker.suspendVisibleRoots(suspension)
-  const c = fakeHandle('c')
-  mountOverlay(broker, c)
-  assert.equal(c.isHidden(), true, 'the new overlay is suspended, not shown over the modal')
-  assert.equal(suspension.suspendedOverlays.size, 2, 'both roots are DIRECTLY suspended')
-  assert.equal(broker.graphState().dependents, 0, 'no child topology is invented for the modal')
+test('OverlayBroker: each active modal suspends a previously focused root and restores its intent', () => {
+  for (const modal of ['question', 'saveLocation', 'approval'] as const) {
+    const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
+    let active = false
+    const broker = new OverlayBroker({
+      [modal]: () => active ? suspension : undefined,
+      focusSeatOwner: () => { fakeFocused = undefined },
+    })
+    const a = fakeHandle(modal)
+    const handle = mountOverlay(broker, a)
+    assert.equal(a.isFocused(), true)
+    active = true
+    broker.suspendVisibleRoots(suspension)
+    assert.equal(a.isHidden(), true)
+    assert.equal(a.isFocused(), false)
+    assert.deepEqual([...suspension.suspendedOverlays], [handle])
+    active = false
+    broker.resumeSuspendedRoots(suspension)
+    assert.equal(a.isHidden(), false)
+    assert.equal(a.isFocused(), true)
+    assert.equal(suspension.suspendedOverlays.size, 0)
+    broker.disposeAll()
+  }
 })
 
 test('OverlayBroker: a hidden middle close reparents to its graph owner, never flattens into the modal', () => {
@@ -199,10 +179,11 @@ test('OverlayBroker: a hidden middle close reparents to its graph owner, never f
     assert.equal(c.isHidden(), true, `${modal}: C stays hidden under B`)
     broker.assertForest()
 
-    broker.resumeSuspendedRoots(suspension)
+    const settling = suspension
+    suspension = undefined
+    broker.resumeSuspendedRoots(settling)
     assert.equal(c.isHidden(), true, `${modal}: C stays hidden after the modal settles`)
     // The modal is over: closing B finally reveals C.
-    suspension = undefined
     broker.close(bHandle)
     assert.equal(c.isHidden(), false, `${modal}: C is revealed when its graph owner closes`)
   }
@@ -253,20 +234,6 @@ test('OverlayBroker: a blur() while suppressed is honored when the owner closes 
   assert.equal(a.focusLog.length, focusCount, 'the blurred intent suppresses the restore focus')
 })
 
-test('OverlayBroker: closing a root releases its children with their saved intent (Case C)', () => {
-  const broker = new OverlayBroker()
-  const c = fakeHandle('c')
-  const a = fakeHandle('a')
-  const cHandle = mountOverlay(broker, c)
-  const aHandle = mountOverlay(broker, a) // A suppresses C
-  broker.close(aHandle)
-  assert.equal(c.isHidden(), false, 'C becomes a root')
-  assert.equal(c.isFocused(), true, 'C reclaims the keyboard (it was focused before A)')
-  assert.equal(broker.graphState().handles, 1)
-  assert.equal(broker.graphState().dependents, 0)
-  assert.ok(cHandle)
-})
-
 test('OverlayBroker: hasVisibleModalOverlay tracks policy, hasFocusedOverlay tracks focus', () => {
   const broker = new OverlayBroker()
   const hud = fakeHandle('hud')
@@ -277,7 +244,10 @@ test('OverlayBroker: hasVisibleModalOverlay tracks policy, hasFocusedOverlay tra
   const aHandle = mountOverlay(broker, a)
   assert.equal(broker.hasVisibleModalOverlay(), true)
   assert.equal(broker.hasFocusedOverlay(), true)
+  assert.equal(hud.isHidden(), true)
   hudHandle.focus()
+  assert.equal(hud.isHidden(), false)
+  assert.equal(hud.isFocused(), true)
   assert.equal(broker.hasFocusedOverlay(), true, 'the explicitly focused nonCapturing notice owns the keyboard')
   assert.equal(broker.hasVisibleModalOverlay(), true)
   broker.close(aHandle)
@@ -290,7 +260,12 @@ test('OverlayBroker: close is idempotent and a closed handle is inert', () => {
   const a = fakeHandle('a')
   const aHandle = mountOverlay(broker, a)
   broker.close(aHandle)
+  const log = [...a.hiddenLog]
   broker.close(aHandle) // no-op
+  aHandle.focus()
+  aHandle.setHidden(false)
+  assert.deepEqual(a.hiddenLog, log)
+  assert.equal(aHandle.isFocused(), false)
   assert.equal(broker.graphState().handles, 0)
   assert.equal(aHandle.isHidden(), true)
 })
@@ -349,7 +324,7 @@ test('OverlayBroker: detach + rebind preserves topology, visibility, focus inten
   broker.rebind(order[1]!, nextB)
   assert.equal(nextA.isHidden(), true, 'A stays suppressed after the rebind')
   assert.equal(nextB.isHidden(), false, 'B stays visible')
-  nextB.focus()
+  assert.equal(nextB.isFocused(), false)
   broker.restoreFocusAfterSwap()
   assert.equal(nextB.isFocused(), true, 'the pre-swap keyboard owner is restored')
   broker.close(aHandle)
@@ -388,6 +363,7 @@ test('TuiApp: a plugin overlay lease mounts through the broker and closes idempo
   assert.ok(view.includes('plugin overlay'), `overlay content missing:\n${view}`)
   // The broker tracks it.
   assert.equal(app.overlayGraphState().handles, 1)
+  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 1)
   // hide/show toggles visibility without closing.
   lease.hide()
   await vt.waitForRender()
@@ -404,6 +380,7 @@ test('TuiApp: a plugin overlay lease mounts through the broker and closes idempo
   view = vt.getViewport().map(strip).join('\n')
   assert.ok(!view.includes('plugin overlay'), `closed overlay still visible:\n${view}`)
   assert.equal(app.overlayGraphState().handles, 0)
+  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 0)
   app.stop()
 })
 
@@ -429,7 +406,7 @@ test('TuiApp: final dispose stops the output viewer refresh timer even without t
   const { mock } = await import('node:test')
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  mock.timers.enable({ apis: ['setInterval'] })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   try {
     const vt = new VirtualTerminal(80, 24)
     const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -443,14 +420,14 @@ test('TuiApp: final dispose stops the output viewer refresh timer even without t
       refresh: () => { refreshes += 1; return 'tick' },
       intervalMs: 10,
     })
-    mock.timers.tick(10)
+    vi.advanceTimersByTime(10)
     assert.ok(refreshes >= 1, 'the viewer must refresh while open')
     app.dispose()
     const afterDispose = refreshes
-    mock.timers.tick(1000)
+    vi.advanceTimersByTime(1000)
     assert.equal(refreshes, afterDispose, 'the refresh timer must not fire after final dispose')
   } finally {
-    mock.timers.reset()
+    vi.useRealTimers()
   }
 })
 
@@ -458,7 +435,7 @@ test('TuiApp: openOutputViewer after final dispose mints no refresh timer (round
   const { mock } = await import('node:test')
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  mock.timers.enable({ apis: ['setInterval'] })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   try {
     const vt = new VirtualTerminal(80, 24)
     const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -474,10 +451,10 @@ test('TuiApp: openOutputViewer after final dispose mints no refresh timer (round
       intervalMs: 10,
     })
     closer() // must be inert
-    mock.timers.tick(1000)
+    vi.advanceTimersByTime(1000)
     assert.equal(refreshes, 0, 'a disposed surface must not mint a refresh timer')
   } finally {
-    mock.timers.reset()
+    vi.useRealTimers()
   }
 })
 
@@ -551,23 +528,6 @@ test('TuiApp: a LATE showExtensionOverlay after dispose is inert — no new leas
   const view = vt.getViewport().join('\n')
   assert.ok(!view.includes('too late'), 'a late overlay never renders')
   app.dispose() // idempotent
-})
-
-test('TuiApp: an explicitly closed lease is dropped from the owned set (round-1 finding 1)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  const lease = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'x' }] })
-  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 1)
-  lease.close()
-  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 0, 'a closed lease must not leak until dispose')
-  lease.close() // idempotent
-  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 0)
-  app.stop()
 })
 
 test('TuiApp: closing a capturing overlay restores the underlying overlay seat AND physical focus (shared close invariant)', async () => {
@@ -669,19 +629,23 @@ test('OverlayBroker: an explicit show() of a nonCapturing node does not fabricat
 
 test('OverlayBroker: a node mounted under a modal becomes a root when the modal settles (reviewer P1)', () => {
   const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
-  let modalActive = true
+  let modalActive = false
   const broker = new OverlayBroker({ saveLocation: () => modalActive ? suspension : undefined })
   const a = fakeHandle('a')
-  mountOverlay(broker, a)
+  const aHandle = mountOverlay(broker, a)
+  assert.equal(a.isFocused(), true)
+  modalActive = true
   broker.suspendVisibleRoots(suspension)
   const b = fakeHandle('b')
-  mountOverlay(broker, b) // mounted while the modal owns the seat
+  const bHandle = mountOverlay(broker, b) // mounted while the modal owns the seat
   assert.equal(b.isHidden(), true)
-
+  assert.deepEqual([...suspension.suspendedOverlays], [aHandle, bHandle])
+  assert.equal(broker.graphState().dependents, 0)
+  modalActive = false
   broker.resumeSuspendedRoots(suspension)
   assert.equal(a.isHidden(), false)
   assert.equal(b.isHidden(), false, 'the node mounted under the modal is revealed')
-  modalActive = false
+  assert.equal(b.isFocused(), true)
 
   const c = fakeHandle('c')
   mountOverlay(broker, c) // a new capturing overlay must suppress BOTH resumed roots
@@ -693,17 +657,20 @@ test('OverlayBroker: a node mounted under a modal becomes a root when the modal 
 
 test('OverlayBroker: children re-homed into a modal suspension still become roots (reviewer P1)', () => {
   const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
-  let modalActive = true
+  let modalActive = false
   const broker = new OverlayBroker({ question: () => modalActive ? suspension : undefined })
   const b = fakeHandle('b')
   const a = fakeHandle('a')
   mountOverlay(broker, b) // root B
   const aHandle = mountOverlay(broker, a) // A suppresses B
+  assert.equal(a.isFocused(), true)
+  modalActive = true
   broker.suspendVisibleRoots(suspension) // suspends the visible front root A only
   broker.close(aHandle) // B is re-homed into the modal suspension
+  modalActive = false
   broker.resumeSuspendedRoots(suspension)
   assert.equal(b.isHidden(), false, 'the re-homed child is revealed')
-  modalActive = false
+  assert.equal(b.isFocused(), true)
 
   const c = fakeHandle('c')
   mountOverlay(broker, c)
@@ -730,11 +697,13 @@ test('OverlayBroker: an explicitly focused nonCapturing node keeps focus across 
 
 test('OverlayBroker: an explicitly focused nonCapturing node keeps focus across a modal suspension (reviewer P1-2)', () => {
   const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
-  let modalActive = true
+  let modalActive = false
   const broker = new OverlayBroker({ saveLocation: () => modalActive ? suspension : undefined })
   const hud = fakeHandle('hud')
   const hudHandle = mountOverlay(broker, hud, { nonCapturing: true })
   hudHandle.focus()
+  assert.equal(hud.isFocused(), true)
+  modalActive = true
   broker.suspendVisibleRoots(suspension)
   assert.equal(hud.isHidden(), true)
   modalActive = false
@@ -745,17 +714,18 @@ test('OverlayBroker: an explicitly focused nonCapturing node keeps focus across 
 })
 
 test('OverlayBroker: closing a directly modal-suspended overlay never steals the modal seat (reviewer P1-3)', () => {
-  for (const modal of ['question', 'saveLocation'] as const) {
+  for (const modal of ['question', 'saveLocation', 'approval'] as const) {
     const suspension = { suspendedOverlays: new Set<OverlayHandle>() }
+    let active = false
     let calls = 0
     const broker = new OverlayBroker({
-      ...(modal === 'question'
-        ? { question: () => suspension }
-        : { saveLocation: () => suspension }),
+      [modal]: () => active ? suspension : undefined,
       focusSeatOwner: () => { calls += 1 },
     })
     const a = fakeHandle('a')
     mountOverlay(broker, a)
+    assert.equal(a.isFocused(), true)
+    active = true
     broker.suspendVisibleRoots(suspension)
     const b = fakeHandle('b')
     const bHandle = mountOverlay(broker, b) // direct-suspended under the active modal

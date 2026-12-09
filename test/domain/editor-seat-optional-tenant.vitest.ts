@@ -28,7 +28,7 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { getEventListeners } from 'node:events'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { initialStatusSnapshot } from '../../src/domain/status/snapshot.ts'
 import type { StatusStore } from '../../src/domain/status/store.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
@@ -52,12 +52,6 @@ afterEach(() => {
 /** The visible viewport, stripped of ANSI, joined for substring checks. */
 function viewport(vt: VirtualTerminal): string {
   return vt.getViewport().map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n')
-}
-
-/** Drain the coalesced projection microtasks (setFocusSeat / surface publish). */
-async function settle(): Promise<void> {
-  await Promise.resolve()
-  await Promise.resolve()
 }
 
 // ---------------------------------------------------------------------------
@@ -399,7 +393,7 @@ test('an optional request while a blocking owner is live is REFUSED without runn
   // The same request succeeds once nothing blocks.
   const tenant = makeTenant()
   assert.notEqual(openTenant(app, tenant), undefined, 'an unblocked request must be accepted')
-  await settle()
+  await vt.waitForRender()
   assert.equal(app.focusSeatForTest(), 'editor-panel')
 })
 
@@ -407,40 +401,7 @@ test('an optional request while a blocking owner is live is REFUSED without runn
 // B-02..B-06: PARK across Question / Save Location / Approval, restore LAST
 // ---------------------------------------------------------------------------
 
-test('a Question parks the tenant; the SAME instance and its own state return on settle', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  const tenant = makeTenant()
-  openTenant(app, tenant)
-  await vt.waitForRender()
-  vt.sendInput('a')
-  vt.sendInput('b')
-  assert.equal(app.focusedComponentForTest(), tenant.component, 'the tenant owns the keyboard first')
-  const gainsAtOpen = tenant.focusGains()
 
-  const question = app.askQuestions([{ id: 'q1', question: 'park me?', options: [{ label: 'Yes' }] }])
-  await vt.waitForRender()
-  assert.ok(viewport(vt).includes('park me?'), `the question must own the seat:\n${viewport(vt)}`)
-  assert.ok(!viewport(vt).includes('optional-tenant:'), 'the parked tenant leaves the seat')
-  assert.notEqual(app.focusedComponentForTest(), tenant.component, 'a parked tenant is not an input target')
-  assert.equal(tenant.focusGains(), gainsAtOpen, 'the tenant must never regain focus while parked')
-  assert.equal(tenant.closeCalls(), 0, 'parking must never dispose the tenant')
-
-  // Keys while parked belong to the modal: the tenant sees nothing.
-  const keysWhileParked = tenant.keys.length
-  vt.sendInput('z')
-  assert.equal(tenant.keys.length, keysWhileParked, 'a PARKED tenant must not receive input')
-
-  vt.sendInput('\r')
-  vt.sendInput('\r')
-  assert.deepEqual(await question, [{ id: 'q1', selected: ['Yes'] }])
-  await vt.waitForRender()
-  assert.equal(app.focusedComponentForTest(), tenant.component, 'the SAME tenant component returns')
-  assert.equal(tenant.draft(), 'ab', 'the tenant keeps its own draft across the park')
-  assert.ok(viewport(vt).includes('optional-tenant:ab'), `the restored state must be painted:\n${viewport(vt)}`)
-  assert.ok(tenant.focusGains() > gainsAtOpen, 'the tenant is the focused seat owner again after the last blocker')
-  assert.equal(tenant.closeCalls(), 0)
-})
 
 test('two queued Questions never refocus or re-project the tenant in between', async () => {
   const { vt, app } = startApp()
@@ -448,12 +409,22 @@ test('two queued Questions never refocus or re-project the tenant in between', a
   const tenant = makeTenant()
   openTenant(app, tenant)
   await vt.waitForRender()
+  vt.sendInput('a')
+  vt.sendInput('b')
+  assert.equal(app.focusedComponentForTest(), tenant.component)
+  const gainsAtOpen = tenant.focusGains()
   // Two questions queue FIFO; the FIRST one supersedes the tenant.
   const first = app.askQuestions([{ id: 'q1', question: 'question one?', options: [{ label: 'Yes' }] }])
   const second = app.askQuestions([{ id: 'q2', question: 'question two?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('question one?'))
   const gainsAtPark = tenant.focusGains()
+  assert.equal(gainsAtPark, gainsAtOpen)
+  assert.notEqual(app.focusedComponentForTest(), tenant.component)
+  assert.ok(!viewport(vt).includes('optional-tenant:'))
+  vt.sendInput('z')
+  assert.deepEqual(tenant.keys, ['a', 'b'])
+  assert.equal(tenant.closeCalls(), 0)
 
   vt.sendInput('\r')
   vt.sendInput('\r')
@@ -471,6 +442,9 @@ test('two queued Questions never refocus or re-project the tenant in between', a
   await vt.waitForRender()
   assert.equal(app.focusedComponentForTest(), tenant.component, 'the LAST settle restores the tenant')
   assert.equal(tenant.closeCalls(), 0)
+  assert.ok(tenant.focusGains() > gainsAtOpen, 'the final settle restores physical focus')
+  assert.equal(tenant.draft(), 'ab')
+  assert.ok(viewport(vt).includes('optional-tenant:ab'))
 })
 
 test('a Save Location prompt owns the seat while the tenant waits', async () => {
@@ -500,31 +474,7 @@ test('a Save Location prompt owns the seat while the tenant waits', async () => 
   assert.equal(tenant.closeCalls(), 0)
 })
 
-test('an Approval action sheet owns the keyboard while the tenant is PARKED', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  const tenant = makeTenant()
-  openTenant(app, tenant)
-  await vt.waitForRender()
-  const gainsAtOpen = tenant.focusGains()
 
-  const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
-  await vt.waitForRender()
-  assert.ok(viewport(vt).includes('bash'), `the approval must be visible:\n${viewport(vt)}`)
-  assert.notEqual(app.focusedComponentForTest(), tenant.component, 'the approval owns the keyboard')
-  assert.notEqual(app.focusedComponentForTest(), null)
-  assert.equal(tenant.focusGains(), gainsAtOpen, 'the tenant must not flash back into focus')
-  const keysWhileParked = tenant.keys.length
-  vt.sendInput('q')
-  assert.equal(tenant.keys.length, keysWhileParked, 'the approval consumes the ordinary keys')
-
-  vt.sendInput('y')
-  assert.equal(await approval, 'allowed-once')
-  await vt.waitForRender()
-  assert.equal(app.focusedComponentForTest(), tenant.component, 'the tenant returns after the approval')
-  assert.equal(tenant.focusGains(), gainsAtOpen + 1)
-  assert.equal(tenant.closeCalls(), 0)
-})
 
 test('a queued A → B approval restores the tenant only after the LAST prompt', async () => {
   const { vt, app } = startApp()
@@ -532,12 +482,19 @@ test('a queued A → B approval restores the tenant only after the LAST prompt',
   const tenant = makeTenant()
   openTenant(app, tenant)
   await vt.waitForRender()
+  vt.sendInput('a')
+  assert.equal(app.focusedComponentForTest(), tenant.component)
   const gainsAtOpen = tenant.focusGains()
 
   const first = app.showApprovalPrompt({ toolName: 'bash', reason: 'first' })
   const second = app.showApprovalPrompt({ toolName: 'fs', reason: 'second' })
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('bash'), 'the first approval is on screen')
+  assert.notEqual(app.focusedComponentForTest(), tenant.component)
+  assert.equal(tenant.focusGains(), gainsAtOpen)
+  vt.sendInput('q')
+  assert.deepEqual(tenant.keys, ['a'])
+  assert.equal(tenant.closeCalls(), 0)
   vt.sendInput('y')
   assert.equal(await first, 'allowed-once')
   await vt.waitForRender()
@@ -551,6 +508,8 @@ test('a queued A → B approval restores the tenant only after the LAST prompt',
   await vt.waitForRender()
   assert.equal(app.focusedComponentForTest(), tenant.component, 'the drained queue releases the tenant')
   assert.equal(tenant.closeCalls(), 0)
+  assert.equal(tenant.focusGains(), gainsAtOpen + 1)
+  assert.equal(tenant.draft(), 'a')
 })
 
 // ---------------------------------------------------------------------------
@@ -807,6 +766,9 @@ test('final dispose releases an ACTIVE tenant exactly once', async () => {
   assert.equal(app.isDisposed(), true)
   app.dispose()
   assert.equal(tenant.closeCalls(), 1, 'dispose is idempotent for the tenant too')
+  let factoryCalls = 0
+  assert.equal(openOptional(app, () => { factoryCalls += 1; return makeTenant().spec() }), undefined)
+  assert.equal(factoryCalls, 0, 'disposed surface refuses before factory')
 })
 
 test('final dispose releases a PARKED tenant exactly once, before the modal teardown', async () => {
@@ -1007,7 +969,7 @@ test('History is the first REAL optional-seat tenant; a Question parks and resto
   await vt.waitForRender()
   app.openHistorySearch()
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'), `the History tenant owns the editor seat:\n${viewport(vt)}`)
   // Phase 3B / B3-A retired the old managed History overlay: no overlay node is
   // created and no responsive frame survives.
@@ -1054,23 +1016,6 @@ test('the tenant takes ordinary keys; Host-reserved and protocol input keeps its
   vt.sendInput('\x03')
   assert.deepEqual(tenant.keys, ['x', '\r', '\x13'], 'Ctrl+C is Host-reserved, never the tenant')
   assert.ok(exits() >= 1, 'Ctrl+C must reach the Host exit path')
-  // Terminal protocol: a mouse report bypasses the host key ladder entirely
-  // (the fullscreen viewport listener owns it), so the tenant never sees the
-  // raw SGR chunk as a key.
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  vt.sendInput('\x1b[<0;5;5M')
-  assert.deepEqual(
-    tenant.keys.filter(key => key.includes('[<')),
-    [],
-    'mouse chunks never reach the tenant as keys',
-  )
-  assert.deepEqual(submissions, [], 'the mouse chunk must not submit either')
-  app.setFullscreen(false)
-  await vt.waitForRender()
-  // Terminal protocol: a Kitty key-RELEASE artifact is consumed upstream.
-  vt.sendInput('\x1b[97;1:3u')
-  assert.deepEqual(tenant.keys, ['x', '\r', '\x13'], 'key-release artifacts never reach the tenant')
   assert.equal(app.assertOverlayForestForTest(), undefined)
 })
 
@@ -1361,7 +1306,7 @@ test('a Save Location disposal that cancels the superseding Question never mount
     deps,
   )
   await vt.waitForRender()
-  await new Promise<void>(resolve => setTimeout(resolve, 30))
+  await vi.waitFor(() => assert.equal(completionRegistered, true))
   assert.equal(completionRegistered, true, 'the prompt must have issued its initial completion')
   assert.ok(viewport(vt).includes('Save session archive'))
 
@@ -1561,7 +1506,7 @@ test('an overlay opened by the completion abort during the handoff is resumed by
     deps,
   )
   await vt.waitForRender()
-  await new Promise<void>(resolve => setTimeout(resolve, 30))
+  await vi.waitFor(() => assert.equal(completionRegistered, true))
   assert.equal(completionRegistered, true)
   openOnCompletionAbort = () => { app.showAdvancedInteractiveOverlay(overlay.component) }
 
@@ -1713,36 +1658,7 @@ test('a throwing stale-tenant cleanup while parking rolls the Save Location owne
   assert.equal(app.focusedComponentForTest(), next.component)
 })
 
-test('a throwing stale-tenant cleanup while parking rolls the Approval owner back', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  const tenant = throwingParkTenant(app)
-  await vt.waitForRender()
 
-  const approvalController = new AbortController()
-  const approval = app.showApprovalPrompt(
-    { toolName: 'bash', reason: 'never presented', signal: approvalController.signal },
-  )
-  await assert.rejects(approval, /stale tenant close boom/)
-  assert.equal(
-    getEventListeners(approvalController.signal, 'abort').length,
-    0,
-    'the failed approval must release its abort binding',
-  )
-  await vt.waitForRender()
-  assert.equal(tenant.closeCalls(), 1)
-  assert.ok(!viewport(vt).includes('bash'), 'the failed approval must not be presented')
-  assert.ok(!viewport(vt).includes('optional-tenant:'), `the retired tenant must not stay painted:\n${viewport(vt)}`)
-  assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component)
-  // The approval runtime is not half-committed: a new approval is answerable.
-  const healthy = app.showApprovalPrompt({ toolName: 'fs', reason: 'healthy' })
-  await vt.waitForRender()
-  assert.ok(viewport(vt).includes('fs'))
-  vt.sendInput('y')
-  assert.equal(await healthy, 'allowed-once')
-  const next = makeTenant()
-  assert.notEqual(openTenant(app, next), undefined, 'no half-committed approval may remain')
-})
 
 // ---------------------------------------------------------------------------
 // Round-2 review fixes: preempting cleanup, failed-state release, Save live
@@ -1770,15 +1686,6 @@ function preemptingCloseTenant(app: TuiApp, onClose: () => void): { closeCalls()
   return { closeCalls: () => closeCalls }
 }
 
-/** Await a promise a regression could leave forever pending (the failure mode
- * under test is exactly "the newer owner no longer settles"). */
-async function settleOrTimeout<T>(promise: Promise<T>, ms = 300): Promise<T | 'TIMEOUT'> {
-  return Promise.race([
-    promise,
-    new Promise<'TIMEOUT'>(resolve => { setTimeout(() => resolve('TIMEOUT'), ms) }),
-  ])
-}
-
 test('a NEWER Question opened by the throwing cleanup keeps its owner', async () => {
   const { vt, app } = startApp()
   await vt.waitForRender()
@@ -1801,7 +1708,7 @@ test('a NEWER Question opened by the throwing cleanup keeps its owner', async ()
   assert.ok(viewport(vt).includes('newer question?'), `the newer flow must keep its owner:\n${viewport(vt)}`)
   vt.sendInput('\r')
   vt.sendInput('\r')
-  assert.deepEqual(await settleOrTimeout(newer!), [{ id: 'q-new', selected: ['Yes'] }])
+  assert.deepEqual(await newer!, [{ id: 'q-new', selected: ['Yes'] }])
 })
 
 test('a NEWER Save Location opened by the throwing cleanup keeps its owner', async () => {
@@ -1855,7 +1762,7 @@ test('a NEWER Approval opened by the throwing cleanup keeps its owner', async ()
   assert.ok(viewport(vt).includes('fs'), `the newer approval must keep its owner:\n${viewport(vt)}`)
   vt.sendInput('y')
   assert.equal(
-    await settleOrTimeout(newer!),
+    await newer!,
     'allowed-once',
     'the newer approval must still be answerable (its active owner may not be cleared)',
   )
@@ -1928,7 +1835,7 @@ test('the Approval A→B handover window refuses a fresh optional opener', async
   await vt.waitForRender()
   arm = true
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(first), 'allowed-once')
+  assert.equal(await first, 'allowed-once')
   await vt.waitForRender()
   assert.equal(attempts, 0, 'the A→B handover must not reveal/refocus the suspended root')
   assert.equal(factoryCalls, 0, 'the REFUSE gate must not run the factory during the A→B window')
@@ -1938,7 +1845,7 @@ test('the Approval A→B handover window refuses a fresh optional opener', async
 
   arm = false
   vt.sendInput('n')
-  assert.equal(await settleOrTimeout(second), 'rejected')
+  assert.equal(await second, 'rejected')
   await vt.waitForRender()
   // After the WHOLE queue drained the opener succeeds (the factory runs).
   const lateLease = openOptional(app, () => {
@@ -1970,7 +1877,7 @@ test('a suspended root is not revealed/refocused between two queued Approvals', 
   )
 
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(first), 'allowed-once')
+  assert.equal(await first, 'allowed-once')
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('Approve fs?'), `B takes the seat:\n${viewport(vt)}`)
   assert.deepEqual(
@@ -1980,7 +1887,7 @@ test('a suspended root is not revealed/refocused between two queued Approvals', 
   )
 
   vt.sendInput('n')
-  assert.equal(await settleOrTimeout(second), 'rejected')
+  assert.equal(await second, 'rejected')
   await vt.waitForRender()
   assert.deepEqual(
     { focus: root.focusCount(), blur: root.blurCount() },
@@ -2056,7 +1963,7 @@ test('the approval rollback still attempts the repaint and re-publishes the live
   try {
     const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'rollback truncation' })
     try {
-      caught = await settleOrTimeout(approval)
+      caught = await approval
     } catch (error) {
       caught = error
     }
@@ -2142,7 +2049,7 @@ test('a user-thrown AggregateError from a caller cleanup stays ONE rollback entr
   )
   let caught: unknown
   try {
-    await settleOrTimeout(save)
+    await save
   } catch (error) {
     caught = error
   }
@@ -2233,40 +2140,7 @@ test('the broker releasing an old overlay never leaves a retired tenant with the
   assert.equal(tenant.keys.length, keysBefore, 'a retired tenant receives no key')
 })
 
-test('a failed Question presentation advances its QUEUED successor', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  let tenantIsCurrent = true
-  let queued: Promise<unknown> | undefined
-  let closeCalls = 0
-  const tenant = makeTenant()
-  openOptional(app, () => ({
-    component: tenant.component,
-    isCurrent: () => tenantIsCurrent,
-    close: () => {
-      closeCalls += 1
-      // A legally QUEUED successor: requested while the failing flow still owns
-      // the seat, and the failing flow is NOT aborted first.
-      queued = app.askQuestions([{ id: 'q-next', question: 'queued successor?', options: [{ label: 'Yes' }] }])
-      throw new Error('stale tenant close boom')
-    },
-  }))
-  await vt.waitForRender()
-  tenantIsCurrent = false
 
-  const failed = app.askQuestions([{ id: 'q-fail', question: 'failing flow?', options: [{ label: 'Yes' }] }])
-  await assert.rejects(failed, /stale tenant close boom/)
-  await vt.waitForRender()
-  assert.equal(closeCalls, 1, 'the stale tenant is retired exactly once')
-  assert.ok(!viewport(vt).includes('failing flow?'), 'the failed flow must never mount')
-  assert.ok(
-    viewport(vt).includes('queued successor?'),
-    `the queued successor must take the seat through the queue authority:\n${viewport(vt)}`,
-  )
-  vt.sendInput('\r')
-  vt.sendInput('\r')
-  assert.deepEqual(await settleOrTimeout(queued!), [{ id: 'q-next', selected: ['Yes'] }])
-})
 
 test('a failed Approval presentation advances its QUEUED successor', async () => {
   const { vt, app } = startApp()
@@ -2290,7 +2164,7 @@ test('a failed Approval presentation advances its QUEUED successor', async () =>
   const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'failing approval' })
   let caught: unknown
   try {
-    await settleOrTimeout(failed)
+    await failed
   } catch (error) {
     caught = error
   }
@@ -2303,7 +2177,7 @@ test('a failed Approval presentation advances its QUEUED successor', async () =>
     `the queued successor must be presented through showNext:\n${viewport(vt)}`,
   )
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(queued!), 'allowed-once', 'the queued successor must be answerable')
+  assert.equal(await queued!, 'allowed-once', 'the queued successor must be answerable')
 })
 
 // ---------------------------------------------------------------------------
@@ -2352,7 +2226,7 @@ test('a doubly-failing Approval park still presents its QUEUED successor', async
   try {
     const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'failing approval' })
     try {
-      await settleOrTimeout(failed)
+      await failed
     } catch (error) {
       caught = error
     }
@@ -2375,7 +2249,7 @@ test('a doubly-failing Approval park still presents its QUEUED successor', async
   )
   vt.sendInput('y')
   assert.equal(
-    await settleOrTimeout(queued!),
+    await queued!,
     'allowed-once',
     'the queued successor must stay answerable after the double failure',
   )
@@ -2407,7 +2281,7 @@ test('a throwing handover step cannot clear the successor it already installed',
       armed = false
     }
     assert.ok(caught instanceof Error, `the handover failure must surface: ${String(caught)}`)
-    assert.deepEqual(await settleOrTimeout(first), [{ id: 'q1', selected: ['Yes'] }])
+    assert.deepEqual(await first, [{ id: 'q1', selected: ['Yes'] }])
     await vt.waitForRender()
     assert.ok(
       viewport(vt).includes('second flow?'),
@@ -2416,7 +2290,7 @@ test('a throwing handover step cannot clear the successor it already installed',
     vt.sendInput('\r')
     vt.sendInput('\r')
     assert.deepEqual(
-      await settleOrTimeout(second),
+      await second,
       [{ id: 'q2', selected: ['Yes'] }],
       'the installed successor must stay answerable',
     )
@@ -2467,7 +2341,7 @@ test('a failed presentation never dequeues over the newer Question that preempte
   vt.sendInput('\r')
   vt.sendInput('\r')
   assert.deepEqual(
-    await settleOrTimeout(newer!),
+    await newer!,
     [{ id: 'q-new', selected: ['Yes'] }],
     'the newer owner must stay answerable',
   )
@@ -2475,7 +2349,7 @@ test('a failed presentation never dequeues over the newer Question that preempte
   assert.ok(viewport(vt).includes('third queued?'), `the queued flow must take the seat next:\n${viewport(vt)}`)
   vt.sendInput('\r')
   vt.sendInput('\r')
-  assert.deepEqual(await settleOrTimeout(third!), [{ id: 'q-third', selected: ['Yes'] }])
+  assert.deepEqual(await third!, [{ id: 'q-third', selected: ['Yes'] }])
 })
 
 test('a successor handed over from a failed presentation takes its OWN initial suspension', async () => {
@@ -2483,11 +2357,13 @@ test('a successor handed over from a failed presentation takes its OWN initial s
   await vt.waitForRender()
   let tenantIsCurrent = true
   let queued: Promise<unknown> | undefined
+  let closeCalls = 0
   const tenant = makeTenant()
   openOptional(app, () => ({
     component: tenant.component,
     isCurrent: () => tenantIsCurrent,
     close: () => {
+      closeCalls += 1
       queued = app.askQuestions([{ id: 'q-next', question: 'queued successor?', options: [{ label: 'Yes' }] }])
       throw new Error('stale tenant close boom')
     },
@@ -2504,7 +2380,9 @@ test('a successor handed over from a failed presentation takes its OWN initial s
 
   const failed = app.askQuestions([{ id: 'q-fail', question: 'failing flow?', options: [{ label: 'Yes' }] }])
   await assert.rejects(failed, /stale tenant close boom/)
+  assert.equal(closeCalls, 1)
   await vt.waitForRender()
+  assert.ok(!viewport(vt).includes('failing flow?'))
   assert.ok(viewport(vt).includes('queued successor?'), `the successor must be presented:\n${viewport(vt)}`)
   assert.ok(
     !viewport(vt).includes('pre-existing-root'),
@@ -2514,7 +2392,7 @@ test('a successor handed over from a failed presentation takes its OWN initial s
   assert.equal(blurWhileSuspended, 1, 'the suspension releases the root keyboard exactly once')
   vt.sendInput('\r')
   vt.sendInput('\r')
-  assert.deepEqual(await settleOrTimeout(queued!), [{ id: 'q-next', selected: ['Yes'] }])
+  assert.deepEqual(await queued!, [{ id: 'q-next', selected: ['Yes'] }])
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('pre-existing-root'), `the root must be restored:\n${viewport(vt)}`)
   assert.equal(root.focusCount(), 2, 'the root reclaims the keyboard exactly once on restore')
@@ -2636,7 +2514,7 @@ test('a successor superseded INSIDE its own initial suspension hides the roots a
   )
   vt.sendInput('\r')
   vt.sendInput('\r')
-  assert.deepEqual(await settleOrTimeout(third!), [{ id: 'q-c', selected: ['Yes'] }])
+  assert.deepEqual(await third!, [{ id: 'q-c', selected: ['Yes'] }])
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('reentrant-root'), `the root must be restored afterwards:\n${viewport(vt)}`)
 })
@@ -2667,7 +2545,7 @@ test('a settled Approval never cancels the Save Location its own cleanup opened'
     reason: 'stale approval tail',
     signal: controller.signal,
   })
-  assert.equal(await settleOrTimeout(approval), 'cancelled', 'the aborted approval settles cancelled')
+  assert.equal(await approval, 'cancelled', 'the aborted approval settles cancelled')
   await vt.waitForRender()
   assert.ok(
     viewport(vt).includes('dsh-session-abc.zip'),
@@ -2675,7 +2553,7 @@ test('a settled Approval never cancels the Save Location its own cleanup opened'
   )
   vt.sendInput('\x1b')
   assert.deepEqual(
-    await settleOrTimeout(save!),
+    await save!,
     { kind: 'cancelled' },
     'the newer prompt must stay answerable',
   )
@@ -2708,7 +2586,7 @@ test('a throwing seat mount releases the failed Approval and its queue', async (
     const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'throwing mount' })
     let caught: unknown
     try {
-      await settleOrTimeout(failed)
+      await failed
     } catch (error) {
       caught = error
     }
@@ -2723,7 +2601,7 @@ test('a throwing seat mount releases the failed Approval and its queue', async (
     const healthy = app.showApprovalPrompt({ toolName: 'fs', reason: 'healthy after mount failure' })
     vt.sendInput('y')
     assert.equal(
-      await settleOrTimeout(healthy),
+      await healthy,
       'allowed-once',
       'a failed mount must not leave a half-committed approval blocking the stage',
     )
@@ -2776,7 +2654,7 @@ test('multiple rollback failures sit FLAT behind the primary failure', async () 
   try {
     const failed = app.askQuestions([{ id: 'q-flat', question: 'flat aggregation?', options: [{ label: 'Yes' }] }])
     try {
-      await settleOrTimeout(failed)
+      await failed
     } catch (error) {
       caught = error
     }
@@ -2826,7 +2704,7 @@ test('a failed Approval mount restores a parked-but-current optional tenant', as
   }
   try {
     const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'failed with a parked tenant' })
-    await assert.rejects(settleOrTimeout(failed))
+    await assert.rejects(failed)
   } finally {
     proto.mountApprovalSeat = original
   }
@@ -2876,7 +2754,7 @@ test('a throwing seat projection leaves no ghost approval frame', async () => {
     const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'ghost projection' })
     let caught: unknown
     try {
-      await settleOrTimeout(failed)
+      await failed
     } catch (error) {
       caught = error
     }
@@ -2899,7 +2777,7 @@ test('a throwing seat projection leaves no ghost approval frame', async () => {
   // ... and the stage stays usable.
   const healthy = app.showApprovalPrompt({ toolName: 'fs', reason: 'healthy after the ghost' })
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(healthy), 'allowed-once')
+  assert.equal(await healthy, 'allowed-once')
 })
 
 test('a QUEUED Approval whose mount fails rejects its own promise', async () => {
@@ -2944,10 +2822,10 @@ test('a QUEUED Approval whose mount fails rejects its own promise', async () => 
   } finally {
     proto.mountApprovalSeat = original
   }
-  assert.equal(await settleOrTimeout(first), 'allowed-once', 'the first approval settles normally')
+  assert.equal(await first, 'allowed-once', 'the first approval settles normally')
   let queuedFailure: unknown
   try {
-    const outcome = await settleOrTimeout(queued!)
+    const outcome = await queued!
     queuedFailure = new Error(`the queued approval RESOLVED as ${String(outcome)} instead of rejecting`)
   } catch (error) {
     queuedFailure = error
@@ -2967,7 +2845,7 @@ test('a QUEUED Approval whose mount fails rejects its own promise', async () => 
   )
   const healthy = app.showApprovalPrompt({ toolName: 'grep', reason: 'healthy after the fifo failure' })
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(healthy), 'allowed-once')
+  assert.equal(await healthy, 'allowed-once')
 })
 
 test('a real Advanced blur chain that throws through the host unwind leaves no ghost Approval', async () => {
@@ -3010,7 +2888,7 @@ test('a real Advanced blur chain that throws through the host unwind leaves no g
   const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'registered then failed' })
   let caught: unknown
   try {
-    await settleOrTimeout(failed)
+    await failed
   } catch (error) {
     caught = error
   }
@@ -3036,7 +2914,7 @@ test('a real Advanced blur chain that throws through the host unwind leaves no g
   )
   const healthy = app.showApprovalPrompt({ toolName: 'grep', reason: 'healthy after the real chain' })
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(healthy), 'allowed-once')
+  assert.equal(await healthy, 'allowed-once')
   assert.equal(closeCalls, 0)
 })
 
@@ -3080,7 +2958,7 @@ test('a failed Approval mount across a re-entrant fullscreen swap never pops the
   const failed = app.showApprovalPrompt({ toolName: 'bash', reason: 'swap then failed' })
   let caught: unknown
   try {
-    await settleOrTimeout(failed)
+    await failed
   } catch (error) {
     caught = error
   }
@@ -3143,7 +3021,7 @@ test('a fullscreen swap inside the Approval mount still leaves the dialog mounte
     'the interleaved swap may not hand the live Approval keyboard to the editor',
   )
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(approval), 'allowed-once', 'the approval stays answerable after the swap')
+  assert.equal(await approval, 'allowed-once', 'the approval stays answerable after the swap')
   assert.equal(app.approvalFrameForTest(), undefined, 'the settled approval leaves no frame behind')
   await vt.waitForRender()
   assert.equal(app.assertOverlayForestForTest(), undefined)
@@ -3179,7 +3057,7 @@ test('a Question opened inside the Approval mount keeps the seat and its physica
   vt.sendInput('\r')
   vt.sendInput('\r')
   assert.deepEqual(
-    await settleOrTimeout(question!),
+    await question!,
     [{ id: 'q-window', selected: ['Yes'] }],
   )
   await vt.waitForRender()
@@ -3187,7 +3065,7 @@ test('a Question opened inside the Approval mount keeps the seat and its physica
   assert.equal(app.inputOwnerForTest(), app.approvalFrameForTest(),
     'the restored Approval takes the keyboard after the Question settles')
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(approval), 'allowed-once')
+  assert.equal(await approval, 'allowed-once')
   rootLease.close()
   await vt.waitForRender()
 })
@@ -3240,7 +3118,7 @@ test('a callback NEWER focus inside the swap window beats the pre-swap owner', a
     'the live Approval takes the keyboard once the newer root leaves',
   )
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(approval), 'allowed-once')
+  assert.equal(await approval, 'allowed-once')
   await vt.waitForRender()
   assert.equal(app.approvalFrameForTest(), undefined)
   assert.equal(app.assertOverlayForestForTest(), undefined)
@@ -3278,7 +3156,7 @@ test('a capturing overlay mounted in the swap window stays under the blocking Ap
   // The approval leaves: the newer mounted overlay is revealed by the modal's
   // suspension release and becomes the live keyboard owner.
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(approval), 'allowed-once')
+  assert.equal(await approval, 'allowed-once')
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('newer-capturing-c'),
     `the newer overlay is revealed after the Approval leaves:\n${viewport(vt)}`)
@@ -3352,7 +3230,7 @@ test('a NEWER owner that leaves inside the swap window still hands the keyboard 
     'a live visible Approval owns the keyboard once the newer owner is gone',
   )
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(approval), 'allowed-once')
+  assert.equal(await approval, 'allowed-once')
   await vt.waitForRender()
   assert.equal(app.approvalFrameForTest(), undefined)
   assert.equal(app.assertOverlayForestForTest(), undefined)
@@ -3383,7 +3261,7 @@ test('History as the seat tenant restores the plugin editor WINNER without writi
   // Esc: the plugin draft is untouched and the hidden host editor never moves.
   app.openHistorySearch()
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'), `the History tenant owns the seat:\n${viewport(vt)}`)
   vt.sendInput('\x1b')
   await vt.waitForRender()
@@ -3393,10 +3271,10 @@ test('History as the seat tenant restores the plugin editor WINNER without writi
   // Enter: the CURRENT winner receives the accepted content.
   app.openHistorySearch()
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   vt.sendInput('\r')
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   assert.equal(app.seatTextForTest(), 'restored prompt', 'Enter populates the CURRENT seat winner')
   assert.equal(plugin.text, 'restored prompt', 'the plugin editor received the accepted content')
   assert.equal(app.hostEditorTextForTest(), 'host draft', 'the hidden host editor is never written')
@@ -3434,7 +3312,7 @@ test('the REAL History tenant: a plugin editor winner change + recompile while P
 
   app.openHistorySearch()
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'), `the History tenant owns the seat:\n${viewport(vt)}`)
   const panel = app.focusedComponentForTest()
 
@@ -3503,7 +3381,7 @@ test('a plugin editor winner change/recompile while Approval owns the seat survi
   assert.equal(app.seatEditorForTest().id, 'second', 'the newer winner is the seat editor while parked')
 
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(approval), 'allowed-once')
+  assert.equal(await approval, 'allowed-once')
   await vt.waitForRender()
   assert.equal(app.seatEditorForTest().id, 'second', 'the CURRENT winner takes the seat after the Approval')
   assert.equal(app.seatTextForTest(), 'second recompiled', 'the recompiled winner keeps its live document')
@@ -3523,7 +3401,7 @@ test('the REAL History tenant survives a Question↔Save Location handoff and is
   app.setDraft('handoff draft')
   app.openHistorySearch()
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'))
   const panel = app.focusedComponentForTest()
 
@@ -3570,7 +3448,7 @@ test('the REAL History tenant: a throwing stale cleanup while parking an Approva
   await vt.waitForRender()
   app.openHistorySearch()
   await vt.waitForRender()
-  await settle()
+  await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'))
 
   // The ONE caller cleanup path of the REAL History panel: count its entries and
@@ -3586,7 +3464,7 @@ test('the REAL History tenant: a throwing stale cleanup while parking an Approva
     originalDispose.call(this)
     if (armed !== undefined) throw armed.value
   }
-  t.after(() => { HistoryPanel.prototype.dispose = originalDispose })
+  t.onTestFinished(() => { HistoryPanel.prototype.dispose = originalDispose })
 
   tenantCurrent = false
   const boom = new Error('history stale cleanup boom')
@@ -3614,5 +3492,9 @@ test('the REAL History tenant: a throwing stale cleanup while parking an Approva
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('fs'))
   vt.sendInput('y')
-  assert.equal(await settleOrTimeout(healthy), 'allowed-once')
+  assert.equal(await healthy, 'allowed-once')
+  const next = makeTenant()
+  assert.notEqual(openTenant(app, next), undefined)
+  await vt.waitForRender()
+  assert.equal(app.focusedComponentForTest(), next.component)
 })

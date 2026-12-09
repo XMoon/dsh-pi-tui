@@ -1,11 +1,11 @@
 /**
  * PR-E modal affordance tests (Phase 3A Track C): the footer's Task Center
  * `↓ view` (and the compact `↓` form) must be advertised only where the ↓
- * task-browser trigger can really fire — an EMPTY prompt-mode seat editor
+ * task-browser trigger can really fire — a prompt-mode seat editor at its final visual line
  * with active tasks, NO Question / Approval / Save Location capture, and an
  * EFFECTIVE `app.tasks.open` trigger in the live keymap (an explicit `false`
  * removes the host's conditional ↓ composition rule as well).
- * The upstream owner is `TuiApp.taskBrowserAvailable()`, the single
+ * The upstream owner is the effective Task Quick admission, the single
  * classifier behind both the full and the compact builtin task item.
  *
  * Every modal is entered through its production API (`askQuestions` /
@@ -24,7 +24,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { TuiApp, type TuiQuestion, type TuiQuestionAnswer } from '../../src/tui-app.ts'
@@ -53,6 +53,15 @@ function startApp(options: { width?: number; rows?: number } = {}): {
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
+    runOwned: (_label, task, options) => {
+      void Promise.resolve().then(() => task()).then(
+        result => options.onResult?.(result), error => options.onError?.(error),
+      )
+    },
+  }, {
+    historySearchSource: { search: async () => ({ results: [], exhausted: true }) },
+    historySearchCwd: () => '/work',
+    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
   })
   const realEntry = app.enterTaskQuick.bind(app)
   app.enterTaskQuick = () => {
@@ -82,7 +91,6 @@ async function view(vt: VirtualTerminal): Promise<string> {
  *  the first frame). */
 async function oneRunningTask(app: TuiApp, vt: VirtualTerminal): Promise<void> {
   await vt.waitForRender()
-  await vt.waitForRender()
   app.setQuickTaskItems([{ value: 'job:job-1', label: 'pnpm build', status: 'running', source: 'job' }])
   app.setTasks([{ id: 'job-1', label: 'pnpm build', status: 'running', kind: 'job' }])
 }
@@ -92,7 +100,6 @@ async function oneRunningTask(app: TuiApp, vt: VirtualTerminal): Promise<void> {
  *  of them). The commit waits for the FIRST editor paint (see
  *  {@link oneRunningTask}). */
 async function twoParkedQuestionRows(app: TuiApp, vt: VirtualTerminal): Promise<void> {
-  await vt.waitForRender()
   await vt.waitForRender()
   app.setQuickTaskItems([
     { value: 'question:s1:c1', label: 'first', status: 'awaiting answer', source: 'question' },
@@ -167,29 +174,7 @@ test('an active Question drops the ↓ view hint and never routes ↓ to the tas
   assert.equal(opened(), 2, 'the restored ↓ must reach the sink')
 })
 
-test('parked Question attention keeps ?N and the hint; a presented Question only hides the hint', async () => {
-  const { vt, app, opened } = startApp()
-  app.setQuestionAttention(2)
-  await twoParkedQuestionRows(app, vt)
-  let screen = await view(vt)
-  assert.ok(screen.includes('? 2 awaiting'), `parked attention must render:\n${screen}`)
-  assert.ok(screen.includes('↓ view'), `attention-only state still allows the browser:\n${screen}`)
 
-  const promise = askYes(app, 'q1', 'proceed?')
-  screen = await view(vt)
-  assert.ok(screen.includes('? 2 awaiting'), `the parked count must not be cleared by the modal:\n${screen}`)
-  assert.ok(!screen.includes('↓ view'), `the presented Question must drop the hint:\n${screen}`)
-  await assertModalConsumesDown(vt, opened, 0)
-
-  await answerFirstOption(vt)
-  assert.deepEqual(await promise, [{ id: 'q1', selected: ['Yes'] }])
-  screen = await view(vt)
-  assert.ok(screen.includes('? 2 awaiting'), `the parked count must survive the round-trip:\n${screen}`)
-  assert.ok(screen.includes('↓ view'), `the hint must return once the Question settles:\n${screen}`)
-  vt.sendInput('\x1b[B')
-  await vt.waitForRender()
-  assert.equal(opened(), 1, 'the restored ↓ must reach the sink while attention stays parked')
-})
 
 test('an active Approval drops the hint in the full and compact footers and keeps its decision keys', async () => {
   const { vt, app, opened } = startApp()
@@ -232,7 +217,7 @@ test('an active Approval drops the hint in the full and compact footers and keep
 })
 
 test('a Save Location prompt drops the hint in the full and compact footers and restores it on cancel', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const deps = saveLocationDeps(life.tempDir('dsh-pr-e-save-'))
   const { vt, app, opened } = startApp()
   await oneRunningTask(app, vt)
@@ -352,10 +337,14 @@ test('failure and parked attention badges survive a Question; only the hint is g
   await assertModalConsumesDown(vt, opened, 1)
 
   await answerFirstOption(vt)
-  await promise
+  assert.deepEqual(await promise, [{ id: 'q1', selected: ['Yes'] }])
   screen = await view(vt)
   assert.ok(screen.includes('! 1 failed'), `the failure attention must survive the round-trip:\n${screen}`)
+  assert.ok(screen.includes('? 2 awaiting'), 'parked count survives settlement')
   assert.ok(screen.includes('↓ view'), `the hint must return after the Question settles:\n${screen}`)
+  vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  assert.equal(opened(), 2)
 })
 
 test('the full, responsive-compact and fullscreen footers hide and restore the hint', async () => {
@@ -480,10 +469,14 @@ test('a ↓ taken by another action drops the hint even while app.tasks.open kee
   await vt.waitForRender()
   assert.equal(opened(), 1, 'the conditional ↓ still reaches the Task Center sink')
 
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), false)
   app.applyUserKeybindings({ 'app.tasks.open': 'ctrl+g', 'app.history.search': 'down' }, () => {})
   screen = await view(vt)
   assert.ok(!screen.includes('↓ view'), `a ↓ owned by another action must drop the hint:\n${screen}`)
   vt.sendInput('\x1b[B')
   await vt.waitForRender()
   assert.equal(opened(), 1, 'the stolen ↓ must not reach the task browser')
+  assert.equal(app.focusSeatForTest(), 'editor-panel', 'the alternate History action actually owns the seat')
 })

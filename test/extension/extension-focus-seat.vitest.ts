@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { Text } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
@@ -43,10 +43,6 @@ function seatOf(host: SurfaceHost): string {
   return host.state().surface.focusedSeat
 }
 
-async function settle(): Promise<void> {
-  await Promise.resolve()
-  await Promise.resolve()
-}
 
 function makeApp(ledger: ExtensionLedger): { vt: VirtualTerminal; app: TuiApp; host: SurfaceHost } {
   const vt = new VirtualTerminal(80, 24)
@@ -65,56 +61,26 @@ function attach(host: SurfaceHost): void {
   })
 }
 
-test('the transcript-search overlay owns the overlay seat and releases it on close', async () => {
+test('search, picker and Settings publish the actual focus seat through their real open/close paths', async () => {
   const ledger = new ExtensionLedger(() => {})
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
   assert.equal(seatOf(host), 'editor')
 
-  app.startTranscriptSearch()
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'search must report overlay while open (follow-up P1)')
-
-  app.closeTranscriptSearch()
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'closing search must restore editor (follow-up P1)')
-  app.stop()
-})
-
-test('a picker overlay owns the overlay seat and releases it when closed', async () => {
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  attach(host)
-  await settle()
-
-  const picker = app.openPicker([{ value: 'a', label: 'option a' }], () => {}, () => {})
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'picker must report overlay while open (follow-up P1)')
-
-  picker.close()
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'closing the picker must restore editor (follow-up P1)')
-  app.stop()
-})
-
-test('a settings overlay owns the overlay seat and releases it when closed', async () => {
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  attach(host)
-  await settle()
-
-  const close = app.openSettings([{ id: 'a', label: 'theme', currentValue: 'dark' }], () => {}, () => {})
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'settings must report overlay while open (follow-up P1)')
-
-  close()
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'closing settings must restore editor (follow-up P1)')
-  app.stop()
+  const journeys = [
+    () => { app.startTranscriptSearch(); return () => app.closeTranscriptSearch() },
+    () => { const picker = app.openPicker([{ value: 'a', label: 'option a' }], () => {}, () => {}); return () => picker.close() },
+    () => app.openSettings([{ id: 'a', label: 'theme', currentValue: 'dark' }], () => {}, () => {}),
+  ]
+  for (const open of journeys) {
+    const close = open()
+    await vi.waitFor(() => assert.equal(seatOf(host), 'overlay'))
+    assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component)
+    close()
+    await vi.waitFor(() => assert.equal(seatOf(host), 'editor'))
+    assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component)
+  }
 })
 
 test('an approval dialog and a question flow own the overlay seat', async () => {
@@ -122,27 +88,23 @@ test('an approval dialog and a question flow own the overlay seat', async () => 
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
-  void app.showApprovalPrompt({ toolName: 'read', reason: 'read a file' })
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'approval must report overlay (follow-up P1)')
+  const decision = app.showApprovalPrompt({ toolName: 'read', reason: 'read a file' })
+  await vi.waitFor(() => assert.equal(seatOf(host), 'overlay', 'approval must report overlay (follow-up P1)'))
 
   // Settle the approval (y), then ask a question: both own the seat.
   vt.sendInput('y')
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'approval close must restore editor (follow-up P1)')
+  assert.equal(await decision, 'allowed-once')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'editor', 'approval close must restore editor (follow-up P1)'))
 
   const questions = app.askQuestions([{ id: 'q1', question: 'proceed?', options: [{ label: 'yes' }] }])
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'question flow must report overlay (follow-up P1)')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'overlay', 'question flow must report overlay (follow-up P1)'))
   // Esc cancels a LIST-mode question (a free-text question's Esc only
   // exits the input row, so the flow stays open — options keep Esc as the
   // cancel verb).
   vt.sendInput('\x1b')
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'question close must restore editor (follow-up P1)')
-  await questions.catch(() => {})
+  await vi.waitFor(() => assert.equal(seatOf(host), 'editor', 'question close must restore editor (follow-up P1)'))
+  await assert.rejects(questions, /cancelled/)
   app.stop()
 })
 
@@ -151,25 +113,20 @@ test('fullscreen keeps the seat correct through the screen swap', async () => {
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
-  assert.equal(seatOf(host), 'editor')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'editor'))
 
   app.setFullscreen(true)
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'editor', 'plain fullscreen keeps the editor seat')
 
   // An overlay opened in fullscreen owns the seat on the alt screen.
   app.startTranscriptSearch()
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'search in fullscreen must report overlay')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'overlay', 'search in fullscreen must report overlay'))
   app.closeTranscriptSearch()
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'search close in fullscreen must restore editor')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'editor', 'search close in fullscreen must restore editor'))
 
   app.setFullscreen(false)
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'editor', 'returning to regular mode keeps the editor seat')
   app.stop()
 })
@@ -191,25 +148,20 @@ test('fullscreen closes the ordinary search overlay with its close callback', as
   startedApps.add(app)
   await vt.waitForRender()
   attach(host)
-  await settle()
   app.setFullscreen(true)
 
   app.startTranscriptSearch()
-  await settle()
   assert.equal(searchOpens, 1)
   assert.equal(searchCloses, 0)
 
   // Search is already in Fullscreen above. Returning to the Main screen drops
   // its non-remountable raw overlay and must close the runner-owned state.
   app.setFullscreen(false)
-  await settle()
   assert.equal(searchCloses, 1, 'the screen transition closes the search with its callback')
 
   app.startTranscriptSearch()
-  await settle()
   assert.equal(searchOpens, 2, 'the next search opens a fresh overlay')
   app.closeTranscriptSearch()
-  await settle()
   assert.equal(searchCloses, 2)
   app.setFullscreen(false)
   await vt.waitForRender()
@@ -221,13 +173,11 @@ test('a Save Location prompt owns the overlay seat even across an async overlay 
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   // Open a search overlay first, then mount the Save Location prompt (it
   // suspends the search overlay). Closing the suspended search overlay
   // re-derives the seat — the prompt must keep reporting overlay.
   app.startTranscriptSearch()
-  await settle()
   const deps: SaveLocationDeps = {
     resolveDirectory: (input) => input,
     isDirectory: () => true,
@@ -238,18 +188,15 @@ test('a Save Location prompt owns the overlay seat even across an async overlay 
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
     deps,
   )
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'Save Location must report overlay while active')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'overlay', 'Save Location must report overlay while active'))
 
   app.closeTranscriptSearch()
-  await settle()
-  assert.equal(seatOf(host), 'overlay', 'closing a suspended overlay must not publish editor behind the prompt')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'overlay', 'closing a suspended overlay must not publish editor behind the prompt'))
 
   // Cancel the prompt: the seat returns to editor.
   vt.sendInput('\x1b')
   assert.deepEqual(await prompt, { kind: 'cancelled' })
-  await settle()
-  assert.equal(seatOf(host), 'editor', 'closing the prompt must restore editor')
+  await vi.waitFor(() => assert.equal(seatOf(host), 'editor', 'closing the prompt must restore editor'))
   app.stop()
 })
 
@@ -260,18 +207,24 @@ test('disposing an OLD host leaves the NEW host\'s invalidation sink intact (P1)
   attach(hostA)
 
   // Host B attaches to the SAME ledger (a new surface generation).
-  const hostB = new SurfaceHost(ledger, () => app.requestRender())
+  let renders = 0
+  const hostB = new SurfaceHost(ledger, () => { renders += 1 })
   attach(hostB)
 
   // Dispose the OLD host: its batcher must die, but the ledger's sink must
   // stay owned by host B (the review repro: dispose A, register, B renders).
   hostA.dispose()
-  await settle()
 
   // A post-dispose registration must still reach host B's chrome.
+  const before = renders
   ledger.register('chrome.header.badge', { id: 'late-b' }, { text: 'late-b' }, 'p1')
-  await settle()
+  await vi.waitFor(() => assert.ok(renders > before))
   assert.ok(hostB.headerBadgeText().includes('late-b'), `host B must receive the invalidation (P1): ${hostB.headerBadgeText()}`)
+  hostB.dispose()
+  const stopped = renders
+  ledger.register('chrome.header.badge', { id: 'after-b' }, { text: 'after-b' }, 'p1')
+  await Promise.resolve()
+  assert.equal(renders, stopped)
   app.stop()
 })
 
@@ -285,7 +238,6 @@ test('disposing the CURRENT host still restores a no-op sink (idempotent)', asyn
   assert.equal(host.isDisposed(), true)
   // A registration after the final dispose must not throw (no-op sink).
   ledger.register('chrome.header.badge', { id: 'post' }, { text: 'post' }, 'p1')
-  await settle()
   app.stop()
 })
 
@@ -308,59 +260,11 @@ function openQuick(app: TuiApp): void {
   )
 }
 
-test('an approval over the Task browser restores its focus so one Esc closes it', async () => {
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  attach(host)
-  await settle()
-  app.setEditorText('draft')
-  openQuick(app)
-  await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be visible:\n${viewOf(vt)}`)
-  assert.equal(seatOf(host), 'overlay')
-
-  void app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
-  await vt.waitForRender()
-  await settle()
-  assert.ok(viewOf(vt).includes('Approve bash?'), `approval must be visible:\n${viewOf(vt)}`)
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be hidden beneath the approval:\n${viewOf(vt)}`)
-  assert.equal(seatOf(host), 'overlay')
-
-  vt.sendInput('y') // settle the approval
-  await vt.waitForRender()
-  await settle()
-  assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be restored:\n${viewOf(vt)}`)
-  assert.equal(seatOf(host), 'overlay', 'the restored browser must own the overlay seat')
-  assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
-    'the restored browser must hold PHYSICAL focus, not the editor')
-
-  // The physical-focus proof: a printable while Quick is restored must be
-  // consumed by Quick, never leak into the editor draft.
-  vt.sendInput('X')
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), 'draft', 'the restored browser must own input (no editor leak)')
-
-  // The critical regression: ONE Esc closes Quick — the editor must not hold
-  // physical focus behind the visible overlay.
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `one Esc must close the browser:\n${viewOf(vt)}`)
-  assert.equal(seatOf(host), 'editor')
-  assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
-    'closing the browser returns physical focus to the editor')
-  vt.sendInput('Z')
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), 'draftZ', 'the editor regains ownership after the browser closes')
-  app.stop()
-})
-
 test('an approval over Settings restores Settings focus so Esc closes it', async () => {
   const ledger = new ExtensionLedger(() => {})
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
   app.openSettings(
     [{ id: 'a', label: 'Plugin setting', currentValue: 'on', values: ['on', 'off'] }],
     () => {},
@@ -372,13 +276,11 @@ test('an approval over Settings restores Settings focus so Esc closes it', async
 
   void app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Approve bash?'), `approval must be visible:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
 
   vt.sendInput('y')
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Plugin setting'), `settings must be restored:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored Settings must own the overlay seat')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
@@ -396,17 +298,14 @@ test('a standalone approval settles back to the editor and typing reaches it', a
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
   app.setEditorText('draft')
   void app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'overlay')
   assert.ok(viewOf(vt).includes('Approve bash?'), `approval must be visible:\n${viewOf(vt)}`)
 
   vt.sendInput('y')
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'editor', 'with nothing restored, the editor owns the seat')
   assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the editor must hold physical focus when no overlay remains')
@@ -421,23 +320,19 @@ test('a queued approval keeps ownership until it settles, then the browser is re
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
   app.setEditorText('draft')
   openQuick(app)
   await vt.waitForRender()
 
   const first = app.showApprovalPrompt({ toolName: 'bash', reason: 'first' })
   await vt.waitForRender()
-  await settle()
   const second = app.showApprovalPrompt({ toolName: 'fs', reason: 'second' })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Approve bash?'), `approval A must be visible:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick must stay hidden:\n${viewOf(vt)}`)
 
   vt.sendInput('y') // settle A → B takes the screen
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Approve fs?'), `queued approval B must take the screen:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick stays hidden behind B:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
@@ -446,20 +341,22 @@ test('a queued approval keeps ownership until it settles, then the browser is re
 
   vt.sendInput('y') // settle B → Quick restored
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `Quick must be restored after B:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the restored Quick must hold physical focus after the whole approval chain')
 
+  vt.sendInput('X')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'draft')
   vt.sendInput('\x1b')
   await vt.waitForRender()
   assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `one Esc must close the browser:\n${viewOf(vt)}`)
   vt.sendInput('Z')
   await vt.waitForRender()
   assert.equal(app.seatTextForTest(), 'draftZ')
-  await first.catch(() => {})
-  await second.catch(() => {})
+  assert.equal(await first, 'allowed-once')
+  assert.equal(await second, 'allowed-once')
   app.stop()
 })
 
@@ -468,16 +365,13 @@ test('cancelling an approval over the Task browser also restores its focus', asy
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
   openQuick(app)
   await vt.waitForRender()
   void app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
   await vt.waitForRender()
-  await settle()
 
   vt.sendInput('\x1b') // cancel the approval
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `Quick must be restored after a cancel:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'a cancelled approval must still restore the underlying focus')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
@@ -495,21 +389,17 @@ test('the shared close reconciliation also protects an extension overlay stack (
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   const a = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'plugin overlay A' }] })
   await vt.waitForRender()
-  await settle()
   const b = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'plugin overlay B' }] })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('plugin overlay B'), `B must be visible:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('plugin overlay A'), `A must be hidden beneath B:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
 
   b.close()
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('plugin overlay A'), `A must be restored:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('plugin overlay B'), `B must be gone:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored extension overlay owns the seat')
@@ -518,7 +408,6 @@ test('the shared close reconciliation also protects an extension overlay stack (
 
   a.close()
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'editor')
   app.stop()
 })
@@ -528,25 +417,21 @@ test('an authorization-style OutputViewer restored from a nested picker keeps fo
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   // No onStop: the standalone notice (same shape as the Sign in notice).
   app.openOutputViewer({ title: 'Sign in', initial: 'device code ABCD', refresh: () => 'device code ABCD' })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('device code ABCD'), `the notice must be visible:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
 
   // The notice's provider prompt opens a picker on top.
   const picker = app.openPicker([{ value: 'p', label: 'provider option' }], () => {}, () => {})
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('provider option'), `the picker must be visible:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('device code ABCD'), `the notice must be hidden beneath the picker:\n${viewOf(vt)}`)
 
   picker.close?.()
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('device code ABCD'), `the notice must be restored:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored notice owns the seat')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
@@ -554,7 +439,6 @@ test('an authorization-style OutputViewer restored from a nested picker keeps fo
 
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  await settle()
   assert.ok(!viewOf(vt).includes('device code ABCD'), `one Esc must close the restored notice:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'editor')
   app.stop()
@@ -565,7 +449,6 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
   app.setEditorText('draft')
 
   // The runner's contract: a Job selection opens the Job detail overlay and
@@ -587,12 +470,10 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
     { mode: 'full', header: 'Tasks', enableSearch: true, maxVisible: 8 },
   )
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be visible:\n${viewOf(vt)}`)
 
   vt.sendInput('\r') // open the Job detail
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('job detail'), `the Job View must be visible:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick must be hidden beneath the Job View:\n${viewOf(vt)}`)
   assert.equal(app.overlayGraphState().handles, 2, 'Quick stays mounted beneath the Job View')
@@ -603,14 +484,12 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   // The approval takes the top of the stack over the Job View.
   void app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('Approve bash?'), `the approval must be visible:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('job detail'), `the Job View must be hidden beneath the approval:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
 
   vt.sendInput('y') // settle the approval → the Job View returns
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('job detail'), `the Job View must be restored:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick stays hidden beneath the Job View:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored Job View owns the seat')
@@ -620,7 +499,6 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   // ONE Esc closes only the Job View, restoring the exact Quick browser.
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  await settle()
   assert.ok(!viewOf(vt).includes('job detail'), `Esc must close the Job View:\n${viewOf(vt)}`)
   assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be restored:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored Quick owns the seat')
@@ -633,7 +511,6 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   assert.equal(app.seatTextForTest(), 'draft', 'the restored Quick must own input')
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  await settle()
   assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `the second Esc must close Quick:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'editor')
   assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
@@ -655,12 +532,10 @@ test('a nonCapturing overlay restored beneath a closed picker never owns the sea
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   // A plugin HUD is visible but must not take keyboard ownership.
   app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'plugin HUD' }] }, { nonCapturing: true })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('plugin HUD'), `the HUD must be visible:\n${viewOf(vt)}`)
   assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'a nonCapturing overlay must not take physical focus')
@@ -668,12 +543,10 @@ test('a nonCapturing overlay restored beneath a closed picker never owns the sea
 
   const picker = app.openPicker([{ value: 'p', label: 'provider option' }], () => {}, () => {})
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'overlay', 'the capturing picker owns the seat')
 
   picker.close?.()
   await vt.waitForRender()
-  await settle()
   // The HUD is restored (hidden beneath the capturing picker) but the editor
   // still owns the keyboard: the restored nonCapturing overlay must NOT
   // promote the seat back to 'overlay'.
@@ -690,22 +563,17 @@ test('a manually hidden tracked overlay does not own the seat after a later clos
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   const hidden = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'hidden overlay' }] })
   await vt.waitForRender()
-  await settle()
   hidden.hide() // lease-hidden: still TRACKED, but not visible and not focused
   await vt.waitForRender()
-  await settle()
 
   const picker = app.openPicker([{ value: 'p', label: 'provider option' }], () => {}, () => {})
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'overlay')
   picker.close?.()
   await vt.waitForRender()
-  await settle()
   // The hidden handle is still tracked, but it must not resurrect the seat
   // once the capturing picker above it closes.
   assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component)
@@ -724,13 +592,11 @@ test('a plugin-editor seat handoff under a nonCapturing overlay keeps the editor
   startedApps.add(app)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   // A nonCapturing notice is visible: it owns no keyboard, so it must NOT
   // fence the editor-seat handoff.
   app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'notice HUD' }] }, { nonCapturing: true })
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'editor')
 
   registry.register({
@@ -748,7 +614,6 @@ test('a plugin-editor seat handoff under a nonCapturing overlay keeps the editor
   app.reconcileEditorNow()
   app.requestRender()
   await vt.waitForRender()
-  await settle()
 
   assert.equal(app.seatEditorForTest().id, 'plugin-editor')
   // Focus follows the new occupant: the nonCapturing notice must not leave
@@ -765,14 +630,11 @@ test('Save Location keeps the overlay dependency stack across a fullscreen swap'
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   const a = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'overlay A' }] })
   await vt.waitForRender()
-  await settle()
   const b = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'overlay B' }] })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('overlay B'), `B must be visible:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('overlay A'), `A must be hidden beneath B:\n${viewOf(vt)}`)
   assert.equal(app.overlayGraphState().dependents, 1, 'B owns A')
@@ -788,30 +650,25 @@ test('Save Location keeps the overlay dependency stack across a fullscreen swap'
     deps,
   )
   await vt.waitForRender()
-  await settle()
   assert.equal(seatOf(host), 'overlay', 'the Save prompt owns the seat')
 
   // Fullscreen teardown clears the broker graph and re-mounts every
   // remountable lease: the Save suspension must rebuild B → A, not flatten.
   app.setFullscreen(true)
   await vt.waitForRender()
-  await settle()
   app.setFullscreen(false)
   await vt.waitForRender()
-  await settle()
   assert.equal(app.overlayGraphState().dependents, 1, 'the remount must preserve the dependency chain')
 
   vt.sendInput('\x1b') // cancel the prompt → B restored
   assert.deepEqual(await prompt, { kind: 'cancelled' })
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('overlay B'), `B must be restored after the prompt:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('overlay A'), `A must stay hidden under B:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
 
   b.close()
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('overlay A'), `A must be revealed when B closes:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored A owns the seat')
   a.close()
@@ -823,17 +680,14 @@ test('a Save Location round-trip keeps a nonCapturing HUD visually above the foc
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  await settle()
 
   const a = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'AAAAAAAA' }] })
   await vt.waitForRender()
-  await settle()
   const hud = app.showExtensionOverlay(
     { kind: 'text', spans: [{ text: 'HHHHHHHH' }] },
     { nonCapturing: true },
   )
   await vt.waitForRender()
-  await settle()
   assert.ok(viewOf(vt).includes('HHHHHHHH'), `the HUD must be the visual front:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('AAAAAAAA'), `A sits behind the HUD:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'A owns the keyboard')
@@ -849,11 +703,9 @@ test('a Save Location round-trip keeps a nonCapturing HUD visually above the foc
     deps,
   )
   await vt.waitForRender()
-  await settle()
   vt.sendInput('\x1b') // cancel the prompt
   assert.deepEqual(await prompt, { kind: 'cancelled' })
   await vt.waitForRender()
-  await settle()
 
   assert.ok(viewOf(vt).includes('HHHHHHHH'), `the HUD must stay visually on top:\n${viewOf(vt)}`)
   assert.ok(!viewOf(vt).includes('AAAAAAAA'), `A must not be promoted by the restore:\n${viewOf(vt)}`)

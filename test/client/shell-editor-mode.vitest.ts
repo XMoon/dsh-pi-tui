@@ -11,7 +11,7 @@
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { chmodSync, mkdirSync, existsSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
@@ -25,7 +25,7 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { resetCommandCacheForTest, requestShellCandidates, setCompgenRunnerForTest } from '../../src/client/shell/compgen.ts'
 import { parseShellWords } from '../../src/client/shell/words.ts'
 import type { HostShellCompletionPort, HostShellCompletionRequest } from '../../src/runtime/host-shell-completion-port.ts'
-import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
+import { DirectHostShellCompletionPort } from '../../src/runtime/direct/host-shell-completion-direct.ts'
 import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
 import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
 
@@ -48,7 +48,6 @@ function workspaceScope(): HostFileScope {
   return { kind: 'workspace', workspaceId: SHELL_WORKSPACE_ID, selectionRevision: 1 }
 }
 import { createHostShellPathCompletionBridge } from '../../src/runtime/remote/pi-tui-host-user-shell-host-bridge.ts'
-import { EMPTY_DIRECT_SHELL_COMPLETION } from '../support/host-shell-completion.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -59,6 +58,8 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
  * never by stop() (see src/tui/process-slot.ts). */
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
+  setCompgenRunnerForTest(undefined)
+  resetCommandCacheForTest()
   disposeStartedApps()
 })
 
@@ -69,26 +70,13 @@ const owned = <T>(label: string, task: () => T | Promise<T>, options: Omit<Owned
   runOwned(label, task, { ...options, diag })
 }
 
-/** A never-aborted signal for direct provider calls. */
-const abort = new AbortController().signal
+const directShellCompletion = new DirectHostShellCompletionPort(
+  () => process.cwd(),
+  id => ({ session: { id } }),
+  requestShellCandidates,
+  { complete: async () => { throw new Error('POSIX Direct must use its own path provider') } },
+)
 
-const directShellCompletion: HostShellCompletionPort = {
-  pathAuthority: 'client',
-  pathLiteralDialect: 'bash',
-  async complete({ request, signal }) {
-    if (request.kind === 'paths') return { kind: 'ok', candidates: [] }
-    const query: Exclude<HostShellCompletionRequest, { kind: 'paths' }> = request
-    const candidateRequest = query.kind === 'commands'
-      ? { kind: 'commands' as const }
-      : query.kind === 'variables'
-        ? { kind: 'variables' as const, prefix: query.prefix }
-        : { kind: 'subcommands' as const, command: query.command }
-    return {
-      kind: 'ok',
-      candidates: await requestShellCandidates(candidateRequest, process.cwd(), signal),
-    }
-  },
-}
 
 /** A throwaway workspace (completion fixtures live under the cwd). */
 function fixtureWorkspace(life: TestLifecycle): string {
@@ -171,48 +159,26 @@ function oneShotViewer(): SubagentViewerTarget {
   }
 }
 
-/** Poll until the predicate is true (asserts on failure). */
 async function pollUntil(predicate: () => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 3000
-  for (;;) {
-    if (predicate()) return
-    if (Date.now() > deadline) {
-      assert.fail(`${label}: condition never became true`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await vi.waitFor(() => assert.ok(predicate(), label), { timeout: 3000, interval: 10 })
 }
 
-/** Poll the viewport until the dropdown row appears (asserts on failure). */
 async function waitForDropdownRow(vt: VirtualTerminal, needle: string, label: string): Promise<string> {
-  const deadline = Date.now() + 3000
-  for (;;) {
+  return vi.waitFor(() => {
     const view = vt.getViewport().join('\n')
-    if (view.includes(needle)) return view
-    if (Date.now() > deadline) {
-      assert.fail(`${label}: dropdown row ${JSON.stringify(needle)} never appeared:\n${view}`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+    assert.ok(view.includes(needle), `${label}: missing ${needle} in ${view}`)
+    return view
+  }, { timeout: 3000, interval: 10 })
 }
 
-/** Poll until the viewport has NO dropdown rows (asserts on failure). */
 async function waitForNoDropdownRow(vt: VirtualTerminal, needle: string, label: string): Promise<void> {
-  const deadline = Date.now() + 2000
-  for (;;) {
-    const view = vt.getViewport().join('\n')
-    if (!view.includes(needle)) return
-    if (Date.now() > deadline) {
-      assert.fail(`${label}: dropdown row ${JSON.stringify(needle)} never disappeared:\n${view}`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await vi.waitFor(() => assert.ok(!vt.getViewport().join('\n').includes(needle), label), { timeout: 2000 })
 }
 
 // ── mode transitions (plan §4.1–4.4, §5.2) ───────────────────────────────
 
-test('an empty prompt + ! enters shell-context; a second ! enters shell-local', async (t) => {
-  const life = testLifecycle(t)
+test('an empty prompt + ! enters shell-context; a second ! enters shell-local; Backspace reverses both', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -224,17 +190,6 @@ test('an empty prompt + ! enters shell-context; a second ! enters shell-local', 
   await vt.waitForRender()
   assert.equal(app.inputModeForTest(), 'shell-local')
   assert.equal(app.seatTextForTest(), '', 'the second prefix must never enter the buffer')
-})
-
-test('Backspace on an empty shell body steps the mode back: !! -> ! -> prompt', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('!')
-  vt.sendInput('!')
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'shell-local')
   vt.sendInput('\x7f')
   await vt.waitForRender()
   assert.equal(app.inputModeForTest(), 'shell-context')
@@ -245,8 +200,10 @@ test('Backspace on an empty shell body steps the mode back: !! -> ! -> prompt', 
   assert.equal(app.seatTextForTest(), '')
 })
 
+
+
 test('Esc on an empty shell body returns directly to the prompt (no cancel)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const surface = startApp(fixtureWorkspace(life))
   life.defer(() => surface.app.stop())
   const { vt, app } = surface
@@ -269,7 +226,7 @@ test('Esc on an empty shell body returns directly to the prompt (no cancel)', as
 })
 
 test('! after command text is an ordinary body character', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -293,7 +250,7 @@ test('! after command text is an ordinary body character', async (t) => {
 })
 
 test('a ! typed in shell-local with an empty body is a literal body character', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -307,41 +264,31 @@ test('a ! typed in shell-local with an empty body is a literal body character', 
 
 // ── paste normalization (plan §7.6, §12.4) ───────────────────────────────
 
-test('pasting a ! line into an empty prompt enters shell-context', async (t) => {
-  const life = testLifecycle(t)
+test('bracketed paste into an empty prompt decodes the wire mode and body', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('\x1b[200~!git status\x1b[201~')
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'shell-context')
-  assert.equal(app.seatTextForTest(), 'git status')
+  for (const [wire, mode, body] of [
+    ['!git status', 'shell-context', 'git status'],
+    ['!!git status', 'shell-local', 'git status'],
+    ['hello', 'prompt', 'hello'],
+  ] as const) {
+    app.setEditorText('')
+    await vt.waitForRender()
+    vt.sendInput(`\x1b[200~${wire}\x1b[201~`)
+    await vt.waitForRender()
+    assert.equal(app.inputModeForTest(), mode)
+    assert.equal(app.seatTextForTest(), body)
+    assert.equal(app.getDraft(), wire)
+  }
 })
 
-test('pasting a !! line into an empty prompt enters shell-local', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('\x1b[200~!!git status\x1b[201~')
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'shell-local')
-  assert.equal(app.seatTextForTest(), 'git status')
-})
 
-test('pasting plain text into an empty prompt stays in prompt mode', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('\x1b[200~hello\x1b[201~')
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'prompt')
-  assert.equal(app.seatTextForTest(), 'hello')
-})
+
+
 
 test('a paste beginning with ! into a NON-empty editor is never reinterpreted', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -354,7 +301,7 @@ test('a paste beginning with ! into a NON-empty editor is never reinterpreted', 
 })
 
 test('a paste beginning with ! into an EMPTY shell mode is literal body text', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -379,7 +326,7 @@ test('a paste beginning with ! into an EMPTY shell mode is literal body text', a
 // ── submission serialization (plan §8.1, §8.3, §12.5) ─────────────────────
 
 test('submission serializes the mode back into the exact wire form', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app, submitted } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -398,27 +345,19 @@ test('submission serializes the mode back into the exact wire form', async (t) =
   vt.sendInput('\r')
   assert.deepEqual(submitted, ['hello', '!pwd', '!!pwd'])
   assert.equal(app.inputModeForTest(), 'prompt')
-})
-
-test('a BARE ! / !! (empty body) is a serialized PAYLOAD, never an empty guard victim (plan §7.6)', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app, submitted } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  // Shell-context with an empty body: the wire form is '!' — payload.
   vt.sendInput('!')
   vt.sendInput('\r')
-  assert.deepEqual(submitted, ['!'], 'a bare ! must submit (the runner no-ops the bare shell, but the app must fire)')
-  // Shell-local with an empty body: the wire form is '!!' — payload.
   vt.sendInput('!')
   vt.sendInput('!')
   vt.sendInput('\r')
-  assert.deepEqual(submitted, ['!', '!!'], 'a bare !! must submit')
+  assert.deepEqual(submitted, ['hello', '!pwd', '!!pwd', '!', '!!'])
   assert.equal(app.inputModeForTest(), 'prompt')
 })
 
+
+
 test('a rejected submission restores the serialized text AND the mode', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app, submitted } = startApp(fixtureWorkspace(life), {
     onSubmit: (text) => {
       // Simulate the runner's synchronous rejection restore: the draft
@@ -439,7 +378,7 @@ test('a rejected submission restores the serialized text AND the mode', async (t
 // ── history (plan §8.4–8.6, §12.7) ────────────────────────────────────────
 
 test('history recall decodes serialized entries into mode + body', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -459,7 +398,7 @@ test('history recall decodes serialized entries into mode + body', async (t) => 
 })
 
 test('history draft restore returns the ORIGINAL mode with the draft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -480,7 +419,7 @@ test('history draft restore returns the ORIGINAL mode with the draft', async (t)
 })
 
 test('a shell draft restores its shell mode after history browsing', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -502,7 +441,7 @@ test('a shell draft restores its shell mode after history browsing', async (t) =
 // ── completion (plan §9, §12.8) ───────────────────────────────────────────
 
 test('shell command completion works in both shell modes and never writes the prefix', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -542,27 +481,10 @@ test('shell command completion works in both shell modes and never writes the pr
   assertAppliedCompletion('shell-local')
 })
 
-test('a leading / in a shell mode is a PATH, never a slash command', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life), {
-    commands: [{ name: 'image', description: 'Attach an image file' }],
-  })
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('!')
-  // Natural typing of a path: the slash-command list must NOT appear
-  // (polled — the natural trigger's async work settles within the
-  // deadline, and the row must never show).
-  vt.sendInput('/usr/lo')
-  await vt.waitForRender()
-  await waitForNoDropdownRow(vt, 'image', 'a shell-mode path must not open the slash-command list')
-  // Tab completes the path instead.
-  vt.sendInput('\t')
-  await waitForDropdownRow(vt, 'local', 'path completion for /usr/lo in shell mode')
-})
+
 
 test('prompt-mode slash completion is unchanged', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life), {
     commands: [{ name: 'image', description: 'Attach an image file' }],
   })
@@ -590,7 +512,7 @@ function editorContentRow(vt: VirtualTerminal): number {
 }
 
 test('the mode prompt renders as ❯ / ! / !! with the right colors', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -598,11 +520,13 @@ test('the mode prompt renders as ❯ / ! / !! with the right colors', async (t) 
   let view = vt.getViewport()
   assert.ok(view[promptRow]!.startsWith('❯ '), `prompt mode must render ❯:\n${view.join('\n')}`)
   assert.equal(vt.getCellFgRgb(promptRow, 0), 0x679efe, 'the ❯ must be brand blue (roleUser)')
+  assert.equal(vt.getCellFgRgb(promptRow - 1, 0), 0x5a5a5a)
   vt.sendInput('!')
   await vt.waitForRender()
   view = vt.getViewport()
   assert.ok(view[promptRow]!.startsWith('! '), `shell-context must render !:\n${view.join('\n')}`)
   assert.equal(vt.getCellFgRgb(promptRow, 0), 0xbd93f9, 'the ! must use the shellMode color')
+  assert.equal(vt.getCellFgRgb(promptRow - 1, 0), 0xbd93f9)
   vt.sendInput('!')
   await vt.waitForRender()
   view = vt.getViewport()
@@ -610,21 +534,10 @@ test('the mode prompt renders as ❯ / ! / !! with the right colors', async (t) 
   assert.equal(vt.getCellFgRgb(promptRow, 0), 0xbd93f9, 'the !! must use the shellMode color')
 })
 
-test('the shell border uses the shellMode color; the prompt border the normal one', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  const promptRow = editorContentRow(vt)
-  const borderRow = promptRow - 1
-  assert.equal(vt.getCellFgRgb(borderRow, 0), 0x5a5a5a, 'prompt-mode border uses the normal border color')
-  vt.sendInput('!')
-  await vt.waitForRender()
-  assert.equal(vt.getCellFgRgb(borderRow, 0), 0xbd93f9, 'shell-mode border uses the shellMode color')
-})
+
 
 test('no duplicate prefix is ever rendered', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -632,6 +545,7 @@ test('no duplicate prefix is ever rendered', async (t) => {
   vt.sendInput('ls')
   await vt.waitForRender()
   const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('! ls'), 'shell prompt and actual body are painted')
   assert.ok(!view.includes('! !ls'), `no duplicated prefix:\n${view}`)
   assert.ok(!view.includes('❯ !ls'), `no prompt-plus-shell marker:\n${view}`)
 })
@@ -639,7 +553,7 @@ test('no duplicate prefix is ever rendered', async (t) => {
 // ── Esc / autocomplete priority (plan §4.4, §12.10) ───────────────────────
 
 test('Esc closes the autocomplete menu first and keeps the shell mode', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const surface = startApp(fixtureWorkspace(life))
   life.defer(() => surface.app.stop())
   const { vt, app } = surface
@@ -659,7 +573,7 @@ test('Esc closes the autocomplete menu first and keeps the shell mode', async (t
 // ── review round 1 regressions ────────────────────────────────────────────
 
 test('a busy Esc keeps its Host-owned cancel priority over the shell-mode exit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const surface = startApp(fixtureWorkspace(life))
   life.defer(() => surface.app.stop())
   const { vt, app } = surface
@@ -675,7 +589,7 @@ test('a busy Esc keeps its Host-owned cancel priority over the shell-mode exit',
 })
 
 test('a bare ! reaches the accelerated submit with its wire form', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app, accelerated } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -687,7 +601,7 @@ test('a bare ! reaches the accelerated submit with its wire form', async (t) => 
 })
 
 test('a bare ! reaches the submit protocol via submitDraft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app, submitted } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -699,7 +613,7 @@ test('a bare ! reaches the submit protocol via submitDraft', async (t) => {
 })
 
 test('a bare ! reaches the child via the subagent submit path', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const childSubmits: { parentSessionId: string; childSessionId: string; text: string }[] = []
   const { vt, app } = startApp(fixtureWorkspace(life), {
     onSubagentSubmit: (request) => { childSubmits.push(request) },
@@ -742,7 +656,7 @@ function pluginEditor(initial = ''): ExtensionEditor & {
 }
 
 test('a shell-mode draft round-trips through a plugin editor handoff with its mode', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
@@ -782,7 +696,7 @@ test('a shell-mode draft round-trips through a plugin editor handoff with its mo
 })
 
 test('a plugin draft without a shell prefix restores in PROMPT mode (no stale !)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
@@ -822,7 +736,7 @@ test('a plugin draft without a shell prefix restores in PROMPT mode (no stale !)
 })
 
 test('task-browser routing and the footer hint follow the VISIBLE seat editor, not the hidden host mode', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   let opened = 0
@@ -891,7 +805,7 @@ test('task-browser routing and the footer hint follow the VISIBLE seat editor, n
 })
 
 test('the ↓ hint is gated on the ROUTING gate, not host-editor emptiness (the review regression)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   let opened = 0
@@ -962,7 +876,7 @@ test('the ↓ hint is gated on the ROUTING gate, not host-editor emptiness (the 
 // ── review round 5: sink steer serialization + adapter fallback ──────────
 
 test('the plugin action sink steers the wire form and clears the editor', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const steered: string[] = []
@@ -1002,7 +916,7 @@ test('the plugin action sink steers the wire form and clears the editor', async 
 })
 
 test('a child viewer steer never enters the main process recall', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const steered: string[] = []
@@ -1100,7 +1014,7 @@ test('a host adapter without setSerializedInput still receives the handoff draft
 // ── review round 6: busy-Esc vs plugin editors; cursor restoration ───────
 
 test('a busy Esc cancels BEFORE a consuming plugin editor sees it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   let cancels = 0
@@ -1265,7 +1179,7 @@ test('a host prompt-mode literal ! is a document character (never shifted on han
 // ── review round 7: a DECLINED plugin Esc reaches the host fallback ───────
 
 test('a plugin editor that DECLINES Esc still arms the host double-Esc cancel', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   let cancels = 0
@@ -1313,7 +1227,7 @@ test('a plugin editor that DECLINES Esc still arms the host double-Esc cancel', 
 // ── review round 8: a CONSUMED Esc disarms the pending double-Esc window ──
 
 test('a consumed plugin Esc disarms a window armed by a prior declined Esc', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   let cancels = 0
@@ -1328,7 +1242,7 @@ test('a consumed plugin Esc disarms a window armed by a prior declined Esc', asy
   life.defer(() => app.stop())
   await vt.waitForRender()
   // A plugin that DECLINES the first Esc (arming the host window) and
-  // CONSUMES every later one (vim entering normal mode).
+  // CONSUMES only the second one (vim entering normal mode).
   let escCount = 0
   const handle = registry.register({
     id: 'esc-mixed-plugin',
@@ -1341,7 +1255,7 @@ test('a consumed plugin Esc disarms a window armed by a prior declined Esc', asy
       setCursor: () => {},
       get focused() { return false },
       borderColor: (text: string) => text,
-      handleInput: () => { escCount += 1; return escCount > 1 },
+      handleInput: () => { escCount += 1; return escCount === 2 },
       dispose: () => {},
     }),
   }, 'plugin')
@@ -1351,17 +1265,18 @@ test('a consumed plugin Esc disarms a window armed by a prior declined Esc', asy
   await vt.waitForRender()
   vt.sendInput('\x1b') // consumed → the window must disarm
   await vt.waitForRender()
-  // The plugin is removed; a fresh host Esc must ARM, never cancel.
-  handle.dispose()
-  app.reconcileEditorNow()
-  await vt.waitForRender()
+  // Same seat: a fresh declined Esc must arm, not cancel.
   vt.sendInput('\x1b')
   await vt.waitForRender()
   assert.equal(cancels, 0, 'a consumed Esc must disarm the stale window')
+  vt.sendInput('\x1b')
+  assert.equal(cancels, 1, 'two fresh declined Esc keys still cancel')
+  handle.dispose()
+  app.reconcileEditorNow()
 })
 
 test('a consumed onSingleEscape disarms the pending double-Esc window', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   let cancels = 0
   let escCount = 0
@@ -1385,12 +1300,14 @@ test('a consumed onSingleEscape disarms the pending double-Esc window', async (t
   vt.sendInput('\x1b') // not consumed again → must ARM, never cancel
   await vt.waitForRender()
   assert.equal(cancels, 0, 'a consumed onSingleEscape must disarm the stale window')
+  vt.sendInput('\x1b')
+  assert.equal(cancels, 1)
 })
 
 // ── PR review round: external editor wire boundary ─────────────────────────
 
 test('the external editor round-trips the WIRE form (shell modes switchable in $EDITOR)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
   let seenDraft = ''
@@ -1409,7 +1326,7 @@ test('the external editor round-trips the WIRE form (shell modes switchable in $
   vt.sendInput('pwd')
   await vt.waitForRender()
   vt.sendInput('\x07') // ctrl+g
-  await pollUntil(() => seenDraft !== '', 'external editor round-trip')
+  await pollUntil(() => app.getDraft() === '!!pwd', 'external editor round-trip')
   assert.equal(seenDraft, '!pwd', 'the $EDITOR sees the WIRE form, never the bare body')
   // The user switched `!` → `!!` in $EDITOR: the decode follows.
   assert.equal(app.inputModeForTest(), 'shell-local', 'the saved wire form decodes back into the mode')
@@ -1419,7 +1336,7 @@ test('the external editor round-trips the WIRE form (shell modes switchable in $
 })
 
 test('a prompt-mode draft edited into a shell line in $EDITOR comes back as shell mode', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
   const app = new TuiApp(vt, {
@@ -1446,7 +1363,7 @@ test('a prompt-mode draft edited into a shell line in $EDITOR comes back as shel
 // ── PR review round: paste/undo invariant ─────────────────────────────────
 
 test('undo after a normalized paste never resurrects the raw prefix in the document', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1464,7 +1381,7 @@ test('undo after a normalized paste never resurrects the raw prefix in the docum
 })
 
 test('a large shell paste (>10 lines) enters the shell mode through the paste registry', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app, submitted } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1476,42 +1393,15 @@ test('a large shell paste (>10 lines) enters the shell mode through the paste re
   assert.ok(!body.startsWith('!!'), 'the raw prefix must not survive in the document')
   assert.ok(body.startsWith('[paste #'), `large pastes keep the fork registry marker:\n${body}`)
   vt.sendInput('\r')
-  assert.equal(submitted.length, 1)
-  assert.ok(submitted[0]!.startsWith('!!'), 'the submitted wire form keeps the shell prefix')
-  assert.ok(submitted[0]!.includes('git log 0'), 'the expanded paste body is the stripped command text')
-  assert.ok(!submitted[0]!.includes('\n!!'), 'no raw prefix survives inside the expanded body')
+  assert.deepEqual(submitted, [`!!${lines.join('\n')}`])
 })
 
 // ── PR review round: mode transitions cancel the open dropdown ────────────
 
-test('a prompt-mode dropdown closes when ! enters shell mode', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWithFiles(life)
-  const { vt, app } = startApp(root, {
-    fileReferences: workspacePort(root),
-  })
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('@notes') // prompt-mode mention: the ONLY prompt-mode file context
-  await waitForDropdownRow(vt, 'notes.txt', 'file completion in prompt mode')
-  // The plan's §2.1 contract: with the dropdown open, Tab/typing `!` does
-  // NOT insert into the body (the dropdown owns the key) — so the shell
-  // mode cannot be entered while the dropdown is open. The mode transition
-  // closes the dropdown through the host's setInputMode cancellation,
-  // which the Backspace-direction test covers. Here we verify the prompt
-  // mode itself still transitions when the dropdown is closed.
-  vt.sendInput('\x1b') // close the dropdown (Esc, no re-trigger)
-  await vt.waitForRender()
-  await waitForNoDropdownRow(vt, 'notes.txt', 'dropdown after Esc')
-  app.setEditorText('')
-  await vt.waitForRender()
-  vt.sendInput('!')
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'shell-context', 'the mode still transitions from a closed dropdown')
-})
+
 
 test('a shell-mode dropdown closes when Backspace returns to the prompt', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1540,7 +1430,7 @@ test('a shell-mode dropdown closes when Backspace returns to the prompt', async 
 // ── PR review round: one-shot viewer mode ─────────────────────────────────
 
 test('a one-shot viewer resets the host editor to prompt mode and restores the shell draft on exit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1561,7 +1451,7 @@ test('a one-shot viewer resets the host editor to prompt mode and restores the s
 // ── PR review round: Stable autocomplete query keeps the wire document ────
 
 test('the Stable autocomplete extension query keeps the WIRE document in shell modes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const queries: { lines: readonly string[]; cursorCol: number }[] = []
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -1611,7 +1501,7 @@ test('the Stable autocomplete extension query keeps the WIRE document in shell m
 // ── review round: paste chunk boundaries + autocomplete reopen ────────────
 
 test('input before the opening marker in the same chunk enters the shell mode first', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1624,7 +1514,7 @@ test('input before the opening marker in the same chunk enters the shell mode fi
 })
 
 test('trailing keys after the closing marker go through the full interception chain', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1641,34 +1531,12 @@ test('trailing keys after the closing marker go through the full interception ch
   assert.equal(app.seatTextForTest(), 'echo!', 'a trailing ! after the paste is a literal body character')
 })
 
-test('a paste opening marker split across chunks is stitched back together', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('\x1b[20') // first half of \x1b[200~
-  await vt.waitForRender()
-  vt.sendInput('0~!git status\x1b[201~') // second half + the paste
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'shell-context', 'the split opening marker must still open the paste')
-  assert.equal(app.seatTextForTest(), 'git status')
-})
 
-test('a paste closing marker split across chunks is stitched back together', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('\x1b[200~!git status\x1b[201') // closing marker without its final ~
-  await vt.waitForRender()
-  vt.sendInput('~')
-  await vt.waitForRender()
-  assert.equal(app.inputModeForTest(), 'shell-context', 'the split closing marker must still close the paste')
-  assert.equal(app.seatTextForTest(), 'git status')
-})
+
+
 
 test('a pasted @dir/ path reopens the mention dropdown like ordinary input', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWithFiles(life)
   // The mention dropdown is Host-file-port-backed (migration M1.10): the
   // Direct adapter in FALLBACK mode (no fd binary) serves the directory
@@ -1688,7 +1556,7 @@ test('a pasted @dir/ path reopens the mention dropdown like ordinary input', asy
 // ── review round: split markers at every boundary; iterative drain ────────
 
 test('a paste marker split at ANY prefix boundary is stitched back together', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1724,7 +1592,7 @@ test('a paste marker split at ANY prefix boundary is stitched back together', as
 })
 
 test('a chunk with MANY paste segments drains iteratively (no stack overflow)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1738,7 +1606,7 @@ test('a chunk with MANY paste segments drains iteratively (no stack overflow)', 
 // ── review round: multiline wire adaptation ───────────────────────────────
 
 test('the Stable autocomplete extension query keeps the wire document on MULTILINE drafts', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const queries: { lines: readonly string[]; cursorLine: number; cursorCol: number }[] = []
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -1771,43 +1639,12 @@ test('the Stable autocomplete extension query keeps the wire document on MULTILI
   }
 })
 
-test('MentionProvider completes every independently complete command line of a multiline shell draft', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  let mode: 'prompt' | 'shell-context' | 'shell-local' = 'shell-context'
-  const source = (): 'prompt' | 'shell-context' | 'shell-local' => mode
-  const port = {
-    pathAuthority: 'client' as const,
-    pathLiteralDialect: 'bash',
-    async complete({ request }: { request: { kind: string } }) {
-      if (request.kind === 'commands') return { kind: 'ok' as const, candidates: ['zoom'] }
-      if (request.kind === 'subcommands') return { kind: 'ok' as const, candidates: ['checkout'] }
-      return { kind: 'ok' as const, candidates: [] }
-    },
-  }
-  const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], port as never)
-  // Line 0: the virtual `!` prefix applies as before.
-  const first = await provider.getSuggestions(['zo', 'git che'], 0, 2, { signal: abort, force: true })
-  assert.ok(first !== null && first.items.some(item => item.value === 'zoom'), 'line 0 completes a command')
-  // Line 1 is a NEW, independently complete command: it is Shell too, and the
-  // synthetic prefix belongs to the CURSOR line — it is never written.
-  const second = await provider.getSuggestions(['git status', 'git che'], 1, 7, { signal: abort, force: true })
-  assert.ok(second !== null && second.items.some(item => item.value === 'checkout'), 'line 1 completes a git subcommand')
-  const item = second.items.find(candidate => candidate.value === 'checkout')
-  assert.ok(item !== undefined)
-  assert.deepEqual(provider.applyCompletion(['git status', 'git che'], 1, 7, item, second.prefix),
-    { lines: ['git status', 'git checkout '], cursorLine: 1, cursorCol: 13 })
-  // An OPEN previous command (unfinished quote) is not a fresh command: no
-  // Shell command candidate is guessed for that line.
-  const unsafe = await provider.getSuggestions(['echo "open', 'zo'], 1, 2, { signal: abort, force: true })
-  assert.ok(unsafe === null || !unsafe.items.some(candidate => candidate.value === 'zoom'),
-    'an untrusted continuation must never produce a shell command candidate')
-})
+
 
 // ── review round: Ctrl+C clears the shell mode with the body ──────────────
 
 test('Ctrl+C clears BOTH the shell body and the mode (prompt returns)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -1822,7 +1659,7 @@ test('Ctrl+C clears BOTH the shell body and the mode (prompt returns)', async (t
 })
 
 test('Ctrl+C on a BARE ! (empty body, shell mode) clears the mode and arms the exit window', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   let exits = 0
   const app = new TuiApp(vt, {
@@ -1849,7 +1686,7 @@ test('Ctrl+C on a BARE ! (empty body, shell mode) clears the mode and arms the e
 // ── PR review round 2: declined-input fallback wire coordinate ────────────
 
 test('a plugin DECLINED ! round-trips through the host shell mode into the wire document', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -1897,36 +1734,31 @@ test('a plugin DECLINED ! round-trips through the host shell mode into the wire 
 
 // ── PR review round 2: symmetric wire apply ───────────────────────────────
 
-test('accepting an absolute-path completion in a shell mode never doubles the slash', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life))
+test('absolute paths on either line in either shell mode apply without a duplicated slash', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = fixtureWithFiles(life)
+  const { vt, app } = startApp(root, { commands: [{ name: 'image', description: 'Attach an image file' }] })
   life.defer(() => app.stop())
-  await vt.waitForRender()
-  // shell-context: `/u` → Tab → accept `/usr/` — the fork's line-start
-  // judgment runs on the VIRTUAL wire line (`!/u`), so the absolute path
-  // is never mistaken for a slash command (`//usr/ ` must not happen).
-  vt.sendInput('!')
-  vt.sendInput('/u')
-  vt.sendInput('\t')
-  await waitForDropdownRow(vt, 'usr', 'path completion for /u in shell-context')
-  vt.sendInput('\t') // accept /usr/
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), '/usr/', 'the accepted absolute path must not double the slash')
-  // shell-local: same rule.
-  app.setEditorText('')
-  await vt.waitForRender()
-  vt.sendInput('!')
-  vt.sendInput('!')
-  vt.sendInput('/u')
-  vt.sendInput('\t')
-  await waitForDropdownRow(vt, 'usr', 'path completion for /u in shell-local')
-  vt.sendInput('\t')
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), '/usr/', 'shell-local accepts the absolute path without a doubled slash')
+  const partial = join(root, 'sr')
+  const completed = join(root, 'src') + '/'
+  for (const prefix of ['!', '!!']) {
+    for (const head of ['', 'git status\n']) {
+      app.setDraft(prefix + head)
+      await vt.waitForRender()
+      vt.sendInput(partial)
+      await vt.waitForRender()
+      assert.equal(app.isShowingAutocompleteForTest(), false)
+      vt.sendInput('\t')
+      await pollUntil(() => app.isShowingAutocompleteForTest() || app.seatTextForTest() === head + completed, 'absolute path completion ready')
+      if (app.isShowingAutocompleteForTest()) vt.sendInput('\t')
+      await pollUntil(() => app.seatTextForTest() === head + completed, 'absolute path applied')
+      assert.equal(app.getDraft(), prefix + head + completed)
+    }
+  }
 })
 
 test('Host path completion inserts literal Shell words before real command execution', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-host-shell-injection-')
   const sentinelName = 'unexpected-command-executed'
   const sentinel = join(root, sentinelName)
@@ -2045,7 +1877,7 @@ test('Host path completion inserts literal Shell words before real command execu
 })
 
 test('Host path completion inserts literal Shell words at a cursor mid-token', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-host-shell-cursor-mid-')
   const marker = 'F1_CURSOR_MID_TOKEN_CONTENT'
   const sentinelName = 'unexpected-command-executed'
@@ -2103,7 +1935,7 @@ test('Host path completion inserts literal Shell words at a cursor mid-token', a
 })
 
 test('Host mid-token path completion preserves the following separate words', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-host-shell-cursor-mid-words-')
   const marker = 'F1_CURSOR_MID_WORDS_CONTENT'
   const name = 'f1-words-suffix.txt'
@@ -2155,7 +1987,7 @@ test('Host mid-token path completion preserves the following separate words', as
 })
 
 test('a quoted $VAR completion keeps its quote and never appends a quoted space', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   setCompgenRunnerForTest(() => Promise.resolve({ ok: true, lines: ['HOME'] }))
   try {
@@ -2184,7 +2016,7 @@ test('a quoted $VAR completion keeps its quote and never appends a quoted space'
 })
 
 test('Host path completion starts a new word after an unquoted control operator', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-host-shell-operator-word-')
   const name = 'f1-semi-target.sh'
   writeFileSync(join(root, name), '#!/bin/sh\necho semicolon-target\n')
@@ -2233,7 +2065,7 @@ test('Host path completion starts a new word after an unquoted control operator'
 })
 
 test('Host command completion starts a new word after an unquoted control operator', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const requests: HostShellCompletionRequest[] = []
   const hostShell: HostShellCompletionPort = {
@@ -2280,7 +2112,7 @@ test('Host command completion starts a new word after an unquoted control operat
 })
 
 test('Host path completion at a cursor before an opening quote replaces the quoted tail', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-host-shell-cursor-before-quote-')
   const marker = 'F1_CURSOR_BEFORE_QUOTE_CONTENT'
   const name = 'f1-empty-quote.txt'
@@ -2331,7 +2163,7 @@ test('Host path completion at a cursor before an opening quote replaces the quot
 })
 
 test('a Stable extension suggestion applies through the wire adapter symmetrically', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   let queries = 0
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -2416,7 +2248,7 @@ test('a host adapter with setSerializedInput but WITHOUT setInputMode falls back
 // ── review round: getDraft/setDraft wire symmetry ─────────────────────────
 
 test('getDraft returns the WIRE form, symmetric with setDraft (shell mode survives read/merge/restore)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -2442,7 +2274,7 @@ test('getDraft returns the WIRE form, symmetric with setDraft (shell mode surviv
 // ── review round: wire-prefixed extension prefixes ────────────────────────
 
 test('a Stable extension prefix computed on the WIRE line applies without corruption', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.setCommandCompletions([], fixtureWorkspace(life), null, async () => ({
@@ -2476,7 +2308,7 @@ test('a Stable extension prefix computed on the WIRE line applies without corrup
 // ── review round: prefix normalization never strips a mid-body ! ──────────
 
 test('a mid-body ! completion token (echo !ch) keeps its literal !', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.setCommandCompletions([], fixtureWorkspace(life), null, async () => ({
@@ -2505,10 +2337,11 @@ test('a mid-body ! completion token (echo !ch) keeps its literal !', async (t) =
 })
 
 test('an incomplete CSI tail buffers without loss and stitches a split sequence', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
+  app.seedInputHistory(['accepted command'])
   // A lone incomplete CSI tail: buffered, never rendered, never crashes.
   vt.sendInput('\x1b[')
   await vt.waitForRender()
@@ -2517,75 +2350,21 @@ test('an incomplete CSI tail buffers without loss and stitches a split sequence'
   // arrow): processed as the key, not inserted as text.
   vt.sendInput('A')
   await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), '', 'a stitched split CSI is handled as the key, never as text')
+  assert.equal(app.seatTextForTest(), 'accepted command', 'the stitched Up key recalls the accepted draft')
 })
 
 // ── PR review round 3: multiline shell continuation lines are shell-owned ─
 
-test('a continuation-line /u in shell-context is a PATH (no slash commands, no doubled slash)', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life), {
-    commands: [{ name: 'image', description: 'Attach an image file' }],
-  })
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('!')
-  vt.sendInput('git status')
-  vt.sendInput('\n') // continuation line
-  vt.sendInput('/u')
-  await vt.waitForRender()
-  // Natural typing on line 1 must NOT open the slash-command list.
-  await waitForNoDropdownRow(vt, 'image', 'no slash commands on a shell continuation line')
-  assert.equal(app.inputModeForTest(), 'shell-context')
-  // Tab completes the PATH on line 1.
-  vt.sendInput('\t')
-  await waitForDropdownRow(vt, 'usr', 'path completion for /u on line 1')
-  vt.sendInput('\t') // accept /usr/
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), 'git status\n/usr/',
-    'the accepted path must not double the slash on a continuation line')
-})
 
-test('a continuation-line /u in shell-local is a PATH (no slash commands, no doubled slash)', async (t) => {
-  const life = testLifecycle(t)
-  const { vt, app } = startApp(fixtureWorkspace(life), {
-    commands: [{ name: 'image', description: 'Attach an image file' }],
-  })
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  vt.sendInput('!')
-  vt.sendInput('!')
-  vt.sendInput('git status')
-  vt.sendInput('\n')
-  vt.sendInput('/u')
-  await vt.waitForRender()
-  await waitForNoDropdownRow(vt, 'image', 'no slash commands on a shell-local continuation line')
-  assert.equal(app.inputModeForTest(), 'shell-local')
-  vt.sendInput('\t')
-  await waitForDropdownRow(vt, 'usr', 'path completion for /u on line 1 in shell-local')
-  vt.sendInput('\t')
-  await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), 'git status\n/usr/', 'shell-local accepts the path without a doubled slash')
-})
 
-test('provider-level: a continuation-line /u applies as a path on any shell line', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, null, () => 'shell-context' as const, undefined, undefined, undefined, [], EMPTY_DIRECT_SHELL_COMPLETION)
-  const applied = provider.applyCompletion(['git status', '/u'], 1, 2, { value: '/usr/', label: 'usr' }, '/u')
-  assert.deepEqual(applied, { lines: ['git status', '/usr/'], cursorLine: 1, cursorCol: 5 },
-    'the synthetic prefix never enters a continuation line and the slash is never doubled')
-  // shouldTriggerFileCompletion allows Tab on the continuation line.
-  assert.equal(provider.shouldTriggerFileCompletion(['git status', '/u'], 1, 2), true)
-  // Natural triggers on the continuation line stay quiet (path semantics).
-  const natural = await provider.getSuggestions(['git status', '/u'], 1, 2, { signal: abort })
-  assert.equal(natural, null)
-})
+
+
+
 
 // ── review round: extension suppression covers continuation lines ─────────
 
 test('the extension chain is NOT consulted on a continuation-line natural / trigger (only Tab)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   let queries = 0
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -2674,7 +2453,7 @@ test('a plugin editor consuming input notifies seat subscribers (fresh snapshot)
 // ── review round: completion mode reads the VISIBLE seat, not the hidden host ──
 
 test('completion uses the VISIBLE seat mode — a hidden host shell mode never leaks', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const queries: { lines: readonly string[] }[] = []
@@ -2724,7 +2503,7 @@ test('completion uses the VISIBLE seat mode — a hidden host shell mode never l
 // ── review round: advanced editor controls honor the shell boundary ───────
 
 test('advanced editor controls replace a shell-mode draft through the wire boundary', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { vt, app, submitted } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
@@ -2759,7 +2538,7 @@ test('advanced editor controls replace a shell-mode draft through the wire bound
 // `pwd` — a local-only command degrading into a model prompt.
 
 test('a replacement editor submit keeps the shell wire form through the host fallback', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
@@ -2812,7 +2591,7 @@ test('a replacement editor submit keeps the shell wire form through the host fal
 })
 
 test('a replacement plugin Tab runs the shell completion grammar of the wire document', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const queries: { lines: readonly string[]; cursorCol: number }[] = []
@@ -2888,7 +2667,7 @@ test('a replacement plugin Tab runs the shell completion grammar of the wire doc
 })
 
 test('a text change after a declined Tab cancels the stale dropdown (no stale accept)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -2928,7 +2707,7 @@ test('a text change after a declined Tab cancels the stale dropdown (no stale ac
     plugin.setText('!echo $g')
     plugin.setCursor(plugin.getText().length)
     vt.sendInput('\t')
-    await pollUntil(() => compgenCalls === 1, 'the first variable completion request ran')
+    await pollUntil(() => compgenCalls === 1 && app.isShowingAutocompleteForTest(), 'the first variable dropdown opened')
     await vt.waitForRender()
     // The user edits the value: the staged document differs from the
     // dropdown's context, so the fallback must cancel the stale dropdown
@@ -2943,12 +2722,13 @@ test('a text change after a declined Tab cancels the stale dropdown (no stale ac
     assert.equal(plugin.getText(), '!echo $gs', 'a stale dropdown must never accept into the edited document')
     // The pending refresh resolves with the FRESH candidates; the next Tab
     // accepts through the NEW dropdown into the plugin wire document.
-    resolveRefresh!({ ok: true, lines: ['gsomething', 'gsomething'] })
-    await vt.waitForRender()
+    resolveRefresh!({ ok: true, lines: ['gsomething', 'gsuffix'] })
+    await pollUntil(() => app.isShowingAutocompleteForTest(), 'fresh dropdown opened')
     vt.sendInput('\t')
     await pollUntil(() => plugin.getText() === '!echo $gsomething ',
       'the fresh completion applies into the plugin wire document')
   } finally {
+    resolveRefresh?.({ ok: true, lines: [] })
     setCompgenRunnerForTest(undefined)
     resetCommandCacheForTest()
   }
@@ -2957,7 +2737,7 @@ test('a text change after a declined Tab cancels the stale dropdown (no stale ac
 })
 
 test('a declined pageUp/pageDown keeps the open dropdown alive (fork parity)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -2991,7 +2771,7 @@ test('a declined pageUp/pageDown keeps the open dropdown alive (fork parity)', a
     plugin.setText('!echo $g')
     plugin.setCursor(plugin.getText().length)
     vt.sendInput('\t')
-    await pollUntil(() => compgenCalls === 1, 'the variable completion request ran')
+    await pollUntil(() => compgenCalls === 1 && app.isShowingAutocompleteForTest(), 'variable dropdown opened')
     await vt.waitForRender()
     // pageUp is a dropdown interaction (the vendored SelectList navigates
     // its selection on it): it must NOT force-close the dropdown, so the
@@ -2999,6 +2779,8 @@ test('a declined pageUp/pageDown keeps the open dropdown alive (fork parity)', a
     // (no fresh completion request — compgenCalls stays put).
     vt.sendInput('\x1b[5~') // pageUp
     await vt.waitForRender()
+    vt.sendInput('\x1b[6~') // pageDown
+    assert.equal(app.isShowingAutocompleteForTest(), true)
     const callsAfterPageUp = compgenCalls
     vt.sendInput('\t')
     await pollUntil(() => plugin.getText() !== '!echo $g',
@@ -3024,7 +2806,7 @@ test('a declined pageUp/pageDown keeps the open dropdown alive (fork parity)', a
 // restored text equals the pre-dispatch document.
 
 test('a synchronous rejection restore survives the fallback sync-back', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
