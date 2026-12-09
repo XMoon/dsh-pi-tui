@@ -152,7 +152,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['domain/rendering.test.ts', 15.3],
   ['client/image-collapse.test.ts', 14.6],
   ['integration/kitty-tmux-screen.test.ts', 14.0],
-  ['tui/tern-tsp-editor-input.test.ts', 13.5],
   ['client/herdr-reporter.test.ts', 12.7],
   ['domain/footer-command-runner.test.ts', 12.5],
   ['app/focus-ui.test.ts', 12.4],

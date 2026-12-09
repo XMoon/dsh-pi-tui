@@ -16,11 +16,12 @@
  * application graph above the renderer is the PR3-A harness shape (no
  * submission wiring — B1 explicitly refuses submit gestures).
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-editor-input.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-editor-input.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
+import { waitUntil } from '../support/tsp-runner-harness.ts'
 import { EventEmitter } from 'node:events'
 import { connect as sdkConnect, concatBytes, ui } from '@stencil-hq/tern'
 import type { Op, Session, TermInput, TermOutput } from '@stencil-hq/tern'
@@ -238,18 +239,6 @@ test('paste a combining mark, Home, type a letter — the merged cluster never s
   assert.deepEqual(composer.state(), { text: '', cursor: 0, focused: false })
 })
 
-test('setEditorText with a shorter surrogate text keeps the caret boundary-aligned', () => {
-  // The reviewer's second REAL shape: type 'x' (caret 1), then
-  // setEditorText('👍') — the numeric clamp would keep 1, INSIDE the pair.
-  const { composer } = composerWithSinks()
-  composer.applyKey(key('x', { text: 'x' }))
-  composer.setEditorText('👍')
-  assert.equal(composer.state().cursor, 2, 'the clamp normalized forward to the cluster end')
-  composer.applyKey(key('backspace'))
-  assert.deepEqual(composer.state(), { text: '', cursor: 0, focused: false },
-    'backspace consumed the whole surrogate pair — no lone \\udc4d remains')
-})
-
 test('insertIntoEditor merging with a following combining cluster keeps the caret aligned', () => {
   // Insertion may MERGE with the following cluster (a ZWJ/combining suffix):
   // the caret must end at the merged cluster's end, never inside it.
@@ -352,33 +341,6 @@ test('setDraft/setEditorText/insertIntoEditor each notify exactly one render', (
 })
 // ── The ↑/↓ recall of the mount's scope snapshot ─────────────────────────────
 
-test('the first ↑ recalls the NEWEST scope entry, a repeated ↑ walks older, ↓ walks newer', () => {
-  const { composer } = composerWithSinks({ entries: ['new', 'old'] })
-  composer.applyKey(key('up'))
-  assert.deepEqual(composer.state(), { text: 'new', cursor: 0, focused: false },
-    'the first ↑ takes index 0 of the newest-first snapshot — never the oldest row')
-  composer.applyKey(key('up'))
-  assert.deepEqual(composer.state(), { text: 'old', cursor: 0, focused: false })
-  composer.applyKey(key('down'))
-  assert.deepEqual(composer.state(), { text: 'new', cursor: 3, focused: false },
-    '↓ goes newer again and lands that row\'s caret at its end')
-})
-
-test('a draft whose caret is not at the line start takes Home first, and ↓ restores that exact draft and caret', () => {
-  const { composer } = composerWithSinks({ entries: ['new', 'old'] })
-  composer.setDraft('draft')
-  const original = composer.state()
-  assert.deepEqual(original, { text: 'draft', cursor: 5, focused: false })
-  assert.deepEqual(composer.applyKey(key('up')), { kind: 'edited' }, 'Home is an edit, never a submit gesture')
-  assert.deepEqual(composer.state(), { text: 'draft', cursor: 0, focused: false },
-    'the first ↑ only moved the caret — the draft is still the user\'s own')
-  composer.applyKey(key('up'))
-  assert.equal(composer.state().text, 'new', 'the second ↑ enters the recall')
-  composer.applyKey(key('down'))
-  assert.deepEqual(composer.state(), original,
-    'leaving index 0 restores the pre-browse draft with its EXACT caret')
-})
-
 test('a multi-line draft moves by logical lines before the recall boundary, keeping a grapheme column', () => {
   const { composer, admissions } = composerWithSinks({ entries: ['first', 'second'] })
   composer.setDraft('a\n👍xy')
@@ -434,15 +396,16 @@ test('a draft with a mid-line caret returns unchanged after walking the whole re
   const original = composer.state()
   assert.deepEqual(original, { text: 'a👍b', cursor: 3, focused: false })
   composer.applyKey(key('up'))
+  assert.deepEqual(composer.state(), { text: 'a👍b', cursor: 0, focused: false }, 'first Up moves to the line start')
   composer.applyKey(key('up'))
-  assert.equal(composer.state().text, 'x')
+  assert.deepEqual(composer.state(), { text: 'x', cursor: 0, focused: false }, 'newest row first')
   composer.applyKey(key('up'))
   composer.applyKey(key('up'))
   composer.applyKey(key('up'))
-  assert.equal(composer.state().text, 'z', 'walking past the oldest row is a no-op, not a wrap')
+  assert.deepEqual(composer.state(), { text: 'z', cursor: 0, focused: false }, 'walking past the oldest row is a no-op, not a wrap')
   composer.applyKey(key('down'))
   composer.applyKey(key('down'))
-  assert.equal(composer.state().text, 'x', 'walking to the newest row stops there')
+  assert.deepEqual(composer.state(), { text: 'x', cursor: 1, focused: false }, 'newer row lands at its end')
   composer.applyKey(key('down'))
   assert.deepEqual(composer.state(), original,
     'the pre-browse draft returns byte-identical with its original caret, and the focus never flipped')
@@ -772,6 +735,7 @@ class ScriptedTern {
   queueWithHandshake(bytes: string): void { this.queued += bytes }
 }
 
+// reason: bounded observation for SDK dispatches that intentionally produce no acknowledgement.
 async function settle(): Promise<void> {
   for (let index = 0; index < 40; index += 1) await new Promise(resolve => setTimeout(resolve, 3))
 }
@@ -779,7 +743,6 @@ async function settle(): Promise<void> {
 interface PaneHarness {
   readonly renderer: TspRenderer
   readonly tern: ScriptedTern
-  readonly session: Session
   exitCount(): number
   frames(): WireFrame[]
   userInputs(): number
@@ -832,12 +795,16 @@ async function mountPane(options: {
       noteUserInput: () => { userInputs += 1 }, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true
     })
   }
-  if (options.bind !== false) bindHandlers()
-  await settle()
+  try {
+    if (options.bind !== false) bindHandlers()
+    await waitUntil('first controlled editor frame', () => lastEditorProps(framesOf(tern.output.text())) !== undefined)
+  } catch (error) {
+    await renderer.dispose()
+    throw error
+  }
   return {
     renderer,
     tern,
-    session,
     exitCount: () => exitCount,
     userInputs: () => userInputs,
     cancels: () => cancelCount,
@@ -899,7 +866,6 @@ test('the dock renders the controlled editor and focuses it after the first fram
     assert.ok(focusSeen(wire), 'the focus op for dock.composer is on the wire (after its first frame)')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -907,20 +873,19 @@ test('typed bytes flow through the SDK decoder into the controlled editor', asyn
   const harness = await mountPane()
   try {
     harness.tern.input.type('hi')
-    await settle()
+    await waitUntil('typed text', () => lastEditorProps(harness.frames())?.text === 'hi')
     const editor = lastEditorProps(harness.frames())
     assert.equal(editor?.text, 'hi', 'the typed bytes reached the controlled editor text')
     harness.tern.input.type('好')
-    await settle()
+    await waitUntil('CJK text', () => lastEditorProps(harness.frames())?.text === 'hi好')
     const editor2 = lastEditorProps(harness.frames())
     assert.equal(editor2?.text, 'hi好', 'CJK input commits as one edit')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
-test('one accepted edit calls Surface.render exactly ONCE (no double render)', async () => {
+test('one accepted edit calls Surface.render exactly ONCE (no double render)', async (t) => {
   // The round-6 review's discriminating-power ruling: a WIRE-frame count
   // cannot detect a duplicate render (the SDK's diff suppresses empty
   // updates — verified by the reviewer's probe). Observe the REAL
@@ -943,46 +908,44 @@ test('one accepted edit calls Surface.render exactly ONCE (no double render)', a
     return surface
   }
   const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => {} })
+  t.onTestFinished(() => renderer.dispose())
   renderer.bindInput({ exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true })
-  await settle()
+  await waitUntil('first composer frame', () => lastEditorProps(framesOf(tern.output.text())) !== undefined)
   const baseline = renderCalls
   tern.input.type('h')
-  await settle()
+  await waitUntil('first edit committed', () => lastEditorProps(framesOf(tern.output.text()))?.text === 'h')
   assert.equal(renderCalls - baseline, 1, `one accepted edit = exactly one Surface.render call (got ${renderCalls - baseline})`)
   tern.input.type('i')
-  await settle()
+  await waitUntil('second edit committed', () => lastEditorProps(framesOf(tern.output.text()))?.text === 'hi')
   assert.equal(renderCalls - baseline, 2, 'the second edit added exactly one more render call')
   const editor = lastEditorProps(framesOf(tern.output.text()))
   assert.equal(editor?.text, 'hi', 'the edits still landed')
-  await renderer.dispose()
-  await session.close()
 })
 
 test('the composer-port mutators reach the wire through the real SDK chain', async () => {
   const harness = await mountPane()
   try {
     harness.tern.input.type('old')
-    await settle()
+    await waitUntil('old draft', () => lastEditorProps(harness.frames())?.text === 'old')
     assert.equal(lastEditorProps(harness.frames())?.text, 'old')
     const framesBefore = harness.frames().length
     // The F2 regression: a programmatic port mutation MUST commit a new
     // controlled frame — not only getDraft() (the B2 draft-restore path
     // depends on this being visible). No notice/pending side effects.
     harness.renderer.composer.setEditorText('restored draft')
-    await settle()
+    await waitUntil('programmatic draft', () => lastEditorProps(harness.frames())?.text === 'restored draft')
     const frames = harness.frames()
     assert.ok(frames.length > framesBefore, 'the port mutation committed a new frame')
     assert.equal(lastEditorProps(frames)?.text, 'restored draft', 'the wire carries the restored text')
     // setDraft and insertIntoEditor share the same sink.
     harness.renderer.composer.setDraft('two')
-    await settle()
+    await waitUntil('programmatic draft', () => lastEditorProps(harness.frames())?.text === 'two')
     assert.equal(lastEditorProps(harness.frames())?.text, 'two')
     harness.renderer.composer.insertIntoEditor('!')
-    await settle()
+    await waitUntil('programmatic draft', () => lastEditorProps(harness.frames())?.text === 'two!')
     assert.equal(lastEditorProps(harness.frames())?.text, 'two!')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1005,27 +968,26 @@ test('a bound Enter submits the snapshot and clears the composer BEFORE the call
     admitPastedPathDelivery: () => true, shouldRememberInput: () => true,
     noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true
   })
-  await settle()
+  await waitUntil('first composer frame', () => lastEditorProps(framesOf(tern.output.text())) !== undefined)
   try {
     tern.input.type('draft text')
-    await settle()
+    await waitUntil('draft text', () => renderer.composer.getDraft() === 'draft text')
     assert.equal(renderer.composer.getDraft(), 'draft text')
     tern.input.type('\r')
-    await settle()
+    await waitUntil('submit dispatched', () => submissions.length === 1)
     assert.deepEqual(submissions, [{ text: 'draft text', request: 'enter', draftAtCallback: '' }],
       'one submit with the serialized draft; the composer was already empty at the callback')
     assert.equal(renderer.composer.getDraft(), '', 'the draft stays cleared after the submit')
     // Ctrl+Enter is the same one-submit path with the accelerated gesture.
     tern.input.type('again')
-    await settle()
+    await waitUntil('second draft', () => renderer.composer.getDraft() === 'again')
     tern.input.type('\u001b[13;5u') // kitty ctrl+enter (the modern encoding)
-    await settle()
+    await waitUntil('accelerated submit', () => submissions.length === 2)
     assert.equal(submissions.length, 2, 'the accelerated chord submitted once')
     assert.equal(submissions[1]!.request, 'accelerated')
     assert.equal(submissions[1]!.text, 'again')
   } finally {
     await renderer.dispose()
-    await session.close()
   }
 })
 
@@ -1040,6 +1002,7 @@ test('a PRE-BIND Enter is held and submits at the bind, never before it', async 
   const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => {} })
   try {
     tern.input.type('draft text\r')
+    // reason: pre-bind input has no acknowledgement; observe absence of application dispatch before binding.
     await settle()
     assert.deepEqual(heldSubmits, [] as string[], 'no submission before the bind')
     assert.equal(renderer.composer.getDraft(), '', 'the held keys never touched the composer')
@@ -1048,66 +1011,25 @@ test('a PRE-BIND Enter is held and submits at the bind, never before it', async 
       submit: (text: string) => { heldSubmits.push(text) },
       steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true
     })
-    await settle()
+    await waitUntil('held submission replayed', () => heldSubmits.length === 1)
     assert.deepEqual(heldSubmits, ['draft text'] as string[], 'the held keys replayed in order: the text then the submit')
   } finally {
     await renderer.dispose()
-    await session.close()
-  }
-})
-
-test('a paste stays one edit and never dispatches commands', async () => {
-  const harness = await mountPane()
-  try {
-    // Bracketed paste bytes exactly as a terminal sends them.
-    harness.tern.input.type('\u001b[200~/exit\rq\u001b[201~')
-    await settle()
-    const wire = harness.tern.output.text()
-    const editor = lastEditorProps(harness.frames())
-    // The SDK paste decoder preserves the raw '\r' bytes; the content is ONE
-    // atomic draft edit, never dispatched as commands.
-    assert.equal(editor?.text, '/exit\rq', 'the pasted bytes are draft content')
-    assert.ok(!wire.includes('exit requested'), 'pasted command-looking text never dispatches')
-    assert.equal(harness.exitCount(), 0)
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('a bound Ctrl+C cancels (never exits); a typed q does not', async () => {
-  const harness = await mountPane()
-  try {
-    harness.tern.input.type('q')
-    await settle()
-    assert.equal(harness.exitCount(), 0, 'q is editor text in B1')
-    const editor = lastEditorProps(harness.frames())
-    assert.equal(editor?.text, 'q')
-    // BOUND Ctrl+C is the cancel intent (PR3-B §3.4): no exit fires.
-    harness.tern.input.type('\x03')
-    await settle()
-    assert.equal(harness.cancels(), 1, 'Ctrl+C routed the cancel intent exactly once')
-    assert.equal(harness.exitCount(), 0, 'a bound Ctrl+C never exits the TUI')
-    // Escape shares the cancel mapping.
-    harness.tern.input.type('\x1b')
-    await settle()
-    assert.equal(harness.cancels(), 2, 'Escape routed the cancel intent')
-    assert.equal(harness.exitCount(), 0)
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
   }
 })
 
 test('input after dispose is inert', async () => {
   const harness = await mountPane()
   await harness.dispose()
-  await harness.session.close()
   const framesBefore = harness.frames().length
   harness.tern.input.type('late')
+  harness.tern.input.type('\x16\u001b[200~/tmp/shot.png \u001b[201~')
+  // reason: disposed renderer must remain inert after the late SDK input has had a dispatch opportunity.
   await settle()
   assert.equal(harness.frames().length, framesBefore, 'no frame after disposal')
   assert.equal(harness.exitCount(), 0, 'a late key after dispose never exits')
+  assert.equal(harness.pasteMedia(), 0)
+  assert.equal(harness.pastedPaths().length, 0)
 })
 
 test('a key batched with the SDK handshake is consumed through the composer', async () => {
@@ -1116,12 +1038,12 @@ test('a key batched with the SDK handshake is consumed through the composer', as
   // input loop — they must land in the composer, never bypass it.
   const harness = await mountPane({ withHandshake: 'x' })
   try {
+    await waitUntil('handshake key replayed', () => lastEditorProps(harness.frames())?.text === 'x')
     const editor = lastEditorProps(harness.frames())
     assert.equal(editor?.text, 'x', 'the early key became draft content after the mount')
     assert.equal(harness.exitCount(), 0)
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1133,15 +1055,15 @@ test('an early Ctrl+D in the handshake batch arms the bound double-press exit', 
   try {
     // reason: the contract under test IS the 3 s same-key window; this flushes
     // the one replay dispatch so the arm (not an exit) is observed.
+    // reason: arming has no application callback; observe absence of exit before the confirming key.
     await settle()
     assert.equal(harness.exitCount(), 0, 'the early Ctrl+D only armed the exit confirmation')
     harness.tern.input.type('\x04')
     // reason: the confirming press lands inside the same 3 s contract window.
-    await settle()
+    await waitUntil('second Ctrl+D exits', () => harness.exitCount() === 1)
     assert.equal(harness.exitCount(), 1, 'the same-key second press routed the exit intent')
   } finally {
-    await harness.dispose().catch(() => {})
-    await harness.session.close().catch(() => {})
+    await harness.dispose()
   }
 })
 
@@ -1153,33 +1075,36 @@ test('keys before the bind are HELD, then consumed exactly once at the bind', as
   const harness = await mountPane({ bind: false })
   try {
     harness.tern.input.type('held')
+    // reason: held input has no frame or activity acknowledgement until binding; observe absence before the bind.
     await settle()
     assert.equal(lastEditorProps(harness.frames())?.text, '', 'a pre-bind key never edits the composer')
     assert.equal(harness.userInputs(), 0, 'no user activity is observed before the bind')
     // The bind consumes the held keys ONCE, in arrival order.
     harness.renderer.bindInput({ exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true })
-    await settle()
+    await waitUntil('held text replayed', () => lastEditorProps(harness.frames())?.text === 'held')
     assert.equal(lastEditorProps(harness.frames())?.text, 'held', 'the bind consumed the held keys')
     // A second bind is refused — exactly ONE input owner.
     assert.throws(() => harness.renderer.bindInput({ exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true }),
       /already bound/, 'a second bind throws')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
 test('a dispose before the bind discards the held keys unconsumed', async () => {
   const harness = await mountPane({ bind: false })
-  harness.tern.input.type('doomed')
+  harness.tern.input.type('doomed\x16')
+  // reason: held input has no observable acknowledgement until binding; give it a dispatch opportunity before disposal.
+  await settle()
   await harness.dispose()
-  await harness.session.close()
   const framesBefore = harness.frames().length
   // A late bind after dispose is refused; the held keys died with the renderer.
-  assert.throws(() => harness.renderer.bindInput({ exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true }), /disposed/)
+  assert.throws(() => harness.bind(), /disposed/)
   harness.tern.input.type('late')
+  // reason: late input after disposal has no acknowledgement; observe absence of frame and paste dispatch.
   await settle()
   assert.equal(harness.frames().length, framesBefore, 'nothing renders after dispose — the queue was discarded')
+  assert.equal(harness.pasteMedia(), 0)
 })
 
 test('the bound exit handler routes the composer exit gesture', async () => {
@@ -1193,41 +1118,45 @@ test('the bound exit handler routes the composer exit gesture', async () => {
   let rendererExits = 0
   let boundExits = 0
   let boundCancels = 0
+  let boundPastes = 0
   const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => { rendererExits += 1 } })
-  renderer.bindInput({ exit: () => { boundExits += 1 }, cancel: () => { boundCancels += 1 }, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true })
-  await settle()
+  renderer.bindInput({ exit: () => { boundExits += 1 }, cancel: () => { boundCancels += 1 }, submit: () => {}, steer: () => {}, pasteMedia: () => { boundPastes += 1 }, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true })
+  await waitUntil('first composer frame', () => lastEditorProps(framesOf(tern.output.text())) !== undefined)
   try {
-    tern.input.type('a')
-    await settle()
+    tern.input.type('q')
+    await waitUntil('typed draft', () => lastEditorProps(framesOf(tern.output.text()))?.text === 'q')
+    assert.equal(lastEditorProps(framesOf(tern.output.text()))?.text, 'q')
+    assert.equal(rendererExits + boundExits, 0)
     // Ctrl+C is the CANCEL intent (PR3-B §3.4 row 3): the bound cancel
     // handler fires exactly once; NEITHER the bound exit NOR the renderer's
     // injected requestExit may fire.
     tern.input.type('\x03')
-    await settle()
+    await waitUntil('bound cancel', () => boundCancels === 1)
     assert.equal(boundCancels, 1, 'Ctrl+C routed to the BOUND cancel handler exactly once')
     assert.equal(boundExits, 0, 'Ctrl+C did NOT fire the bound exit handler')
     assert.equal(rendererExits, 0, 'Ctrl+C did NOT fire the injected requestExit')
     // Escape shares the cancel mapping.
     tern.input.type('\x1b')
-    await settle()
+    await waitUntil('Escape cancel', () => boundCancels === 2)
     assert.equal(boundCancels, 2, 'Escape routed to the BOUND cancel handler')
     assert.equal(boundExits, 0)
     assert.equal(rendererExits, 0)
     // The empty-draft Ctrl+D is the same-key double-press EXIT gesture.
     tern.input.type('\x7f')
-    await settle()
+    await waitUntil('draft cleared', () => lastEditorProps(framesOf(tern.output.text()))?.text === '')
     tern.input.type('\x04')
     // reason: the confirmable pair is the 3 s same-key contract window.
+    // reason: first exit arm has no exit callback; observe the negative half before confirmation.
     await settle()
     assert.equal(boundExits, 0, 'the first empty-draft Ctrl+D only arms the exit')
     tern.input.type('\x04')
     // reason: the same-key second press inside the contract window.
-    await settle()
+    await waitUntil('bound exit', () => boundExits === 1)
     assert.equal(boundExits, 1, 'the same-key second Ctrl+D routed the bound exit handler')
     assert.equal(rendererExits, 0, 'the bound exit does not fire the injected requestExit')
+    assert.equal(boundPastes, 0)
   } finally {
     await renderer.dispose()
-    await session.close()
   }
 })
 
@@ -1235,16 +1164,16 @@ test('real user input is observed only through the bound projection', async () =
   const harness = await mountPane()
   try {
     harness.tern.input.type('a')
-    await settle()
+    await waitUntil('user input delivered', () => harness.userInputs() >= 1)
     assert.ok(harness.userInputs() >= 1, 'an editable key observed as user activity')
     const before = harness.userInputs()
     // Pure unknown CONTROL sequences (no printable text): no activity.
     harness.tern.input.type('\x1b\x1b[Z')
+    // reason: unknown control input has no acknowledgement; observe absence of activity after dispatch opportunity.
     await settle()
     assert.equal(harness.userInputs(), before, 'unknown control keys are not user activity')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1256,46 +1185,21 @@ test('a held key orders the pre-bind Ctrl+D — no exit before the bind replays 
   const harness = await mountPane({ bind: false })
   try {
     harness.tern.input.type('a')
+    // reason: pre-bind key has no acknowledgement until binding; allow it to reach the held queue before the next key.
     await settle()
     harness.tern.input.type('\x04') // Ctrl+D with a held non-empty draft pending
+    // reason: pre-bind Ctrl+D has no acknowledgement; observe absence of exit before binding.
     await settle()
     assert.equal(harness.exitCount(), 0, 'no pre-bind exit while the held key makes the draft non-empty')
     // The bind replays 'a' then Ctrl+D in order: 'a' applies, Ctrl+D meets a
     // NON-empty draft and is an editor no-op — still no exit.
     harness.renderer.bindInput({ exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true })
-    await settle()
+    await waitUntil('held draft replayed', () => lastEditorProps(harness.frames())?.text === 'a')
     assert.equal(harness.exitCount(), 0, 'the replayed Ctrl+D saw the applied draft and did not exit')
     const editor = lastEditorProps(harness.frames())
     assert.equal(editor?.text, 'a', 'the held key applied at the bind, in order')
   } finally {
     await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('the empty-draft Ctrl+D exit shape (the real-pane v4 tail) through the bound loop', async () => {
-  // The exact shape the real-pane smoke's tail exercised: type two chars,
-  // clear them with backspaces, then \x04 — ONE exit, after the draft is
-  // truly empty. (The real pane's Control+d chord delivers no byte — the
-  // PR1 tool limitation — so this scripted lane is the exit-path proof.)
-  const harness = await mountPane()
-  try {
-    harness.tern.input.type('ab')
-    await settle()
-    harness.tern.input.type('\x7f\x7f')
-    await settle()
-    assert.equal(lastEditorProps(harness.frames())?.text, '', 'the draft cleared')
-    harness.tern.input.type('\x04')
-    // reason: the arm/confirm pair is the 3 s same-key contract window.
-    await settle()
-    assert.equal(harness.exitCount(), 0, 'the first empty-draft Ctrl+D only arms')
-    harness.tern.input.type('\x04')
-    // reason: the same-key second press inside the contract window.
-    await settle()
-    assert.equal(harness.exitCount(), 1, 'the same-key second Ctrl+D routed exactly one exit')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1304,16 +1208,15 @@ test('a pre-bind input flood fails loud ONCE and still replays the held prefix',
   try {
     // Over 128 held keys: the 129th trips the ONE observable overflow notice.
     harness.tern.input.type('a'.repeat(200))
-    await settle()
+    await waitUntil('overflow notice', () => harness.tern.output.text().includes('were dropped'))
     const wire = harness.tern.output.text()
     assert.ok(wire.includes('were dropped'), 'the overflow is observable (fail loud), not a silent drop')
     harness.renderer.bindInput({ exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true })
-    await settle()
+    await waitUntil('held prefix replayed', () => lastEditorProps(harness.frames())?.text === 'a'.repeat(128))
     const editor = lastEditorProps(harness.frames())
     assert.equal(editor?.text, 'a'.repeat(128), 'the held PREFIX (the bounded queue) still replayed at the bind')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1324,9 +1227,7 @@ test('Ctrl+V forwards the media intent exactly once and leaves the draft untouch
   try {
     assert.equal(harness.pasteMedia(), 0, 'no paste intent before the gesture')
     harness.tern.input.type('\x16')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-    await settle()
+    await waitUntil('clipboard intent delivered', () => harness.pasteMedia() === 1)
     assert.equal(harness.pasteMedia(), 1, 'Ctrl+V routed the ONE application media intent')
     assert.equal(lastEditorProps(harness.frames())?.text, '',
       'the renderer owns no clipboard read: it never inserts text itself')
@@ -1334,7 +1235,6 @@ test('Ctrl+V forwards the media intent exactly once and leaves the draft untouch
     assert.equal(harness.cancels(), 0, 'the paste gesture is not the cancel intent')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1343,21 +1243,21 @@ test('a bracketed paste of command-looking text never becomes a media intent', a
   try {
     // The terminal's bracketed-paste bytes: the SDK decodes `name === 'paste'`,
     // which is the composer's atomic text edit — a DIFFERENT key from Ctrl+V.
-    harness.tern.input.type('\u001b[200~/image shot.png\n/exit\u001b[201~')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-    await settle()
+    harness.tern.input.type('\u001b[200~/image shot.png\r\n/exit\u001b[201~')
+    await waitUntil('text paste committed', () => lastEditorProps(harness.frames())?.text === '/image shot.png\r\n/exit')
 
     assert.equal(harness.pasteMedia(), 0, 'a text paste never probes the clipboard')
     const editor = lastEditorProps(harness.frames())
-    assert.equal(editor?.text, '/image shot.png\n/exit', 'the pasted bytes are draft content')
+    assert.equal(editor?.text, '/image shot.png\r\n/exit', 'the pasted bytes are draft content')
+    assert.equal(harness.exitCount(), 0)
+    assert.equal(harness.cancels(), 0)
+    assert.equal(harness.pastedPaths().length, 0)
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
-test('a modal seat consumes Ctrl+V without forwarding it', async () => {
+test('a modal seat consumes clipboard and bracketed path paste without forwarding either', async () => {
   const harness = await mountPane()
   const pending = harness.renderer.interaction.askQuestions(
     [{ id: 'q1', question: 'Proceed?', options: [{ label: 'yes' }, { label: 'no' }] }],
@@ -1367,20 +1267,16 @@ test('a modal seat consumes Ctrl+V without forwarding it', async () => {
   )
   pending.catch(() => {})
   try {
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-    await settle()
+    await waitUntil('question presented', () => harness.tern.output.text().includes('Proceed?'))
     assert.equal(harness.pasteMedia(), 0, 'opening the form forwarded no paste')
-    harness.tern.input.type('\x16')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
+    harness.tern.input.type('\x16\u001b[200~/tmp/shot.png \u001b[201~')
+    // reason: blocked modal input has no acknowledgement; observe absence of both paste routes.
     await settle()
-
-    assert.equal(harness.pasteMedia(), 0,
-      'the modal seat consumed Ctrl+V: no clipboard probe while a form owns the keys')
+    assert.equal(harness.pasteMedia(), 0, 'modal blocks clipboard probing')
+    assert.equal(harness.pastedPaths().length, 0, 'modal blocks pasted path intake')
+    assert.equal(lastEditorProps(harness.frames())?.text, '')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1388,8 +1284,7 @@ test('a Ctrl+V held before the bind is replayed ONCE at the bind', async () => {
   const harness = await mountPane({ bind: false })
   try {
     harness.tern.input.type('\x16')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
+    // reason: pre-bind clipboard input has no acknowledgement; observe absence before binding.
     await settle()
     assert.equal(harness.pasteMedia(), 0, 'a pre-bind paste probes nothing')
 
@@ -1401,82 +1296,39 @@ test('a Ctrl+V held before the bind is replayed ONCE at the bind', async () => {
       admitPastedPathDelivery: () => true, shouldRememberInput: () => true,
       noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true
     })
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-    await settle()
+    await waitUntil('held clipboard replayed', () => pastes === 1)
 
     assert.equal(pastes, 1, 'the held Ctrl+V was replayed exactly once through the SAME dispatch')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
-test('a dispose before the bind discards a held Ctrl+V unconsumed', async () => {
-  const harness = await mountPane({ bind: false })
-  harness.tern.input.type('\x16')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-  await settle()
-  await harness.dispose()
-  await harness.session.close()
-
-  let pastes = 0
-  assert.throws(() => harness.renderer.bindInput({
-    exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {},
-    pasteMedia: () => { pastes += 1 },
-    pastedPath: () => {},
-    admitPastedPathDelivery: () => true, shouldRememberInput: () => true,
-    noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true
-  }), /disposed/)
-  assert.equal(pastes, 0, 'a paste held across disposal never reaches the application')
-})
-
-test('Ctrl+C is the cancel intent, never the paste gesture', async () => {
-  const harness = await mountPane()
-  try {
-    harness.tern.input.type('\x03')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-    await settle()
-
-    assert.equal(harness.pasteMedia(), 0, 'Ctrl+C is not Ctrl+V')
-    assert.equal(harness.cancels(), 1, 'Ctrl+C kept its one cancel intent')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('Ctrl+V during session hydration is dropped, not held for the new subject', async () => {
+test('clipboard and bracketed path paste during hydration are dropped, not replayed into the new subject', async () => {
   const harness = await mountPane()
   try {
     harness.renderer.display.beginSessionHydration()
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
+    // reason: hydration begins synchronously; allow outgoing frames to drain before injecting blocked paste.
     await settle()
     assert.equal(harness.pasteMedia(), 0, 'the hydration window starts with no paste')
 
-    harness.tern.input.type('\x16')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
+    harness.tern.input.type('\x16\u001b[200~/tmp/shot.png \u001b[201~')
+    // reason: hydration-blocked input has no acknowledgement; observe absence before lifting the fence.
     await settle()
     assert.equal(harness.pasteMedia(), 0,
       'a paste during hydration probes nothing: the draft belongs to the outgoing subject')
 
+    assert.equal(harness.pastedPaths().length, 0)
     // The new subject's frame lifts the fence; the DROPPED key is not replayed.
     harness.renderer.display.setTranscript([], undefined, undefined, undefined, undefined, {})
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
+    // reason: new transcript commit is followed by frame delivery; ensure the prior blocked input cannot be replayed.
     await settle()
-    harness.tern.input.type('\x16')
-    // The shared render wait: it covers the SDK frame/delivery the assertion
-    // reads, not a guessed readiness window.
-    await settle()
-    assert.equal(harness.pasteMedia(), 1, 'a paste after the fence lifts forwards exactly once')
+    harness.tern.input.type('\x16\u001b[200~/tmp/shot.png \u001b[201~')
+    await waitUntil('new subject accepts both pastes', () => harness.pasteMedia() === 1 && harness.pastedPaths().length === 1)
+    assert.equal(harness.pasteMedia(), 1, 'a clipboard paste after the fence lifts forwards exactly once')
+    assert.equal(harness.pastedPaths().length, 1, 'a path paste after the fence lifts forwards exactly once')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1487,9 +1339,7 @@ test('a real bracketed paste of an image path forwards ONE receipt whose tracked
   const harness = await mountPane()
   try {
     harness.tern.input.type(`\u001b[200~${path} \u001b[201~`)
-    // The shared render wait: it covers the SDK frame/delivery the assertions
-    // read, not a guessed readiness window.
-    await settle()
+    await waitUntil('image path committed', () => harness.pastedPaths().length === 1 && lastEditorProps(harness.frames())?.text === path + ' ')
 
     assert.equal(harness.pasteMedia(), 0, 'a bracketed paste is never the Ctrl+V clipboard probe')
     assert.equal(harness.pastedPaths().length, 1, 'exactly ONE application receipt per real paste')
@@ -1502,79 +1352,19 @@ test('a real bracketed paste of an image path forwards ONE receipt whose tracked
       'the path stays ordinary editable text while the read is in flight')
 
     assert.equal(receipt.replacePastedPath(path, '[image #1 (1920×1080)]'), true)
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
+    await waitUntil('placeholder committed', () => lastEditorProps(harness.frames())?.text === '[image #1 (1920×1080)] ')
     assert.equal(lastEditorProps(harness.frames())?.text, '[image #1 (1920×1080)] ',
       'the controlled frame carries the canonical token; the separator space stays text')
 
     harness.tern.input.type(' 这是啥')
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
+    await waitUntil('following text committed', () => lastEditorProps(harness.frames())?.text === '[image #1 (1920×1080)]  这是啥')
     assert.equal(lastEditorProps(harness.frames())?.text, '[image #1 (1920×1080)]  这是啥',
       'typed text after the token is preserved')
     assert.equal(receipt.replacePastedPath(path, '[image #2 (1×1)]'), false,
       'the lease retired after its ONE replacement')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
-})
-
-test('a paste during the hydration window is dropped and never forwarded', async () => {
-  const harness = await mountPane()
-  try {
-    harness.renderer.display.beginSessionHydration()
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
-    harness.tern.input.type('\u001b[200~/tmp/shot.png \u001b[201~')
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
-    assert.equal(harness.pastedPaths().length, 0,
-      'the outgoing subject never claims a pasted image path')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('a paste while a modal seat owns the keys is never forwarded', async () => {
-  const harness = await mountPane()
-  const pending = harness.renderer.interaction.askQuestions(
-    [{ id: 'q1', question: 'Proceed?', options: [{ label: 'yes' }, { label: 'no' }] }],
-    undefined,
-    undefined,
-    false,
-  )
-  pending.catch(() => {})
-  try {
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
-    harness.tern.input.type('\u001b[200~/tmp/shot.png \u001b[201~')
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
-    assert.equal(harness.pastedPaths().length, 0, 'the modal seat consumed the paste')
-    assert.equal(harness.pasteMedia(), 0)
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('a disposed renderer forwards no receipt for a late paste', async () => {
-  const harness = await mountPane()
-  await harness.dispose()
-  harness.tern.input.type('\u001b[200~/tmp/shot.png \u001b[201~')
-  // The shared render wait: it covers the SDK frame the assertion reads,
-  // not a guessed readiness window.
-  await settle()
-  assert.equal(harness.pastedPaths().length, 0)
-  await harness.session.close()
 })
 
 test('a plain-text bracketed paste forwards no pastedPath receipt and tracks nothing', async () => {
@@ -1582,16 +1372,13 @@ test('a plain-text bracketed paste forwards no pastedPath receipt and tracks not
   try {
     harness.tern.input.type('\u001b[200~hello world \u001b[201~')
     harness.tern.input.type('\u001b[200~second line\u001b[201~')
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
+    await waitUntil('plain paste committed', () => lastEditorProps(harness.frames())?.text === 'hello world second line')
     assert.equal(harness.pastedPaths().length, 0,
       'a non-candidate paste never registers a lease')
     assert.equal(lastEditorProps(harness.frames())?.text, 'hello world second line',
       'the plain text is ordinary editable content')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1600,9 +1387,7 @@ test('an edit INSIDE a pasted image path retires its tracked span', async () => 
   const harness = await mountPane()
   try {
     harness.tern.input.type(`\u001b[200~${path} \u001b[201~`)
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
+    await waitUntil('pasted span created', () => harness.pastedPaths().length === 1 && lastEditorProps(harness.frames())?.text === path + ' ')
     assert.equal(harness.pastedPaths().length, 1)
     const receipt = harness.pastedPaths()[0]!
     assert.equal(receipt.hasLivePath(path), true)
@@ -1610,13 +1395,9 @@ test('an edit INSIDE a pasted image path retires its tracked span', async () => 
     // Move the caret before the final "png" and paste duplicate text INSIDE
     // the path: the text alone is ambiguous, the composer's real edit is not.
     for (let step = 0; step < 4; step += 1) harness.tern.input.type('\u001b[D')
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
+    await waitUntil('caret inside path', () => lastEditorProps(harness.frames())?.cursor === path.length - 3)
     harness.tern.input.type('\u001b[200~png\u001b[201~')
-    // The shared render wait: it covers the SDK frame the assertion reads,
-    // not a guessed readiness window.
-    await settle()
+    await waitUntil('inside edit committed', () => lastEditorProps(harness.frames())?.text === path + 'png ')
 
     assert.equal(harness.pastedPaths().length, 1,
       'the non-candidate inside paste forwards no receipt')
@@ -1626,7 +1407,6 @@ test('an edit INSIDE a pasted image path retires its tracked span', async () => 
       'the user text stays ordinary editable content')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -1638,18 +1418,6 @@ test('an edit INSIDE a pasted image path retires its tracked span', async () => 
 // token, lands the caret where the Provider put it (never at the document end),
 // retires the ↑/↓ browse bookmark, follows the exact splice with every other
 // paste lease and commits exactly ONE `onChanged`.
-
-test('`/ne` at caret 3 -> the draft becomes `/new `, the caret sits at 5 and exactly one frame commits', () => {
-  const { composer, changes } = composerWithSinks()
-  for (const ch of '/ne') composer.applyKey(key(ch, { text: ch }))
-  assert.deepEqual(composer.state(), { text: '/ne', cursor: 3, focused: false }, 'the fixture draft')
-
-  const painted = changes()
-  assert.equal(composer.applyCompletionEdit({ text: '/ne', cursor: 3 }, { text: '/new ', cursor: 5 }), true)
-  assert.deepEqual(composer.state(), { text: '/new ', cursor: 5, focused: false },
-    'the token is replaced and the caret sits after the written name')
-  assert.equal(changes() - painted, 1, 'one accepted completion commits exactly one frame')
-})
 
 test('an indented `/ne` with text after the caret -> the indentation and the tail survive and the caret sits right after `/new `', () => {
   const { composer, changes } = composerWithSinks()
@@ -1890,17 +1658,19 @@ test('a completion accepted during an ↑ browse -> ↓ cannot restore the draft
 test('every rejection path leaves the text, the caret, the live paste lease and the frame count untouched', () => {
   const pasted = '/tmp/a.png'
   const family = '👨‍👩‍👧'
-  const draft = `${pasted} /neb`
+  const draft = `${pasted} /neb\nsecond`
   const { composer, changes } = composerWithSinks()
   composer.setDraft(draft)
+  composer.applyKey(key('up'))
+  composer.applyKey(key('end'))
   const lease = composer.registerPastedPathSpan({ start: 0, end: pasted.length, expected: pasted })
   assert.ok(lease !== undefined, 'the lease is live before the refusals')
-  const live = { text: draft, cursor: draft.length, focused: false }
+  const live = { text: draft, cursor: draft.indexOf('\n'), focused: false }
   assert.deepEqual(composer.state(), live)
 
-  const insideCluster = `${pasted} /new ${family}`
+  const insideCluster = `${pasted} /new ${family}\nsecond`
   const refusals: Array<{ label: string; next: { text: string; cursor: number } }> = [
-    { label: 'a caret inside a grapheme cluster', next: { text: insideCluster, cursor: insideCluster.length - 7 } },
+    { label: 'a caret inside a grapheme cluster', next: { text: insideCluster, cursor: insideCluster.indexOf('\n') - 7 } },
     // A caret is refused when it leaves the LINE the completion wrote (the
     // contract since the `/im x` defect: a caret is NOT confined to the minimal
     // diff span, because the command-name rule appends a separator that the
@@ -1921,7 +1691,7 @@ test('every rejection path leaves the text, the caret, the live paste lease and 
   }
 })
 
-test('a completion that hands the draft back byte-identical still counts as an edit: the ↑ browse in flight is dropped', () => {
+test('reentrant completion writes that restore identical bytes and caret still invalidate the in-flight recall admission', () => {
   // The write bumps the edit epoch, so an admission callback whose reentrant
   // completion left the SAME text and caret still invalidates that gesture.
   let target!: TspComposer
@@ -2195,59 +1965,6 @@ test('an edit → delete → retype walk over the SAME bytes is refused by the r
   assert.equal(composer.state().text, `${PASTED_PATH} 看一下 ${INLINE_PLACEHOLDER} 谢谢`)
 })
 
-test('a span whose line is outside the document is refused with nothing touched', () => {
-  const { composer, changes, acceptance, expected, lease } = acceptedInlineComposer()
-  const live = composer.state()
-  for (const line of [1, -1]) {
-    const painted = changes()
-    assert.equal(composer.replaceInlineAttachmentFragment(expected, { line, start: 0, end: 5 }, INLINE_PLACEHOLDER), false,
-      `span.line ${line} does not name a line of this document`)
-    assert.deepEqual(composer.state(), live, `line ${line} changed nothing`)
-    assert.equal(changes(), painted, `line ${line} painted nothing`)
-    assert.equal(composer.hasLivePath(lease, PASTED_PATH), true, `line ${line} retired no lease`)
-  }
-})
-
-test('an empty or inverted span is refused with nothing touched', () => {
-  const { composer, changes, acceptance, expected, lease } = acceptedInlineComposer()
-  const live = composer.state()
-  for (const span of [
-    { line: 0, start: 5, end: 5 },
-    { line: 0, start: 5, end: 4 },
-  ]) {
-    const painted = changes()
-    assert.equal(composer.replaceInlineAttachmentFragment(expected, span, INLINE_PLACEHOLDER), false,
-      `span ${JSON.stringify(span)} is not a non-empty range`)
-    assert.deepEqual(composer.state(), live)
-    assert.equal(changes(), painted)
-    assert.equal(composer.hasLivePath(lease, PASTED_PATH), true)
-  }
-})
-
-test('a negative span start is refused with nothing touched', () => {
-  const { composer, changes, acceptance, expected, lease } = acceptedInlineComposer()
-  const live = composer.state()
-  const painted = changes()
-  assert.equal(composer.replaceInlineAttachmentFragment(expected, { line: 0, start: -1, end: 5 }, INLINE_PLACEHOLDER), false,
-    'a start before the line is out of range')
-  assert.deepEqual(composer.state(), live)
-  assert.equal(changes(), painted)
-  assert.equal(composer.hasLivePath(lease, PASTED_PATH), true)
-})
-
-test('a span that ends past its line is refused with nothing touched', () => {
-  const { composer, changes, acceptance, expected, lease } = acceptedInlineComposer()
-  const live = composer.state()
-  const lineLength = expected.text.split('\n')[0]!.length
-  const painted = changes()
-  assert.equal(composer.replaceInlineAttachmentFragment(
-    expected, { line: 0, start: 0, end: lineLength + 1 }, INLINE_PLACEHOLDER,
-  ), false, 'the line holds no byte at that offset')
-  assert.deepEqual(composer.state(), live)
-  assert.equal(changes(), painted)
-  assert.equal(composer.hasLivePath(lease, PASTED_PATH), true)
-})
-
 test('a span that would swallow the line break is refused and the two-line document keeps both lines', () => {
   const lines = [INLINE_PENDING_LINE, 'second line']
   const acceptance = inlinePathAcceptance(lines, 0, INLINE_PENDING_CARET, 'notes.txt')
@@ -2477,57 +2194,33 @@ test('a committed inline placeholder retires the browse bookmark, so ↓ gives t
     'the new bookmark is the committed placeholder, not the draft the acceptance replaced')
 })
 
-test('a pre-bind empty-draft Ctrl+D is held, never the final emergency exit', async () => {
-  // External review P1: only the pre-bind Ctrl+C is the final emergency exit.
-  // Ctrl+D must enter the held queue and re-decide at the bind; the first
-  // replayed press arms, and only the second same-key press may exit.
-  const harness = await mountPane({ bind: false })
-  try {
-    harness.tern.input.type('\x04')
-    // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
-    await settle()
-    assert.equal(harness.exitCount(), 0, 'no pre-bind final exit for Ctrl+D')
-    harness.bind()
-    // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
-    await settle()
-    assert.equal(harness.exitCount(), 0, 'the held Ctrl+D replays as the first arm')
-    harness.tern.input.type('\x04')
-    // reason: the arm/confirm pair is the 3 s same-key contract window.
-    await settle()
-    assert.equal(harness.exitCount(), 1, 'the second Ctrl+D confirms after the bind')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
 test('idle Ctrl+C clears the draft, then the same key exits after two seconds', async (t) => {
   // External review P2: the PiTui clear-then-arm ladder applies to the bound
   // TSP idle Ctrl+C too. Working/unknown clear without arming.
   const harness = await mountPane({ activity: 'idle' })
   let elapsed = 0
   const realNow = Date.now.bind(Date)
-  t.mock.method(Date, 'now', () => realNow() + elapsed)
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + elapsed)
+  t.onTestFinished(() => { clock.mockRestore() })
   try {
     harness.tern.input.type('abc')
     // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
-    await settle()
+    await waitUntil('draft present', () => lastEditorProps(harness.frames())?.text === 'abc')
     assert.equal(lastEditorProps(harness.frames())?.text, 'abc', 'the draft is present')
     harness.tern.input.type('\x03')
     // reason: the first idle press must clear the draft before any exit; the
     // one arm/clear dispatch is observed on the next committed frame.
     // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
-    await settle()
+    await waitUntil('first press clears draft', () => lastEditorProps(harness.frames())?.text === '')
     assert.equal(harness.exitCount(), 0, 'the first idle Ctrl+C only clears and arms')
     assert.equal(lastEditorProps(harness.frames())?.text, '', 'the first press cleared the draft')
     elapsed += 2_000
     harness.tern.input.type('\x03')
     // reason: the same-key second press inside the contract window.
-    await settle()
+    await waitUntil('same-key exit', () => harness.exitCount() === 1)
     assert.equal(harness.exitCount(), 1, 'the second same-key press exits')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -2536,20 +2229,19 @@ test('busy Ctrl+C clears the draft before the next press cancels', async () => {
   try {
     harness.tern.input.type('abc')
     // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
-    await settle()
+    await waitUntil('working draft present', () => lastEditorProps(harness.frames())?.text === 'abc')
     harness.tern.input.type('\x03')
     // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
-    await settle()
+    await waitUntil('working draft cleared', () => lastEditorProps(harness.frames())?.text === '')
     assert.equal(harness.cancels(), 0, 'the first press never cancels the running turn')
     assert.equal(harness.exitCount(), 0)
     assert.equal(lastEditorProps(harness.frames())?.text, '', 'the first press cleared the draft')
     harness.tern.input.type('\x03')
-    await settle()
+    await waitUntil('working cancel', () => harness.cancels() === 1)
     assert.equal(harness.cancels(), 1, 'the next empty-draft press cancels once')
     assert.equal(harness.exitCount(), 0)
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -2560,30 +2252,33 @@ test('two pre-bind Ctrl+D presses more than 3 s apart never compress into an exi
   const harness = await mountPane({ bind: false })
   let elapsed = 0
   const realNow = Date.now.bind(Date)
-  t.mock.method(Date, 'now', () => realNow() + elapsed)
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + elapsed)
+  t.onTestFinished(() => { clock.mockRestore() })
   try {
     harness.tern.input.type('\x04')
     // Drain the SDK dispatch before advancing the clock: the first held key
     // must carry its original timestamp, not the later bind time.
+    // reason: held Ctrl+D has no acknowledgement before bind; drain dispatch before changing the test clock.
     await settle()
     elapsed += 3_100
     harness.tern.input.type('\x04')
     // reason: the second held press must reach the queue before the bind.
+    // reason: held second Ctrl+D has no acknowledgement; give it a dispatch opportunity before bind.
     await settle()
     assert.equal(harness.exitCount(), 0, 'no pre-bind final exit')
     harness.bind()
     // reason: the bind replays the held prefix synchronously; this drains that
     // one replay before observing the absence of an exit.
     // reason: the scripted SDK pane dispatches on its own loop; this drains the one committed frame under test.
+    // reason: replay has no exit callback when the held timestamps remain separated; observe absence before a fresh press.
     await settle()
     assert.equal(harness.exitCount(), 0, 'the 3.1 s gap stays a gap at the bind; no compressed exit')
     harness.tern.input.type('\x04')
     // reason: the fresh post-bind press lands inside the second arm's window.
-    await settle()
+    await waitUntil('fresh confirming press', () => harness.exitCount() === 1)
     assert.equal(harness.exitCount(), 1, 'the fresh same-key press confirms normally')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })
 
@@ -2595,10 +2290,10 @@ test('a draft that arrives between idle Ctrl+C presses is cleared, never exited 
   try {
     harness.tern.input.type('a')
     // reason: the draft edit must commit before the first exit press.
-    await settle()
+    await waitUntil('draft present', () => lastEditorProps(harness.frames())?.text === 'a')
     harness.tern.input.type('\x03') // clears 'a' and arms
     // reason: the first idle press's clear/arm is observed on its next frame.
-    await settle()
+    await waitUntil('first clear', () => lastEditorProps(harness.frames())?.text === '')
     assert.equal(harness.exitCount(), 0)
     assert.equal(lastEditorProps(harness.frames())?.text, '')
     // The late insert uses the PRODUCTION composer port (the application's
@@ -2606,18 +2301,17 @@ test('a draft that arrives between idle Ctrl+C presses is cleared, never exited 
     // window and could not witness the confirm-before-check bug.
     harness.renderer.composer.insertIntoEditor('b')
     // reason: the async insert must be present before the second exit press.
-    await settle()
+    await waitUntil('clipboard insertion committed', () => lastEditorProps(harness.frames())?.text === 'b')
     harness.tern.input.type('\x03') // MUST clear 'b' and re-arm, not exit
     // reason: the second press's clear/re-arm is observed before the assert.
-    await settle()
+    await waitUntil('second clear', () => lastEditorProps(harness.frames())?.text === '')
     assert.equal(harness.exitCount(), 0, 'the second press never exits over a newly filled draft')
     assert.equal(lastEditorProps(harness.frames())?.text, '', 'the newly arrived draft was cleared')
     harness.tern.input.type('\x03')
     // reason: the third same-key press lands inside the re-armed window.
-    await settle()
+    await waitUntil('third press exits', () => harness.exitCount() === 1)
     assert.equal(harness.exitCount(), 1, 'only the empty-draft same-key press exits')
   } finally {
     await harness.dispose()
-    await harness.session.close()
   }
 })

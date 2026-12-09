@@ -60,7 +60,6 @@
     "tui/model-picker.test.ts": 77,
     "tui/runner-remote-submission.vitest.ts": 1,
     "tui/runner-viewer-task-integration.vitest.ts": 134,
-    "tui/tern-tsp-editor-input.test.ts": 43,
     "tui/tern-tsp-submission.test.ts": 47,
     "tui/viewer-subject-bar-fullscreen.test.ts": 1
   }
