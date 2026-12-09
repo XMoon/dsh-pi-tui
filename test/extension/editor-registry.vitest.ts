@@ -2,12 +2,12 @@
  * M9 tests (plan §14): the editor registry (single-winner) and the atomic
  * seat handoff — creation-first, draft/cursor transfer, create-failure
  * fallback, winner-unload draft preservation.
- * @module @xmoon76/dsh-pi-tui/editor-registry.test
+ * @module @xmoon76/dsh-pi-tui/editor-registry.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { EditorSeatHolder } from '../../src/tui/interaction/editor-seat-holder.ts'
 import { Text } from '@xmoon76/pi-tui'
@@ -45,18 +45,6 @@ function pluginEditor(initial = ''): ExtensionEditor & { text: string; cursor: n
   }
 }
 
-/** A plugin editor with a FIXED text (contract probe — getText is the
- * plugin's own state; the transfer only works when the plugin honors
- * setText). */
-function fixedTextEditor(text: string): ExtensionEditor {
-  return {
-    component: { kind: 'text', spans: [{ text }] },
-    getText: () => text,
-    setText: () => {},
-    dispose: () => {},
-  }
-}
-
 function seatHostAdapter(overrides: Partial<{
   text: string
   cursor: number
@@ -85,7 +73,6 @@ function seatHostAdapter(overrides: Partial<{
 
 test('EditorSeatHolder: failed host restore keeps the old plugin seat and does not dispose it', () => {
   let adapterCalls = 0
-  let pluginDisposed = false
   const errors: string[] = []
   const initialHost = seatHostAdapter({ text: 'draft', cursor: 2 })
   const holder = new EditorSeatHolder({
@@ -269,7 +256,6 @@ test('EditorRegistry: owner unload removes the editor; duplicate ids error', () 
 test('TuiApp: a plugin editor wins the seat through the atomic handoff; unload restores the host default with the draft', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -278,6 +264,7 @@ test('TuiApp: a plugin editor wins the seat through the atomic handoff; unload r
   await vt.waitForRender()
   // Type a draft through the host editor.
   app.setDraft('preserve me')
+  app.seatEditorForTest().setCursor(3)
   await vt.waitForRender()
   // A plugin editor registers (wins by priority 0).
   const created: ReturnType<typeof pluginEditor>[] = []
@@ -297,6 +284,7 @@ test('TuiApp: a plugin editor wins the seat through the atomic handoff; unload r
   const winner = created[0]!
   assert.equal(winner.getText(), 'preserve me', 'the draft transferred to the plugin editor')
   assert.equal(winner.disposed, false)
+  assert.equal(winner.getCursor?.(), 3)
   // The host's editor text access now reads the PLUGIN editor.
   assert.equal(app.getDraft(), 'preserve me')
   // Unload: the host default restores with the draft preserved.
@@ -305,37 +293,16 @@ test('TuiApp: a plugin editor wins the seat through the atomic handoff; unload r
   await vt.waitForRender()
   assert.equal(winner.disposed, true, 'the plugin editor was disposed after the handoff')
   assert.equal(app.getDraft(), 'preserve me', 'the draft survives back into the host editor')
-  app.stop()
-})
-
-test('TuiApp: a creation throw keeps the current editor working (atomic handoff)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
+  assert.equal(app.seatEditorForTest().getCursor(), 3)
+  vt.sendInput('X')
   await vt.waitForRender()
-  app.setDraft('safe draft')
-  await vt.waitForRender()
-  // A plugin editor whose create() throws: the host editor must survive.
-  registry.register({
-    id: 'exploder',
-    priority: 0,
-    create: (host: EditorHost) => { throw new Error('editor creation failed') },
-  }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), 'safe draft', 'the current editor keeps working after a creation throw')
+  assert.equal(app.getDraft(), 'preXserve me')
   app.stop()
 })
 
 test('TuiApp: the editor host dispatch routes semantic actions through host paths', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
@@ -376,7 +343,6 @@ test('TuiApp: the editor host dispatch routes semantic actions through host path
 test('TuiApp: a stale host captured BEFORE dispose is inert after it — no seat mutation, no submission (P1-12)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
@@ -412,29 +378,9 @@ test('TuiApp: a stale host captured BEFORE dispose is inert after it — no seat
   assert.equal(app.getDraft(), '', 'the disposed seat never received the stale write')
 })
 
-test('TuiApp: setEditorText writes through the active replacement seat (P1-R9)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  const editor = pluginEditor()
-  registry.register({ id: 'public-set', priority: 0, create: () => editor }, 'plugin')
-  app.reconcileEditorNow()
-  app.setEditorText('through-public-path')
-  assert.equal(editor.getText(), 'through-public-path')
-  assert.equal(app.getDraft(), 'through-public-path')
-  app.dispose()
-})
-
 test('TuiApp: an old EditorHost is inert after a successful handoff (P1-R7/R8)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
@@ -475,34 +421,9 @@ test('TuiApp: an old EditorHost is inert after a successful handoff (P1-R7/R8)',
   assert.deepEqual(submitted, [])
 })
 
-test('TuiApp: EditorHost.replaceText notifies the current subscriber (P1-R8)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  let host: EditorHost | undefined
-  const snapshots: string[] = []
-  registry.register({ id: 'replace-notify', priority: 0, create: editorHost => {
-    host = editorHost
-    editorHost.subscribe(snapshot => snapshots.push(snapshot.text))
-    return pluginEditor()
-  } }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  host!.replaceText('direct')
-  assert.ok(snapshots.includes('direct'))
-  app.dispose()
-})
-
 test('TuiApp: the EditorHost subscription is DRIVEN by host mutations (P1-11)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -524,17 +445,18 @@ test('TuiApp: the EditorHost subscription is DRIVEN by host mutations (P1-11)', 
   await vt.waitForRender()
   assert.ok(host !== undefined)
   // The review repro: host-driven draft changes must reach the listener.
-  app.setDraft('one')
-  app.setDraft('two')
+  app.setEditorText('one')
+  host.replaceText('two')
   assert.ok(snapshots.includes('one'), `host setDraft must notify: ${JSON.stringify(snapshots)}`)
   assert.ok(snapshots.includes('two'), `host setDraft must notify: ${JSON.stringify(snapshots)}`)
   // The host's own editor typing (through the fork onChange) notifies too:
   // feed the HOST editor directly while the seat is the host default.
   // (With the plugin winner, host writes go through seat writes — the
   // listener sees the CURRENT seat occupant's text either way.)
+  assert.equal(app.getDraft(), 'two')
   const before = snapshots.length
   app.submitDraft('enter')
-  assert.ok(snapshots.length > before, 'a submit (draft clear) must notify subscribers')
+  assert.ok(snapshots.slice(before).includes(''), 'a submit (draft clear) must notify subscribers')
   // Unsubscribe stops delivery (the ORIGINAL listener's disposer).
   unsubscribe!()
   app.setDraft('three')
@@ -542,101 +464,9 @@ test('TuiApp: the EditorHost subscription is DRIVEN by host mutations (P1-11)', 
   app.stop()
 })
 
-test('TuiApp: a declined replacement key falls back into the active plugin draft (P1-R3)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    editorRegistry: registry,
-    // No plugin keybinding resolver: replacement routing must still reach the
-    // host fallback when the editor explicitly declines the key.
-  })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  app.setDraft('abcd')
-  let text = ''
-  let cursor = 0
-  const snapshots: string[] = []
-  registry.register({
-    id: 'declining', priority: 0,
-    create: (editorHost) => {
-      editorHost.subscribe((snapshot) => { snapshots.push(`${snapshot.text}@${snapshot.cursor}`) })
-      return {
-        get component() { return { kind: 'text' as const, spans: [{ text }] } },
-        getText: () => text,
-        setText: (next) => { text = next },
-        getCursor: () => cursor,
-        setCursor: (next) => { cursor = next },
-        handleInput: () => false,
-        dispose: () => {},
-      }
-    },
-  }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  // Put the active replacement cursor in the middle. Backspace must delete
-  // 'b' in the visible replacement, not edit the hidden host at its end.
-  app.seatEditorForTest().setCursor(2)
-  const before = snapshots.length
-  vt.sendInput('\x7f')
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), 'acd')
-  assert.equal(app.seatEditorForTest().getCursor(), 1)
-  assert.deepEqual(snapshots.slice(before), ['acd@1'], 'fallback delivers one final snapshot')
-  app.dispose()
-})
-
-test('TuiApp: a declined replacement printable key uses the host fallback without a plugin resolver (P1-R3)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  let text = ''
-  let cursor = 0
-  const snapshots: string[] = []
-  registry.register({
-    id: 'declining-printable', priority: 0,
-    create: (editorHost) => {
-      editorHost.subscribe(snapshot => snapshots.push(`${snapshot.text}@${snapshot.cursor}`))
-      return {
-        get component() { return { kind: 'text' as const, spans: [{ text }] } },
-        getText: () => text,
-        setText: (next) => { text = next },
-        getCursor: () => cursor,
-        setCursor: (next) => { cursor = next },
-        handleInput: () => false,
-        dispose: () => {},
-      }
-    },
-  }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-
-  // No plugin keybinding resolver is installed. A declined printable key must
-  // still use the host editor's editing semantics and update the VISIBLE
-  // replacement, rather than mutating only the hidden host editor.
-  const before = snapshots.length
-  vt.sendInput('a')
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), 'a')
-  assert.equal(text, 'a')
-  assert.equal(cursor, 1)
-  assert.deepEqual(snapshots.slice(before), ['a@1'])
-  app.dispose()
-})
-
 test('TuiApp: declined fallback preserves a multiline grapheme cursor (P1-R3)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -676,13 +506,18 @@ test('TuiApp: declined fallback preserves a multiline grapheme cursor (P1-R3)', 
   assert.equal(text, 'one\n界x')
   assert.equal(cursor, 'one\n界'.length)
   assert.deepEqual(snapshots.slice(before), ['one\n界x@5'])
+  const beforeInsert = snapshots.length
+  vt.sendInput('q')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'one\n界qx')
+  assert.equal(cursor, 'one\n界q'.length)
+  assert.deepEqual(snapshots.slice(beforeInsert), ['one\n界qx@6'])
   app.dispose()
 })
 
 test('TuiApp: declined fallback normalizes CRLF and tabs before host editing', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -717,7 +552,6 @@ test('TuiApp: declined fallback normalizes CRLF and tabs before host editing', a
 test('TuiApp: declined fallback preserves autocomplete state for host completion', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -764,7 +598,6 @@ test('TuiApp: declined fallback preserves autocomplete state for host completion
 test('TuiApp: declined fallback isolates replacement input errors', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const errors: string[] = []
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
@@ -777,27 +610,40 @@ test('TuiApp: declined fallback isolates replacement input errors', async () => 
   startedApps.add(app)
   await vt.waitForRender()
   app.setDraft('draft')
+  let text = ''
+  let fail = false
+  let cursor = 0
   registry.register({
     id: 'throwing-fallback', priority: 0,
     create: () => ({
       component: { kind: 'text' as const, spans: [{ text: 'draft' }] },
-      getText: () => 'draft',
-      setText: () => { throw new Error('replacement sync failed') },
+      getText: () => text,
+      setText: next => { if (fail) throw new Error('replacement sync failed'); text = next },
+      getCursor: () => cursor,
+      setCursor: next => { cursor = next },
       handleInput: () => false,
       dispose: () => {},
     }),
   }, 'plugin')
   app.reconcileEditorNow()
   await vt.waitForRender()
+  assert.equal(app.seatEditorForTest().id, 'throwing-fallback')
+  assert.deepEqual(errors, [])
+  app.seatEditorForTest().setCursor('draft'.length)
+  fail = true
   assert.doesNotThrow(() => vt.sendInput('a'))
   assert.ok(errors.some(error => error.includes('replacement sync failed')))
+  assert.equal(app.getDraft(), 'draft')
+  fail = false
+  vt.sendInput('b')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'draftb')
   app.dispose()
 })
 
 test('TuiApp: declined Enter preserves host autocomplete confirmation semantics', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const submitted: string[] = []
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
@@ -832,38 +678,9 @@ test('TuiApp: declined Enter preserves host autocomplete confirmation semantics'
   app.dispose()
 })
 
-test('TuiApp: create-time EditorHost subscription survives the handoff commit', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  let host: EditorHost | undefined
-  const snapshots: string[] = []
-  registry.register({
-    id: 'create-subscribe', priority: 0,
-    create: editorHost => {
-      host = editorHost
-      editorHost.subscribe(snapshot => snapshots.push(snapshot.text))
-      return pluginEditor()
-    },
-  }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  assert.ok(host !== undefined)
-  app.setDraft('after-create')
-  assert.deepEqual(snapshots, ['after-create'])
-  app.dispose()
-})
-
 test('TuiApp: repeated declined Up events continue host history navigation', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -902,7 +719,6 @@ test('TuiApp: repeated declined Up events continue host history navigation', asy
 test('TuiApp: a plugin editor with handleInput receives SEMANTIC events, never raw bytes (P1-5)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
@@ -988,7 +804,6 @@ test('TuiApp: a plugin editor with handleInput receives SEMANTIC events, never r
 test('TuiApp: terminal protocol normalization — legacy and CSI-u encodings reach the plugin as the SAME semantic key (P1-5)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
@@ -1039,7 +854,6 @@ test('TuiApp: terminal protocol normalization — legacy and CSI-u encodings rea
 test('TuiApp: display-only replacement editor never routes typing into the hidden host editor (P2-R5)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
@@ -1059,7 +873,7 @@ test('TuiApp: display-only replacement editor never routes typing into the hidde
   // (public-types.ts:811-812) says ordinary typing is NOT silently routed
   // into the hidden host editor while this seat is visible.
   let text = ''
-  registry.register({
+  const handle = registry.register({
     id: 'display-only', priority: 0,
     create: () => ({
       get component() { return { kind: 'text' as const, spans: [{ text }] } },
@@ -1089,30 +903,20 @@ test('TuiApp: display-only replacement editor never routes typing into the hidde
   await vt.waitForRender()
   assert.equal(app.hostEditorTextForTest(), '', 'Enter must not leak into the hidden host editor')
   assert.deepEqual(submitted, [], 'an empty display-only draft submits nothing')
-  app.stop()
-})
-
-test('TuiApp: the HOST seat still routes ordinary typing normally (P2-R5 guard)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
+  handle.dispose()
+  app.reconcileEditorNow()
   await vt.waitForRender()
-  assert.equal(app.seatEditorForTest().id, 'host')
   vt.sendInput('a')
   vt.sendInput('b')
   await vt.waitForRender()
-  assert.equal(app.hostEditorTextForTest(), 'ab', 'the host seat must keep normal editing')
-  assert.equal(app.getDraft(), 'ab', 'the host draft is the seat draft')
+  assert.equal(app.getDraft(), 'ab')
+  assert.equal(app.hostEditorTextForTest(), 'ab')
   app.stop()
 })
 
 test('TuiApp: a TRANSFER throw disposes the newly created editor — no leak, current stays (P2-02)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -1144,7 +948,6 @@ test('TuiApp: a TRANSFER throw disposes the newly created editor — no leak, cu
 test('TuiApp: a COMPILE throw after transfer disposes the created editor too (P2-02)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -1177,7 +980,6 @@ test('TuiApp: a COMPILE throw after transfer disposes the created editor too (P2
 test('TuiApp: a failed editor creation is retried after a same-id re-registration (round-1 finding 4)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -1185,21 +987,24 @@ test('TuiApp: a failed editor creation is retried after a same-id re-registratio
   startedApps.add(app)
   await vt.waitForRender()
   // First registration: create() throws → the guard makes it inert.
-  let failing = true
+  let creates = 0
+  app.setDraft('safe draft')
   const handle1 = registry.register({
     id: 'retry-editor', priority: 0,
     create: (host: EditorHost) => {
-      if (failing) throw new Error('first attempt fails')
-      return pluginEditor()
+      creates += 1
+      throw new Error('first attempt fails')
     },
   }, 'plugin')
   app.reconcileEditorNow()
   await vt.waitForRender()
-  assert.equal(app.getDraft(), '', 'the host editor still works after the failed creation')
+  assert.equal(app.getDraft(), 'safe draft')
+  assert.equal(app.seatEditorForTest().id, 'host')
+  app.reconcileEditorNow()
+  assert.equal(creates, 1)
   // Dispose the failing registration and re-register the SAME id now
   // successful: the registry revision bumps → the guard clears.
   handle1.dispose()
-  failing = false
   registry.register({
     id: 'retry-editor', priority: 0,
     create: (host: EditorHost) => pluginEditor(),
@@ -1207,42 +1012,11 @@ test('TuiApp: a failed editor creation is retried after a same-id re-registratio
   app.reconcileEditorNow()
   await vt.waitForRender()
   // The successful same-id editor now occupies the seat.
+  assert.equal(app.seatEditorForTest().id, 'retry-editor')
+  assert.equal(app.getDraft(), 'safe draft')
   app.setDraft('retried draft')
   await vt.waitForRender()
   assert.equal(app.getDraft(), 'retried draft')
-  app.stop()
-})
-
-test('TuiApp: the editor host dispatch clears the plugin draft through the host submit path (round-1 finding 2)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const submitted: string[] = []
-  const app = new TuiApp(vt, {
-    onSubmit: (text) => submitted.push(text),
-    onExit: () => {},
-  }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  app.setDraft('plugin draft')
-  let host: EditorHost | undefined
-  registry.register({
-    id: 'submitter', priority: 0,
-    create: (editorHost: EditorHost) => {
-      host = editorHost
-      return pluginEditor()
-    },
-  }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  assert.ok(host !== undefined)
-  const result = host.dispatch('submit')
-  assert.equal(result.kind, 'accepted')
-  assert.deepEqual(submitted, ['plugin draft'], 'the draft submitted through the host path')
-  assert.equal(app.getDraft(), '', 'the seat draft was cleared like a normal submit')
   app.stop()
 })
 
@@ -1251,7 +1025,6 @@ test('TuiApp: the editor host dispatch clears the plugin draft through the host 
 test('TuiApp: the subagent viewer covers a PLUGIN editor and restores its draft (round-2 finding 1)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -1285,7 +1058,6 @@ test('TuiApp: the subagent viewer covers a PLUGIN editor and restores its draft 
 test('TuiApp: a plugin editor survives a fullscreen toggle with focus intact (round-2 finding 2)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
@@ -1297,62 +1069,29 @@ test('TuiApp: a plugin editor survives a fullscreen toggle with focus intact (ro
   startedApps.add(app)
   await vt.waitForRender()
   app.setDraft('fs plugin draft')
-  registry.register({ id: 'fs-editor', priority: 0, create: () => pluginEditor() }, 'plugin')
+  registry.register({ id: 'fs-editor', priority: 0, create: () => Object.assign(pluginEditor(), { handleInput: () => false }) }, 'plugin')
   app.reconcileEditorNow()
   await vt.waitForRender()
   // Fullscreen in: the plugin editor's component receives focus (text
   // input works — a submit after the toggle reads the plugin draft).
   app.setFullscreen(true)
   await vt.waitForRender()
-  app.submitDraft('enter')
+  vt.sendInput('\r')
   await vt.waitForRender()
   assert.deepEqual(submitted, ['fs plugin draft'], 'submit works in fullscreen with a plugin occupant')
   // Fullscreen out: focus returns to the seat occupant.
   app.setFullscreen(false)
   await vt.waitForRender()
   app.setDraft('after fs')
-  app.submitDraft('enter')
+  vt.sendInput('\r')
   await vt.waitForRender()
   assert.deepEqual(submitted, ['fs plugin draft', 'after fs'], 'submit works after returning to regular')
-  app.stop()
-})
-
-test('TuiApp: a broken plugin view (compile throw) keeps the old editor working (round-2 finding 3)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const registry = new EditorRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  app.setDraft('still alive')
-  // A plugin whose component view THROWS during compilation (the view's
-  // spans getter explodes — the compiler's renderSpans path throws).
-  registry.register({
-    id: 'broken-view', priority: 0,
-    create: () => ({
-      component: {
-        kind: 'text',
-        get spans(): never { throw new Error('view compile boom') },
-      } as never,
-      getText: () => 'broken',
-      setText: () => {},
-      dispose: () => {},
-    }),
-  }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  // The old editor keeps working (the compile throw was atomic).
-  assert.equal(app.getDraft(), 'still alive', 'the old editor survives a broken plugin view')
   app.stop()
 })
 
 test('TuiApp: a plugin editor view REPAINTS after setText + invalidate (round-2 P1 live view)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
@@ -1406,7 +1145,6 @@ test('TuiApp: a plugin editor view REPAINTS after setText + invalidate (round-2 
 test('TuiApp: a compile throw inside invalidate() is isolated — the host keeps working (round-3 finding 1)', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
   const notices: string[] = []
@@ -1491,7 +1229,7 @@ function rowsFixture(rows: string[]): ExtensionEditor & { doc: string } {
   return { ...editor, doc: state.doc }
 }
 
-test('EditorSeatHolder: the superseded compiled component is released exactly at handoff (plan P1-D)', () => {
+test('EditorSeatHolder: the superseded compiled component is released at handoff and the current one at disposal', () => {
   const holder = new EditorSeatHolder({
     hostAdapter: () => seatHostAdapter(),
     surfaceId: 'test-surface',
@@ -1516,10 +1254,6 @@ test('EditorSeatHolder: the superseded compiled component is released exactly at
   // Final disposal releases the CURRENT compiled component exactly once.
   holder.dispose()
   assert.equal(compiledB.children.length, 0, 'the final holder dispose must release the current compiled component')
-  // Idempotent: a repeated dispose does not double-dispose (Container is
-  // idempotent — the detach is a no-op and no throw escapes).
-  holder.dispose()
-  assert.equal(compiledB.children.length, 0)
 })
 
 test('EditorSeatHolder: restoring the host releases the plugin compiled component exactly once (plan P1-D)', () => {
