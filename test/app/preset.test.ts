@@ -228,8 +228,13 @@ test('recordedPreset preserves an unreadable session error instead of falling ba
 })
 
 test('recordedPreset uses the projection: the newest selection wins over the header', async () => {
-  const ctx = projectedCtx(undefined, undefined, queryObserving(() => observation('minimal')))
+  let disposals = 0
+  const ctx = projectedCtx(undefined, undefined, queryObserving(() => ({
+    ...observation('minimal'),
+    [Symbol.dispose]: () => { disposals += 1 },
+  })))
   assert.equal(await recordedPreset(ctx, 's1'), 'minimal')
+  assert.equal(disposals, 1)
 })
 
 test('recordedPreset preserves code when the current roster has a custom code preset', async () => {
@@ -330,7 +335,8 @@ test('sessionPresetOf is undefined (never a crash) when the projection read thro
   assert.equal(sessionPresetOf(ctx as never, { header: { id: 's' } } as never), undefined)
 })
 
-test('recordedSessionPreset aborts after the observe await (no compose/resume on a cancelled open)', async () => {
+test('recordedSessionPreset releases the observation when cancelled during acquisition', async () => {
+  let disposals = 0
   const started = { resolve: () => {} }
   let release!: () => void
   const gate = new Promise<void>((resolve) => { release = resolve })
@@ -341,7 +347,7 @@ test('recordedSessionPreset aborts after the observe await (no compose/resume on
           observeSession: async () => {
             started.resolve()
             await gate
-            return { projections: { values: { agentPreset: 'standard' } }, [Symbol.dispose]: () => {} }
+            return { ...observation('standard'), [Symbol.dispose]: () => { disposals += 1 } }
           },
         }
       : undefined,
@@ -351,7 +357,8 @@ test('recordedSessionPreset aborts after the observe await (no compose/resume on
   await observed
   controller.abort()
   release()
-  await assert.rejects(pending, /abort/i)
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(disposals, 1)
 })
 
 test('builtInGuide carries the four shipped presets\u2019 official copy verbatim, sectioned in the official order', () => {

@@ -134,10 +134,9 @@ export async function recordedSessionPreset(
 
   signal?.throwIfAborted()
   const observation = await query.observeSession(SessionId(sessionId), { signal, projectionMode: 'all' })
-  // Fence AFTER the observation await: a cancellation mid-read must not let the
-  // caller compose/resume on a cancelled open (v2 §0.2.4/§0.5).
-  signal?.throwIfAborted()
   try {
+    // Fence cancellation before compose/resume while still releasing the acquired lease.
+    signal?.throwIfAborted()
     return observation.projections?.values?.agentPreset ?? undefined
   } finally {
     observation[Symbol.dispose]()
