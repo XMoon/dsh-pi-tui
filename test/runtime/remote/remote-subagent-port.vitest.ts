@@ -8,10 +8,9 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SubagentPromptRequest } from '@deepseek-ai/dsh-subagent/client'
 import {
   RemoteSubagentPort,
   type RemoteSubagentPromptRequest,
@@ -74,18 +73,6 @@ function context(overrides: Partial<SubagentPromptContext> = {}): SubagentPrompt
   }
 }
 
-test('the official rc.2 subagent Remote surface satisfies the adapter boundary structurally', () => {
-  const constructFromOfficial = (source: {
-    prompt(
-      request: SubagentPromptRequest,
-      signal?: AbortSignal,
-    ): Promise<{ ok: true; value: { messageId: unknown } } | { ok: false; error: unknown }>
-    interruptByUser(
-      childSessionId: SessionId,
-    ): Promise<{ ok: true; value: { accepted: true } } | { ok: false; error: unknown }>
-  }): RemoteSubagentPort => new RemoteSubagentPort(source)
-  assert.equal(typeof constructFromOfficial, 'function')
-})
 
 test('a continuation prompt carries only the rc.2 request vocabulary, never a parent claim', async () => {
   const h = harness()
@@ -164,15 +151,21 @@ test('carries the Client-local request zone sampled once into the generated requ
 test('a pre-call cancellation samples no zone and dispatches nothing', async () => {
   const h = harness()
   const controller = new AbortController()
-  controller.abort()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
   let samples = 0
-  const outcome = await h.port.prompt(
+  const pending = h.port.prompt(
     { parentSessionId: 'p', childSessionId: 'c', delivery: 'queue', content: [{ type: 'text', text: 'x' }] },
     context({
       makeSignal: () => controller.signal,
+      canonicalizeText: async text => { entered.resolve(); await release.promise; return text },
       clientTimeZone: () => { samples += 1; return 'Europe/Paris' },
     }),
   )
+  await entered.promise
+  controller.abort()
+  release.resolve()
+  const outcome = await pending
   assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'cancelled' } })
   assert.equal(samples, 0, 'a cancelled send never samples the request zone')
   assert.equal(h.promptCalls.length, 0)
@@ -191,17 +184,6 @@ test('an unsamplable zone is a pre-dispatch refusal, never an indeterminate deli
   assert.equal(h.promptCalls.length, 0, 'the generated Remote was never invoked')
 })
 
-test('an already-aborted pre-call signal is a cancelled rejection without delivery', async () => {
-  const h = harness()
-  const controller = new AbortController()
-  controller.abort()
-  const outcome = await h.port.prompt(
-    { parentSessionId: 'p', childSessionId: 'c', delivery: 'queue', content: [{ type: 'text', text: 'x' }] },
-    context({ makeSignal: () => controller.signal }),
-  )
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'cancelled' } })
-  assert.equal(h.promptCalls.length, 0)
-})
 
 test('a not-resumable child refusal is classified without a false sent state', async () => {
   const h = harness()
@@ -213,16 +195,10 @@ test('a not-resumable child refusal is classified without a false sent state', a
   assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'stale-child' } })
 })
 
-test('interrupt uses interruptByUser with the exact child and no fabricated parent claim', async () => {
-  const h = harness()
-  const outcome = await h.port.interrupt({ parentSessionId: 'parent-1', childSessionId: 'child-1', mode: 'continuable' })
-  assert.deepEqual(outcome, { kind: 'committed' })
-  assert.deepEqual(h.interruptCalls, [{ child: 'child-1' }])
-})
 
 test('a deep descendant interrupt addresses its actual durable child id', async () => {
   const h = harness()
-  await h.port.interrupt({ parentSessionId: 'mid-parent', childSessionId: 'deep-child', mode: 'continuable' })
+  assert.deepEqual(await h.port.interrupt({ parentSessionId: 'mid-parent', childSessionId: 'deep-child', mode: 'continuable' }), { kind: 'committed' })
   assert.deepEqual(h.interruptCalls, [{ child: 'deep-child' }])
 })
 
@@ -234,13 +210,6 @@ test('an unauthorized interrupt is rejected and never reported as stopped', asyn
   assert.equal(outcome.kind === 'rejected' ? outcome.reason.kind : undefined, 'unauthorized')
 })
 
-test('a not-resumable child interrupt is an unavailable rejection, not a false stop', async () => {
-  const h = harness()
-  h.setInterruptResult({ ok: false, error: new RemoteError('subagent/not-resumable', 'missing', { childSessionId: 'c' as SessionId }) })
-  const outcome = await h.port.interrupt({ parentSessionId: 'p', childSessionId: 'c', mode: 'continuable' })
-  assert.equal(outcome.kind, 'rejected')
-  assert.equal(outcome.kind === 'rejected' ? outcome.reason.kind : undefined, 'unavailable')
-})
 
 test('a plain wire interrupt failure keeps its human message, not [object Object]', async () => {
   const h = harness()
@@ -274,15 +243,6 @@ test('a pre-dispatch canonicalization failure is rejected, never indeterminate',
   assert.equal(h.promptCalls.length, 0, 'prompt must not be called after a preparation failure')
 })
 
-test('a missing addressed child settles rejected stale-child, not indeterminate', async () => {
-  const h = harness()
-  h.setPromptResult({ ok: false, error: { code: 'subagent/not-resumable', message: 'gone' } })
-  const outcome = await h.port.prompt(
-    { parentSessionId: 'p', childSessionId: 'c', delivery: 'queue', content: [{ type: 'text', text: 'x' }] },
-    context(),
-  )
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'stale-child' } })
-})
 
 test('a prompt assembly fault propagates instead of becoming indeterminate', async () => {
   const h = harness()

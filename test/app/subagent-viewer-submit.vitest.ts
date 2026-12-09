@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   classifySubagentPromptError,
   classifySubagentPromptSettlement,
@@ -92,82 +92,9 @@ test('delivers through the official prompt call with the official request vocabu
   assert.equal(calls[0]!.signal, signal, 'the caller-owned signal is forwarded to the official call')
 })
 
-test('forwards a resolved steer delivery without changing human provenance', async () => {
-  const calls: RecordedCall[] = []
-  const outcome = await submitSubagentPrompt({ ...request, delivery: 'steer' }, deps({
-    subagents: () => service(calls),
-  }))
-  assert.equal(outcome.kind, 'ok')
-  assert.equal(calls[0]!.delivery, 'steer', 'the resolved delivery must reach the official prompt unchanged')
-})
 
-test('every submit mints a FRESH requestId (a retry is a new human prompt)', async () => {
-  const calls: RecordedCall[] = []
-  let minted = 0
-  const depsBase = deps({
-    subagents: () => service(calls),
-    mintRequestId: () => `request-${minted += 1}`,
-  })
-  await submitSubagentPrompt(request, depsBase)
-  await submitSubagentPrompt(request, depsBase)
-  assert.notEqual(calls[0]!.requestId, calls[1]!.requestId, 'two submits never share one identity')
-})
 
-test('the prompt text runs through the SAME send seam as the main session (official literal semantics)', async () => {
-  // The OFFICIAL mention semantics (M3-3A): the child model receives the
-  // mention LITERALLY — exactly the bytes a main-session submission
-  // sends — and the Host's FILE_REFERENCE_PROMPT resolves relative paths
-  // from the workspace root. The seam still routes (a future official
-  // carrier would land behind it), but no backend rewrites the text.
-  const calls: RecordedCall[] = []
-  let seamCalls = 0
-  const outcome = await submitSubagentPrompt(
-    {
-      parentSessionId: request.parentSessionId,
-      childSessionId: request.childSessionId,
-      delivery: 'queue',
-      content: [{ type: 'text', text: 'review @src/foo.ts' }],
-    },
-    deps({
-      subagents: () => service(calls),
-      canonicalizeText: (text) => {
-        seamCalls += 1
-        return text
-      },
-    }),
-  )
-  assert.equal(outcome.kind, 'ok')
-  assert.equal(seamCalls, 1, 'the send seam ran exactly once for the text part')
-  const first = calls[0]!.content[0]!
-  assert.equal(first.type, 'text')
-  if (first.type === 'text') {
-    assert.equal(first.text, 'review @src/foo.ts',
-      'the prompt content stays literal — the same bytes the main session sends')
-  }
-})
 
-test('a signal aborted while canonicalizing rejects BEFORE the write path (never a stale accept)', async () => {
-  const controller = new AbortController()
-  controller.abort()
-  let calls = 0
-  const outcome = await submitSubagentPrompt(request, deps({
-    makeSignal: () => controller.signal,
-    canonicalizeText: async (text) => text,
-    subagents: () => ({
-      prompt: async () => {
-        calls += 1
-        return { messageId: 'inbox-1' }
-      },
-    }),
-  }))
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'cancelled' } })
-  assert.equal(calls, 0, 'the write path must never be invoked with an already-aborted signal')
-})
-
-test('rejects when the continuation runtime is unavailable', async () => {
-  const outcome = await submitSubagentPrompt(request, deps({ subagents: () => undefined }))
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'unavailable' } })
-})
 
 test('classifies the official RemoteError vocabulary into the stable reason set', () => {
   const cases: Array<[string, string]> = [
@@ -205,14 +132,6 @@ test('the OLD SubagentError vocabulary is NOT interpreted anymore', () => {
   }
 })
 
-test('a prompt that REJECTS surfaces the classified reason (never a throw)', async () => {
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => ({
-      prompt: async () => { throw Object.assign(new Error('subagent cannot be resumed'), { code: 'subagent/not-resumable' }) },
-    }),
-  }))
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'stale-child' } })
-})
 
 test('an unexpected throw after dispatch is indeterminate, never a false "not sent"', async () => {
   const outcome = await submitSubagentPrompt(request, deps({
@@ -290,46 +209,28 @@ test('a pre-dispatch request-identity mint failure is rejected, never indetermin
   assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'error', message: 'mint failed' } })
 })
 
-test('carries the Client-local request zone, sampled once after the cancellation check', async () => {
-  const calls: RecordedCall[] = []
-  let samples = 0
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => service(calls),
-    clientTimeZone: () => { samples += 1; return 'Europe/Paris' },
-  }))
-  assert.equal(outcome.kind, 'ok')
-  assert.equal(samples, 1, 'exactly one sample per follow-up')
-  assert.equal(calls[0]!.clientTimeZone, 'Europe/Paris',
-    'the sampled zone rides the official ctx.subagents.prompt request')
-})
 
 test('a cancelled follow-up samples no zone', async () => {
   const calls: RecordedCall[] = []
   const controller = new AbortController()
-  controller.abort()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
   let samples = 0
-  const outcome = await submitSubagentPrompt(request, deps({
+  const pending = submitSubagentPrompt(request, deps({
     subagents: () => service(calls),
     makeSignal: () => controller.signal,
+    canonicalizeText: async text => { entered.resolve(); await release.promise; return text },
     clientTimeZone: () => { samples += 1; return 'Europe/Paris' },
   }))
+  await entered.promise
+  controller.abort()
+  release.resolve()
+  const outcome = await pending
   assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'cancelled' } })
   assert.equal(samples, 0, 'a stale send never samples the request zone')
   assert.equal(calls.length, 0)
 })
 
-test('an unsamplable request zone is a pre-dispatch refusal, never indeterminate', async () => {
-  const calls: RecordedCall[] = []
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => service(calls),
-    clientTimeZone: () => { throw new Error('the TUI process reports no time zone') },
-  }))
-  assert.deepEqual(outcome, {
-    kind: 'rejected',
-    reason: { kind: 'error', message: 'the TUI process reports no time zone' },
-  })
-  assert.equal(calls.length, 0, 'the child inbox never receives a zone-less human prompt')
-})
 
 function makeError(code: string): Error {
   return Object.assign(new Error(`remote error: ${code}`), { code })

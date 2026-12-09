@@ -217,7 +217,7 @@ test('the REAL Direct child follow-up persists the Client-sampled zone on the ch
   // Host-side authority is the official service's: an address that does not
   // name a live continuable child is refused by the REAL runtime and never
   // reaches any child log. (The viewer's local parent/child currentness is a
-  // Client guard proven by subagent-viewer-submit.test.ts; rc.2 no longer sends
+  // Client guard proven by subagent-viewer-submit.vitest.ts; rc.2 no longer sends
   // a parent claim on the request.)
   const unknownChild = await port.prompt(
     {

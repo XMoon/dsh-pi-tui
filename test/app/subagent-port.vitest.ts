@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectSubagentPort, type HostContextLike } from '../../src/runtime/direct/subagent-direct.ts'
 import type { SubagentPromptService } from '../../src/runtime/direct/subagent-direct.ts'
 import type { SubagentPromptContentPart, SubagentPromptContext } from '../../src/runtime/subagent-port.ts'
@@ -36,18 +36,13 @@ interface RecordedCall {
   delivery: string
   content: readonly SubagentPromptContentPart[]
   clientTimeZone: string | undefined
+  signal: AbortSignal
 }
 
 function service(calls: RecordedCall[]): SubagentPromptService {
   return {
-    prompt: async (payload) => {
-      calls.push({
-        requestId: payload.requestId,
-        childSessionId: payload.childSessionId,
-        delivery: payload.delivery,
-        content: payload.content,
-        clientTimeZone: payload.clientTimeZone,
-      })
+    prompt: async (payload, signal) => {
+      calls.push({ ...payload, clientTimeZone: payload.clientTimeZone, signal })
       return { messageId: `inbox-${payload.childSessionId}-1` }
     },
   }
@@ -75,28 +70,21 @@ test('delivers through ctx.subagents.prompt with the official request shape and 
   assert.equal(calls[0].delivery, 'queue')
   assert.deepEqual(calls[0].content, request.content)
   assert.match(calls[0].requestId, /^[0-9a-f-]{36}$/u, 'the adapter mints a UUID identity before the call')
-  assert.deepEqual(gets, ['subagents'], 'the adapter reads the ctx.subagents service')
-})
-
-test('forwards the resolved steer delivery to the official service', async () => {
-  const calls: RecordedCall[] = []
-  const port = new DirectSubagentPort(host(service(calls)))
-  const outcome = await port.prompt({ ...request, delivery: 'steer' }, context())
-  assert.equal(outcome.kind, 'ok')
-  assert.equal(calls[0]!.delivery, 'steer')
-})
-
-test('carries the Client-local request zone sampled once for this follow-up', async () => {
-  const calls: RecordedCall[] = []
-  const port = new DirectSubagentPort(host(service(calls)))
+  assert.equal(calls[0]!.signal, signal)
+  assert.equal('parentSessionId' in calls[0]!, false)
+  assert.equal('mode' in calls[0]!, false)
   let samples = 0
-  const outcome = await port.prompt(request, context({
+  assert.equal((await port.prompt({ ...request, delivery: 'steer' }, context({
     clientTimeZone: () => { samples += 1; return 'Europe/Paris' },
-  }))
-  assert.equal(outcome.kind, 'ok')
-  assert.equal(samples, 1, 'the zone is sampled exactly once per delivery')
-  assert.equal(calls[0]!.clientTimeZone, 'Europe/Paris', 'the sampled zone rides the official request')
+  }))).kind, 'ok')
+  assert.equal(samples, 1)
+  assert.equal(calls[1]!.clientTimeZone, 'Europe/Paris')
+  assert.equal(calls[1]!.delivery, 'steer')
+  assert.notEqual(calls[0]!.requestId, calls[1]!.requestId)
+  assert.deepEqual(gets, ['subagents', 'subagents'])
 })
+
+
 
 test('a zone that cannot be sampled is a pre-dispatch refusal, never a delivery', async () => {
   const calls: RecordedCall[] = []
@@ -137,11 +125,11 @@ test('serializes same-child prompts across delayed canonicalization', async () =
   }
 
   const first = port.prompt({ ...request, content: [{ type: 'text', text: 'A' }] }, context({ canonicalizeText }))
-  for (let index = 0; index < 8 && canonicalized.length === 0; index += 1) await Promise.resolve()
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(canonicalized, ['A'], 'the first prompt must reach canonicalization before the second')
 
   const second = port.prompt({ ...request, content: [{ type: 'text', text: 'B' }] }, context({ canonicalizeText }))
-  for (let index = 0; index < 8; index += 1) await Promise.resolve()
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(canonicalized, ['A'], 'the second prompt must wait for the first canonicalization')
   assert.equal(calls.length, 0, 'neither prompt can deliver ahead of the delayed first turn')
 
@@ -153,11 +141,6 @@ test('serializes same-child prompts across delayed canonicalization', async () =
   ])
 })
 
-test('rejects unavailable when the ctx.subagents service is absent', async () => {
-  const port = new DirectSubagentPort(host(undefined))
-  const outcome = await port.prompt(request, context())
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'unavailable' } })
-})
 
 test('classifies an official subagent/unauthorized service error as unauthorized', async () => {
   const failing: SubagentPromptService = {

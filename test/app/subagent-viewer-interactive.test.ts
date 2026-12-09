@@ -336,7 +336,7 @@ test('a failed send while the viewer is CURRENT restores into the visible editor
   // settleSubagentSubmit CURRENT branch runs the EXACT restore call:
   //   app.setEditorText(mergeDraft(app.getDraft(), request.text))
   // (the current/stale decision itself is unit-tested in
-  // subagent-viewer-submit.test.ts via resolveSubagentSettleTarget).
+  // subagent-viewer-submit.vitest.ts via resolveSubagentSettleTarget).
   vt.sendInput('\r')
   await vt.waitForRender()
   vt.sendInput('bar')

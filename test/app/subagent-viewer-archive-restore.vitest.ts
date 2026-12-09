@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { createApplicationEvents } from '../../src/app/surface/application-events.ts'
 import { createViewerRuntime, type ViewerChildSource, type ViewerChildView } from '../../src/app/surface/viewer-runtime.ts'
 import type { SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
@@ -190,9 +190,7 @@ test('a known-current viewer child prompt dispatches the same content once and k
   await enterChild(h.app, h.viewer)
   h.app.setEditorText('')
   submit(h.events, 'exact child draft')
-  for (let attempt = 0; attempt < 200 && h.prompts.length === 0; attempt += 1) {
-    await new Promise<void>(resolve => setImmediate(resolve))
-  }
+  await vi.waitFor(() => assert.equal(h.releases(), 1))
   assert.deepEqual(h.prompts, [{
     parentSessionId: PARENT,
     childSessionId: CHILD,
@@ -219,9 +217,7 @@ test('a cancelled child queue steer releases its write lease through the real ow
     'precondition: the viewer exposes the interactive direct child',
   )
   h.events.onSubagentSubmit!({ parentSessionId: PARENT, childSessionId: CHILD, text: '', gesture: 'accelerated' })
-  for (let attempt = 0; attempt < 200 && h.releases() === 0; attempt += 1) {
-    await new Promise<void>(resolve => setImmediate(resolve))
-  }
+  await vi.waitFor(() => assert.equal(h.releases(), 1))
   assert.equal(h.steers(), 1, 'the empty accelerated gesture reached the official queue writer once')
   assert.equal(h.releases(), 1, 'the real runOwned onCancel released the one write lease')
   assert.equal(h.active(), 0, 'the outer write aggregate is back to zero after cancellation')
@@ -235,9 +231,7 @@ test('a cancelled viewer child prompt settles and releases its lease through the
   await enterChild(h.app, h.viewer)
   h.app.setEditorText('')
   h.events.onSubagentSubmit!({ parentSessionId: PARENT, childSessionId: CHILD, text: 'exact child draft', gesture: 'enter' })
-  for (let attempt = 0; attempt < 200 && h.releases() === 0; attempt += 1) {
-    await new Promise<void>(resolve => setImmediate(resolve))
-  }
+  await vi.waitFor(() => assert.equal(h.releases(), 1))
   assert.equal(h.prompts.length, 1, 'the follow-up reached the official prompt port once')
   assert.equal(h.releases(), 1, 'the real runOwned onCancel released the one write lease')
   assert.equal(h.active(), 0, 'the outer write aggregate is back to zero after cancellation')
