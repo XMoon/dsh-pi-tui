@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -176,10 +176,12 @@ const NATIVE_TASKS = [
   { bundle: B14, packageName: B14, tool: 'subagent_codex', provider: 'codex' },
 ] as const
 
-test('official missing catalog, exact installTarget and local profile install', { skip }, async t => {
+test('official missing catalog, exact installTarget and local profile install', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
   // Catalog truth before any install: both on-demand packages are discoverable
   // as missing official entries with an exact target-version install target.
-  const catalogHost = await startOptionalBundleHost(t, { bundles: [] })
+  const catalogHost = await startOptionalBundleHost(context, { bundles: [] })
   const pluginManager = catalogHost.ctx.get('pluginManager') as {
     listBundles(): Promise<readonly {
       name: string
@@ -208,7 +210,7 @@ test('official missing catalog, exact installTarget and local profile install', 
     const restoreAuthEnv = admittedProvider ? scrubNativeAuthEnv() : undefined
     let host: Awaited<ReturnType<typeof startOptionalBundleHost>>
     try {
-      host = await startOptionalBundleHost(t, {
+      host = await startOptionalBundleHost(context, {
         bundles: [task.bundle],
         profileDependencies: { [task.packageName]: `file:${join(catalogHost.installation.nodeModules, task.packageName)}` },
         ...(task.provider === 'claude-code' && b13Env !== undefined
@@ -350,13 +352,15 @@ test('official missing catalog, exact installTarget and local profile install', 
   }
 })
 
-test('fixture restores the process environment after multiple concurrent hosts', { skip }, async t => {
+test('fixture restores the process environment after multiple concurrent hosts', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
   const originalHome = process.env.HOME
   const originalDsh = process.env.DSH_HOME
   const originalAgents = process.env.DSH_AGENTS_HOME
-  const first = await startOptionalBundleHost(t, { bundles: [] })
+  const first = await startOptionalBundleHost(context, { bundles: [] })
   const firstHome = process.env.HOME
-  const second = await startOptionalBundleHost(t, { bundles: [] })
+  const second = await startOptionalBundleHost(context, { bundles: [] })
   assert.notEqual(process.env.HOME, firstHome, 'the second host points the process at its own root')
   await first.dispose()
   assert.notEqual(process.env.HOME, originalHome, 'the remaining host keeps the isolated environment')
@@ -366,10 +370,12 @@ test('fixture restores the process environment after multiple concurrent hosts',
   assert.equal(process.env.DSH_AGENTS_HOME, originalAgents, 'the last release restores the original agents root')
 })
 
-test('fixture re-applies its own environment on restart while another host is live', { skip }, async t => {
+test('fixture re-applies its own environment on restart while another host is live', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
   const originalHome = process.env.HOME
-  const first = await startOptionalBundleHost(t, { bundles: [] })
-  const second = await startOptionalBundleHost(t, { bundles: [] })
+  const first = await startOptionalBundleHost(context, { bundles: [] })
+  const second = await startOptionalBundleHost(context, { bundles: [] })
   const restarted = await first.restart()
   assert.equal(process.env.HOME, join(restarted.root, 'home'),
     'the restarted host re-applies its OWN disposable HOME')
@@ -381,14 +387,16 @@ test('fixture re-applies its own environment on restart while another host is li
   assert.equal(process.env.HOME, originalHome, 'the last release restores the original HOME')
 })
 
-test('fixture rejects restart after dispose', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [] })
+test('fixture rejects restart after dispose', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [] })
   await host.dispose()
   await assert.rejects(() => host.restart(), /cannot restart a disposed host/u)
 })
 
 test('the native gate is necessary: a path/key is never read when the gate is off', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-optional-bundle-credential-gate-')
   const source = join(root, 'caller-auth.json')
   writeFileSync(source, '{"auth_mode":"sentinel"}')
@@ -429,7 +437,7 @@ test('an admitted run scrubs ambient native auth env and restores it', (t) => {
     before.set(key, process.env[key])
     process.env[key] = value
   }
-  t.after(() => {
+  t.onTestFinished(() => {
     for (const [key, value] of before) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
@@ -449,7 +457,7 @@ test('an admitted run scrubs ambient native auth env and restores it', (t) => {
 })
 
 test('the Codex credential copy is 0600 and is removed before the temp root is cleaned', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-optional-bundle-credential-copy-')
   const source = join(root, 'caller-auth.json')
   writeFileSync(source, '{"auth_mode":"sentinel"}')
@@ -470,7 +478,7 @@ test('the Codex credential copy is 0600 and is removed before the temp root is c
 })
 
 test('a failed permission step removes the credential copy before rethrowing', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-optional-bundle-credential-failure-')
   const source = join(root, 'caller-auth.json')
   writeFileSync(source, '{"auth_mode":"sentinel"}')

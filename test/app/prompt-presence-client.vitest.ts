@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   createPromptPresenceClient,
   type PromptPresenceLocalView,
@@ -57,26 +57,6 @@ function fakeCapability(
 function ackOf(call: WireCall): RemotePromptPresenceAck {
   return { kind: 'applied', revision: call.revision }
 }
-
-test('the owner dispatches the current view once and records the ACKed view', async () => {
-  const view: PromptPresenceLocalView = { viewedSessionId: 'session-x', displayPreset: 'focus' }
-  const { calls, capability } = fakeCapability(ackOf)
-  const owner = createPromptPresenceClient({
-    capability,
-    localView: () => view,
-    signal: new AbortController().signal,
-    peerScope: {},
-    diag: DIAG,
-  })
-  try {
-    const outcome = await owner.sync()
-    assert.deepEqual(outcome, { kind: 'applied', revision: 1 })
-    assert.equal(calls.length, 1)
-    assert.deepEqual(owner.committed(), { viewedSessionId: 'session-x', displayPreset: 'focus', revision: 1 })
-  } finally {
-    owner.dispose()
-  }
-})
 
 test('concurrent local changes coalesce into ONE dispatch of the LATEST view', async () => {
   let view: PromptPresenceLocalView = { viewedSessionId: 'session-x', displayPreset: 'full' }
@@ -239,32 +219,6 @@ test('an unconfirmed presence refuses the gate without any automatic retry', asy
   }
 })
 
-test('ackCurrentView is local (no wire call) while the committed view is still current', async () => {
-  const view: PromptPresenceLocalView = { viewedSessionId: 'session-x', displayPreset: 'focus' }
-  const { calls, capability } = fakeCapability(ackOf)
-  const owner = createPromptPresenceClient({
-    capability,
-    localView: () => view,
-    signal: new AbortController().signal,
-    peerScope: {},
-    transport: {
-      capture: () => ({ generation: 1, binding: {} }),
-      isCurrent: () => true,
-      mainViewRetained: () => true,
-    },
-    diag: DIAG,
-  })
-  try {
-    assert.deepEqual(await owner.sync(), { kind: 'applied', revision: 1 })
-    const before = calls.length
-    assert.deepEqual(await owner.ackCurrentView(), { kind: 'confirmed' },
-      'the send-boundary re-check is local while the committed view is current')
-    assert.equal(calls.length, before, 'no wire call for an already-ACKed current view')
-  } finally {
-    owner.dispose()
-  }
-})
-
 test('a transport reconnect self-heals: the stale committed view re-projects on the new generation', async () => {
   const view: PromptPresenceLocalView = { viewedSessionId: 'session-x', displayPreset: 'focus' }
   const { calls, capability } = fakeCapability(ackOf)
@@ -283,6 +237,9 @@ test('a transport reconnect self-heals: the stale committed view re-projects on 
   })
   try {
     assert.deepEqual(await owner.sync(), { kind: 'applied', revision: 1 })
+    assert.deepEqual(owner.committed(), { viewedSessionId: 'session-x', displayPreset: 'focus', revision: 1 })
+    assert.deepEqual(await owner.ackCurrentView(), { kind: 'confirmed' })
+    assert.equal(calls.length, 1, 'a current acknowledged view requires no second wire call')
     // The Connection generation rolls over silently (the old Peer's record is
     // gone on the Host); the committed view's transport identity is stale.
     generation = 2

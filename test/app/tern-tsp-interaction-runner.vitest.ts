@@ -26,7 +26,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect as sdkConnect, concatBytes } from '@stencil-hq/tern'
 import type { Op, Session, TermInput, TermOutput } from '@stencil-hq/tern'
 import { EventEmitter, getEventListeners } from 'node:events'
@@ -556,7 +556,7 @@ function liveOverlays(ops: readonly Op[]): string[] {
 
 // ── Approval: official request → TSP key → the ORIGINAL sink ────────────────
 
-test('an official approval request is answered on the TSP pane and resolves the ORIGINAL sink', async () => {
+test('an official approval request is answered on the TSP pane and resolves the ORIGINAL sink', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const delivered = harness.approvalRequest({
@@ -576,7 +576,7 @@ test('an official approval request is answered on the TSP pane and resolves the 
 
 // ── Question: official request → real controller → TSP form → sink ──────────
 
-test('an official Question request is answered through the real controller and the official sink', async () => {
+test('an official Question request is answered through the real controller and the official sink', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const delivered = harness.questionRequest({
@@ -598,7 +598,7 @@ test('an official Question request is answered through the real controller and t
 
 // ── Cold continued: projection → parked count → Alt+Q → late answer ─────────
 
-test('a cold continued projection is parked, counted in the dock, and answered through Alt+Q', async () => {
+test('a cold continued projection is parked, counted in the dock, and answered through Alt+Q', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: {
       active: [{
@@ -628,7 +628,7 @@ test('a cold continued projection is parked, counted in the dock, and answered t
 
 // ── The authoritative settled batch on the transcript row ───────────────────
 
-test('the official settled batch reaches the tool row, and an EMPTY batch never falls back', async () => {
+test('the official settled batch reaches the tool row, and an EMPTY batch never falls back', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: {
       active: [],
@@ -646,7 +646,7 @@ test('the official settled batch reaches the tool row, and an EMPTY batch never 
   }
 })
 
-test('an EMPTY settled batch is authoritative and does not fall back to the recorded result', async () => {
+test('an EMPTY settled batch is authoritative and does not fall back to the recorded result', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: { active: [], settled: [{ callId: 'call-b3-empty', answers: [] }] },
   })
@@ -662,7 +662,7 @@ test('an EMPTY settled batch is authoritative and does not fall back to the reco
 
 // ── Lifecycle: teardown settles the live form and closes the SDK once ───────
 
-test('disposal settles the live approval, closes the SDK exactly once and leaves input inert', async () => {
+test('disposal settles the live approval, closes the SDK exactly once and leaves input inert', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   let disposed = false
   try {
@@ -687,7 +687,7 @@ test('disposal settles the live approval, closes the SDK exactly once and leaves
 
 // ── F4: the settled lookup is read even when the recorded result is empty ────
 
-test('a settled batch reaches a row whose recorded result is EMPTY', async () => {
+test('a settled batch reaches a row whose recorded result is EMPTY', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: {
       active: [],
@@ -705,7 +705,7 @@ test('a settled batch reaches a row whose recorded result is EMPTY', async () =>
   }
 })
 
-test('control: with no settled entry an empty recorded result still renders no result body', async () => {
+test('control: with no settled entry an empty recorded result still renders no result body', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     for (const event of questionToolEvents('call-b3-no-settlement', '')) harness.route(event as never)
@@ -723,7 +723,7 @@ test('control: with no settled entry an empty recorded result still renders no r
 
 // ── F6.2: the official approval sink covers rejection and every abort shape ──
 
-test('rejection and each abort shape settle through the official approval sink', async () => {
+test('rejection and each abort shape settle through the official approval sink', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const rejected = harness.approvalRequest({ toolName: 'bash', reason: 'no thanks', signal: new AbortController().signal })
@@ -757,7 +757,7 @@ test('rejection and each abort shape settle through the official approval sink',
 
 // ── F6.4: reentrant successors and mixed Question/Approval handoff ──────────
 
-test('a successor created from the answered request is not answered by the same key', async () => {
+test('a successor created from the answered request is not answered by the same key', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     // The production reentry shape: the official consumer of the FIRST answer
@@ -777,7 +777,7 @@ test('a successor created from the answered request is not answered by the same 
   }
 })
 
-test('a question created while an approval owns the seat waits its turn (mixed handoff)', async () => {
+test('a question created while an approval owns the seat waits its turn (mixed handoff)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const approval = harness.approvalRequest({ toolName: 'bash', reason: 'owns the seat', signal: new AbortController().signal })
@@ -807,7 +807,7 @@ test('a question created while an approval owns the seat waits its turn (mixed h
   }
 })
 
-test('an approval created while a question owns the seat waits its turn', async () => {
+test('an approval created while a question owns the seat waits its turn', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const question = harness.questionRequest({
@@ -832,7 +832,7 @@ test('an approval created while a question owns the seat waits its turn', async 
   }
 })
 
-test('a reentrant official request created inside a controller projection READ does not preempt the form', async () => {
+test('a reentrant official request created inside a controller projection READ does not preempt the form', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     let reentered: Promise<unknown> | undefined
@@ -866,7 +866,7 @@ test('a reentrant official request created inside a controller projection READ d
 
 // ── F6.1: the genuine timed claim → timeout → continued → late answer ───────
 
-test('a real timed claim times out into the continued form (the official sink sees ASK_TIMED_OUT)', async () => {
+test('a real timed claim times out into the continued form (the official sink sees ASK_TIMED_OUT)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ remainingMs: 150 })
   try {
     const delivered = harness.questionRequest({
@@ -992,7 +992,7 @@ test('a real timed claim times out into the continued form (the official sink se
   }
 })
 
-test('a real answer mutation before the deadline freezes the countdown', async () => {
+test('a real answer mutation before the deadline freezes the countdown', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ remainingMs: 300 })
   try {
     const delivered = harness.questionRequest({
@@ -1015,7 +1015,7 @@ test('a real answer mutation before the deadline freezes the countdown', async (
   }
 })
 
-test('the Host closing the timed wait rejects ASK_ABORTED, never a user cancel', async () => {
+test('the Host closing the timed wait rejects ASK_ABORTED, never a user cancel', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ remainingMs: 5_000 })
   try {
     const delivered = harness.questionRequest({
@@ -1035,7 +1035,7 @@ test('the Host closing the timed wait rejects ASK_ABORTED, never a user cancel',
 
 // ── F6.3: currentness — retirement never writes into the new session ────────
 
-test('a retired request cannot touch the new session, and B gets a FRESH seat identity', async () => {
+test('a retired request cannot touch the new session, and B gets a FRESH seat identity', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: {
       active: [],
@@ -1101,7 +1101,7 @@ test('a retired request cannot touch the new session, and B gets a FRESH seat id
 
 // ── F6.1: the claim lifetime is released when the surface retires ────────────
 
-test('disposing the surface releases the live Host claim (the caller lifetime)', async () => {
+test('disposing the surface releases the live Host claim (the caller lifetime)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ remainingMs: 30_000 })
   try {
     const delivered = harness.questionRequest({
@@ -1123,7 +1123,7 @@ test('disposing the surface releases the live Host claim (the caller lifetime)',
 
 // ── Findings F9/F10: per-request identity and admission currentness ─────────
 
-test('two approvals sharing ONE borrowed cancellation scope are BOTH withdrawn at publication', async () => {
+test('two approvals sharing ONE borrowed cancellation scope are BOTH withdrawn at publication', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     // The official request's signal is a BORROWED caller cancellation scope: two
@@ -1151,7 +1151,7 @@ test('two approvals sharing ONE borrowed cancellation scope are BOTH withdrawn a
   }
 })
 
-test('answering the FIRST of two shared-scope approvals does not erase the SECOND request\'s registration', async () => {
+test('answering the FIRST of two shared-scope approvals does not erase the SECOND request\'s registration', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const shared = new AbortController()
@@ -1176,7 +1176,7 @@ test('answering the FIRST of two shared-scope approvals does not erase the SECON
   }
 })
 
-test('a replaced subject\'s request that arrives AFTER the publication never mounts', async () => {
+test('a replaced subject\'s request that arrives AFTER the publication never mounts', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   let release: (() => void) | undefined
   try {
@@ -1229,7 +1229,7 @@ test('a replaced subject\'s request that arrives AFTER the publication never mou
 
 // ── Findings F11/F12: refused-admission ownership and opening consistency ────
 
-test('a refused approval admission is drained by the surface teardown (and its borrowed listener detached)', async () => {
+test('a refused approval admission is drained by the surface teardown (and its borrowed listener detached)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   let release: (() => void) | undefined
   try {
@@ -1278,7 +1278,7 @@ test('a refused approval admission is drained by the surface teardown (and its b
   }
 })
 
-test('a signal-less refused admission settles fail-closed at admission (never waits for TUI exit)', async () => {
+test('a signal-less refused admission settles fail-closed at admission (never waits for TUI exit)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   let release: (() => void) | undefined
   try {
@@ -1315,7 +1315,7 @@ test('a signal-less refused admission settles fail-closed at admission (never wa
   }
 })
 
-test('an OPENING target\'s flow is admitted, survives the ordinary reconcile, and is retired on rollback', async () => {
+test('an OPENING target\'s flow is admitted, survives the ordinary reconcile, and is retired on rollback', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const token = harness.surface.openingJournal.begin('session-target')
@@ -1364,7 +1364,7 @@ test('an OPENING target\'s flow is admitted, survives the ordinary reconcile, an
   }
 })
 
-test('a request admitted only AFTER the surface ended takes the fail-closed cancellation (never a new unowned wait)', async () => {
+test('a request admitted only AFTER the surface ended takes the fail-closed cancellation (never a new unowned wait)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   let release: (() => void) | undefined
   try {
@@ -1420,7 +1420,7 @@ test('a request admitted only AFTER the surface ended takes the fail-closed canc
 
 // ── External review P2-1/P2-2: late continued offers and signal-less waits ──
 
-test('a late continued offer never mounts into the replacement published while it waited', async () => {
+test('a late continued offer never mounts into the replacement published while it waited', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ remainingMs: 60 })
   try {
     let outcome: string | undefined
@@ -1464,7 +1464,7 @@ test('a late continued offer never mounts into the replacement published while i
   }
 })
 
-test('signal-less live requests are settled by the replacement (fail-closed, never left hanging)', async () => {
+test('signal-less live requests are settled by the replacement (fail-closed, never left hanging)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     // The official signal is OPTIONAL for both kinds: these requests have no
@@ -1506,7 +1506,7 @@ test('signal-less live requests are settled by the replacement (fail-closed, nev
   }
 })
 
-test('an inadmissible request with NO Host lifetime settles at admission (no TUI exit needed)', async () => {
+test('an inadmissible request with NO Host lifetime settles at admission (no TUI exit needed)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   let release: (() => void) | undefined
   try {
@@ -1567,7 +1567,7 @@ test('an inadmissible request with NO Host lifetime settles at admission (no TUI
   }
 })
 
-test('a publication withdraws several replaced approvals atomically and the successor takes over', async () => {
+test('a publication withdraws several replaced approvals atomically and the successor takes over', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const aRef = { session: { id: SESSION_ID } }
@@ -1613,7 +1613,7 @@ test('a publication withdraws several replaced approvals atomically and the succ
 
 // ── External review P2-E: the SETTLE step must not run before the batch ──────
 
-test('a signal-less ACTIVE approval plus a signal-bearing QUEUED one leave in ONE batch', async () => {
+test('a signal-less ACTIVE approval plus a signal-bearing QUEUED one leave in ONE batch', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness()
   try {
     const aRef = { session: { id: SESSION_ID } }
@@ -1658,7 +1658,7 @@ test('a signal-less ACTIVE approval plus a signal-bearing QUEUED one leave in ON
   }
 })
 
-test('a MOUNTED continued form plus a QUEUED approval leave in ONE batch', async () => {
+test('a MOUNTED continued form plus a QUEUED approval leave in ONE batch', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: {
       active: [{
@@ -1714,7 +1714,7 @@ test('a MOUNTED continued form plus a QUEUED approval leave in ONE batch', async
 
 // ── External review P2-F: an ordinary event must not close the Alt+Q list ────
 
-test('an ordinary Session event keeps the Alt+Q list open (only a publication closes it)', async () => {
+test('an ordinary Session event keeps the Alt+Q list open (only a publication closes it)', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({
     projection: {
       active: [{
@@ -1784,7 +1784,7 @@ function projectedAnswers(harness: RunnerHarness): Record<string, unknown> {
   return (nativeFormOfNode(harness).p.answers ?? {}) as Record<string, unknown>
 }
 
-test('NATIVE chain: pointer events on the real form reach the official answer sink only through Review', async () => {
+test('NATIVE chain: pointer events on the real form reach the official answer sink only through Review', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ nativeInteraction: true })
   try {
     let outcome: unknown = 'PENDING'
@@ -1825,7 +1825,7 @@ test('NATIVE chain: pointer events on the real form reach the official answer si
   }
 })
 
-test('NATIVE chain: the real Tool approval settles the ORIGINAL approval sink', async () => {
+test('NATIVE chain: the real Tool approval settles the ORIGINAL approval sink', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ nativeInteraction: true })
   try {
     let settled = 'PENDING'
@@ -1878,7 +1878,7 @@ test('NATIVE chain: the real Tool approval settles the ORIGINAL approval sink', 
   }
 })
 
-test('NATIVE chain: a timed Host Question parks, reopens through Alt+Q and answers late on the native form', async () => {
+test('NATIVE chain: a timed Host Question parks, reopens through Alt+Q and answers late on the native form', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ nativeInteraction: true, remainingMs: 150 })
   try {
     const delivered = harness.questionRequest({
@@ -1919,7 +1919,7 @@ test('NATIVE chain: a timed Host Question parks, reopens through Alt+Q and answe
   }
 })
 
-test('NATIVE chain: a background transcript repaint with a modal open never clears the modal layer', async () => {
+test('NATIVE chain: a background transcript repaint with a modal open never clears the modal layer', { timeout: 30_000 }, async () => {
   const harness = await mountRunnerHarness({ nativeInteraction: true })
   try {
     const outcome = harness.approvalRequest({

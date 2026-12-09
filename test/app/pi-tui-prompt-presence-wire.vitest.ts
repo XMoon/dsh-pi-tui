@@ -29,7 +29,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -113,8 +113,8 @@ function assertRefused(result: PiTuiPromptPresenceSyncResult, reason: string): v
   assert.deepEqual(result, { kind: 'refused', reason }, `expected the exact refusal ${reason}`)
 }
 
-test('an Owner view commits before the ACK and folds into the Host voter roster', async (t) => {
-  const wire = await wireHost(testLifecycle(t), 'presence-fold')
+test('an Owner view commits before the ACK and folds into the Host voter roster', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-fold')
   try {
     const { harness } = wire.host
     await harness.create(SessionId('presence-fold-s1'), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
@@ -152,8 +152,8 @@ test('an Owner view commits before the ACK and folds into the Host voter roster'
   }
 })
 
-test('a non-Owner Peer is denied at the Gateway dispatch and votes nothing', async (t) => {
-  const wire = await wireHost(testLifecycle(t), 'presence-owner')
+test('a non-Owner Peer is denied at the Gateway dispatch and votes nothing', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-owner')
   try {
     await wire.host.harness.create(SessionId('presence-owner-s1'), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
     const viewer = wire.host.ctx.connection.createPeer({ principal: { kind: 'viewer' } } as never)
@@ -171,8 +171,8 @@ test('a non-Owner Peer is denied at the Gateway dispatch and votes nothing', asy
   }
 })
 
-test('revision ordering refuses stale updates without touching the committed record', async (t) => {
-  const wire = await wireHost(testLifecycle(t), 'presence-revision')
+test('revision ordering refuses stale updates without touching the committed record', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-revision')
   try {
     await wire.host.harness.create(SessionId('presence-revision-s1'), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
     const peer = ownerPeer(wire)
@@ -203,8 +203,8 @@ test('revision ordering refuses stale updates without touching the committed rec
   }
 })
 
-test('an untrusted Session id is refused and the Peer record stays empty', async (t) => {
-  const wire = await wireHost(testLifecycle(t), 'presence-session')
+test('an untrusted Session id is refused and the Peer record stays empty', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-session')
   try {
     await wire.host.harness.create(SessionId('presence-session-ordinary'), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
     // A subagent-origin Session can never acquire TUI prompt policy through
@@ -234,8 +234,8 @@ test('an untrusted Session id is refused and the Peer record stays empty', async
   }
 })
 
-test('a disposed Peer stops voting and its late calls are refused', async (t) => {
-  const wire = await wireHost(testLifecycle(t), 'presence-lifetime')
+test('a disposed Peer stops voting and its late calls are refused', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-lifetime')
   try {
     await wire.host.harness.create(SessionId('presence-lifetime-s1'), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
     const s1 = liveSession(wire, 'presence-lifetime-s1')

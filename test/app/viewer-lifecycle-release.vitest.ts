@@ -16,7 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import {
   createViewerRuntime,
@@ -272,7 +272,7 @@ test('child re-folds are serialized, and a refused commit never overwrites the n
     },
     release: () => {},
   }
-  t.after(() => { releaseA?.() })
+  t.onTestFinished(() => { releaseA?.() })
   const childView: ViewerChildSource<SessionPresentationEvent> = {
     open: async () => view,
     childWriterSubject: () => undefined,
@@ -393,7 +393,7 @@ test('a pending refold from child A cannot retarget a same-id child B or reopene
     restoreMainTranscriptAnchor: () => {},
     runDetached: (_name, run) => { pumps.push(run()) },
   } satisfies ViewerRuntimeDeps<SessionPresentationEvent>)
-  t.after(() => { views[0]?.releaseRead?.() })
+  t.onTestFinished(() => { views[0]?.releaseRead?.() })
 
   await viewer.enterView('child-1', 'child A', 'one-shot', 'parent-1', 'inactive')
   const a = views[0]!

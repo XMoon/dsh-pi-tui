@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createRemotePresentationSource } from '../../src/app/remote/presentation-source.ts'
 import type { RemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
 import type { ExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
@@ -83,18 +83,12 @@ function taskActivityHarness(): TaskActivityHarness {
   }
 }
 
-test('an UNRETAINED running child reads running from the official Session list, never from a binding', () => {
+test('unretained child activity follows the Session list; unknown and unwatched roots remain absent', () => {
   const harness = taskActivityHarness()
-  assert.equal(harness.activityOf('child-a'), 'running',
-    'the Session-list running fact answers without any retained binding')
-  assert.deepEqual(harness.bindingReads, [],
-    'the listing deliberately retains/borrows nothing for a descendant')
+  assert.equal(harness.activityOf('child-a'), 'running')
   harness.setRunning('child-a', false)
-  assert.equal(harness.activityOf('child-a'), 'inactive', 'the flip converges on the same fact')
-})
-
-test('an unknown Session reads undefined and the roster reads the official rows', () => {
-  const harness = taskActivityHarness()
+  assert.equal(harness.activityOf('child-a'), 'inactive')
+  assert.deepEqual(harness.bindingReads, [], 'known and missing list facts do not require borrowing a binding')
   assert.equal(harness.activityOf('nobody'), undefined, 'an unknown Session is not an authoritative activity')
   assert.deepEqual(harness.jobs('parent').map(job => job.id), ['job-1'])
   assert.deepEqual(harness.jobs('unwatched'), [], 'an unwatched root has no roster key, never a sentinel row')

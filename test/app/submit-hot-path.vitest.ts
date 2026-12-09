@@ -829,7 +829,7 @@ test('a held ordinary prompt waits behind an earlier legacy command in the ONE s
 // (append `command/run`, append the paired `compaction/start`) and then holds the
 // command open. The exact official definition identity is proven at L2 in
 // `test/app/host-command-port.test.ts`; the real AgentLoop maintenance chain is
-// proven in `test/integration/compact-submission-maintenance-direct.test.ts`.
+// proven in `test/integration/compact-submission-maintenance-direct.vitest.ts`.
 
 interface CompactCommandHarness {
   register(definition: {

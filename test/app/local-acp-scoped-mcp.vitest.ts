@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
@@ -380,9 +380,9 @@ test('the standard ACP HTTP declaration parser preserves URL and headers as data
   assert.equal(headers.__proto__, 'data')
 })
 
-test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and retires with confirmed Fiber closure', async t => {
-  const missingCwd = join(testLifecycle(t).tempDir('local-acp-http-missing-'), 'does-not-exist')
-  const { agent, temp } = setup(t, { cwd: missingCwd })
+test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and retires with confirmed Fiber closure', { timeout: 60_000 }, async t => {
+  const missingCwd = join(testLifecycle({ after: t.onTestFinished }).tempDir('local-acp-http-missing-'), 'does-not-exist')
+  const { agent, temp } = setup({ after: t.onTestFinished }, { cwd: missingCwd })
   temp.defer(() => agent.markIdle())
   const server = await startScopedMcpHttpServer({
     tag: 'ownerhttp',
@@ -424,9 +424,9 @@ test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and
   await server.waitForEvent(event => event.kind === 'sse-close', 'HTTP GET stream close')
 })
 
-test('a mixed stdio+HTTP request with a missing stdio cwd fails before the HTTP endpoint receives any request', async t => {
-  const missingCwd = join(testLifecycle(t).tempDir('local-acp-mixed-missing-'), 'does-not-exist')
-  const { agent, temp } = setup(t, { cwd: missingCwd })
+test('a mixed stdio+HTTP request with a missing stdio cwd fails before the HTTP endpoint receives any request', { timeout: 60_000 }, async t => {
+  const missingCwd = join(testLifecycle({ after: t.onTestFinished }).tempDir('local-acp-mixed-missing-'), 'does-not-exist')
+  const { agent, temp } = setup({ after: t.onTestFinished }, { cwd: missingCwd })
   const server = await startScopedMcpHttpServer({ tag: 'mixedcwd' })
   temp.defer(() => server.close())
   await assert.rejects(
@@ -446,8 +446,8 @@ test('a mixed stdio+HTTP request with a missing stdio cwd fails before the HTTP 
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__')), false)
 })
 
-test('a malformed HTTP header declaration is refused before any loopback request', async t => {
-  const { agent, temp } = setup(t)
+test('a malformed HTTP header declaration is refused before any loopback request', { timeout: 60_000 }, async t => {
+  const { agent, temp } = setup({ after: t.onTestFinished })
   const server = await startScopedMcpHttpServer({ tag: 'badheader' })
   temp.defer(() => server.close())
   await assert.rejects(
@@ -469,8 +469,8 @@ test('a malformed HTTP header declaration is refused before any loopback request
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__')), false)
 })
 
-test('a real stdio MCP server mounts on the exact Agent and retires only after quiescence with confirmed Fiber closure', async t => {
-  const { agent, temp } = setup(t)
+test('a real stdio MCP server mounts on the exact Agent and retires only after quiescence with confirmed Fiber closure', { timeout: 60_000 }, async t => {
+  const { agent, temp } = setup({ after: t.onTestFinished })
   temp.defer(() => agent.markIdle())
   const proof = `${temp.tempDir('local-acp-mcp-proof-')}/proof.jsonl`
   const lease = await mountAcpScopedMcp({
@@ -507,8 +507,8 @@ test('a real stdio MCP server mounts on the exact Agent and retires only after q
   }
 })
 
-test('an existing global tool name makes the mount fail closed and leaves the pre-existing tool visible', async t => {
-  const { root, agent, temp } = setup(t)
+test('an existing global tool name makes the mount fail closed and leaves the pre-existing tool visible', { timeout: 60_000 }, async t => {
+  const { root, agent, temp } = setup({ after: t.onTestFinished })
   const proof = `${temp.tempDir('local-acp-mcp-global-')}/proof.jsonl`
   root.tools.register(defineTool({
     name: 'mcp__b0scope__echo',
@@ -539,8 +539,8 @@ test('an existing global tool name makes the mount fail closed and leaves the pr
   assert.equal(await waitForGone(child), true)
 })
 
-test('a partially mounted request disposes every earlier server in reverse order and reports START_FAILED', async t => {
-  const { agent, temp } = setup(t)
+test('a partially mounted request disposes every earlier server in reverse order and reports START_FAILED', { timeout: 60_000 }, async t => {
+  const { agent, temp } = setup({ after: t.onTestFinished })
   const proof = `${temp.tempDir('local-acp-mcp-partial-')}/proof.jsonl`
   let toolsAtMaintenanceExit: string[] = []
   agent.onMaintenanceExit = names => { toolsAtMaintenanceExit = names }
@@ -566,8 +566,8 @@ test('a partially mounted request disposes every earlier server in reverse order
   assert.equal(await waitForGone(bootFail), true)
 })
 
-test('a stale View admission spawns no MCP child and leaves no tool', async t => {
-  const { agent, temp } = setup(t)
+test('a stale View admission spawns no MCP child and leaves no tool', { timeout: 60_000 }, async t => {
+  const { agent, temp } = setup({ after: t.onTestFinished })
   const proof = `${temp.tempDir('local-acp-mcp-stale-')}/proof.jsonl`
   await assert.rejects(
     mountAcpScopedMcp({
@@ -583,8 +583,8 @@ test('a stale View admission spawns no MCP child and leaves no tool', async t =>
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__')), false)
 })
 
-test('an aborted pending MCP startup disposes the Fiber before maintenance releases the Agent', async t => {
-  const { agent, temp } = setup(t)
+test('an aborted pending MCP startup disposes the Fiber before maintenance releases the Agent', { timeout: 60_000 }, async t => {
+  const { agent, temp } = setup({ after: t.onTestFinished })
   const proof = `${temp.tempDir('local-acp-mcp-abort-')}/proof.jsonl`
   const controller = new AbortController()
   const mounting = mountAcpScopedMcp({
@@ -622,8 +622,8 @@ test('an aborted pending MCP startup disposes the Fiber before maintenance relea
  * reach the confirmed official closure. This is owner-kernel evidence, not an
  * installed ACP admission proof.
  */
-test('a connected scoped stdio child failure is observable and its lease retires with confirmed closure', async t => {
-  const { agent, temp } = setup(t)
+test('a connected scoped stdio child failure is observable and its lease retires with confirmed closure', { timeout: 60_000 }, async t => {
+  const { agent, temp } = setup({ after: t.onTestFinished })
   temp.defer(() => agent.markIdle())
   const proof = `${temp.tempDir('local-acp-mcp-crash-proof-')}/proof.jsonl`
   const lease = await mountAcpScopedMcp({

@@ -63,7 +63,7 @@ export function pituiDisplaySeam(app: TuiApp): SurfaceDisplaySeam {
     },
     retainsStaleDraftRestore() {
       // PiTui RETAINS: its editor owns the draft, so a stale submission's
-      // text always comes back to the user (steer.test.ts's restore family).
+      // text always comes back to the user (steer.vitest.ts's restore family).
       return true
     },
     resetInputHistory: (entries, owner, writeIds) => app.resetInputHistory(entries, owner, writeIds),

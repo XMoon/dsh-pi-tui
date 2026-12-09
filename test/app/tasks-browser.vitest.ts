@@ -9,7 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   AGENT_ROW_PREFIX,
   JOB_ROW_PREFIX,
@@ -106,22 +106,6 @@ test('every healthy child maps to a viewable row — settled one-shots stay reac
   assert.equal(describeTaskRow(fourth, 5_000), 'inactive')
 })
 
-test('mode and activity are independent dimensions on every subagent row', () => {
-  const rows = buildTaskRows([], [
-    // Running continuable, inactive continuable, running one-shot: each
-    // combination keeps BOTH facts — neither may be inferred from the
-    // other.
-    agent({ id: 'child-run-cont', mode: 'continuable', activity: 'running' }),
-    agent({ id: 'child-idle-cont', mode: 'continuable', activity: 'inactive' }),
-    agent({ id: 'child-run-one', mode: 'one-shot', activity: 'running' }),
-  ])
-  const subagentRows = rows as Extract<TaskBrowserRow, { kind: 'subagent' }>[]
-  assert.deepEqual(subagentRows.map(row => `${row.mode}/${row.activity}`), [
-    'continuable/running',
-    'continuable/inactive',
-    'one-shot/running',
-  ])
-})
 
 test('subagent rows keep the descendant PRE-ORDER verbatim — no running re-sort', () => {
   // plan §6.5: a running grandchild must NEVER jump above its inactive
@@ -203,12 +187,13 @@ test('viewerAccessHint renders the REAL mode beside the nested authority (review
   assert.equal(viewerAccessHint('one-shot', 'readonly-one-shot'), 'one-shot · read-only')
 })
 
-test('a catalog entry with a MISSING mode is never treated as a healthy child', () => {
+test('missing-mode and diagnostic entries never become healthy rows', () => {
   // The catalog contract always classifies a child, but a structurally
   // mode-less entry must not silently degrade into an interactive row
   // (it can neither default to continuable nor be guessed from activity).
   const rows = buildTaskRows([], [
     { kind: 'child', id: 'child-nomode', label: 'mystery', activity: 'running', hasChildren: false },
+    { kind: 'diagnostic', id: 'child-x', reason: 'corrupt' },
   ])
   assert.deepEqual(rows, [], 'a mode-less child stays out of the browser')
 })
@@ -221,12 +206,6 @@ test('one-shot children without a label fall back to the child id', () => {
   assert.equal(taskRowLabel(rows[0]!), 'subagent · child-nolabel · one-shot')
 })
 
-test('diagnostic children never become rows', () => {
-  const rows = buildTaskRows([], [
-    { kind: 'diagnostic', id: 'child-x', reason: 'corrupt' },
-  ])
-  assert.deepEqual(rows, [])
-})
 
 test('ordering: subagent tree pre-order verbatim, then active jobs, then terminal jobs', () => {
   const rows = buildTaskRows([

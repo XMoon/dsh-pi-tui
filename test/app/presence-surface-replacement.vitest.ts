@@ -19,7 +19,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
@@ -47,8 +47,8 @@ class SmokeLlmAdapter extends (await import('@deepseek-ai/dsh-llm')).LlmAdapter 
   }
 }
 
-test('the presence revision scope survives a Surface replacement through the production wiring (RFL-012)', async (t) => {
-  const life = testLifecycle(t)
+test('the presence revision scope survives a Surface replacement through the production wiring (RFL-012)', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
   // The STRICT Host stand-in: one strictly increasing revision per Peer,

@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { PendingSubmissions, pendingSubmissionsNotReplaced } from '../../src/app/submission/pending-submission.ts'
 import { DirectSubmissionPresentation } from '../../src/app/submission/presentation.ts'
 import {
@@ -27,29 +27,16 @@ function sessionFace(pendingSubmissions: readonly unknown[]): RemoteSubmissionSe
 test('the Direct source preserves the ledger order, identity, placement, and text', () => {
   const ledger = new PendingSubmissions()
   ledger.begin({ requestId: 'req-a', placement: 'transcript', text: 'A', createdAt: 10, sessionId: 'session-a', generation: 1 })
-  ledger.begin({ requestId: 'req-b', placement: 'queued', text: 'B', createdAt: 11, sessionId: 'session-a', generation: 1 })
+  ledger.begin({ requestId: 'req-b', placement: 'queued', text: 'A', createdAt: 11, sessionId: 'session-a', generation: 1 })
   ledger.begin({ requestId: 'req-other', placement: 'queued', text: 'C', createdAt: 12, sessionId: 'session-b', generation: 1 })
 
   const source = new DirectSubmissionPresentation(ledger)
   assert.deepEqual(source.snapshot('session-a'), [
     { requestId: 'req-a', placement: 'transcript', text: 'A', createdAt: 10, attachments: [] },
-    { requestId: 'req-b', placement: 'queued', text: 'B', createdAt: 11, attachments: [] },
+    { requestId: 'req-b', placement: 'queued', text: 'A', createdAt: 11, attachments: [] },
   ])
   assert.deepEqual(source.snapshot('session-c'), [])
-})
-
-test('two same-text submissions remain identity-distinct and are never deduped by text', () => {
-  const ledger = new PendingSubmissions()
-  ledger.begin({ requestId: 'req-1', placement: 'queued', text: 'same', createdAt: 1, sessionId: 's', generation: 1 })
-  ledger.begin({ requestId: 'req-2', placement: 'queued', text: 'same', createdAt: 2, sessionId: 's', generation: 1 })
-  const items = new DirectSubmissionPresentation(ledger).snapshot('s')
-  assert.equal(items.length, 2)
-  assert.deepEqual(items.map(item => item.requestId), ['req-1', 'req-2'])
-  // A Host occurrence matching only req-1 suppresses exactly that echo.
-  assert.deepEqual(
-    pendingSubmissionsNotReplaced(items, new Set(['req-1'])).map(item => item.requestId),
-    ['req-2'],
-  )
+  assert.deepEqual(pendingSubmissionsNotReplaced(source.snapshot('session-a')!, new Set(['req-a'])).map(item => item.requestId), ['req-b'])
 })
 
 test('the Remote source maps official pending submissions and attachment labels', () => {
@@ -95,7 +82,8 @@ test('the Remote source preserves the transcript placement for an idle submissio
   ])
 })
 
-test('an unnamed image keeps a stable label', () => {  const generation = createObservableGenerationHarness()
+test('an unnamed image keeps a stable label', () => {
+  const generation = createObservableGenerationHarness()
   const source = new RemoteSubmissionPresentation(remoteSessions({
     'session-a': sessionFace([
       { requestId: 'req-1', placement: 'queued', time: 1, text: '', attachments: [{ type: 'image', value: { previewUrl: 'blob:x' } }] },

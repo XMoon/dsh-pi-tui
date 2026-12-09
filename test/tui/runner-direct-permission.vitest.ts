@@ -33,7 +33,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createDirectTspFixture, waitFor } from '../support/direct-tsp-fixture.ts'
@@ -83,8 +83,8 @@ function sessionEvents(ctx: Context, sessionId: string): readonly CommandEvent[]
 
 const stripAnsi = (line: string): string => line.replace(/\u001b\[[0-9;]*[A-Za-z]/gu, '')
 
-test('a real Shift+Tab executes exactly ONE official /permission and the pushed projection repaints', async (t) => {
-  const life = testLifecycle(t)
+test('a real Shift+Tab executes exactly ONE official /permission and the pushed projection repaints', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   // The PiTui PHYSICAL terminal: the direct fixture leaves the tty to this
   // VirtualTerminal (the same stand-in every PiTui runner suite installs).
   const vt = new VirtualTerminal(110, 32)

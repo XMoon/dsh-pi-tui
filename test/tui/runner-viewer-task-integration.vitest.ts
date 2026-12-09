@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { MessageId, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
@@ -133,8 +133,8 @@ function makeJobsFake(
   return registry
 }
 
-test('an inactive child completion during observeSession is replayed by the viewer opening cut', async (t) => {
-  const life = testLifecycle(t)
+test('an inactive child completion during observeSession is replayed by the viewer opening cut', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-viewer-opening-gap-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -321,8 +321,8 @@ test('an inactive child completion during observeSession is replayed by the view
     `child turns must remain in order: ${texts.join(' | ')}`)
 })
 
-test('an inactive child cold-resume replays its opening prefix and running activity', async (t) => {
-  const life = testLifecycle(t)
+test('an inactive child cold-resume replays its opening prefix and running activity', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-viewer-opening-live-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -418,8 +418,8 @@ test('an inactive child cold-resume replays its opening prefix and running activ
     'the exact child Agent baseline must replay after durable opening hydration')
 })
 
-test('the parent Preparing projection and child viewer lifecycle rollover stay live', async (t) => {
-  const life = testLifecycle(t)
+test('the parent Preparing projection and child viewer lifecycle rollover stay live', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-parent-preparing-viewer-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -657,8 +657,8 @@ test('the parent Preparing projection and child viewer lifecycle rollover stay l
     'a parent preview materialized behind the viewer must not return on exit')
 })
 
-test('the interactive child viewer projects its own authoritative steering and never leaks the parent subject', async (t) => {
-  const life = testLifecycle(t)
+test('the interactive child viewer projects its own authoritative steering and never leaks the parent subject', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-child-steering-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -775,8 +775,8 @@ test('the interactive child viewer projects its own authoritative steering and n
     'the parent subject is re-projected after the viewer closes')
 })
 
-test('a Job detail opened from /tasks keeps its parent mounted and live-refreshes it (jobs-only)', async (t) => {
-  const life = testLifecycle(t)
+test('a Job detail opened from /tasks keeps its parent mounted and live-refreshes it (jobs-only)', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-disposition-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -858,8 +858,8 @@ test('a Job detail opened from /tasks keeps its parent mounted and live-refreshe
     'a row that left the current projection must not dismiss the parent browser')
 })
 
-test('the runner-level Job event subscription is exactly-once and disposed with the surface (C1)', async (t) => {
-  const life = testLifecycle(t)
+test('the runner-level Job event subscription is exactly-once and disposed with the surface (C1)', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-jobs-events-lifecycle-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -917,14 +917,14 @@ test('the runner-level Job event subscription is exactly-once and disposed with 
   assert.equal(jobs.subscribeCount(), 1, 'a post-disposal emission must not create a new subscription')
 })
 
-test('job events route by semantics: output ignored, progress/stopping runtime-only, membership full (rc.1)', async (t) => {
+test('job events route by semantics: output ignored, progress/stopping runtime-only, membership full (rc.1)', { timeout: 60_000 }, async (t) => {
   // rc.1 JobEvent semantic routing: `output` (one ring append per streamed
   // chunk) is pure stream noise; `progress`/`stopping` change only JobView
   // runtime facts; only the membership vocabulary (registered/settled/
   // removed) may move the subagent catalog, whose refresh (listDescendants)
   // can read persistence — so routing matches the TaskBrowserRuntime's own
   // catalog/runtime split.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-jobs-event-routing-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1012,13 +1012,13 @@ test('job events route by semantics: output ignored, progress/stopping runtime-o
   }
 })
 
-test('Task Center membership follows the registry: settlement retains, removal disappears (rc.1)', async (t) => {
+test('Task Center membership follows the registry: settlement retains, removal disappears (rc.1)', { timeout: 60_000 }, async (t) => {
   // DSH 0.1.7 foreground shell contract in the OPEN full Task Center: a
   // `settled` event with the record RETAINED (a handed-out background
   // job) keeps the row visible as completed, while the authoritative
   // registry removal makes the row leave with the registry. The TUI keeps
   // no tombstone — `removed` IS the membership change.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-membership-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1088,8 +1088,8 @@ test('Task Center membership follows the registry: settlement retains, removal d
     `an authoritative removal must remove the row from the open Task Center:\n${view()}`)
 })
 
-test('a failed jobs read never blanks the retained Task Browser parent', async (t) => {
-  const life = testLifecycle(t)
+test('a failed jobs read never blanks the retained Task Browser parent', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-read-failure-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1151,8 +1151,8 @@ test('a failed jobs read never blanks the retained Task Browser parent', async (
     `the retained parent must keep its rows across a failed registry read:\n${view()}`)
 })
 
-test('a failed jobs read never blanks a coordinator-backed Task Browser', async (t) => {
-  const life = testLifecycle(t)
+test('a failed jobs read never blanks a coordinator-backed Task Browser', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-runtime-read-failure-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1208,8 +1208,8 @@ test('a failed jobs read never blanks a coordinator-backed Task Browser', async 
     `the coordinator-backed browser must keep its rows across a failed registry read:\n${view()}`)
 })
 
-test('a session switch never inherits the previous session cached Job rows', async (t) => {
-  const life = testLifecycle(t)
+test('a session switch never inherits the previous session cached Job rows', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-cache-switch-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1270,8 +1270,8 @@ test('a session switch never inherits the previous session cached Job rows', asy
     `session B must not inherit session A cached Job rows:\n${view()}`)
 })
 
-test('switching sessions tears down the Job status viewer with its Task Browser', async (t) => {
-  const life = testLifecycle(t)
+test('switching sessions tears down the Job status viewer with its Task Browser', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-job-viewer-switch-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1370,8 +1370,8 @@ function descendantEntry(id: string, label: string, parentId: string): SubagentD
   } as unknown as SubagentDescendantListEntry
 }
 
-test('task catalog invalidation burst coalesces recursive descendant reads', async (t) => {
-  const life = testLifecycle(t)
+test('task catalog invalidation burst coalesces recursive descendant reads', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-catalog-burst-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1506,8 +1506,8 @@ test('task catalog invalidation burst coalesces recursive descendant reads', asy
     `the absorbed invalidation count must be recorded:\n${trailingLine}`)
 })
 
-test('session switch does not let an old coalesced refresh block the new session', async (t) => {
-  const life = testLifecycle(t)
+test('session switch does not let an old coalesced refresh block the new session', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-catalog-switch-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1645,8 +1645,8 @@ test('session switch does not let an old coalesced refresh block the new session
     'the old session\'s late settle must not touch the switched-in session')
 })
 
-test('a failed coalesced catalog read still runs exactly one trailing refresh', async (t) => {
-  const life = testLifecycle(t)
+test('a failed coalesced catalog read still runs exactly one trailing refresh', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-catalog-failure-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1726,12 +1726,12 @@ async function waitForParkedQuestionFooter(vt: VirtualTerminal): Promise<string>
   }
 }
 
-test('a parked continued Question is reachable and reopenable from the Task Center', async (t) => {
+test('a parked continued Question is reachable and reopenable from the Task Center', { timeout: 60_000 }, async (t) => {
   // Addendum §16.4 (surface integration, not a source-string assertion): the
   // literal user path is park -> Task Center -> Enter -> the SAME Question
   // returns to the editor seat. The Question controller owns the authority
   // interpretation; the surface composes its attention rows into the browser.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-question-park-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1976,12 +1976,12 @@ test('a parked continued Question is reachable and reopenable from the Task Cent
 
 })
 
-test('the Direct child viewer derives its display subject from SessionStatus(childId) and never leaks the parent', async (t) => {
+test('the Direct child viewer derives its display subject from SessionStatus(childId) and never leaks the parent', { timeout: 60_000 }, async (t) => {
   // The decisive Direct application proof: the REAL Task Center/viewer entry
   // mounts the child, and the status/footer sink shows the child's OWN
   // SessionStatus facts (model/preset/permission/cwd/context/usage/todos)
   // resolved through backend.sessionReader.sessionStatus(childId).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-display-subject-l6-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2624,7 +2624,7 @@ test('the Direct child viewer derives its display subject from SessionStatus(chi
   app.setDisplayPreset('full')
 })
 
-test('a viewer follow-up refusal settles through the production viewer into the right draft sink (current merge vs stale map-only) and an accepted send restores nothing', async (t) => {
+test('a viewer follow-up refusal settles through the production viewer into the right draft sink (current merge vs stale map-only) and an accepted send restores nothing', { timeout: 60_000 }, async (t) => {
   // The connected production chain under test:
   //   TuiApp viewer follow-up (Enter in an interactive continuable viewer)
   //     -> TuiAppEvents.onSubagentSubmit (application-events.ts)
@@ -2635,7 +2635,7 @@ test('a viewer follow-up refusal settles through the production viewer into the 
   // Nothing here stubs onSubagentSubmit or calls setEditorText/
   // restoreSubagentDraft to manufacture the sink; the injected official prompt
   // surface is the only fake.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-viewer-settle-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -2830,7 +2830,7 @@ test('a viewer follow-up refusal settles through the production viewer into the 
     'the stale refusal must restore into the ADDRESSED child slot (surfaced when that child is viewed again)')
 })
 
-test('Direct viewer shows the child’s used model and follows later request headers without a registered projection', async (t) => {
+test('Direct viewer shows the child’s used model and follows later request headers without a registered projection', { timeout: 60_000 }, async (t) => {
   // The shipped `dsh-base` + TUI composition mounts `ctx.sessionProjections`
   // but registers no `modelSelection` unit (its only registrant is the API
   // SessionController row of the web bundle). Before this fix the child subject
@@ -2838,7 +2838,7 @@ test('Direct viewer shows the child’s used model and follows later request hea
   // recorded the route it really used. This test drives the REAL runner entry
   // (`/tasks` → viewer) against a registry that owns no `modelSelection` key and
   // a child Session that really logged its `request/header`.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-direct-subagent-model-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3024,13 +3024,13 @@ test('Direct viewer shows the child’s used model and follows later request hea
   assert.ok(!restored.includes('child-b-used-model'), `the child model must not linger on the main subject:\n${restored}`)
 })
 
-test('a child that USED the same route as the process default reads it through the absence branch, never as a default fill', async (t) => {
+test('a child that USED the same route as the process default reads it through the absence branch, never as a default fill', { timeout: 60_000 }, async (t) => {
   // The inherited-route case: the child's own `request/header` carries exactly
   // the process default's provider/model, so a default-fill bug would render the
   // SAME string and a broken compat read would render `model ?`. The test
   // therefore also moves the process default afterwards and requires the child
   // surface to stay on the route recorded in the child's OWN log.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-direct-model-inherited-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3129,7 +3129,7 @@ test('a child that USED the same route as the process default reads it through t
     'the subject bar still renders the child’s own used route')
 })
 
-test('PERF (plan §5): the Direct compat read adds no perceptible refresh cost on a ≥2,000-event child Session', async (t) => {
+test('PERF (plan §5): the Direct compat read adds no perceptible refresh cost on a ≥2,000-event child Session', { timeout: 60_000 }, async (t) => {
   // Every durable child event makes the viewer re-derive the display subject,
   // which invokes the Direct compat read. The compat source answers from the
   // Session's own incrementally maintained `requestHeader()` (no log scan), so
@@ -3137,7 +3137,7 @@ test('PERF (plan §5): the Direct compat read adds no perceptible refresh cost o
   // a per-event DISTRIBUTION (mean/p50/p95/max) for the same 100 appends with the
   // official `modelSelection` key absent (compat active) and present (compat
   // skipped). Numbers are printed; the assertion is a frame-budget ceiling.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-direct-model-perf-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3287,8 +3287,8 @@ test('PERF (plan §5): the Direct compat read adds no perceptible refresh cost o
 // the TUI writes to the terminal (never a `stripTerminalSequences()` shot).
 
 // Evidence level: L6 (the raw stream the TUI writes to the terminal).
-test('the real /tasks Subagent interrupt admits through the session control admission and a hostile label never reaches the terminal stream', async (t) => {
-  const life = testLifecycle(t)
+test('the real /tasks Subagent interrupt admits through the session control admission and a hostile label never reaches the terminal stream', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-task-interrupt-text-safety-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -3383,8 +3383,8 @@ test('the real /tasks Subagent interrupt admits through the session control admi
   assert.ok(!stream.includes('UFdORUQ='), 'no Host clipboard payload reaches the terminal stream')
 })
 
-test('Task Stop is admitted through the control barrier while a /new transition is frozen, and a superseded browser never dispatches again', async (t) => {
-  const life = testLifecycle(t)
+test('Task Stop is admitted through the control barrier while a /new transition is frozen, and a superseded browser never dispatches again', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-pra-task-control-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home

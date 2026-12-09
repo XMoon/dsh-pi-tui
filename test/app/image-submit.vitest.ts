@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { consumeDraftAttachments, draftHasImages } from '../../src/client/media/draft-attachments.ts'
 import { prepareUserMessage, type DirectPrepareInputDeps } from '../../src/app/submission/direct-message-preparation.ts'
@@ -90,7 +90,9 @@ test('mixed text/image draft yields ordered blocks through one batched save', as
   const store = new DraftImageStore()
   const one = staged(store, 'a.png')
   const two = staged(store, 'b.png')
-  const message = await prepareUserMessage(`see ${one.placeholder} then ${two.placeholder}`, store, depsOf())
+  const attachments = fakeAttachments()
+  const message = await prepareUserMessage(`see ${one.placeholder} then ${two.placeholder}`, store, depsOf({ attachments }))
+  assert.equal(attachments.callCount(), 1)
   assert.deepEqual(message.content.map(block => block.type), ['text', 'image', 'text', 'image'])
   const imageBlocks = message.content.filter(block => block.type === 'image')
   assert.equal((imageBlocks[0] as { attachment: { attachmentId: string } }).attachment.attachmentId, 'att-1')

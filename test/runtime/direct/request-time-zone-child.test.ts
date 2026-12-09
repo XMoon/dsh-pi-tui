@@ -30,7 +30,7 @@
  *   stream) and the caller-owned `SubagentPromptContext` (`makeSignal` plus the
  *   composition-supplied `clientTimeZone`).
  * - DELIBERATELY ABSENT: the TUI viewer surface (its submit → port wiring is
- *   proven by `test/tui/runner-viewer-task-integration.test.ts` F4-R1), a live
+ *   proven by `test/tui/runner-viewer-task-integration.vitest.ts` F4-R1), a live
  *   network transport, and the official `time-context` row (its reading of this
  *   source is proven by `test/integration/request-time-zone.test.ts`).
  *

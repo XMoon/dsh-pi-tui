@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { preparePrompt, type PreparedImageSource } from '../../src/app/submission/prepared-prompt.ts'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { probeAttachment } from '../../src/client/media/attachment/intake.ts'
@@ -68,7 +68,10 @@ function textOf(content: readonly unknown[]): string {
 }
 
 test('plain text preflights supported with the canonical text and zero attachments', async () => {
-  const serializer = new RemotePromptSerializerProduction()
+  let uploads = 0
+  const serializer = new RemotePromptSerializerProduction(undefined, {
+    async upload() { uploads += 1; throw new Error('a text-only prompt must not upload') },
+  })
   const prompt = preparePrompt('session-a', 'plain hello', { images: storeOf([]) }, 'req-1')
   const preflight = serializer.preflight(prompt)
   assert.equal(preflight.kind, 'ok')
@@ -80,6 +83,7 @@ test('plain text preflights supported with the canonical text and zero attachmen
   assert.ok(serialized.kind === 'ok')
   assert.deepEqual(serialized.content, [{ type: 'text', text: 'plain hello' }])
   assert.deepEqual(serialized.echo, { text: 'plain hello', attachments: [] })
+  assert.equal(uploads, 0)
   assert.equal(textOf(serialized.content).includes('req-1'), false,
     'the wire content never carries the local echo correlation id')
 })
@@ -94,10 +98,8 @@ test('a fresh staged image serializes its OWN bytes as an official image part', 
   )
   const preflight = serializer.preflight(prompt)
   assert.ok(preflight.kind === 'ok', JSON.stringify(preflight))
-  assert.ok(preflight.kind === 'ok')
   assert.equal(preflight.echo.attachments.length, 1)
   const serialized = await serializer.serialize(prompt, abort)
-  assert.ok(serialized.kind === 'ok')
   assert.ok(serialized.kind === 'ok')
   const imagePart = serialized.content.find(part => (part as { type: string }).type === 'image') as
     { type: 'image'; mediaType: string; data: string; name?: string }
@@ -107,7 +109,7 @@ test('a fresh staged image serializes its OWN bytes as an official image part', 
 })
 
 test('mixed text/file/image ordering and whitespace survive two file receipts in place', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-f4-mixed-')
   const files = new DraftFileStore()
   const drafts = [] as ReturnType<DraftFileStore['add']>[]
@@ -157,7 +159,7 @@ test('mixed text/file/image ordering and whitespace survive two file receipts in
 })
 
 test('a repeated file placeholder uploads once per occurrence, in order', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-f4-repeat-')
   const path = join(root, 'repeat.bin')
   writeFileSync(path, Buffer.from([9, 8, 7]))
@@ -191,7 +193,7 @@ test('a repeated file placeholder uploads once per occurrence, in order', async 
 })
 
 test('an attachment-only file prompt has no model-facing text but keeps its receipt part', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-f4-only-')
   const path = join(root, 'only.bin')
   writeFileSync(path, Buffer.from([1]))
@@ -217,23 +219,8 @@ test('an attachment-only file prompt has no model-facing text but keeps its rece
   assert.equal(serialized.echo.text, '', 'no placeholder text is fabricated into the model-facing text')
 })
 
-test('a text-only prompt never touches the file upload boundary', async () => {
-  let uploads = 0
-  const serializer = new RemotePromptSerializerProduction(undefined, {
-    async upload() {
-      uploads += 1
-      throw new Error('a text-only prompt must not upload')
-    },
-  })
-  const prompt = preparePrompt('session-a', 'plain only', { images: storeOf([]) })
-  const serialized = await serializer.serialize(prompt, abort)
-  assert.ok(serialized.kind === 'ok')
-  assert.deepEqual(serialized.content, [{ type: 'text', text: 'plain only' }])
-  assert.equal(uploads, 0)
-})
-
 test('a fresh generic file uploads its exact Client bytes and maps the Host receipt into ordered prompt parts', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-f4-serializer-')
   const path = join(root, 'report.bin')
   const source = Buffer.from('F4_SERIALIZER_BYTES_20261111')

@@ -30,7 +30,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { NO_START_CAPABILITIES, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
@@ -61,8 +61,8 @@ const REFUSAL = 'external subagent: no local session to open'
 
 const SIZES = [[120, 40], [80, 10], [44, 20]] as const
 
-for (const [columns, rows] of SIZES) test(`the REAL Task Center external leaf from the OFFICIAL parent-delivery activation at ${columns}x${rows}`, async t => {
-  const life = testLifecycle(t)
+for (const [columns, rows] of SIZES) test(`the REAL Task Center external leaf from the OFFICIAL parent-delivery activation at ${columns}x${rows}`, { timeout: 30_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-pi-tui-external-leaf-')
   const home = life.tempDir('dsh-pi-tui-external-leaf-home-')
   const previousHome = process.env.DSH_HOME

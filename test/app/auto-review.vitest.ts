@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { parse } from 'yaml'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -133,8 +133,10 @@ function resultText(result: { content?: readonly { type?: string; text?: string 
   return (result.content ?? []).map(block => block.type === 'text' ? block.text ?? '' : '').join('')
 }
 
-test('Auto Review: native allow/deny/ask/error and durable body evidence', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [B03], presets: false })
+test('Auto Review: native allow/deny/ask/error and durable body evidence', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [B03], presets: false })
   const adapter = new ScriptedAdapter()
   host.ctx.llm.registerAdapter(['scripted'], adapter)
   const approvalRequests: Array<{ outcome(): void }> = []
@@ -230,8 +232,10 @@ test('Auto Review: native allow/deny/ask/error and durable body evidence', { ski
   // The exact 14 identities remain the frozen set.
 })
 
-test('Auto Review: started PTC inner tools are reviewed; the outer run_code is not', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [B03], presets: true })
+test('Auto Review: started PTC inner tools are reviewed; the outer run_code is not', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [B03], presets: true })
   const adapter = new ScriptedAdapter()
   host.ctx.llm.registerAdapter(['scripted'], adapter)
   const approval = host.ctx.get('approval') as { setPolicy(agent: unknown, policy: 'never'): void }
@@ -294,8 +298,10 @@ test('Auto Review: started PTC inner tools are reviewed; the outer run_code is n
   assert.equal(adapter.reviewRequests.length, 0, 'the outer run_code and non-tool JS effects are not reviewed')
 })
 
-test('Auto Review: a live integration unload migrates Auto sessions and drains in-flight reviews; a restart drops the bundle', { skip }, async t => {
-  let host = await startOptionalBundleHost(t, { bundles: [B03], presets: false })
+test('Auto Review: a live integration unload migrates Auto sessions and drains in-flight reviews; a restart drops the bundle', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  let host = await startOptionalBundleHost(context, { bundles: [B03], presets: false })
   const adapter = new ScriptedAdapter()
   host.ctx.llm.registerAdapter(['scripted'], adapter)
   const permissions = host.ctx.get('permissionPresets') as {
@@ -366,8 +372,10 @@ async function waitFor(condition: () => boolean, turns = 200): Promise<void> {
   throw new Error('condition did not settle')
 }
 
-test('/permission: the real Auto preset is visible and applies through the Direct port', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [B03], presets: false })
+test('/permission: the real Auto preset is visible and applies through the Direct port', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [B03], presets: false })
   const sessionId = 'optional-bundle-b03-permission'
   const agent = await host.createAgent(SessionId(sessionId), { provider: 'scripted', model: 'review-model', cwd: join(host.root, 'work') })
   const config = new DirectPermissionConfig(host.ctx as never, id => id === sessionId ? agent : undefined)
@@ -383,8 +391,10 @@ test('/permission: the real Auto preset is visible and applies through the Direc
     'the official Auto spec pinned the ask policy')
 })
 
-test('/permission: without the bundle the Auto id is not offered and cannot be applied', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [] })
+test('/permission: without the bundle the Auto id is not offered and cannot be applied', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [] })
   const sessionId = 'optional-bundle-b03-permission-off'
   const agent = await host.createAgent(SessionId(sessionId), { provider: 'scripted', model: 'review-model', cwd: join(host.root, 'work') })
   const config = new DirectPermissionConfig(host.ctx as never, id => id === sessionId ? agent : undefined)
@@ -394,14 +404,16 @@ test('/permission: without the bundle the Auto id is not offered and cannot be a
   assert.equal(permissions.current(agent.session), 'workspace-write', 'a refused apply never changes the session')
 })
 
-test('real Host card → controller confirmation → real profile write', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [B03] })
+test('real Host card → controller confirmation → real profile write', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [B03] })
   const beforePatch = existsSync(join(host.profileDir, 'cordis.patch.yml'))
     ? readFileSync(join(host.profileDir, 'cordis.patch.yml'), 'utf8')
     : ''
   const port = new DirectPluginManagerPort(host.ctx as never)
   const harness = await openWorkspace({ columns: 140, rows: 40, port })
-  t.after(() => { try { harness.app.dispose() } catch {} })
+  t.onTestFinished(() => { try { harness.app.dispose() } catch {} })
   await harness.waitForFrame()
 
   // The REAL Host catalog card: exact name, enabled, one addressable row.
@@ -448,14 +460,16 @@ test('real Host card → controller confirmation → real profile write', { skip
   assert.equal(profileSelectsBundle(host.profileDir, B03), false, 'the real Host write deselected the bundle')
 })
 
-test('real Host row disable: shared confirmation → real setPluginEnabled', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [B03] })
+test('real Host row disable: shared confirmation → real setPluginEnabled', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(context, { bundles: [B03] })
   const beforePatch = existsSync(join(host.profileDir, 'cordis.patch.yml'))
     ? readFileSync(join(host.profileDir, 'cordis.patch.yml'), 'utf8')
     : ''
   const port = new DirectPluginManagerPort(host.ctx as never)
   const harness = await openWorkspace({ columns: 140, rows: 40, port })
-  t.after(() => { try { harness.app.dispose() } catch {} })
+  t.onTestFinished(() => { try { harness.app.dispose() } catch {} })
   await harness.waitForFrame()
 
   const card = harness.controller.model().cards.find(candidate => candidate.name === AUTO_REVIEW_BUNDLE)

@@ -1227,7 +1227,7 @@ official prompt.
 
 Regression anchors: `test/app/agent-prompt-sections.test.ts` (frozen Turn on
 real Session boundaries),
-`test/app/pi-tui-prompt-presence-wire.test.ts` (ACK-after-commit, peer
+`test/app/pi-tui-prompt-presence-wire.vitest.ts` (ACK-after-commit, peer
 identity, stale revision, untrusted Session, peer retirement),
 `test/integration/host-agent-prompt-parity.test.ts` (Direct/Host model-facing
 parity and the negative cases).

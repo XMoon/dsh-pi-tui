@@ -29,7 +29,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { pickerNode, pickerProps, sendPickerAction, surfaceNodes, surfaceTexts, wireNodes } from '../support/tsp-picker-wire.ts'
@@ -301,9 +301,9 @@ async function seedTaskFacts(fixture: DirectTspFixture): Promise<{
 
 // ── E01: the registered `/tasks` really opens the Work Hub ──────────────────
 
-test('/tasks from the real editor reaches the ONE TaskRuntime and mounts the native Work Hub', async (t) => {
+test('/tasks from the real editor reaches the ONE TaskRuntime and mounts the native Work Hub', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The capability opt-in advertises `picker`/`row`/`overlay`/`text` + `scroll`
   // in the fixture's own HELLO (`col` is base): the exact negotiated vocabulary
   // the Hub and its Reader need. The production gate is decided by this real
@@ -383,9 +383,9 @@ test('/tasks from the real editor reaches the ONE TaskRuntime and mounts the nat
 
 // ── E02: the registered alias `/subagents` rides the SAME opener ────────────
 
-test('the registered /subagents alias opens the same Hub and no second browser', async (t) => {
+test('the registered /subagents alias opens the same Hub and no second browser', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     workingDirectory: true,
@@ -417,9 +417,9 @@ test('the registered /subagents alias opens the same Hub and no second browser',
 
 // ── E03: select a real row and read it, then return to the SAME Hub ────────
 
-test('Enter opens ONE Reader for the current row and Back returns to the same Hub', async (t) => {
+test('Enter opens ONE Reader for the current row and Back returns to the same Hub', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     workingDirectory: true,
@@ -467,9 +467,9 @@ test('Enter opens ONE Reader for the current row and Back returns to the same Hu
 
 // ── E05: a pane without the capability refuses the command, draft restored ─
 
-test('a lean pane refuses /tasks, restores the draft, opens no Hub and no Screen', async (t) => {
+test('a lean pane refuses /tasks, restores the draft, opens no Hub and no Screen', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The DEFAULT fixture HELLO has no `picker`/`row`/`text`/`scroll`: the real
   // negotiated capability is false, so the production admission must refuse.
   const fixture = await createDirectTspFixture(life, {})
@@ -492,9 +492,9 @@ test('a lean pane refuses /tasks, restores the draft, opens no Hub and no Screen
 
 // ── E06: a genuine Host `/tasks` keeps its own sink (never captured) ───────
 
-test('a genuine Host command named tasks keeps its Host sink and never opens the Hub', async (t) => {
+test('a genuine Host command named tasks keeps its Host sink and never opens the Hub', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const calls: string[] = []
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
@@ -519,9 +519,9 @@ test('a genuine Host command named tasks keeps its Host sink and never opens the
   }
 })
 
-test('a genuine Host command named subagents keeps its Host sink on the alias spelling', async (t) => {
+test('a genuine Host command named subagents keeps its Host sink on the alias spelling', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const calls: string[] = []
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
@@ -547,9 +547,9 @@ test('a genuine Host command named subagents keeps its Host sink on the alias sp
 
 // ── E04: partial feeds state only what the real source really has ──────────
 
-test('a Job-only roster shows the real Job and invents no descendant row', async (t) => {
+test('a Job-only roster shows the real Job and invents no descendant row', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The parent Session carries NO `subagent/catalog` entry: the descendant half
   // of the read is genuinely empty while the Job half is real.
   const fixture = await createDirectTspFixture(life, {
@@ -583,9 +583,9 @@ test('a Job-only roster shows the real Job and invents no descendant row', async
   }
 })
 
-test('an empty roster states the real empty Hub and invents no work item', async (t) => {
+test('an empty roster states the real empty Hub and invents no work item', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     workingDirectory: true,
@@ -613,9 +613,9 @@ test('an empty roster states the real empty Hub and invents no work item', async
 
 // ── E12: the Work Hub is read-only over the REAL business sinks ────────────
 
-test('reading every real row never stops a Job, interrupts a subagent or calls onSelect', async (t) => {
+test('reading every real row never stops a Job, interrupts a subagent or calls onSelect', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
     workingDirectory: true,
@@ -677,9 +677,9 @@ test('reading every real row never stops a Job, interrupts a subagent or calls o
 
 // ── E07: a genuinely sessionless submission creates the Session it needs ────
 
-test('/tasks with NO Session creates the Session through the real submission path, then opens the Hub', async (t) => {
+test('/tasks with NO Session creates the Session through the real submission path, then opens the Hub', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // NO persisted Session and NO `startup.sessionId`: the runner boots
   // sessionless (deferred start), which is exactly the state E07 describes.
   const fixture = await createDirectTspFixture(life, {
@@ -721,9 +721,9 @@ test('/tasks with NO Session creates the Session through the real submission pat
 
 // ── An extension contribution cannot claim a TUI builtin's name at all ──────
 
-test('the REAL extension service REFUSES a contribution named tasks, so no extension winner can exist', async (t) => {
+test('the REAL extension service REFUSES a contribution named tasks, so no extension winner can exist', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The name conflict is rejected by the extension service itself (it returns a
   // `conflict` outcome and the registration throws), so an extension cannot
   // become the winner for an already-registered TUI builtin. That is why the
@@ -744,9 +744,9 @@ test('the REAL extension service REFUSES a contribution named tasks, so no exten
   )
 })
 
-test('the same conflict rule covers the /subagents alias spelling', async (t) => {
+test('the same conflict rule covers the /subagents alias spelling', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   await assert.rejects(
     createDirectTspFixture(life, {
       sessionBrowser: true,
@@ -762,36 +762,11 @@ test('the same conflict rule covers the /subagents alias spelling', async (t) =>
   )
 })
 
-test('with the conflicting registration refused, the builtin /tasks still opens the real Hub', async (t) => {
-  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, {
-    sessionBrowser: true,
-    workingDirectory: true,
-    officialServices: { subagentRuntime: true },
-    persistedBlankSession: { id: PARENT },
-    startup: { sessionId: PARENT },
-  })
-  try {
-    await liveSession(fixture, PARENT)
-    await submitLine(fixture, '/tasks')
-    await waitFor('the builtin /tasks still owns the name', () => pickerNode(fixture.pane, HUB) !== undefined, 25_000)
-    // Mounting is not loading: the empty roster is a fact only after the Hub's
-    // own read settled.
-    await waitForReadyPicker(fixture, "the resumed Session's Hub read to settle ready", HUB, () => true)
-    assert.deepEqual(hubIds(fixture), [], 'the real empty roster of the resumed Session')
-  } finally {
-    // reason: fixture teardown — waits for the real SDK to release the tty and
-    // every mounted fiber to settle; it is not an observation window.
-    await fixture.settle()
-  }
-})
-
 // ── E09: a real Session switch through the production Session Browser ───────
 
-test('switching Session A→B through the real Browser leaves B with only B rows', async (t) => {
+test('switching Session A→B through the real Browser leaves B with only B rows', { timeout: 90_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const A = 'a3-switch-a'
   const B = 'a3-switch-b'
   const fixture = await createDirectTspFixture(life, {

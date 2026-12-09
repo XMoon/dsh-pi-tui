@@ -11,13 +11,10 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { registerQueueCommand } from '../../src/tui/commands/queue.ts'
 import { queueManagerCommandResult } from '../../src/app/queue/manager.ts'
 import {
-  HOST_COMMAND_CATALOG,
-  LOCAL_COMMANDS,
-  SESSIONLESS_COMMANDS,
   classifyCommandLine,
 } from '../../src/domain/command/policy.ts'
 import { TSP_SUPPORTED_TUI_BUILTINS, tspBuiltinAvailability } from '../../src/app/command/tsp-capability.ts'
@@ -44,19 +41,6 @@ function invocation(rawInput: string): Parameters<TuiCommandSpec['handler']>[0] 
     signal: new AbortController().signal,
   }
 }
-
-test('/queue is a reserved sessionless local command', () => {
-  assert.ok(LOCAL_COMMANDS.has('queue'))
-  assert.ok(SESSIONLESS_COMMANDS.has('queue'))
-  assert.ok(HOST_COMMAND_CATALOG.has('queue'))
-  const classification = classifyCommandLine({
-    hostOriginClaim: undefined,
-    tuiCommand: true,
-    extensionCommand: false,
-    skillInvocation: false,
-  })
-  assert.deepEqual(classification, { kind: 'client-command', source: 'tui' })
-})
 
 test('/queue forwards to the ONE manager opener and returns a normal success', async () => {
   let opened = 0

@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { constants as bufferConstants } from 'node:buffer'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   ACP_SESSION_LIST_CURSOR_MAX,
   ACP_SESSION_LIST_PAGE_SIZE,

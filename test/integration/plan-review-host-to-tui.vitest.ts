@@ -22,7 +22,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -306,8 +306,10 @@ function planModeAfter(harness: Harness, index: number): { readonly active: bool
   return undefined
 }
 
-test('the official exit_plan_mode review approves through the mounted Question seat and exits plan mode only at the next accepted pre-step', { skip }, async t => {
-  const harness = await startHarness(t)
+test('the official exit_plan_mode review approves through the mounted Question seat and exits plan mode only at the next accepted pre-step', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const harness = await startHarness(context)
   const { app, adapter, agent } = harness
   assert.equal(harness.plan().active, false, 'a fresh Root Session starts outside plan mode')
 
@@ -424,8 +426,10 @@ test('the official exit_plan_mode review approves through the mounted Question s
   assert.equal(app.agent(), agent, 'the review stayed on the same live Session')
 })
 
-test('a Keep planning answer keeps plan mode active and returns the feedback text through the official tool error', { skip }, async t => {
-  const harness = await startHarness(t)
+test('a Keep planning answer keeps plan mode active and returns the feedback text through the official tool error', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const harness = await startHarness(context)
   const { app, adapter, agent } = harness
   await enterPlanMode(harness)
   adapter.scripts.push({
@@ -475,8 +479,10 @@ test('a Keep planning answer keeps plan mode active and returns the feedback tex
   }], 'the official ask resolved with the official Keep label and the authored feedback')
 })
 
-test('a dismissed review concludes the turn with approved:false and never writes a plan exit', { skip }, async t => {
-  const harness = await startHarness(t)
+test('a dismissed review concludes the turn with approved:false and never writes a plan exit', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
+  const harness = await startHarness(context)
   const { app, adapter, agent } = harness
   await enterPlanMode(harness)
   adapter.scripts.push({
@@ -518,10 +524,12 @@ test('a dismissed review concludes the turn with approved:false and never writes
   assert.doesNotMatch(app.view(), /Approve plan/u, 'the seat is really gone')
 })
 
-test('an ordinary ask_user_question keeps the generic Question/Review flow and a repeated Enter writes exactly one answer', { skip }, async t => {
+test('an ordinary ask_user_question keeps the generic Question/Review flow and a repeated Enter writes exactly one answer', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
+  const context = { after: t.onTestFinished }
   const admissions = observeAnswerAdmissions()
-  t.after(() => { admissions.dispose() })
-  const harness = await startHarness(t)
+  t.onTestFinished(() => { admissions.dispose() })
+  const harness = await startHarness(context)
   const { app, adapter, agent } = harness
   adapter.scripts.push({
     kind: 'tool',

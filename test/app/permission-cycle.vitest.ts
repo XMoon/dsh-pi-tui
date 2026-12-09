@@ -20,7 +20,7 @@
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { detachedSessionStatus } from '../../src/runtime/session-status-projection.ts'
 import { createStatusRuntime, type StatusRuntimeDeps } from '../../src/app/surface/status-runtime.ts'
@@ -125,18 +125,6 @@ function harness(options: {
   }
 }
 
-test('the gesture owner supplies NO signal of its own the composition owns the lifetime fallback', async () => {
-  // The official `/permission` command requires a signal, so the cycle must
-  // never invent one here. This owner-level test only pins that fact; the
-  // production fallback (bootstrap's runner lifetime signal) is proven on the
-  // real runner path in `runner-direct-permission.test.ts`.
-  const h = harness({ current: 'read-only' })
-  h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.deepEqual(h.applySignals, [undefined],
-    'the status owner never fabricates an AbortSignal for the gesture write')
-})
-
 test('no live scope / empty catalog / single current preset dispatch NOTHING', async () => {
   const states = [
     harness({ noScope: true }),
@@ -144,7 +132,7 @@ test('no live scope / empty catalog / single current preset dispatch NOTHING', a
     harness({ current: 'workspace-write', names: ['workspace-write'] }),
   ]
   for (const h of states) h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   for (const h of states) {
     assert.deepEqual(h.applied, [], 'an unservable gesture never reaches the official /permission line')
     assert.deepEqual(h.notices, [], 'and it reports no fabricated outcome')
@@ -154,9 +142,10 @@ test('no live scope / empty catalog / single current preset dispatch NOTHING', a
 test('the cycle computes next from the projection current and dispatches EXACTLY ONE apply', async () => {
   const h = harness({ current: 'read-only' })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(h.applied, [{ sessionId: 'session-a', presetId: 'workspace-write' }],
     'one semantic apply with the catalog-next preset')
+  assert.deepEqual(h.applySignals, [undefined], 'the gesture never invents its own cancellation lifetime')
   assert.deepEqual(h.notices.map(notice => notice.message), ['permission: workspace-write'],
     'the notice is the gesture feedback')
 })
@@ -164,7 +153,7 @@ test('the cycle computes next from the projection current and dispatches EXACTLY
 test('the shared apply primitive still lets the cycle traverse a non-standard auto preset', async () => {
   const h = harness({ current: 'workspace-write', names: ['read-only', 'workspace-write', 'auto'] })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(h.applied, [{ sessionId: 'session-a', presetId: 'auto' }],
     'the menu restriction must never narrow the Shift+Tab cycle catalog')
 })
@@ -172,7 +161,7 @@ test('the shared apply primitive still lets the cycle traverse a non-standard au
 test('selectPermission accepts ONLY the three standard ids present in the live catalog', async () => {
   const valid = harness({ current: 'read-only', names: ['read-only', 'workspace-write', 'danger-full-access', 'auto'] })
   valid.runtime.selectPermission('workspace-write')
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(valid.applied, [{ sessionId: 'session-a', presetId: 'workspace-write' }])
 
   const missing = harness({ current: 'read-only', names: ['read-only', 'auto'] })
@@ -183,7 +172,7 @@ test('selectPermission accepts ONLY the three standard ids present in the live c
   alreadyCurrent.runtime.selectPermission('workspace-write')
   const noScope = harness({ current: 'read-only', noScope: true })
   noScope.runtime.selectPermission('workspace-write')
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   for (const h of [missing, nonStandard, alreadyCurrent, noScope]) {
     assert.deepEqual(h.applied, [], 'an invalid/missing/current/live-scope-less selection never dispatches')
     assert.deepEqual(h.notices, [], 'and it never fabricates a notice')
@@ -204,7 +193,7 @@ test('selectPermission keeps the same stale-scope/transport silence as the cycle
   staleScope.runtime.selectPermission('workspace-write')
   const staleTransport = harness({ current: 'read-only', transportStaleAfterApply: true })
   staleTransport.runtime.selectPermission('workspace-write')
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(staleScope.applied, [{ sessionId: 'session-a', presetId: 'workspace-write' }])
   assert.deepEqual(staleScope.notices, [], 'a stale scope never notifies the replacement session')
   assert.deepEqual(staleTransport.applied, [{ sessionId: 'session-a', presetId: 'workspace-write' }])
@@ -218,7 +207,7 @@ test('applied does NOT install the value locally no status repaint claims the co
     commits.push(patch)
   }
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   // The legacy Direct path repaints; the authority path must NOT have
   // committed an access patch carrying the next preset (the pushed
   // projection owns the repaint).
@@ -231,7 +220,7 @@ test('applied does NOT install the value locally no status repaint claims the co
 test('a stale scope after the await notifies NOTHING (no replacement-session contamination)', async () => {
   const h = harness({ current: 'read-only', staleAfterApply: true })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.applied.length, 1, 'the write WAS dispatched (may have committed on the old session)')
   assert.deepEqual(h.notices, [], 'a stale owner repaints/notifies nothing for the replacement (§15.6)')
 })
@@ -241,7 +230,7 @@ test('a same-id transport rollover during the apply notifies NOTHING (the scope 
   // commit: the scope stays current, the transport token does not.
   const h = harness({ current: 'read-only', transportStaleAfterApply: true })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.applied.length, 1, 'the write WAS dispatched (may have committed on the old binding)')
   assert.deepEqual(h.notices, [], 'a stale transport must not notify/repaint the replacement binding (§16)')
 })
@@ -252,7 +241,7 @@ test('an indeterminate outcome reports the unknown settle truthfully (never as f
     outcome: { kind: 'indeterminate', reason: 'the permission switch was dispatched but cancelled before its result arrived' },
   })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.applied.length, 1, 'exactly one dispatch')
   assert.equal(h.notices.length, 1)
   assert.equal(h.notices[0]?.kind, 'error')
@@ -263,7 +252,7 @@ test('an indeterminate outcome reports the unknown settle truthfully (never as f
 test('an unavailable outcome surfaces truthfully (never a retry)', async () => {
   const h = harness({ current: 'read-only', outcome: { kind: 'unavailable', cause: 'permission' } })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.applied.length, 1)
   assert.equal(h.notices[0]?.kind, 'error')
   assert.match(h.notices[0]!.message, /unavailable/)
@@ -273,7 +262,7 @@ test('a rejected apply reports the failure without retrying', async () => {
   const h = harness({ current: 'workspace-write', outcome: { kind: 'throw', error: new Error('wire exploded') } })
   h.runtime.cyclePermission()
   // The owned settlement defers through runOwned's promise chain.
-  await new Promise(resolve => setTimeout(resolve, 60))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.applied.length, 1, 'exactly one dispatch — no automatic retry')
   assert.match(h.notices[0]?.message ?? '', /wire exploded/)
 })
@@ -281,7 +270,7 @@ test('a rejected apply reports the failure without retrying', async () => {
 test('danger-full-access keeps its warning severity', async () => {
   const h = harness({ current: 'workspace-write' })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(h.applied.map(entry => entry.presetId), ['danger-full-access'])
   assert.equal(h.notices[0]?.kind, 'error')
 })
@@ -289,7 +278,7 @@ test('danger-full-access keeps its warning severity', async () => {
 test('an unknown projection current cycles from the catalog start (never a guessed index)', async () => {
   const h = harness({ current: 'custom-unknown' })
   h.runtime.cyclePermission()
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(h.applied.map(entry => entry.presetId), ['read-only'],
     'an unmatched current cycles to the first catalog option')
 })

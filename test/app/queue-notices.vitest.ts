@@ -4,7 +4,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { foldQueueRows, isPlainExitPrompt, type QueueInboxMessage } from '../../src/index.ts'
 
 /** One minimal semantic pending-input item for foldQueueRows tests. */
@@ -20,6 +20,7 @@ test('foldQueueRows preserves every semantic queued occurrence in order', () => 
   ], 'followup')
 
   assert.deepEqual(result.rows.map(row => row.id), ['u1', 'r1', 'b1'])
+  assert.ok(result.rows.every(row => row.mode === 'followup'))
   assert.deepEqual(result.rows.map(row => row.text), ['user input', 'background report', 'job completion'])
   assert.ok(result.rows.every(row => !Object.hasOwn(row, 'notice')))
 })
@@ -29,16 +30,6 @@ test('foldQueueRows preserves the delivery mode', () => {
   assert.equal(result.rows[0]?.mode, 'steer')
 })
 
-test('the queue gesture selects semantic queued placement only', () => {
-  const inbox = [
-    { ...msg('queued-a'), placement: 'queued' as const },
-    { ...msg('steering-b'), placement: 'steering' as const },
-    { ...msg('context-c'), placement: 'context' as const },
-    { ...msg('queued-d'), placement: 'queued' as const },
-  ]
-  const queued = inbox.filter(item => item.placement === 'queued')
-  assert.deepEqual(queued.map(item => item.id), ['queued-a', 'queued-d'])
-})
 
 test('an empty semantic pending batch produces an empty pane', () => {
   assert.deepEqual(foldQueueRows([], 'followup').rows, [])

@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   matchPendingSubagentCall,
   subagentJobTranscriptId,
@@ -76,14 +76,7 @@ test('an unmatched label with multiple pending calls disables the auto-pop', () 
   ]
   const matched = matchPendingSubagentCall(pending, 'review c')
   assert.equal(matched, undefined, 'no match must not guess')
-  assert.equal(pending.length, 2, 'nothing is consumed on a failed match')
-})
-
-test('an absent label with multiple pending calls does not guess', () => {
-  const pending = [
-    { callId: 'c1', description: 'review a' },
-    { callId: 'c2', description: 'review b' },
-  ]
+  assert.deepEqual(pending, [{ callId: 'c1', description: 'review a' }, { callId: 'c2', description: 'review b' }], 'nothing is consumed on a failed match')
   assert.equal(matchPendingSubagentCall(pending, undefined), undefined)
   assert.equal(pending.length, 2, 'nothing is consumed without a label')
 })

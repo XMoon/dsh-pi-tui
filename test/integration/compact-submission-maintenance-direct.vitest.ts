@@ -33,7 +33,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
@@ -160,10 +160,10 @@ function turnStarts(events: readonly SessionEvent[]): SessionEvent[] {
   return events.filter(event => event.type === 'turn/start')
 }
 
-test('a queued prompt is accepted into the real Inbox during a held official compact and starts exactly one turn after it', async (t) => {
-  const life = testLifecycle(t)
+test('a queued prompt is accepted into the real Inbox during a held official compact and starts exactly one turn after it', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   host.engine.gate = summaryGate
@@ -224,10 +224,10 @@ test('a queued prompt is accepted into the real Inbox during a held official com
   assert.ok(turnStarts(settled).at(-1)!.seq > end.seq, 'that turn starts after the maintenance bracket closes')
 })
 
-test('a failed official compact summary still ends its bracket and keeps the accepted prompt deliverable once', async (t) => {
-  const life = testLifecycle(t)
+test('a failed official compact summary still ends its bracket and keeps the accepted prompt deliverable once', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   host.engine.gate = summaryGate
@@ -276,10 +276,10 @@ test('a failed official compact summary still ends its bracket and keeps the acc
     'the parked prompt starts its own turn instead of being lost or replayed')
 })
 
-test('a Session-scoped compact definition shadows the official global for its Agent and never opens the ordering window', async (t) => {
-  const life = testLifecycle(t)
+test('a Session-scoped compact definition shadows the official global for its Agent and never opens the ordering window', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   let shadowRuns = 0
   // A REAL session-scoped registration through the REAL Agent scope context:
   // the official global definition stays registered and the scoped layer wins
@@ -314,9 +314,10 @@ test('a Session-scoped compact definition shadows the official global for its Ag
   assert.equal((outcome.execution as { result: { text: string } }).result.text, 'scoped compact')
 })
 
-test('an official compact with no compactable history settles normally and never opens the ordering window', async (t) => {
+test('an official compact with no compactable history settles normally and never opens the ordering window', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   let entries = 0
   const outcome = await host.port.execute({
     sessionId: host.agent.session.id,
@@ -334,10 +335,10 @@ test('an official compact with no compactable history settles normally and never
     'the engine opened no durable compaction bracket')
 })
 
-test('aborting a held official compact closes its bracket and still delivers the prompt accepted during it', async (t) => {
-  const life = testLifecycle(t)
+test('aborting a held official compact closes its bracket and still delivers the prompt accepted during it', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   host.engine.gate = summaryGate
@@ -427,10 +428,10 @@ function inboxTexts(host: HostUnderTest): string[] {
   return host.agent.inbox.nextTurn.map(item => JSON.stringify(item))
 }
 
-test('the real Queue Manager edits a prompt accepted during a held compact to ONE effective occurrence', async (t) => {
-  const life = testLifecycle(t)
+test('the real Queue Manager edits a prompt accepted during a held compact to ONE effective occurrence', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   host.engine.gate = summaryGate
@@ -485,10 +486,10 @@ test('the real Queue Manager edits a prompt accepted during a held compact to ON
     'the refusal performed no Host write')
 })
 
-test('the real Queue Manager deletes a prompt accepted during a held compact so it is never consumed', async (t) => {
-  const life = testLifecycle(t)
+test('the real Queue Manager deletes a prompt accepted during a held compact so it is never consumed', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost()
-  t.after(() => host.dispose())
+  life.defer(() => host.dispose())
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   host.engine.gate = summaryGate
@@ -565,8 +566,8 @@ function liveSessionEvents(fixture: { readonly ctx: Context }, sessionId: string
   return sessions.get(SessionId(sessionId))?.snapshotEvents() ?? []
 }
 
-test('a TSP Enter reaches the real Host during a held official compact, while the command keeps its business lifetime', async (t) => {
-  const life = testLifecycle(t)
+test('a TSP Enter reaches the real Host during a held official compact, while the command keeps its business lifetime', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   const fixture = await createDirectTspFixture(life, { officialCompact: true })
@@ -681,8 +682,8 @@ test('a TSP Enter reaches the real Host during a held official compact, while th
   }
 })
 
-test('a real Alt+↑ recalls the prompt accepted during a held compact before the compact settles', async (t) => {
-  const life = testLifecycle(t)
+test('a real Alt+↑ recalls the prompt accepted during a held compact before the compact settles', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   // The regular PiTui physical-terminal stand-in: the direct fixture leaves the
@@ -770,8 +771,8 @@ test('a real Alt+↑ recalls the prompt accepted during a held compact before th
   }
 })
 
-test('the real /new Session publication waits for the held official compact to settle', async (t) => {
-  const life = testLifecycle(t)
+test('the real /new Session publication waits for the held official compact to settle', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const { promise: summaryGate, resolve: releaseSummary } = Promise.withResolvers<void>()
   life.defer(() => releaseSummary())
   const fixture = await createDirectTspFixture(life, { officialCompact: true })
