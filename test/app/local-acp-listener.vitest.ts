@@ -19,7 +19,7 @@ import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, r
 import { closeSync, openSync } from 'node:fs'
 import { connect, createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, vi, type TestContext } from 'vitest'
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, type SessionConfigOption } from '@agentclientprotocol/sdk'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
@@ -259,7 +259,7 @@ function ownDarwinRoot(t: TestContext, scope: LocalScope): void {
   if (!IS_DARWIN) return
   const { privateRoot } = darwinAcpSocketPaths(scope, process.getuid?.() as number)
   mkdirSync(privateRoot, { mode: 0o700 })
-  t.after(() => { rmSync(privateRoot, { recursive: true, force: true }) })
+  t.onTestFinished(() => { rmSync(privateRoot, { recursive: true, force: true }) })
 }
 
 /**
@@ -344,7 +344,7 @@ function makeScope(dir: string): LocalScope {
 
 /** One test-owned 0700 scope directory plus the LocalScope that names it. */
 function newScope(t: TestContext): { dir: string; scope: LocalScope } {
-  const dir = testLifecycle(t).tempDir('acp-scope-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-scope-')
   const scope = makeScope(dir)
   ownDarwinRoot(t, scope)
   return { dir, scope }
@@ -375,7 +375,7 @@ test('parseAcpMaxConnections defaults to 4 and rejects out-of-range or malformed
 test('a bound listener answers ACP v1 initialize with the installed bundle version and a 0600 owned socket', async t => {
   const { dir, scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
 
   const info = lstatSync(listener.socketPath)
   assert.ok(info.isSocket(), 'the socket path must be a socket')
@@ -421,7 +421,7 @@ test('initialize advertises embeddedContext only when the real Host file seam is
     const { scope } = newScope(t)
     const fake = makeFakeAccess({ fileInput })
     const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-    t.after(() => listener.close())
+    t.onTestFinished(() => listener.close())
     const client = await RawClient.open(listener.socketPath)
     try {
       initialize(client, 1)
@@ -447,7 +447,7 @@ test('an image-widened raw frame never widens the legacy embedded-resource budge
   }
   const fake = makeFakeAccess({ fileInput: true, imageLimits: limits, supportsImagePrompts: () => Promise.resolve(true) })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -496,7 +496,7 @@ test('initialize advertises the client system prompt append only for the real sc
     const agent = fake.seed('session-system-prompt', '/host')
     const registry = new AcpSessionViewRegistry(QUIET_DIAG)
     const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access, views: registry })
-    t.after(() => listener.close())
+    t.onTestFinished(() => listener.close())
     const client = await RawClient.open(listener.socketPath)
     try {
       initialize(client, 1)
@@ -567,7 +567,7 @@ test('a cancelled fresh attach during its initial config read retires the append
   })
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access, views: registry })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -627,7 +627,7 @@ test('a cancelled initial config retires the continued Form of a resumed claim a
   fake.seed('S-resume', '/host/proj')
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access, views: registry })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1, 1, { elicitation: { form: {} } })
@@ -679,7 +679,7 @@ test('two connections reuse JSON-RPC id 1 independently and one closing does not
 
   const { scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
 
   const a = await RawClient.open(listener.socketPath)
   const b = await RawClient.open(listener.socketPath)
@@ -715,7 +715,7 @@ test('two connections reuse JSON-RPC id 1 independently and one closing does not
 test('unsupported Session methods are refused by the initialize gate before the handshake and fail closed after it', async t => {
   const { scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     const cases = [
@@ -759,7 +759,7 @@ test('unsupported Session methods are refused by the initialize gate before the 
 test('without a Host Session View the lifecycle methods stay fail-closed (raw socket fallback)', async t => {
   const { scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -784,7 +784,7 @@ test('without a Host Session View the lifecycle methods stay fail-closed (raw so
 test('initialize negotiates every valid v1-schema version to protocol 1 and keeps handshakes connection-scoped', async t => {
   const { scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const two = await RawClient.open(listener.socketPath)
   const max = await RawClient.open(listener.socketPath)
   const malformedType = await RawClient.open(listener.socketPath)
@@ -847,7 +847,7 @@ test('initialize negotiates every valid v1-schema version to protocol 1 and keep
 test('a connection above maxConnections receives a bounded capacity error and is closed', async t => {
   const { scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 2, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
 
   const first = await RawClient.open(listener.socketPath)
   const second = await RawClient.open(listener.socketPath)
@@ -899,7 +899,7 @@ test('a connection whose peer stops reading is closed by its own reply-debt boun
     diag: recorded.diag,
     sessionAccess: fake.access,
   })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
 
   const victim = await RawClient.open(listener.socketPath)
   const healthy = await RawClient.open(listener.socketPath)
@@ -959,7 +959,7 @@ test('a healthy paused reader never trips the output bound: all frames wait, the
     received.push(chunk)
     receivedBytes += chunk.byteLength
   })
-  t.after(async () => {
+  t.onTestFinished(async () => {
     client.destroy()
     await server.close()
   })
@@ -1154,7 +1154,7 @@ test('the public SDK Stream reply-debt owner admits 40 and refuses the 41st befo
 test('an oversized input frame closes only that connection while a sibling stays usable', async t => {
   const { scope } = newScope(t)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
 
   const victim = await RawClient.open(listener.socketPath)
   const healthy = await RawClient.open(listener.socketPath)
@@ -1179,7 +1179,7 @@ test('an oversized input frame closes only that connection while a sibling stays
 })
 
 test('a regular file or a symlink at the socket path is refused without being deleted', async t => {
-  const fileDir = testLifecycle(t).tempDir('acp-scope-')
+  const fileDir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-scope-')
   const fileScope = makeScope(fileDir)
   ownDarwinRoot(t, fileScope)
   const filePath = publicSocketPath(fileScope)
@@ -1190,7 +1190,7 @@ test('a regular file or a symlink at the socket path is refused without being de
   )
   assert.equal(lstatSync(filePath).isFile(), true, 'the foreign regular file must not be removed')
 
-  const linkDir = testLifecycle(t).tempDir('acp-scope-')
+  const linkDir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-scope-')
   const linkScope = makeScope(linkDir)
   ownDarwinRoot(t, linkScope)
   const linkPath = publicSocketPath(linkScope)
@@ -1208,7 +1208,7 @@ test('a regular file or a symlink at the socket path is refused without being de
     const { scope } = newScope(t)
     const endpoint = darwinAcpSocketPaths(scope, process.getuid?.() as number)
     rmSync(endpoint.privateRoot, { recursive: true, force: true })
-    const target = testLifecycle(t).tempDir('acp-root-target-')
+    const target = testLifecycle({ after: t.onTestFinished }).tempDir('acp-root-target-')
     symlinkSync(target, endpoint.privateRoot)
     await assert.rejects(
       startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG }),
@@ -1238,7 +1238,7 @@ test('a regular file or a symlink at the socket path is refused without being de
 })
 
 test('a post-listen publish failure settles the raw server and preserves a foreign public path', async t => {
-  const dir = testLifecycle(t).tempDir('acp-scope-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-scope-')
   const scope = makeScope(dir)
   ownDarwinRoot(t, scope)
   const publicPath = publicSocketPath(scope)
@@ -1263,7 +1263,7 @@ test('a post-listen publish failure settles the raw server and preserves a forei
       occupant.once('error', rejectListen)
       occupant.listen(occupiedPaths.privateBindPath, () => { occupant.off('error', rejectListen); resolveListen() })
     })
-    t.after(() => new Promise<void>(resolveClose => occupant.close(() => resolveClose())))
+    t.onTestFinished(() => new Promise<void>(resolveClose => occupant.close(() => resolveClose())))
     const occupantInode = lstatSync(occupiedPaths.privateBindPath).ino
     await assert.rejects(bindRawServerAtPublicPath(occupiedScope, socket => socket.destroy()))
     assert.equal(lstatSync(occupiedPaths.privateBindPath).ino, occupantInode,
@@ -1300,7 +1300,7 @@ test('a post-listen publish failure settles the raw server and preserves a forei
 test('a live listener on the socket path is refused as in-use and never unlinked', async t => {
   const { scope } = newScope(t)
   const first = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => first.close())
+  t.onTestFinished(() => first.close())
   const inodeBefore = lstatSync(first.socketPath).ino
   await assert.rejects(
     startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG }),
@@ -1310,7 +1310,7 @@ test('a live listener on the socket path is refused as in-use and never unlinked
 })
 
 test('a stale socket left by a killed owner is reclaimed only after its identity is rechecked', async t => {
-  const dir = testLifecycle(t).tempDir('acp-scope-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-scope-')
   const scope = makeScope(dir)
   ownDarwinRoot(t, scope)
   const socketPath = publicSocketPath(scope)
@@ -1322,7 +1322,7 @@ test('a stale socket left by a killed owner is reclaimed only after its identity
     server.listen(${JSON.stringify(socketPath)}, () => { process.stdout.write('bound\\n') })
     setInterval(() => {}, 1000)
   `], { stdio: ['ignore', 'pipe', 'ignore'] })
-  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+  t.onTestFinished(() => { try { child.kill('SIGKILL') } catch {} })
   await new Promise<void>((resolveBound, rejectBound) => {
     // bounded deadline: the child must prove it bound the socket before reclaim.
     const timer = setTimeout(() => rejectBound(new Error('stale child did not bind in time')), 10_000)
@@ -1336,7 +1336,7 @@ test('a stale socket left by a killed owner is reclaimed only after its identity
   await new Promise<void>(resolveExit => child.once('exit', () => resolveExit()))
 
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -1352,7 +1352,7 @@ test('a long DSH_HOME binds through the platform short endpoint', async t => {
   // far above the kernel sun_path limit must still serve a real ACP connection:
   // Linux shortens the scope through /proc/self/fd; Darwin publishes the short
   // profile-scoped /private/tmp endpoint instead.
-  let dir = testLifecycle(t).tempDir('acp-long-home-')
+  let dir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-long-home-')
   while (Buffer.byteLength(join(dir, 'acp.sock'), 'utf8') + 1 <= 200) {
     dir = join(dir, `segment-${'x'.repeat(32)}`)
     mkdirSync(dir, { mode: 0o700 })
@@ -1362,7 +1362,7 @@ test('a long DSH_HOME binds through the platform short endpoint', async t => {
   if (IS_DARWIN) {
     ownDarwinRoot(t, scope)
     const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-    t.after(() => listener.close())
+    t.onTestFinished(() => listener.close())
     const endpoint = darwinAcpSocketPaths(scope, process.getuid?.() as number)
     assert.equal(listener.socketPath, endpoint.publicPath, 'the listener must publish the computed short endpoint')
     assert.ok(Buffer.byteLength(listener.socketPath, 'utf8') + 1 <= 104, 'the public endpoint must fit sun_path[104]')
@@ -1393,11 +1393,11 @@ test('a long DSH_HOME binds through the platform short endpoint', async t => {
   }
 
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   assert.ok(listener.socketPath.length > 108, 'the logical path must exceed the sun_path limit')
   // The client has the same sun_path limit, so it connects via its own fd.
   const clientDirFd = openSync(dir, 'r')
-  t.after(() => { try { closeSync(clientDirFd) } catch {} })
+  t.onTestFinished(() => { try { closeSync(clientDirFd) } catch {} })
   const client = await RawClient.open(`/proc/self/fd/${String(clientDirFd)}/acp.sock`)
   try {
     initialize(client, 1)
@@ -1411,7 +1411,7 @@ test('a long DSH_HOME binds through the platform short endpoint', async t => {
 })
 
 test('the Darwin endpoint formula is deterministic, profile-scoped and short', async t => {
-  const scope = makeScope(testLifecycle(t).tempDir('acp-endpoint-'))
+  const scope = makeScope(testLifecycle({ after: t.onTestFinished }).tempDir('acp-endpoint-'))
   const uid = process.getuid?.() as number
   const first = darwinAcpSocketPaths(scope, uid)
   const second = darwinAcpSocketPaths(scope, uid)
@@ -1422,7 +1422,7 @@ test('the Darwin endpoint formula is deterministic, profile-scoped and short', a
   assert.ok(Buffer.byteLength(first.publicPath, 'utf8') + 1 <= 104, 'the public path must fit sun_path[104] including its NUL')
   assert.ok(Buffer.byteLength(first.privateBindPath, 'utf8') + 1 <= 104, 'the private bind path must fit sun_path[104] including its NUL')
   // A different canonical profile scope selects a different root.
-  const other = makeScope(testLifecycle(t).tempDir('acp-endpoint-'))
+  const other = makeScope(testLifecycle({ after: t.onTestFinished }).tempDir('acp-endpoint-'))
   assert.notEqual(darwinAcpSocketPaths(other, uid).privateRoot, first.privateRoot)
 })
 
@@ -1430,9 +1430,9 @@ test('two different profile scopes bind their own endpoints at the same time', a
   const first = newScope(t)
   const second = newScope(t)
   const firstListener = await startLocalAcpListener({ scope: first.scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => firstListener.close())
+  t.onTestFinished(() => firstListener.close())
   const secondListener = await startLocalAcpListener({ scope: second.scope, maxConnections: 4, diag: QUIET_DIAG })
-  t.after(() => secondListener.close())
+  t.onTestFinished(() => secondListener.close())
 
   assert.notEqual(firstListener.socketPath, secondListener.socketPath, 'different scopes must not share an endpoint')
   const a = await RawClient.open(firstListener.socketPath)
@@ -1657,7 +1657,7 @@ test('a stale PRIVATE bind socket left by SIGKILL is recovered on the next start
     env: { ...process.env, PRIVDIR: privDir, PRIVSOCK: privSock },
     stdio: ['ignore', 'pipe', 'inherit'],
   })
-  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+  t.onTestFinished(() => { try { child.kill('SIGKILL') } catch {} })
   // bounded deadline: fail fast if the child never prints LISTENED (a real
   // readiness signal, not a blind sleep). `withTimeout` clears its own timer.
   await withTimeout(new Promise<void>((resolveReady, rejectReady) => {
@@ -2036,7 +2036,7 @@ test('a Host Session View advertises resume/close and serves new/close over the 
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     // Before initialize the SDK's own connection gate refuses the request, so
@@ -2144,7 +2144,7 @@ test('a second ACP connection cannot attach an already-held Session; invalid req
   const fake = makeFakeAccess()
   fake.seed('session-resume', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const a = await RawClient.open(listener.socketPath)
   const b = await RawClient.open(listener.socketPath)
   try {
@@ -2190,7 +2190,7 @@ test('an unknown or closed Session answers the standard not-active error on ever
     sessionHistory: sessionId => ({ header: { sessionId, cwd: '/host/proj' }, events: [] }),
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2265,7 +2265,7 @@ test('malformed HTTP declarations are refused before dispatch for new, resume an
   })
   fake.seed('http-invalid-target', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2305,7 +2305,7 @@ test('one ACP socket routes concurrent prompts and close to their exact Session'
   const fake = makeFakeAccess()
   fake.seed('session-shared-a', '/host/a')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2414,7 +2414,7 @@ test('one ACP socket admits a second new while the first is still awaiting Host 
     return createCalls === 1 ? await firstGate.promise : { kind: 'created', sessionId: 'session-second' }
   }
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2446,7 +2446,7 @@ test('one ACP socket scopes cancel to the addressed Session only', async t => {
   const fake = makeFakeAccess()
   fake.seed('session-cancel-a', '/host/a')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2499,7 +2499,7 @@ test('a single socket bounds live View slots at eight and reuses a released slot
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2566,7 +2566,7 @@ test('a same-slot request lifetime refuses a competing repeat, and close retires
     throw new AcpModelError('LOCAL_ACP_MODEL_UNAVAILABLE', 'no model catalog', -32042)
   }
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2667,7 +2667,7 @@ test('a refused competitor during a refresh never poisons the slot request bookk
   const fake = makeFakeAccess()
   fake.seed('session-counter', '/host/counter')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -2744,7 +2744,7 @@ test('a cancelled repeat load retires its fresh generation instead of replaying 
   const fake = makeFakeAccess({ sessionRead: true, sessionHistory: () => history })
   fake.seed('session-cancel-load', '/host/cancel')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   const other = await RawClient.open(listener.socketPath)
   try {
@@ -2823,7 +2823,7 @@ test('a repeat cancelled during the official resolve releases its View slot at t
   const fake = makeFakeAccess()
   fake.seed('session-resolve-cancel', '/host/resolve-cancel')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   const other = await RawClient.open(listener.socketPath)
   try {
@@ -2897,7 +2897,7 @@ test('a claim still detached-with-fence answers the retryable busy class instead
   })
   fake.seed('session-fenced', '/host/fenced')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   const other = await RawClient.open(listener.socketPath)
   try {
@@ -2937,7 +2937,7 @@ test('a refresh whose post-attach config read fails retires only its fresh gener
   const fake = makeFakeAccess()
   fake.seed('session-config-fail', '/host/cfgfail')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   const other = await RawClient.open(listener.socketPath)
   try {
@@ -2972,7 +2972,7 @@ test('eight open prompt flights keep legal close and ninth-View rejection reacha
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3040,7 +3040,7 @@ test('four slow lifecycle controls cannot make a legal close destroy the socket'
     return { kind: 'created' as const, sessionId: `held-${String(index)}` }
   }
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3125,7 +3125,7 @@ test('an Agent disposal releases only its own View and leaves the sibling Sessio
   fake.seed('session-dispose-a', '/host/a')
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access, views: registry })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3291,7 +3291,7 @@ test('session/new carries the authoritative created session id in JSON-RPC error
     },
   }
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3319,7 +3319,7 @@ test('session/new advertises HTTP MCP only with a View and forwards stdio+HTTP d
     },
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3350,7 +3350,7 @@ test('session/new rejects an invalid stdio MCP declaration before any Host works
   const { scope } = newScope(t)
   const { access } = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3384,7 +3384,7 @@ test('session/prompt admits one attached text prompt and answers the real stop r
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3451,7 +3451,7 @@ test('session/prompt keeps uninitialized, unattached, invalid and in-flight requ
   const fake = makeFakeAccess()
   fake.seed('session-resume', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     client.send({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'session-resume', prompt: [{ type: 'text', text: 'x' }] } })
@@ -3523,7 +3523,7 @@ test('a physical connection end with an in-flight prompt never affects an indepe
   fake.seed('session-a', '/host/a')
   fake.seed('session-b', '/host/b')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const a = await RawClient.open(listener.socketPath)
   const b = await RawClient.open(listener.socketPath)
   try {
@@ -3574,7 +3574,7 @@ test('session/cancel over the real socket removes the exact queued message and a
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3621,7 +3621,7 @@ test('an approval of the ACP-owned turn arrives as a REVERSE session/request_per
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3677,7 +3677,7 @@ test('permission requests on one socket stay on their exact Session', async t =>
   const fake = makeFakeAccess()
   fake.seed('session-permission-a', '/host/a')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -3753,7 +3753,7 @@ test('a TUI-owned approval never reaches the ACP connection and a second Session
   fake.seed('session-tui-owned', '/host/a')
   fake.seed('session-other', '/host/b')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const a = await RawClient.open(listener.socketPath)
   const b = await RawClient.open(listener.socketPath)
   try {
@@ -3966,7 +3966,7 @@ test('LC-01 (UDS): an unconfirmed unclaimed cancellation fails the first AND the
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const a = await RawClient.open(listener.socketPath)
   try {
     initialize(a, 1)
@@ -4021,7 +4021,7 @@ test('a same-id edit stays pending over UDS, true removal settles, and a later b
   const fake = makeFakeAccess()
   const agent = fake.seed('session-checkpoint', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4089,7 +4089,7 @@ test('an unconfirmed A close stays fail-closed while B continues on the same soc
   const fake = makeFakeAccess()
   fake.seed('session-unconfirmed-a', '/host/a')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4143,7 +4143,7 @@ test('LC-02 (UDS): a disconnect keeps the unconfirmed obligation and the observe
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const a = await RawClient.open(listener.socketPath)
   fake.seed('session-lc2', '/host/proj')
   initialize(a, 1)
@@ -4230,7 +4230,7 @@ test('initialize advertises image only when Host capability and usable limits ag
   const limits = { maxImageBytes: 64, maxImagesPerMessage: 2, maxMessageImageBytes: 300, mediaTypes: ['image/png'] }
   const imageFake = makeFakeAccess({ imageLimits: limits, supportsImagePrompts: () => Promise.resolve(true) })
   const imageListener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: imageFake.access })
-  t.after(() => imageListener.close())
+  t.onTestFinished(() => imageListener.close())
   const client = await RawClient.open(imageListener.socketPath)
   try {
     initialize(client, 1)
@@ -4247,7 +4247,7 @@ test('initialize advertises image only when Host capability and usable limits ag
   const noStoreFake = makeFakeAccess({ supportsImagePrompts: () => Promise.resolve(true) })
   const noStoreScope = newScope(t).scope
   const noStoreListener = await startLocalAcpListener({ scope: noStoreScope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: noStoreFake.access })
-  t.after(() => noStoreListener.close())
+  t.onTestFinished(() => noStoreListener.close())
   const noStoreClient = await RawClient.open(noStoreListener.socketPath)
   try {
     initialize(noStoreClient, 1)
@@ -4268,7 +4268,7 @@ test('pipelined Session operations stay uninitialized until asynchronous image c
   })
   fake.seed('session-pipeline', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4297,7 +4297,7 @@ test('an uninitialized sibling keeps the text-only input cap while an image conn
   const limits = { maxImageBytes: 64, maxImagesPerMessage: 2, maxMessageImageBytes: 300, mediaTypes: ['image/png'] }
   const fake = makeFakeAccess({ imageLimits: limits, supportsImagePrompts: () => Promise.resolve(true) })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const imageConnection = await RawClient.open(listener.socketPath)
   const textSibling = await RawClient.open(listener.socketPath)
   try {
@@ -4340,7 +4340,7 @@ test('a fragmented image prompt frame above 1 MiB reaches the attached View inta
   const fake = makeFakeAccess({ imageLimits: limits, supportsImagePrompts: () => Promise.resolve(true) })
   fake.seed('session-image', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4497,7 +4497,7 @@ test('the derived frame budget accepts exactly its bound and rejects one byte ab
   fake.seed('session-at', '/host/proj')
   fake.seed('session-above', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
 
   const accepted = await RawClient.open(listener.socketPath)
   const rejected = await RawClient.open(listener.socketPath)
@@ -4537,7 +4537,7 @@ test('PO-4C C-L5-01: committed output images are delivered even when the connect
     },
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4632,7 +4632,7 @@ test('PO-4C C-L5-02: a derived outbound budget carries one complete ACP image fr
     readOutputImage: async () => ({ data: imageBytes, mediaType: 'image/png' }),
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4701,7 +4701,7 @@ test('PO-4C C-L5-02: a frame above the derived budget closes only that connectio
     readOutputImage: async () => ({ data: imageBytes, mediaType: 'image/png' }),
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: recorded.diag, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4746,8 +4746,8 @@ test('PO-4C C-L5-03: a slow reader is closed by the bounded chunked drain while 
   // The drain deadline is the ONE timer this test drives: the mocked clock
   // proves the writer really waited for kernel drain instead of rejecting on
   // the frame cap, so every wait below uses immediate event-loop turns.
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  vi.useFakeTimers({ toFake: ['setTimeout'] })
+  t.onTestFinished(() => vi.useRealTimers())
   const waitForImmediate = async <T>(read: () => T | undefined, label: string): Promise<T> => {
     for (let attempt = 0; attempt < 50_000; attempt += 1) {
       const value = read()
@@ -4767,7 +4767,7 @@ test('PO-4C C-L5-03: a slow reader is closed by the bounded chunked drain while 
     readOutputImage: async () => ({ data: imageBytes, mediaType: 'image/png' }),
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: recorded.diag, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const victim = await RawClient.open(listener.socketPath)
   const healthy = await RawClient.open(listener.socketPath)
   try {
@@ -4808,11 +4808,11 @@ test('PO-4C C-L5-03: a slow reader is closed by the bounded chunked drain while 
     const sawBackpressure = (): boolean => recorded.warnings.some(warning => warning.code === 'LOCAL_ACP_OUTPUT_BACKPRESSURE')
     for (let attempt = 0; attempt < 400 && !sawBackpressure(); attempt += 1) {
       await new Promise<void>(resolveTick => setImmediate(resolveTick))
-      t.mock.timers.tick(30_000)
+      vi.advanceTimersByTime(30_000)
     }
     assert.equal(sawBackpressure(), true, 'the bounded drain closed the slow reader with the existing backpressure class')
     // A paused reader only observes its peer's close once it reads again.
-    t.mock.timers.reset()
+    vi.useRealTimers()
     victim.resume()
     await withTimeout(victim.closed, 10_000, 'the dead slow-reader connection is observed by its client')
     // The sibling connection is entirely unaffected.
@@ -4855,7 +4855,7 @@ test('ACP v1 config options are served over the real socket for new/resume/set_c
   })
   fake.seed('session-config', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -4978,7 +4978,7 @@ test('a model reply whose fenced cut is invalidated during its held read returns
   })
   fake.seed('session-reply-order', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5046,7 +5046,7 @@ test('ACP v1 modes and the negotiated boolean config option are served on the of
   })
   fake.seed('session-modes', '/host/modes')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1, 1, { session: { configOptions: { boolean: {} } } })
@@ -5103,7 +5103,7 @@ test('legacy session/set_mode rejects an unknown mode id with the config invalid
   })
   fake.seed('session-bad-mode', '/host/modes')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5137,7 +5137,7 @@ test('model options and config updates stay scoped to their Session on one socke
   })
   fake.seed('session-model-a', '/host/a')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5200,7 +5200,7 @@ test('the initial attach response is submitted before any config notification af
   })
   fake.seed('session-attach-order', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5251,7 +5251,7 @@ test('a concurrent close during resume config read propagates STALE instead of a
   })
   fake.seed('session-close-race', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5301,7 +5301,7 @@ test('an omitted initial full list retains its dirty fact and converges to the n
   })
   fake.seed('session-omitted-dirty', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5353,7 +5353,7 @@ test('a rejected optional catalog read after concurrent close propagates STALE, 
   })
   fake.seed('session-reject-race', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5387,7 +5387,7 @@ test('an unexpected optional-model-read error never becomes a successful attach'
   })
   fake.seed('session-generic-error', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5433,7 +5433,7 @@ test('G-ACP2-PR1 QU-01 wire: an owned question becomes ONE standard form elicita
     answerContinued: () => ({ kind: 'queued' }),
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1, 1, { elicitation: { form: {} } })
@@ -5515,7 +5515,7 @@ test('G-ACP2-PR1 QU-01 wire: a connection WITHOUT form capability never receives
   const { scope } = newScope(t)
   const fake = makeFakeAccess({ questionService: true })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1) // no elicitation capability negotiated
@@ -5559,7 +5559,7 @@ test('G-ACP2-PR1 QU-04 wire: session/resume offers the official continued questi
   })
   fake.seed('S-resume', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1, 1, { elicitation: { form: {} } })
@@ -5595,7 +5595,7 @@ test('G-ACP2-PR1 LC-01 wire: a physical socket end releases the outstanding form
     answerContinued: () => ({ kind: 'queued' }),
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   initialize(client, 1, 1, { elicitation: { form: {} } })
   await client.next()
@@ -5627,7 +5627,7 @@ test('G-ACP2-PR1 ST-01 wire: transient deltas reach the ACP client before the du
   const { scope } = newScope(t)
   const fake = makeFakeAccess()
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5691,7 +5691,7 @@ test('G-ACP2-PR2 LIST-01 wire: the authorized root roster is listed without acti
     ],
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5756,7 +5756,7 @@ test('G-ACP2-PR2 LOAD-01 wire: session/load replays the canonical history before
   })
   fake.seed('loaded', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5834,7 +5834,7 @@ test('PR4D wire: the connection frozen frame budget bounds a load file and the v
   })
   fake.seed('wire-file', '/host/proj')
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: fake.access })
-  t.after(() => listener.close())
+  t.onTestFinished(() => listener.close())
   const client = await RawClient.open(listener.socketPath)
   try {
     initialize(client, 1)
@@ -5882,7 +5882,7 @@ test('PR4D wire: the connection frozen frame budget bounds a load file and the v
   })
   oversized.seed('wire-big', '/host/proj')
   const bigListener = await startLocalAcpListener({ scope: oversizedScope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: oversized.access })
-  t.after(() => bigListener.close())
+  t.onTestFinished(() => bigListener.close())
   const bigClient = await RawClient.open(bigListener.socketPath)
   try {
     initialize(bigClient, 1)
@@ -5900,13 +5900,13 @@ test('PR4D wire: the connection frozen frame budget bounds a load file and the v
 
 
 test('the live ACP status route reports changing while a real controller mutation is unsettled', async t => {
-  const dir = testLifecycle(t).tempDir('acp-controller-changing-')
+  const dir = testLifecycle({ after: t.onTestFinished }).tempDir('acp-controller-changing-')
   const scope = makeScope(dir)
   const barrier = join(dir, 'acp-mutation.barrier')
   const previousBarrier = process.env.SPLIT_PROCESS_HOST_ACP_MUTATION_BARRIER
   let controller: AcpControlController | undefined
   let released = false
-  t.after(async () => {
+  t.onTestFinished(async () => {
     let closed = false
     try {
       if (controller !== undefined) {

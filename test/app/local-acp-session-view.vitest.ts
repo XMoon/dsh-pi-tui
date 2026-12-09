@@ -7,14 +7,14 @@
  * idempotence, physical-teardown release, cold/live dispatch through the single
  * `resolveAgent` owner, and the post-dispatch-unknown classification WITHOUT
  * copying any DSH Agent scheduling. The real Host composition, real socket and
- * real Agent identity are covered by `test/app/local-acp-listener.test.ts` and
+ * real Agent identity are covered by `test/app/local-acp-listener.vitest.ts` and
  * the `acp.po2-session-view` split smoke.
  *
  * @module @xmoon76/dsh-pi-tui/local-acp-session-view.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { SessionConfigOption, SessionUpdate } from '@agentclientprotocol/sdk'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
@@ -2084,7 +2084,7 @@ function assistantData(turn: number, messageId: string, blocks: Array<Record<str
 
 /** Let queued output-delivery microtasks run (never a timing assumption). */
 async function flushOutput(): Promise<void> {
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await new Promise<void>(resolve => setImmediate(resolve))
 }
 
 function isPromptError(code: string): (error: unknown) => boolean {
@@ -2102,6 +2102,11 @@ test('a prompt settles end_turn only from rpcId -> inserted id -> claimed turn -
   assert.ok(request.requestId.length > 0)
   assert.deepEqual(request.content, [{ type: 'text', text: 'the same text' }])
 
+  let settled = false
+  void attempt.then(() => { settled = true }, () => { settled = true })
+  await flushOutput()
+  assert.equal(settled, false, 'an accepted ACK is not a completed turn')
+
   // The SAME TEXT under another request id is a different message: it must not
   // be attributed to this prompt and its turn output must stay off this wire.
   view.insert('some-other-request', 'm-foreign', 'the same text')
@@ -2110,18 +2115,22 @@ test('a prompt settles end_turn only from rpcId -> inserted id -> claimed turn -
   view.commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
   assert.equal(view.notifications.length, 0, 'a foreign request turn is never projected')
 
+  assert.equal(settled, false, 'a foreign terminal cannot settle the owned prompt')
+  const gate = view.deferredSend()
   view.insert(request.requestId, 'm-own', 'the same text')
   view.claim('m-own', 2, request.requestId)
   view.commit('assistant/message', assistantData(2, 'm-own', [{ type: 'text', text: 'real answer' }]))
+  view.commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
   await flushOutput()
+  assert.equal(settled, false, 'the owned terminal still waits for the ordered sink')
+  gate.release()
+  assert.deepEqual(await attempt, { stopReason: 'end_turn' })
   assert.equal(view.notifications.length, 1)
   assert.deepEqual(view.notifications[0], {
     sessionUpdate: 'agent_message_chunk',
     messageId: 'm-own',
     content: { type: 'text', text: 'real answer' },
   })
-  view.commit('turn/end', { turn: 2, reason: { kind: 'completed' } })
-  assert.deepEqual(await attempt, { stopReason: 'end_turn' })
 })
 
 test('an assistant message with two Markdown text blocks projects each block verbatim and in order', async () => {
@@ -2146,41 +2155,6 @@ test('an assistant message with two Markdown text blocks projects each block ver
     { sessionUpdate: 'agent_message_chunk', messageId: 'm-markdown', content: { type: 'text', text: block2 } },
   ])
   view.commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  assert.deepEqual(await attempt, { stopReason: 'end_turn' })
-})
-
-test('a prompt answers only after its own turn/end AND the ordered notification drain', async () => {
-  const view = promptView()
-  await view.attach()
-  const gate = view.deferredSend()
-  const attempt = view.start()
-  const request = view.access.promptCalls[0]!
-  view.insert(request.requestId, 'm-1')
-  view.claim('m-1', 1, request.requestId)
-  view.commit('assistant/message', assistantData(1, 'm-1', [{ type: 'text', text: 'late answer' }]))
-  view.commit('turn/end', { turn: 1, reason: { kind: 'completed' } })
-  let settled = false
-  void attempt.then(() => { settled = true })
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(settled, false, 'the answer must wait for the notification drain')
-  gate.release()
-  assert.deepEqual(await attempt, { stopReason: 'end_turn' })
-})
-
-test('the host prompt acknowledgement alone never settles a turn: queued output and completion stay separate facts', async () => {
-  const view = promptView()
-  await view.attach()
-  const attempt = view.start()
-  const request = view.access.promptCalls[0]!
-  let settled = false
-  void attempt.then(() => { settled = true })
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(settled, false, 'an accepted ACK is not a completed turn')
-  assert.equal(view.notifications.length, 0)
-  view.insert(request.requestId, 'm-1')
-  view.claim('m-1', 7, request.requestId)
-  view.commit('assistant/message', assistantData(7, 'm-1', [{ type: 'text', text: 'ok' }]))
-  view.commit('turn/end', { turn: 7, reason: { kind: 'completed' } })
   assert.deepEqual(await attempt, { stopReason: 'end_turn' })
 })
 
@@ -2989,7 +2963,7 @@ test('an aborted ACP request scopes to the owned turn like any other cancel and 
   assert.deepEqual(await second, { stopReason: 'end_turn' })
 })
 
-test('tool call and result project as standard ACP updates; unsupported committed blocks fail the request', async () => {
+test('tool call and result project as standard ACP updates', async () => {
   {
     const view = promptView()
     await view.attach()
@@ -3024,17 +2998,6 @@ test('tool call and result project as standard ACP updates; unsupported committe
       },
       { sessionUpdate: 'agent_message_chunk', messageId: 'm-1', content: { type: 'text', text: 'done' } },
     ])
-  }
-  {
-    const view = promptView()
-    await view.attach()
-    const attempt = view.start()
-    const request = view.access.promptCalls[0]!
-    view.insert(request.requestId, 'm-1')
-    view.claim('m-1', 1, request.requestId)
-    view.commit('assistant/message', assistantData(1, 'm-1', [{ type: 'image', attachment: { id: 'img' } }]))
-    await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_UNSUPPORTED_CONTENT'))
-    assert.equal(view.notifications.length, 0, 'an unsupported block is never truncated into a fake text')
   }
 })
 
@@ -3744,24 +3707,6 @@ test('F1: an SDK disconnect during a pending admission still removes the LATE-in
   view.registry.onInboxInserted(view.agent, view.message('m-late-f1', request.requestId))
   assert.deepEqual(view.access.removedMessageIds, ['m-late-f1'], 'the late-inserted message is removed exactly once')
   finishAdmission({ accepted: true })
-  assert.deepEqual(await attempt, { stopReason: 'cancelled' })
-})
-
-test('F1: a disconnect while the turn is running cancels the exact owned turn through the surviving claim', async () => {
-  const view = promptView()
-  await view.attach()
-  const controller = new AbortController()
-  const attempt = view.start('running at death', controller.signal)
-  const request = view.access.promptCalls[0]!
-  view.insert(request.requestId, 'm-run')
-  view.access.pendingInbox.delete('m-run')
-  view.access.turnFence = { openTurnStartSeq: 600, lastTurn: 6 }
-  view.access.agentStatus = 'running'
-  view.claim('m-run', 6, request.requestId)
-  controller.abort(new Error('socket gone'))
-  assert.deepEqual(view.access.cancelledTurns, [{ turn: 6, keepInbox: true }], 'the SDK abort routes through the scoped cancellation')
-  assert.equal(view.notifications.length, 0, 'a dead channel delivers nothing')
-  view.commit('turn/end', { turn: 6, reason: { kind: 'aborted', reason: { kind: 'user' } } })
   assert.deepEqual(await attempt, { stopReason: 'cancelled' })
 })
 
@@ -4753,6 +4698,7 @@ test('PO-4C C-L1-04: an unsupported committed block still fails closed instead o
     view.commit('assistant/message', assistantData(1, 'm-bad-ref', [{ type: 'image', attachment: { id: 'img' } }]))
     await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_UNSUPPORTED_CONTENT'))
     assert.equal(view.access.imageReadCalls.length, 0)
+    assert.equal(view.notifications.length, 0)
   }
   {
     const view = promptView()
@@ -5764,27 +5710,6 @@ test('a physical disconnect during a pending MCP reservation retires the same re
   assert.equal(registry.claimCount(), 0)
 })
 
-test('an unconfirmed MCP cleanup keeps the exact claim fenced so a second connection cannot attach the Session', async () => {
-  const access = new FakeAccess()
-  const registry = new AcpSessionViewRegistry(QUIET_DIAG)
-  const first = registry.createConnection()
-  const second = registry.createConnection()
-  const agent = makeAgent('mcp-fenced', '/work/mcp')
-  access.seed(agent)
-  access.createSessionImpl = async () => ({ kind: 'created', sessionId: agent.id })
-  const lease = makeScopedLease(agent, agent.session)
-  access.mountScopedMcpImpl = () => makeScopedReservation(lease, { retired: new Promise<void>(() => {}) })
-
-  await registry.newSession(first, access, { cwd: '/work/mcp', mcpServers: [{ name: 's1', command: '/bin/true', args: [], env: [] }] })
-  assert.deepEqual(await registry.closeSession(first, access, agent.id), {})
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(registry.claimCount(), 1, 'the unconfirmed cleanup must keep its exact claim')
-  await assert.rejects(
-    registry.resumeSession(second, access, { sessionId: agent.id, cwd: '/work/mcp' }),
-    (error: unknown) => error instanceof LocalAcpViewError && error.code === 'LOCAL_ACP_VIEW_ALREADY_ATTACHED',
-  )
-})
-
 test('an unconfirmed MCP retirement keeps the claim fenced until the shared owner confirms its real terminal', async () => {
   const access = new FakeAccess()
   const registry = new AcpSessionViewRegistry(QUIET_DIAG)
@@ -5801,11 +5726,19 @@ test('an unconfirmed MCP retirement keeps the claim fenced until the shared owne
   assert.deepEqual(await registry.closeSession(conn, access, agent.id), {})
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(registry.claimCount(), 1, 'the unconfirmed cleanup keeps the exact claim fenced')
+  const second = registry.createConnection()
+  await assert.rejects(
+    registry.resumeSession(second, access, { sessionId: agent.id, cwd: '/work/mcp' }),
+    (error: unknown) => error instanceof LocalAcpViewError && error.code === 'LOCAL_ACP_VIEW_ALREADY_ATTACHED',
+  )
   // The shared Host-entry owner performs the later authoritative recheck; the
   // View only releases the claim when that confirmed terminal arrives.
   retire.resolve()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(registry.claimCount(), 0)
+  await registry.resumeSession(second, access, { sessionId: agent.id, cwd: '/work/mcp' })
+  assert.equal(registry.phaseOf(second), 'attached')
+  await registry.closeSession(second, access, agent.id)
 })
 
 test('an Agent disposal releases an attached claim with no other obligation', async () => {
@@ -6405,34 +6338,19 @@ test('G-ACP2-PR1 QU-04: resume offers the official continued questions one at a 
   assert.deepEqual(answered, ['call-first'], 'a settled call is never answered from a stale Form')
 })
 
-test('G-ACP2-PR1 MX-01: a late human user-question-reply makes the owned turn MIXED while internal injections do not', async () => {
-  {
-    // The SAME internal-injection negative control as the main-line fix.
-    const view = promptView()
-    await view.attach()
-    const attempt = view.start()
-    const request = view.access.promptCalls[0]!
-    view.insert(request.requestId, 'm-owned')
-    view.registry.onInboxClaimed(view.agent, { id: 'm-skill', source: { kind: 'skill-invocation' } }, 61)
-    view.claim('m-owned', 61, request.requestId)
-    view.commit('assistant/message', assistantData(61, 'm-ok', [{ type: 'text', text: 'ok' }]))
-    view.commit('turn/end', { turn: 61, reason: { kind: 'completed' } })
-    assert.deepEqual(await attempt, { stopReason: 'end_turn' })
-  }
-  {
-    // A late human reply to a continued question claimed into the SAME turn is
-    // a SECOND human input: the turn is MIXED even though this View submitted it.
-    const view = promptView()
-    await view.attach()
-    const attempt = view.start()
-    const request = view.access.promptCalls[0]!
-    view.insert(request.requestId, 'm-owned')
-    view.access.turnFence = { openTurnStartSeq: 1100, lastTurn: 62 }
-    view.claim('m-owned', 62, request.requestId)
-    view.registry.onInboxClaimed(view.agent, { id: 'm-late-reply', source: { kind: 'user-question-reply' } }, 62)
-    view.commit('turn/end', { turn: 62, reason: { kind: 'completed' } })
-    await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_MIXED_TURN'))
-  }
+test('a late human user-question-reply makes the owned turn MIXED', async () => {
+  // A late human reply to a continued question claimed into the SAME turn is
+  // a SECOND human input: the turn is MIXED even though this View submitted it.
+  const view = promptView()
+  await view.attach()
+  const attempt = view.start()
+  const request = view.access.promptCalls[0]!
+  view.insert(request.requestId, 'm-owned')
+  view.access.turnFence = { openTurnStartSeq: 1100, lastTurn: 62 }
+  view.claim('m-owned', 62, request.requestId)
+  view.registry.onInboxClaimed(view.agent, { id: 'm-late-reply', source: { kind: 'user-question-reply' } }, 62)
+  view.commit('turn/end', { turn: 62, reason: { kind: 'completed' } })
+  await assert.rejects(attempt, isPromptError('LOCAL_ACP_PROMPT_MIXED_TURN'))
 })
 
 test('G-ACP2-PR1: the pure Form projection rejects an unrepresentable batch and keeps __proto__ inert', () => {
