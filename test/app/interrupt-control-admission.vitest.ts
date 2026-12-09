@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createUserShell } from '../../src/app/submission/user-shell.ts'
 import { createExitIntentFacts } from '../../src/app/bootstrap/exit-facts.ts'
 import { createExitIntentCoordinator } from '../../src/app/bootstrap/exit-intent.ts'

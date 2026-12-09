@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mergeDraft } from '../../src/app/submission/steer.ts'
 import { createSessionScopeAuthority } from '../../src/app/session/scope.ts'
 import {

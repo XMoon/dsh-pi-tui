@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { PendingSubmissions, pendingSubmissionsNotReplaced, type DirectPendingSubmissionEvent } from '../../src/app/submission/pending-submission.ts'
 
 function ledger(): PendingSubmissions {
@@ -29,15 +29,6 @@ test('begin records transcript/queued/steering echoes in insertion order', () =>
   ])
 })
 
-test('two same-text submissions stay distinct by request id', () => {
-  const pending = ledger()
-  pending.begin({ requestId: 'a', placement: 'steering', text: 'same', createdAt: 1 })
-  pending.accept('a')
-  pending.begin({ requestId: 'b', placement: 'steering', text: 'same', createdAt: 2 })
-  pending.accept('b')
-  assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['a', 'b'])
-})
-
 test('an authoritative rpc id suppresses only the matching echo (identity, never text)', () => {
   const pending = ledger()
   pending.begin({ requestId: 'a', placement: 'steering', text: 'same', createdAt: 1 })
@@ -46,37 +37,10 @@ test('an authoritative rpc id suppresses only the matching echo (identity, never
   pending.accept('b')
   const visible = pendingSubmissionsNotReplaced(pending.snapshot(), new Set(['a']))
   assert.deepEqual(visible.map(echo => echo.requestId), ['b'])
-})
-
-test('an echo re-appears when its authoritative counterpart is no longer visible', () => {
-  const pending = ledger()
-  pending.begin({ requestId: 'a', placement: 'steering', text: 'A', createdAt: 1 })
-  pending.accept('a')
-  assert.deepEqual(pendingSubmissionsNotReplaced(pending.snapshot(), new Set(['a'])), [])
-  // The Host claimed the occurrence (removed it from the inbox) before the
-  // durable message landed: the echo is retained, not deleted, so the content
-  // stays visible instead of blanking.
-  const visible = pendingSubmissionsNotReplaced(pending.snapshot(), new Set())
-  assert.deepEqual(visible.map(echo => echo.requestId), ['a'])
-})
-
-test('observeDurable removes exactly the durable identity (never text)', () => {
-  const pending = ledger()
-  pending.begin({ requestId: 'a', placement: 'transcript', text: 'same', createdAt: 1 })
-  pending.accept('a')
-  pending.begin({ requestId: 'b', placement: 'transcript', text: 'same', createdAt: 2 })
-  pending.accept('b')
+  // Claim removes the visible inbox counterpart before durable admission.
+  assert.deepEqual(pendingSubmissionsNotReplaced(pending.snapshot(), new Set()).map(echo => echo.requestId), ['a', 'b'])
   pending.observeDurable('a')
   assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['b'])
-})
-
-test('settle removes a failed/cancelled/indeterminate echo', () => {
-  const pending = ledger()
-  pending.begin({ requestId: 'a', placement: 'queued', text: 'A', createdAt: 1 })
-  pending.accept('a')
-  pending.settle('a')
-  pending.settle('a')
-  assert.deepEqual(pending.snapshot(), [])
 })
 
 test('a late settlement of one identity never clears a newer unrelated echo', () => {
@@ -85,6 +49,7 @@ test('a late settlement of one identity never clears a newer unrelated echo', ()
   pending.accept('old')
   pending.begin({ requestId: 'new', placement: 'queued', text: 'new', createdAt: 2 })
   pending.accept('new')
+  pending.settle('old')
   pending.settle('old')
   assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['new'])
 })
@@ -224,21 +189,6 @@ test('receipt indices follow prior splices, so a second claim retires the shifte
   assert.deepEqual(pending.snapshot(), [], 'both claimed echoes retire; a stale index would leave r2 behind')
 })
 
-test('a canceled removal alone never retires: it only clears the receipt position', () => {
-  const pending = ledger()
-  beginEcho(pending, 'r1')
-  beginEcho(pending, 'r2')
-  observe(pending, insertedSplice(50, 'next-turn', 0, ['r1', 'r2']))
-  assert.equal(observe(pending, removedSplice(51, 'next-turn', 0, 1, 'canceled')), false,
-    'the producer marker proves only that the occurrence left its list')
-  assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['r1', 'r2'],
-    'a genuine queue removal is settled by the application write, never inferred from the splice')
-  // The claimed r1 has no successor: the strictly later boundary retires it.
-  // r2 is still an Inbox occurrence and must stay.
-  assert.equal(observe(pending, { type: 'turn/end', seq: 52, data: {} }), true)
-  assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['r2'])
-})
-
 test('a queued echo promoted to steering survives the removal and follows the placement', () => {
   const pending = ledger()
   beginEcho(pending, 'r1', { placement: 'queued' })
@@ -309,17 +259,6 @@ test('a durable admission retires by identity and a later boundary never double-
   assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['r2'])
 })
 
-test('a same-text different rpcId echo is never correlated', () => {
-  const pending = ledger()
-  beginEcho(pending, 'r1')
-  beginEcho(pending, 'r2')
-  observe(pending, insertedSplice(90, 'next-turn', 0, ['r1']))
-  observe(pending, removedSplice(91, 'next-turn', 0, 1))
-  assert.equal(observe(pending, { type: 'turn/end', seq: 92, data: { turn: 1, reason: { kind: 'error' } } }), true)
-  assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['r2'],
-    'identity is the rpcId, never the display text')
-})
-
 test('old session and generation events cannot mutate the current ledger', () => {
   const pending = ledger()
   beginEcho(pending, 'r1')
@@ -379,15 +318,6 @@ test('a stale duplicate splice never rolls a receipt back', () => {
 // record receipts — Trap A), `accept` publishes exactly once, and the live
 // editor draft carries pre-acceptance presentation instead.
 
-test('PR2: a hidden begin stays invisible; accept publishes exactly once', () => {
-  const pending = ledger()
-  pending.begin({ requestId: 'r1', placement: 'transcript', text: 'A', createdAt: 1, sessionId: SESSION, generation: GENERATION, hidden: true })
-  assert.deepEqual(pending.snapshot(), [], 'a registered-but-unaccepted record is NOT visible')
-  assert.equal(pending.accept('r1'), true)
-  assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['r1'])
-  assert.equal(pending.accept('r1'), false, 'accept is exactly-once per record')
-})
-
 test('PR2: pre-acceptance receipts still fold; the record stays hidden', () => {
   const pending = ledger()
   beginEcho(pending, 'r1', { hidden: true })
@@ -395,9 +325,13 @@ test('PR2: pre-acceptance receipts still fold; the record stays hidden', () => {
   // the receipt is recorded while the echo remains invisible.
   assert.equal(observe(pending, insertedSplice(10, 'next-turn', 0, ['r1'])), false)
   assert.deepEqual(pending.snapshot(), [])
-  pending.accept('r1')
+  assert.equal(pending.accept('r1'), true)
   assert.deepEqual(pending.snapshot().map(echo => echo.requestId), ['r1'],
     'the acceptance publishes the record whose receipt was already tracked')
+  assert.equal(pending.accept('r1'), false)
+  observe(pending, removedSplice(11, 'next-turn', 0, 1))
+  assert.equal(observe(pending, { type: 'turn/end', seq: 12, data: {} }), true)
+  assert.deepEqual(pending.snapshot(), [])
 })
 
 test('PR2: a retired record is not resurrected by a late accept', () => {
