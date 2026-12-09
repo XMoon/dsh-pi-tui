@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { projectTaskItems, type TaskPresentationProjectionOptions } from '../../src/app/surface/task-presentation.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 

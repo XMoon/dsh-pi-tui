@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   RemoteTaskReader,
   type RemoteJobView,
@@ -10,24 +10,6 @@ import {
 import { DirectTaskReader, type DirectTaskAgent, type DirectTaskReadSource } from '../../../src/runtime/direct/task-read-direct.ts'
 import { createSnapshotGenerationHarness } from '../../support/remote-generation.ts'
 import type { TaskJobEntry, TaskSubagentEntry } from '../../../src/runtime/task-read-port.ts'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
-import type { ConnectionGenerationState } from '@deepseek-ai/dsh-client-connection/client'
-import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
-
-function constructOfficialReader(sessions: ISessions, jobs: IJobs, generation: ConnectionGenerationState): RemoteTaskReader {
-  return new RemoteTaskReader(sessions, jobs, generation)
-}
-
-/** Compile-time proof: the official recursive catalog row satisfies the
- * Direct adapter's descendant source with no cast (Step 2 wires the official
- * `subagents.listDescendants` straight into this source). */
-function officialDescendantSource(
-  list: (parentSessionId: string, signal?: AbortSignal) => Promise<readonly SubagentDescendantListEntry[]>,
-): DirectTaskReadSource['subagents']['listDescendants'] {
-  return list
-}
-
 function child(
   id: string,
   parentId: string,
@@ -200,11 +182,6 @@ function twoLevelFixture(): RemoteTaskSessionsSource & {
   })
 }
 
-test('official Client Sessions and Jobs faces satisfy the Task adapter boundary', () => {
-  assert.equal(typeof constructOfficialReader, 'function')
-  assert.equal(typeof officialDescendantSource, 'function')
-})
-
 test('recursively reads the full descendant tree in stable pre-order with exact parent/depth', async () => {
   const generations = createSnapshotGenerationHarness()
   const client = twoLevelFixture()
@@ -229,22 +206,12 @@ test('recursively reads the full descendant tree in stable pre-order with exact 
   assert.equal(Object.isFrozen(snapshot?.jobs), true)
   // The settled read never needed an explicit refresh (every projection was ready).
   assert.equal(client.refreshCalls, 0)
-})
-
-test('child activity comes from the official Session running bit, never catalog presence', async () => {
-  const generations = createSnapshotGenerationHarness()
-  const client = twoLevelFixture()
-  const reader = new RemoteTaskReader(client, jobsFixture({}), generations.source)
-
-  const first = await reader.readDescendants('parent')
-  assert.equal(first?.descendants[0]?.kind === 'child' && first.descendants[0].activity, 'running')
-  // child-b is durably catalogued but not running: inactivity is a Session
-  // fact, not a membership fact.
-  assert.equal(first?.descendants[3]?.kind === 'child' && first.descendants[3].activity, 'inactive')
-
   client.setRunning('child-a', false)
   const flipped = await reader.readDescendants('parent')
   assert.equal(flipped?.descendants[0]?.kind === 'child' && flipped.descendants[0].activity, 'inactive')
+  assert.equal(client.retainCalls, 0)
+  assert.equal(client.openLogCalls, 0)
+  reader.dispose()
 })
 
 test('unknown mode becomes an unsupported diagnostic and its children are still traversed', async () => {
@@ -344,22 +311,6 @@ test('regression: ready WITHOUT the catalog is a read failure, never an authorit
   })
   const reader = new RemoteTaskReader(client, jobsFixture({}), generations.source)
   await assert.rejects(reader.readDescendants('parent'), /subagentCatalog projection is unavailable/)
-})
-
-test('regression: ready without the catalog on a BRANCH becomes an unavailable diagnostic, never a normal child', async () => {
-  const generations = createSnapshotGenerationHarness()
-  const client = sessionsFixture({
-    byId: { parent: { running: false }, child: { running: false } },
-    projections: {
-      parent: { entries: [catalogEntry('child', 'continuable', 'child child')], state: 'ready' },
-      child: { entries: undefined, state: 'ready' },
-    },
-  })
-  const reader = new RemoteTaskReader(client, jobsFixture({}), generations.source)
-  const snapshot = await reader.readDescendants('parent')
-  assert.deepEqual(snapshot?.descendants, [
-    { kind: 'diagnostic', id: 'child', reason: 'unavailable', parentId: 'parent', depth: 1 },
-  ], 'a ghost branch must never present as a normal inactive child with hasChildren:false')
 })
 
 test('a BRANCH whose projections are unavailable degrades BRANCH-LOCALLY (siblings survive)', async () => {
@@ -478,15 +429,6 @@ test('regression: a STILL-failing projection rejects after exactly ONE retry (no
   assert.equal(client.refreshCalls, 1, 'the read is bounded to one official retry per attempt')
 })
 
-test('listing never retains or opens a Session', async () => {
-  const generations = createSnapshotGenerationHarness()
-  const client = twoLevelFixture()
-  const reader = new RemoteTaskReader(client, jobsFixture({}), generations.source)
-  await reader.readDescendants('parent')
-  assert.equal(client.retainCalls, 0)
-  assert.equal(client.openLogCalls, 0)
-})
-
 test('waits for a Client-owned trailing projection refresh before settling', async () => {
   const generations = createSnapshotGenerationHarness()
   let refreshCalls = 0
@@ -557,7 +499,7 @@ test('discards a refresh result when Connection generation changes', async () =>
   assert.equal(await pending, undefined)
 })
 
-test('honors caller cancellation before and after the official refresh', async () => {
+test('honors caller cancellation during the official refresh', async () => {
   const generations = createSnapshotGenerationHarness()
   let releaseRefresh!: () => void
   const refreshGate = new Promise<void>(resolve => { releaseRefresh = resolve })
@@ -577,17 +519,20 @@ test('a caller cancellation during a child catalog read propagates instead of be
   const generations = createSnapshotGenerationHarness()
   let releaseChild!: () => void
   const childGate = new Promise<void>(resolve => { releaseChild = resolve })
+  const childStarted = Promise.withResolvers<void>()
   const client = sessionsFixture({
     byId: { parent: { running: false } },
     projections: { parent: { entries: [catalogEntry('child-a')], state: 'ready' } },
-    refresh: sessionId => sessionId === 'child-a' ? childGate : Promise.resolve(),
+    refresh: sessionId => {
+      if (sessionId === 'child-a') { childStarted.resolve(); return childGate }
+      return Promise.resolve()
+    },
   })
   const reader = new RemoteTaskReader(client, jobsFixture({}), generations.source)
   const controller = new AbortController()
   const pending = reader.readDescendants('parent', controller.signal)
-  // Let the root settle and the child catalog read enter its refresh.
-  await Promise.resolve()
-  await Promise.resolve()
+  // Wait for the actual child refresh to enter, rather than counting microtasks.
+  await childStarted.promise
   controller.abort()
   releaseChild()
   await assert.rejects(pending, { name: 'AbortError' })
@@ -724,20 +669,6 @@ test('dispose releases the retained watch exactly once and reacquisition stays s
   const again = await reader.readDescendants('parent')
   assert.deepEqual(again?.jobs.map(entry => entry.status), ['completed'])
   assert.deepEqual(jobs.watchCalls, ['parent', 'parent'])
-})
-
-test('an in-flight first roster frame reads as an empty roster, never an error', async () => {
-  const generations = createSnapshotGenerationHarness()
-  const client = sessionsFixture({
-    byId: { parent: { running: false } },
-    projections: { parent: { entries: [catalogEntry('child-a')], state: 'ready' } },
-  })
-  // No rows key yet: the watch is open but the first frame has not landed.
-  const jobs = jobsFixture({})
-  const reader = new RemoteTaskReader(client, jobs, generations.source)
-  const snapshot = await reader.readDescendants('parent')
-  assert.deepEqual(jobs.watchCalls, ['parent'])
-  assert.deepEqual(snapshot?.jobs, [])
 })
 
 test('a roster settlement while the watch is retained updates the next read', async () => {

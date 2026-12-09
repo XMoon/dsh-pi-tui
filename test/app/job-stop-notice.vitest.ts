@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { jobStopNotice } from '../../src/app/surface/runtime.ts'
 
 test('jobStopNotice preserves the Job Stop certainty taxonomy', () => {

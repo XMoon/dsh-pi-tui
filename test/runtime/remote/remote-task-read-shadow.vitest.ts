@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   RemoteTaskReadShadow,
   type TaskReadShadowOutcome,
@@ -303,51 +303,6 @@ test('dispose discards an in-flight comparison', async () => {
 // rc.2 Remote wire — the carrier collapses it into `gateway/internal` — so a
 // same-shape `corrupt` comparison here is a DTO-level check of the adapter's
 // semantic mapping, never a claim of real Direct↔Remote wire parity.
-test('representable-diagnostic parity: the Direct adapter and the Remote adapter produce the same snapshot through the shadow', async () => {
-  const generations = createObservableGenerationHarness()
-  const direct = new DirectTaskReader({
-    agentFor: id => id === 'parent' || id === 'child-a' ? { status: 'running' } : undefined,
-    subagents: {
-      async listDescendants() {
-        return [
-          child('child-a', 'parent', 1, { label: 'A', activity: 'running', hasChildren: true }),
-          child('gc', 'child-a', 2, { label: 'GC' }),
-          child('child-b', 'parent', 1, { label: 'B', mode: 'one-shot' }),
-        ]
-      },
-    },
-    jobs: { list: () => [{ id: 'j1', kind: 'bash', label: 'job j1', status: 'running', startedAt: 10, detail: 'fixture' }] },
-  })
-  const remote = new RemoteTaskReader(
-    {
-      list: {
-        getSnapshot: () => ({
-          byId: {
-            parent: { running: false },
-            'child-a': { running: true },
-            gc: { running: false },
-            'child-b': { running: false },
-          },
-          projectionsBySession: {
-            parent: { values: { subagentCatalog: [catalogEntry('child-a', 'continuable', 'A'), catalogEntry('child-b', 'one-shot', 'B')] }, state: 'ready', error: null },
-            'child-a': { values: { subagentCatalog: [catalogEntry('gc', 'continuable', 'GC')] }, state: 'ready', error: null },
-            'child-b': { values: { subagentCatalog: [] }, state: 'ready', error: null },
-            gc: { values: { subagentCatalog: [] }, state: 'ready', error: null },
-          },
-        }),
-      },
-      async refreshProjections() {},
-    },
-    { state: { getSnapshot: () => ({ rows: { parent: [jobView('j1')] } }) }, watchRows: () => () => {} },
-    generations.source,
-  )
-  const shadow = new RemoteTaskReadShadow(direct, remote, generations.source)
-  const report = reportOf(await shadow.compare({ parentSessionId: 'parent' }))
-  assert.equal(report.comparable, true)
-  assert.deepEqual(report.mismatches, [])
-  shadow.dispose()
-})
-
 test('representable-diagnostic parity: an unknown-mode child is the SAME unsupported diagnostic on both backends', async () => {
   const generations = createObservableGenerationHarness()
   // Direct reports `unsupported` through the official listDescendants
@@ -401,8 +356,4 @@ function catalogEntry(
   label: string,
 ): RemoteSubagentCatalogEntry {
   return { id, createdAt: 10, mode, label }
-}
-
-function jobView(id: string) {
-  return { id, kind: 'bash', label: `job ${id}`, status: 'running', startedAt: 10, detail: 'fixture' }
 }

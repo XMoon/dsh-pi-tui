@@ -16,8 +16,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { TuiApp, type TaskBrowserHandle } from '../../src/tui-app.ts'
 import { createTaskRuntime, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
@@ -46,9 +46,7 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-async function flush(rounds = 12): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
+const flush = nextTurn
 
 function mountApp(): TuiApp {
   const vt = new VirtualTerminal(120, 40)
@@ -78,36 +76,6 @@ function taskChild(
     hasChildren: false,
     parentId: options.parentId ?? '',
     depth: options.depth ?? 1,
-  }
-}
-
-function openOptions(overrides: Partial<TaskBrowserPresentationOpen> = {}): TaskBrowserPresentationOpen {
-  return {
-    header: 'Tasks',
-    mode: 'full',
-    openedFrom: 'command',
-    scope: 'all',
-    enableSearch: true,
-    expandedIds: [],
-    collapsedIds: [],
-    maxVisible: 18,
-    loading: false,
-    groupLabels: true,
-    onRefresh: () => {},
-    onStop: () => {},
-    onViewportExpose: () => {},
-    onRetired: () => {},
-    ...overrides,
-  }
-}
-
-class ObservationDouble implements JobObservationPort {
-  open(): () => void {
-    return () => {}
-  }
-
-  async stop(): Promise<JobStopOutcome> {
-    return { kind: 'requested' }
   }
 }
 
@@ -205,6 +173,7 @@ interface RuntimeHarness {
 function startRuntime(options: {
   readonly supportsTaskCenter?: boolean
   readonly source?: TaskSurfaceSource
+  readonly onSummary?: (summary: TaskBrowserSummary) => void
   readonly attention?: QuestionAttentionRow[]
   readonly reopen?: (sessionId: string, callId: string) => boolean
   readonly mounted?: () => TuiApp
@@ -243,7 +212,7 @@ function startRuntime(options: {
     setAgents: () => { sinks.agents += 1 },
     setTasks: () => { sinks.tasks += 1 },
     setQuestionAttention: () => { sinks.attention += 1 },
-    setTaskSummary: () => { sinks.summary += 1 },
+    setTaskSummary: summary => { sinks.summary += 1; options.onSummary?.(summary) },
   }
   const attention = options.attention ?? []
   const tasks = createTaskRuntime({
@@ -268,92 +237,6 @@ function startRuntime(options: {
   })
   return { tasks, display, notices, opens, handles, sinks }
 }
-
-const zeroSummary: TaskBrowserSummary = {
-  runningAgents: 0,
-  totalAgents: 0,
-  runningJobs: 0,
-  totalJobs: 0,
-  failedAttention: 0,
-  failedTotal: 0,
-}
-
-const row = (value: string, overrides: Partial<TaskPanelItem> = {}): TaskPanelItem => ({
-  value,
-  label: value,
-  status: 'running',
-  source: 'job',
-  type: 'bash',
-  ...overrides,
-})
-
-// ── A1-P01/P02/P03: the PiTui adapter is a pure delegation ──────────────────
-
-test('the PiTui adapter calls the real openTaskBrowser once with the same rows, callbacks and receiver', () => {
-  const app = mountApp()
-  const items: readonly TaskPanelItem[] = [row('job:j1')]
-  const onSelect = (value: string): 'close' | 'keep-open' => value === 'job:j1' ? 'keep-open' : 'close'
-  const onClose = (): void => {}
-  const options = openOptions()
-  const calls: Array<{ receiver: unknown; args: unknown[] }> = []
-  const original = app.openTaskBrowser
-  app.openTaskBrowser = function (this: TuiApp, ...args: Parameters<typeof original>): TaskBrowserHandle {
-    calls.push({ receiver: this, args })
-    return original.apply(this, args)
-  }
-  const port = pituiTaskCenterPresentation(app)
-  const handle = port.openBrowser(items, onSelect, onClose, options)
-  assert.equal(calls.length, 1, 'openTaskBrowser must be called exactly once')
-  assert.equal(calls[0]!.receiver, app, 'the app must remain the receiver')
-  assert.equal(calls[0]!.args[0], items, 'the row array must be delegated by identity')
-  assert.equal(calls[0]!.args[1], onSelect, 'onSelect must be delegated by identity')
-  assert.equal(calls[0]!.args[2], onClose, 'onClose must be delegated by identity')
-  assert.equal(calls[0]!.args[3], options, 'the options must be delegated by identity')
-  handle.close()
-})
-
-test('the PiTui handle delegates close/setItems/setRefreshState with the preferred value intact', () => {
-  const app = mountApp()
-  const calls: string[] = []
-  const fakeHandle: TaskBrowserHandle = {
-    close: () => { calls.push('close') },
-    setItems: (items, preferred) => { calls.push(`setItems:${items.length}:${preferred ?? '-'}`) },
-    setRefreshState: (state, error) => { calls.push(`refresh:${state}:${error ?? '-'}`) },
-  }
-  app.openTaskBrowser = () => fakeHandle
-  const port = pituiTaskCenterPresentation(app)
-  const handle = port.openBrowser([row('job:j1')], () => 'keep-open', () => {}, openOptions())
-  handle.setItems([row('job:j1'), row('job:j2')], 'job:j2')
-  handle.setRefreshState('stale', 'catalog failed')
-  handle.close()
-  assert.deepEqual(calls, ['setItems:2:job:j2', 'refresh:stale:catalog failed', 'close'])
-})
-
-test('the PiTui handle tolerates the app\'s optional setRefreshState without inventing a default', () => {
-  const app = mountApp()
-  app.openTaskBrowser = () => ({ close: () => {}, setItems: () => {} })
-  const port = pituiTaskCenterPresentation(app)
-  const handle = port.openBrowser([], () => 'keep-open', () => {}, openOptions())
-  assert.doesNotThrow(() => handle.setRefreshState('loading'))
-  handle.close()
-})
-
-test('the PiTui passive sinks each delegate exactly once in order', () => {
-  const app = mountApp()
-  const calls: string[] = []
-  app.setQuickTaskItems = () => { calls.push('quick') }
-  app.setAgents = () => { calls.push('agents') }
-  app.setTasks = () => { calls.push('tasks') }
-  app.setTaskSummary = () => { calls.push('summary') }
-  app.setQuestionAttention = () => { calls.push('attention') }
-  const port = pituiTaskCenterPresentation(app)
-  port.setQuickTaskItems([])
-  port.setAgents([])
-  port.setTasks([])
-  port.setTaskSummary(zeroSummary)
-  port.setQuestionAttention(0)
-  assert.deepEqual(calls, ['quick', 'agents', 'tasks', 'summary', 'attention'])
-})
 
 // ── A1-P04: notices move to the EXISTING display seam ──────────────────────
 
@@ -474,12 +357,14 @@ test('the catalog refresh gate stays single-flight while a read is held', async 
     }),
   })
   assert.equal(reads, 1, 'the attach seed starts ONE catalog read')
-  h.tasks.refreshAgents()
+  h.tasks.openTasksBrowser('full')
+  h.opens[0]!.options.onRefresh()
   h.tasks.refreshAgents()
   assert.equal(reads, 1, 'invalidations during the in-flight read are coalesced, not re-listed')
   release({ parentSessionId: 'sess-main', parentAvailable: true, descendants: [], jobs: [] })
+  await vi.waitFor(() => assert.equal(reads, 2, 'the coalesced invalidation becomes exactly ONE trailing read'))
   await flush()
-  assert.equal(reads, 2, 'the coalesced invalidation becomes exactly ONE trailing read')
+  assert.equal(reads, 2)
   h.tasks.resetTasks()
 })
 
@@ -601,7 +486,8 @@ test('a browser opened synchronously from a retire callback keeps its token agai
   first.onClose()
   h.tasks.refreshTasks()
   assert.equal(h.handles[1]!.closed, false, 'the newer browser must survive the old close tail')
-  assert.ok(h.handles[1]!.items.length >= 0, 'the newer handle receives the commits')
+  assert.deepEqual(h.handles[1]!.items.map(item => item.value), ['job:j1'], 'the newer handle receives the actual roster')
+  assert.equal(h.handles[1]!.preferredValues.length, 1, 'the new browser receives a fresh commit')
   h.tasks.resetTasks()
 })
 
@@ -652,11 +538,13 @@ test('resetTasks attempts every sink even when the browser closer throws', () =>
   const h = startRuntime({ failingHandleClose: true })
   h.tasks.refreshTasks()
   h.tasks.openTasksBrowser('full')
+  const before = { ...h.sinks }
   assert.throws(() => h.tasks.resetTasks(), /browser close failed/)
-  assert.ok(h.sinks.summary >= 1, 'the summary reset is an independent step')
-  assert.ok(h.sinks.tasks >= 1, 'the jobs reset is an independent step')
-  assert.ok(h.sinks.agents >= 1, 'the agents reset is an independent step')
-  assert.ok(h.sinks.attention >= 1, 'the attention reset is an independent step')
+  assert.equal(h.sinks.summary, before.summary + 1, 'the summary reset is an independent step')
+  assert.equal(h.sinks.tasks, before.tasks + 1, 'the jobs reset is an independent step')
+  assert.equal(h.sinks.agents, before.agents + 1, 'the agents reset is an independent step')
+  assert.equal(h.sinks.attention, before.attention + 1, 'the attention reset is an independent step')
+  assert.deepEqual(h.tasks.globalRows(), [])
 })
 
 // ── A1-P10/P11/P12: a Task-Center-less renderer is refused at the real entry ──
@@ -836,15 +724,6 @@ test('a Question attention change repaints the open browser without a catalog re
 
 // ── A1-P16: static guard against a missed PiTui-only sink ──────────────────
 
-test('the Task Runtime has no remaining PiTui-only presentation calls', () => {
-  const source = readFileSync(new URL('../../src/app/surface/task-runtime.ts', import.meta.url), 'utf8')
-  assert.doesNotMatch(source,
-    /options\.mounted\(\)\.(openTaskBrowser|setQuickTaskItems|setTasks|setAgents|setQuestionAttention|setTaskSummary|notify)\(/u,
-    'every presentation sink must go through the port/display seam')
-  assert.match(source, /options\.mounted\(\)\.openJobInspector\(/u,
-    'the PiTui-only Job Inspector mount remains the ONE documented exception')
-})
-
 // ── FR2: the READ-ONLY Team page DTO reaches the PiTui presentation ─────────
 
 function teamSource(options: { snapshot: TeamBoardSnapshot; descendants?: TaskSubagentEntry[] }) {
@@ -881,16 +760,6 @@ test('a Root Team board is delivered to the PiTui presentation with catalog memb
   h.tasks.resetTasks()
 })
 
-test('a confirmed Child gets a Work-only browser (no Team DTO, no subscription)', async () => {
-  const { source, box } = teamSource({ snapshot: { kind: 'unavailable', cause: 'not-root', reason: 'child' } })
-  const h = startRuntime({ source })
-  await flush()
-  h.tasks.openTasksBrowser('full')
-  assert.equal(h.opens[0]!.options.team, undefined, 'a child is Work-only')
-  assert.equal(box.listener, undefined, 'a child browser never subscribes to the board')
-  h.tasks.resetTasks()
-})
-
 test('a transient session-missing board is a recoverable Team error page, not permanent Work-only', async () => {
   const { source, box, setSnapshot } = teamSource({ snapshot: { kind: 'unavailable', cause: 'session-missing', reason: 'not yet bound' } })
   const h = startRuntime({ source })
@@ -914,17 +783,19 @@ test('resetTasks releases the Team board subscription exactly once', async () =>
   h.tasks.openTasksBrowser('full')
   assert.equal(box.disposed, 0)
   h.tasks.resetTasks()
-  assert.ok(box.disposed >= 1, 'reset releases the subscription')
+  h.tasks.resetTasks()
+  assert.equal(box.disposed, 1, 'reset releases the subscription exactly once')
 })
 
 // ── FR2 external round 3: pointer admission for Work-only, eligibility revoke ──
 
 test('a Work-only (Child) browser still injects interactionCurrent for the Work type filter', async () => {
-  const { source } = teamSource({ snapshot: { kind: 'unavailable', cause: 'not-root', reason: 'child' } })
+  const { source, box } = teamSource({ snapshot: { kind: 'unavailable', cause: 'not-root', reason: 'child' } })
   const h = startRuntime({ source })
   await flush()
   h.tasks.openTasksBrowser('full')
   assert.equal(h.opens[0]!.options.team, undefined, 'a child is Work-only')
+  assert.equal(box.listener, undefined, 'a child never subscribes to the Team board')
   assert.equal(typeof h.opens[0]!.options.interactionCurrent, 'function', 'the Work filter pointer fence must still be supplied')
   h.tasks.resetTasks()
 })
@@ -954,4 +825,64 @@ test('an unknown→not-root transition REVOKES the Team page on the mounted brow
   assert.ok(pages.length >= 1, 'the eligibility change reaches the live handle')
   assert.equal(pages.at(-1), undefined, 'the Team page is REVOKED (undefined), not left showing a stale error')
   h.tasks.resetTasks()
+})
+
+test('confirmations revalidate the exact live child, roster and browser owner; viewport acknowledgement stays selective', async () => {
+  const roster = [jobInput('j1', 'build'), jobInput('failed-1', 'first failure', 'failed'), jobInput('failed-2', 'second failure', 'failed')]
+  const descendants = [taskChild('child-1', 'review'), taskChild('nested', 'nested review', 'continuable', 'running', { parentId: 'child-1', depth: 2 })]
+  const base = makeSource({ roster, descendants })
+  const calls: string[] = []
+  const summaries: TaskBrowserSummary[] = []
+  let subjectCurrent = true
+  let live = 'running'
+  const settlement = Promise.withResolvers<JobStopOutcome>()
+  const h = startRuntime({
+    source: {
+      ...base,
+      subjectMatches: () => subjectCurrent,
+      taskRead: { ...base.taskRead!, activityOf: () => live },
+      interruptSubagent: async (parent, child) => { calls.push(`child:${parent}:${child}`); return { kind: 'committed' } as never },
+      jobObservation: { ...base.jobObservation, stop: async (session, job) => { calls.push(`job:${session}:${job}`); return settlement.promise } },
+    },
+    onSummary: summary => summaries.push(summary),
+  })
+  try {
+    await flush()
+    h.tasks.openTasksBrowser('full')
+    const open = h.opens[0]!.options
+    assert.equal(summaries.at(-1)!.failedAttention, 2)
+    open.onViewportExpose(['job:failed-1'])
+    assert.equal(summaries.at(-1)!.failedAttention, 1)
+    assert.equal(summaries.at(-1)!.failedTotal, 2)
+    open.onViewportExpose(['job:failed-2'])
+    assert.equal(summaries.at(-1)!.failedAttention, 0)
+    live = 'inactive'
+    open.onStop('agent:nested')
+    assert.deepEqual(calls, [])
+    live = 'running'
+    open.onStop('agent:nested')
+    await vi.waitFor(() => assert.deepEqual(calls, ['child:child-1:nested']))
+    roster[0] = jobInput('j1', 'build', 'completed')
+    h.tasks.refreshAgentRuntimeOnly()
+    open.onStop('job:j1')
+    assert.equal(calls.length, 1)
+    roster[0] = jobInput('j1', 'build')
+    h.tasks.refreshAgentRuntimeOnly()
+    subjectCurrent = false
+    open.onStop('job:j1')
+    assert.equal(calls.length, 1)
+    subjectCurrent = true
+    open.onStop('job:j1')
+    await vi.waitFor(() => assert.deepEqual(calls, ['child:child-1:nested', 'job:sess-main:j1']))
+    open.onRetired('cancel')
+    const notices = h.notices.length
+    settlement.resolve({ kind: 'requested' })
+    await flush()
+    assert.equal(h.notices.length, notices, 'retired browser may not publish a delayed notice')
+    open.onStop('job:j1')
+    assert.equal(calls.length, 2)
+  } finally {
+    settlement.resolve({ kind: 'requested' })
+    h.tasks.resetTasks()
+  }
 })

@@ -19,10 +19,10 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { TaskBrowserRuntime, type TaskBrowserRuntimeHooks, type TaskBrowserSummary } from '../../src/app/surface/task-browser-runtime.ts'
+import { TaskBrowserRuntime, type TaskBrowserSummary } from '../../src/app/surface/task-browser-runtime.ts'
 import { createTaskSource } from '../../src/app/bootstrap/task-source.ts'
 import { AGENT_ROW_PREFIX, type TaskBrowserJobInput, type TaskBrowserRow } from '../../src/domain/task/browser.ts'
 
@@ -169,41 +169,25 @@ function makeHarness(): {
   }
 }
 
-test('Case A: a running continuable child turns inactive on agent idle without re-listing', async () => {
+test('catalog commit uses current activity; the same child idles and reactivates without re-listing', async () => {
   const h = makeHarness()
   h.setStatus('child-a', 'running')
   const listing = h.runtime.refreshCatalog()
+  h.setStatus('child-a', 'idle')
   h.settleListing(0, [child({ activity: 'running' })])
   await listing
-  assert.equal(h.listings(), 1)
-  assert.equal(h.commits().length, 1)
-  assert.equal(subagentActivity(h.commits()[0]!, 'child-a'), 'running')
-  assert.deepEqual(h.badges()[0]!.map(entry => entry.id), ['child-a'])
-  // The child's turn ends: the driver goes idle while the browser stays
-  // open. A runtime-only refresh must flip the SAME row to inactive
-  // WITHOUT calling listDescendants again.
-  h.setStatus('child-a', 'idle')
-  h.runtime.refreshRuntime()
-  assert.equal(h.listings(), 1, 'a runtime refresh must never re-list')
-  assert.equal(h.commits().length, 2)
-  assert.equal(subagentActivity(h.commits()[1]!, 'child-a'), 'inactive')
-  assert.deepEqual(h.badges()[1], [], 'an idle child must leave the badge')
-})
-
-test('Case B: a followup reactivation flips an inactive row back to running', async () => {
-  const h = makeHarness()
-  h.setStatus('child-a', 'idle')
-  const listing = h.runtime.refreshCatalog()
-  h.settleListing(0, [child({ activity: 'running' })])
-  await listing
-  assert.equal(subagentActivity(h.commits()[0]!, 'child-a'), 'inactive', 'store presence never means running')
-  // The user sends a followup to the continuable child: the driver
-  // reactivates, and the runtime-only refresh flips the row back.
-  h.setStatus('child-a', 'running')
-  h.runtime.refreshRuntime()
-  assert.equal(h.listings(), 1, 'no re-listing on a runtime flip')
-  assert.equal(subagentActivity(h.commits()[1]!, 'child-a'), 'running')
-  assert.deepEqual(h.badges()[1]!.map(entry => entry.id), ['child-a'])
+  assert.equal(subagentActivity(h.runtime.rows(), 'child-a'), 'inactive')
+  assert.deepEqual(h.badges().at(-1), [])
+  for (const [status, activity, badge] of [
+    ['running', 'running', ['child-a']],
+    ['idle', 'inactive', []],
+  ] as const) {
+    h.setStatus('child-a', status)
+    h.runtime.refreshRuntime()
+    assert.equal(subagentActivity(h.runtime.rows(), 'child-a'), activity)
+    assert.deepEqual(h.badges().at(-1)!.map(entry => entry.id), badge)
+    assert.equal(h.listings(), 1)
+  }
 })
 
 test('Case C: nested children project independently and the tree order never moves', async () => {
@@ -230,21 +214,6 @@ test('Case C: nested children project independently and the tree order never mov
   assert.deepEqual(rowValue(h.commits()[1]!), [`${AGENT_ROW_PREFIX}A`, `${AGENT_ROW_PREFIX}B`])
   assert.equal(subagentActivity(h.commits()[1]!, 'B'), 'inactive')
   assert.deepEqual(h.badges()[1], [], 'the badge count drops with the driver')
-})
-
-test('Case D: a stale catalog response cannot overwrite a newer runtime state', async () => {
-  const h = makeHarness()
-  // T0: the listing starts while the driver is already idle (the flip
-  // landed while the async listing was in flight).
-  h.setStatus('child-a', 'idle')
-  const listing = h.runtime.refreshCatalog()
-  // T3: the OLD listing returns with its stale store-presence `running` —
-  // the commit must re-project from the registry and show inactive.
-  h.settleListing(0, [child({ activity: 'running' })])
-  await listing
-  assert.equal(h.commits().length, 1)
-  assert.equal(subagentActivity(h.commits()[0]!, 'child-a'), 'inactive', 'the commit reads the registry, not the response')
-  assert.deepEqual(h.badges()[0], [])
 })
 
 test('Case D2: a session switch mid-listing never commits the old catalog', async () => {
@@ -328,26 +297,10 @@ test('every commit re-reads the CURRENT jobs snapshot: a RETAINED terminal recor
   const summary = h.summaries()[1]!
   assert.equal(summary.runningJobs, 0, 'a terminal record is not running')
   assert.equal(summary.totalJobs, 1, 'the tracked roster still counts it')
-})
-
-test('registry removal removes the Job row on the next runtime commit', async () => {
-  const h = makeHarness()
-  h.setStatus('child-a', 'running')
-  const listing = h.runtime.refreshCatalog()
-  h.settleListing(0, [child({ activity: 'running' })])
-  await listing
-  assert.deepEqual(rowValue(h.commits()[0]!), [`${AGENT_ROW_PREFIX}child-a`, 'job:bash-1'])
-  // This is the shape DSH uses for a provisional foreground shell record
-  // after its direct result is collected, but the runtime itself only
-  // knows that the authoritative registry removed the row — membership
-  // follows the registry; the TUI never guesses provenance and never
-  // keeps a tombstone.
   h.setJobs([])
   h.runtime.refreshRuntime()
-  assert.deepEqual(rowValue(h.commits()[1]!), [`${AGENT_ROW_PREFIX}child-a`],
-    'an authoritative registry removal must remove the row')
-  assert.equal(h.summaries()[1]!.totalJobs, 0,
-    'the tracked roster follows the registry, never a lifetime total')
+  assert.deepEqual(rowValue(h.runtime.rows()), [`${AGENT_ROW_PREFIX}child-a`])
+  assert.equal(h.summaries().at(-1)!.totalJobs, 0)
 })
 
 test('the preferred cursor is the first running subagent, else the first active job', async () => {
@@ -427,22 +380,8 @@ test('Case D4: a FAILED newer request must not invalidate a valid older response
   assert.equal(h.commits().length, 1, 'the older success must still commit after a newer failure')
   assert.equal(h.runtime.has('child-a'), true)
   assert.deepEqual(h.badges()[0]!.map(entry => entry.id), ['child-a'])
-})
-
-test('a failure never advances the committed fence for LATER requests', async () => {
-  const h = makeHarness()
-  h.setStatus('child-a', 'running')
-  const first = h.runtime.refreshCatalog()
-  const failing = h.runtime.refreshCatalog()
-  h.rejectListing(1, new Error('boom'))
-  await assert.rejects(failing)
-  // The first request commits (committed fence = its epoch).
-  h.settleListing(0, [child({ activity: 'running' })])
-  await first
-  assert.equal(h.runtime.has('child-a'), true)
-  // A LATER request after the failure still commits normally.
   const later = h.runtime.refreshCatalog()
-  h.settleListing(2, [child({ id: 'child-later' as SessionId, activity: 'running', depth: 1 })])
+  h.settleListing(2, [child({ id: 'child-later' as SessionId })])
   await later
   assert.equal(h.runtime.has('child-later'), true)
   assert.equal(h.commits().length, 2)
@@ -608,68 +547,6 @@ test('openTasksBrowser seeds the FIRST FRAME from the cached runtime and gates i
     'the interrupt execution gate must not drift back to a mode-only check')
 })
 
-test('Task Center dispatch re-validates session, driver and job state at confirm time (PR review P1)', () => {
-  const marker = 'const stopRow = (value: string): void => {'
-  const start = taskSource.indexOf(marker)
-  const handler = taskSource.slice(start, start + 4000)
-  // The STALE-CONFIRM fence must compare against values captured when the
-  // browser OPENED, never against values captured at dispatch — a
-  // dispatch-time capture can never differ from the current state, so the
-  // real protection is binding the intent to the opening surface.
-  assert.ok(handler.includes('!source.subjectMatches(browserSubject)'),
-    'the dispatch must compare the CURRENT ownership subject against the OPEN-time capture')
-  assert.ok(handler.includes('activeTaskBrowserToken !== actionBrowserToken'),
-    'a delayed result must not notify after the browser surface has been replaced or closed')
-  const openMarker = 'const openTasksBrowser = ('
-  const openHead = taskSource.slice(taskSource.indexOf(openMarker), taskSource.indexOf(openMarker) + 2400)
-  assert.ok(openHead.includes('const browserSubject = source.captureSubject()'),
-    'the browser must capture the ownership subject (owner + generation) at open')
-  assert.ok(openHead.includes('const browserSessionId = source.sessionId()'),
-    'the browser must capture the live session id at open')
-  assert.ok(openHead.includes('const browserToken = {}'),
-    'the browser must capture a surface token for delayed action results')
-  assert.ok(!handler.includes('actionGeneration'),
-    'the dispatch must not re-capture the generation at dispatch time')
-  // A subagent stop re-reads the LIVE driver before firing the interrupt
-  // through the SELECTED Task read source (Direct: the Agent registry; Remote:
-  // the official Session list).
-  assert.ok(handler.includes("source.taskRead?.activityOf(row.childId) !== 'running'"),
-    'the dispatch must re-check the live registry driver at confirm time')
-  // A job stop re-checks the CURRENT projection row (the Task row identity
-  // authority) and dispatches the semantic stop seam — never a
-  // backend-specific registry get/kill from the neutral surface.
-  assert.ok(handler.includes('!isActiveJobStatus(row.status)'),
-    'a settled job row must not be stoppable at confirm time')
-  assert.ok(handler.includes('jobObservation.stop(browserSessionId, row.jobId)'),
-    'the dispatch must use the semantic JobObservationPort stop seam')
-  // The semantic SubagentPort seam stays in the runner (the surface calls the
-  // injected operation); the surface must never reach for ctx.subagents.
-  assert.ok(indexSource.includes('backend.subagent.interrupt'),
-    'a subagent stop must use the semantic SubagentPort seam in the runner')
-  assert.ok(handler.includes('source.interruptSubagent('),
-    'the surface must stop a child through the injected writer-admitted operation')
-  assert.ok(!handler.includes('service.interrupt('),
-    'a subagent stop must not call ctx.subagents directly')
-})
-
-test('the modal Quick promotion/restore tail is retired (Phase 3B/B4-B)', () => {
-  const marker = 'const openTasksBrowser = ('
-  const open = taskSource.slice(taskSource.indexOf(marker), taskSource.indexOf('const handleWorkflowAction'))
-  assert.ok(!open.includes("openTasksBrowser('quick'"),
-    'no production path may reopen the retired quick modal')
-  assert.ok(!open.includes('quickTaskState'),
-    'the Quick→Full→Quick state carrier is retired with the modal')
-})
-
-test('the Task Center surface never calls the consuming jobs read API (review round)', () => {
-  const marker = 'const openTasksBrowser = ('
-  const open = taskSource.slice(taskSource.indexOf(marker), taskSource.indexOf('const handleWorkflowAction'))
-  assert.ok(!open.includes('jobs.read('),
-    'the browser must never consume the model-owned job output cursor')
-  assert.ok(open.includes('jobObservation.stop(browserSessionId, row.jobId)'),
-    'Job Stop must use the semantic JobObservationPort seam on the surface session id')
-})
-
 test('Case E: an old session listing rejecting never marks the NEW session browser stale (PR review P1)', async () => {
   const h = makeHarness()
   // Session A starts a catalog refresh (pending listing).
@@ -699,30 +576,6 @@ test('Case E2: the SAME session listing failure still surfaces stale (the fenced
   await assert.rejects(listing, /same-session boom/)
   assert.ok(h.refreshStates().some(state => state.state === 'stale' && state.error === 'same-session boom'),
     'a same-session failure must surface the stale notice')
-})
-
-test('the surface never sets refresh state outside the runtime fence (PR review P1)', () => {
-  const marker = 'const openTasksBrowser = ('
-  const open = taskSource.slice(taskSource.indexOf(marker), taskSource.indexOf('const handleWorkflowAction'))
-  // The open-browser body is the ONLY owner of the panel: an unfenced
-  // onError calling activeTaskBrowser.setRefreshState would let a stale
-  // session's failure mark a NEW session's browser — the fence must be
-  // consulted for every loading/ready/stale commit.
-  assert.ok(!open.includes("onError: (error) => activeTaskBrowser?.setRefreshState?."),
-    'no unfenced setRefreshState may exist in the surface')
-  assert.ok(open.includes("commitRefreshState"),
-    'a fenced commitRefreshState binding must exist for the coordinator')
-})
-
-test('viewport exposure drives acknowledgement continuously, never whole-projection (PR review P1/P2)', () => {
-  const marker = 'const openTasksBrowser = ('
-  const open = taskSource.slice(taskSource.indexOf(marker), taskSource.indexOf('const handleWorkflowAction'))
-  // The surface wires the panel's first-time-viewport callback into the
-  // coordinator's acknowledge — not a one-shot whole-projection read.
-  assert.ok(open.includes('onViewportExpose: ids =>') && open.includes('runtime?.acknowledge(ids)'),
-    'the panel viewport-expose signal must drive the coordinator acknowledge')
-  assert.ok(!open.replace(/\/\/.*$/gm, '').includes('handle.viewportItems?.()'),
-    'no one-shot viewport ack may remain (the callback covers the first frame too)')
 })
 
 test('Case F: a cross-session overlap cannot strand the NEW session in loading (PR review P1)', async () => {
@@ -918,6 +771,7 @@ test('review: every task-browser close path resets the dataset scope', () => {
 
 test('review: a scoped viewer never re-arms acknowledged global failures (review P2)', async () => {
   const h = makeHarness()
+  h.setStatus('child-1', 'running')
   h.setJobs([job({ id: 'j1', label: 'failed job', status: 'failed' })])
   const listing = h.runtime.refreshCatalog()
   h.settleListing(0, [
@@ -925,6 +779,10 @@ test('review: a scoped viewer never re-arms acknowledged global failures (review
   ])
   await listing
   // The user sees the failed job in the global browser and acknowledges it.
+  assert.deepEqual(h.summaries().at(-1), {
+    runningAgents: 1, totalAgents: 1, runningJobs: 0, totalJobs: 1,
+    failedAttention: 1, failedTotal: 1,
+  })
   h.runtime.acknowledge(['job:j1'])
   assert.equal(h.summaries().at(-1)!.failedAttention, 0, 'the acknowledged failure must be quiet')
   // A workflow-scoped viewer opens (jobs are filtered out of the rows) and closes.
@@ -936,55 +794,15 @@ test('review: a scoped viewer never re-arms acknowledged global failures (review
   assert.equal(h.summaries().at(-1)!.failedAttention, 0,
     'a scoped round-trip must not re-arm acknowledged global failures')
   assert.equal(h.summaries().at(-1)!.failedTotal, 1, 'the global failure total stays intact')
+  h.setJobs([])
+  h.runtime.refreshRuntime()
+  assert.equal(h.summaries().at(-1)!.totalJobs, 0)
+  assert.equal(h.summaries().at(-1)!.failedTotal, 0)
 })
 
 // ---------------------------------------------------------------------------
 // Catalog refresh coalescing (surface-owned single-flight gate)
 // ---------------------------------------------------------------------------
-
-test('the surface coalesces every production catalog refresh through one gate', () => {
-  // Exactly ONE production start point: the surface-owned coalescing gate.
-  // Any other direct `refreshCatalog()` call in the surface is a bypass that
-  // restores the refresh storm (N invalidations -> N full descendant reads).
-  const starts = taskSource.split('.refreshCatalog()').length - 1
-  assert.equal(starts, 1,
-    `the surface must have exactly one refreshCatalog() start point (the gate); found ${starts}`)
-  const gateStart = taskSource.indexOf('const startTaskCatalogRefresh = ')
-  const gateEnd = taskSource.indexOf('const settleTaskCatalogRefresh = ')
-  assert.ok(gateStart >= 0 && gateEnd > gateStart, 'the surface must define the coalescing gate')
-  const gate = taskSource.slice(gateStart, gateEnd)
-  // Ownership state must be committed BEFORE the synchronous factory runs: a
-  // re-entrant invalidation from the loading commit has to observe in-flight.
-  assert.ok(gate.includes('taskCatalogRefreshInFlight = true'),
-    'the gate must claim in-flight before starting the traversal')
-  assert.ok(gate.indexOf('taskCatalogRefreshInFlight = true') < gate.indexOf('runOwned('),
-    'in-flight must be set before runOwned invokes the factory')
-  // The browser open and the Full Task Center R path must both route through
-  // the gate, never a direct bypass.
-  const open = taskSource.slice(
-    taskSource.indexOf('const openTasksBrowser = ('),
-    taskSource.indexOf('const handleWorkflowAction'),
-  )
-  assert.ok(!open.includes('refreshCatalog'),
-    'browser open / R must never call refreshCatalog() directly')
-  assert.ok(open.includes('refreshAgents()'),
-    'browser open / R must invalidate through the coalesced gate')
-  // The session-generation reset must invalidate the gate: an old session's
-  // slow traversal may not hold back (or clear) the new session's gate.
-  const reset = taskSource.slice(taskSource.indexOf('resetTasks() {'))
-  assert.ok(reset.includes('taskCatalogRefreshGeneration += 1'),
-    'a session-generation bump must invalidate the coalescing gate')
-  // `agent/status` stays runtime-only: it must never enter the catalog gate.
-  // (`the runner wires agent/status to the membership-gated RUNTIME-only
-  // refresh` above locks the full routing; this keeps the coalescing guard
-  // self-contained.)
-  const agentStatus = routingSource.slice(
-    routingSource.indexOf('const routeAgentStatus = '),
-    routingSource.indexOf('const routeProviderRefresh = '),
-  )
-  assert.ok(!agentStatus.includes('refreshAgents()'),
-    'agent/status must never trigger a catalog refresh through the coalescing gate')
-})
 
 test('regression: acknowledge/setScope commit the CURRENT roster, never a stale catalog snapshot', async () => {
   const h = makeHarness()

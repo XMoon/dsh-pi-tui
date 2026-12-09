@@ -3,7 +3,7 @@
  * §16.2). No TUI, no Host: the helper is deliberately testable on its own.
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { projectTaskItems } from '../../src/app/surface/task-presentation.ts'
 import {
   QUESTION_ATTENTION_GROUP,
