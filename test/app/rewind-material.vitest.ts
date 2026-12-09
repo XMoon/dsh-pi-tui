@@ -75,3 +75,17 @@ test('image-only selected material carries a non-text marker without staging dat
   assert.equal(candidate?.hasNonTextContent, true)
   assert.equal(candidate?.editorText, '')
 })
+
+test('selected rewind material recognizes a file-only prompt without staging attachment data', () => {
+  const candidate = rewindCandidateOfLoadedWindow([
+    turnStart(0, 0),
+    userMessage(1, 'previous'),
+    turnEnd(2, 0),
+    turnStart(3, 1),
+    event('user/message', { id: MessageId('file-prompt'), role: 'user', content: [{ type: 'file', attachment: { attachmentId: 'att-file-1', name: 'report.pdf', bytes: 12600 } }], source: { kind: 'user' } }, 4),
+    turnEnd(5, 1),
+  ], 3)
+  assert.equal(candidate?.forkAtSeq, 2)
+  assert.equal(candidate?.editorText, '')
+  assert.equal(candidate?.hasNonTextContent, true)
+})

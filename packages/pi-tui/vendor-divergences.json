@@ -38,7 +38,7 @@
    "The v0.85.1 baseline (c505f4c19 'fix(tui): remove coding-agent config reads from pi-tui') had already removed the PI_HARDWARE_CURSOR / PI_CLEAR_ON_SHRINK / PI_CODING_AGENT_DIR environment knobs that existed in v0.84.4; the fork follows upstream (hardcoded defaults, constructor parameters remain the contract). Guarded by the showHardwareCursor constructor-parameter test in tui-alt-screen.test.ts.",
    "v1.1.0 removed queryTerminalBackgroundColor/queryTerminalColorScheme in favour of queryTerminalColors (OSC 10/11/4 + DA1), moved the viewport shortcuts onto Ctrl+Home/End, and added the required Terminal.setProgramStatus plus the native/ prebuild surface. The fork keeps its host-visible contracts: the host observes the terminal background through the narrow OSC 11 seam (X060, which replaced the retired X008 serialization in PR #272), X037 keeps the editor Ctrl+Home/End bindings for the host Home/End preset, the host keeps its single OSC 7501 writer, and native/ prebuilds stay unvendored (X025).",
    "PR #272 closure: X008 (full-query serialization) is SUPERSEDED and the narrow OSC 11 observation took its place (X060). The upstream full-query implementation and its tests are used verbatim; the host no longer issues the full transaction.",
-   "PR A closure: X027 (fd trailing-separator-independent directory typing) and X049 (fork built-in fullscreen search query-Input mouse forwarding) are REMOVED_UNUSED. The surviving host surfaces are the upstream provider path and the host-owned TranscriptSearchComponent, whose routing is pinned by test/transcript-search-interaction.test.ts.",
+   "PR A closure: X027 (fd trailing-separator-independent directory typing) and X049 (fork built-in fullscreen search query-Input mouse forwarding) are REMOVED_UNUSED. The surviving host surfaces are the upstream provider path and the host-owned TranscriptSearchComponent, whose routing is pinned by test/transcript-search-interaction.vitest.ts.",
    "PR B closure: X038 (PasteBurst non-bracketed paste fallback and its opt-out API) is REMOVED_UNUSED. Rapid plain typing followed by a submit key now submits normally; real bracketed paste, X004A paste markers, X004B undo/redo and the X037 editor-owned submit binding are unchanged and still covered.",
    "PR C closure: X057 (copy-source line filter for host presentation chrome) is REMOVED_UNUSED. The expanded long-user message is collapsed by a plain click on its BODY in every surface, no `▴ Collapse` chrome is painted, the copy source is the real transcript content, and Ctrl+O keeps its existing ownership.",
    "v1.5.0 re-vendor: U1 adds APC fake-cursor markers resolved by the renderers, Component.capturesViewportInput, synchronous Terminal.restoreOnExit process-exit restoration, OSC 133 filtering, Markdown block/Text caching plus marked-cjk-friendly, Kitty clipping, and fragmented terminal replies. The fork keeps its X### contracts (X005 latest-wins autocomplete, X016/X066 teardown, X018/X042/X052 focus and mouse identity, X058 viewport passthrough, X059/X060/X071 status and background ownership, X067-X074 image lifecycles, X010 fragmented-input cap, X021 ANSI close, X035 main-screen cache); U1's new focus capture joins the existing dispatcher after the X058 passthrough allowlist, and U1's Kitty scan bound is integrated without retiring the SIXEL reservation.",
@@ -1998,7 +1998,7 @@
      "audited": true,
      "items": [
       "src/tui-app.ts handleFullscreenClick expands the question/transcript surface, and resolves the long-user disclosure bubble (issue #192 / PR #197) as a whole-bubble local disclosure surface in both states — its text rows are click-owned, so the first plain single click on them runs the Host expand/collapse action instead of selection.",
-      "test/long-user-disclosure.test.ts pins the ownership change: the first complete click on a long-user bubble (collapsed or expanded) acts immediately, so no deferred double-click window exists on that surface."
+      "test/long-user-disclosure.vitest.ts pins the ownership change: the first complete click on a long-user bubble (collapsed or expanded) acts immediately, so no deferred double-click window exists on that surface."
      ],
      "notes": "The callback is a direct host seam. The long-user bubble is intentionally different from ordinary selection-owned transcript text: its text rows themselves are now Host disclosure targets, so their first plain click is consumed by local expand/collapse. Recorded here so a revendor audit separates the two contracts: the fork owns single/double/drag gesture classification; the Host owns which painted rows are click-owned controls and which stay selection-owned text."
     },
@@ -2023,7 +2023,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: onCellClick and double-click selection",
-    "test/tui-app.test.ts, test/rendering.test.ts, and test/thinking-disclosure.test.ts: fullscreen click-to-expand host behavior",
+    "test/tui-app.test.ts, test/domain/transcript-rendering.vitest.ts, and test/thinking-disclosure.vitest.ts: fullscreen click-to-expand host behavior",
     "packages/pi-tui/test/mouse-components.test.ts: stale overlay mouse targets — hidden overlay clicks and captured drags after hide()",
     "packages/pi-tui/test/mouse-components.test.ts: stale layout mouse targets — captured drags after setLayoutRoot swap and after removing a layout node mid-gesture",
     "packages/pi-tui/test/mouse-components.test.ts: stale fresh-press dispatch — removed components and replaced seat children receive no new presses, and not-yet-painted replacements receive no ghost clicks",
@@ -2046,7 +2046,7 @@
     "packages/pi-tui/test/tui-alt-screen.test.ts: an implicit-document child (legacy single-document mode, no setLayoutRoot) that reflowed after a sibling shrank does not receive a ghost synthetic click at the original cell — the click fence compares the target's CURRENT painted origin (implicit document box origin + TuiBase last-painted child offset), not mounted liveness; a fresh press at the new row works",
     "packages/pi-tui/test/mouse-components.test.ts: keeps a settings list focused when a click in its submenu closes the submenu (the delegated press target is the forwarding component and re-routes the release click)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: resetTextSelection drops an active selection and the multi-click history a real click recorded",
-    "test/compact-window-hardening.test.ts: a window replacement resets the fullscreen selection while a same-window rebuild and an expand rebuild keep it (mutation-checked)"
+    "test/compact-window-hardening.vitest.ts: a window replacement resets the fullscreen selection while a same-window rebuild and an expand rebuild keep it (mutation-checked)"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -2616,7 +2616,7 @@
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: X024 line-head and mid-line selection copy cases (non-opt-in default view)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical transcript selection cases (opt-in view bypasses X024)",
-    "test/tui/fullscreen-transcript-selection.test.ts: real product selection journey"
+    "test/tui/fullscreen-transcript-selection.vitest.ts: real product selection journey"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -3004,9 +3004,9 @@
     "packages/pi-tui/test/tui-alt-screen.test.ts: boundary, overscroll, page, scrollbar, search reset, and host-forced/host-consumed jump-to-end indicator",
     "packages/pi-tui/test/tui-shrink.test.ts and ScrollView canScroll coverage",
     "test/home-end-keys.test.ts: bundle Home/End ownership and the fullscreen jump-to-latest indicator",
-    "test/transcript-search-presentation.test.ts: host consumes the root matcher (ANSI/CJK/wrap, current vs weak style, width/text preserved)",
+    "test/transcript-search-presentation.vitest.ts: host consumes the root matcher (ANSI/CJK/wrap, current vs weak style, width/text preserved)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: root export constructs AltScreenSearchIndex",
-    "test/transcript-search-performance.test.ts: Host per-message index lookup/result-cache reuse and rendered-line invalidation"
+    "test/transcript-search-performance.vitest.ts: Host per-message index lookup/result-cache reuse and rendered-line invalidation"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -3285,7 +3285,7 @@
    "tests": [
     "packages/pi-tui/test/markdown.test.ts: official v1.5.0 CJK punctuation matrix over bare URLs, CJK paths, explicit links and angle autolinks",
     "packages/pi-tui/test/markdown.test.ts: the production-shaped /issues/521（说明） target stops at the parenthesis and the following text stays visible",
-    "test/domain/rendering.test.ts: the real assistant transcript sink emits the same OSC 8 target and keeps the raw Session text unchanged"
+    "test/domain/transcript-rendering.vitest.ts: the real assistant transcript sink emits the same OSC 8 target and keeps the raw Session text unchanged"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -3757,7 +3757,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: app listener observes both focus reports and selection cleanup remains",
-    "test/focus-ui.test.ts and notification focus behavior"
+    "test/focus-ui.vitest.ts and notification focus behavior"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -5006,8 +5006,8 @@
    },
    "tests": [
     "retired: the three X049 cases in packages/pi-tui/test/tui-alt-screen.test.ts were deleted (query-cursor press, inert result-count/borders, fullscreen click-to-position); the remaining native search cases stay upstream-owned",
-    "surviving coverage (host search routing): test/transcript-search-interaction.test.ts asserts that the Host shortcut opens the Host box, that the fork native search is never painted, and that a remapped Host action keeps the old defaults suppressed",
-    "surviving coverage (host query-row mouse parity): test/transcript-search.test.ts plus the in-box click cases in test/transcript-search-interaction.test.ts"
+    "surviving coverage (host search routing): test/transcript-search-interaction.vitest.ts asserts that the Host shortcut opens the Host box, that the fork native search is never painted, and that a remapped Host action keeps the old defaults suppressed",
+    "surviving coverage (host query-row mouse parity): test/transcript-search.vitest.ts plus the in-box click cases in test/transcript-search-interaction.vitest.ts"
    ],
    "upstream": {
     "equivalence": "YES",
@@ -5496,18 +5496,18 @@
     "test/tui-app.test.ts: fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (per-message identity token; kind+turn is not unique for local shell cards)",
     "test/tui-app.test.ts: fullscreen transcript click: a resize between press and release cannot act against the stale frame (release-time geometry guard)",
     "test/tui-app.test.ts: fullscreen transcript click: a resize + repaint between press and release cannot transfer the gesture (press-frame dimensions recorded in the gesture)",
-    "test/focus-anchor.test.ts: a press on a Thought cannot transfer across a session switch (per-activity identity token + session-boundary gesture clear; turn numbers are session-local)",
+    "test/focus-anchor.vitest.ts: a press on a Thought cannot transfer across a session switch (per-activity identity token + session-boundary gesture clear; turn numbers are session-local)",
     "test/tui-app.test.ts: fullscreen todo: a dock press cannot run the panel action after a keyboard toggle (todo:dock vs todo:panel press identities)",
     "test/tui-app.test.ts: fullscreen todo: a dock press cannot toggle the panel across a session switch (the session-boundary gesture clear in clearSessionOverrides; the generic todo identities have no object to tokenize)",
     "test/tui-app.test.ts: fullscreen transcript click: a click that resolves to no cell consumes the stale latch (the identity-fence invariant is literal before every early return)",
     "test/tui-app.test.ts: fullscreen todo: a session switch resets the click-coalescing window (a fresh click in the new session must never be swallowed by the old session's window)",
-    "test/workflow-ui.test.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)",
+    "test/workflow-ui.vitest.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)",
     "test/rendering.test.ts: a PTC sub-call press cannot transfer after a sibling settle reflow (per-row semantic hit identity)",
     "test/image-collapse.test.ts: an attachment press cannot transfer to a sibling after an async image growth (per-row semantic hit identity)",
     "test/image-collapse.test.ts: an async image load that settles between frames repaints automatically (the thumbnail's loader-notify clears the cache AND schedules the next frame)",
     "test/image-collapse.test.ts: a live out-of-order image close cannot transfer collapse state to the earlier occurrence (stable occurrence rank: open opaque image blocks reserve a rank)",
     "test/image-collapse.test.ts: a live out-of-order image close cannot transfer a press to the earlier occurrence (the press fence shares the stable occurrence rank)",
-    "test/transcript.test.ts: live projection follows first-seen stream order, not numeric index order (canonical BlockAssembler parity)",
+    "test/transcript.vitest.ts: live projection follows first-seen stream order, not numeric index order (canonical BlockAssembler parity)",
     "test/image-collapse.test.ts: a later first-seen lower-index image cannot inherit an earlier occurrence's collapse (first-seen occurrence rank)",
     "test/image-collapse.test.ts: a later first-seen lower-index image cannot receive a stale press (first-seen occurrence rank)"
    ],
@@ -5604,10 +5604,10 @@
     "packages/pi-tui/test/layout.test.ts: (X055) a viewport growth does not re-arm follow-end after the user left the tail",
     "packages/pi-tui/test/layout.test.ts: (X055) a content shrink still re-arms follow-end",
     "packages/pi-tui/test/layout.test.ts: (X055) a simultaneous content shrink and viewport growth preserves the historical intent",
-    "test/focus-streaming-jitter.test.ts: semantic queue pane removal preserves historical wheel intent across fullscreen viewport growth",
-    "test/focus-streaming-jitter.test.ts: queue pane removal keeps a same-frame wheel-up off the tail",
-    "test/focus-streaming-jitter.test.ts: queue pane removal does not undo an explicit same-frame follow-end request",
-    "test/focus-streaming-jitter.test.ts: a wheel-up on a non-scrolling transcript does not arm the clamp correction"
+    "test/focus-streaming-jitter.vitest.ts: semantic queue pane removal preserves historical wheel intent across fullscreen viewport growth",
+    "test/focus-streaming-jitter.vitest.ts: queue pane removal keeps a same-frame wheel-up off the tail",
+    "test/focus-streaming-jitter.vitest.ts: queue pane removal does not undo an explicit same-frame follow-end request",
+    "test/focus-streaming-jitter.vitest.ts: a wheel-up on a non-scrolling transcript does not arm the clamp correction"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -5838,7 +5838,7 @@
    },
    "tests": [
     "retired: the five X057 cases in packages/pi-tui/test/tui-alt-screen.test.ts were deleted (copy-source filter, undefined-override passthrough, word range on the rendered line, non-empty-override range, filtered OSC 52 path); the independent copy/selection/word/double-click cases and the plain copySelection handler content assertions stay",
-    "replacement coverage (host copy contract): test/long-user-disclosure.test.ts pins that a copy across the expanded message carries no presentation label, that the last user row keeps its own line before the answer, and that selecting the complete expanded message copies its real text verbatim",
+    "replacement coverage (host copy contract): test/long-user-disclosure.vitest.ts pins that a copy across the expanded message carries no presentation label, that the last user row keeps its own line before the answer, and that selecting the complete expanded message copies its real text verbatim",
     "replacement coverage (disclosure): the rewritten long-user and pending disclosure suites pin the whole-bubble BODY click in fullscreen/Focus/compact plus the resize and stale-press fences, and assert that no `▴ Collapse` chrome is painted in any state (including the separator case that pins exactly one ordinary separator row between two expanded long users)"
    ],
    "upstream": {
@@ -5951,8 +5951,8 @@
     "packages/pi-tui/test/tui-alt-screen.test.ts: keeps the viewport interactive for a focused viewportPassthrough overlay (X058)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: keeps the scrollbar and background selection live for a focused viewportPassthrough overlay (X058)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: gives wheel and viewport keys to a focused overlay (default block, unchanged)",
-    "test/transcript-search-interaction.test.ts: fullscreen search keeps the viewport interactive without losing the search input focus",
-    "test/focus-ui.test.ts: a modal that suppressed the search box blocks an outside-rectangle transcript disclosure, and closing it restores the passthrough (X058)"
+    "test/transcript-search-interaction.vitest.ts: fullscreen search keeps the viewport interactive without losing the search input focus",
+    "test/focus-ui.vitest.ts: a modal that suppressed the search box blocks an outside-rectangle transcript disclosure, and closing it restores the passthrough (X058)"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -8361,9 +8361,9 @@
    "tests": [
     "packages/pi-tui/test/wrap-ansi.test.ts: X081 wrap provenance (soft/hard, multi-space, long URL, whitespace-only cells, prefix-filtered joins, blank line)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical selection (word/line, padding, hard/blank, prefix-only endpoint, Unicode/soft joins, stale range, same-cell/moved OSC8, focus-out, non-opt-in scope)",
-    "test/tui/fullscreen-transcript-selection.test.ts: real TuiApp logical copy across Markdown/user/tool/read/search/local-shell/diff/PTC/Context/Workflow/Thinking/visual/pending/presets/resize (including Context carry, labeled summary, SVG text fallback and visible diff truncation)",
-    "test/extension/long-user-disclosure.test.ts: folded/expanded long-user logical payload and press-time painted-frame fence",
-    "test/tui/diff.test.ts: anchored diff gutter measured from the actual producer prefix"
+    "test/tui/fullscreen-transcript-selection.vitest.ts: real TuiApp logical copy across Markdown/user/tool/read/search/local-shell/diff/PTC/Context/Workflow/Thinking/visual/pending/presets/resize (including Context carry, labeled summary, SVG text fallback and visible diff truncation)",
+    "test/extension/long-user-disclosure.vitest.ts: folded/expanded long-user logical payload and press-time painted-frame fence",
+    "test/tui/diff.vitest.ts: anchored diff gutter measured from the actual producer prefix"
    ],
    "upstream": {
     "equivalence": "NO",

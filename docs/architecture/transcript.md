@@ -1524,7 +1524,7 @@ Must-not: render raw JSON or raw model-facing XML on a folded row; beautify an
 expanded generic JSON body; mutate `TranscriptMessage` or model bytes; let an
 unknown tool lose the generic path.
 
-Proof: `test/domain/rendering.test.ts` ("web search result views render sources and the
+Proof: `test/domain/transcript-rendering.vitest.ts` ("web search result views render sources and the
 answer", "folded JSON-result cards show the summary, never the raw JSON",
 "a current-schema schedule list page folds to counts and keeps its exact JSON
 expanded", "a failed rc1 schedule_edit card keeps [error], the error code and
@@ -1534,7 +1534,7 @@ shows a bounded status note, never the raw JSON or description", "a folded
 team_task_list card reports count and cursor, leaving the full page to the
 expanded body", "a folded wait_agent card reports input state, never an agent or
 task outcome") and
-`test/tui/action-tool-card.test.ts` ("schedule cards use the fixed no-registry
+`test/tui/action-tool-card.vitest.ts` ("schedule cards use the fixed no-registry
 fallback titles and identities", "team task and wait tools use fixed titles and
 safe call identities", "team task result snapshots fold to bounded facts and
 never infer an owner").
@@ -1737,7 +1737,7 @@ Must-not: rewrite/search-index/export the persisted text, add a second
 user-specific state map, add a dedicated collapse row, or let a plugin-owned
 user renderer own Host disclosure state.
 
-Proof: `test/extension/long-user-disclosure.test.ts` ("exactly the row threshold stays
+Proof: `test/extension/long-user-disclosure.vitest.ts` ("exactly the row threshold stays
 full; one more row compacts", "compaction never mutates the canonical message
 text").
 
@@ -1773,7 +1773,7 @@ anchor; search jumps keep their own policy.
 Authority: `TuiAltScreen` affordance + `TuiApp` disclosure/viewport transaction.
 Must-not: use the fork's local `scrollToBottom` as the claimed path, derive
 ownership from geometry, or add a second viewport map.
-Proof: `test/app/focus-ui.test.ts`, `test/domain/rendering.test.ts`.
+Proof: `test/app/focus-ui.vitest.ts`, `test/domain/transcript-rendering.vitest.ts`.
 
 ## Single mounted transcript batch
 
@@ -1786,7 +1786,7 @@ Must-not: project a second, unmounted batch for row-map refresh, or
 dispose/replace the mounted component from the refresh
 ("row-map refresh must not dispose the mounted component").
 
-Proof: `test/tui/focus-mounted-batch-refresh.test.ts`.
+Proof: `test/tui/focus-mounted-batch-refresh.vitest.ts`.
 
 ## Fullscreen geometry-epoch snapshot reuse
 
@@ -1797,7 +1797,7 @@ without remeasurement; chrome and scroll state still reflect the painted frame.
 Press/release validation re-measures live geometry and must reject a shifted
 target while accepting the same proven target.
 
-Proof: `test/client/fullscreen-scroll-geometry-epoch.test.ts`.
+Proof: `test/client/fullscreen-scroll-geometry-epoch.vitest.ts`.
 
 ## Transcript images: occurrence identity, fold control and the viewer
 
@@ -1939,7 +1939,7 @@ Proof: `test/client/image-collapse.test.ts`,
 `test/client/transcript-image-viewer-tui.test.ts`,
 `test/client/image-6b-product-path.test.ts`,
 `test/app/view-image-command.test.ts`,
-`test/client/fullscreen-scroll-geometry-epoch.test.ts`.
+`test/client/fullscreen-scroll-geometry-epoch.vitest.ts`.
 
 ## Display-order and read-grouping convergence
 
@@ -1962,4 +1962,4 @@ The convergence contract:
 - The same rules apply to Compact, Full and Focus; do not add a second
   display-order fold or re-sort by liveness.
 
-Proof: `test/tui/transcript-display-order-convergence.test.ts`.
+Proof: `test/tui/transcript-display-order-convergence.vitest.ts`.

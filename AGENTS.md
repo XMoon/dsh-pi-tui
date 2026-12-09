@@ -208,7 +208,7 @@ extension-facing contract.
   seat from the live physical focus. See `docs/architecture/overlay-focus.md`.
 - **Context presentation does not rewrite model input.** Keep model-facing bytes
   untouched; render parsed skill/system envelopes, never raw XML. See
-  `test/domain/rendering.test.ts`.
+  `test/domain/transcript-rendering.vitest.ts`.
 - **Prove lifecycle invariants with a probe, not with intuition.** For
   generation/lease, proxy-receiver, attachment and teardown-idempotence changes,
   confirm the real numbers and identities (a targeted probe or test) instead of

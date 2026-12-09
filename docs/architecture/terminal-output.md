@@ -755,10 +755,10 @@ cwd source is never re-chosen in the terminal adapter. Authority:
 
 | Contract | Test owner | What it proves |
 |---|---|---|
-| projection semantics (whitelist, CR/TAB, incomplete sequences, 1 MiB bound) | `test/tui/terminal-display-sanitize.test.ts` | pure `string -> string` behaviour |
-| untrusted transcript bytes on the wire | `test/domain/rendering.test.ts` | Full/Compact/Focus, every message class, raw source unchanged, one-row command/tool/Activity identities |
+| projection semantics (whitelist, CR/TAB, incomplete sequences, 1 MiB bound) | `test/tui/terminal-display-sanitize.vitest.ts` | pure `string -> string` behaviour |
+| untrusted transcript bytes on the wire | `test/domain/transcript-rendering.vitest.ts` | Full/Compact/Focus, every message class, raw source unchanged, one-row command/tool/Activity identities |
 | Job body / search / copy | `test/app/job-inspector-workspace.test.ts`, `test/app/job-output-interaction.test.ts`, `test/app/job-workspace-visual.test.ts` | hostile output, CR records, Find on the painted row, byte-exact copy |
-| local `!` shell log | `test/tui/local-shell-card.test.ts` | whitelisted SGR only, CR frames readable |
+| local `!` shell log | `test/tui/local-shell-card.vitest.ts` | whitelisted SGR only, CR frames readable |
 | sibling surfaces | `test/domain/approval.test.ts`, `test/app/plugin-manager-classify.vitest.ts`, `test/app/plugin-manager-install.vitest.ts`, `test/tui/model-picker.test.ts`, `test/integration/job-output-viewer.test.ts`, `test/app/session-picker-content-search.vitest.ts` | no fake hint row via CR, no OSC in chrome, LF/CRLF/TAB/OSC folded onto ONE row per single-line field |
 | builtin footer + welcome chrome | `test/domain/footer-display-safety.test.ts`, `test/domain/rendering.test.ts` | hostile cwd/model/branch/project/preset/version rendered through the REAL default footer and welcome card: one physical row each, no OSC/C1 at the TTY, raw workspace authority untouched |
 | TSP interaction labels | `test/app/tern-tsp-interaction.test.ts` | approval tool identity / question header / option labels carry no LF or control in their SDK props; question body/detail and option descriptions stay multi-line |
@@ -796,7 +796,7 @@ Must-not: mutate the source `ContentBlock`s or an assistant/tool `textOf`; let
 search miss the image identity; let a loader-less host drop the image; treat the
 marker as a second persisted representation.
 
-Proof: `test/client/image-transcript.test.ts`, `test/client/folding.test.ts`,
+Proof: `test/client/image-transcript.test.ts`, `test/client/folding.vitest.ts`,
 `test/app/queue-notices.vitest.ts`.
 
 ## Surface-specific projection

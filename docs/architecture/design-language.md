@@ -1158,7 +1158,7 @@ clicks must use different cells.
 
 Authority: `src/tui/components/transcript-leaves.ts`,
 `src/tui-app.ts` (`transcriptRenderWidth`, `MessageComponentEntry.builtWidth`,
-`syncSurfaceGeometry`). Proof: `test/domain/rendering.test.ts`,
+`syncSurfaceGeometry`). Proof: `test/domain/transcript-rendering.vitest.ts`,
 `test/client/image-collapse.test.ts`.
 
 ### 13.5 Selected-row marquee

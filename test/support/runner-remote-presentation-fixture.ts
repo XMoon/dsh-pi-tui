@@ -374,3 +374,26 @@ export async function mountRemoteRunner(
     dispose,
   }
 }
+
+/** Seed N short completed turns on a Host session (transcript rows). */
+export function seedTurns(
+  session: { append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void },
+  from: number,
+  to: number,
+  label: string,
+): void {
+  for (let turn = from; turn <= to; turn++) {
+    session.append('turn/start', { turn })
+    session.append('step/start', { turn, step: 1 })
+    session.append('user/message', {
+      id: `u-${label}-${turn}`, role: 'user', content: [{ type: 'text', text: `${label} prompt ${turn}` }], source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn, step: 1,
+      message: { id: `a-${label}-${turn}`, role: 'assistant', content: [{ type: 'text', text: `${label} answer ${turn}` }], source: { kind: 'model', provider: 'smoke', model: 'smoke' } },
+      stream: [], usage: { inputTokens: 1, outputTokens: 1 },
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+}
