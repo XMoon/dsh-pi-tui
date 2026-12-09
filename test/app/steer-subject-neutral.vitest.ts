@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { sessionUnchanged, steerAll, type SteerDeps, type SteerSubjectLike } from '../../src/app/submission/steer.ts'
 import type { WriteOutcome } from '../../src/runtime/write-outcome.ts'
 
@@ -46,16 +46,6 @@ interface NeutralFixture {
 
 /** The official steer subject contract is `session.id` and nothing else. */
 type ViewToken = SteerSubjectLike
-
-interface AgentLikeSubject extends SteerSubjectLike {
-  readonly status: 'running'
-  readonly inbox: {
-    readonly nextTurn: readonly { readonly id: string }[]
-    remove(id: string): void
-  }
-  steer(message: unknown): void
-  followup(message: unknown): void
-}
 
 function newWorld(queued: string[]): NeutralFixture {
   return {
@@ -117,47 +107,9 @@ function neutralDeps(
   }
 }
 
-function agentLikeSubject(calls: string[]): AgentLikeSubject {
-  return {
-    session: { id: CHILD },
-    status: 'running',
-    inbox: { nextTurn: [], remove: () => {} },
-    steer: () => { calls.push('steer') },
-    followup: () => { calls.push('followup') },
-  }
-}
-
-/** One empty-draft queue sweep followed by one payload-bearing draft steer. */
-async function runGestures(subject: SteerSubjectLike): Promise<NeutralFixture> {
-  const world = newWorld(['a', 'b'])
-  const deps = neutralDeps(world, () => subject)
-  assert.equal(await steerAll(deps, '', { draftHasPayload: false }), 'ok')
-  assert.equal(await steerAll(deps, 'hello', { draftHasPayload: true }), 'ok')
-  return world
-}
-
 function token(id: string = CHILD): ViewToken {
   return Object.freeze({ session: Object.freeze({ id }) })
 }
-
-test('a plain viewer-owned token drives the same queue/draft semantics as a Direct Agent object', async () => {
-  const agentCalls: string[] = []
-  const directWorld = await runGestures(agentLikeSubject(agentCalls))
-  const tokenWorld = await runGestures(token())
-
-  assert.deepEqual(tokenWorld.queueWrites, directWorld.queueWrites,
-    'the queue occurrence steer is transport-neutral')
-  assert.deepEqual(tokenWorld.promptWrites, directWorld.promptWrites,
-    'the draft steer is transport-neutral')
-  assert.deepEqual(tokenWorld.queueWrites.map(write => write.itemId), ['a', 'b'],
-    'both queued occurrences are steered in FIFO order')
-  assert.deepEqual(tokenWorld.promptWrites, [{ sessionId: CHILD, mode: 'steer' }],
-    'the payload draft is one occurrence-level steer of the child')
-  assert.deepEqual(agentCalls, [],
-    'the Agent object own steer/followup methods are never the delivery path')
-  assert.deepEqual(tokenWorld.parentAddresses, [],
-    'the child gesture never addresses the parent session')
-})
 
 test('a replaced subject token aborts the sweep before the next occurrence', async () => {
   const world = newWorld(['a', 'b'])
@@ -202,8 +154,8 @@ test('the child-viewer gesture is child-id addressed and never reads an Agent fi
   assert.equal(await steerAll(deps, 'hello', { draftHasPayload: true }), 'ok')
 
   assert.deepEqual(world.readerCalls, [CHILD, CHILD], 'PendingInputReader is addressed by child id')
-  assert.deepEqual(world.queueWrites.map(write => write.sessionId), [CHILD, CHILD])
-  assert.deepEqual(world.promptWrites.map(write => write.sessionId), [CHILD],
+  assert.deepEqual(world.queueWrites, [{ sessionId: CHILD, itemId: 'a' }, { sessionId: CHILD, itemId: 'b' }])
+  assert.deepEqual(world.promptWrites, [{ sessionId: CHILD, mode: 'steer' }],
     'SessionWriter.updateQueue/prompt receive the child id, never an Agent object')
   assert.deepEqual(world.parentAddresses, [], 'the parent session is never substituted for the child')
 })

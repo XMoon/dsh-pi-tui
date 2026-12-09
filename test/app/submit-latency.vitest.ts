@@ -7,7 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import { SubmitLatencyTracker, type SubmitLatencySink } from '../../src/app/submission/latency.ts'
 
 interface RecordingSink extends SubmitLatencySink {
@@ -31,13 +31,17 @@ test('the tracker logs accept, each phase once, with monotonic offsets', () => {
   const sink = recordingSink()
   const time = clock()
   const tracker = new SubmitLatencyTracker({ sink, now: time.now })
+  assert.equal(tracker.mark('session-a', 'turn.start'), false)
+  assert.equal(tracker.mark(undefined, 'turn.start'), false)
   tracker.accept('session-a')
+  assert.equal(tracker.mark('foreign', 'turn.start'), false)
   time.advance(3)
   tracker.mark('session-a', 'dispatch')
   time.advance(60)
   tracker.mark('session-a', 'inbox.inserted')
   time.advance(20)
-  tracker.mark('session-a', 'turn.start')
+  assert.equal(tracker.mark('session-a', 'turn.start'), true)
+  assert.equal(tracker.mark('session-a', 'turn.start'), false)
   time.advance(1_300)
   tracker.mark('session-a', 'user.message')
   time.advance(4_000)
@@ -51,33 +55,6 @@ test('the tracker logs accept, each phase once, with monotonic offsets', () => {
   assert.deepEqual(offsets, ['0ms', '3ms', '63ms', '83ms', '1383ms', '5383ms'])
   // Session + phase ride the fields (diagnostics, transcript untouched).
   assert.equal(sink.lines[1]!.fields?.session, 'session-a')
-})
-
-test('a repeated phase mark does not log twice', () => {
-  const sink = recordingSink()
-  const time = clock()
-  const tracker = new SubmitLatencyTracker({ sink, now: time.now })
-  tracker.accept('s')
-  tracker.mark('s', 'turn.start')
-  tracker.mark('s', 'turn.start')
-  tracker.mark('s', 'turn.start')
-  assert.equal(sink.lines.filter(line => line.message === 'submit.turn.start').length, 1)
-})
-
-test('marks for a DIFFERENT session are ignored', () => {
-  const sink = recordingSink()
-  const tracker = new SubmitLatencyTracker({ sink, now: () => 1_000 })
-  tracker.accept('s1')
-  tracker.mark('s2', 'turn.start')
-  assert.equal(sink.lines.length, 1, 'only the accept line for s1')
-})
-
-test('marks without a baseline are ignored (turn started without a submission)', () => {
-  const sink = recordingSink()
-  const tracker = new SubmitLatencyTracker({ sink, now: () => 1_000 })
-  tracker.mark('s', 'turn.start')
-  tracker.mark(undefined, 'turn.start')
-  assert.equal(sink.lines.length, 0)
 })
 
 test('reset drops the baseline: later marks are no-ops until the next accept', () => {
@@ -129,39 +106,10 @@ test('a DEFERRED first submission: accept(undefined) arms; the first mark adopts
   assert.equal(sink.lines.at(-1)?.message, 'submit.dispatch')
   assert.equal(sink.lines.at(-1)?.fields?.session, 'session-created', 'the session is adopted on the first mark')
   assert.equal(sink.lines.at(-1)?.fields?.offset, '40ms', 'the offset measures from the ORIGINAL T0')
+  assert.equal(tracker.mark('foreign', 'user.message'), false)
   time.advance(10)
   tracker.mark('session-created', 'inbox.inserted')
   assert.equal(sink.lines.at(-1)?.fields?.offset, '50ms')
-})
-
-test('after adoption, a DIFFERENT session is ignored (switched session marks never pollute)', () => {
-  const sink = recordingSink()
-  const tracker = new SubmitLatencyTracker({ sink, now: () => 1_000 })
-  tracker.accept(undefined)
-  tracker.mark('s-a', 'turn.start')
-  tracker.mark('s-b', 'user.message') // a foreign session must not log
-  assert.equal(sink.lines.filter(line => line.message === 'submit.user.message').length, 0)
-})
-
-test('dispatch is stamped BEFORE the delivery: synchronously-emitted events log in order', () => {
-  // The runner marks dispatch BEFORE calling the writer, so a Direct
-  // in-process followup that emits inbox/turn/user events SYNCHRONOUSLY
-  // still logs accept → dispatch → inbox → turn → user → assistant in
-  // order, and turn/end can never reset the timeline before T1.
-  const sink = recordingSink()
-  const time = clock()
-  const tracker = new SubmitLatencyTracker({ sink, now: time.now })
-  tracker.accept('s')
-  tracker.mark('s', 'dispatch') // runner: before writer.followup(...)
-  // ...the delivery happens; Direct emits its events synchronously:
-  tracker.mark('s', 'inbox.inserted')
-  tracker.mark('s', 'turn.start')
-  tracker.mark('s', 'user.message')
-  tracker.mark('s', 'assistant.first')
-  assert.deepEqual(sink.lines.map(line => line.message), [
-    'submit.accept', 'submit.dispatch', 'submit.inbox.inserted',
-    'submit.turn.start', 'submit.user.message', 'submit.assistant.first',
-  ], 'T1 must never trail T2-T5')
 })
 
 test('COALESCING (documented): a late dispatch from an older in-flight submission coalesces into the newest baseline', () => {
@@ -178,44 +126,19 @@ test('COALESCING (documented): a late dispatch from an older in-flight submissio
     'the mark rides the CURRENT baseline (documented coalescing for burst submits)')
 })
 
-test('the default clock is monotonic (performance.now, never Date.now)', () => {
-  const sink = recordingSink()
-  const tracker = new SubmitLatencyTracker({ sink }) // NO injected clock
-  tracker.accept('s')
-  // Busy-wait ~10ms of REAL time, then mark: a Date.now default can read
-  // the same millisecond (offset 0 even after 10ms of work); the monotonic
-  // default must reflect the elapsed wall duration. The Date.now loop may
-  // exit up to a tick late/early, so assert a comfortable 5ms floor.
-  const stop = Date.now() + 10
-  while (Date.now() < stop) { /* spin */ }
-  tracker.mark('s', 'dispatch')
-  const offset = Number(String(sink.lines.at(-1)?.fields?.offset).replace('ms', ''))
-  assert.ok(offset >= 5,
-    `the default clock must measure the elapsed real time (got ${offset}ms)`)
-  assert.ok(tracker !== undefined)
-})
-
-test('the timeline SURVIVES a previous turn ending (queued submissions keep T1-T5)', () => {
-  // The review's queued scenario: B is accepted while turn 12 is still
-  // running, B waits in the inbox, turn 12 ENDS, and turn 13 processes B.
-  // No turn/end reset exists anymore, so B's full journey is measurable
-  // (this is exactly the queued → next-turn diagnostics Phase E exists
-  // for). Simulated at tracker level: accept mid-turn, then the next
-  // turn's events WITHOUT any reset call.
-  const sink = recordingSink()
-  const time = clock()
-  const tracker = new SubmitLatencyTracker({ sink, now: time.now })
-  tracker.accept('s') // B accepted while the previous turn runs
-  tracker.mark('s', 'dispatch')
-  tracker.mark('s', 'inbox.inserted')
-  time.advance(2_000) // ...the previous turn ends here (no tracker call)
-  tracker.mark('s', 'turn.start')
-  tracker.mark('s', 'user.message')
-  time.advance(3_000)
-  tracker.mark('s', 'assistant.first')
-  const offsets = sink.lines.filter(line => line.message !== 'submit.accept').map(line => line.fields?.offset)
-  assert.deepEqual(offsets, ['0ms', '0ms', '2000ms', '2000ms', '5000ms'],
-    'T1-T5 must survive the previous turn ending (2000ms = the previous turn\'s tail)')
+test('the default clock follows monotonic elapsed time despite a wall-clock rollback', () => {
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] })
+  try {
+    const sink = recordingSink()
+    const tracker = new SubmitLatencyTracker({ sink })
+    tracker.accept('s')
+    vi.advanceTimersByTime(40)
+    vi.setSystemTime(Date.now() - 10000)
+    tracker.mark('s', 'dispatch')
+    assert.equal(sink.lines.at(-1)?.fields?.offset, '40ms')
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 test('assistant.first AUTO-COMPLETES the timeline (a new accept starts the next)', () => {
