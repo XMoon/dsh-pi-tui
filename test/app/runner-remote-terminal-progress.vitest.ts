@@ -79,7 +79,7 @@ interface RunnerProbe {
   readonly timeline: string[]
   readonly aggregate: Awaited<ReturnType<typeof createRemoteApplicationRuntime>>
   /** The CURRENT mounted app (an owner switch re-mounts it). */
-  app(): { setDraft(text: string): void; submitDraft(): void; getDraft(): string }
+  app(): TuiApp
   submitDraft(text: string): void
 }
 
@@ -141,9 +141,9 @@ async function mountRemoteRunner(
     extensionService: aggregate.clientUi.extensionService,
     inputRecall: createInputMemoryRecall(),
   }
-  const apps: unknown[] = []
+  const apps: TuiApp[] = []
   const originalStart = TuiApp.prototype.start
-  TuiApp.prototype.start = function patchedStart(this: unknown) {
+  TuiApp.prototype.start = function patchedStart(this: TuiApp) {
     apps.push(this)
     return originalStart.call(this)
   }
@@ -155,8 +155,8 @@ async function mountRemoteRunner(
   life.defer(() => runnerFiber.dispose())
   await waitFor('remote runner mount', () => vt.getViewport().join('').length > 0, 20_000)
   /** The CURRENT mounted app (an owner switch re-mounts it). */
-  const mountedApp = (): { setDraft(text: string): void; submitDraft(): void; getDraft(): string } => {
-    const app = apps.at(-1) as unknown as { setDraft(text: string): void; submitDraft(): void; getDraft(): string } | undefined
+  const mountedApp = (): TuiApp => {
+    const app = apps.at(-1)
     assert.ok(app !== undefined, 'the mounted runner app must be captured')
     return app
   }
@@ -211,25 +211,24 @@ test('a real Remote runner turn and owner re-adoption settle only current progre
   assert.equal(doneCount(), doneAfterFirst,
     `a new owner never re-asserts the previous owner's done: ${JSON.stringify(runner.program)}`)
 
-  // The runner keeps its writer fence closed until the committed owner's
-  // surface AND live catalog are ready (and only then reports the switch). A
-  // real user hitting Enter inside that window sees the product's "a session
-  // transition is in progress — try again in a moment" notice and retries, so
-  // these post-switch gestures do the same: a fenced attempt is rejected BEFORE
-  // dispatch and restores the draft; an accepted one clears it.
+  // An idle progress baseline can precede transition settlement. Only a fresh
+  // pre-dispatch transition refusal permits another gesture; a held prompt
+  // keeps the draft too, so draft equality alone is not refusal evidence.
   const submitAcrossFence = async (text: string, effect: () => boolean, label: string): Promise<void> => {
-    let submitted = false
-    await waitFor(label, () => {
-      if (effect()) return true
-      if (!submitted || runner.app().getDraft() === text) {
-        runner.app().setDraft(text)
-        runner.app().submitDraft()
-        submitted = true
-      }
-      // A fenced submission restores the exact draft. Poll the terminal
-      // settlement and only retry that rejected gesture, never an accepted one.
-      return effect()
-    }, 30_000)
+    const deadline = Date.now() + 30_000
+    while (Date.now() < deadline) {
+      const app = runner.app()
+      app.setDraft(text)
+      app.clearNotify()
+      app.submitDraft()
+      await waitFor(label, () => effect() || (
+        runner.app() === app
+        && app.getDraft() === text
+        && app.notifyTextForTest() === 'a session transition is in progress — try again in a moment'
+      ), Math.max(1, deadline - Date.now()))
+      if (effect()) return
+    }
+    assert.fail(`timed out waiting for ${label}`)
   }
 
   // ... and the new owner drives its own real turn end to end.

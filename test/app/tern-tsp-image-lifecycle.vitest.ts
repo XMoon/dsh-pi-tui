@@ -1232,6 +1232,7 @@ test('a pane with NO `styles` never reads a recalled draft, even with the image 
   await until('the dock to repaint with the draft count', () =>
     (dockStatusText(harness.tern) ?? '').startsWith('Draft 1'))
 
+  assert.deepEqual(dockDraftRows(harness.tern), [], 'no draft preview row or chip without styles')
   assert.deepEqual(harness.tern.sheets(), [], 'no sheet without styles')
   assert.deepEqual(harness.reads, [], 'no styles => no preview => no attachment read')
   assert.deepEqual(harness.tern.blobIds(), [], 'and no draft blob')

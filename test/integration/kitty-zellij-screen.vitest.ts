@@ -175,6 +175,7 @@ function product(t: { onTestFinished(fn: () => void): void }, environment = zell
     },
     svgRasterLoader: svgLoader,
   })
+  apps.started.add(app)
   app.start()
   const graphics = (app as unknown as { graphics: KittyGraphics | undefined }).graphics
   assert.ok(graphics, 'the real Zellij environment must create the managed handle')
@@ -194,11 +195,6 @@ const apps = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   apps.disposeAll()
 })
-
-function started(harness: ProductHarness): ProductHarness {
-  apps.started.add(harness.app)
-  return harness
-}
 
 async function until(predicate: () => boolean, label: string): Promise<void> {
   for (let attempt = 0; attempt < 600; attempt += 1) {
@@ -279,7 +275,7 @@ function hasManagedWire(text: string): boolean {
 }
 
 test('the real TuiApp stays text-only until the live OK, then paints one Native PNG handle', async (t) => {
-  const h = started(product(t))
+  const h = product(t)
   const vt = h.terminal
   try {
     assert.equal(getCapabilities().images, 'kitty', 'the fork really classified the detected Ghostty host')
@@ -357,7 +353,7 @@ test('the real TuiApp stays text-only until the live OK, then paints one Native 
 })
 
 test('JPEG and WebP transcript images read once each and convert through the live handle', async (t) => {
-  const h = started(product(t))
+  const h = product(t)
   const vt = h.terminal
   try {
     vt.sendInput(probeReply(vt))
@@ -406,7 +402,7 @@ test('JPEG and WebP transcript images read once each and convert through the liv
 })
 
 test('the draft preview paints through the live handle and undo restores the image', async (t) => {
-  const h = started(product(t))
+  const h = product(t)
   const vt = h.terminal
   try {
     vt.sendInput(probeReply(vt))
@@ -448,7 +444,7 @@ test('the draft preview paints through the live handle and undo restores the ima
 })
 
 test('a published SVG uses the app raster loader for Preview and paints raw text for Source', async (t) => {
-  const h = started(product(t))
+  const h = product(t)
   const vt = h.terminal
   try {
     vt.sendInput(probeReply(vt))
@@ -550,147 +546,137 @@ test('a published SVG uses the app raster loader for Preview and paints raw text
   }
 })
 
-test('a Zellij live OK keeps Main and Alt managed when the fork capability is null or iterm2', async (t) => {
-  const cases = [
-    {
-      name: 'fork images=null',
-      environment: zellijEnvironment({ TERM_PROGRAM: undefined, TERM: 'xterm-256color' }),
-      capability: null,
-    },
-    {
-      name: 'fork images=iterm2',
-      environment: zellijEnvironment({ TERM_PROGRAM: 'iterm.app', TERM: 'xterm-256color', ITERM_SESSION_ID: 'iterm-2' }),
-      capability: 'iterm2',
-    },
-  ] as const
-  for (const entry of cases) {
-    await (async () => {
-      let restore = () => {}
-      const h = started(product({ onTestFinished: fn => restore = fn }, entry.environment))
-      const vt = h.terminal
-      try {
-        assert.equal(getCapabilities().images, entry.capability, `${entry.name}: the fork capability fact`)
-        vt.sendInput(probeReply(vt))
-        await until(() => h.graphics.canPaint(), `${entry.name}: the live OK admission`)
-        const ref = imageRef(`att-zellij-main-alt-${entry.name}`, 'main-alt.png', 'image/png')
-        h.app.setTranscript(transcriptOf(ref).messages())
-        await until(() => h.reads.get(ref.attachmentId) === 1, `${entry.name}: the real read`)
-        await settlePainted(h.app, vt, 'Zellij Main receives managed image', () => hasManagedWire(vt.writes.join('')))
-        const mainWire = vt.writes.join('')
-        assert.ok(hasManagedWire(mainWire), `${entry.name}: Main paints the managed image`)
-        assert.equal(mainWire.includes('\x1b]1337;File='), false, `${entry.name}: no iTerm2 image on Main`)
+for (const entry of [
+  {
+    name: 'fork images=null',
+    environment: zellijEnvironment({ TERM_PROGRAM: undefined, TERM: 'xterm-256color' }),
+    capability: null,
+  },
+  {
+    name: 'fork images=iterm2',
+    environment: zellijEnvironment({ TERM_PROGRAM: 'iterm.app', TERM: 'xterm-256color', ITERM_SESSION_ID: 'iterm-2' }),
+    capability: 'iterm2',
+  },
+] as const) {
+  test(`a Zellij live OK keeps Main and Alt managed (${entry.name})`, async (t) => {
+    const h = product(t, entry.environment)
+    const vt = h.terminal
+    try {
+      assert.equal(getCapabilities().images, entry.capability, `${entry.name}: the fork capability fact`)
+      vt.sendInput(probeReply(vt))
+      await until(() => h.graphics.canPaint(), `${entry.name}: the live OK admission`)
+      const ref = imageRef(`att-zellij-main-alt-${entry.name}`, 'main-alt.png', 'image/png')
+      h.app.setTranscript(transcriptOf(ref).messages())
+      await until(() => h.reads.get(ref.attachmentId) === 1, `${entry.name}: the real read`)
+      await settlePainted(h.app, vt, 'Zellij Main receives managed image', () => hasManagedWire(vt.writes.join('')))
+      const mainWire = vt.writes.join('')
+      assert.ok(hasManagedWire(mainWire), `${entry.name}: Main paints the managed image`)
+      assert.equal(mainWire.includes('\x1b]1337;File='), false, `${entry.name}: no iTerm2 image on Main`)
 
+      vt.writes.length = 0
+      h.app.setFullscreen(true)
+      await settlePainted(h.app, vt, 'Zellij Alt receives managed image', () => hasManagedWire(vt.writes.join('')))
+      const altWire = vt.writes.join('')
+      assert.ok(hasManagedWire(altWire), `${entry.name}: Alt re-transmits and re-places through the managed facade`)
+      assert.equal(altWire.includes('\x1b]1337;File='), false, `${entry.name}: no iTerm2 image on Alt`)
+      assert.equal(altWire.includes('d=A') || altWire.includes('d=a'), false, `${entry.name}: no global image delete`)
+      assert.equal(altWire.includes(PLACEHOLDER), false, `${entry.name}: no virtual placeholder`)
+
+      vt.writes.length = 0
+      h.app.setFullscreen(false)
+      await settlePainted(h.app, vt, 'Zellij Main restores managed image', () => hasManagedWire(vt.writes.join('')))
+      assert.ok(hasManagedWire(vt.writes.join('')), `${entry.name}: Main restores the image after the Alt switch`)
+      assert.equal(vt.writes.join('').includes('\x1b]1337;File='), false, `${entry.name}: no iTerm2 fallback after the switch`)
+
+      for (const cycle of [1] as const) {
         vt.writes.length = 0
         h.app.setFullscreen(true)
-        await settlePainted(h.app, vt, 'Zellij Alt receives managed image', () => hasManagedWire(vt.writes.join('')))
-        const altWire = vt.writes.join('')
-        assert.ok(hasManagedWire(altWire), `${entry.name}: Alt re-transmits and re-places through the managed facade`)
-        assert.equal(altWire.includes('\x1b]1337;File='), false, `${entry.name}: no iTerm2 image on Alt`)
-        assert.equal(altWire.includes('d=A') || altWire.includes('d=a'), false, `${entry.name}: no global image delete`)
-        assert.equal(altWire.includes(PLACEHOLDER), false, `${entry.name}: no virtual placeholder`)
-
+        await settlePainted(h.app, vt, 'Zellij Alt repeats managed image', () => hasManagedWire(vt.writes.join('')))
+        assert.ok(hasManagedWire(vt.writes.join('')), `${entry.name}: Alt entry ${cycle} repaints the managed image`)
+        assert.equal(vt.writes.join('').includes('d=A'), false, `${entry.name}: Alt entry ${cycle} has no global delete`)
+        assert.equal((h.app as unknown as { graphics: unknown }).graphics, h.graphics,
+          `${entry.name}: Alt entry ${cycle} keeps the ONE graphics handle`)
         vt.writes.length = 0
         h.app.setFullscreen(false)
-        await settlePainted(h.app, vt, 'Zellij Main restores managed image', () => hasManagedWire(vt.writes.join('')))
-        assert.ok(hasManagedWire(vt.writes.join('')), `${entry.name}: Main restores the image after the Alt switch`)
-        assert.equal(vt.writes.join('').includes('\x1b]1337;File='), false, `${entry.name}: no iTerm2 fallback after the switch`)
-
-        for (const cycle of [1] as const) {
-          vt.writes.length = 0
-          h.app.setFullscreen(true)
-          await settlePainted(h.app, vt, 'Zellij Alt repeats managed image', () => hasManagedWire(vt.writes.join('')))
-          assert.ok(hasManagedWire(vt.writes.join('')), `${entry.name}: Alt entry ${cycle} repaints the managed image`)
-          assert.equal(vt.writes.join('').includes('d=A'), false, `${entry.name}: Alt entry ${cycle} has no global delete`)
-          assert.equal((h.app as unknown as { graphics: unknown }).graphics, h.graphics,
-            `${entry.name}: Alt entry ${cycle} keeps the ONE graphics handle`)
-          vt.writes.length = 0
-          h.app.setFullscreen(false)
-          await settle(h.app, vt)
-        }
-      } finally {
-        h.app.dispose()
-        apps.started.delete(h.app)
-        restore()
+        await settle(h.app, vt)
       }
-    })()
-  }
-})
+    } finally {
+      h.app.dispose()
+      apps.started.delete(h.app)
+    }
+  })
+}
 
-test('a delayed Zellij OK pre-arms the Alt cleanup protocol and releases only own placements', async (t) => {
-  const cases = [
-    {
-      name: 'fork images=null',
-      environment: zellijEnvironment({ TERM_PROGRAM: undefined, TERM: 'xterm-256color' }),
-      capability: null,
-    },
-    {
-      name: 'fork images=iterm2',
-      environment: zellijEnvironment({ TERM_PROGRAM: 'iterm.app', TERM: 'xterm-256color', ITERM_SESSION_ID: 'iterm-3' }),
-      capability: 'iterm2',
-    },
-  ] as const
-  for (const entry of cases) {
-    await (async () => {
-      let restore = () => {}
-      const h = started(product({ onTestFinished: fn => restore = fn }, entry.environment))
-      const vt = h.terminal
-      try {
-        const reply = probeReply(vt)
-        h.app.setFullscreen(true)
-        assert.equal(h.graphics.canPaint(), false, `${entry.name}: the Alt screen starts before the live answer`)
+for (const entry of [
+  {
+    name: 'fork images=null',
+    environment: zellijEnvironment({ TERM_PROGRAM: undefined, TERM: 'xterm-256color' }),
+    capability: null,
+  },
+  {
+    name: 'fork images=iterm2',
+    environment: zellijEnvironment({ TERM_PROGRAM: 'iterm.app', TERM: 'xterm-256color', ITERM_SESSION_ID: 'iterm-3' }),
+    capability: 'iterm2',
+  },
+] as const) {
+  test(`a delayed Zellij OK pre-arms the Alt cleanup protocol and releases only own placements (${entry.name})`, async (t) => {
+    const h = product(t, entry.environment)
+    const vt = h.terminal
+    try {
+      const reply = probeReply(vt)
+      h.app.setFullscreen(true)
+      assert.equal(h.graphics.canPaint(), false, `${entry.name}: the Alt screen starts before the live answer`)
 
-        const ref = imageRef(`att-zellij-delayed-${entry.name}`, 'delayed.png', 'image/png')
-        h.app.setTranscript(transcriptOf(ref).messages())
-        h.app.requestRender()
-        await vt.waitForRender()
-        assert.equal(h.reads.get(ref.attachmentId), undefined, `${entry.name}: pending Alt never reads a payload`)
-        assert.equal(vt.writes.join('').includes('a=t,f=100'), false, `${entry.name}: pending Alt emits no image`)
+      const ref = imageRef(`att-zellij-delayed-${entry.name}`, 'delayed.png', 'image/png')
+      h.app.setTranscript(transcriptOf(ref).messages())
+      h.app.requestRender()
+      await vt.waitForRender()
+      assert.equal(h.reads.get(ref.attachmentId), undefined, `${entry.name}: pending Alt never reads a payload`)
+      assert.equal(vt.writes.join('').includes('a=t,f=100'), false, `${entry.name}: pending Alt emits no image`)
 
-        vt.sendInput(reply)
-        await until(() => h.graphics.canPaint(), `${entry.name}: the delayed live OK admission`)
-        await until(() => h.reads.get(ref.attachmentId) === 1, `${entry.name}: the real read after admission`)
-        await settlePainted(h.app, vt, 'delayed Zellij OK admits managed image', () => hasManagedWire(vt.writes.join('')))
-        const shown = vt.writes.join('')
-        assert.ok(hasManagedWire(shown), `${entry.name}: the admitted Alt paints the managed image`)
-        const shownImageId = apcs(shown).filter(entry => entry.controls.a === 'p').at(-1)?.controls.i
-        assert.ok(shownImageId, `${entry.name}: the Alt placement names an image id`)
+      vt.sendInput(reply)
+      await until(() => h.graphics.canPaint(), `${entry.name}: the delayed live OK admission`)
+      await until(() => h.reads.get(ref.attachmentId) === 1, `${entry.name}: the real read after admission`)
+      await settlePainted(h.app, vt, 'delayed Zellij OK admits managed image', () => hasManagedWire(vt.writes.join('')))
+      const shown = vt.writes.join('')
+      assert.ok(hasManagedWire(shown), `${entry.name}: the admitted Alt paints the managed image`)
+      const shownImageId = apcs(shown).filter(entry => entry.controls.a === 'p').at(-1)?.controls.i
+      assert.ok(shownImageId, `${entry.name}: the Alt placement names an image id`)
 
-        vt.writes.length = 0
-        h.app.setTranscript([])
-        await settlePainted(h.app, vt, 'Alt removal emits scoped image deletion', () => vt.writes.join('').includes(`a=d,d=i,i=${shownImageId}`))
-        const removal = vt.writes.join('')
-        assert.ok(removal.includes(`a=d,d=i,i=${shownImageId}`), `${entry.name}: Alt removal removes the own placement`)
-        assert.equal(/a=d,d=A|a=d,d=a/.test(removal), false, `${entry.name}: Alt removal never sends a global delete`)
-        assert.equal(removal.includes('\x1b[2J'), false, `${entry.name}: Alt removal never uses the iTerm2 clear`)
-        for (const command of apcs(removal)) {
-          if (command.controls.a === 'd') assert.equal(command.controls.i, shownImageId, `${entry.name}: no foreign delete`)
-        }
-
-        const secondRef = imageRef(`att-zellij-delayed-${entry.name}-2`, 'delayed-2.png', 'image/png')
-        vt.writes.length = 0
-        h.app.setTranscript(transcriptOf(secondRef).messages())
-        await settlePainted(h.app, vt, 'Alt restoration places the new image', () => apcs(vt.writes.join('')).some(entry => entry.controls.a === 'p'))
-        const restoredImageId = apcs(vt.writes.join('')).filter(entry => entry.controls.a === 'p').at(-1)?.controls.i
-        assert.ok(restoredImageId, `${entry.name}: the Alt re-place names an image id`)
-
-        vt.writes.length = 0
-        h.app.setFullscreen(false)
-        await settlePainted(h.app, vt, 'Alt stop releases the owned image id', () => vt.writes.join('').includes(`a=d,d=I,i=${restoredImageId}`))
-        const stop = vt.writes.join('')
-        assert.ok(stop.includes(`a=d,d=I,i=${restoredImageId}`), `${entry.name}: Alt stop releases the own managed id`)
-        assert.equal(/a=d,d=A|a=d,d=a/.test(stop), false, `${entry.name}: Alt stop never sends a global delete`)
-        assert.equal(getCapabilities().images, entry.capability, `${entry.name}: the static capability is restored`)
-      } finally {
-        h.app.dispose()
-        apps.started.delete(h.app)
-        restore()
+      vt.writes.length = 0
+      h.app.setTranscript([])
+      await settlePainted(h.app, vt, 'Alt removal emits scoped image deletion', () => vt.writes.join('').includes(`a=d,d=i,i=${shownImageId}`))
+      const removal = vt.writes.join('')
+      assert.ok(removal.includes(`a=d,d=i,i=${shownImageId}`), `${entry.name}: Alt removal removes the own placement`)
+      assert.equal(/a=d,d=A|a=d,d=a/.test(removal), false, `${entry.name}: Alt removal never sends a global delete`)
+      assert.equal(removal.includes('\x1b[2J'), false, `${entry.name}: Alt removal never uses the iTerm2 clear`)
+      for (const command of apcs(removal)) {
+        if (command.controls.a === 'd') assert.equal(command.controls.i, shownImageId, `${entry.name}: no foreign delete`)
       }
-    })()
-  }
-})
+
+      const secondRef = imageRef(`att-zellij-delayed-${entry.name}-2`, 'delayed-2.png', 'image/png')
+      vt.writes.length = 0
+      h.app.setTranscript(transcriptOf(secondRef).messages())
+      await settlePainted(h.app, vt, 'Alt restoration places the new image', () => apcs(vt.writes.join('')).some(entry => entry.controls.a === 'p'))
+      const restoredImageId = apcs(vt.writes.join('')).filter(entry => entry.controls.a === 'p').at(-1)?.controls.i
+      assert.ok(restoredImageId, `${entry.name}: the Alt re-place names an image id`)
+
+      vt.writes.length = 0
+      h.app.setFullscreen(false)
+      await settlePainted(h.app, vt, 'Alt stop releases the owned image id', () => vt.writes.join('').includes(`a=d,d=I,i=${restoredImageId}`))
+      const stop = vt.writes.join('')
+      assert.ok(stop.includes(`a=d,d=I,i=${restoredImageId}`), `${entry.name}: Alt stop releases the own managed id`)
+      assert.equal(/a=d,d=A|a=d,d=a/.test(stop), false, `${entry.name}: Alt stop never sends a global delete`)
+      assert.equal(getCapabilities().images, entry.capability, `${entry.name}: the static capability is restored`)
+    } finally {
+      h.app.dispose()
+      apps.started.delete(h.app)
+    }
+  })
+}
 
 test('a denied Zellij live query inside Alt stays payload-free and emits no image work', async (t) => {
-  const h = started(product(t, zellijEnvironment({ TERM_PROGRAM: undefined, TERM: 'xterm-256color' })))
+  const h = product(t, zellijEnvironment({ TERM_PROGRAM: undefined, TERM: 'xterm-256color' }))
   const vt = h.terminal
   try {
     const reply = probeReply(vt)
@@ -736,9 +722,9 @@ test('explicit Zellij hard-off and nested multiplexers stay text-only and never 
         imageLoader: media.loader,
         imageTheme: { fallbackColor: (text: string) => text },
       })
-      app.start()
       apps.started.add(app)
       try {
+        app.start()
         // The 'ZELLIJ empty' case is NOT a Zellij session (an empty marker is not
         // a session): it is a Direct terminal, so Image-8 / I8-2A may create its
         // one SIXEL candidate there. Such a candidate is `pending` and may paint
@@ -778,7 +764,7 @@ test('explicit Zellij hard-off and nested multiplexers stay text-only and never 
 
 
 test('a silent Zellij pane times out to text-only in the real TuiApp', async (t) => {
-  const h = started(product(t))
+  const h = product(t)
   const vt = h.terminal
   try {
     assert.equal(h.graphics.canPaint(), false)
@@ -803,12 +789,12 @@ test('a silent Zellij pane times out to text-only in the real TuiApp', async (t)
 })
 
 test('explicit PI_IMAGE_PROTOCOL=kitty overrides the strict WT auto filter in the real Zellij product', async (t) => {
-  const h = started(product(t, zellijEnvironment({
+  const h = product(t, zellijEnvironment({
     PI_IMAGE_PROTOCOL: 'kitty',
     TERM_PROGRAM: 'Windows_Terminal',
     TERM: 'xterm-256color',
     WT_SESSION: 'wt-session',
-  })))
+  }))
   const vt = h.terminal
   try {
     vt.sendInput(probeReply(vt))
