@@ -797,7 +797,7 @@ search miss the image identity; let a loader-less host drop the image; treat the
 marker as a second persisted representation.
 
 Proof: `test/client/image-transcript.test.ts`, `test/client/folding.test.ts`,
-`test/app/queue-notices.test.ts`.
+`test/app/queue-notices.vitest.ts`.
 
 ## Surface-specific projection
 

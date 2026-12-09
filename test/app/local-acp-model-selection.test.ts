@@ -6,7 +6,7 @@
  * zero profile-default writes, the fresh catalog/effort validation, the true
  * idle-phase admission, the pre-append identity/abort/conflict fences and the
  * presentation-only current-route placeholders. The real Host binding and the
- * real ACP socket are covered by `local-acp-listener.test.ts` and the packed
+ * real ACP socket are covered by `local-acp-listener.vitest.ts` and the packed
  * split-process smoke.
  *
  * @module @xmoon76/dsh-pi-tui/local-acp-model-selection.test

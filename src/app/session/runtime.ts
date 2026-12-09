@@ -2119,14 +2119,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       publishOwner: (owner) => {
         const resumed = owner as SessionHandle | undefined
         const nextOwner = resumed === undefined ? undefined : deps.owners.fromHandle(resumed)
-        // NO editor-recall scope call here: the resume publication happens
-        // BEFORE the surface is mounted, so the mounted app's SESSIONLESS POOL
-        // scope is already open and the resumed owner's hydration reseed closes
-        // it. That is what covers the Remote startup resume, whose
-        // `remote.read` await leaves the terminal accepting input: the entries
-        // accepted in that window are pool entries and the resumed owner's
-        // reseed adopts them (the Direct startup has no await before the reset,
-        // and the TSP renderer holds input until bind — both stay empty).
+        // Resume publishes before the renderer exists. Direct binds its
+        // recall scope immediately after mount, before the detached cold read;
+        // Remote binds the Client-root store here, before mount.
         core.setCurrentOwner(nextOwner, nextOwner === undefined ? undefined : deps.owners.sessionId(nextOwner))
         if (nextOwner !== undefined) blockedFirstSessionSettlement = undefined
         // The recall root binding must exist BEFORE the surface is mounted, so

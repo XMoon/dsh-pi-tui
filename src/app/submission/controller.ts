@@ -307,7 +307,7 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   readonly supportsTaskCenterUi?: () => boolean
   /**
    * PR3-B §7.3 (F2): whether this renderer RETAINS a stale submission's
-   * draft restore across a session switch. PiTui = true (steer.test.ts's
+   * draft restore across a session switch. PiTui = true (steer.vitest.ts's
    * restore family is its contract); the TSP renderer = false (its
    * committed switch drops the outgoing active draft, so a late stale
    * restore is suppressed instead of reseeding the new session's composer).

@@ -30,7 +30,7 @@
  *   stream) and the caller-owned `SubagentPromptContext` (`makeSignal` plus the
  *   composition-supplied `clientTimeZone`).
  * - DELIBERATELY ABSENT: the TUI viewer surface (its submit → port wiring is
- *   proven by `test/tui/runner-viewer-task-integration.test.ts` F4-R1), a live
+ *   proven by `test/tui/runner-viewer-task-integration.vitest.ts` F4-R1), a live
  *   network transport, and the official `time-context` row (its reading of this
  *   source is proven by `test/integration/request-time-zone.test.ts`).
  *
@@ -217,7 +217,7 @@ test('the REAL Direct child follow-up persists the Client-sampled zone on the ch
   // Host-side authority is the official service's: an address that does not
   // name a live continuable child is refused by the REAL runtime and never
   // reaches any child log. (The viewer's local parent/child currentness is a
-  // Client guard proven by subagent-viewer-submit.test.ts; rc.2 no longer sends
+  // Client guard proven by subagent-viewer-submit.vitest.ts; rc.2 no longer sends
   // a parent claim on the request.)
   const unknownChild = await port.prompt(
     {

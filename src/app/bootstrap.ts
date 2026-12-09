@@ -5589,6 +5589,13 @@ export function applyRunnerWithRuntime(
     // acquired no renderer at all. The exit/fatal/HMR transaction may proceed.
     rendererTransferred = rendererMount !== undefined
     settleAcquisition?.()
+    // Direct startup Resume published its owner before the renderer existed.
+    // Bind the mounted recall scope now, before input can interleave with the
+    // detached cold read. A deferred start keeps its sessionless pool.
+    const resumedRecallOwner = ownership.currentSessionId()
+    if (history !== undefined && resumedRecallOwner !== undefined) {
+      surface.display.beginInputHistoryScope(resumedRecallOwner)
+    }
     // The physical surface now exists and owns the tty (PiTui mount returned,
     // or the TSP renderer transferred ownership). This — not the synchronous
     // Host handshake at the top of this root — is the split Client's real
