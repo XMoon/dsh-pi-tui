@@ -15,7 +15,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions/types'
 import {
   createSplitClientInteractionDelivery,
@@ -127,14 +127,6 @@ function createDelivery(initialSessionId: string | undefined = 'session-1'): {
   }
 }
 
-test('the delivery registers exactly one official listener pair for the whole Client root', () => {
-  const { seat, delivery } = createDelivery()
-  assert.equal(seat.questionListeners.length, 1)
-  assert.equal(seat.approvalListeners.length, 1)
-  delivery.dispose()
-  assert.deepEqual(seat.offCalls, ['user-questions/request', 'approval/request'])
-})
-
 test('a request that arrives before any surface attaches waits, then answers through the attached revision', async () => {
   const { seat, delivery } = createDelivery()
   let nextCalls = 0
@@ -189,69 +181,57 @@ test('an uncooperative provider is released by the official request abort', asyn
   delivery.dispose()
 })
 
-test('a stale revision result is discarded and the replacement revision settles the SAME question', async () => {
+test('one root listener pair delivers independent Question and Approval invocations across surface replacement', async () => {
   const { seat, delivery } = createDelivery()
-  const first = deferred<AskUserQuestionAnswer>()
+  const question = deferred<AskUserQuestionAnswer>()
+  const approval = deferred<unknown>()
   let nextCalls = 0
-  const result = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-3' } }, async () => {
+  const detach = delivery.attachSurface(1, {
+    onQuestion: () => question.promise,
+    onApproval: () => approval.promise,
+  })
+  const q = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'q-live' } }, async () => {
     nextCalls += 1
     return PROCEED
   })
-  const detachFirst = delivery.attachSurface(1, {
-    onQuestion: () => first.promise,
-    onApproval: () => 'rejected',
-  })
+  const a = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'a-live' }, async () => {
+    nextCalls += 1
+    return 'next'
+  }))
   await tick()
-  detachFirst()
-  let secondCalls = 0
+  assert.deepEqual(delivery.currentEligibleRequests().map(token => token.kind), ['question', 'approval'])
+  detach()
+  const replacement = deferred<unknown>()
+  let questionCalls = 0
+  let approvalCalls = 0
   delivery.attachSurface(2, {
-    onQuestion: async () => {
-      secondCalls += 1
+    onQuestion: async request => {
+      questionCalls += 1
+      assert.equal(request.sessionId, 'session-1')
+      assert.equal(request.callId, 'q-live')
       return CANCEL
     },
-    onApproval: () => 'rejected',
-  })
-  first.resolve(PROCEED)
-  assert.deepEqual(await result, CANCEL, 'the stale revision answer must not settle the Host invocation')
-  assert.equal(secondCalls, 1)
-  assert.equal(nextCalls, 0)
-  delivery.dispose()
-})
-
-test('a stale approval allow is discarded and the current revision rejection is the only outcome', async () => {
-  const { seat, delivery } = createDelivery()
-  const first = deferred<unknown>()
-  const result = Promise.resolve(seat.emitApproval(
-    { toolName: 'bash', callId: 'call-4' },
-    async () => 'next',
-  ))
-  const detachFirst = delivery.attachSurface(1, {
-    onQuestion: async () => PROCEED,
-    onApproval: () => first.promise,
-  })
-  await tick()
-  detachFirst()
-  delivery.attachSurface(2, {
-    onQuestion: async () => PROCEED,
-    onApproval: async request => {
+    onApproval: request => {
+      approvalCalls += 1
       assert.equal(request.sessionId, 'session-1')
-      assert.equal(request.callId, 'call-4')
-      return 'rejected'
+      assert.equal(request.callId, 'a-live')
+      return replacement.promise
     },
   })
-  first.resolve('allowed-once')
-  assert.equal(await result, 'rejected')
+  question.resolve(PROCEED)
+  approval.resolve('allowed-once')
+  assert.deepEqual(await q, CANCEL, 'only the current revision answers')
+  assert.deepEqual(delivery.currentEligibleRequests().map(token => token.kind), ['approval'])
+  replacement.resolve('rejected')
+  assert.equal(await a, 'rejected', 'the stale approval never wins')
+  assert.equal(questionCalls, 1)
+  assert.equal(approvalCalls, 1)
+  assert.equal(nextCalls, 0)
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  assert.equal(seat.questionListeners.length, 1)
+  assert.equal(seat.approvalListeners.length, 1)
   delivery.dispose()
-})
-
-test('the current revision decision is forwarded unchanged, including a human rejection', async () => {
-  const { seat, delivery } = createDelivery()
-  delivery.attachSurface(1, {
-    onQuestion: async () => PROCEED,
-    onApproval: () => 'rejected',
-  })
-  assert.equal(await seat.emitApproval({ toolName: 'bash', callId: 'call-5' }, async () => 'next'), 'rejected')
-  delivery.dispose()
+  assert.deepEqual(seat.offCalls, ['user-questions/request', 'approval/request'])
 })
 
 test('an unbound delivery keeps the legacy immediate forward (TSP split)', async () => {
@@ -291,134 +271,59 @@ test('a request whose owner has no Session takes the official fail-closed next p
   delivery.dispose()
 })
 
-test('A(Y) never presents X: the same question is mounted only after the committed subject becomes X', async () => {
+test('Question and Approval remain owned by their committed Session across a navigation hold', async () => {
   const { seat, delivery, setSessionId, notifyCommittedSession } = createDelivery('session-Y')
+  const question = deferred<AskUserQuestionAnswer>()
+  const approval = deferred<unknown>()
   let nextCalls = 0
-  let providerCalls = 0
-  const presented = deferred<AskUserQuestionAnswer>()
-  const result = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-nav-q' } }, async () => {
+  let qCalls = 0
+  let aCalls = 0
+  const q = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-hold-q' } }, async () => {
     nextCalls += 1
     return PROCEED
   })
-  delivery.attachSurface(1, {
-    onQuestion: async () => { providerCalls += 1; return presented.promise },
-    onApproval: () => 'rejected',
-  })
-  await tick()
-  await tick()
-  assert.equal(providerCalls, 0, 'the Y surface must not receive the X question')
-  assert.deepEqual(delivery.currentEligibleRequests(), [{ sessionId: 'session-1', kind: 'question', live: true }])
-  // The real Session switch commits X and its coalesced notification wakes the
-  // root; the SAME invocation is then presented once.
-  setSessionId('session-1')
-  notifyCommittedSession()
-  await tick()
-  await tick()
-  assert.equal(providerCalls, 1, 'the X question is presented exactly once after the commit')
-  presented.resolve(PROCEED)
-  assert.deepEqual(await result, PROCEED)
-  assert.equal(nextCalls, 0)
-  assert.deepEqual(delivery.currentEligibleRequests(), [], 'a settled invocation leaves the eligible read view')
-  delivery.dispose()
-})
-
-test('A(Y) never presents X Approval: the same request is mounted only after the committed subject becomes X', async () => {
-  const { seat, delivery, setSessionId, notifyCommittedSession } = createDelivery('session-Y')
-  let nextCalls = 0
-  let providerCalls = 0
-  const result = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'call-nav-a' }, async () => {
+  const a = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'call-hold-a' }, async () => {
     nextCalls += 1
     return 'next'
   }))
   delivery.attachSurface(1, {
-    onQuestion: async () => PROCEED,
-    onApproval: () => { providerCalls += 1; return 'allowed-once' },
+    onQuestion: request => {
+      assert.equal(request.callId, 'call-hold-q')
+      qCalls += 1
+      return qCalls === 1 ? question.promise : Promise.resolve(CANCEL)
+    },
+    onApproval: request => {
+      assert.equal(request.callId, 'call-hold-a')
+      aCalls += 1
+      return aCalls === 1 ? approval.promise : 'allowed-once'
+    },
   })
   await tick()
-  assert.equal(providerCalls, 0, 'the Y surface must not receive the X approval')
+  assert.deepEqual([qCalls, aCalls], [0, 0], 'Y cannot present X requests')
+  assert.deepEqual(delivery.currentEligibleRequests(), [
+    { sessionId: 'session-1', kind: 'question', live: true },
+    { sessionId: 'session-1', kind: 'approval', live: true },
+  ])
   setSessionId('session-1')
   notifyCommittedSession()
-  assert.equal(await result, 'allowed-once')
-  assert.equal(providerCalls, 1)
-  assert.equal(nextCalls, 0)
-  delivery.dispose()
-})
-
-test('a navigation hold discards the withdrawn local cancellation and re-offers the SAME question on return', async () => {
-  const { seat, delivery, setSessionId, notifyCommittedSession } = createDelivery()
-  let nextCalls = 0
-  const first = deferred<AskUserQuestionAnswer>()
-  let providerCalls = 0
-  const result = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-hold-q' } }, async () => {
-    nextCalls += 1
-    return PROCEED
-  })
-  delivery.attachSurface(1, {
-    onQuestion: async () => {
-      providerCalls += 1
-      return providerCalls === 1 ? first.promise : CANCEL
-    },
-    onApproval: () => 'rejected',
-  })
   await tick()
-  assert.equal(providerCalls, 1)
-  // Alt+W: the root hold is committed FIRST, then the local seat is withdrawn.
+  assert.deepEqual([qCalls, aCalls], [1, 1])
   const hold = delivery.beginNavigationHold()
-  first.reject(new Error('question flow cancelled'))
+  question.reject(new Error('question flow cancelled'))
+  approval.resolve('cancelled')
   await tick()
-  await tick()
-  assert.equal(providerCalls, 1, 'the withdrawn local attempt must not be re-presented while held')
-  // The user browsed to Y; the hold releases on workspace close. X is still the
-  // request owner, so nothing is presented on Y.
+  assert.deepEqual([qCalls, aCalls], [1, 1], 'local cancellation cannot settle or re-present while held')
   setSessionId('session-Y')
   notifyCommittedSession()
   hold.release()
   await tick()
-  await tick()
-  assert.equal(providerCalls, 1, 'the X request stays suspended while the committed subject is Y')
-  // Returning to X re-offers the SAME official invocation (no second callId).
+  assert.deepEqual([qCalls, aCalls], [1, 1], 'requests stay suspended while Y is committed')
+  assert.equal(delivery.currentEligibleRequests().length, 2)
   setSessionId('session-1')
   notifyCommittedSession()
-  assert.deepEqual(await result, CANCEL, 'the second real presentation answers the Host exactly once')
-  assert.equal(providerCalls, 2)
-  assert.equal(nextCalls, 0)
-  delivery.dispose()
-})
-
-test('a navigation hold discards a withdrawn approval cancellation and re-offers the SAME approval on return', async () => {
-  const { seat, delivery, setSessionId, notifyCommittedSession } = createDelivery()
-  let nextCalls = 0
-  const first = deferred<unknown>()
-  let providerCalls = 0
-  const result = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'call-hold-a' }, async () => {
-    nextCalls += 1
-    return 'next'
-  }))
-  delivery.attachSurface(1, {
-    onQuestion: async () => PROCEED,
-    onApproval: () => {
-      providerCalls += 1
-      return providerCalls === 1 ? first.promise : 'allowed-once'
-    },
-  })
-  await tick()
-  assert.equal(providerCalls, 1)
-  const hold = delivery.beginNavigationHold()
-  first.resolve('cancelled')
-  await tick()
-  await tick()
-  assert.equal(providerCalls, 1, 'the withdrawn local cancellation must not be re-presented while held')
-  setSessionId('session-Y')
-  notifyCommittedSession()
-  hold.release()
-  await tick()
-  await tick()
-  assert.equal(providerCalls, 1, 'the X approval stays suspended while the committed subject is Y')
-  assert.deepEqual(delivery.currentEligibleRequests(), [{ sessionId: 'session-1', kind: 'approval', live: true }])
-  setSessionId('session-1')
-  notifyCommittedSession()
-  assert.equal(await result, 'allowed-once', 'the second real presentation is the ONE Host decision')
-  assert.equal(providerCalls, 2)
+  assert.deepEqual(await q, CANCEL)
+  assert.equal(await a, 'allowed-once')
+  assert.deepEqual([qCalls, aCalls], [2, 2])
   assert.equal(nextCalls, 0)
   assert.deepEqual(delivery.currentEligibleRequests(), [])
   delivery.dispose()
@@ -470,65 +375,38 @@ test('Abort during a navigation hold terminates the wait without a second presen
   assert.deepEqual(seat.offCalls, ['user-questions/request', 'approval/request'])
 })
 
-test('a provider result that resolves before an official abort is never forwarded', async () => {
+test('provider results racing official abort never escape either invocation', async () => {
   const { seat, delivery } = createDelivery()
-  const controller = new AbortController()
-  let providerCalls = 0
-  let releaseProvider: ((value: AskUserQuestionAnswer) => void) | undefined
+  const qLifetime = new AbortController()
+  const aLifetime = new AbortController()
+  const question = deferred<AskUserQuestionAnswer>()
+  const approval = deferred<unknown>()
+  let qCalls = 0
+  let aCalls = 0
   let nextCalls = 0
-  const result = seat.emitQuestion(
-    { questions: QUESTIONS, wait: { callId: 'call-race-q' }, signal: controller.signal },
-    async () => { nextCalls += 1; return PROCEED },
-  )
   delivery.attachSurface(1, {
-    onQuestion: () => new Promise<AskUserQuestionAnswer>(resolve => {
-      providerCalls += 1
-      releaseProvider = resolve
-    }),
-    onApproval: () => 'rejected',
+    onQuestion: () => { qCalls += 1; return question.promise },
+    onApproval: () => { aCalls += 1; return approval.promise },
   })
-  await tick()
-  assert.equal(providerCalls, 1)
-  // Provider resolve FIRST; the official abort fires before the delivery's
-  // await continuation runs. The resolved answer must NOT reach the Gateway.
-  releaseProvider?.(PROCEED)
-  controller.abort(new Error('question was withdrawn by the Host'))
-  // Two microtasks: the promise.resolve(invoke) wrapper and the
-  // raceWithAbort .then hop. By the time the delivery continuation runs the
-  // abort is already observable, which is exactly the reviewed race.
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.equal(controller.signal.aborted, true)
-  await assert.rejects(result, /question was withdrawn by the Host/u,
-    'a provider answer that raced the official abort must not be forwarded')
-  delivery.dispose()
-})
-
-test('an approval decision that resolves before an official abort is never forwarded', async () => {
-  const { seat, delivery } = createDelivery()
-  const controller = new AbortController()
-  let providerCalls = 0
-  let releaseProvider: ((value: unknown) => void) | undefined
-  const result = Promise.resolve(seat.emitApproval(
-    { toolName: 'bash', callId: 'call-race-a', signal: controller.signal },
-    async () => 'next',
-  ))
-  delivery.attachSurface(1, {
-    onQuestion: async () => PROCEED,
-    onApproval: () => new Promise<unknown>(resolve => {
-      providerCalls += 1
-      releaseProvider = resolve
-    }),
+  const q = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-race-q' }, signal: qLifetime.signal }, async () => {
+    nextCalls += 1
+    return PROCEED
   })
+  const a = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'call-race-a', signal: aLifetime.signal }, async () => {
+    nextCalls += 1
+    return 'next'
+  }))
+  const qRejected = assert.rejects(q, /question was withdrawn/u)
+  const aRejected = assert.rejects(a, /approval was withdrawn/u)
   await tick()
-  assert.equal(providerCalls, 1)
-  releaseProvider?.('allowed-once')
-  controller.abort(new Error('approval was withdrawn by the Host'))
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.equal(controller.signal.aborted, true)
-  await assert.rejects(result, /approval was withdrawn by the Host/u,
-    'a stale allowed-once that raced the official abort must not be forwarded')
+  assert.deepEqual([qCalls, aCalls], [1, 1])
+  question.resolve(PROCEED)
+  approval.resolve('allowed-once')
+  qLifetime.abort(new Error('question was withdrawn by the Host'))
+  aLifetime.abort(new Error('approval was withdrawn by the Host'))
+  await Promise.all([qRejected, aRejected])
+  assert.equal(nextCalls, 0)
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
   delivery.dispose()
 })
 
@@ -554,120 +432,48 @@ test('the eligibility read view notifies on add and remove but never answers', a
   delivery.dispose()
 })
 
-test('root disposal withholds an in-flight delivery without delegating to next', async () => {
+test('root disposal withholds both active invocations and admission wait until official lifetime ends', async () => {
   const { seat, delivery } = createDelivery()
+  const qLifetime = new AbortController()
+  const waitingLifetime = new AbortController()
   let nextCalls = 0
-  let settled = false
-  const result = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-dispose' } }, async () => {
+  let presented = 0
+  let settled = 0
+  const detach = delivery.attachSurface(1, {
+    onQuestion: async () => { presented += 1; return await new Promise<never>(() => {}) },
+    onApproval: async () => { presented += 1; return await new Promise<never>(() => {}) },
+  })
+  const q = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'q-active' }, signal: qLifetime.signal }, async () => {
     nextCalls += 1
     return PROCEED
   })
-  result.then(() => { settled = true }, () => { settled = true })
-  delivery.attachSurface(1, {
-    onQuestion: async () => await new Promise<never>(() => {}),
-    onApproval: () => 'rejected',
-  })
-  await tick()
-  delivery.dispose()
-  await tick()
-  await tick()
-  assert.equal(settled, false,
-    'root disposal must not answer the official invocation: a local teardown is never a Host decision')
-  assert.equal(nextCalls, 0)
-})
-
-test('a disposed root settles only when the official request lifetime ends', async () => {
-  const { seat, delivery } = createDelivery()
-  let nextCalls = 0
-  let settled = false
-  const controller = new AbortController()
-  const result = seat.emitQuestion(
-    { questions: QUESTIONS, wait: { callId: 'call-dispose-signal' }, signal: controller.signal },
-    async () => {
-      nextCalls += 1
-      return PROCEED
-    },
-  )
-  result.then(() => { settled = true }, () => { settled = true })
-  delivery.attachSurface(1, {
-    onQuestion: async () => await new Promise<never>(() => {}),
-    onApproval: () => 'rejected',
-  })
-  await tick()
-  delivery.dispose()
-  await tick()
-  await tick()
-  assert.equal(settled, false,
-    'the disposed root must not answer the official invocation on its own')
-  controller.abort(new Error('the official delivery task was released'))
-  await tick()
-  await tick()
-  assert.equal(settled, true,
-    'the request lifetime ending settles the withheld invocation')
-  await assert.rejects(result, /the official delivery task was released/u,
-    'the withheld invocation settles with the official abort reason, never the disposal')
-  assert.equal(nextCalls, 0)
-})
-
-test('root disposal withholds an in-flight approval without delegating to next', async () => {
-  const { seat, delivery } = createDelivery()
-  let nextCalls = 0
-  let settled = false
-  const result = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'call-dispose-approval' }, async () => {
+  const a = Promise.resolve(seat.emitApproval({ toolName: 'bash', callId: 'a-active' }, async () => {
     nextCalls += 1
     return 'next'
   }))
-  result.then(() => { settled = true }, () => { settled = true })
-  delivery.attachSurface(1, {
-    onQuestion: async () => PROCEED,
-    onApproval: async () => await new Promise<never>(() => {}),
-  })
+  for (const result of [q, a]) void result.then(() => { settled += 1 }, () => { settled += 1 })
   await tick()
-  delivery.dispose()
-  await tick()
-  await tick()
-  assert.equal(settled, false,
-    'root disposal must not answer the official approval: a local teardown is never a Host decision')
-  assert.equal(nextCalls, 0)
-})
-
-test('root disposal while the admission wait is still pending withholds the invocation', async () => {
-  const { seat, delivery } = createDelivery()
-  let nextCalls = 0
-  let settled = false
-  const result = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'call-dispose-admission' } }, async () => {
+  assert.equal(presented, 2)
+  detach()
+  const waiting = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'q-waiting' }, signal: waitingLifetime.signal }, async () => {
     nextCalls += 1
     return PROCEED
   })
-  result.then(() => { settled = true }, () => { settled = true })
+  void waiting.then(() => { settled += 1 }, () => { settled += 1 })
+  const qRejected = assert.rejects(q, /official active lifetime ended/u)
+  const waitingRejected = assert.rejects(waiting, /official waiting lifetime ended/u)
   await tick()
+  assert.equal(presented, 2)
   delivery.dispose()
   await tick()
+  assert.equal(settled, 0, 'local teardown must never answer the official invocation')
+  qLifetime.abort(new Error('official active lifetime ended'))
+  waitingLifetime.abort(new Error('official waiting lifetime ended'))
+  await Promise.all([qRejected, waitingRejected])
   await tick()
-  assert.equal(settled, false,
-    'a request waiting for a surface must be withheld, never answered by the disposal')
+  assert.equal(settled, 2, 'only requests with an ended official lifetime settle')
   assert.equal(nextCalls, 0)
-})
-
-test('independent Question and Approval invocations expose two tokens and retire only their own identity', async () => {
-  const { seat, delivery } = createDelivery()
-  const question = deferred<AskUserQuestionAnswer>()
-  const approval = deferred<unknown>()
-  delivery.attachSurface(1, {
-    onQuestion: async () => await question.promise,
-    onApproval: async () => await approval.promise,
-  })
-  const questionResult = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'q-live' } }, async () => CANCEL)
-  const approvalResult = seat.emitApproval({ toolName: 'bash', callId: 'a-live' }, async () => 'next')
-  await tick()
-  assert.deepEqual(delivery.currentEligibleRequests().map(token => token.kind), ['question', 'approval'])
-  question.resolve(PROCEED)
-  await questionResult
-  assert.deepEqual(delivery.currentEligibleRequests().map(token => token.kind), ['approval'])
-  approval.resolve('rejected')
-  assert.equal(await approvalResult, 'rejected')
-  assert.deepEqual(delivery.currentEligibleRequests(), [])
-  delivery.dispose()
+  assert.deepEqual(seat.offCalls, ['user-questions/request', 'approval/request'])
 })
 
 test('request abort and generation loss retire eligibility synchronously without changing invocation settlement', async () => {

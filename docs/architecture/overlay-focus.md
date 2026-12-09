@@ -491,7 +491,7 @@ Authority: `src/app/remote-process/client-interaction-delivery.ts`,
 `src/app/surface/interaction-runtime.ts`, `src/app/surface/runtime.ts`,
 `src/tui-app.ts`.
 
-Proof: `test/app/remote-process-client-interaction-delivery.test.ts`
+Proof: `test/app/remote-process-client-interaction-delivery.vitest.ts`
 (root admission, epoch, hold, re-offer), `test/app/no-answer-navigation.test.ts`
 (Alt+W seat withdrawal and workspace-close release),
 `test/app/interaction-navigation-yield.test.ts` (surface collect/atomic
