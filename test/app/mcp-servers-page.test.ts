@@ -4,7 +4,7 @@
  *
  * Evidence level: unit/presentation (L2) over a CONTROLLED controller snapshot.
  * The real controller + real Direct adapters are qualified by
- * `mcp-settings-mounted.test.ts`; this file pins what the user sees at each
+ * `mcp-settings-mounted.vitest.ts`; this file pins what the user sees at each
  * layout, that no line wraps, and that a gesture can never dispatch against a
  * frame it was not pressed on.
  *

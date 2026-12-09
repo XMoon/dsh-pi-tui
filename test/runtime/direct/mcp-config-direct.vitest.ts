@@ -8,7 +8,7 @@
  * `mutate` where an `unset` of a path the BASE holds restores the inherited
  * value, and an `unset` of a user-only path removes it). The real Host
  * composition (Loader/ConfigEditor/profile bytes/manager reconcile) is
- * qualified by `mcp-settings-mounted.test.ts` and the split-process smoke.
+ * qualified by `mcp-settings-mounted.vitest.ts` and the split-process smoke.
  *
  * @module @xmoon76/dsh-pi-tui/runtime/direct/mcp-config-direct.test
  */
