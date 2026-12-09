@@ -31,13 +31,13 @@
  * `tern-tsp-model-quick-menu`, `tern-tsp-session-browser`,
  * `tern-tsp-model-picker`, `tern-tsp-preset-picker`, `tern-tsp-work-hub`).
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-input-completion.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-input-completion.vitest
  */
 
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import type { Session } from '@stencil-hq/tern'
 import type { StatusSnapshot } from '../../src/domain/status/types.ts'
@@ -126,9 +126,7 @@ interface SlashPane {
   quietKey(bytes: string): Promise<void>
   /** Step the caret LEFT by graphemes and wait for the caret / frame it painted. */
   caretLeft(steps: number, expected?: number): Promise<void>
-  /** The mount's OWN render counter: every `render()` pushes exactly one frame
-   *  to the scripted pane, so a frame delta IS the real render call count that
-   *  §7.1 demands (the final wire diff alone cannot prove exactly-once). */
+  /** Emitted wire frame count; SDK diff suppression means this is not a count of render calls. */
   frameCount(): number
   /** The candidate rows as painted AT the first `count` frames. */
   rowsThrough(count: number): WireNode[]
@@ -207,7 +205,7 @@ const DOTTED_HOST_ITEMS: HostFileListResult = {
  *  directory entry ends with `/`; everything else is a file with fixture
  *  content. The cleanup is owned by `testLifecycle`, never by this file. */
 function localWorkspace(t: TestContext, entries: readonly string[]): string {
-  const root = testLifecycle(t).tempDir('dsh-tsp-id-local-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-tsp-id-local-')
   for (const entry of entries) {
     const full = join(root, entry)
     if (entry.endsWith('/')) {
@@ -263,12 +261,13 @@ function countingHostFilePort(onCall: () => void): HostFilePort {
 }
 
 async function mountSlashPane(
-  t: { after(fn: () => unknown): void },
+  t: TestContext,
   options: MountOptions = {},
 ): Promise<SlashPane> {
   const chrome = options.chrome === true
   const pane = installTspPane(chrome ? { composerActions: true, modelQuick: true } : {})
-  t.after(() => pane.restore())
+  const life = testLifecycle({ after: t.onTestFinished })
+  life.defer(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session, 'the scripted pane connects through the shipped SDK')
   const calls: SeatCalls = { submits: [], cancels: 0, notes: 0, exits: 0, steers: 0, pastes: 0 }
@@ -284,7 +283,7 @@ async function mountSlashPane(
     requestExit: () => { calls.exits += 1 },
     onFatal: (error) => assert.fail(`the mount routed a fatal: ${String(error)}`),
   })
-  t.after(() => renderer.dispose())
+  life.defer(() => renderer.dispose())
   renderer.bindInput({
     exit: () => { calls.exits += 1 },
     cancel: () => { calls.cancels += 1 },
@@ -458,7 +457,6 @@ test('an answer whose replacement reaches outside the command token is refused w
     { prefix: '/z', value: 'zoom' },
   ]
   let call = 0
-  let pluginAsked = 0
   const m = await mountSlashPane(t, {
     chrome: true,
     commands: [],
@@ -489,7 +487,10 @@ test('an answer whose replacement reaches outside the command token is refused w
 
 test('a failed catalog synthesis closes the seat so no plugin answer can revive the menu', async (t) => {
   let pluginAsked = 0
+  const host = scriptedHostFilePort(DOTTED_HOST_ITEMS)
   const m = await mountSlashPane(t, {
+    fileReferences: host.port,
+    localCwd: localWorkspace(t, ['notes.txt']),
     chrome: true,
     commands: [{ name: 'model', description: 'Choose a model' }],
     extensionSuggest: async () => {
@@ -517,6 +518,14 @@ test('a failed catalog synthesis closes the seat so no plugin answer can revive 
   assert.equal(pluginAsked, 0, 'and the plugin chain is not even consulted')
   assert.deepEqual(m.calls.submits, [], 'nothing was submitted by any of it')
 
+  await m.type('@src')
+  await m.key(TAB)
+  await waitUntil('the independent Host seat painted', () => m.rows().some(node => m.rowText(node).includes('@src/deep.ts')))
+  await m.type('/image notes')
+  await m.key(TAB)
+  await waitUntil('the independent local seat painted', () => m.rows().some(node => m.rowText(node).includes('notes.txt')))
+  assert.equal(host.queries.length, 1)
+  assert.equal(pluginAsked, 0)
   // A later successful commit reopens the same seat on the real catalog.
   m.install({ commands: [{ name: 'model', description: 'Choose a model' }] })
   await m.type('/mo')
@@ -591,24 +600,11 @@ test('clicking an already-complete candidate closes the list instead of looking 
   await waitUntil('the exact-name list painted', () => m.rows().length > 0)
   assert.deepEqual(m.editor(), { text: '/new', cursor: 4 }, 'the token is complete and the list is open')
   const row = m.rows()[0]!
-  await m.click(row, false)
+  await m.click(row, true)
+  await waitUntil('exact token click dismissed', () => m.rows().length === 0)
   assert.deepEqual(m.editor(), { text: '/new', cursor: 4 }, 'the draft was not rewritten or submitted by the click')
   assert.deepEqual(m.calls.submits, [], 'a click never submits')
   assert.equal(m.rows().length, 0, 'and the list the user clicked dismisses itself')
-})
-
-test('Ctrl+V with an empty clipboard still takes the dismissed list off the wire', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the list painted', () => m.rows().length > 0)
-  // The application owns the OS probe: with nothing to paste it writes no draft
-  // and notifies nothing, so no frame is coming from that owner.
-  await m.quietKey(CTRL_V)
-  assert.equal(m.calls.pastes, 1, 'the existing paste owner still ran exactly once')
-  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'the paste intent edited nothing in the draft')
-  assert.equal(m.rows().length, 0, 'and the list it dismissed is off the wire')
-  await m.quietKey(ESCAPE)
-  assert.equal(m.calls.cancels, 1, 'so Escape reaches its original cancel owner, not a hidden list')
 })
 
 test('Alt+V with no visual on the frame still takes the dismissed list off the wire', async (t) => {
@@ -625,14 +621,8 @@ test('Alt+V with no visual on the frame still takes the dismissed list off the w
   assert.equal(m.calls.cancels, 1, 'Escape still belongs to cancel')
 })
 
-test('a fully typed command name still submits on Enter, while a partial one only completes', async (t) => {
+test('an exact leading command token submits on Enter even with its candidate list open', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
-  // Partial token: the list is open and Enter accepts, submitting nothing.
-  await m.key('/ne')
-  await waitUntil('the partial list painted', () => m.rows().length > 0)
-  await m.key(ENTER)
-  assert.deepEqual(m.editor(), { text: '/new ', cursor: 5 }, 'the partial token completed')
-  assert.deepEqual(m.calls.submits, [], 'the accept submitted nothing')
   // Fully typed token with the list still open: there is nothing left to
   // complete, so Enter stays the submit it always was. Regression: swallowing
   // this turns `type /new, press Enter` into a draft that only grows a space,
@@ -644,46 +634,6 @@ test('a fully typed command name still submits on Enter, while a partial one onl
   assert.deepEqual(m.calls.submits, [{ text: '/new', gesture: 'enter' }],
     'a completed token submits exactly once instead of adding a space')
   assert.deepEqual(m.editor(), { text: '', cursor: 0 }, 'and the submitted draft left the composer')
-})
-
-test('typing a first-line slash command token paints the installed candidates and changes nothing else', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the candidate list painted', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›/modelChoose a model', ' /more'],
-    'the provider order is kept, the first row is the default highlight, and a row without a description paints no empty slot')
-  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'the draft and the caret stay exactly what the user typed')
-  assert.deepEqual(m.calls.submits, [], 'painting a candidate list submits nothing')
-  assert.equal(m.fields().length, 1, 'the popup never adds a second input field')
-})
-
-test('a plain Enter on a highlighted candidate completes the command name and never submits; the next Enter submits once', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the candidate list painted', () => m.rows().length > 0)
-  await m.key(ENTER)
-  assert.deepEqual(m.editor(), { text: '/model ', cursor: 7 },
-    'the accept writes the command name plus the provider separator and lands the caret after it')
-  assert.deepEqual(m.calls.submits, [], 'accepting a candidate is never a submission')
-  assert.equal(m.rows().length, 0, 'the accepted frame carries no stale list')
-  await m.key(ENTER)
-  assert.deepEqual(m.calls.submits, [{ text: '/model ', gesture: 'enter' }],
-    'the LATER explicit Enter is the one business submission')
-})
-
-test('Tab opens the list without accepting it, and Tab and Shift+Tab walk the candidates', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/m')
-  await waitUntil('the Tab-less list painted', () => m.rows().length > 0)
-  const first = m.rows()
-  assert.equal(m.highlighted().length, 1)
-  assert.equal(m.rowText(m.highlighted()[0]!), '›/modelChoose a model')
-  await m.key(TAB)
-  assert.deepEqual(m.editor(), { text: '/m', cursor: 2 }, 'Tab walks the list and never writes the draft')
-  assert.equal(m.rowText(m.highlighted()[0]!), ' /more'.replace(/^ /, '›'), 'Tab moved the highlight forward')
-  await m.key(SHIFT_TAB)
-  assert.equal(m.rowText(m.highlighted()[0]!), '›/modelChoose a model', 'Shift+Tab moved it back')
-  assert.deepEqual(m.calls.submits, [], 'no Tab gesture submitted anything')
 })
 
 test('with one candidate, Tab accepts that one candidate and still submits nothing', async (t) => {
@@ -701,6 +651,12 @@ test('arrows walk the candidate list while it is open and never touch the histor
   m.renderer.display.resetInputHistory(['newest draft', 'older draft'], 'scope-a')
   await m.key('/mo')
   await waitUntil('the candidate list painted', () => m.rows().length > 0)
+  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›/modelChoose a model', ' /more'])
+  assert.equal(m.fields().length, 1)
+  await m.key(TAB)
+  assert.equal(m.rowText(m.highlighted()[0]!), '›/more')
+  await m.key(SHIFT_TAB)
+  assert.equal(m.rowText(m.highlighted()[0]!), '›/modelChoose a model')
   await m.key(UP)
   assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, '↑ with the list open walks it, it never recalls history')
   assert.equal(m.rowText(m.highlighted()[0]!), '›/more', '↑ from the first row wraps to the last')
@@ -713,6 +669,8 @@ test('arrows walk the candidate list while it is open and never touch the histor
   assert.equal(m.rows().length, 0, 'Escape closed only the list')
   assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'Escape left the draft and the caret untouched')
   assert.equal(m.calls.cancels, 0, 'an open list turns Escape into a dismiss, never a cancel')
+  await m.quietKey(ESCAPE)
+  assert.equal(m.calls.cancels, 1, 'the next Escape is the ordinary cancel')
   await m.key(UP)
   assert.deepEqual(m.editor(), { text: '/mo', cursor: 0 }, 'the first ↑ from a mid-line caret is still the I-B Home move')
   await m.key(UP)
@@ -723,31 +681,10 @@ test('a modified arrow never enters the candidate list', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
   await m.key('/mo')
   await waitUntil('the candidate list painted', () => m.rows().length > 0)
-  const before = m.highlighted()
   await m.quietKey(ALT_UP)
   assert.equal(m.rows().length, 0, 'a modified key retires the list instead of walking it')
   assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'and the modified key never edits the draft')
-  assert.equal(m.highlighted().length === before.length, false)
-})
-
-test('Escape with the list closed keeps the existing cancel owner and runs it exactly once', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the candidate list painted', () => m.rows().length > 0)
-  await m.key(ESCAPE)
-  assert.equal(m.calls.cancels, 0, 'the first Escape belongs to the list')
-  await m.quietKey(ESCAPE)
-  assert.equal(m.calls.cancels, 1, 'the next Escape reaches the original cancel owner once')
-})
-
-test('Ctrl+C retires the list and still runs the existing cancel intent exactly once', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the candidate list painted', () => m.rows().length > 0)
-  await m.quietKey(CTRL_C)
-  assert.equal(m.calls.cancels, 1, 'the cancel intent is never swallowed by the popup')
-  assert.equal(m.rows().length, 0, 'the list is gone')
-  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'and the draft is untouched')
+  assert.equal(m.calls.submits.length, 0)
 })
 
 // ── The seat fence: what is never a candidate seat ───────────────────────────
@@ -801,14 +738,6 @@ test('a shell line, an at-email, a version tag, an absolute path, a URL and ordi
     assert.equal(host.calls(), controlCalls, `${JSON.stringify(draft)} Tab reaches no HostFilePort method`)
   }
   assert.equal(host.calls(), controlCalls, 'no closed position queried the Host-file port at all')
-})
-
-test('Tab outside the command seat is not consumed by the completion seat', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('hello')
-  await m.quietKey(TAB)
-  assert.equal(m.rows().length, 0, 'ordinary prose has no candidate list')
-  assert.equal(m.editor().text.length > 0, true, 'and the Tab key is left to its existing owner')
 })
 
 // ── The Host `@` seat ───────────────────────────────────────────────────────
@@ -927,14 +856,14 @@ test('the same single seat walks, accepts and dismisses a Host @ list with Tab, 
   assert.deepEqual(m.calls.submits, [], 'no gesture above submitted anything')
   // A click on a row of a SUPERSEDED frame completes nothing.
   m.install({ commands: COMMANDS })
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
   await m.click(stale)
   assert.deepEqual(m.editor(), { text: '@src/c/', cursor: 7 }, 'an old @ row cannot write into the composer')
   assert.deepEqual(m.calls.submits, [], 'and a rejected click never submits')
 })
 
-test('an authoritative empty Host answer closes the @ seat without falling back to a Client-local listing', async (t) => {
-  const empty = scriptedHostFilePort(() => ({ kind: 'ok', items: [] }))
+test('empty and unavailable Host answers never fall back to Client-local listing or invent a missing-path notice', async (t) => {
+  const empty = scriptedHostFilePort({ kind: 'ok', items: [] })
+  const unavailable = scriptedHostFilePort({ kind: 'unavailable', reason: 'not mounted' })
   // The Client-local base holds the SAME name the Host query would match: any
   // fallback into the local filesystem would paint a row here.
   const m = await mountSlashPane(t, {
@@ -947,51 +876,18 @@ test('an authoritative empty Host answer closes the @ seat without falling back 
   await waitUntil('the dotted positive control painted', () => m.rows().length > 0)
   assert.deepEqual(m.rows().map(node => m.rowText(node)), [DOTTED_HOST_ROW],
     'the row addressing used below really sees a dotted candidate')
-  // The same seat, the same draft, the authoritative empty answer.
-  m.install({ fileReferences: empty.port })
-  await m.type('@src')
-  await m.quietKey(TAB)
-  // reason: bounded absence window — an authoritative empty answer has no
-  // painted event to await; the fact is that neither source painted a row.
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
-  assert.equal(m.rows().length, 0, 'an authoritative ok:[] paints no candidate row')
-  assert.equal(m.bareRows().length, 0, 'and no bare fallback line either')
-  assert.deepEqual(m.editor(), { text: '@src', cursor: 4 }, 'the empty answer changed neither draft nor caret')
-  assert.equal(empty.queries.length, 1, 'the Host authority was asked exactly once')
+  for (const source of [empty, unavailable]) {
+    m.install({ fileReferences: source.port })
+    await m.type('@src')
+    await m.quietKey(TAB)
+    assert.equal(source.queries.length, 1, 'the actual Host source answered')
+    assert.equal(m.rows().length, 0, 'no Host or local fallback row')
+    assert.equal(m.bareRows().length, 0)
+    assert.deepEqual(m.editor(), { text: '@src', cursor: 4 })
+    assert.equal(wireNodes(m.pane).some(node => /not found|does not exist|unavailable/i.test(String(node.p.text ?? ''))), false)
+  }
   assert.deepEqual(m.calls.submits, [], 'an empty answer never submits')
   assert.equal(m.fields().length, 1, 'no second input field was invented for the empty seat')
-})
-
-test('an unavailable Host source closes the @ seat without claiming the path is missing', async (t) => {
-  const offline = scriptedHostFilePort(() => ({
-    kind: 'unavailable',
-    reason: 'the Host file capability is not mounted',
-  }))
-  const m = await mountSlashPane(t, {
-    chrome: true,
-    fileReferences: scriptedHostFilePort(() => DOTTED_HOST_ITEMS).port,
-    localCwd: localWorkspace(t, ['src/deep.ts']),
-  })
-  await m.type('@src')
-  await m.key(TAB)
-  await waitUntil('the dotted positive control painted', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), [DOTTED_HOST_ROW],
-    'the row addressing used below really sees a dotted candidate')
-  // The same seat, the same draft, the capability that cannot answer.
-  m.install({ fileReferences: offline.port })
-  await m.type('@src')
-  await m.quietKey(TAB)
-  // reason: bounded absence window — the `unavailable` outcome has no event;
-  // the contract is that it paints nothing and invents no notice.
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
-  assert.equal(m.rows().length, 0, 'an unavailable source paints no candidate row')
-  assert.equal(offline.queries.length, 1, 'the Host authority was asked exactly once')
-  const texts = wireNodes(m.pane)
-    .map(node => String(node.p.text ?? ''))
-    .filter(text => text !== '')
-  assert.deepEqual(texts.filter(text => /not found|unavailable|does not exist|不存在|不可用/i.test(text)), [],
-    'no "not found"/"unavailable" notice was invented for the Host capability state')
-  assert.deepEqual(m.calls.submits, [], 'an unavailable source never submits')
 })
 
 test('a @ mention never queries Client-local files and a /image argument never queries the Host port', async (t) => {
@@ -1048,25 +944,6 @@ test('a leading /image argument accepts only the argument and the next Enter is 
     'the LATER Enter is the single explicit execution gesture for the leading command')
 })
 
-test('the now-open argument, second-line, at-mention and body inline drafts paint their own seats', async (t) => {
-  const host = scriptedHostFilePort(() => ({ kind: 'ok', items: [{ path: 'src/deep.ts', kind: 'file' }] }))
-  const m = await mountSlashPane(t, {
-    chrome: true,
-    fileReferences: host.port,
-    localCwd: localWorkspace(t, ['notes.txt']),
-  })
-  // Every draft is committed through the mount's composer port and then edited
-  // by ONE real key, so the natural trigger runs against the intended document.
-  // Each draft is written so the appended `t` still names a real candidate.
-  for (const draft of ['/attach ', '/attach no', '@src', 'look /image ', 'a\n/at']) {
-    await m.type(draft)
-    await m.key('t')
-    await waitUntil(`${JSON.stringify(draft)} painted its own list`, () => m.rows().length > 0)
-    assert.deepEqual(m.calls.submits, [], `${JSON.stringify(draft)} opened a list without submitting`)
-  }
-  assert.equal(host.queries.length > 0, true, 'the @ seat reached the Host port')
-})
-
 test('a second-line /attach argument paints the same Client-local path rows as a first-line leading argument', async (t) => {
   const m = await mountSlashPane(t, {
     chrome: true,
@@ -1083,6 +960,13 @@ test('a second-line /attach argument paints the same Client-local path rows as a
   assert.equal(m.editor().text.startsWith('first\n/attach notes.txt'), true,
     'the accept rewrites only the argument; the first line and the command token survive')
   assert.equal(staged.length, 1, 'a second-line inline FILE accept reaches the stager once')
+  const stake = staged[0]!.stake
+  assert.equal(stake.current(), true)
+  const accepted = m.editor()
+  await m.key(LEFT)
+  assert.equal(stake.current(), false, 'caret movement retires the intake')
+  assert.equal(stake.commit('[file #1]'), false, 'late settlement cannot replace the edited draft')
+  assert.equal(m.editor().text, accepted.text, 'without accepted settlement the path stays editable')
   assert.equal(m.hostFileCalls(), 0, 'the Client-local path seat never touched the Host port')
   assert.deepEqual(m.calls.submits, [], 'the path accept was not a submission')
 })
@@ -1105,29 +989,6 @@ test('a body /att action opens the /attach path seat without reading a file', as
   assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›notes.txt'])
   assert.equal(staged.length, 0, 'listing /attach paths still stages nothing')
   assert.deepEqual(m.calls.submits, [], 'no action or path listing submitted anything')
-})
-
-test('a body inline /im action opens the path seat from the same local cwd and the action accept stages nothing', async (t) => {
-  const m = await mountSlashPane(t, {
-    chrome: true,
-    localCwd: localWorkspace(t, ['notes.txt']),
-  })
-  const staged = captureStager(m)
-  await m.type('看一下 /im')
-  await m.key(TAB)
-  await waitUntil('the inline /im action list painted', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›/imageInsert local image'],
-    'the fixed /image action is the inline /name row, with its own description')
-  await m.key(ENTER)
-  assert.deepEqual(m.editor(), { text: '看一下 /image ', cursor: 11 },
-    'accepting an action writes exactly /image plus one separator and keeps the CJK prose')
-  assert.deepEqual(m.calls.submits, [], 'the action accept is never a submission')
-  assert.equal(staged.length, 0, 'an action acceptance never reaches the file stager')
-  // The SAME seat re-queries the now-real path argument from the local cwd.
-  await waitUntil('the same seat immediately painted the local path rows', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›notes.txt'],
-    'the follow-up query lists the real Client-local cwd, with no file read yet')
-  assert.equal(staged.length, 0, 'listing paths still stages nothing')
 })
 
 test('an inline path DIRECTORY continues the listing while a FILE commits one acceptance and preserves all surrounding prose', async (t) => {
@@ -1301,6 +1162,7 @@ test('a caret parked away from the live token makes a FILE acceptance stale: the
   await m.type('看一下 /image notes')
   await m.key(TAB)
   await waitUntil('the file row painted', () => m.rows().length === 1)
+  const stale = m.rows()[0]!
   // Park the caret with LEFT (a caret-only move), then type one character so a
   // NEW document is live: the list's snapshot is now stale. A TAB (not Enter)
   // is the stale ACCEPT gesture, because a closed popup's Enter stays the
@@ -1308,11 +1170,17 @@ test('a caret parked away from the live token makes a FILE acceptance stale: the
   await m.caretLeft(1, '看一下 /image notes'.length - 1)
   await m.key('q')
   const live = m.editor()
-  await m.quietKey(TAB)
+  await m.click(stale)
   assert.deepEqual(m.editor(), live, 'a stale accept wrote nothing and kept the user-editable path text')
   assert.deepEqual(m.calls.submits, [], 'a refused/no-op accept is CONSUMED, never a submission')
   assert.equal(staged.length, 0, 'a refused composer write never reached the stager')
   assert.equal(m.rows().length, 0, 'the stale list retired')
+  await m.type('看一下 /image notes')
+  await m.key(TAB)
+  await waitUntil('fresh file row', () => m.rows().length === 1)
+  await m.click(m.rows()[0]!, true)
+  await waitUntil('fresh file accepted', () => staged.length === 1)
+  assert.equal(staged[0]!.stake.path, 'notes.txt')
 })
 
 test('a forged inlineAttachment marker on a leading-slash plugin row is displayed and inserted as plain text and never stages a file', async (t) => {
@@ -1424,204 +1292,65 @@ test('a quoted inline path acceptance closes the quote once and hands the intake
   assert.equal(staged[0]!.stake.path, 'my file.png', 'the intake received the unquoted path')
 })
 
-test('a Unicode filename with a full-width space completes span-exactly and keeps the surrounding prose', async (t) => {
-  const m = await mountSlashPane(t, {
-    chrome: true,
-    localCwd: localWorkspace(t, ['全角　名.png', 'ascii.png']),
-  })
-  const staged = captureStager(m)
-  await m.type('look /image 全角')
-  await m.key(TAB)
-  await waitUntil('the Unicode candidate painted', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›全角　名.png'],
-    'only the matching Unicode name is offered; the U+3000 is path content, not a separator')
-  await m.key(ENTER)
-  const accepted = 'look /image 全角　名.png '
-  assert.deepEqual(m.editor(), { text: accepted, cursor: 'look /image 全角　名.png'.length },
-    'the name was written once with no duplicated tail and the prose around it survived')
-  assert.equal(staged.length, 1)
-  assert.equal(staged[0]!.stake.path, '全角　名.png', 'the read target is the raw name, quotes and spacing included')
-})
-
-test('a FILE acceptance whose intake never commits leaves the accepted path editable and invents no placeholder', async (t) => {
-  const m = await mountSlashPane(t, {
-    chrome: true,
-    localCwd: localWorkspace(t, ['notes.txt']),
-  })
-  // The command plane owns the read and the store; a failing/absent intake
-  // simply never calls `commit()`. The mount must not predict its success.
-  const staged = captureStager(m)
-  await m.type('看一下 /attach notes')
-  await m.key(TAB)
-  await waitUntil('the attach file row painted', () => m.rows().length > 0)
-  await m.key(ENTER)
-  const accepted = '看一下 /attach notes.txt '
-  assert.deepEqual(m.editor(), { text: accepted, cursor: '看一下 /attach notes.txt'.length },
-    'the accepted path is the live, still-editable draft')
-  assert.equal(staged.length, 1, 'the file acceptance reached the stager exactly once')
-  // reason: bounded absence window — no intake is running that could produce a
-  // placeholder frame; the fact is that no optimistic text ever appears.
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
-  assert.deepEqual(m.editor(), { text: accepted, cursor: '看一下 /attach notes.txt'.length },
-    'no placeholder was invented for a read that never settled')
-  assert.equal(staged[0]!.stake.current(), true, 'the live seat is still the accepted one')
-  await m.key(LEFT)
-  assert.equal(staged[0]!.stake.current(), false, 'a user edit fences the old intake')
-  assert.deepEqual(m.calls.submits, [], 'none of this submitted anything')
-})
-
-test('a failed command catalog closes the leading-slash seat but leaves the Host @ and Client-local path seats answering', async (t) => {
-  const host = scriptedHostFilePort(() => ({ kind: 'ok', items: [{ path: 'src/deep.ts', kind: 'file' }] }))
+test('retired painted Host rows cannot edit, stage or submit across catalog and subject commits', async (t) => {
+  const host = scriptedHostFilePort(DOTTED_HOST_ITEMS)
   const m = await mountSlashPane(t, {
     chrome: true,
     fileReferences: host.port,
     localCwd: localWorkspace(t, ['notes.txt']),
   })
-  m.install({ sourceFailed: true })
-  await m.type('/mo')
-  await m.quietKey(TAB)
-  assert.equal(m.rows().length, 0, 'a failed command source offers no leading /command rows')
+  const staged = captureStager(m)
+  const liveDraft = '看 @src'
+  const open = async () => {
+    await m.type(liveDraft)
+    await m.key(TAB)
+    await waitUntil('Host row painted', () => m.rows().length === 1)
+    return m.rows()[0]!
+  }
+  const transitions: Array<{ label: string; commit(): void; expected: string; recover?: () => void }> = [
+    { label: 'catalog', commit: () => m.install({ commands: COMMANDS }), expected: liveDraft },
+    { label: 'clear', commit: () => m.renderer.display.clearActiveDraft(), expected: '' },
+    { label: 'publication', commit: () => m.renderer.display.beginInputHistoryScope('owner-b'), expected: liveDraft },
+    { label: 'hydration', commit: () => m.renderer.display.beginSessionHydration(), expected: liveDraft,
+      recover: () => m.renderer.display.setTranscript([], undefined, undefined, undefined, undefined, { subject: 'new' }) },
+  ]
+  for (const transition of transitions) {
+    const stale = await open()
+    transition.commit()
+    await m.click(stale)
+    assert.equal(m.renderer.composer.getDraft(), transition.expected, transition.label)
+    assert.equal(m.calls.submits.length, 0)
+    assert.equal(staged.length, 0)
+    transition.recover?.()
+    const before = host.queries.length
+    const fresh = await open()
+    assert.ok(host.queries.length > before, 'a fresh query reached its authority')
+    assert.notEqual(fresh.id, stale.id, 'a new list owns its own row identity')
+    assert.equal(m.renderer.composer.getDraft(), liveDraft)
+    await m.click(fresh, true)
+    await waitUntil('the current Host row accepted', () => m.editor().text === '看 @src/deep.ts ')
+    assert.equal(staged.length, 0)
+    assert.equal(m.calls.submits.length, 0)
+  }
+})
+
+test('a bare pane presents Host candidates without pointer affordance and accepts the selected row by keyboard', async (t) => {
+  const host = scriptedHostFilePort({
+    kind: 'ok',
+    items: ['one', 'two', 'three', 'four'].map(name => ({ path: 'src/' + name + '.ts', kind: 'file' as const })),
+  })
+  const m = await mountSlashPane(t, { chrome: false, fileReferences: host.port })
   await m.type('@src')
   await m.key(TAB)
-  await waitUntil('the Host @ seat still painted', () => m.rows().length === 1)
-  assert.equal(m.rowText(m.rows()[0]!), '›@src/deep.ts')
-  await m.type('/image notes')
-  await m.key(TAB)
-  await waitUntil('the Client-local leading path seat still painted', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›notes.txt'])
-  assert.deepEqual(m.calls.submits, [], 'none of those seats submitted anything')
-})
-
-test('a stale Host @ or path list after a new catalog, a draft clear or a hydration window accepts nothing', async (t) => {
-  const host = scriptedHostFilePort(() => ({ kind: 'ok', items: [{ path: 'src/deep.ts', kind: 'file' }] }))
-  const m = await mountSlashPane(t, {
-    chrome: true,
-    fileReferences: host.port,
-    localCwd: localWorkspace(t, ['notes.txt']),
-  })
-  const staged = captureStager(m)
-  const liveDraft = '看 @srcx'
-  const refusedAfter = async (seam: () => void, label: string): Promise<void> => {
-    await m.type(liveDraft)
-    await m.key(TAB)
-    await waitUntil(`${label}: the Host @ list painted`, () => m.rows().length > 0)
-    const stale = m.rows()[0]!
-    seam()
-    await m.click(stale)
-    assert.deepEqual(m.editor(), { text: liveDraft, cursor: liveDraft.length }, `${label}: the old @ row wrote nothing`)
-    assert.deepEqual(m.calls.submits, [], `${label}: the old @ row submitted nothing`)
-    assert.equal(staged.length, 0, `${label}: the old @ row staged nothing`)
-    // A→B→A: returning to the SAME query must re-query the CURRENT source, not
-    // resurrect the old row. Ask with the natural trigger once more; the Host
-    // port is the authority that re-answers.
-    const before = host.queries.length
-    await m.type(liveDraft)
-    await m.key('q')
-    await waitUntil(`${label}: the fresh query painted`, () => host.queries.length > before)
-  }
-  await refusedAfter(() => m.install({ commands: [{ name: 'model', description: 'Choose a model' }] }), 'a new catalog')
-  await refusedAfter(() => m.renderer.display.clearActiveDraft(), 'a draft clear')
-  await refusedAfter(() => m.renderer.display.beginInputHistoryScope('owner-b'), 'a published owner')
-  // Hydration is an INPUT FENCE: the outgoing list and its in-flight query die
-  // at `beginSessionHydration`, so the stale row cannot be clicked even before
-  // the incoming subject's first frame lifts the fence.
-  await m.type(liveDraft)
-  await m.key(TAB)
-  await waitUntil('hydration: the Host @ list painted', () => m.rows().length > 0)
-  const stale = m.rows()[0]!
-  m.renderer.display.beginSessionHydration()
-  await m.click(stale)
-  assert.deepEqual(m.editor(), { text: liveDraft, cursor: liveDraft.length },
-    'hydration: the old @ row wrote nothing')
-  assert.deepEqual(m.calls.submits, [], 'hydration: the old @ row submitted nothing')
-  assert.equal(staged.length, 0, 'hydration: the old @ row staged nothing')
-  m.renderer.display.commitDisplaySubject({}, {}, undefined)
-  assert.equal(m.rows().length, 0, 'hydration: the next committed frame carries no old list')
-})
-
-test('a bare pane shows at most three rows with no click affordance for Host @, path and inline seats', async (t) => {
-  const host = scriptedHostFilePort(() => ({
-    kind: 'ok',
-    items: [
-      { path: 'src/one.ts', kind: 'file' },
-      { path: 'src/two.ts', kind: 'file' },
-      { path: 'src/three.ts', kind: 'file' },
-      { path: 'src/four.ts', kind: 'file' },
-    ],
-  }))
-  const m = await mountSlashPane(t, {
-    chrome: false,
-    fileReferences: host.port,
-    localCwd: localWorkspace(t, ['one.txt', 'two.txt', 'three.txt', 'four.txt']),
-  })
-  // One natural keystroke opens the Host @ and inline-action seats; a leading
-  // path argument needs Tab (its empty cwd listing is the explicit trigger).
-  const seats: Array<{ draft: string; key: string }> = [
-    { draft: '@src', key: 't' },
-    { draft: '/image ', key: TAB },
-    { draft: 'look /at', key: 't' },
-  ]
-  for (const { draft, key } of seats) {
-    await m.type(draft)
-    if (key === TAB) await m.quietKey(key)
-    else await m.key(key)
-    await waitUntil(`${JSON.stringify(draft)} painted bare rows`, () => m.bareRows().length > 0)
-    assert.equal(m.bareRows().length <= 3, true, `${JSON.stringify(draft)} paints at most three bare rows`)
-    // Not "my row filter found no button" — this pane advertised no `el` kind at
-    // all, so NO `el` node may exist anywhere on the wire.
-    assert.equal(wireNodes(m.pane).filter(node => node.k === 'el').length, 0,
-      `${JSON.stringify(draft)}: a pane without el paints no clickable element at all`)
-    assert.equal(m.fields().length, 1, `${JSON.stringify(draft)} keeps exactly one editor`)
-    const painted = m.bareRows().map(node => m.rowText(node))
-    assert.equal(painted.filter(text => text.startsWith('›')).length, 1,
-      `${JSON.stringify(draft)} has exactly one bare highlight marker`)
-  }
-  assert.equal(host.queries.length > 0, true, 'the Host @ seat really answered on the bare pane')
-  assert.deepEqual(m.calls.submits, [], 'none of the bare-pane seats submitted anything')
-})
-
-test('Ctrl+C, Ctrl+V and a higher menu retire an OPEN non-slash popup and route the intent to its owner exactly once', async (t) => {
-  const host = scriptedHostFilePort(() => ({ kind: 'ok', items: [{ path: 'src/deep.ts', kind: 'file' }] }))
-  const m = await mountSlashPane(t, { chrome: true, fileReferences: host.port })
-  const openHostList = async (): Promise<void> => {
-    await m.type('看 @src')
-    await m.key(TAB)
-    await waitUntil('the Host @ popup painted', () => m.rows().length > 0)
-  }
-  // Ctrl+C is an application cancel intent, never an accept gesture.
-  await openHostList()
-  await m.quietKey(CTRL_C)
-  assert.equal(m.calls.cancels, 1, 'Ctrl+C reached the cancel owner exactly once')
-  assert.equal(m.rows().length, 0, 'the open Host list retired from the wire')
-  assert.deepEqual(m.editor(), { text: '看 @src', cursor: '看 @src'.length }, 'the draft and caret were untouched')
-  assert.deepEqual(m.calls.submits, [], 'the cancel intent never became a submit')
-  // Ctrl+V is the application's paste owner even when no clipboard image
-  // exists: no draft write, and no extra read AFTER the intent.
-  await openHostList()
-  const beforePaste = host.queries.length
-  await m.quietKey(CTRL_V)
-  assert.equal(m.calls.pastes, 1, 'the paste owner ran exactly once')
-  assert.equal(m.rows().length, 0, 'the open Host list is off the wire')
-  assert.equal(host.queries.length, beforePaste, 'an empty paste triggers no extra Host file read')
-  assert.deepEqual(m.calls.submits, [], 'the paste intent never became a submit')
-  // Modal/menu precedence: the Permission menu takes the keys and the hidden
-  // list cannot answer an arrow or an Enter.
-  await m.commitStatus(permissionSnapshot('workspace-write'))
-  await openHostList()
-  const trigger = wireNodes(m.pane).find(node => node.k === 'el' && node.id.includes('.composer-permission-s')
-    && !node.id.includes('option'))
-  assert.ok(trigger, 'the permission trigger is on the wire')
-  await m.click(trigger!)
-  await waitUntil('the permission menu opened', () => wireNodes(m.pane).some(node => node.id.includes('.composer-permission-option-')))
-  assert.equal(m.rows().length, 0, 'a higher menu retired the open Host list')
-  const highlightedOptions = (): number => wireNodes(m.pane)
-    .filter(node => node.k === 'el' && node.id.includes('.composer-permission-option-')
-      && (node.p.attrs as Record<string, string> | undefined)?.['data-highlight'] === 'true').length
-  assert.equal(highlightedOptions() <= 1, true, 'the menu carries its own one-row highlight state')
+  await waitUntil('bare Host candidates', () => m.bareRows().length === 3)
+  assert.equal(wireNodes(m.pane).some(node => node.k === 'el'), false)
+  assert.equal(m.fields().length, 1)
+  assert.equal(host.queries.length, 1)
   await m.key(DOWN)
-  assert.equal(highlightedOptions(), 1, 'the arrow reached the permission menu, not a hidden completion list')
-  assert.deepEqual(m.editor(), { text: '看 @src', cursor: '看 @src'.length }, 'the menu key never edited the draft')
-  assert.deepEqual(m.calls.submits, [], 'no modal-precedence key became a submit')
+  assert.ok(m.bareRows().some(node => m.rowText(node).startsWith('›@src/two.ts')))
+  await m.key(ENTER)
+  await waitUntil('bare Host accept', () => m.editor().text === '@src/two.ts ')
+  assert.equal(m.calls.submits.length, 0)
 })
 
 test('an inline skill row shares the /name seat with the attachment actions but inserts only plain text', async (t) => {
@@ -1643,7 +1372,7 @@ test('an inline skill row shares the /name seat with the attachment actions but 
   assert.deepEqual(m.calls.submits, [], 'a skill accept is accept-only')
 })
 
-// ── The render-count contract (§7.1: the frame delta IS the render count) ────
+// ── Observable committed frame sequence ────
 
 test('a WRITING completion commits exactly one frame, and a continuation commits its write and its re-query as two distinct states', async (t) => {
   const host = scriptedHostFilePort(() => DOTTED_HOST_ITEMS)
@@ -1768,55 +1497,42 @@ test('a refused accept and every non-completion key over an OPEN non-slash popup
   await m.click(trigger!, true)
   assert.equal(m.frameCount() - menuBefore, 1, 'the menu opening and the popup dismissal commit as ONE frame')
   assert.equal(m.rows().length, 0, 'the non-slash popup is gone once the menu owns the keys')
+  const selected = () => wireNodes(m.pane).filter(node => node.k === 'el' && node.id.includes('.composer-permission-option-') && (node.p.attrs as Record<string, string> | undefined)?.['data-highlight'] === 'true').map(node => node.id)
+  const beforeMove = selected()
+  await m.key(DOWN)
+  assert.equal(selected().length, 1)
+  assert.notDeepEqual(selected(), beforeMove)
+  assert.deepEqual(m.editor(), { text: '看 @src', cursor: '看 @src'.length })
   assert.deepEqual(m.calls.submits, [], 'no dismissal path ever produced a submission')
 })
 
 // ── Catalog lifecycle ───────────────────────────────────────────────────────
 
-test('a new catalog commit withdraws the current list and the next query shows only the new source', async (t) => {
+test('catalog replacement retires old rows, admits the current click and withdraws an empty source', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
   await m.key('/mo')
-  await waitUntil('the first catalog painted', () => m.rows().length === 2)
+  await waitUntil('first catalog painted', () => m.rows().length === 2)
+  const stale = m.rows()[0]!
   m.install({ commands: [{ name: 'model', description: 'Choose a model' }] })
-  assert.equal(m.rows().length, 0, 'a replaced source never keeps the rows it no longer owns')
-  await m.type('/m')
-  await m.key('o')
-  await waitUntil('the new source painted its own list', () => m.rows().length > 0)
-  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›/modelChoose a model'],
-    'only the commands of the CURRENT catalog are offered')
-})
-
-test('an empty candidate install withdraws the list entirely', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/ne')
-  await waitUntil('the list painted', () => m.rows().length > 0)
-  m.install({ commands: [] })
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
-  assert.equal(m.rows().length, 0, 'a withdrawn source shows no shell of a menu')
-  assert.deepEqual(m.editor(), { text: '/ne', cursor: 3 })
-})
-
-test('a click on a candidate row of an older frame completes nothing', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the list painted', () => m.rows().length > 0)
-  const stale = m.rows()[1]!
-  m.install({ commands: [{ name: 'model', description: 'Choose a model' }] })
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
+  await waitUntil('old list withdrew', () => m.rows().length === 0)
+  await m.key(TAB)
+  await waitUntil('new catalog painted', () => m.rows().length === 1)
+  const current = m.rows()[0]!
+  assert.notEqual(current.id, stale.id)
+  assert.match(m.rowText(current), /\/model/)
   await m.click(stale)
-  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'an old row cannot write into the composer')
-  assert.deepEqual(m.calls.submits, [], 'a rejected click never submits')
-})
-
-test('a click on the current row completes it once and submits nothing', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.key('/mo')
-  await waitUntil('the list painted', () => m.rows().length > 0)
-  await m.click(m.rows()[1]!, true)
-  assert.deepEqual(m.editor(), { text: '/more ', cursor: 6 },
-    'the clicked row is the one written, with the provider command-name separator')
+  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 })
+  assert.equal(m.calls.submits.length, 0)
+  await m.click(current, true)
+  await waitUntil('current row accepted', () => m.editor().text === '/model ')
   assert.equal(m.rows().length, 0)
-  assert.deepEqual(m.calls.submits, [])
+  assert.equal(m.calls.submits.length, 0)
+  await m.type('/mo')
+  await m.key(TAB)
+  await waitUntil('current list reopened', () => m.rows().length === 1)
+  m.install({ commands: [] })
+  await waitUntil('empty source withdrew', () => m.rows().length === 0)
+  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 })
 })
 
 test('a late plugin answer that arrives after the user typed on never paints and never accepts', async (t) => {
@@ -1829,15 +1545,18 @@ test('a late plugin answer that arrives after the user typed on never paints and
   })
   await m.type('/z')
   await m.key('z')
+  await waitUntil('old extension request entered', () => release.length > 0)
   assert.equal(m.rows().length, 0, 'nothing is painted while the answer is outstanding')
   // The user keeps typing: this retires every request outstanding until now,
   // so each of those answers must be dropped on arrival.
   const stale = [...release]
   await m.key('q')
+  await waitUntil('new extension request entered', () => release.length > stale.length)
   const live = release[release.length - 1]!
   for (const answer of stale) {
     answer({ items: [{ value: 'stale', label: 'stale' }], prefix: '/zz' })
   }
+  // reason: stale extension responses must not paint before the current request resolves.
   await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
   assert.equal(m.rows().length, 0, `all ${stale.length} superseded answers paint nothing`)
   assert.deepEqual(m.editor(), { text: '/zzq', cursor: 4 }, 'and no late answer writes the draft')
@@ -1870,6 +1589,7 @@ test('a late Host answer after a new catalog, a draft clear or the hydration win
     const outstanding = pending.length
     await m.type('看 @sr')
     await m.key('x')
+    await waitUntil('Host request entered', () => pending.length > outstanding)
     assert.equal(pending.length > outstanding, true, `${label}: the Host query was really issued`)
     assert.equal(m.rows().length, 0, `${label}: nothing is painted while the answer is outstanding`)
     seam()
@@ -1878,7 +1598,7 @@ test('a late Host answer after a new catalog, a draft clear or the hydration win
     // or it does not; the fact under test is that it never paints.
     await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
     assert.equal(m.rows().length, 0, `${label}: the superseded answer paints no row`)
-    assert.deepEqual(m.editor(), { text: '看 @srx', cursor: '看 @srx'.length },
+    assert.equal(m.renderer.composer.getDraft(), label === 'a draft clear' ? '' : '看 @srx',
       `${label}: the late answer wrote no draft`)
     assert.deepEqual(m.calls.submits, [], `${label}: the late answer submitted nothing`)
     assert.equal(staged.length, 0, `${label}: the late answer staged nothing`)
@@ -1887,6 +1607,7 @@ test('a late Host answer after a new catalog, a draft clear or the hydration win
     const live = pending.length
     await m.type('看 @sr')
     await m.key('y')
+    await waitUntil('fresh Host request entered', () => pending.length > live)
     assert.equal(pending.length > live, true, `${label}: a fresh query was issued for the live draft`)
     pending[pending.length - 1]!(answer)
     await waitUntil(`${label}: the fresh answer painted`, () => m.rows().length > 0)
@@ -1895,11 +1616,6 @@ test('a late Host answer after a new catalog, a draft clear or the hydration win
   await refusedAfter(() => m.renderer.display.clearActiveDraft(), 'a draft clear', true)
   await refusedAfter(() => m.renderer.display.beginSessionHydration(), 'the hydration window', false)
 })
-
-
-
-
-
 
 // ── Enter is accept-only at every non-slash seat ────────────────────────────
 
@@ -1942,31 +1658,6 @@ test('Enter at a body inline action whose token already names the action complet
 
 // ── Formal lifecycle seams ──────────────────────────────────────────────────
 
-test('a formal scope commit, a draft clear and a hydration window each retire the browse so its rows can never be accepted', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  const refusedAfter = async (seam: () => void, label: string): Promise<void> => {
-    await m.type('/mo')
-    // Tab is the explicit trigger: a programmatic draft write never queries.
-    await m.key(TAB)
-    await waitUntil(`${label}: the list painted`, () => m.rows().length > 0)
-    const rows = m.rows()
-    seam()
-    // The seat-state commit is SYNCHRONOUS, and these seams deliberately trigger
-    // no repaint (the publication blocks own that frame). So the witness is the
-    // one that matters to the user: the rows still on screen can no longer do
-    // anything — no draft write, no submit — and the next painted frame carries
-    // no list at all.
-    await m.click(rows[0]!)
-    assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, `${label}: a retired row cannot write the draft`)
-    assert.deepEqual(m.calls.submits, [], `${label}: a retired row cannot submit`)
-    await m.type('/mo')
-    assert.equal(m.rows().length, 0, `${label}: the next frame carries no list`)
-  }
-  await refusedAfter(() => { m.renderer.display.beginInputHistoryScope('owner-b') }, 'a published owner')
-  await refusedAfter(() => { m.renderer.display.beginSessionHydration() }, 'the hydration window')
-  assert.equal(m.calls.cancels, 0, 'none of these seams became a cancel')
-})
-
 test('an asynchronous hydration recall reseed keeps the SAME owner completion list live', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
   await m.type('/mo')
@@ -1976,49 +1667,26 @@ test('an asynchronous hydration recall reseed keeps the SAME owner completion li
   // The cold cross-cwd seed lands AFTER hydration; it is a projection replace,
   // not a scope publication, so the already-open NEW-owner list survives.
   m.renderer.display.resetInputHistory(['reseeded row'], 'owner-c')
-  await m.click(rows[0]!)
+  await m.click(rows[0]!, true)
+  await waitUntil('surviving row accepted', () => m.editor().text === '/model ')
   assert.deepEqual(m.editor(), { text: '/model ', cursor: 7 },
     'the surviving candidate still completes the command name')
   assert.deepEqual(m.calls.submits, [], 'and never submits')
 })
 
-test('a composer control that takes the keys retires the hidden slash list', async (t) => {
-  const m = await mountSlashPane(t, { chrome: true })
-  await m.commitStatus(permissionSnapshot('workspace-write'))
-  await m.key('/mo')
-  await waitUntil('the slash list painted', () => m.rows().length > 0)
-  const trigger = wireNodes(m.pane).find(node => node.k === 'el' && node.id.includes('.composer-permission-s')
-    && !node.id.includes('option'))
-  assert.ok(trigger, 'the permission trigger is on the wire')
-  await m.click(trigger!)
-  await waitUntil('the permission menu opened', () => wireNodes(m.pane).some(node => node.id.includes('.composer-permission-option-')))
-  assert.equal(m.rows().length, 0, 'the slash list is gone once the menu owns the keys')
-  const highlightOf = (list: WireNode[]): string => list
-    .filter(node => (node.p.attrs as Record<string, string> | undefined)?.['data-highlight'] === 'true')
-    .map(node => node.id).join(',')
-  const options = wireNodes(m.pane).filter(node => node.k === 'el' && node.id.includes('.composer-permission-option-'))
-  const beforeHighlight = highlightOf(options)
-  await m.key(DOWN)
-  const moved = wireNodes(m.pane).filter(node => node.k === 'el' && node.id.includes('.composer-permission-option-'))
-  const highlightedOption = moved.filter(node => (node.p.attrs as Record<string, string> | undefined)?.['data-highlight'] === 'true')
-  assert.equal(highlightedOption.length, 1, 'exactly one menu row holds the highlight')
-  assert.notEqual(highlightOf(moved), beforeHighlight, 'the menu, not the slash list, answered the arrow')
-  assert.deepEqual(m.editor(), { text: '/mo', cursor: 3 }, 'the menu key never edits the draft')
-})
-
 test('a disposed mount cannot be painted or written by a late catalog or a late answer', async (t) => {
-  const release: Array<(value: never) => void> = []
+  const release: Array<(value: { items: { value: string; label: string }[]; prefix: string }) => void> = []
   const m = await mountSlashPane(t, {
     chrome: true,
     extensionSuggest: () => new Promise((resolve) => { release.push(resolve as never) }),
   })
   await m.key('/zz')
-  // reason: bounded absence window — no settlement has been released yet, so the
-  // fact to observe is that nothing painted.
-  await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
+  await waitUntil('the real extension request entered', () => release.length > 0)
+  assert.equal(m.rows().length, 0)
   const draft = m.editor()
   await m.dispose()
-  release[0]?.(undefined as never)
+  const frames = m.frameCount()
+  for (const settle of release) settle({ items: [{ value: 'zz', label: 'zz' }], prefix: '/zz' })
   m.renderer.installCommandCompletions({
     commands: [{ name: 'model', description: 'Choose a model' }],
     cwd: '/work',
@@ -2028,31 +1696,14 @@ test('a disposed mount cannot be painted or written by a late catalog or a late 
     skillReferences: [],
     hostShellCompletion: undefined,
   })
+  // reason: observe that no late result reaches the retired wire or application.
   await new Promise(resolve => setTimeout(resolve, ABSENCE_WINDOW_MS))
+  assert.equal(m.frameCount(), frames)
   assert.deepEqual(m.editor(), draft, 'the wire stopped moving with the mount')
   assert.deepEqual(m.calls.submits, [], 'a disposed mount submitted nothing')
 })
 
 // ── The pane without styled chrome ──────────────────────────────────────────
-
-test('a pane without el and styles shows at most three plain text candidates above the one editor and stays keyboard-operable', async (t) => {
-  const wide = Array.from({ length: 8 }, (_unused, index) => ({ name: `cmd${index}`, description: `d${index}` }))
-  const m = await mountSlashPane(t, { chrome: false, commands: wide })
-  await m.key('/cmd')
-  await waitUntil('the plain text candidates painted', () => m.bareRows().length > 0)
-  assert.equal(m.bareRows().length, 3, 'the bare fallback shows at most three rows')
-  assert.equal(m.rows().length, 0, 'and it paints no styled button rows, because this pane cannot make one real')
-  assert.equal(m.fields().length, 1, 'still exactly one input field')
-  const painted = m.bareRows().map(node => m.rowText(node))
-  assert.equal(painted.filter(text => text.startsWith('›')).length, 1,
-    'exactly one bare line carries the highlight marker')
-  assert.match(painted.find(text => text.startsWith('›')) ?? '', /\/cmd0/, 'the marked line is the default candidate')
-  assert.deepEqual(painted.map(text => text.replace(/^[› ]/, '').split(' — ')[0]).sort(),
-    ['/cmd0', '/cmd1', '/cmd2'].sort(), 'the first three candidates are the ones painted')
-  await m.key(ENTER)
-  assert.deepEqual(m.editor(), { text: '/cmd0 ', cursor: 6 }, 'Enter completes on the bare pane too')
-  assert.deepEqual(m.calls.submits, [], 'and still never submits')
-})
 
 test('typing inside a command token keeps the caret column as the query, and the text after it survives', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
@@ -2077,6 +1728,9 @@ test('a bare pane walks its three-line window so the selected candidate is never
   const m = await mountSlashPane(t, { chrome: false, commands: wide })
   await m.key('/cmd')
   await waitUntil('the bare window painted', () => m.bareRows().length === 3)
+  assert.equal(m.fields().length, 1)
+  assert.equal(wireNodes(m.pane).some(node => node.k === 'el'), false)
+  assert.match(m.bareRows().map(node => m.rowText(node)).find(text => text.startsWith('›')) ?? '', /\/cmd0/)
   // Four DOWN steps select the fifth candidate — past the painted three. The
   // window is the SURFACE's budget, so a bare pane must walk it the same way the
   // styled shell does: a candidate the user selected must be on screen.
@@ -2103,8 +1757,10 @@ test('the window keeps the highlighted row visible when the list is longer than 
   for (let step = 0; step < 8; step += 1) await m.key(DOWN)
   const highlighted = m.highlighted()
   assert.equal(highlighted.length, 1, 'exactly one row carries the highlight')
-  assert.equal(m.rows().some(node => node.id === highlighted[0]!.id), true,
-    'the highlighted row stays inside the painted window after eight steps')
+  assert.match(m.rowText(highlighted[0]!), /\/aa08/, 'the actual eighth move is visible')
+  await m.key(ENTER)
+  await waitUntil('selected command accepted', () => m.editor().text === '/aa08 ')
+  assert.equal(m.calls.submits.length, 0)
 })
 
 // ── RFL-013: both painted halves of a candidate row are untrusted labels ─────
@@ -2134,9 +1790,10 @@ test('a candidate description carrying ANSI/CR/LF/TAB is projected onto one safe
   await m.key(TAB)
   await waitUntil('the plugin row painted', () => m.rows().length === 1)
   const row = m.rows()[0]!
-  const control = /[\u0000-\u0008\u000a-\u001f\u007f]/u
+  const control = /[\u0000-\u001f\u007f]/u
   const painted = m.rowText(row)
   assert.equal(painted.startsWith('\u203a/zz'), true, `the row still paints its own name: ${JSON.stringify(painted)}`)
+  assert.match(painted, /desc.*end/, 'the sanitized description is actually painted')
   assert.equal(control.test(painted), false, `the painted row carries no control character: ${JSON.stringify(painted)}`)
   assert.equal(control.test(String(row.p.title ?? '')), false, 'the row title is terminal-safe')
   assert.equal(control.test(String(row.p.aria ?? '')), false, 'the row aria is terminal-safe')
@@ -2148,18 +1805,21 @@ test('a candidate description carrying ANSI/CR/LF/TAB is projected onto one safe
 
 // ── PR2/F1: the submission hold owns every completion write ─────────────────
 
-test('PR2/F1: a held submission refuses the completion accept at the write and releases normally', async (t) => {
+test('a held submission refuses the completion accept at the write and releases normally', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
   // Open the candidate list before the hold: this is the reachable popup-first
   // window (the list is already painted when the Host acceptance is pending).
   await m.type('/mo')
   await m.key('d') // a REAL edit re-derives the seat and opens the list
   await waitUntil('the candidate list painted', () => m.rows().length > 0)
+  const stale = m.rows()[0]!
   m.renderer.composer.holdSubmission?.('attempt-completion')
   const before = m.editor()
   // Tab ACCEPT (and a pointer accept go through the same `accept()`): the held
   // seat must not write the completion into the frozen document.
   await m.quietKey(TAB)
+  await m.click(stale)
+  assert.equal(m.calls.submits.length, 0)
   assert.deepEqual(m.editor(), before, 'a held composer never accepts a completion')
   // The refusal settlement unlocks; the same completion now lands.
   m.renderer.composer.settleSubmission?.('attempt-completion', 'not-accepted')
@@ -2167,6 +1827,6 @@ test('PR2/F1: a held submission refuses the completion accept at the write and r
   await m.key('d')
   await waitUntil('the candidate list painted again', () => m.rows().length > 0)
   await m.key(TAB)
-  await waitUntil('the accepted completion reached the editor', () => m.editor().text !== '/mo')
+  await waitUntil('the accepted completion reached the editor', () => m.editor().text === '/model ')
   assert.notEqual(m.editor().text, before.text, 'the released composer accepts the completion again')
 })

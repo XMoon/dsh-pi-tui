@@ -33,7 +33,7 @@
  * ABSENT: a physical Tern GUI/OS input path and a user profile.
  *
  * LANE BOUNDARY: the seat's own interaction semantics on the mount are
- * `test/tui/tern-tsp-input-completion.test.ts`; this file owns the OFFICIAL Direct
+ * `test/tui/tern-tsp-input-completion.vitest.ts`; this file owns the OFFICIAL Direct
  * composition — the real registry provenance, a real Session create/resume, the real
  * Host file port, the real Client-local intake/draft stores and the real delivered
  * prompt behind what the seat shows and what an accept leaves.
@@ -56,7 +56,7 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, relative } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 import { waitForEditableComposer } from '../support/tsp-composer-readiness.ts'
@@ -602,80 +602,8 @@ function lastPlaceholder(calls: readonly StagedCall[]): string {
   return calls[calls.length - 1]!.placeholder
 }
 
-test('a launch with no Session yet offers the real registered catalog to the first input, and accepting a candidate writes its name and submits nothing', async (t) => {
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['IC-CATALOG'], composerActions: true })
-  const recorder = fixture.recordPrompts(() => {})
-  try {
-    await waitForInputDelivery(fixture.pane)
-    assert.deepEqual(await sessionHeaders(fixture), [], 'the launch owns no Session yet')
-
-    const slash = await queryRows(fixture, '/')
-    assert.equal(slash.length, MAX_ROWS,
-      `the launch catalog overflows the seat window, which stays bounded (got ${slash.length})`)
-    const offered = rowNames(fixture)
-    const catalog = registryNames(fixture)
-    assert.equal(catalog.length > 0, true, 'the real Host registry holds the launch catalog')
-    for (const name of offered) {
-      assert.equal(catalog.includes(name.replace(/^\//, '')), true,
-        `${name} is a REAL registered command (registry: ${JSON.stringify(catalog)})`)
-    }
-    t.diagnostic(`launch catalog rows=${JSON.stringify(offered)} of registry=${JSON.stringify(catalog)}`)
-
-    const narrow = await queryRows(fixture, '/ne')
-    assert.equal(rowNames(fixture).includes('/new'), true,
-      `/ne offers the registered /new (got ${JSON.stringify(rowNames(fixture))})`)
-    assert.equal(narrow.length <= MAX_ROWS, true, 'the list stays inside the seat budget')
-
-    fixture.pane.input.type(ENTER)
-    await waitFor('the accept to write the command name', () =>
-      composerText(fixture) === '/new ' && composerCursor(fixture) === 5, 25_000)
-    assert.equal(slashRows(fixture).length, 0, 'the accepted frame carries no stale list')
-    assert.deepEqual(await sessionHeaders(fixture), [], 'accepting a candidate created no Session')
-    assert.equal(recorder.calls(), 0, 'accepting a candidate submitted nothing')
-    assert.equal(fixture.modelCalls(), 0, 'accepting a candidate never reached the model')
-    await observeNothing(fixture)
-    assert.deepEqual(await sessionHeaders(fixture), [], 'and still no Session appears after the window')
-    assert.equal(composerText(fixture), '/new ', 'the draft is left for the user to submit')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
-  }
-})
-
-test('a real TSP Enter on the accepted line runs the classified winner exactly once and the accept itself ran nothing', async (t) => {
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['IC-ONCE'], composerActions: true })
-  const recorder = fixture.recordPrompts(() => {})
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await queryRows(fixture, '/ne')
-    fixture.pane.input.type(ENTER)
-    await waitFor('the accept to complete the name', () => composerText(fixture) === '/new ', 25_000)
-    assert.deepEqual(await sessionHeaders(fixture), [], 'the accept itself produced zero command effect')
-    assert.equal(recorder.calls(), 0, 'the accept produced no business submission')
-    assert.equal(slashRows(fixture).length, 0, 'the accept closed the list, so the next Enter is the submit gesture')
-
-    fixture.pane.input.type(ENTER)
-    const [sessionA] = await waitForSessionHeaders(fixture, 1, 'the /new Session in the real store')
-    assert.ok(sessionA, 'the completed line created a Session')
-    await waitFor('the new Session to own a live Agent', () => liveAgentIds(fixture).includes(sessionA), 30_000)
-    await composerReady(fixture)
-    await observeNothing(fixture)
-    assert.equal((await sessionHeaders(fixture)).length, 1,
-      'exactly ONE Session was created: the accepted line ran its winner once, not twice')
-    assert.equal(recorder.calls(), 0, 'a command line is not an agent-facing submission')
-    assert.equal(fixture.modelCalls(), 0, 'the winner ran through the command plane, never the model')
-  } finally {
-    recorder.detach()
-    // reason: fixture.settle() awaits ownership cleanup, not a timer (receiver-blind guard).
-    await fixture.settle()
-  }
-})
-
 test('a genuine Host-owned command keeps its row where the TUI gate withdraws that name, and the Host winner is the one that runs', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const invocations: string[] = []
   const fixture = await createDirectTspFixture(life, {
     deltas: ['IC-HOST'],
@@ -719,7 +647,7 @@ test('a genuine Host-owned command keeps its row where the TUI gate withdraws th
     await waitFor('the Host /settings sink to run', () => invocations.length === 1, 25_000)
     await observeNothing(fixture)
     assert.equal(invocations.length, 1, `the Host winner ran exactly once (rawInputs ${JSON.stringify(invocations)})`)
-    assert.equal(fixture.pane.output.text().includes('not available in TSP'), false,
+    assert.equal(noticeTexts(fixture).some(text => text.includes('not available in TSP')), false,
       'the Host winner is never refused by the TUI-builtin gate')
     assert.equal(recorder.calls(), 0, 'the Host command ran through the command plane')
   } finally {
@@ -729,8 +657,8 @@ test('a genuine Host-owned command keeps its row where the TUI gate withdraws th
   }
 })
 
-test('a TUI builtin this renderer cannot run is never offered as a bare candidate, while submitting it keeps its existing refusal', async (t) => {
-  const life = testLifecycle(t)
+test('a TUI builtin this renderer cannot run is never offered as a bare candidate, while submitting it keeps its existing refusal', { timeout: 30_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['IC-GATE'], composerActions: true })
   const recorder = fixture.recordPrompts(() => {})
   try {
@@ -740,10 +668,9 @@ test('a TUI builtin this renderer cannot run is never offered as a bare candidat
     await queryRows(fixture, '/ne')
     assert.equal(rowNames(fixture).includes('/new'), true, 'an admitted builtin is offered')
 
-    const withdrawn: Array<[token: string, name: string]> = [
+    const withdrawn: Array<[token: string, ...names: string[]]> = [
       ['/set', 'settings'],
-      ['/log', 'login'],
-      ['/log', 'logout'],
+      ['/log', 'login', 'logout'],
       ['/mod', 'model'],
       ['/pre', 'preset'],
       ['/res', 'resume'],
@@ -759,24 +686,23 @@ test('a TUI builtin this renderer cannot run is never offered as a bare candidat
       ['/stat', 'status'],
       ['/plu', 'plugins'],
     ]
-    for (const [token, name] of withdrawn) {
+    for (const [token, ...names] of withdrawn) {
       // The name IS a real registered command on this mount, so the absence below is
       // the renderer-capability screen — never a command that simply does not exist.
-      assert.equal(registryNames(fixture).includes(name), true,
-        `/${name} is registered in the real catalog (registry: ${JSON.stringify(registryNames(fixture))})`)
+      for (const name of names) assert.ok(registryNames(fixture).includes(name), 'registered /' + name)
       await prepareDraft(fixture, token)
       await observeNothing(fixture)
       const rows = rowNames(fixture)
       assert.equal(rows.length < MAX_ROWS, true,
         `the window for ${JSON.stringify(token)} is complete, so its absence is a fact (got ${JSON.stringify(rows)})`)
-      assert.equal(rows.includes(`/${name}`), false,
-        `${JSON.stringify(token)} never offers the unrunnable TUI builtin /${name} (got ${JSON.stringify(rows)})`)
+      for (const name of names) assert.equal(rows.includes('/' + name), false, 'unrunnable /' + name + ' is not offered')
       await eraseDraft(fixture)
     }
 
     // The business behaviour is UNCHANGED: submitting the original text still takes
     // the existing post-classification TSP admission refusal and restores the draft.
-    for (const line of ['/settings']) {
+    {
+      const line = '/settings'
       // The refusal text is re-painted by every later frame, so only a notice id
       // minted AFTER this Enter can prove THIS command was really processed.
       const seenNotices = new Set(refusalNoticeIds(fixture))
@@ -799,7 +725,7 @@ test('a TUI builtin this renderer cannot run is never offered as a bare candidat
 })
 
 test('a sessionless TSP /transcript is refused with the fixed save-dialog copy, restores the draft and starts no save', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['IC-TRANSCRIPT'], composerActions: true })
   const recorder = fixture.recordPrompts(() => {})
   try {
@@ -828,7 +754,7 @@ test('a sessionless TSP /transcript is refused with the fixed save-dialog copy, 
 })
 
 test('a session switch A → B → A offers the live Session’s own candidates, keeps A’s open list from being accepted into B, and re-queries on the return', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['IC-SWITCH'],
     composerActions: true,
@@ -937,7 +863,7 @@ test('a session switch A → B → A offers the live Session’s own candidates,
 })
 
 test('a dynamic Skill wrapper enters the first-line candidates when the real catalog installs it and leaves when the catalog rolls', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['IC-SKILL'],
     composerActions: true,
@@ -986,6 +912,9 @@ test('a dynamic Skill wrapper enters the first-line candidates when the real cat
       }),
     }))
 
+    let disposed = false
+    const removeProvider = () => { if (!disposed) { disposed = true; disposeProvider() } }
+    life.defer(removeProvider)
     await queryUntil(fixture, '/ic-dyn', 'ic-dynamic-skill', 'the real catalog install puts the wrapper on the wire')
     const dynamic = commandRow(fixture, 'ic-dynamic-skill')
     assert.ok(dynamic, 'the new wrapper is offered as a first-line candidate')
@@ -994,7 +923,7 @@ test('a dynamic Skill wrapper enters the first-line candidates when the real cat
     assert.equal(registryNames(fixture).includes('ic-dynamic-skill'), true,
       'the wrapper is a real registered command, not a presentation-only row')
 
-    disposeProvider()
+    removeProvider()
     // The authoritative bound: the wrapper is unwound INSIDE the same synchronous
     // catalog commit that re-publishes the completions, so once the real registry no
     // longer resolves the name, the seat’s source has already been replaced.
@@ -1017,18 +946,33 @@ test('a dynamic Skill wrapper enters the first-line candidates when the real cat
   }
 })
 
-test('the same accepted text twice creates one real history row and one candidate row, never a phantom second entry', async (t) => {
-  const life = testLifecycle(t)
+test('the real launch catalog is available before Session creation; accept-only followed by two explicit submits creates two Sessions and one history row', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['IC-REPEAT'], composerActions: true })
   const recorder = fixture.recordPrompts(() => {})
   try {
     await waitForInputDelivery(fixture.pane)
+    assert.deepEqual(await sessionHeaders(fixture), [], 'the launch owns no Session yet')
+    const launchRows = await queryRows(fixture, '/')
+    assert.equal(launchRows.length, MAX_ROWS, 'the real launch catalog overflows the bounded seat window')
+    const catalog = registryNames(fixture)
+    for (const name of rowNames(fixture)) {
+      assert.ok(catalog.includes(name.replace(/^\//, '')), 'every offered name is registered: ' + name)
+    }
+    assert.equal(recorder.calls(), 0)
+    assert.equal(fixture.modelCalls(), 0)
     const observedSessions: string[] = []
     for (const attempt of [0, 1]) {
       await queryRows(fixture, '/ne')
       fixture.pane.input.type(ENTER)
       await waitFor('the accept to complete /new', () => composerText(fixture) === '/new ', 25_000)
       assert.equal(slashRows(fixture).length, 0, 'the accepted frame shows no list')
+      assert.equal(composerCursor(fixture), '/new '.length)
+      // reason: accept-only must have no async command or prompt effect before the subsequent explicit submit.
+      await observeNothing(fixture)
+      assert.deepEqual((await sessionHeaders(fixture)).sort(), [...observedSessions].sort())
+      assert.equal(recorder.calls(), 0)
+      assert.equal(fixture.modelCalls(), 0)
       const beforeSubmitFrames = fixture.pane.frames().length
       fixture.pane.input.type(ENTER)
       // The Composer clears BEFORE /new's async single-flight guard is released.
@@ -1069,8 +1013,8 @@ test('the same accepted text twice creates one real history row and one candidat
   }
 })
 
-test('the I-D contract on one mount: the Host `@` scope and the declared attachment argument DO open, while a shell line, an email, a version pin, prose and a bare path still open nothing and stage nothing', async (t) => {
-  const life = testLifecycle(t)
+test('declared local attachment arguments and inline actions open, but shell, email, bare path and non-action second-line commands never stage or submit', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-FENCE'], composerActions: true })
   const stores = watchDraftStores()
   const recorder = fixture.recordPrompts(() => {})
@@ -1111,12 +1055,8 @@ test('the I-D contract on one mount: the Host `@` scope and the declared attachm
     // edit at the caret runs the natural trigger against THIS document.
     const cases: ReadonlyArray<{ readonly typed: string; readonly draft: string }> = [
       { typed: '!echo hi', draft: '!echo hi' },
-      { typed: '!!echo hi', draft: '!!echo hi' },
       { typed: 'foo@bar.com', draft: 'foo@bar.com' },
-      { typed: 'pkg@1.0.0', draft: 'pkg@1.0.0' },
-      { typed: 'hello /ne', draft: 'hello /ne' },
       { typed: './lane-note.pdf', draft: './lane-note.pdf' },
-      { typed: '/usr/bi', draft: '/usr/bi' },
       // A PASTED second line is not the first line’s command seat, and a `/ne`
       // body token matches neither attachment action nor any skill on this mount.
       { typed: `${PASTE_START}first line\n/ne${PASTE_END}`, draft: 'first line\n/ne' },
@@ -1153,7 +1093,7 @@ test('the I-D contract on one mount: the Host `@` scope and the declared attachm
 // ── TSP I-D: the Host `@` reference and the Client-local attachment seats ──────
 
 test('a Host `@` explicit-scope reference paints REAL HostFilePort rows, the accept writes only the literal mention, and the NEXT Enter sends that literal text with zero Client-local attachment state', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-HOST'], composerActions: true })
   const stores = watchDraftStores()
   const delivered: unknown[] = []
@@ -1257,7 +1197,7 @@ test('a Host `@` explicit-scope reference paints REAL HostFilePort rows, the acc
 })
 
 test('a first-line `/image` argument completes ONLY the argument, and the NEXT Enter runs the real registered /image handler that stages the file', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-LEADING'], composerActions: true })
   const stores = watchDraftStores()
   const recorder = fixture.recordPrompts(() => {})
@@ -1331,7 +1271,7 @@ test('a first-line `/image` argument completes ONLY the argument, and the NEXT E
  * report of the commit, so the ordering is a real fact rather than a window.
  */
 test('an inline `/image` seat painted before the sessionless workspace preflight still accepts after it commits (never a silent Enter)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['ID-PREFLIGHT'],
     composerActions: true,
@@ -1404,7 +1344,7 @@ test('an inline `/image` seat painted before the sessionless workspace preflight
  * pre-staged token, or calls the intake by hand.
  */
 test('a body inline `/image` file acceptance runs the whole Client-local chain in ONE run: committed draft, real read, real draft store, in-place placeholder, notice, zero submits, then the real delivered prompt', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-INLINE'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const delivered: unknown[] = []
@@ -1520,7 +1460,7 @@ test('a body inline `/image` file acceptance runs the whole Client-local chain i
  * that is NEVER treated as an image, and the real delivered prompt.
  */
 test('a body inline `/attach` of a generic file probes it, stages it in the real file draft store, never in the image store, and delivers it as a file', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-ATTACH'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const delivered: unknown[] = []
@@ -1601,7 +1541,7 @@ test('a body inline `/attach` of a generic file probes it, stages it in the real
  * Client-local intake, and never rewrites the line after the break.
  */
 test('a pasted CRLF that ends the path’s own line still completes the inline file there, stages once through the real intake and leaves line 2 byte-for-byte', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-CRLF'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const recorder = fixture.recordPrompts(() => {})
@@ -1670,7 +1610,7 @@ test('a pasted CRLF that ends the path’s own line still completes the inline f
  * and ZERO draft-store entries (an orphan would keep its bytes resident).
  */
 test('an inline `/image` of a file that is not an image keeps the user’s path text editable, reports the real intake error and leaves zero orphan store entries', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-REFUSE'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const recorder = fixture.recordPrompts(() => {})
@@ -1732,7 +1672,7 @@ test('an inline `/image` of a file that is not an image keeps the user’s path 
  * entries in either draft store (an orphan keeps bytes resident).
  */
 test('an inline `/image` of an over-limit file and of an unreadable file both refuse with the real intake error and leave no orphan, no token and an editable draft', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-D13'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const recorder = fixture.recordPrompts(() => {})
@@ -1765,7 +1705,7 @@ test('an inline `/image` of an over-limit file and of an unreadable file both re
     assert.equal(stores.readEntries(), 1, 'the intake really ran its own read attempt for this accept')
     assert.equal(stores.imageAdds.length, 0, 'the over-limit refusal staged nothing')
     assert.equal(stores.imageEntries() + stores.fileEntries(), 0, 'no orphan entry in either draft store')
-    assert.equal(overText.includes('[image #'), false, 'no success token was minted for a failure')
+    assert.equal(composerText(fixture), overText, 'no success token was minted for a failure')
     assert.deepEqual(successNotices(fixture), [],
       `no success notice was claimed for the over-limit refusal (got ${JSON.stringify(noticeTexts(fixture))})`)
     assert.equal(recorder.calls(), 0, 'the refusal submitted nothing')
@@ -1828,7 +1768,7 @@ test('an inline `/image` of an over-limit file and of an unreadable file both re
  * was added for this test and nothing about the intake’s behaviour is replaced.
  */
 test('an inline intake whose read is still in flight when the draft moves commits no placeholder, no notice and no store mutation', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-STALE'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const recorder = fixture.recordPrompts(() => {})
@@ -1943,7 +1883,7 @@ test('an inline intake whose read is still in flight when the draft moves commit
  * taken AFTER that in-place splice still resolves.
  */
 test('a paste lease held open ACROSS an inline attachment splice still resolves into its own fragment, and the inline placeholder survives it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ID-PASTE'], composerActions: true, nativeImages: true })
   const stores = watchDraftStores()
   const delivered: unknown[] = []

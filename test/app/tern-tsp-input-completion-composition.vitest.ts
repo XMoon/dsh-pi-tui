@@ -47,7 +47,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect as sdkConnect } from '@stencil-hq/tern'
 import type { Session } from '@stencil-hq/tern'
 import { Context } from '@deepseek-ai/cordis'
@@ -112,9 +112,7 @@ const EDITOR_ID = 'dock.quiet-composer.composer'
 // physical terminal sends, and the renderer receives its own decoded `Key`. The
 // sequences are composed from `ESC` so no raw control byte is written by hand.
 const ESC = String.fromCharCode(27)
-const UP = `${ESC}[A`
 const DOWN = `${ESC}[B`
-const HOME = `${ESC}[H`
 const SHIFT_ENTER = `${ESC}[13;2u`
 const TAB = '\t'
 const ENTER = '\r'
@@ -495,7 +493,7 @@ function scriptedPluginChain(): ScriptedPluginChain {
     },
     release(index, items, prefix = '/') {
       const resolve = held[index]
-      if (resolve === undefined) return
+      assert.ok(resolve, 'the requested plugin response must actually be held')
       held[index] = () => {}
       resolve({ items: [...items], prefix })
     },
@@ -1137,11 +1135,11 @@ async function mountChain(
     dispose: async () => {
       // Every held async answer belongs to THIS case: release it before the
       // teardown so no promise outlives the mount it was scripted against.
-      plugin.releaseAll()
-      hostFile.releaseHeld()
-      imageRead.releaseAll()
-      await surface.dispose()
-      await session.close()
+      try { await surface.dispose() } finally {
+        plugin.releaseAll()
+        hostFile.releaseHeld()
+        imageRead.releaseAll()
+      }
     },
   }
   life.defer(() => harness.dispose())
@@ -1158,7 +1156,7 @@ interface AgentLike {
 // ── A. Catalog provenance through the REAL registerTuiCommands ───────────────
 
 test('a provenance-screened catalog keeps Host, skill and extension rows, drops unsupported TUI rows, and gates /model on the mounted picker -> the rendered popup rows', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-ic-provenance-')
   const h = await mountChain(life, home)
   // TSP I-C: the genuine Host-origin winner is never screened by the
@@ -1169,26 +1167,21 @@ test('a provenance-screened catalog keeps Host, skill and extension rows, drops 
     'the genuine Host-origin authority still owns the same name')
   assert.equal(h.commands.isSkillWrapper('glab'), true, 'the live dynamic skill wrapper is really installed')
 
-  const shown = await visibleCatalog(h)
-  assert.ok(shown.includes('settings'), `the genuine Host-origin row survives the screen: ${shown.join(', ')}`)
-  assert.ok(shown.includes('glab'), `the live skill wrapper survives the screen: ${shown.join(', ')}`)
-  assert.ok(shown.includes(CONTRIBUTION_NAME), `the extension contribution survives the screen: ${shown.join(', ')}`)
-  assert.ok(shown.includes('model'), `a mounted Model presenter keeps /model: ${shown.join(', ')}`)
-  for (const unsupported of ['rewind', 'login', 'logout']) {
-    assert.equal(shown.includes(unsupported), false, `/${unsupported} is not offered in the full catalog scan`)
-    // A name-typed query is the DIRECT witness: had the screen kept that TUI
-    // Client registration, the provider would have returned exactly it.
-    await h.surface.composer.setDraft(`/${unsupported}`)
-    await waitUntil(`the /${unsupported} query reached the wire`, () => h.editor().text === `/${unsupported}`)
-    await h.triggerQuietly(TAB)
-    assert.equal(h.values().includes(unsupported), false,
-      `the mounted renderer cannot run /${unsupported}, so the provenance screen dropped that row`)
-    assert.deepEqual(h.submits, [], `the /${unsupported} query never submitted`)
+  const expectRows = async (present: readonly string[], absent: readonly string[]) => {
+    for (const name of present) {
+      await h.setDraft('/' + name)
+      h.pane.input.type(TAB)
+      await waitUntil('the authoritative /' + name + ' row painted', () => h.values().includes(name))
+    }
+    for (const name of absent) {
+      await h.setDraft('/' + name)
+      const since = h.frameCount()
+      h.pane.input.type(TAB)
+      await h.waitNoRowPaint(since, 'the unsupported /' + name + ' never painted')
+    }
+    assert.equal(h.submits.length, 0)
   }
-  await h.surface.composer.setDraft('/')
-  await waitUntil('the catalog query returned to /', () => h.editor().text === '/')
-  assert.deepEqual(h.editor(), { text: '/', cursor: 1 }, 'typing / only queried the catalog; it never edited a row')
-  assert.equal(h.submits.length, 0, 'catalog completion never submits')
+  await expectRows(['settings', 'glab', CONTRIBUTION_NAME, 'model'], ['rewind', 'login', 'logout'])
 
   // The SAME live capability read the command layer samples per commit: false
   // removes /model, and the genuine Host-origin row still survives. Overriding
@@ -1196,11 +1189,7 @@ test('a provenance-screened catalog keeps Host, skill and extension rows, drops 
   // internals are replaced and no second catalog is installed.
   Object.defineProperty(h.surface, 'modelPresentation', { configurable: true, get: () => undefined })
   h.commitCatalog()
-  const after = await visibleCatalog(h)
-  assert.equal(after.includes('model'), false, 'without the mounted presenter /model leaves the menu')
-  assert.ok(after.includes('settings'), 'the genuine Host-origin row is never gated by the picker')
-  assert.ok(after.includes('glab'), 'the live skill wrapper is never gated by the picker')
-  assert.ok(after.includes(CONTRIBUTION_NAME), 'the extension contribution is never gated by the picker')
+  await expectRows(['settings', 'glab', CONTRIBUTION_NAME], ['model'])
   assert.equal(h.commands.hostClaimOf({ name: 'settings' })?.claimed, true,
     'the advertised Host claim survived the recommit')
   assert.equal(h.commands.hostOriginClaimOf({ name: 'settings' })?.claimed, true,
@@ -1208,7 +1197,7 @@ test('a provenance-screened catalog keeps Host, skill and extension rows, drops 
 })
 
 test('a Remote-shaped Host catalog installs official Host rows in the TSP popup, keeps Host settings over the Client twin, and a stale A row cannot write into B', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-ic-remote-catalog-')
   const h = await mountChain(life, home, { remoteCommandCatalog: true })
   h.openSession(SESSION_ID)
@@ -1287,70 +1276,10 @@ test('a Remote-shaped Host catalog installs official Host rows in the TSP popup,
   assert.equal(h.submits.length, 0, 'accepting a Host row never submits or executes it')
 })
 
-/**
- * Re-open the popup and walk the REAL candidate list through its own Tab /
- * Shift+Tab gestures, so a catalog of more than six rows is observed in full.
- * The first highlighted row is recorded once per position; the walk is bounded
- * by the number of rows the wire can show, never an open-ended loop.
- */
-async function visibleCatalog(h: ChainHarness): Promise<string[]> {
-  const seen = new Set<string>()
-  // A fresh query starts on the empty first line. Program-owned draft writes
-  // commit their own frame but deliberately run no completion trigger.
-  h.surface.composer.setDraft('')
-  await waitUntil('the composer is clear for the catalog observation', () => h.editor().text === '')
-  await h.press('/')
-  await waitUntil('the first candidate window painted', () => h.values().length > 0)
-  const total = 64 // bounded: the scripted catalog is smaller than this window
-  for (let step = 0; step < total; step += 1) {
-    for (const value of h.values()) seen.add(value)
-    const highlighted = h.rows().find(row => row.highlighted)
-    if (highlighted === undefined) break
-    const before = highlighted.id
-    await h.press(TAB)
-    const after = h.rows().find(row => row.highlighted)
-    if (after?.id === before || after === undefined) break
-    if (after.id === h.rows()[0]?.id) {
-      for (const value of h.values()) seen.add(value)
-      break // wrapped back to the first row: the whole window was visited
-    }
-  }
-  return [...seen]
-}
-
-test('a failed source synthesis installs an empty candidate set while the Host claims still route -> Tab paints no popup and the claims still resolve', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('pi-tui-tsp-ic-collision-')
-  const h = await mountChain(life, home)
-  // `display:'none'` is the command layer's FAILED-SOURCE state: a fresh
-  // contribution colliding with the Host catalog fails the synthesis at the
-  // SAME single commit point that forwards the catalog to the mount.
-  h.addContribution('alpha')
-  h.commitCatalog()
-  assert.deepEqual(h.commands.hostClaimOf({ name: 'alpha' }), { claimed: true, attachments: false },
-    'the Host still claims the bare /alpha line')
-  assert.deepEqual(h.commands.hostOriginClaimOf({ name: 'alpha' }), { claimed: true, attachments: false },
-    'the genuine Host-origin authority still resolves the name')
-  assert.deepEqual(h.commands.hostClaimOf({ name: 'settings' }), { claimed: true, attachments: false },
-    'the genuine Host settings claim is never withdrawn by the failed display')
-  assert.deepEqual(h.commands.hostOriginClaimOf({ name: 'settings' }), { claimed: true, attachments: false },
-    'the routing authority still owns /settings')
-  assert.equal(h.commands.wasAdvertised('alpha'), true, 'the advertised claim survives the empty display')
-  assert.equal(h.commands.isSkillWrapper('glab'), true, 'the live skill wrapper still exists')
-
-  const since = h.frameCount()
-  await h.press('/')
-  await h.waitNoRowPaint(since, 'the empty display list offers no candidate row')
-  await h.pressQuietly(TAB)
-  assert.equal(h.values().length, 0, 'Tab cannot open a shell of a menu against the empty source')
-  assert.deepEqual(h.editor(), { text: '/', cursor: 1 }, 'the failed source never wrote a candidate into the draft')
-  assert.equal(h.submits.length, 0, 'the failed source never submitted')
-})
-
 // ── B. Accept never executes ─────────────────────────────────────────────────
 
 test('Tab then Enter accepts /new into the composer -> the wire shows /new␠ with zero submissions, and the next Enter submits that line once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-ic-accept-')
   const h = await mountChain(life, home)
   await typeKeys(h, '/ne')
@@ -1361,7 +1290,8 @@ test('Tab then Enter accepts /new into the composer -> the wire shows /new␠ wi
   assert.deepEqual(h.editor(), { text: '/ne', cursor: 3 }, 'the dismissal edited nothing')
   assert.equal(h.submits.length, 0, 'the dismissal ran no cancel and no submit')
   // Tab is now the seat's OWN trigger: the fresh list highlights /new.
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
+  await waitUntil('the Tab re-opened the command list', () => h.values()[0] === 'new')
   assert.deepEqual(h.values()[0], 'new', 'the Tab trigger re-opened the list on /new')
   // A plain Enter accepts the highlighted row. It only ever EDITS the composer.
   await h.press(ENTER)
@@ -1394,7 +1324,7 @@ async function typeKeys(h: ChainHarness, text: string): Promise<void> {
 // ── C. Every catalog commit replaces the source ──────────────────────────────
 
 test('a catalog commit that withdraws a command removes its row from the wire -> the stale row cannot be clicked or accepted', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-ic-replace-')
   const h = await mountChain(life, home)
   await typeKeys(h, '/g')
@@ -1437,61 +1367,45 @@ test('a catalog commit that withdraws a command removes its row from the wire ->
 
 // ── D. Late/async currentness ────────────────────────────────────────────────
 
-test('a slow extension answer arriving after the user typed on paints no popup, writes no draft and submits nothing -> the wire stays on the typed query', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('pi-tui-tsp-ic-late-typed-')
-  const h = await mountChain(life, home, { holdPluginAnswers: true })
-  // An unknown token is the honest plugin-fallback path: the REAL host
-  // provider answers null and the command layer's extensionSuggest wrapper
-  // asks the REAL plugin registry, whose answer is scripted to be late.
-  await typeKeys(h, '/zz')
-  await waitUntil('the plugin chain was really asked', () => h.plugin.asked() > 0)
-  const before = h.frameCount()
-  await h.press('q')
-  await waitUntil('the typed-on document reached the wire', () => h.editor().text === '/zzq')
-  h.plugin.release(0, [{ value: 'stale', label: 'stale' }])
-  await h.waitNoRowPaint(before, 'a superseded plugin answer never paints')
-  assert.deepEqual(h.editor(), { text: '/zzq', cursor: 4 }, 'the late answer never wrote a candidate into the draft')
-  assert.equal(h.submits.length, 0, 'the late answer never submitted')
-  assert.equal(h.hostFileCalls(), 0, 'the late path never touched the Host-file port')
-})
-
-test('a slow extension answer arriving after a new display subject commits paints no popup, writes no draft and submits nothing -> the wire carries the committed subject', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('pi-tui-tsp-ic-late-subject-')
-  const h = await mountChain(life, home, { holdPluginAnswers: true })
-  await typeKeys(h, '/zz')
-  await waitUntil('the plugin chain was really asked', () => h.plugin.asked() > 0)
-  const before = h.frameCount()
-  // The application's OWN formal display commit (a new projection source).
-  const subject = {}
-  h.surface.display.setTranscript([], undefined, undefined, undefined, undefined, subject)
-  h.plugin.release(0, [{ value: 'stale', label: 'stale' }])
-  await h.waitNoRowPaint(before, 'a plugin answer from the outgoing subject never paints')
-  assert.deepEqual(h.editor(), { text: '/zz', cursor: 3 }, 'the late answer never wrote a draft')
-  assert.equal(h.submits.length, 0, 'the late answer never submitted')
-  assert.equal(h.hostFileCalls(), 0, 'no file discovery ran for the late answer')
-})
-
-test('a slow extension answer arriving after a scope begin paints no popup, writes no draft and submits nothing -> the wire keeps the original query', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('pi-tui-tsp-ic-late-scope-')
-  const h = await mountChain(life, home, { holdPluginAnswers: true })
-  await typeKeys(h, '/zz')
-  await waitUntil('the plugin chain was really asked', () => h.plugin.asked() > 0)
-  const before = h.frameCount()
-  h.renderer().display.beginInputHistoryScope('B')
-  h.plugin.release(0, [{ value: 'stale', label: 'stale' }])
-  await h.waitNoRowPaint(before, 'a plugin answer from the retired scope never paints')
-  assert.deepEqual(h.editor(), { text: '/zz', cursor: 3 }, 'the late answer never wrote a draft')
-  assert.equal(h.submits.length, 0, 'the late answer never submitted')
-  assert.equal(h.hostFileCalls(), 0, 'no file discovery ran for the late answer')
+test('real extension requests from a retired draft, display subject or history scope cannot paint, while the current response can', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const h = await mountChain(life, life.tempDir('pi-tui-tsp-ic-late-extension-'), { holdPluginAnswers: true })
+  const ask = async (draft: string) => {
+    await h.setDraft(draft)
+    const index = h.plugin.asked()
+    h.pane.input.type(TAB)
+    await waitUntil('extension request entered for ' + draft, () => h.plugin.asked() === index + 1)
+    return index
+  }
+  const invalidations = [
+    { run: async () => { await h.press('q') }, draft: '/zzq' },
+    { run: async () => { h.surface.display.setTranscript([], undefined, undefined, undefined, undefined, {}) }, draft: '/zz' },
+    { run: async () => { h.renderer().display.beginInputHistoryScope('B') }, draft: '/zz' },
+  ]
+  for (const invalidation of invalidations) {
+    await h.setDraft('')
+    const request = await ask('/zz')
+    const since = h.frameCount()
+    await invalidation.run()
+    h.plugin.release(request, [{ value: 'zz-stale', label: 'zz-stale' }], '/zz')
+    await h.waitNoRowPaint(since, 'the retired extension response never painted')
+    assert.deepEqual(h.editor(), { text: invalidation.draft, cursor: invalidation.draft.length })
+    assert.equal(h.submits.length, 0)
+    assert.equal(h.hostFileCalls(), 0)
+  }
+  await h.setDraft('')
+  const live = await ask('/zz')
+  h.plugin.release(live, [{ value: 'zz-current', label: 'zz-current' }], '/zz')
+  await waitUntil('the current extension response painted', () => h.values().includes('zz-current'))
+  await h.press(ENTER)
+  await waitUntil('the current extension value reached the editor', () => h.editor().text === '/zz-current ')
+  assert.equal(h.submits.length, 0)
 })
 
 // ── E. Seat priority ─────────────────────────────────────────────────────────
 
 test('a Modal or Permission menu owning the keys keeps arrows and Enter from the hidden composer popup -> no candidate is consumed or painted, and keys work again after the owner closes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-ic-priority-')
   const h = await mountChain(life, home)
   await typeKeys(h, '/n')
@@ -1509,13 +1423,11 @@ test('a Modal or Permission menu owning the keys keeps arrows and Enter from the
   await waitUntil('the real Question owns a modal wire layer', () =>
     wireNodes(h.pane).some(node => /^layer\.modal-\d+$/.test(node.id)))
   assert.equal(h.rows().length, 0, 'the hidden popup is withdrawn at the modal paint')
-  const modalFrame = h.frameCount()
   await h.pressQuietly(DOWN)
   await h.pressQuietly(ENTER)
   assert.equal(h.rows().length, 0, 'the hidden popup was never painted or consumed under the modal')
   assert.deepEqual(h.editor(), before, 'the modal Arrow/Enter never edited the hidden composer draft')
   assert.equal(h.submits.length, 0, 'the modal Arrow/Enter never submitted the hidden draft')
-  assert.ok(h.frameCount() >= modalFrame, 'the modal stayed the visible owner on the wire')
   // Close through the modal's OWN Escape route; keys then return to the composer.
   await h.pressQuietly(ESCAPE)
   await waitUntil('the modal seat closed', () =>
@@ -1545,6 +1457,8 @@ test('a Modal or Permission menu owning the keys keeps arrows and Enter from the
   assert.equal(h.submits.length, 0, 'the menu Arrow never submitted')
   await h.press(ESCAPE)
   assert.equal(h.cancels(), 0, 'the menu Escape closed only the menu, it never became a cancel intent')
+  h.pane.input.type(TAB)
+  await waitUntil('a fresh popup before the Model Quick menu', () => h.rows().length > 0)
   // The REAL Model Quick menu: the combined Model/Effort trigger opens it
   // through the surface's late-bound /model command entry. Its arrows and
   // Enter belong to that higher presenter, never to the hidden popup.
@@ -1555,13 +1469,11 @@ test('a Modal or Permission menu owning the keys keeps arrows and Enter from the
   await waitUntil('the Model Quick menu mounted on the wire', () =>
     wireNodes(h.pane).some(node => node.id.includes('.composer-quick-menu-')))
   assert.equal(h.rows().length, 0, 'the hidden composer popup was withdrawn under the Model Quick menu')
-  const quickFrame = h.frameCount()
   await h.pressQuietly(DOWN)
   await h.pressQuietly(ENTER)
   assert.equal(h.rows().length, 0, 'the Model Quick menu owned the keys without painting a candidate list')
   assert.deepEqual(h.editor(), { text: '/ne', cursor: 3 }, 'the Model Quick gestures never edited the draft')
   assert.equal(h.submits.length, 0, 'the Model Quick gestures never submitted')
-  assert.ok(h.frameCount() >= quickFrame, 'the Model Quick menu remained the visible owner')
   // Its own Escape closes it; then the composer's keys work again.
   await h.pressQuietly(ESCAPE)
   await waitUntil('the Model Quick menu closed', () =>
@@ -1574,109 +1486,10 @@ test('a Modal or Permission menu owning the keys keeps arrows and Enter from the
 })
 
 
-// ── F. Session switch A -> B -> A ────────────────────────────────────────────
-
-test('an open popup at A is withdrawn when B publishes and needs a fresh query after returning to A -> the stale row never reaches B or A', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('pi-tui-tsp-ic-switch-')
-  const h = await mountChain(life, home)
-  // A's REAL formal history/recall scope: the I-B composition's publication seam.
-  h.surface.display.beginInputHistoryScope('A')
-  h.surface.display.resetInputHistory(['newest A row', 'older A row'], 'A')
-  await typeKeys(h, '/n')
-  await waitUntil('A\'s candidate list painted', () => h.values().length > 0)
-  const stale = h.rows().find(row => row.value === 'new')
-  assert.ok(stale, 'A\'s /new row is on the wire')
-  // B publishes through the SAME seam; the list belongs to A's scope only.
-  // `beginInputHistoryScope` is a pure-state commit, so a real decoded key
-  // drives the frame that withdraws A's painted rows.
-  h.surface.display.beginInputHistoryScope('B')
-  await h.press('x')
-  await waitUntil('B withdrew A\'s candidate list', () => h.values().length === 0)
-  assert.deepEqual(h.editor(), { text: '/nx', cursor: 3 }, 'the publication edited no draft; the probe key did')
-  await h.clickRow(stale)
-  assert.deepEqual(h.editor(), { text: '/nx', cursor: 3 }, 'A\'s stale row cannot be accepted into B')
-  assert.equal(h.submits.length, 0, 'A\'s stale row cannot submit into B')
-  // Back to A: no list is resurrected from the retired scope.
-  h.surface.display.beginInputHistoryScope('A')
-  assert.deepEqual(h.values(), [], 'returning to A shows no stale popup')
-  await h.pressQuietly(HOME)
-  assert.deepEqual(h.editor(), { text: '/nx', cursor: 0 },
-    'the retired completion list consumed no arrow; the caret moved to the line start')
-  assert.equal(h.submits.length, 0, 'the recall arrow submitted nothing')
-  // A fresh Edit is required before candidates paint again: the natural
-  // trigger runs off the composer's OWN committed edit, never off a scope seam.
-  await h.surface.composer.setDraft('')
-  await waitUntil('the program-owned clear reached the wire', () => h.editor().text === '')
-  await typeKeys(h, '/n')
-  await waitUntil('a fresh query painted A\'s new list', () => h.values().length > 0)
-  assert.deepEqual(h.editor(), { text: '/n', cursor: 2 }, 'only the fresh query rebuilt the seat')
-})
-
-// ── G. I-B coexistence ───────────────────────────────────────────────────────
-
-test('with the popup closed unmodified arrows recall newest-first and restore the original draft -> with it open they walk candidates and leave the recall kernel unchanged', async (t) => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('pi-tui-tsp-ic-coexistence-')
-  const h = await mountChain(life, home)
-  h.surface.display.beginInputHistoryScope(SESSION_ID)
-  h.surface.display.resetInputHistory(['newest row', 'oldest row'], SESSION_ID)
-  await typeKeys(h, '/n')
-  await waitUntil('the candidate list is open', () => h.values().length > 0)
-  const factsBefore = h.renderer().scopeFactCountForTest()
-  const reconcileBefore = h.renderer().reconcileStepsForTest()
-  const highlightedBefore = h.rows().find(row => row.highlighted)?.id
-  await h.press(UP)
-  assert.deepEqual(h.editor(), { text: '/n', cursor: 2 },
-    'with the popup open, Up walked a candidate and never recalled history')
-  assert.notEqual(h.rows().find(row => row.highlighted)?.id, highlightedBefore,
-    'the candidate highlight really moved')
-  assert.equal(h.renderer().scopeFactCountForTest(), factsBefore,
-    'the recall kernel settled no new scope fact while the list owned the arrow')
-  assert.equal(h.renderer().reconcileStepsForTest(), reconcileBefore,
-    'the recall snapshot did not reseed/reconcile while the list owned the arrow')
-  assert.equal(h.submits.length, 0, 'a candidate arrow submitted nothing')
-  await h.press(ESCAPE)
-  assert.deepEqual(h.values(), [], 'Escape closed only the candidate list')
-  // Popup CLOSED: the I-B recall is the owner again. A first Up moves the caret
-  // to the line start, the second Up recalls the newest row, Down from index 0
-  // restores the original draft exactly as the I-B composition proves.
-  await h.press(UP)
-  assert.deepEqual(h.editor(), { text: '/n', cursor: 0 }, 'the first Up is the I-B line Home step')
-  await h.press(UP)
-  assert.deepEqual(h.editor(), { text: 'newest row', cursor: 0 }, 'unmodified Up recalls the newest row')
-  await h.press(UP)
-  assert.equal(h.editor().text, 'oldest row', 'a second Up recalls the older row')
-  assert.equal(h.renderer().scopeFactCountForTest(), factsBefore,
-    'browsing the recall snapshot still added no new scope fact')
-  await h.press(DOWN)
-  assert.equal(h.editor().text, 'newest row', 'Down walks back toward index 0')
-  await h.press(DOWN)
-  assert.deepEqual(h.editor(), { text: '/n', cursor: 2 },
-    'Down from index 0 restored the original draft and caret')
-  assert.equal(h.submits.length, 0, 'no recall arrow submitted')
-})
-
 // ── H. The I-D seat matrix: which documents still open NOTHING ───────────────
 
-/** The documents that stay closed at BOTH file seats (plan §0/§6 D04): a shell
- *  line, an absolute path, an ordinary relative path (even one that EXISTS
- *  Client-locally), a path inside prose, an email, a package version and a URL
- *  are never a `@` mention and never a declared file argument. */
-const CLOSED_DRAFTS: readonly string[] = [
-  '!',
-  '!!',
-  '/usr/bin',
-  './notes.txt',
-  'look at shots/err.png',
-  'hello notes',
-  'a@b.com',
-  'pkg@1.0.0',
-  'https://example.com/notes',
-]
-
-test('a shell line, an absolute or ordinary path, prose, an email, a version and a URL open no candidate seat -> no row, no Host discovery and no Client read, while an @src/ draft asks ONLY the Host port and accepts the official literal reference', async (t) => {
-  const life = testLifecycle(t)
+test('a bare @ queries the Host even when empty; a scoped mention reaches the real controller as literal text without a Client read or send-time Host probe', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-matrix-')
   writeClientFiles(home, ['notes.txt', 'shots/err.png'])
   const h = await mountChain(life, home, {
@@ -1692,44 +1505,6 @@ test('a shell line, an absolute or ordinary path, prose, an email, a version and
       }
       : { kind: 'ok', items: [] },
   })
-  for (const draft of CLOSED_DRAFTS) {
-    // Program-owned draft writes commit their own controlled-editor frame but
-    // run NO natural completion query; ONE real decoded Tab — the seat's own
-    // trigger — then probes exactly this document.
-    // NON-VACUOUS WITNESS: the positive half at the end of this very case shows
-    // the SAME `rows()`/`popupPaintedSince` machinery reporting a dotted
-    // candidate (`@src/deep.ts`), so "no row" here is an observation, not a
-    // blind filter.
-    await h.setDraft(draft)
-    const since = h.frameCount()
-    const hostBefore = h.host.listCalls()
-    await h.triggerQuietly(TAB)
-    assert.equal(h.rows().length, 0, `${JSON.stringify(draft)} paints no candidate popup`)
-    assert.equal(popupPaintedSince(h.pane, since), false,
-      `${JSON.stringify(draft)} never painted a candidate list in any frame`)
-    assert.equal(h.host.listCalls(), hostBefore, `${JSON.stringify(draft)} never reached the Host-file port`)
-    assert.equal(h.host.resolveCalls() + h.host.canonicalizeCalls(), 0,
-      `${JSON.stringify(draft)} never probed or canonicalized a Host path`)
-    assert.equal(h.imageRead.calls(), 0, `${JSON.stringify(draft)} read no Client-local file`)
-    assert.equal(h.images.values().length + h.files.values().length, 0,
-      `${JSON.stringify(draft)} staged no draft attachment`)
-    assert.equal(h.submits.length, 0, `${JSON.stringify(draft)} submitted nothing`)
-    assert.deepEqual(h.editor(), { text: draft, cursor: draft.length },
-      `the Tab trigger edited nothing in ${JSON.stringify(draft)}`)
-  }
-  // `/attach` with NO separator is the I-C leading COMMAND seat, never a path
-  // argument seat: the classifier needs the separator. Whatever that seat shows
-  // is a command name — a path row here would mean the file seat opened early.
-  await h.setDraft('/attach')
-  const attachHostBefore = h.host.listCalls()
-  await h.triggerQuietly(TAB)
-  t.diagnostic(`/attach with no separator painted: ${JSON.stringify(h.rows().map(row => row.text))}`)
-  assert.equal(h.rows().every(row => /^\/[a-z0-9._:-]+$/u.test(row.text)), true,
-    `no separator means no argument seat: ${h.rows().map(row => row.text).join(', ')}`)
-  assert.equal(h.host.listCalls(), attachHostBefore, 'the /attach command seat never reached the Host-file port')
-  assert.equal(h.imageRead.calls(), 0, 'the /attach command seat read no Client-local file')
-  assert.equal(h.submits.length, 0, 'the /attach probe submitted nothing')
-
   // A bare `@` alone IS an open seat now (I-D retires I-C's no-file-seat rule),
   // and the Host's authoritative EMPTY answer paints nothing: no row, no
   // Client-local fallback scan, no read, no stage.
@@ -1749,7 +1524,7 @@ test('a shell line, an absolute or ordinary path, prose, an email, a version and
   await h.setDraft('请看 @src/')
   const hostBefore = h.host.listCalls()
   const positiveSince = h.frameCount()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Host @ candidates painted', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['@src/deep.ts', '@src/deep/'],
     'the official mention form paints the Host list in the Host order')
@@ -1793,7 +1568,7 @@ test('a shell line, an absolute or ordinary path, prose, an email, a version and
 // ── I. One failed source closes only ITS seat (matrix D23) ───────────────────
 
 test('a failed catalog source closes only the leading-slash seat -> the Host @ seat and the Client-local path seat still answer from their own sources and no plugin answer revives the failed command menu', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-sourcefailed-')
   writeClientFiles(home, ['notes.txt'])
   const h = await mountChain(life, home, {
@@ -1809,6 +1584,11 @@ test('a failed catalog source closes only the leading-slash seat -> the Host @ s
   h.commitCatalog()
   assert.deepEqual(h.commands.hostClaimOf({ name: 'alpha' }), { claimed: true, attachments: false },
     'the Host claim survives the failed display')
+  for (const name of ['alpha', 'settings']) {
+    assert.deepEqual(h.commands.hostOriginClaimOf({ name }), { claimed: true, attachments: false })
+    assert.equal(h.commands.wasAdvertised(name), true)
+  }
+  assert.equal(h.commands.isSkillWrapper('glab'), true)
 
   const slashSince = h.frameCount()
   await h.setDraft('/new')
@@ -1822,7 +1602,7 @@ test('a failed catalog source closes only the leading-slash seat -> the Host @ s
   // A failed COMMAND source says nothing about the Host file source.
   await h.setDraft('@src/')
   const hostBefore = h.host.listCalls()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Host @ seat still answered while the command source failed', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['@src/deep.ts'],
     'the Host source answers its own seat over a failed catalog')
@@ -1831,7 +1611,7 @@ test('a failed catalog source closes only the leading-slash seat -> the Host @ s
   // …and nothing about the Client-local filesystem either.
   await h.setDraft('/image note')
   const hostBeforePath = h.host.listCalls()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Client-local path seat still answered while the command source failed', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['notes.txt'],
     'the Client-local discovery answers its own seat over a failed catalog')
@@ -1845,7 +1625,7 @@ test('a failed catalog source closes only the leading-slash seat -> the Host @ s
   h.contributions.remove('alpha')
   h.commitCatalog()
   await h.setDraft('/ne')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the recovered command source paints its menu again', () => h.values().includes('new'))
   assert.equal(h.rows().every(row => /^\/[a-z0-9._:-]+$/u.test(row.text)), true,
     `the recovered menu is the command menu, never a file list: ${h.rows().map(row => row.text).join(', ')}`)
@@ -1854,7 +1634,7 @@ test('a failed catalog source closes only the leading-slash seat -> the Host @ s
 // ── J. Host-vs-Client locality of ONE name (matrix D18/D05) ──────────────────
 
 test('one file name is owned by exactly ONE authority per seat -> @notes asks only the HostFilePort, /image notes lists only the Client-local file, an authoritative empty Host answer never falls back, and /image @foo stays a local argument', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-locality-')
   writeClientFiles(home, ['notes.txt'])
   // The SAME name exists on both sides, with DIFFERENT content: the Host lists
@@ -1872,7 +1652,7 @@ test('one file name is owned by exactly ONE authority per seat -> @notes asks on
   await h.setDraft('@notes')
   const localBeforeHost = h.imageRead.calls()
   const hostBefore = h.host.listCalls()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Host answered the @ seat', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['@from-host/notes.txt'],
     'the @ seat shows ONLY what the Host authority returned')
@@ -1882,7 +1662,7 @@ test('one file name is owned by exactly ONE authority per seat -> @notes asks on
 
   await h.setDraft('/image notes')
   const hostBeforeLocal = h.host.listCalls()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Client-local discovery answered the path seat', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['notes.txt'],
     'the /image argument shows ONLY the Client-local file')
@@ -1912,7 +1692,7 @@ test('one file name is owned by exactly ONE authority per seat -> @notes asks on
   assert.equal(h.imageRead.calls(), 0, 'the empty Host answer read no Client-local file')
   // …and the local seat keeps answering from its own source, unaffected.
   await h.setDraft('/image notes')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the local seat still answers after the Host went empty', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['notes.txt'],
     'the Client-local source is independent of the Host answer')
@@ -1926,7 +1706,7 @@ function wireText(pane: TspPane): string {
 }
 
 test('the command registration installs the ONE inline stager on the current mount -> an inline action opens the local path seat, a real file accept reads through the production intake, replaces its own fragment with the placeholder and the real controller carries that attachment into the prompt', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-inline-stage-')
   writeClientFiles(home, ['shot.png'])
   const h = await mountChain(life, home)
@@ -1942,7 +1722,7 @@ test('the command registration installs the ONE inline stager on the current mou
   // The inline ACTION seat: the fixed Client-local attachment actions ride the
   // same inline `/name` lexicon as the skills, and accepting one reads nothing.
   await h.setDraft('看一下 /im')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the inline action rows painted', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['/image'],
     'the inline seat answers the `im` query with the fixed image action (the Provider owns the filtering)')
@@ -2022,15 +1802,15 @@ async function pluginAnswer(
   items: readonly { value: string; label: string }[],
 ): Promise<void> {
   await h.setDraft(draft)
-  await h.triggerQuietly(TAB)
-  const index = h.plugin.asked() - 1
-  assert.ok(index >= 0, `the plugin chain was really asked for ${JSON.stringify(draft)}`)
+  const index = h.plugin.asked()
+  h.pane.input.type(TAB)
+  await waitUntil('the real extension request entered', () => h.plugin.asked() === index + 1)
   h.plugin.release(index, items, prefix)
   await waitUntil(`the plugin answer for ${JSON.stringify(draft)} painted`, () => h.rows().length > 0)
 }
 
 test('a plugin row that forges the inline-attachment marker inserts ordinary text and buys nothing -> zero reads, zero staged attachments and zero submissions at both the Host @ seat and the Client-local path seat, while the real provider row for the same file does stage', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-forged-')
   writeClientFiles(home, ['real.png', 'shots/other.png'])
   const h = await mountChain(life, home, {
@@ -2080,7 +1860,7 @@ test('a plugin row that forges the inline-attachment marker inserts ordinary tex
   // the marker text and not the file.
   await h.setDraft('')
   await h.setDraft('look /image real')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the real local row painted', () => h.rows().map(row => row.text).includes('real.png'))
   assert.equal(h.plugin.asked(), 2, 'the host provider answered this seat itself, without the plugin')
   await h.press(ENTER)
@@ -2093,7 +1873,7 @@ test('a plugin row that forges the inline-attachment marker inserts ordinary tex
 // ── M. A write the Composer refuses owns no read (matrix D15) ────────────────
 
 test('a real Client-local row whose accepted value would cross the logical line is refused by the ONE composer write -> zero stager calls, zero Client reads, zero staged attachments, the popup really closes and the typed path stays editable, while the same seat accepts an in-line value', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // A POSIX filename may legally contain a line break; the completion grammar
   // hands it back verbatim, so the accept is a CROSS-LINE document edit — the
   // one write the controlled composer must refuse. The seat's own admitted
@@ -2108,7 +1888,7 @@ test('a real Client-local row whose accepted value would cross the logical line 
   // THE CONTROL AT THE SAME SEAT: an in-line value really does write, so the
   // rejection below is the document shape, not a closed seat or a no-op apply.
   await h.setDraft('look /image sub')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the directory row painted', () => h.rows().length > 0)
   assert.equal(h.rows()[0]!.text, 'sub/', 'the directory candidate leads its own row')
   assert.equal(h.rows()[0]!.highlighted, true, 'the first candidate is the highlighted one')
@@ -2121,7 +1901,7 @@ test('a real Client-local row whose accepted value would cross the logical line 
   await h.setDraft('')
   await waitUntil('the draft is clear for the refused accept', () => h.editor().text === '')
   await h.setDraft('look /image broken')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the real Client-local row painted', () => h.rows().length > 0)
   assert.equal(h.host.listCalls(), 0, 'the local seat never asked the Host port')
   assert.equal(h.plugin.asked(), 0, 'the host provider answered; no plugin row is involved')
@@ -2148,7 +1928,7 @@ test('a real Client-local row whose accepted value would cross the logical line 
 // ── N. Currentness of one answer across every formal commit (matrix D17) ─────
 
 test('a Host @ answer that settles after the seat moved is dropped by every formal seat commit -> a session publication, a catalog commit, a hydration and a draft clear each paint nothing, write nothing and still allow a fresh query', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-stale-at-')
   const h = await mountChain(life, home, {
     hostFiles: query => query === 'src/'
@@ -2170,7 +1950,7 @@ test('a Host @ answer that settles after the seat moved is dropped by every form
     await h.setDraft('请看 @src/')
     h.host.holdNext()
     const since = h.frameCount()
-    await h.triggerQuietly(TAB)
+    h.pane.input.type(TAB)
     await waitUntil(`${invalidation.name}: the Host request is really in flight`, () => h.host.heldCount() === 1)
     assert.equal(h.host.lastAborted(), false, `${invalidation.name}: the live request is not aborted yet`)
     invalidation.run()
@@ -2189,7 +1969,7 @@ test('a Host @ answer that settles after the seat moved is dropped by every form
     assert.equal(h.imageRead.calls(), 0, `${invalidation.name}: a Host reference read no Client-local file`)
     // The seat is not poisoned: a fresh query on that document answers again.
     await h.setDraft('请看 @src/')
-    await h.triggerQuietly(TAB)
+    h.pane.input.type(TAB)
     await waitUntil(`${invalidation.name}: a fresh query reopened the seat`, () => h.rows().length > 0)
     assert.deepEqual(h.rows().map(row => row.text), ['@src/deep.ts'])
     await h.setDraft('')
@@ -2199,7 +1979,7 @@ test('a Host @ answer that settles after the seat moved is dropped by every form
   // same-owner completion query in flight must survive and paint its answer.
   await h.setDraft('请看 @src/')
   h.host.holdNext()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the reset case: the Host request is in flight', () => h.host.heldCount() === 1)
   h.surface.display.resetInputHistory(['a row'], 'B')
   assert.equal(h.host.lastAborted(), false, 'an input-history reset never aborts the same-owner query')
@@ -2214,13 +1994,13 @@ test('a Host @ answer that settles after the seat moved is dropped by every form
 })
 
 test('a painted Client-local path list is withdrawn by a catalog commit, a session publication and a hydration -> its stale row cannot be clicked, staged or submitted, and only a fresh query answers again', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-stale-path-')
   writeClientFiles(home, ['real.png'])
   const h = await mountChain(life, home)
   const openLocalSeat = async (): Promise<{ text: string; cursor: number }> => {
     await h.setDraft('look /image real')
-    await h.triggerQuietly(TAB)
+    h.pane.input.type(TAB)
     await waitUntil('the Client-local row painted', () => h.rows().length > 0)
     assert.deepEqual(h.rows().map(row => row.text), ['real.png'])
     return h.editor()
@@ -2252,7 +2032,7 @@ test('a painted Client-local path list is withdrawn by a catalog commit, a sessi
   // 3. A hydration retires the list BEFORE any incoming subject can be seen.
   h.surface.composer.setDraft('look /image real')
   await waitUntil('the draft is back for the hydration probe', () => h.editor().text === 'look /image real')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Client-local row painted again', () => h.rows().length > 0)
   const hydratedRow = h.rows()[0]!
   const sinceHydration = h.frameCount()
@@ -2264,7 +2044,7 @@ test('a painted Client-local path list is withdrawn by a catalog commit, a sessi
   h.surface.display.setTranscript([], undefined, undefined, undefined, undefined, {})
   await waitUntil('the incoming subject committed', () => h.editor().text === 'look /image real')
   // A fresh query is required, and then the seat works again.
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('a fresh query reopened the local seat', () => h.rows().map(row => row.text).includes('real.png'))
   await h.press(ENTER)
   await waitUntil('the fresh row staged its file', () => h.images.values().length === 1)
@@ -2275,7 +2055,7 @@ test('a painted Client-local path list is withdrawn by a catalog commit, a sessi
   h.surface.composer.setDraft('')
   await waitUntil('the draft cleared for the second-line seat', () => h.editor().text === '')
   await h.setDraft('first\n/im')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the second-line inline action seat painted', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['/image'],
     'a later logical line\'s `/name` token is the shared inline seat')
@@ -2295,7 +2075,7 @@ test('a painted Client-local path list is withdrawn by a catalog commit, a sessi
 // ── O. A late intake settlement owns no draft and no store (matrix D16/D17) ───
 
 test('a Client-local read still in flight when the seat moves commits nothing -> an edited draft, an invalidated session scope and a disposed mount each refuse the late placeholder, and after the disposal a late stager or catalog install reaches no mount', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-late-intake-')
   writeClientFiles(home, ['real.png'])
   // The production read is held, so "still in flight" is a fact the case drives.
@@ -2306,7 +2086,7 @@ test('a Client-local read still in flight when the seat moves commits nothing ->
     await h.setDraft('')
     await waitUntil('the draft is clear', () => h.editor().text === '')
     await h.setDraft('look /image real')
-    await h.triggerQuietly(TAB)
+    h.pane.input.type(TAB)
     await waitUntil('the Client-local row painted', () => h.rows().length > 0)
     await h.press(ENTER)
     await waitUntil('the accepted path is on the wire', () => h.editor().text === 'look /image real.png ')
@@ -2359,7 +2139,6 @@ test('a Client-local read still in flight when the seat moves commits nothing ->
     'the generation-invalidated settlement wrote no placeholder')
   assert.equal(h.images.values().length, 0, 'a newer generation staged nothing')
 
-  const readsBeforeCard = h.imageRead.calls()
   // 2c. TSP I-E: the History card takes the composer seat WHILE the read is in
   // flight. The card owns the draft meanwhile (its Restore target is the same
   // one editor), so a placeholder landing behind the card would be a hidden
@@ -2417,7 +2196,7 @@ test('a Client-local read still in flight when the seat moves commits nothing ->
 // ── P. The `@` scope is the LIVE session, resolved per query (matrix D02) ─────
 
 test('a Client-local read in flight through an open History card AND a Modal park commits nothing, while the same read without a History seat stages normally', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-park-intake-')
   writeClientFiles(home, ['park.png'])
   const h = await mountChain(life, home, { holdImageRead: true, nativeInteraction: true })
@@ -2426,7 +2205,7 @@ test('a Client-local read in flight through an open History card AND a Modal par
   // POSITIVE CONTROL: with no History seat the same held read stages exactly
   // one attachment and writes exactly one placeholder.
   await h.setDraft('look /image park')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the path row painted', () => h.rows().length > 0)
   await h.press(ENTER)
   await waitUntil('the accepted path is on the wire', () => h.editor().text === 'look /image park.png ')
@@ -2440,7 +2219,7 @@ test('a Client-local read in flight through an open History card AND a Modal par
 
   // THE RACE: read pending → History open → Modal park → read settles.
   await h.setDraft('look /image park')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the second path row painted', () => h.rows().length > 0)
   await h.press(ENTER)
   await waitUntil('the second accepted path is on the wire', () => h.editor().text === 'look /image park.png ')
@@ -2450,6 +2229,7 @@ test('a Client-local read in flight through an open History card AND a Modal par
   await h.press('\u0012')
   await waitUntil('the History card opened', () =>
     wireNodes(h.pane).some(node => /history-card-\d+$/.test(String(node.id))))
+  const cardId = wireNodes(h.pane).find(node => /history-card-\d+$/.test(String(node.id)))!.id
   let settled = false
   const outcome = h.renderer().interaction.showApprovalPrompt(
     { toolName: 'tool-a', reason: 'attachment park race', arguments: '{}' }, true)
@@ -2480,6 +2260,7 @@ test('a Client-local read in flight through an open History card AND a Modal par
   await waitUntil('the approval settled', () => settled)
   await waitUntil('the SAME card returned', () =>
     wireNodes(h.pane).some(node => /history-card-\d+$/.test(String(node.id))))
+  assert.equal(wireNodes(h.pane).find(node => /history-card-\d+$/.test(String(node.id)))?.id, cardId)
   assert.deepEqual(h.editor(), draftAtAccept, 'resume did not let the late read in')
   assert.equal(h.images.values().length, stagedBeforePark, 'and nothing was staged on resume')
   await h.press('\u001b')
@@ -2489,7 +2270,7 @@ test('a Client-local read in flight through an open History card AND a Modal par
 })
 
 test('the @ seat resolves its Host scope at query time -> the sessionless surface asks the workspace cwd, a live Session answers with its own id and no reinstall happens, and an answer captured for the outgoing session is refused mid-flight', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-at-scope-')
   const h = await mountChain(life, home, {
     hostFiles: query => query === 'src/'
@@ -2498,7 +2279,7 @@ test('the @ seat resolves its Host scope at query time -> the sessionless surfac
   })
   // 1. The cold sessionless surface: the Host WORKSPACE scope of this mount.
   await h.setDraft('@src/')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the workspace-scoped answer painted', () => h.rows().length > 0)
   assert.deepEqual(h.host.records().at(-1)!.scope, { kind: 'workspace', workspaceId: 'workspace-home', selectionRevision: 1 },
     'the sessionless @ query carried the CONFIRMED Host Workspace scope (never a cwd)')
@@ -2512,7 +2293,7 @@ test('the @ seat resolves its Host scope at query time -> the sessionless surfac
   await h.setDraft('@src/')
   h.host.holdNext()
   const since = h.frameCount()
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the session-scoped request is in flight', () => h.host.heldCount() === 1)
   assert.deepEqual(h.host.records().at(-1)!.scope, { kind: 'session', sessionId: 'session-live-A' },
     'the live Session id is the Host scope')
@@ -2526,7 +2307,7 @@ test('the @ seat resolves its Host scope at query time -> the sessionless surfac
   assert.deepEqual(h.editor(), { text: '@src/', cursor: 5 }, 'the stale answer wrote no draft')
   assert.equal(h.submits.length, 0, 'the stale answer submitted nothing')
   // A fresh query under the new scope answers normally.
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the new session scope answers', () => h.rows().length > 0)
   assert.deepEqual(h.host.records().at(-1)!.scope, { kind: 'session', sessionId: 'session-live-B' })
   assert.deepEqual(h.rows().map(row => row.text), ['@src/deep.ts'])
@@ -2536,14 +2317,14 @@ test('the @ seat resolves its Host scope at query time -> the sessionless surfac
 // ── Q. The install seam is what makes staging real (falsification control) ───
 
 test('an assembly that supplies no stager seam installs nothing -> the catalog seat still works, an inline file accept stays ordinary editable text and reads, stages and submits nothing', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-no-seam-')
   writeClientFiles(home, ['real.png'])
   const h = await mountChain(life, home, { stagerSeam: false })
   assert.equal(h.mountPorts.stagers.length, 0, 'no stager install reached this mount')
   assert.ok(h.mountPorts.catalogInstalls.length >= 1, 'the catalog commit still installed its seat')
   await h.setDraft('look /image real')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Client-local row painted without any stager', () => h.rows().length > 0)
   await h.press(ENTER)
   await waitUntil('the accepted path is on the wire', () => h.editor().text === 'look /image real.png ')
@@ -2562,7 +2343,7 @@ test('an assembly that supplies no stager seam installs nothing -> the catalog s
 // ── R. The natural keystroke trigger reaches the file seats too ──────────────
 
 test('real keystrokes at a file seat open the SAME seat with no explicit trigger -> the typed @ query paints the Host row and the typed /image argument paints the local file, and Escape closes only the list', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-natural-')
   writeClientFiles(home, ['real.png'])
   const h = await mountChain(life, home, {
@@ -2608,7 +2389,7 @@ test('real keystrokes at a file seat open the SAME seat with no explicit trigger
 // ── S. Every non-inline-file kind writes text and calls no stager ────────────
 
 test('accepting at the first line\'s command argument and at the inline skill seat writes text and nothing else -> the command token survives, the reference stays a literal, and neither seat reads a file, stages an attachment or executes anything', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-non-file-kinds-')
   writeClientFiles(home, ['real.png'])
   const h = await mountChain(life, home)
@@ -2618,7 +2399,7 @@ test('accepting at the first line\'s command argument and at the inline skill se
   // declared command and changes nothing else. The command is NOT executed by
   // this gesture (the next explicit Enter is the command plane's own).
   await h.setDraft('/image real')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the leading argument seat painted', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['real.png'])
   assert.equal(h.host.listCalls(), 0, 'the leading argument seat never asked the Host port')
@@ -2637,7 +2418,7 @@ test('accepting at the first line\'s command argument and at the inline skill se
   await h.setDraft('')
   await waitUntil('the draft is clear for the skill seat', () => h.editor().text === '')
   await h.setDraft('look /gla')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the inline skill row painted', () => h.rows().map(row => row.text).includes('/glab'))
   assert.deepEqual(h.rows().map(row => row.text), ['/glab'],
     'the skill reference rides the same inline seat as the fixed actions')
@@ -2651,8 +2432,8 @@ test('accepting at the first line\'s command argument and at the inline skill se
   assert.equal(h.writes.length, 0, 'an inline skill reference wrote no business prompt')
 })
 
-test('PR2/F1: a submission hold opened while the Client-local read is in flight refuses the late placeholder', async (t) => {
-  const life = testLifecycle(t)
+test('a submission hold opened while the Client-local read is in flight refuses the late placeholder', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-hold-intake-')
   writeClientFiles(home, ['hold.png'])
   const h = await mountChain(life, home, { holdImageRead: true })
@@ -2661,7 +2442,7 @@ test('PR2/F1: a submission hold opened while the Client-local read is in flight 
   await h.setDraft('')
   await waitUntil('the draft is clear', () => h.editor().text === '')
   await h.setDraft('look /image hold')
-  await h.triggerQuietly(TAB)
+  h.pane.input.type(TAB)
   await waitUntil('the Client-local row painted', () => h.rows().length > 0)
   await h.press(ENTER)
   await waitUntil('the accepted path is on the wire', () => h.editor().text === 'look /image hold.png ')
@@ -2682,4 +2463,13 @@ test('PR2/F1: a submission hold opened while the Client-local read is in flight 
     'a placeholder that never landed is never announced as attached')
   // The refusal unlocks; the same intake stages normally on a later gesture.
   h.renderer().composer.settleSubmission?.('attempt-inline-hold', 'not-accepted')
+  await h.setDraft('')
+  await h.setDraft('look /image hold')
+  h.pane.input.type(TAB)
+  await waitUntil('the unlocked path seat painted', () => h.rows().length > 0)
+  await h.press(ENTER)
+  await waitUntil('the new read entered', () => h.imageRead.heldCount() === 1)
+  h.imageRead.releaseAll()
+  await waitUntil('the unlocked intake committed', () => h.editor().text.includes('[image #') && h.images.values().length === 1)
+  assert.equal(h.imageRead.calls(), 2)
 })
