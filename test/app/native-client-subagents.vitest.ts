@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import {
   prepareNativeSubagentActivity,
@@ -105,6 +105,8 @@ test('a refused or invalid state sample becomes a branch diagnostic without eras
     child('refused'),
     { kind: 'diagnostic', id: 'corrupt', reason: 'corrupt', parentId: 'parent', depth: 1 },
     child('invalid', 'running', 'continuable'),
+    child('external', 'running', 'external'),
+    { kind: 'diagnostic', id: 'unknown', reason: 'unsupported', parentId: 'parent', depth: 1 },
   ])
   const outcome = await map(sourceSnapshot, source.deps, new AbortController().signal)
   assert.equal(outcome.kind, 'ok')
@@ -114,27 +116,10 @@ test('a refused or invalid state sample becomes a branch diagnostic without eras
     { kind: 'diagnostic', id: 'refused', reason: 'unavailable', parentId: 'parent', depth: 1 },
     { kind: 'diagnostic', id: 'corrupt', reason: 'corrupt', parentId: 'parent', depth: 1 },
     { kind: 'diagnostic', id: 'invalid', reason: 'unavailable', parentId: 'parent', depth: 1 },
-  ])
-  assert.deepEqual(source.stateCalls, ['refused', 'invalid'])
-})
-
-test('external and unclassified native identities never reach the state endpoint', async () => {
-  const source = deps({ roster: { ids: [], byId: {} } })
-  const outcome = await map(
-    snapshot([
-      child('external', 'running', 'external'),
-      { kind: 'diagnostic', id: 'unknown', reason: 'unsupported', parentId: 'parent', depth: 1 },
-    ]),
-    source.deps,
-    new AbortController().signal,
-  )
-  assert.equal(outcome.kind, 'ok')
-  if (outcome.kind !== 'ok') return
-  assert.deepEqual(outcome.value.descendants, [
     { kind: 'diagnostic', id: 'external', reason: 'unsupported', parentId: 'parent', depth: 1 },
     { kind: 'diagnostic', id: 'unknown', reason: 'unsupported', parentId: 'parent', depth: 1 },
   ])
-  assert.deepEqual(source.stateCalls, [])
+  assert.deepEqual(source.stateCalls, ['refused', 'invalid'])
 })
 
 test('currentness loss while the first held state settles stops the next child dispatch', async () => {

@@ -14,10 +14,9 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import type { SettingItem } from '@xmoon76/pi-tui'
 import { interruptAgent } from '../../src/index.ts'
-import type { SessionWriter } from '../../src/runtime/session-writer-port.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -32,25 +31,6 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-
-/** A writer stub that routes cancel to the agent's own cancel (the runner
- * wires the Direct adapter the same way). */
-function writerStub(): SessionWriter {
-  return {
-    prompt: async () => ({ kind: 'committed' as const, value: undefined }),
-    updateQueue: async () => ({ kind: 'committed' as const, value: undefined }),
-    cancel: async (sessionId) => {
-      ;(stubAgents.get(sessionId) as { cancel(c: unknown, o: unknown): void }).cancel({ kind: 'user' }, { keepInbox: true })
-      return { kind: 'committed' as const, value: undefined }
-    },
-    rename: async (_sessionId: string, title: string) => ({ kind: 'committed' as const, value: { title } }),
-    refreshTitle: async () => ({ kind: 'ok' as const, title: undefined }),
-  }
-}
-
-/** The fake live agents the interrupt tests drive (written by the agent
- * fakes below). */
-const stubAgents = new Map<string, { cancel(c: unknown, o: unknown): void }>()
 
 function startApp(): { vt: VirtualTerminal; app: TuiApp; cancels: number } {
   const vt = new VirtualTerminal(100, 24)
@@ -77,18 +57,12 @@ function startAppWithRewind(): { vt: VirtualTerminal; app: TuiApp; cancels: numb
   return { vt, app, get cancels() { return cancels }, get rewinds() { return rewinds } }
 }
 
-test('a single Esc does not cancel', async () => {
+test('a fast second Esc cancels once', async () => {
   const surface = startApp()
   await surface.vt.waitForRender()
   surface.vt.sendInput('\x1b')
   await surface.vt.waitForRender()
   assert.equal(surface.cancels, 0)
-})
-
-test('a fast second Esc cancels once', async () => {
-  const surface = startApp()
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x1b')
   surface.vt.sendInput('\x1b')
   await surface.vt.waitForRender()
   assert.equal(surface.cancels, 1)
@@ -111,16 +85,6 @@ test('an overlay keeps Esc for itself', async () => {
   await surface.vt.waitForRender()
   assert.equal(surface.cancels, 0)
   assert.ok(closed, 'overlay cancel callback should have run')
-})
-
-test('a slow second Esc does not cancel', async () => {
-  const surface = startApp()
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x1b')
-  await new Promise(resolve => setTimeout(resolve, 500))
-  surface.vt.sendInput('\x1b')
-  await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 0)
 })
 
 // ── requirement 7: Ctrl+C pi parity + busy single-Esc ─────────────────────
@@ -179,24 +143,13 @@ async function waitFor(predicate: () => boolean, vt: VirtualTerminal, timeoutMs 
   }
 }
 
-test('Ctrl+C with text clears the editor and does NOT exit', async () => {
-  const surface = startAppWithExits()
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('hello world')
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03') // ctrl+c
-  await surface.vt.waitForRender()
-  assert.equal(surface.app.seatTextForTest(), '', 'the editor must be cleared')
-  assert.equal(surface.exits, 0, 'a first Ctrl+C on text must not exit')
-  assert.equal(surface.cancels, 0)
-})
-
 test('a second Ctrl+C within the window on the EMPTY editor exits', async () => {
   const surface = startAppWithExits()
   await surface.vt.waitForRender()
   surface.vt.sendInput('\x03') // empty editor: record the time
   await surface.vt.waitForRender()
   assert.equal(surface.exits, 0, 'the first empty-editor Ctrl+C only arms the chord')
+  assert.match(footerLine(surface.vt), /Press Ctrl\+C again to exit/u)
   surface.vt.sendInput('\x03') // within the confirmation window: exit
   await surface.vt.waitForRender()
   assert.equal(surface.exits, 1)
@@ -204,17 +157,6 @@ test('a second Ctrl+C within the window on the EMPTY editor exits', async () => 
   surface.vt.sendInput('\x03')
   await surface.vt.waitForRender()
   assert.equal(surface.exits, 1, 'after exiting the window resets')
-})
-
-test('the first empty-editor Ctrl+C shows the exit-confirmation hint', async () => {
-  const surface = startAppWithExits()
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03') // empty editor: arms the window
-  await surface.vt.waitForRender()
-  const viewport = surface.vt.getViewport().join('\n')
-  assert.ok(viewport.includes('Press Ctrl+C again to exit'),
-    `the armed window must be visible (a silent arm is a missed chord):\n${viewport}`)
-  assert.equal(surface.exits, 0, 'the first press must not exit')
 })
 
 // ── issue #8: the exit hint lives in the footer for EXACTLY the window ───
@@ -278,17 +220,6 @@ test('the exit hint replaces the last Footer row without moving the Editor', asy
   assert.deepEqual(expired, before, 'the expired frame must restore the initial Footer and Editor geometry')
 })
 
-test('the exit hint disappears when the window expires (one shared timer)', async () => {
-  const surface = startAppWithExits({ exitConfirmWindowMs: 80 })
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03')
-  await surface.vt.waitForRender()
-  assert.ok(footerLine(surface.vt).includes('Press Ctrl+C again to exit'), 'armed: hint visible')
-  // Past the window: the hint and the exit window die TOGETHER. Poll for
-  // the expiry instead of sleeping a fixed delay.
-  await waitFor(() => !footerLine(surface.vt).includes('Press Ctrl+C again to exit'), surface.vt)
-})
-
 test('a second Ctrl+C after the window expired only re-arms, never exits', async () => {
   const surface = startAppWithExits({ exitConfirmWindowMs: 80 })
   await surface.vt.waitForRender()
@@ -331,19 +262,6 @@ test('a different exit key replaces the armed key (C → D)', async () => {
   surface.vt.sendInput('\x04')
   await surface.vt.waitForRender()
   assert.equal(surface.exits, 1, 'the same Ctrl+D confirms the exit')
-})
-
-test('Ctrl+C with text clears the editor AND shows the exit hint', async () => {
-  const surface = startAppWithExits({ exitConfirmWindowMs: 200 })
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('abc')
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03')
-  await surface.vt.waitForRender()
-  assert.equal(surface.app.seatTextForTest(), '', 'the editor must be cleared')
-  assert.equal(surface.exits, 0, 'a first Ctrl+C on text must not exit')
-  assert.ok(footerLine(surface.vt).includes('Press Ctrl+C again to exit'),
-    `clear-then-arm must show the hint:\n${surface.vt.getViewport().join('\n')}`)
 })
 
 test('Ctrl+D requires a same-key second press', async () => {
@@ -534,57 +452,22 @@ test('the compact footer preset still shows the armed hint', async () => {
     `compact must not hide the armed hint (the user just triggered it):\n${surface.vt.getViewport().join('\n')}`)
 })
 
-test('Ctrl+C presses spaced beyond the window do not exit', async () => {
-  const surface = startAppWithExits({ exitConfirmWindowMs: 80 })
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03')
-  await surface.vt.waitForRender()
-  assert.ok(footerLine(surface.vt).includes('Press Ctrl+C again to exit'), 'armed: hint visible')
-  // A press beyond the window must only re-arm. Poll for the expiry
-  // instead of sleeping a fixed delay (round-2 finding).
-  await waitFor(() => !footerLine(surface.vt).includes('Press Ctrl+C again to exit'), surface.vt)
-  surface.vt.sendInput('\x03')
-  await surface.vt.waitForRender()
-  assert.equal(surface.exits, 0, 'a slow second Ctrl+C must not exit')
-})
-
 test('Ctrl+C clears text first, THEN a fast second press exits', async () => {
-  const surface = startAppWithExits()
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('abc')
-  surface.vt.sendInput('\x03') // clears the editor (records the time)
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x03') // empty + within the window: exit
-  await surface.vt.waitForRender()
-  assert.equal(surface.exits, 1, 'same-key confirmation preserves the pi chord')
-})
-
-test('Ctrl+C clearing the editor REPAINTS the frame (stale-clear trap)', async () => {
   const surface = startAppWithExits()
   await surface.vt.waitForRender()
   surface.vt.sendInput('hello world')
   await surface.vt.waitForRender()
-  const before = surface.vt.getViewport().join('\n')
-  assert.ok(before.includes('hello world'), `the draft must be visible before Ctrl+C:\n${before}`)
-  surface.vt.sendInput('\x03') // ctrl+c
+  assert.match(surface.vt.getViewport().join('\n'), /hello world/u)
+  surface.vt.sendInput('\x03') // clear and arm
   await surface.vt.waitForRender()
-  assert.equal(surface.app.seatTextForTest(), '', 'the editor must be cleared')
-  const after = surface.vt.getViewport().join('\n')
-  assert.ok(!after.includes('hello world'),
-    `the cleared editor must paint on the next frame (the key is app-consumed, so the fork never renders on its own):\n${after}`)
-})
-
-test('a SINGLE Esc while busy cancels immediately (pi parity)', async () => {
-  const surface = startApp()
+  assert.equal(surface.app.seatTextForTest(), '')
+  assert.doesNotMatch(surface.vt.getViewport().join('\n'), /hello world/u)
+  assert.match(footerLine(surface.vt), /Press Ctrl\+C again to exit/u)
+  assert.equal(surface.exits, 0)
+  assert.equal(surface.cancels, 0)
+  surface.vt.sendInput('\x03') // empty + within the window: exit
   await surface.vt.waitForRender()
-  surface.app.setBusy(true)
-  surface.vt.sendInput('\x1b')
-  await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 1, 'busy: one Esc must cancel at once')
-  // A second busy Esc cancels again (no double-Esc windowing while busy).
-  surface.vt.sendInput('\x1b')
-  await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 2)
+  assert.equal(surface.exits, 1, 'same-key confirmation preserves the pi chord')
 })
 
 test('a single Esc cancels an active user Shell run without interrupting an Agent Turn', async () => {
@@ -621,30 +504,15 @@ test('a single Esc cancels an active user Shell run without interrupting an Agen
   assert.equal(rewinds, 1, 'ordinary idle double-Esc rewind is preserved after Shell settlement')
 })
 
-test('a single Esc while IDLE only arms the double-Esc window', async () => {
-  const surface = startApp()
-  await surface.vt.waitForRender()
-  surface.app.setBusy(false)
-  surface.vt.sendInput('\x1b')
-  await surface.vt.waitForRender()
-  assert.equal(surface.cancels, 0, 'idle: one Esc must not cancel')
-})
-
 // ── conversation rewind (fork_rewind plan): idle empty double-Esc ─────────
-
-test('an idle EMPTY single Esc never rewinds', async () => {
-  const surface = startAppWithRewind()
-  await surface.vt.waitForRender()
-  surface.vt.sendInput('\x1b')
-  await surface.vt.waitForRender()
-  assert.equal(surface.rewinds, 0, 'one Esc must only arm the window')
-  assert.equal(surface.cancels, 0)
-})
 
 test('an idle EMPTY double-Esc opens rewind, never cancel', async () => {
   const surface = startAppWithRewind()
   await surface.vt.waitForRender()
   surface.vt.sendInput('\x1b')
+  await surface.vt.waitForRender()
+  assert.equal(surface.rewinds, 0)
+  assert.equal(surface.cancels, 0)
   surface.vt.sendInput('\x1b')
   await surface.vt.waitForRender()
   assert.equal(surface.rewinds, 1, 'empty editor + fast second Esc must rewind')
@@ -666,12 +534,15 @@ test('an idle NON-EMPTY double-Esc keeps the cancel semantics', async () => {
 test('a slow second Esc never rewinds', async () => {
   const surface = startAppWithRewind()
   await surface.vt.waitForRender()
-  surface.vt.sendInput('\x1b')
-  await new Promise(resolve => setTimeout(resolve, 500))
-  surface.vt.sendInput('\x1b')
-  await surface.vt.waitForRender()
-  assert.equal(surface.rewinds, 0)
-  assert.equal(surface.cancels, 0)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    surface.vt.sendInput('\x1b')
+    clock.mockReturnValue(1500)
+    surface.vt.sendInput('\x1b')
+    await surface.vt.waitForRender()
+    assert.equal(surface.rewinds, 0)
+    assert.equal(surface.cancels, 0)
+  } finally { clock.mockRestore() }
 })
 
 test('an intervening key press disarms the double-Esc window', async () => {
@@ -694,6 +565,8 @@ test('busy Esc stays a pure cancel — a quick second Esc never rewinds a half t
   await surface.vt.waitForRender()
   surface.app.setBusy(true)
   surface.vt.sendInput('\x1b')
+  await surface.vt.waitForRender()
+  assert.equal(surface.cancels, 1, 'first busy Esc cancels immediately')
   surface.vt.sendInput('\x1b')
   await surface.vt.waitForRender()
   assert.equal(surface.cancels, 2, 'busy: every Esc cancels at once')
@@ -763,62 +636,21 @@ test('Kitty release/repeat escapes never count toward the double-Esc window', as
   assert.equal(surface.rewinds, 1, 'release/repeat noise must not break real presses')
 })
 
-test('Esc Esc while busy never opens the rewind picker (plan §28 second half)', async () => {
-  const vt = new VirtualTerminal(100, 24)
-  let cancels = 0
-  let pickerOpened = false
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    onCancel: () => { cancels += 1 },
-    onRewind: () => { pickerOpened = true },
-  })
-  app.start()
-
-  startedApps.add(app)
-  app.setBusy(true)
-  await vt.waitForRender()
-  vt.sendInput('\x1b')
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.equal(cancels, 2, 'busy Esc only aborts')
-  assert.equal(pickerOpened, false, 'no picker while the agent streams')
-})
-
-// ── interruptAgent: the public helper preserves the queue ─────────────────
-
-test('interruptAgent cancels with keepInbox: true (web Stop parity)', async () => {
-  const calls: Array<{ cause: unknown; options: unknown }> = []
-  const agent = {
-    session: { id: 'session-a' },
-    status: 'running',
-    cancel: (cause: unknown, options: unknown) => { calls.push({ cause, options }) },
+// Public convenience forwards exact Session identity and the writer's real
+// admission outcome. The writer's keepInbox behavior is separately exercised
+// by session-writer-port and the mounted Remote submission lifecycle.
+test('public interrupt addresses the live id regardless of activity and forwards settlement; absent owner does not write', async () => {
+  const calls: string[] = []
+  const writer = {
+    async cancel(sessionId: string) {
+      calls.push(sessionId)
+      return { kind: 'indeterminate' as const, error: { code: 'gateway/unknown', message: 'unknown' } }
+    },
   }
-  stubAgents.set('session-a', agent)
-  await interruptAgent(agent as never, writerStub())
-  assert.equal(calls.length, 1, 'a running agent is interrupted exactly once')
-  assert.deepEqual(calls[0]!.cause, { kind: 'user' })
-  // THE regression: the default dsh cancel clears queued + steering
-  // input; the interrupt must pass keepInbox so Esc never destroys the
-  // queue (the P0 of the 2026-08-22 plan).
-  assert.deepEqual(calls[0]!.options, { keepInbox: true })
-})
-
-test('interruptAgent tolerates an idle agent (no status gate, no throw)', async () => {
-  const calls: Array<{ cause: unknown; options: unknown }> = []
-  const agent = {
-    session: { id: 'session-b' },
-    // 'idle' — a maintenance task (compaction) may still be aborted by
-    // dsh's cancel, so the helper must NOT gate on the running status.
-    status: 'idle',
-    cancel: (cause: unknown, options: unknown) => { calls.push({ cause, options }) },
+  for (const status of ['running', 'idle']) {
+    const agent = { session: { id: status }, status, cancel: () => assert.fail('the public adapter must use the writer') }
+    assert.deepEqual(await interruptAgent(agent, writer), { kind: 'indeterminate', error: { code: 'gateway/unknown', message: 'unknown' } })
   }
-  stubAgents.set('session-b', agent)
-  await interruptAgent(agent as never, writerStub())
-  assert.equal(calls.length, 1, 'the cancel call itself is still made (dsh no-ops when idle)')
-  assert.deepEqual(calls[0]!.options, { keepInbox: true })
-})
-
-test('interruptAgent with no live agent is a silent no-op', async () => {
-  await interruptAgent(undefined, writerStub())
+  assert.deepEqual(await interruptAgent(undefined, writer), { kind: 'committed', value: undefined })
+  assert.deepEqual(calls, ['running', 'idle'])
 })
