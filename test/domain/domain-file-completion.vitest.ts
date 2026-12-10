@@ -144,6 +144,8 @@ test('scoped tokens search only their resolved directory; unscoped tokens are wh
     ['src/fo', '/ws/src', 'fo', 'src/'],
     ['../foo', '/', 'foo', '../'],
     ['/tmp/foo', '/tmp', 'foo', '/tmp/'],
+    ['/et', '/', 'et', '/'],
+    ['C:\\Wi', 'C:\\', 'Wi', 'C:\\'],
     ['C:\\Users\\sh', 'C:\\Users', 'sh', 'C:\\Users\\'],
     ['\\\\server\\share\\fo', '\\\\server\\share\\', 'fo', '\\\\server\\share\\'],
     ['foo\\bar', '/ws/foo', 'bar', 'foo\\'],

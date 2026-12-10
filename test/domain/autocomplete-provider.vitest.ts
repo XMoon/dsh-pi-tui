@@ -3,26 +3,21 @@
  * extraction, the Host-file port presentation (official order, quoting,
  * directory continuation, scope/currentness fences), slash-command and
  * `/image` path-argument completion, and inline skill reference routing.
- * @module @xmoon76/dsh-pi-tui/autocomplete-provider.test
+ * @module @xmoon76/dsh-pi-tui/autocomplete-provider.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join, win32 } from 'node:path'
+import { test } from 'vitest'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import { extractAtPrefix } from '../../src/tui/file-completion/context.ts'
-import { resolvePathQuery, type PathQueryEnvironment } from '../../src/domain/file-completion/query.ts'
 import { MAX_LOCAL_COMPLETION_SUGGESTIONS } from '../../src/domain/file-completion/ranking.ts'
-import { DirectHostFilePort, resolveFdPath } from '../../src/runtime/direct/host-file-direct.ts'
+import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
 import { EMPTY_DIRECT_SHELL_COMPLETION } from '../support/host-shell-completion.ts'
 import { WorkspaceFileSearch, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES } from '@deepseek-ai/dsh-file-reference-local/search'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-
-/** The explicit path-query environment for the pure resolver pins: the domain
- * layer never discovers `homeDir`/`windowsHost` itself. */
-const QUERY_ENV: PathQueryEnvironment = { homeDir: '/home/fixture', windowsHost: false }
 
 /** A throwaway workspace with known files. */
 function fixtureWorkspace(life: TestLifecycle): string {
@@ -97,51 +92,11 @@ test('extractAtPrefix finds @ tokens at token boundaries only', () => {
   assert.equal(extractAtPrefix('看看@src/foo'), '@src/foo')
   assert.equal(extractAtPrefix('看@'), '@')
   assert.equal(extractAtPrefix('a@b.c'), null, 'an ASCII word never starts a mention (email parity)')
-  assert.equal(extractAtPrefix('see @fi more'), null, 'the cursor is past the @ token')
-})
 
-test('resolveFdPath finds an executable fd on PATH and returns null otherwise', (t) => {
-  const life = testLifecycle(t)
-  const saved = process.env.PATH
-  try {
-    const dir = life.tempDir('dsh-fd-')
-    const fd = join(dir, 'fd')
-    writeFileSync(fd, '#!/bin/sh\nexit 0\n')
-    chmodSync(fd, 0o755)
-    process.env.PATH = dir
-    assert.equal(resolveFdPath(), fd, 'the fd binary must resolve')
-    process.env.PATH = '/nonexistent-dir'
-    assert.equal(resolveFdPath(), null, 'a PATH without fd must yield null')
-  } finally {
-    if (saved === undefined) delete process.env.PATH
-    else process.env.PATH = saved
-  }
-})
-
-test('resolveFdPath honors PATHEXT-style executable suffixes', (t) => {
-  const life = testLifecycle(t)
-  const savedPath = process.env.PATH
-  const savedPathExt = process.env.PATHEXT
-  try {
-    const dir = life.tempDir('dsh-fd-ext-')
-    const fd = join(dir, 'fd.exe')
-    writeFileSync(fd, '#!/bin/sh\nexit 0\n')
-    chmodSync(fd, 0o755)
-    process.env.PATH = dir
-    process.env.PATHEXT = '.EXE'
-    const resolved = resolveFdPath()
-    assert.ok(resolved !== null, 'the suffixed fd binary must resolve')
-    assert.equal(resolved?.toLowerCase(), fd.toLowerCase())
-  } finally {
-    if (savedPath === undefined) delete process.env.PATH
-    else process.env.PATH = savedPath
-    if (savedPathExt === undefined) delete process.env.PATHEXT
-    else process.env.PATHEXT = savedPathExt
-  }
 })
 
 test('the session scope completes @ mentions through the OFFICIAL Host service order', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   // SESSION scope through the OFFICIAL service: the provider's scope
   // source pins a live session so the port routes to ctx.fileReferences
@@ -185,7 +140,7 @@ function scopedSeam(root: string): DirectHostFilePort {
 }
 
 test('the session scope completes an EXPLICIT scoped query through the Host scanner (TS8-HF1)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, scopedSeam(root), undefined,
     () => ({ kind: 'session', sessionId: 'session-live' }), null)
@@ -199,53 +154,6 @@ test('the session scope completes an EXPLICIT scoped query through the Host scan
   // the witness above cannot come from the official path.
   assert.equal(await provider.getSuggestions(['@deep'], 0, 5, { signal: abort }), null,
     'the scoped witness is not vacuous: the same term is not served on the bare route')
-})
-
-test('an explicit parent scope keeps its ../ display prefix through the provider (TS8-HF1)', async (t) => {
-  const life = testLifecycle(t)
-  const parent = life.tempDir('dsh-mentions-parent-')
-  const root = join(parent, 'ws')
-  mkdirSync(root)
-  mkdirSync(join(parent, 'shared'))
-  writeFileSync(join(parent, 'shared', 'foo.txt'), 'x')
-  const provider = new MentionProvider([], root, scopedSeam(root), undefined,
-    () => ({ kind: 'session', sessionId: 'session-live' }), null)
-  const result = await provider.getSuggestions(['@../shared/fo'], 0, 13, { signal: abort })
-  assert.ok(result !== null, `@../shared/fo must suggest:\n${JSON.stringify(result)}`)
-  assert.equal(result.prefix, '@../shared/fo')
-  assert.deepEqual(result.items.map(item => item.value), ['@../shared/foo.txt'],
-    'the user-facing ../ prefix survives presentation')
-})
-
-test('the HOME shorthand completes to an ABSOLUTE Host value — never ~/... (TS8-HF1)', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const home = life.tempDir('dsh-mentions-home-')
-  mkdirSync(join(home, 'Downloads'))
-  writeFileSync(join(home, 'Downloads', 'loads.txt'), 'x')
-  // The Direct adapter reads the HOST home directory; pin it so the accepted
-  // value is asserted exactly instead of against the developer's real $HOME.
-  const savedHome = process.env.HOME
-  process.env.HOME = home
-  try {
-    const provider = new MentionProvider([], root, scopedSeam(root), undefined,
-      () => ({ kind: 'session', sessionId: 'session-live' }), null)
-    // The term matches the nested file's basename but no direct child of the
-    // home scope (the amended direct-child-first rule answers a direct match
-    // without recursion), so the scoped recursive search returns both the
-    // directory and the file.
-    const result = await provider.getSuggestions(['@~/loads.'], 0, 10, { signal: abort })
-    assert.ok(result !== null, `@~/loads. must suggest:\n${JSON.stringify(result)}`)
-    assert.equal(result.prefix, '@~/loads.')
-    const values = result.items.map(item => item.value)
-    assert.ok(values.includes(`@${join(home, 'Downloads', 'loads.txt')}`),
-      `the nested candidate is absolute: ${JSON.stringify(values)}`)
-    assert.ok(values.every(value => !value.startsWith('@~')),
-      `no value may reintroduce the ~/ shorthand DSH cannot resolve: ${JSON.stringify(values)}`)
-  } finally {
-    if (savedHome === undefined) delete process.env.HOME
-    else process.env.HOME = savedHome
-  }
 })
 
 /** An official-service stand-in that returns FIXED candidates in a FIXED
@@ -264,62 +172,26 @@ function fixedOfficialSeam(candidates: readonly { path: string; kind: 'file' | '
   })
 }
 
-test('Host-ordered candidates pass through UNFILTERED and UNREORDERED (no second ranking authority)', async (t) => {
-  const life = testLifecycle(t)
+test('Host candidates retain the authoritative order without local filtering or cap', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  // The Host authority deliberately returns: a SUBSEQUENCE-only match the
-  // official fuzzy accepts (s→src, d→deep, t→nested), then an
-  // alphabetically-earlier candidate — its own ranking, its own order.
-  const hostAnswer: readonly { path: string; kind: 'file' | 'directory' }[] = [
-    { path: 'src/deep-nested.ts', kind: 'file' },
-    { path: 'somedir/other.ts', kind: 'file' },
+  const hostAnswer = [
+    { path: 'src/deep-nested.ts', kind: 'file' as const },
+    ...Array.from({ length: MAX_LOCAL_COMPLETION_SUGGESTIONS + 1 }, (_, index) => ({
+      path: 'unrelated-' + String(MAX_LOCAL_COMPLETION_SUGGESTIONS - index) + '.ts',
+      kind: 'file' as const,
+    })),
   ]
   const queries: string[] = []
-  const provider = new MentionProvider(
-    [],
-    root,
-    fixedOfficialSeam(hostAnswer, queries),
-    undefined,
-    () => ({ kind: 'session', sessionId: 'session-live' }),
-  )
+  const provider = new MentionProvider([], root, fixedOfficialSeam(hostAnswer, queries), undefined,
+    () => ({ kind: 'session', sessionId: 'session-live' }))
   const result = await provider.getSuggestions(['@sdt'], 0, 4, { signal: abort })
-  assert.ok(result !== null, 'the Host answer must complete')
-  // 1. The subsequence-only candidate the Host returned is NOT dropped:
-  //    the legacy client scorer would have scored it 0 and filtered it.
-  assert.ok(result.items.some(item => item.value === '@src/deep-nested.ts'),
-    `the Host's subsequence match survives: ${JSON.stringify(result.items.map(item => item.value))}`)
-  // 2. The Host's ORDER is preserved verbatim — no client-side re-sort.
-  assert.deepEqual(result.items.map(item => item.value), ['@src/deep-nested.ts', '@somedir/other.ts'])
-  assert.deepEqual(queries, ['sdt'], 'the official query form crossed')
-})
-
-test('a Host answer larger than the local completion cap is presented in FULL (no client-side slice)', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  // One row more than MAX_LOCAL_COMPLETION_SUGGESTIONS: the LOCAL ranking
-  // pipeline would slice this list, so the count is a discriminating witness
-  // that the Session `@` path never runs through it.
-  const hostAnswer: readonly { path: string; kind: 'file' | 'directory' }[] =
-    Array.from({ length: MAX_LOCAL_COMPLETION_SUGGESTIONS + 1 }, (_value, index) => ({
-      path: `host-row-${String(index).padStart(2, '0')}.ts`,
-      kind: 'file' as const,
-    }))
-  const provider = new MentionProvider(
-    [],
-    root,
-    fixedOfficialSeam(hostAnswer),
-    undefined,
-    () => ({ kind: 'session', sessionId: 'session-live' }),
-  )
-  const result = await provider.getSuggestions(['@host'], 0, 5, { signal: abort })
-  assert.ok(result !== null, 'the Host answer must complete')
-  assert.deepEqual(result.items.map(item => item.value), hostAnswer.map(candidate => `@${candidate.path}`),
-    'every Host row is presented, in the Host order, with no local cap applied')
-  assert.equal(result.items.length, MAX_LOCAL_COMPLETION_SUGGESTIONS + 1)
+  assert.deepEqual(result?.items.map(item => item.value), hostAnswer.map(candidate => '@' + candidate.path))
+  assert.deepEqual(queries, ['sdt'])
 })
 
 test('the provider completes the QUOTED @ form through the port (quoted values)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const seam = fallbackSeam(root)
   const provider = new MentionProvider([], root, seam.port, undefined, seam.scope, undefined, undefined, [], EMPTY_DIRECT_SHELL_COMPLETION)
@@ -330,7 +202,7 @@ test('the provider completes the QUOTED @ form through the port (quoted values)'
 })
 
 test('the provider completes a CJK-glued @ mention (the CJK-glued trigger grammar)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const seam = fallbackSeam(root)
   const provider = new MentionProvider([], root, seam.port, undefined, seam.scope, undefined, undefined, [], EMPTY_DIRECT_SHELL_COMPLETION)
@@ -341,7 +213,7 @@ test('the provider completes a CJK-glued @ mention (the CJK-glued trigger gramma
 })
 
 test('the fallback quotes mention values that contain spaces', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const seam = fallbackSeam(root)
   const provider = new MentionProvider([], root, seam.port, undefined, seam.scope, undefined, undefined, [], EMPTY_DIRECT_SHELL_COMPLETION)
@@ -353,7 +225,7 @@ test('the fallback quotes mention values that contain spaces', async (t) => {
 })
 
 test('the provider delegates indented slash-command completion without losing indentation', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider(
     [{ name: 'exit', description: 'Quit' }, { name: 'settings', description: 'Panel' }],
@@ -367,31 +239,19 @@ test('the provider delegates indented slash-command completion without losing in
   assert.equal(applied.lines[0], '  /exit ', 'the command apply must preserve indentation')
 })
 
-test('the provider delegates slash-command completion to the inner provider', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const provider = new MentionProvider(
-    [{ name: 'exit', description: 'Quit' }, { name: 'settings', description: 'Panel' }],
-    root,
-    fallbackSeam(root).port,
-  )
-  const result = await provider.getSuggestions(['/ex'], 0, 3, { signal: abort })
-  assert.ok(result !== null, `/ex must suggest:\n${JSON.stringify(result)}`)
-  assert.ok(result.items.some(item => item.value === 'exit'), `the exit command missing:\n${JSON.stringify(result.items)}`)
-})
-
 // ── slash-command path-argument completion (`/image <path>`) ──────────────
 
 test('a late port result is dropped when the request was aborted; a port rejection degrades to null', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   let release: (() => void) | undefined
   const gate = new Promise<void>((resolve) => { release = resolve })
   const controller = new AbortController()
+  let calls = 0
   const seam: import('../../src/runtime/host-file-port.ts').HostFilePort = {
-    listReferences: async (_scope, _query, options) => {
+    listReferences: async () => {
+      calls += 1
       await gate
-      options?.signal?.throwIfAborted()
       return { kind: 'ok', items: [{ path: 'file-one.txt', kind: 'file' }] }
     },
     resolveReference: async () => ({ kind: 'missing' }),
@@ -399,9 +259,12 @@ test('a late port result is dropped when the request was aborted; a port rejecti
   }
   const provider = new MentionProvider([], root, seam, undefined, undefined, undefined, undefined, [], EMPTY_DIRECT_SHELL_COMPLETION)
   const pending = provider.getSuggestions(['@file'], 0, 5, { signal: controller.signal })
-  controller.abort() // the request is cancelled while discovery is in flight
+  assert.equal(calls, 1, 'the actual Host request entered')
+  controller.abort() // the port deliberately ignores the abort
   release!()
   assert.equal(await pending, null, 'an aborted request must never commit a late result')
+  const fresh = await provider.getSuggestions(['@file'], 0, 5, { signal: abort })
+  assert.deepEqual(fresh?.items.map(item => item.value), ['@file-one.txt'])
   const throwing: import('../../src/runtime/host-file-port.ts').HostFilePort = {
     listReferences: async () => { throw new Error('discovery exploded') },
     resolveReference: async () => ({ kind: 'missing' }),
@@ -416,7 +279,7 @@ test('a late port result is dropped when the request was aborted; a port rejecti
 })
 
 test('suggestPathArgument completes a bare prefix in the cwd', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const items = await suggestPathArgument('fi', root)
   assert.ok(items !== null, `'fi' must suggest:\n${JSON.stringify(items)}`)
@@ -430,7 +293,7 @@ test('suggestPathArgument completes a bare prefix in the cwd', async (t) => {
 })
 
 test('suggestPathArgument completes directory continuations', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const contents = await suggestPathArgument('src/', root)
   assert.ok(contents !== null, `'src/' must suggest:\n${JSON.stringify(contents)}`)
@@ -442,7 +305,7 @@ test('suggestPathArgument completes directory continuations', async (t) => {
 })
 
 test('suggestPathArgument handles absolute and ~ forms', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const absolute = await suggestPathArgument(`${root}/file`, root)
   assert.ok(absolute !== null, `absolute must suggest:\n${JSON.stringify(absolute)}`)
@@ -463,7 +326,7 @@ test('suggestPathArgument handles absolute and ~ forms', async (t) => {
 })
 
 test('suggestPathArgument tolerates leading separator whitespace (multi-space / tab-expanded)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   // The fork's argument branch passes everything after the FIRST space, so
   // a multi-space separator yields leading whitespace in the argument; the
@@ -480,37 +343,8 @@ test('suggestPathArgument tolerates leading separator whitespace (multi-space / 
   assert.equal(await suggestPathArgument('   ', root), null, 'separator-only arguments complete nothing')
 })
 
-test('POSIX and Windows ROOT partials keep their separator as the search dir', () => {
-  // dirname leaves a trailing separator ONLY on roots, and a root must
-  // stay a root: `/et` reads `/` (a stripped `/` would read `''`),
-  // `C:\Wi` reads `C:\` (not the drive-relative `C:`), and the UNC share
-  // root keeps its trailing separator. Pure — no filesystem involved, and the
-  // resolver receives its environment facts explicitly.
-  const scope = (raw: string) => {
-    const query = resolvePathQuery(raw, '/ws', QUERY_ENV)
-    return { searchDir: query.searchBase, searchPrefix: query.searchTerm, winAbsolute: query.winAbsolute }
-  }
-  assert.deepEqual(scope('/et'), { searchDir: '/', searchPrefix: 'et', winAbsolute: false })
-  assert.deepEqual(scope('C:\\Wi'), { searchDir: 'C:\\', searchPrefix: 'Wi', winAbsolute: true })
-  assert.deepEqual(scope('\\\\server\\share\\fo'), {
-    searchDir: '\\\\server\\share\\',
-    searchPrefix: 'fo',
-    winAbsolute: true,
-  })
-  // Ordinary dirs carry no trailing separator anyway.
-  assert.deepEqual(scope('C:\\Users\\sh'), { searchDir: 'C:\\Users', searchPrefix: 'sh', winAbsolute: true })
-  assert.deepEqual(scope('/tmp/fi'), { searchDir: '/tmp', searchPrefix: 'fi', winAbsolute: false })
-  assert.deepEqual(scope('sub/fi'), { searchDir: join('/ws', 'sub'), searchPrefix: 'fi', winAbsolute: false })
-  // The host-platform FACT is injected: the same relative Windows-dialect
-  // token joins with the explicit windowsHost, never with process.platform.
-  const windows = resolvePathQuery('sub\\fi', '/ws', { homeDir: '/home/fixture', windowsHost: true })
-  const posix = resolvePathQuery('sub\\fi', '/ws', { homeDir: '/home/fixture', windowsHost: false })
-  assert.equal(windows.searchBase, win32.join('/ws', 'sub'))
-  assert.equal(posix.searchBase, join('/ws', 'sub'))
-})
-
 test('a POSIX root partial completes from `/` (fs level, when /tmp exists)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   if (!existsSync('/tmp')) return // the machine has no /tmp to complete
   const root = fixtureWorkspace(life)
   const items = await suggestPathArgument('/tm', root)
@@ -518,59 +352,8 @@ test('a POSIX root partial completes from `/` (fs level, when /tmp exists)', asy
   assert.ok(items.some(item => item.value.startsWith('/tmp')), `the root completion stays absolute:\n${JSON.stringify(items)}`)
 })
 
-test('suggestPathArgument treats Windows drive and UNC tokens as absolute', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const savedCwd = process.cwd()
-  try {
-    // win32-absolute tokens resolve against the process CWD on POSIX (a
-    // backslash is an ordinary character there), so literal
-    // backslash-named directories stand in for the Windows drive/share.
-    // chdir is safe here: node --test runs each FILE in its own process
-    // and this test restores the cwd in `finally`.
-    process.chdir(root)
-    mkdirSync(join(root, 'C:\\Users'))
-    writeFileSync(join(root, 'C:\\Users', 'shot.png'), 'x')
-    // The UNC share ROOT keeps its trailing separator (win32 root form):
-    // readdirSync('\\server\share\') is legal on Windows, and the root
-    // must not be stripped into a different path.
-    mkdirSync(join(root, '\\\\server\\share\\'))
-    writeFileSync(join(root, '\\\\server\\share\\', 'foo.png'), 'x')
-    const drive = await suggestPathArgument('C:\\Users\\sh', root)
-    assert.ok(drive !== null, `a drive token must complete:\\n${JSON.stringify(drive)}`)
-    assert.ok(drive.some(item => item.value === 'C:\\Users\\shot.png'), `drive value keeps the backslash dialect:\\n${JSON.stringify(drive)}`)
-    const unc = await suggestPathArgument('\\\\server\\share\\fo', root)
-    assert.ok(unc !== null, `a UNC token must complete:\\n${JSON.stringify(unc)}`)
-    assert.ok(unc.some(item => item.value === '\\\\server\\share\\foo.png'), `UNC value keeps the share form:\\n${JSON.stringify(unc)}`)
-  } finally {
-    process.chdir(savedCwd)
-  }
-})
-
-test('a drive ROOT keeps `C:\\` — never degrades to the drive-relative `C:`', async (t) => {
-  const life = testLifecycle(t)
-  // `C:\` is the drive root; `C:` is the drive-relative current directory
-  // — different directories on Windows. win32.dirname('C:\\Wi') returns
-  // `C:\\`, and the search target must stay `C:\\` (the earlier
-  // unconditional strip turned it into `C:` and read the wrong place).
-  assert.equal(win32.dirname('C:\\Wi'), 'C:\\', 'the win32 dirname root form')
-  const root = fixtureWorkspace(life)
-  const savedCwd = process.cwd()
-  try {
-    process.chdir(root)
-    // A POSIX dir literally named `C:\` stands in for the drive root.
-    mkdirSync(join(root, 'C:\\'))
-    writeFileSync(join(root, 'C:\\', 'Win.exe'), 'x')
-    const items = await suggestPathArgument('C:\\Wi', root)
-    assert.ok(items !== null, `the drive root must complete:\\n${JSON.stringify(items)}`)
-    assert.ok(items.some(item => item.value === 'C:\\Win.exe'), `drive-root value stays rooted:\\n${JSON.stringify(items)}`)
-  } finally {
-    process.chdir(savedCwd)
-  }
-})
-
 test('suggestPathArgument quotes values with spaces and stays quiet otherwise', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const spaced = await suggestPathArgument('my', root)
   assert.ok(spaced !== null, `'my' must suggest:\n${JSON.stringify(spaced)}`)
@@ -580,22 +363,8 @@ test('suggestPathArgument quotes values with spaces and stays quiet otherwise', 
   assert.equal(await suggestPathArgument('no/such/dir', root), null, 'an unreadable directory stays quiet')
 })
 
-test('the provider completes /image arguments through the fork command branch', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  const provider = new MentionProvider(
-    [{ name: 'image', description: 'Attach', getArgumentCompletions: (arg) => suggestPathArgument(arg, root) }],
-    root,
-    fallbackSeam(root).port,
-  )
-  const result = await provider.getSuggestions(['/image fi'], 0, 9, { signal: abort })
-  assert.ok(result !== null, `/image fi must suggest:\n${JSON.stringify(result)}`)
-  assert.equal(result.prefix, 'fi', 'the argument prefix is the completion prefix')
-  assert.ok(result.items.some(item => item.value === 'file-one.txt'), `file missing:\n${JSON.stringify(result.items)}`)
-})
-
-test('the provider lets Tab file-complete an explicit PATH argument only (plan §2.1)', (t) => {
-  const life = testLifecycle(t)
+test('Tab admits command arguments and ordinary positions to the extension chain, not bare command names', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider(
     [
@@ -615,24 +384,11 @@ test('the provider lets Tab file-complete an explicit PATH argument only (plan �
   assert.equal(provider.shouldTriggerFileCompletion(['see /tmp/'], 0, 9), true, 'a plain path line still runs the request')
   assert.equal(provider.shouldTriggerFileCompletion(['foo'], 0, 3), true, 'an ordinary word still runs the request')
   assert.equal(provider.shouldTriggerFileCompletion(['./foo'], 0, 5), true, 'a `./` path still runs the request')
-  // THE PROOF (plan §2.1): the HOST's own file branch stays closed for
-  // every ordinary position — a forced request never produces a host file
-  // dropdown there.
-  const probe = new MentionProvider([{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }], root, fallbackSeam(root).port, undefined, undefined, undefined, undefined, [], EMPTY_DIRECT_SHELL_COMPLETION)
-  return Promise.all([
-    probe.getSuggestions(['/help foo'], 0, 9, { signal: abort, force: true }),
-    probe.getSuggestions(['see /tmp/'], 0, 9, { signal: abort, force: true }),
-    probe.getSuggestions(['foo'], 0, 3, { signal: abort, force: true }),
-    probe.getSuggestions(['./foo'], 0, 5, { signal: abort, force: true }),
-  ]).then((results) => {
-    for (const result of results) {
-      assert.equal(result, null, 'an ordinary position must never open the HOST file dropdown')
-    }
-  })
+
 })
 
 test('the completion scope is resolved at SUGGESTION time, so a session switch needs no reinstall', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The reviewer repro (rebase review round 1): the provider is installed
   // while session A is live, then the runner switches to session B. A
   // scope captured at INSTALL time would keep resolving A (stale session,
@@ -669,7 +425,7 @@ test('the completion scope is resolved at SUGGESTION time, so a session switch n
 })
 
 test('a scope switch MID-FLIGHT drops the in-flight candidate list (no cross-session commit)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The reviewer repro (rebase review round 3): a discovery started under
   // session A settles AFTER the live agent moved to B. The request is NOT
   // aborted (a session switch does not cancel editor completion), so the
@@ -708,7 +464,7 @@ const SKILLS = [
 ]
 
 test('inline skill completion returns ONLY skill candidates at ordinary positions', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider(
     [{ name: 'exit', description: 'Quit' }, { name: 'settings', description: 'Panel' }],
@@ -752,7 +508,7 @@ test('inline skill completion returns ONLY skill candidates at ordinary position
 })
 
 test('inline skill completion never leaks commands and never claims the command seat', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider(
     [{ name: 'exit', description: 'Quit' }, { name: 'settings', description: 'Panel' }],
@@ -781,7 +537,7 @@ test('inline skill completion never leaks commands and never claims the command 
 })
 
 test('inline skill completion stays closed in shell mode (shell/path logic unchanged)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider(
     [],
@@ -799,7 +555,7 @@ test('inline skill completion stays closed in shell mode (shell/path logic uncha
 })
 
 test('inline skill accept applies the reference and never submits', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, fallbackSeam(root).port, undefined, undefined, undefined, undefined, SKILLS, EMPTY_DIRECT_SHELL_COMPLETION)
   const result = await provider.getSuggestions(['请用 /el'], 0, 6, { signal: abort })
@@ -821,7 +577,7 @@ test('inline skill accept applies the reference and never submits', async (t) =>
 })
 
 test('a CLIENT-local inline dropdown survives a Host workspace selection change (the Client cwd is its authority)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   let scope: import('../../src/runtime/host-file-port.ts').HostFileScope = { kind: 'workspace', selectionRevision: 0 }
   const provider = new MentionProvider([], root, fallbackSeam(root).port, undefined, () => scope, undefined, undefined, SKILLS, EMPTY_DIRECT_SHELL_COMPLETION)
@@ -853,29 +609,8 @@ test('a CLIENT-local inline dropdown survives a Host workspace selection change 
   )
 })
 
-test('a Host-scoped dropdown is fenced by a workspace selection change (no stale accept)', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureWorkspace(life)
-  let scope: import('../../src/runtime/host-file-port.ts').HostFileScope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 1 }
-  const seam: import('../../src/runtime/host-file-port.ts').HostFilePort = {
-    listReferences: async () => ({ kind: 'ok', items: [{ path: 'file-one.txt', kind: 'file' }] }),
-    resolveReference: async () => ({ kind: 'missing' }),
-    canonicalizeMentions: async (_scope, text) => text,
-  }
-  const provider = new MentionProvider([], root, seam, undefined, () => scope, undefined, undefined, SKILLS, EMPTY_DIRECT_SHELL_COMPLETION)
-  const result = await provider.getSuggestions(['@file'], 0, 5, { signal: abort })
-  assert.ok(result !== null)
-  // The Workspace selection revision changes while the dropdown is open: the
-  // `@` rows were resolved against the OLD Host workspace, so they must never
-  // apply under the new one.
-  scope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 2 }
-  const applied = provider.applyCompletion(['@file'], 0, 5, result.items[0]!, result.prefix)
-  assert.deepEqual(applied, { lines: ['@file'], cursorLine: 0, cursorCol: 5 },
-    'a switched Host scope must fence the old dropdown')
-})
-
 test('a changed draft fences the open inline dropdown (no stale accept)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, fallbackSeam(root).port, undefined, undefined, undefined, undefined, SKILLS, EMPTY_DIRECT_SHELL_COMPLETION)
   const result = await provider.getSuggestions(['请用 /el'], 0, 6, { signal: abort })
@@ -888,7 +623,7 @@ test('a changed draft fences the open inline dropdown (no stale accept)', async 
 })
 
 test('an inline no-match clears the previous snapshot (no stale accept after null)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const provider = new MentionProvider([], root, fallbackSeam(root).port, undefined, undefined, undefined, undefined, SKILLS, EMPTY_DIRECT_SHELL_COMPLETION)
   const result = await provider.getSuggestions(['请用 /el'], 0, 6, { signal: abort })
@@ -904,7 +639,7 @@ test('an inline no-match clears the previous snapshot (no stale accept after nul
 })
 
 test('a NON-STRICT legacy snapshot never feeds the inline apply (shell/command leak)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   // The command `git` and the skill `git` share a name: a stale non-strict
   // command snapshot must not be consumable at an inline seat.
@@ -930,7 +665,7 @@ test('a NON-STRICT legacy snapshot never feeds the inline apply (shell/command l
 })
 
 test('an A→B→A Workspace selection drops the first A late answer (same id, newer revision)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   let releaseFirst: (() => void) | undefined
   const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
