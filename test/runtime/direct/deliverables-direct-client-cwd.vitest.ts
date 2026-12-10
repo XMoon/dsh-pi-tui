@@ -1,18 +1,18 @@
 /**
- * F01 negative control (Delivered files PR2): a RELATIVE declared path must
+ * A relative declared path must
  * resolve against the Host Session's header cwd, never the Client process cwd.
  *
  * The Client cwd is moved into its own temp tree holding the SAME relative path
  * with DIFFERENT bytes, so a Client-cwd fallback would return the wrong content.
  * This file owns its process, so `process.chdir()` cannot disturb another
  * suite's cwd-sensitive work.
- * @module @xmoon76/dsh-pi-tui/runtime/direct/deliverables-direct-client-cwd.test
+ * @module @xmoon76/dsh-pi-tui/runtime/direct/deliverables-direct-client-cwd.vitest
  */
 
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { DirectDeliveredFileReadPort } from '../../../src/runtime/direct/deliverables-direct.ts'
 import { createRemoteApplicationHostFixture } from '../../support/remote-application-fixture.ts'
@@ -21,7 +21,7 @@ import { testLifecycle } from '../../support/temp-lifecycle.ts'
 const abort = new AbortController().signal
 
 test('a relative declared path resolves against the HOST cwd, not the Client cwd', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The HOST workspace: `docs/report.md` carries the Host bytes.
   const hostWorkspace = life.tempDir('dsh-f01-host-ws-')
   mkdirSync(join(hostWorkspace, 'docs'), { recursive: true })

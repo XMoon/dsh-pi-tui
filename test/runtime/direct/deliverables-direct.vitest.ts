@@ -1,16 +1,16 @@
 /**
- * Delivered files PR2 / M10: the Direct delivered-file read adapter over the
+ * The Direct delivered-file read adapter over the
  * REAL official Host file service (no fake interface).
  *
  * ```text
  * DeliveredFileReadPort.stat/read -> scope (live header ?? persisted ?? sandbox root)
  *                                 -> official ctx.workspaceFiles (real bytes)
  * ```
- * @module @xmoon76/dsh-pi-tui/runtime/direct/deliverables-direct.test
+ * @module @xmoon76/dsh-pi-tui/runtime/direct/deliverables-direct.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -25,7 +25,7 @@ import { testLifecycle } from '../../support/temp-lifecycle.ts'
 const abort = new AbortController().signal
 
 test('the Direct adapter answers real Host metadata, pages and refusals', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'pr2-direct-preset')
   const workspace = life.tempDir('dsh-pr2-direct-ws-')
   const docsDir = join(workspace, 'docs')
@@ -67,10 +67,6 @@ test('the Direct adapter answers real Host metadata, pages and refusals', async 
   )
   assert.equal(secondPage.text.split('\n')[0], 'l121')
 
-  // The path resolves RELATIVE to the Session's header cwd (never the Client cwd).
-  const relative = await port.read(sessionId, 'docs/report.md', 1, abort)
-  assert.equal(relative.text, 'alpha\nbeta\ngamma')
-
   await assertRejectionCode(port.stat(sessionId, join(workspace, 'missing.md'), abort), 'not-found')
   await assertRejectionCode(port.read(sessionId, join(workspace, 'binary.bin'), 1, abort), 'not-text')
   await assertRejectionCode(port.stat(sessionId, docsDir, abort), 'not-regular-file')
@@ -105,7 +101,7 @@ async function assertRejectionCode(promise: Promise<unknown>, code: string): Pro
 }
 
 test('the Direct adapter serves the COLD persisted header, an absolute path outside the workspace, and real refusals', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'pr2-direct-cold-preset')
   const workspace = life.tempDir('dsh-pr2-cold-ws-')
   mkdirSync(workspace, { recursive: true })
@@ -153,7 +149,7 @@ test('the Direct adapter serves the COLD persisted header, an absolute path outs
 })
 
 test('symlinks and a renamed declared path follow the REAL Host semantics', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'pr2-direct-link-preset')
   const workspace = life.tempDir('dsh-pr2-link-ws-')
   mkdirSync(workspace, { recursive: true })

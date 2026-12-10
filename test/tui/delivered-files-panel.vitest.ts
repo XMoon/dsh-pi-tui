@@ -1122,6 +1122,7 @@ test('a known binary suffix shows metadata only and never reads', async () => {
   h.type('enter')
   h.resolveStat({ version: 'v1', bytes: 900 })
   await h.waitForPreviewState('metadata')
+  assert.equal(h.statCalls(), 1, 'the selected binary declaration is statted exactly once')
   assert.deepEqual(h.readCalls(), [], 'no bytes are read for a binary suffix')
   const rows = h.rows().join('\n')
   assert.ok(rows.includes('Preview unavailable for this file type'), rows)

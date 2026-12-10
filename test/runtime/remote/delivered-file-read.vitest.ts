@@ -1,19 +1,19 @@
 /**
- * Delivered files PR2 / M11: the Remote delivered-file read adapter's semantic
+ * The Remote delivered-file read adapter's semantic
  * mapping and CURRENTNESS fence.
  *
- * The real wire positive lives in `test/integration/delivered-file-preview-wire.test.ts`;
+ * The real wire positive lives in `test/integration/delivered-file-preview-wire.vitest.ts`;
  * this suite proves the parts a real connection cannot be made to reproduce on
  * demand: a reply carried by a SUPERSEDED generation must never become the new
  * generation's definite outcome (late success AND late failure), the official
  * refusal codes map onto the port vocabulary, a missing namespace is a definite
  * "unavailable", and the caller's cancellation is never rewritten as a Host
  * outcome.
- * @module @xmoon76/dsh-pi-tui/runtime/remote/delivered-file-read.test
+ * @module @xmoon76/dsh-pi-tui/runtime/remote/delivered-file-read.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SupersededReadError } from '../../../src/runtime/read-error.ts'
 import { DeliveredFileReadError } from '../../../src/runtime/deliverables-port.ts'
 import { DELIVERED_FILE_PAGE_LINES } from '../../../src/runtime/deliverables-port.ts'
@@ -51,32 +51,23 @@ const STAT: RemoteResultLike<{ readonly version: string; readonly bytes?: number
   value: { version: 'v1', bytes: 12 },
 }
 
-test('a reply from a SUPERSEDED generation is stale, never the new outcome', async () => {
-  const wire = deferred<RemoteResultLike<{ readonly version: string }>>()
-  const generation = generationSource({ id: 'g1' })
-  const port = new RemoteDeliveredFileReadPort(
-    { stat: () => wire.promise, read: async () => ({ ok: false, error: unusedReadError() }) },
-    generation.source,
-  )
-  const pending = port.stat('session-1', '/ws/report.md', abort)
-  // The connection is replaced while the read is in flight.
-  generation.set({ id: 'g2' })
-  wire.resolve(STAT)
-  await assert.rejects(pending, SupersededReadError)
-})
-
-test('a late REFUSAL is stale too (it must not become the new generation failure)', async () => {
-  const wire = deferred<RemoteResultLike<{ readonly version: string }>>()
-  const generation = generationSource({ id: 'g1' })
-  const port = new RemoteDeliveredFileReadPort(
-    { stat: () => wire.promise, read: async () => ({ ok: false, error: unusedReadError() }) },
-    generation.source,
-  )
-  const pending = port.stat('session-1', '/ws/report.md', abort)
-  generation.set({ id: 'g2' })
-  wire.resolve({ ok: false, error: Object.assign(new Error('gone'), { code: 'workspace-file/not-found' }) })
-  await assert.rejects(pending, SupersededReadError)
-})
+for (const [label, result] of [
+  ['success', STAT],
+  ['refusal', { ok: false, error: Object.assign(new Error('gone'), { code: 'workspace-file/not-found' }) }],
+] as const) {
+  test(`a late ${label} from a superseded generation cannot become the current result`, async () => {
+    const wire = deferred<RemoteResultLike<{ readonly version: string }>>()
+    const generation = generationSource({ id: 'g1' })
+    const port = new RemoteDeliveredFileReadPort(
+      { stat: () => wire.promise, read: async () => ({ ok: false, error: unusedReadError() }) },
+      generation.source,
+    )
+    const pending = port.stat('session-1', '/ws/report.md', abort)
+    generation.set({ id: 'g2' })
+    wire.resolve(result)
+    await assert.rejects(pending, SupersededReadError)
+  })
+}
 
 test('an unchanged generation preserves the official refusal taxonomy', async () => {
   const generation = generationSource({ id: 'g1' })
