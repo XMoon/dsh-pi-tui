@@ -7,17 +7,18 @@
  * parameter error; TSP keeps its generic unsupported-capability refusal because
  * `schedule` is not in the TSP-admitted builtin set.
  *
- * @module @xmoon76/dsh-pi-tui/schedule-command.test
+ * @module @xmoon76/dsh-pi-tui/schedule-command.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
+import { TuiApp } from '../../src/tui-app.ts'
+import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { registerScheduleCommand } from '../../src/tui/commands/schedule.ts'
 import {
   HOST_COMMAND_CATALOG,
   LOCAL_COMMANDS,
   SESSIONLESS_COMMANDS,
-  classifyCommandLine,
 } from '../../src/domain/command/policy.ts'
 import { TSP_SUPPORTED_TUI_BUILTINS, tspBuiltinAvailability } from '../../src/app/command/tsp-capability.ts'
 import { openScheduleWorkspace } from '../../src/app/schedule/runtime.ts'
@@ -59,23 +60,7 @@ function invocation(rawInput: string): Parameters<TuiCommandSpec['handler']>[0] 
   }
 }
 
-test('L6C: a bare /schedule leases the ONE workspace and takes no arguments', async () => {
-  let opens = 0
-  const spec = register(() => {
-    opens += 1
-    return { kind: 'success' }
-  })
-  assert.equal(spec.name, 'schedule')
-  assert.equal(spec.aliases, undefined, '/schedule has no alias and no second entry')
-  assert.deepEqual(await spec.handler(invocation('')), { kind: 'success' })
-  assert.equal(opens, 1)
-  const refused = await spec.handler(invocation(' build'))
-  assert.equal(refused.kind, 'error')
-  assert.match(refused.kind === 'error' ? refused.text : '', /does not take arguments/u)
-  assert.equal(opens, 1, 'an argument never reaches the workspace')
-})
-
-test('L6C: /schedule is sessionless, local, host-reserved and NOT TSP-admitted', () => {
+test('/schedule is sessionless, local, host-reserved and NOT TSP-admitted', () => {
   assert.equal(SESSIONLESS_COMMANDS.has('schedule'), true)
   assert.equal(LOCAL_COMMANDS.has('schedule'), true)
   assert.equal(HOST_COMMAND_CATALOG.has('schedule'), true, 'the catalog is derived from the two official sets')
@@ -88,18 +73,6 @@ test('L6C: /schedule is sessionless, local, host-reserved and NOT TSP-admitted',
   assert.deepEqual(
     tspBuiltinAvailability({ kind: 'client-command', source: 'tui' }, 'schedule', {}, ''),
     { kind: 'unsupported' },
-  )
-})
-
-test('L6C: a sessionless /schedule line classifies as a Client command, never a Host line', () => {
-  assert.deepEqual(
-    classifyCommandLine({
-      hostOriginClaim: undefined,
-      tuiCommand: true,
-      extensionCommand: false,
-      skillInvocation: false,
-    }),
-    { kind: 'client-command', source: 'tui' },
   )
 })
 
@@ -159,35 +132,52 @@ const sessionReader: SessionReader = {
   sessionStatus: () => undefined,
 }
 
-test('L6C: opening the workspace over the selected backend performs READS only', async () => {
+test('bare /schedule mounts the loading workspace, reads the selected backend, and closes its subscription; arguments are refused', async () => {
   const port = new ReadOnlyPort()
-  const updates: unknown[] = []
-  let close: (() => void) | undefined
-  const opened = openScheduleWorkspace({
-    port,
-    sessionReader,
-    runOwned: (_label, task) => { void task() },
-    captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
-    app: () => ({
-      openScheduleWorkspace: (bindings: import('../../src/tui-app.ts').ScheduleWorkspaceBindings) => {
-        assert.equal(bindings.snapshot().status, 'loading', 'the panel is leased before the first Host read')
-        close = bindings.onClose
-        return {
-          close: () => bindings.onClose?.(),
-          update: (snapshot: unknown) => updates.push(snapshot),
-        }
-      },
-    }) as unknown as import('../../src/tui-app.ts').TuiApp,
+  const terminal = new VirtualTerminal(100, 30)
+  const app = new TuiApp(terminal, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  const owned: Promise<void>[] = []
+  let opens = 0
+  const mount = app.openScheduleWorkspace.bind(app)
+  const observedMount = vi.spyOn(app, 'openScheduleWorkspace').mockImplementation(bindings => {
+    opens += 1
+    assert.equal(bindings.snapshot().status, 'loading')
+    assert.deepEqual(port.calls, [], 'the workspace is leased before the first Host read')
+    return mount(bindings)
   })
-  assert.deepEqual(opened, { kind: 'success' })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(port.calls, ['catalog', 'deliveryLimits'], 'a bare open reads the catalog and limits only')
-  assert.ok(updates.length >= 1, 'the ready snapshot reaches the leased panel')
-  close?.()
-  assert.equal(port.listeners.size, 0, 'closing the lease disposes the controller subscriptions')
+  try {
+    const spec = register(() => openScheduleWorkspace({
+      port,
+      sessionReader,
+      runOwned: (_label, task) => { owned.push(task()) },
+      captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
+      app: () => app,
+    }))
+    assert.equal(spec.name, 'schedule')
+    assert.equal(spec.aliases, undefined)
+    const refused = await spec.handler(invocation(' build'))
+    assert.equal(refused.kind, 'error')
+    assert.match(refused.kind === 'error' ? refused.text : '', /does not take arguments/u)
+    assert.equal(opens, 0)
+    assert.deepEqual(port.calls, [])
+    assert.deepEqual(await spec.handler(invocation('')), { kind: 'success' })
+    while (owned.length > 0) await owned.shift()
+    await terminal.waitForRender()
+    assert.match(terminal.getViewport().join('\n'), /Schedule · Tasks/u)
+    assert.deepEqual(port.calls, ['catalog', 'deliveryLimits'])
+    assert.equal(port.listeners.size, 1)
+    terminal.sendInput('\x1b')
+    await terminal.waitForRender()
+    assert.equal(port.listeners.size, 0)
+    assert.doesNotMatch(terminal.getViewport().join('\n'), /Schedule · Tasks/u)
+  } finally {
+    observedMount.mockRestore()
+    app.dispose()
+  }
 })
 
-test('L6C: without a PiTui renderer the command answers a real error and leases nothing', () => {
+test('without a PiTui renderer the command answers a real error and leases nothing', () => {
   const port = new ReadOnlyPort()
   const result = openScheduleWorkspace({
     port,

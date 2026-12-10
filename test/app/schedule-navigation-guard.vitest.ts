@@ -1,5 +1,5 @@
 /**
- * S5-PR4 L6: a real Panel row click into the real Controller while a dirty
+ * A real Panel row click into the real Controller while a dirty
  * Editor draft is open.
  *
  * The navigation entry must never discard unsaved work: a click on another
@@ -7,12 +7,12 @@
  * moves there; cancel keeps the exact draft. A row hit left over from the
  * previous frame can never bypass an open confirmation.
  *
- * @module @xmoon76/dsh-pi-tui/schedule-navigation-guard.test
+ * @module @xmoon76/dsh-pi-tui/schedule-navigation-guard.vitest
  */
 
 import assert from 'node:assert/strict'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
-import test from 'node:test'
+import { test } from 'vitest'
 import { ScheduleWorkspaceController } from '../../src/app/schedule/workspace-controller.ts'
 import { ScheduleWorkspacePanel } from '../../src/tui/schedule/workspace-panel.ts'
 import type {
@@ -101,10 +101,6 @@ const sessionReader: SessionReader = {
 /** ANSI-stripped lines of one painted frame (index math must use plain text). */
 const plainLines = (lines: readonly string[]): readonly string[] => lines.map(line => stripTerminalSequences(line))
 
-function flush(): Promise<void> {
-  return new Promise(resolve => setImmediate(resolve))
-}
-
 /** One shared real Panel→Controller life for the gesture matrix. */
 interface Life {
   readonly controller: ScheduleWorkspaceController
@@ -112,9 +108,12 @@ interface Life {
   readonly port: StubPort
   readonly edits: ScheduleEditRequest[]
   settleEdit(value: ScheduleEditResult): void
+  drainOwned(): Promise<void>
 }
 
-async function gestureLife(): Promise<Life> {
+async function gestureLife(rows = 30): Promise<Life> {
+  const owned: Promise<void>[] = []
+  const drainOwned = async () => { while (owned.length > 0) await owned.shift() }
   const port = new StubPort()
   const edits: ScheduleEditRequest[] = []
   port.editResult = async request => {
@@ -124,7 +123,7 @@ async function gestureLife(): Promise<Life> {
   const controller = new ScheduleWorkspaceController({
     port,
     sessionReader,
-    runOwned: (_l, t) => { void t() },
+    runOwned: (_l, t) => { owned.push(t()) },
     captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
     closeWorkspace: () => {},
   })
@@ -132,17 +131,18 @@ async function gestureLife(): Promise<Life> {
     snapshot: () => controller.snapshot(),
     dispatch: intent => controller.dispatch(intent),
     requestRender: () => {},
-    rows: () => 30,
+    rows: () => rows,
     columns: () => 120,
     close: () => {},
   })
   controller.open()
-  await flush()
+  await drainOwned()
   return {
     controller,
     panel,
     port,
     edits,
+    drainOwned,
     settleEdit: value => { port.editResult = () => Promise.resolve(value) },
   }
 }
@@ -174,205 +174,202 @@ function blankAt(life: Life): { readonly column: number; readonly row: number } 
   return { column: 3, row }
 }
 
-
-
 /**
  * ONE table-driven gesture-identity matrix (v2 §4.2 G1/G2/G3/G4): press on a
  * painted identity, mutate the observed world, repaint, release — and assert
  * the FINAL Host-write/navigation outcome. The per-phenomenon duplicates were
  * retired into this table.
  */
-test('a gesture commits only on the identity it was pressed on', async () => {
-  type Point = { readonly column: number; readonly row: number }
-  type Scene = {
-    readonly name: string
-    readonly setup: (life: Life) => Promise<void>
-    readonly press: (life: Life) => Point
-    readonly mutate: (life: Life) => Promise<void>
-    readonly release: (life: Life) => Point
-    readonly assertOutcome: (life: Life) => void | Promise<void>
-  }
-  const scenes: readonly Scene[] = [
-    {
-      name: 'G2 cross-task press/release (repainted frame, same action)',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-      },
-      press: life => at(life, 'Space pause/resume'),
-      mutate: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-b' })
-        await flush()
-      },
-      release: life => at(life, 'Space pause/resume'),
-      assertOutcome: life => {
-        assert.equal(life.edits.length, 0, 'G2: zero Host writes')
-        assert.equal(life.controller.snapshot().selectedId, 'task-b')
-      },
+type Point = { readonly column: number; readonly row: number }
+type Scene = {
+  readonly name: string
+  readonly setup: (life: Life) => Promise<void>
+  readonly press: (life: Life) => Point
+  readonly mutate: (life: Life) => Promise<void>
+  readonly release: (life: Life) => Point
+  readonly assertOutcome: (life: Life) => void | Promise<void>
+}
+const scenes: readonly Scene[] = [
+  {
+    name: 'a cross-task release cannot act on the new task',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
     },
-    {
-      name: 'G3 editor Esc back press → settled Detail back release (same task, same action)',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-        life.controller.dispatch({ kind: 'open-edit' })
-        await flush()
-        life.controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'Draft' })
-      },
-      press: life => at(life, 'Esc back'),
-      mutate: async life => {
-        life.settleEdit(life.port.entries[0] as never)
-        life.controller.dispatch({ kind: 'save' })
-        await flush()
-        await life.controller.whenIdle()
-      },
-      release: life => at(life, 'Esc back'),
-      assertOutcome: life => {
-        assert.equal(life.controller.snapshot().mode, 'detail', 'G3: the Detail page is not closed')
-      },
+    press: life => at(life, 'Space pause/resume'),
+    mutate: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-b' })
+      await life.drainOwned()
     },
-    {
-      name: 'G1 pressless release / blank-cell press over a button',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-b' })
-        await flush()
-      },
-      press: life => blankAt(life),
-      mutate: async () => {},
-      release: life => at(life, 'Space pause/resume'),
-      assertOutcome: life => {
-        assert.equal(life.edits.length, 0, 'G1: zero Host writes')
-      },
+    release: life => at(life, 'Space pause/resume'),
+    assertOutcome: life => {
+      assert.equal(life.edits.length, 0, 'G2: zero Host writes')
+      assert.equal(life.controller.snapshot().selectedId, 'task-b')
     },
-    {
-      // G6: page-instance ABA — press the editor's Esc, leave via KEYBOARD,
-      // reopen the SAME task's editor, release: the closed instance's gesture
-      // must not act on the reopen.
-      name: 'detail leave → reopen same task (ownership ABA)',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-      },
-      press: life => at(life, 'Space pause/resume'),
-      mutate: async life => {
-        life.controller.dispatch({ kind: 'back' })
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-      },
-      release: life => at(life, 'Space pause/resume'),
-      assertOutcome: life => {
-        assert.equal(life.edits.length, 0, 'ABA(detail): zero Host writes across the reopen')
-      },
+  },
+  {
+    name: 'an editor back release cannot close the settled Detail',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+      life.controller.dispatch({ kind: 'open-edit' })
+      await life.drainOwned()
+      life.controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'Draft' })
     },
-    {
-      name: 'background schedule/changed with unchanged facts keeps the gesture',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-      },
-      press: life => at(life, 'Space pause/resume'),
-      mutate: async life => {
-        // A Host notification for ANOTHER task: the controller re-reads the
-        // current Detail in place; A's status/revision are unchanged.
-        life.port.invalidate()
-        await flush()
-        life.controller.dispatch({ kind: 'refresh' })
-        await flush()
-      },
-      release: life => at(life, 'Space pause/resume'),
-      assertOutcome: life => {
-        assert.equal(life.edits.length, 1, 'the unchanged background refresh does NOT kill the gesture')
-        assert.equal(life.edits[0]?.id, 'task-a')
-      },
+    press: life => at(life, 'Esc back'),
+    mutate: async life => {
+      life.settleEdit(life.port.entries[0] as never)
+      life.controller.dispatch({ kind: 'save' })
+      await life.drainOwned()
+      await life.controller.whenIdle()
     },
-    {
-      name: 'modal takeover → cancel → stale release',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-      },
-      press: life => at(life, 'Space pause/resume'),
-      mutate: async life => {
-        life.controller.dispatch({ kind: 'ask-run' })
-        life.controller.dispatch({ kind: 'cancel' })
-        await flush()
-      },
-      release: life => at(life, 'Space pause/resume'),
-      assertOutcome: life => {
-        assert.equal(life.edits.length, 0, 'modal takeover: the pre-modal gesture is dead')
-      },
+    release: life => at(life, 'Esc back'),
+    assertOutcome: life => {
+      assert.equal(life.controller.snapshot().mode, 'detail', 'G3: the Detail page is not closed')
     },
-    {
-      name: 'G6 editor Esc back press → reopen → release (page-instance ABA)',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-        life.controller.dispatch({ kind: 'open-edit' })
-        await flush()
-      },
-      press: life => at(life, 'Esc back'),
-      mutate: async life => {
-        life.controller.dispatch({ kind: 'back' }) // clean draft leaves directly
-        life.controller.dispatch({ kind: 'confirm' }) // in case it was dirty
-        life.controller.dispatch({ kind: 'open-edit' })
-        await flush()
-      },
-      release: life => at(life, 'Esc back'),
-      assertOutcome: life => {
-        assert.equal(life.controller.snapshot().mode, 'editor', 'G6: the reopened editor is not exited by the stale release')
-      },
+  },
+  {
+    name: 'a blank-cell press cannot activate a button on release',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-b' })
+      await life.drainOwned()
     },
-    {
-      // G6 (History): press History's Esc back, leave, open ANOTHER task's
-      // History, release: the old gesture must not close it.
-      name: 'G6 history Esc press → another task history → release',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-        life.port.historyResults.set('first', {
-          id: 'task-a' as never,
-          records: [],
-          earlierRecordsUnavailable: false,
-          earlierRecordsPruned: false,
-          retention: { days: 30, records: 200 },
-        })
-        life.controller.dispatch({ kind: 'open-history' })
-        await flush()
-      },
-      press: life => at(life, 'Esc back'),
-      mutate: async life => {
-        life.controller.dispatch({ kind: 'back' })
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-b' })
-        await flush()
-        life.controller.dispatch({ kind: 'open-history' })
-        await flush()
-      },
-      release: life => at(life, 'Esc back'),
-      assertOutcome: life => {
-        assert.equal(life.controller.snapshot().mode, 'history', 'G6: the reopened History is not closed by the stale release')
-      },
+    press: life => blankAt(life),
+    mutate: async () => {},
+    release: life => at(life, 'Space pause/resume'),
+    assertOutcome: life => {
+      assert.equal(life.edits.length, 0, 'G1: zero Host writes')
     },
-    {
-      name: 'G4 observed Active→Paused change of the same task',
-      setup: async life => {
-        life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-        await flush()
-      },
-      press: life => at(life, 'Space pause/resume'),
-      mutate: async life => {
-        life.port.entries = life.port.entries.map(e => e.id === 'task-a'
-          ? { ...e, status: 'paused' as never, updatedAt: '2026-01-02T00:00:00.000Z' }
-          : e)
-        life.port.invalidate()
-        await flush()
-      },
-      release: life => at(life, 'Space pause/resume'),
-      assertOutcome: life => {
-        assert.equal(life.edits.length, 0, 'G4: the pressed pause is not reinterpreted as a resume')
-      },
+  },
+  {
+    // G6: page-instance ABA — press the editor's Esc, leave via KEYBOARD,
+    // reopen the SAME task's editor, release: the closed instance's gesture
+    // must not act on the reopen.
+    name: 'detail leave → reopen same task (ownership ABA)',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
     },
-  ]
-  for (const scene of scenes) {
+    press: life => at(life, 'Space pause/resume'),
+    mutate: async life => {
+      life.controller.dispatch({ kind: 'back' })
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+    },
+    release: life => at(life, 'Space pause/resume'),
+    assertOutcome: life => {
+      assert.equal(life.edits.length, 0, 'ABA(detail): zero Host writes across the reopen')
+    },
+  },
+  {
+    name: 'background schedule/changed with unchanged facts keeps the gesture',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+    },
+    press: life => at(life, 'Space pause/resume'),
+    mutate: async life => {
+      // A Host notification for ANOTHER task: the controller re-reads the
+      // current Detail in place; A's status/revision are unchanged.
+      life.port.invalidate()
+      await life.drainOwned()
+      life.controller.dispatch({ kind: 'refresh' })
+      await life.drainOwned()
+    },
+    release: life => at(life, 'Space pause/resume'),
+    assertOutcome: life => {
+      assert.equal(life.edits.length, 1, 'the unchanged background refresh does NOT kill the gesture')
+      assert.equal(life.edits[0]?.id, 'task-a')
+    },
+  },
+  {
+    name: 'modal takeover → cancel → stale release',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+    },
+    press: life => at(life, 'Space pause/resume'),
+    mutate: async life => {
+      life.controller.dispatch({ kind: 'ask-run' })
+      life.controller.dispatch({ kind: 'cancel' })
+      await life.drainOwned()
+    },
+    release: life => at(life, 'Space pause/resume'),
+    assertOutcome: life => {
+      assert.equal(life.edits.length, 0, 'modal takeover: the pre-modal gesture is dead')
+    },
+  },
+  {
+    name: 'a retired editor instance cannot close the reopened editor',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+      life.controller.dispatch({ kind: 'open-edit' })
+      await life.drainOwned()
+    },
+    press: life => at(life, 'Esc back'),
+    mutate: async life => {
+      life.controller.dispatch({ kind: 'back' }) // clean draft leaves directly
+      life.controller.dispatch({ kind: 'confirm' }) // in case it was dirty
+      life.controller.dispatch({ kind: 'open-edit' })
+      await life.drainOwned()
+    },
+    release: life => at(life, 'Esc back'),
+    assertOutcome: life => {
+      assert.equal(life.controller.snapshot().mode, 'editor', 'G6: the reopened editor is not exited by the stale release')
+    },
+  },
+  {
+    // G6 (History): press History's Esc back, leave, open ANOTHER task's
+    // History, release: the old gesture must not close it.
+    name: 'a retired History instance cannot close another History',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+      life.port.historyResults.set('first', {
+        id: 'task-a' as never,
+        records: [],
+        earlierRecordsUnavailable: false,
+        earlierRecordsPruned: false,
+        retention: { days: 30, records: 200 },
+      })
+      life.controller.dispatch({ kind: 'open-history' })
+      await life.drainOwned()
+    },
+    press: life => at(life, 'Esc back'),
+    mutate: async life => {
+      life.controller.dispatch({ kind: 'back' })
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-b' })
+      await life.drainOwned()
+      life.controller.dispatch({ kind: 'open-history' })
+      await life.drainOwned()
+    },
+    release: life => at(life, 'Esc back'),
+    assertOutcome: life => {
+      assert.equal(life.controller.snapshot().mode, 'history', 'G6: the reopened History is not closed by the stale release')
+    },
+  },
+  {
+    name: 'a pressed pause cannot turn into resume after a status change',
+    setup: async life => {
+      life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
+      await life.drainOwned()
+    },
+    press: life => at(life, 'Space pause/resume'),
+    mutate: async life => {
+      life.port.entries = life.port.entries.map(e => e.id === 'task-a'
+        ? { ...e, status: 'paused' as never, updatedAt: '2026-01-02T00:00:00.000Z' }
+        : e)
+      life.port.invalidate()
+      await life.drainOwned()
+    },
+    release: life => at(life, 'Space pause/resume'),
+    assertOutcome: life => {
+      assert.equal(life.edits.length, 0, 'G4: the pressed pause is not reinterpreted as a resume')
+    },
+  },
+]
+test.each(scenes)('$name', async (scene) => {
     const life = await gestureLife()
     try {
       await scene.setup(life)
@@ -381,38 +378,22 @@ test('a gesture commits only on the identity it was pressed on', async () => {
       await scene.mutate(life)
       const released = scene.release(life)
       gesture(life, released.column, released.row, { releaseOnly: true })
-      await flush()
+      await life.drainOwned()
       await life.controller.whenIdle()
       await scene.assertOutcome(life)
     } finally {
       life.controller.dispose()
     }
-  }
 })
 
 test('a real panel row click cannot discard a dirty editor without confirmation', async () => {
-  const controller = new ScheduleWorkspaceController({
-    port: new StubPort(),
-    sessionReader,
-    runOwned: (_label, task) => { void task() },
-    captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
-    closeWorkspace: () => {},
-  })
-  const panel = new ScheduleWorkspacePanel({
-    snapshot: () => controller.snapshot(),
-    dispatch: intent => controller.dispatch(intent),
-    requestRender: () => {},
-    rows: () => 40,
-    columns: () => 120,
-    close: () => {},
-  })
+  const life = await gestureLife(40)
+  const { controller, panel } = life
   try {
-    controller.open()
-    await flush()
     controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-    await flush()
+    await life.drainOwned()
     controller.dispatch({ kind: 'open-edit' })
-    await flush()
+    await life.drainOwned()
     controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'unsaved edit of A' })
     assert.equal(controller.snapshot().mode, 'editor')
 
@@ -458,7 +439,7 @@ test('a real panel row click cannot discard a dirty editor without confirmation'
     // `y` commits the PAINTED question: paint the confirmation frame first.
     panel.render(120)
     panel.handleInput('y')
-    await flush()
+    await life.drainOwned()
     assert.equal(controller.snapshot().mode, 'detail')
     assert.equal(controller.snapshot().selectedId, 'task-b')
     assert.equal(controller.snapshot().editor, undefined)
@@ -468,24 +449,9 @@ test('a real panel row click cannot discard a dirty editor without confirmation'
 })
 
 test('a stale list-frame action cannot open a new editor over a dirty draft', async () => {
-  const controller = new ScheduleWorkspaceController({
-    port: new StubPort(),
-    sessionReader,
-    runOwned: (_label, task) => { void task() },
-    captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
-    closeWorkspace: () => {},
-  })
-  const panel = new ScheduleWorkspacePanel({
-    snapshot: () => controller.snapshot(),
-    dispatch: intent => controller.dispatch(intent),
-    requestRender: () => {},
-    rows: () => 40,
-    columns: () => 120,
-    close: () => {},
-  })
+  const life = await gestureLife(40)
+  const { controller, panel } = life
   try {
-    controller.open()
-    await flush()
     // Paint the LIST frame: it carries the clickable New [N] and the rows.
     panel.setSnapshot(controller.snapshot())
     const listLines = panel.render(120)
@@ -498,9 +464,9 @@ test('a stale list-frame action cannot open a new editor over a dirty draft', as
     // A real dirty editor is now the current page, but the panel still holds the
     // LIST frame (the next paint has not happened yet).
     controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-    await flush()
+    await life.drainOwned()
     controller.dispatch({ kind: 'open-edit' })
-    await flush()
+    await life.drainOwned()
     controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'dirty draft' })
     panel.setSnapshot(controller.snapshot())
 
@@ -515,33 +481,17 @@ test('a stale list-frame action cannot open a new editor over a dirty draft', as
 })
 
 test('the panel does not edit its local buffer while a save is pending', async () => {
-  const port = new StubPort()
-  const controller = new ScheduleWorkspaceController({
-    port,
-    sessionReader,
-    runOwned: (_label, task) => { void task() },
-    captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
-    closeWorkspace: () => {},
-  })
-  const panel = new ScheduleWorkspacePanel({
-    snapshot: () => controller.snapshot(),
-    dispatch: intent => controller.dispatch(intent),
-    requestRender: () => {},
-    rows: () => 30,
-    columns: () => 120,
-    close: () => {},
-  })
+  const life = await gestureLife(30)
+  const { controller, panel, port } = life
   // The PRODUCTION update chain: controller publish -> panel snapshot -> paint.
   const unsubscribe = controller.subscribe(() => {
     panel.setSnapshot(controller.snapshot())
   })
   try {
-    controller.open()
-    await flush()
     controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-    await flush()
+    await life.drainOwned()
     controller.dispatch({ kind: 'open-edit' })
-    await flush()
+    await life.drainOwned()
     // The PRODUCTION update chain: every snapshot change reaches the panel.
     const sync = (): readonly string[] => panel.render(120)
     panel.focused = true
@@ -549,10 +499,6 @@ test('the panel does not edit its local buffer while a save is pending', async (
     // Type 'Renamed' into Title through the REAL panel input path.
     for (const character of 'Renamed') panel.handleInput(character)
     assert.equal(controller.snapshot().editor?.title, 'Task ARenamed')
-    const listFrame = ((): readonly string[] => {
-      panel.setSnapshot(controller.snapshot())
-      return panel.render(120)
-    })()
     let resolveEdit!: (value: ScheduleEditResult) => void
     port.editResult = () => new Promise<ScheduleEditResult>(resolve => { resolveEdit = resolve })
     panel.handleInput('\x13') // Ctrl+S
@@ -574,7 +520,7 @@ test('the panel does not edit its local buffer while a save is pending', async (
     // A conflict keeps the controller draft; the next accepted key must append to
     // 'Renamed' only.
     resolveEdit({ id: 'task-a' as never, code: 'schedule_conflict' })
-    await flush()
+    await life.drainOwned()
     await controller.whenIdle()
     sync()
     panel.handleInput('y')
@@ -586,42 +532,38 @@ test('the panel does not edit its local buffer while a save is pending', async (
 })
 
 
-
-
-
-
-test('list Enter and history more are bound to the selection/cursor they were pressed on', async () => {
+test('list Enter is bound to the selection it was pressed on', async () => {
   // G8: the List Enter action acts on the painted SELECTION; a selection move
   // between press and release must not open the newer selection.
   {
     const life = await gestureLife()
     try {
-      await flush()
+      await life.drainOwned()
       const pressed = at(life, 'Enter details')
       gesture(life, pressed.column, pressed.row, { pressOnly: true })
       life.controller.dispatch({ kind: 'move', delta: 1 })
-      await flush()
+      await life.drainOwned()
       const released = at(life, 'Enter details')
-      const detailBefore = life.controller.snapshot().mode
+      assert.equal(life.controller.snapshot().mode, 'list', 'the selection move remains in the List')
       gesture(life, released.column, released.row, { releaseOnly: true })
-      await flush()
+      await life.drainOwned()
       assert.equal(life.controller.snapshot().selectedId, 'task-b', 'the selection did move to B')
-      if (detailBefore === 'list') {
-        assert.notEqual(life.controller.snapshot().mode, 'detail',
-          'G8: the Enter pressed on A does not open B')
-      }
+      assert.equal(life.controller.snapshot().mode, 'list', 'the Enter pressed on A does not open B')
     } finally {
       life.controller.dispose()
     }
   }
 
-  // G9: the History `more` action is bound to the painted CURSOR; a page change
+})
+
+test('history more is bound to the cursor it was pressed on', async () => {
+  // The History `more` action is bound to the painted CURSOR; a page change
   // between press and release must not page again from the new cursor.
   {
     const life = await gestureLife()
     try {
       life.controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-      await flush()
+      await life.drainOwned()
       life.port.historyResults.set('first', {
         id: 'task-a' as never,
         records: [],
@@ -631,7 +573,7 @@ test('list Enter and history more are bound to the selection/cursor they were pr
         nextBefore: 'm2' as never,
       })
       life.controller.dispatch({ kind: 'open-history' })
-      await flush()
+      await life.drainOwned()
       // Press the painted cursor's `more`, then page with the KEYBOARD so the
       // SECOND page (which still carries a THIRD-page cursor) repaints with a
       // `more` affordance: the stale release path is genuinely exercised.
@@ -646,16 +588,16 @@ test('list Enter and history more are bound to the selection/cursor they were pr
         nextBefore: 'm4' as never,
       })
       life.controller.dispatch({ kind: 'history-more' })
-      await flush()
+      await life.drainOwned()
       const readsBefore = life.port.historyReads
       const released = at(life, 'm more')
       gesture(life, released.column, released.row, { releaseOnly: true })
-      await flush()
+      await life.drainOwned()
       assert.equal(life.port.historyReads, readsBefore,
         'G9: the stale cursor release does not page from the new cursor')
       // A genuine gesture on the CURRENT cursor pages normally.
       gesture(life, released.column, released.row)
-      await flush()
+      await life.drainOwned()
       assert.ok(life.port.historyReads > readsBefore, 'a genuine gesture on the current cursor pages')
     } finally {
       life.controller.dispose()

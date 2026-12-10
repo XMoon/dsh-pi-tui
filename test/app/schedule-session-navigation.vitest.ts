@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
+import { waitForFrame as observeFrame } from '../support/frame-wait.ts'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { createSessionScopeAuthority } from '../../src/app/session/scope.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from '../../src/app/schedule/runtime.ts'
@@ -25,10 +26,6 @@ function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value
   let resolve!: (value: T) => void
   const promise = new Promise<T>(done => { resolve = done })
   return { promise, resolve }
-}
-
-function flush(): Promise<void> {
-  return new Promise(resolve => setImmediate(resolve))
 }
 
 function scheduleEntry(): ScheduleCatalogEntry {
@@ -152,16 +149,15 @@ function open(life: Life): void {
     port: createSchedulePort(scheduleEntry()),
     sessionReader: life.reader,
     runOwned: (_label, task) => { life.owned.push(task()) },
-    captureSessionSwitch: () => {
-      const scope = life.scopeAuthority.capture()
-      life.events.push('capture-scope')
-      return async sessionId => {
+    captureSessionSwitch: captureScheduleSessionSwitch(
+      () => { life.events.push('capture-scope'); return life.scopeAuthority.capture() },
+      async (sessionId, scope) => {
         life.switchTargets.push(sessionId)
         return life.scopeAuthority.isCurrent(scope)
           ? { kind: 'committed', sessionId }
           : { kind: 'superseded', message: 'the session changed before this switch could start' }
-      }
-    },
+      },
+    ),
     app: () => life.app,
   })
   assert.deepEqual(result, { kind: 'success' })
@@ -172,14 +168,12 @@ async function drainOwned(life: Life): Promise<void> {
 }
 
 async function waitForFrame(life: Life, predicate: (frame: string) => boolean): Promise<string> {
-  for (let turn = 0; turn < 40; turn += 1) {
+  const view = () => life.terminal.getViewport().map(stripTerminalSequences).join('\n')
+  await observeFrame(view, predicate, async () => {
     await drainOwned(life)
     await life.terminal.waitForRender()
-    const frame = life.terminal.getViewport().map(stripTerminalSequences).join('\n')
-    if (predicate(frame)) return frame
-    await flush()
-  }
-  assert.fail(`the expected Schedule frame did not paint:\n${life.terminal.getViewport().join('\n')}`)
+  }, 'the expected Schedule frame did not paint')
+  return view()
 }
 
 async function openHistory(life: Life): Promise<void> {
@@ -190,44 +184,7 @@ async function openHistory(life: Life): Promise<void> {
   await waitForFrame(life, frame => frame.includes('Stored delivery instruction'))
 }
 
-test('the production Schedule switch closure passes its pre-roster SessionScope after the await', async () => {
-  const generation = { value: 7 }
-  const authority = createSessionScopeAuthority({
-    current: () => ({ subject: undefined, sessionId: undefined, generation: generation.value }),
-    isSubjectCurrent: () => false,
-  })
-  const rosterRead = deferred<SessionSummary[] | undefined>()
-  const capturedGenerations: number[] = []
-  const dispatched: string[] = []
-  const captureSessionSwitch = captureScheduleSessionSwitch(
-    () => {
-      capturedGenerations.push(generation.value)
-      return authority.capture()
-    },
-    async (sessionId, expectedScope) => {
-      dispatched.push(sessionId)
-      return authority.isCurrent(expectedScope)
-        ? { kind: 'committed', sessionId }
-        : { kind: 'superseded', message: 'the session changed before this switch could start' }
-    },
-  )
-
-  const switchCapturedScope = captureSessionSwitch()
-  assert.deepEqual(capturedGenerations, [7], 'the production callback captures once synchronously before any roster await')
-  const pendingSwitch = (async () => {
-    const rows = await rosterRead.promise
-    assert.ok(rows?.some(row => row.id === 'session-receipt-target'))
-    return switchCapturedScope('session-receipt-target')
-  })()
-  generation.value += 1
-  rosterRead.resolve([{ id: 'session-receipt-target', updatedAt: 1, live: false }])
-  assert.deepEqual(await pendingSwitch, {
-    kind: 'superseded', message: 'the session changed before this switch could start',
-  })
-  assert.deepEqual(dispatched, ['session-receipt-target'])
-})
-
-test('real VirtualTerminal History input routes the receipt receiver through the lease close callback', async () => {
+test('History input captures SessionScope before roster validation and routes the receipt receiver through the lease close', async () => {
   const life = createLife()
   try {
     open(life)
@@ -255,8 +212,7 @@ test('a SessionScope superseded during fresh roster validation keeps the History
     life.rosterGate = gate
     life.events.length = 0
     life.terminal.sendInput('\r')
-    for (let turn = 0; turn < 20 && !life.events.includes('roster-list'); turn += 1) await flush()
-    assert.deepEqual(life.events.slice(0, 2), ['capture-scope', 'roster-list'])
+    await vi.waitFor(() => assert.deepEqual(life.events.slice(0, 2), ['capture-scope', 'roster-list']))
     const navigation = life.owned.shift()
     assert.ok(navigation !== undefined, 'the real History key created one owned navigation task')
     life.generation.value += 1
@@ -267,7 +223,7 @@ test('a SessionScope superseded during fresh roster validation keeps the History
     await navigation
     await life.terminal.waitForRender()
     const frame = life.terminal.getViewport().map(stripTerminalSequences).join('\n')
-    assert.ok(frame.includes('Schedule · History'), 'a superseded result never closes the physical lease')
+    assert.ok(frame.includes('Schedule · History'), 'a superseded result never closes the mounted lease')
     assert.ok(frame.includes('the session changed before this switch could start'))
     assert.deepEqual(life.switchTargets, ['session-receipt-target'])
   } finally {

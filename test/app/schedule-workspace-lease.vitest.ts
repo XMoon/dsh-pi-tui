@@ -1,5 +1,5 @@
 /**
- * S5-PR4 L6: the Schedule workspace's ONE physical-screen lease.
+ * The Schedule workspace's ONE mounted workspace-root lease.
  *
  * `/schedule` must reuse the repository's single `leaseWorkspaceScreen`
  * primitive: it is mutually exclusive with the Settings/Image/Job workspaces,
@@ -7,11 +7,11 @@
  * never repaint, and the final teardown closes it (which is what disposes the
  * controller through `onClose`).
  *
- * @module @xmoon76/dsh-pi-tui/schedule-workspace-lease.test
+ * @module @xmoon76/dsh-pi-tui/schedule-workspace-lease.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { afterEach } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { TuiApp, type ScheduleWorkspaceBindings } from '../../src/tui-app.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
@@ -68,32 +68,28 @@ function startApp(): { readonly vt: VirtualTerminal; readonly app: TuiApp } {
   return { vt, app }
 }
 
-test('the Schedule workspace is the ONE leased screen with exactly-once close', async () => {
+test('one Schedule lease owns the root; retired handles cannot affect its replacement, and disposal releases the current owner', async () => {
   const { vt, app } = startApp()
-  let closes = 0
-  const bound = bindings({ onClose: () => { closes += 1 } })
-  const handle = app.openScheduleWorkspace(bound.bindings)
-  // The lease paints the panel as the physical root.
+  let firstCloses = 0
+  let secondCloses = 0
+  const first = app.openScheduleWorkspace(bindings({ onClose: () => { firstCloses += 1 } }).bindings)
+  await vt.waitForRender()
+  assert.match(vt.getViewport().join('\n'), /Schedule · Tasks/u)
+  assert.throws(() => app.openScheduleWorkspace(bindings().bindings), /a workspace screen is already leased/u)
+  first.close()
+  assert.equal(firstCloses, 1)
+  const replacement = app.openScheduleWorkspace(bindings({ onClose: () => { secondCloses += 1 } }).bindings)
+  await vt.waitForRender()
+  first.update(snapshot({ status: 'stale', statusMessage: 'RETIRED LEASE UPDATE', mode: 'detail' }))
+  first.close()
   await vt.waitForRender()
   const frame = vt.getViewport().map(stripTerminalSequences).join('\n')
-  assert.match(frame, /Schedule · Tasks/u, `the leased panel is painted:\n${frame}`)
-
-  // ONE workspace owns the terminal: a second lease is refused, never nested.
-  assert.throws(() => app.openScheduleWorkspace(bindings().bindings), /a workspace screen is already leased/u)
-
-  // The handle publishes a newer snapshot and is inert once superseded.
-  handle.update(snapshot({ status: 'stale' }))
-  handle.close()
-  assert.equal(closes, 1, 'the close path notifies exactly once')
-  handle.update(snapshot({ mode: 'detail' }))
-  handle.close()
-  assert.equal(closes, 1, 'a closed handle can never repaint or double-close')
-})
-
-test('the app teardown closes the Schedule lease through the shared owner', () => {
-  const { app } = startApp()
-  let closes = 0
-  app.openScheduleWorkspace(bindings({ onClose: () => { closes += 1 } }).bindings)
+  assert.match(frame, /Schedule · Tasks/u, 'the current list still owns the root')
+  assert.doesNotMatch(frame, /RETIRED LEASE UPDATE|Schedule · Details/u)
+  assert.equal(firstCloses, 1)
+  assert.equal(secondCloses, 0)
   app.dispose()
-  assert.equal(closes, 1, 'final disposal closes the leased workspace exactly once')
+  assert.equal(secondCloses, 1)
+  replacement.close()
+  assert.equal(secondCloses, 1)
 })

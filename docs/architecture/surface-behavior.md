@@ -1035,8 +1035,8 @@ independent of this workspace.
 Proof: `test/tui/schedule-workspace-panel.test.ts`,
 `test/tui/schedule-virtual-terminal.test.ts`,
 `test/app/schedule-workspace-controller.test.ts`,
-`test/app/schedule-session-navigation.test.ts`,
-`test/app/schedule-command.test.ts`.
+`test/app/schedule-session-navigation.vitest.ts`,
+`test/app/schedule-command.vitest.ts`.
 
 ## Attachments and input completion
 
