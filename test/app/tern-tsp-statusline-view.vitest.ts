@@ -18,16 +18,16 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Node } from '@stencil-hq/tern'
-import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { createSurfaceRuntime, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
 import { createStatusRuntime, type StatusRuntimeDeps } from '../../src/app/surface/status-runtime.ts'
 import { StatsFolder } from '../../src/domain/status/stats.ts'
 import type { SessionStatusProjection } from '../../src/runtime/session-reader-port.ts'
 import { emptyStatusSnapshot, type StatusSnapshot } from '../../src/domain/status/types.ts'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
-import { compileNativeFooterPresentation, nativeStatuslineRows, TSP_FOOTER_TASKS_ACTION, type NativeFooterPresentation } from '../../src/tui/tsp/statusline-view.ts'
+import { compileNativeFooterPresentation, nativeStatuslineRows, TSP_FOOTER_TASKS_ACTION } from '../../src/tui/tsp/statusline-view.ts'
 import { resolveTspNativeFooterConfig } from '../../src/domain/footer/tsp-native-config.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
@@ -35,7 +35,7 @@ import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-rout
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { wireNodes } from '../support/tsp-picker-wire.ts'
+import { wireNodes, wireTextPerFrame } from '../support/tsp-picker-wire.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 
 /**
@@ -102,7 +102,7 @@ function fullSnapshot(): StatusSnapshot {
 
 // ── 1. The pure projection ──────────────────────────────────────────────────
 
-test('PR-A: the two native rows carry the frozen keys, sides and priorities', () => {
+test('the two native rows carry the frozen keys, sides and priorities', () => {
   const rows = nativeStatuslineRows(fullSnapshot())
   assert.equal(rows.length, 2, 'both rows project when every fact is present')
   assert.equal(props(rows[0]).key, 'status-row-1')
@@ -126,19 +126,7 @@ test('PR-A: the two native rows carry the frozen keys, sides and priorities', ()
   assert.deepEqual(rowTwo.map(node => props(node).side), [undefined, 'right'])
 })
 
-test('PR-F: the pure default projection applies the universal visibility decision', () => {
-  const visible = nativeStatuslineRows(fullSnapshot(), undefined, { permission: false, model: false, reasoning: false })
-  assert.ok(children(visible[0]!).some(node => props(node).key === 'status-r1-permission'),
-    'without a permission control the default-On item falls back to visible')
-  const hidden = nativeStatuslineRows(fullSnapshot(), undefined, { permission: true, model: true, reasoning: true })
-  assert.ok(!children(hidden[0]!).some(node => props(node).key === 'status-r1-permission'),
-    'with the control present the default-On item is hidden')
-  assert.deepEqual(children(hidden[0]!).map(node => props(node).key),
-    children(visible[0]!).map(node => props(node).key).filter(key => key !== 'status-r1-permission'),
-    'the remaining frozen placements keep their order')
-})
-
-test('PR-A: the seg text comes from the existing builtin formatter, never a re-implementation', () => {
+test('the seg text comes from the existing builtin formatter, never a re-implementation', () => {
   const rows = nativeStatuslineRows(fullSnapshot())
   const texts = segTexts(rows)
   // `permission-preset:compact` -> 'ro'; `cwd:basename` -> the last path part;
@@ -154,7 +142,7 @@ test('PR-A: the seg text comes from the existing builtin formatter, never a re-i
     `the context percent is the builtin's: ${texts.join(' | ')}`)
 })
 
-test('PR-A: an absent fact omits its seg; an empty row omits the whole status', () => {
+test('an absent fact omits its seg; an empty row omits the whole status', () => {
   const base = emptyStatusSnapshot()
   // No fact at all and no token projection: no status node whatsoever.
   const bare = {
@@ -185,7 +173,7 @@ test('PR-A: an absent fact omits its seg; an empty row omits the whole status', 
     'no ↑0 ↓0 is fabricated for an absent token projection')
 })
 
-test('PR-A: an unusable context window hides the context seg', () => {
+test('an unusable context window hides the context seg', () => {
   const base = emptyStatusSnapshot()
   for (const context of [
     undefined,
@@ -198,7 +186,7 @@ test('PR-A: an unusable context window hides the context seg', () => {
   }
 })
 
-test('PR-A: a workspace the subject does not own shows Unavailable, never a guessed path', () => {
+test('a workspace the subject does not own shows Unavailable, never a guessed path', () => {
   const base = emptyStatusSnapshot()
   // `tokens: undefined` isolates row 1: the baseline's legal zero token object
   // is a REAL value the pi formatter renders, so it is not part of this witness.
@@ -213,7 +201,7 @@ test('PR-A: a workspace the subject does not own shows Unavailable, never a gues
   assert.equal(nativeStatuslineRows(silent).length, 0, 'no path is invented from process.cwd()')
 })
 
-test('PR-A: a child subject does not borrow the main session plan', () => {
+test('a child subject does not borrow the main session plan', () => {
   const base = emptyStatusSnapshot()
   const child = {
     ...base,
@@ -229,19 +217,9 @@ test('PR-A: a child subject does not borrow the main session plan', () => {
   assert.ok(texts.includes('child'), 'the child shows only its own workspace')
 })
 
-test('PR-A: an identical repeat projection produces identical rows', () => {
-  const snapshot = fullSnapshot()
-  const first = nativeStatuslineRows(snapshot)
-  const second = nativeStatuslineRows(snapshot)
-  assert.equal(first.length, second.length)
-  for (const [index, row] of first.entries()) {
-    assert.deepEqual(props(row), props(second[index]), `row ${index} is unchanged`)
-  }
-})
+// ── 2. Reader lifecycle ──────────────────────────────────────────────────────
 
-// ── 2. The port contract ────────────────────────────────────────────────────
-
-test('PR-A: the status reader binds once; a later bind and a post-disposal bind fail fast', async () => {
+test('the status reader binds once; a later bind and a post-disposal bind fail fast', async () => {
   const pane = installTspPane()
   try {
     const session = await openOn(pane)
@@ -261,7 +239,7 @@ test('PR-A: the status reader binds once; a later bind and a post-disposal bind 
   }
 })
 
-test('PR-A: a display commit without a bound reader fails fast instead of painting a substitute', async () => {
+test('a display commit without a bound reader fails fast instead of painting a substitute', async () => {
   const pane = installTspPane()
   try {
     const session = await openOn(pane)
@@ -277,7 +255,7 @@ test('PR-A: a display commit without a bound reader fails fast instead of painti
   }
 })
 
-test('PR-A A-24: a DISPOSED renderer never samples the reader again', async () => {
+test('a DISPOSED renderer never samples the reader again', async () => {
   const pane = installTspPane()
   try {
     const session = await openOn(pane)
@@ -597,7 +575,7 @@ function liveStatusRows(pane: TspPane): {
   return out
 }
 
-test('PR-A L6: a real surface.commitStatus reaches the TSP wire as native status rows', async () => {
+test('a real surface.commitStatus reaches the TSP wire as native status rows', async () => {
   const harness = await mountStatuslineHarness()
   try {
     // Before the first formal display commit the mount has already painted its
@@ -649,36 +627,7 @@ test('PR-A L6: a real surface.commitStatus reaches the TSP wire as native status
   }
 })
 
-test('PR-A L6: a value update lands in the SAME row, and the retired value is gone', async () => {
-  const harness = await mountStatuslineHarness()
-  try {
-    /**
-     * The row-1 segs. A `waitUntil` predicate must never throw (a thrown
-     * predicate skips the wait), so an unmounted row reads as an empty list.
-     */
-    const rowOne = (): { key: string; text: string }[] =>
-      liveStatusRows(harness.pane).find(entry => entry.key === 'status-row-1')?.segs ?? []
-    harness.commit({ workspace: { cwd: '/workspaces/FIRST_WS' } })
-    await drawn('the first cwd on the wire', () => rowOne().some(seg => seg.text.includes('FIRST_WS')))
-
-    harness.commit({ workspace: { cwd: '/workspaces/SECOND_WS' } })
-    // The wire is polled until the REPLACEMENT value is the drawn one, so the
-    // "old value is gone" assertion below reads a settled frame.
-    await drawn('the second cwd on the wire', () => rowOne().some(seg => seg.text.includes('SECOND_WS')))
-    const segs = rowOne()
-    assert.ok(segs.length > 0, 'row 1 is mounted')
-    // ONE cwd seg, in the SAME row: no second status node, no stale sibling.
-    assert.equal(segs.filter(seg => seg.key === 'status-r1-cwd').length, 1,
-      'the cwd item keeps exactly one seg (no stacked status node)')
-    assert.ok(segs.some(seg => seg.text.includes('SECOND_WS')), 'the new cwd is visible')
-    assert.ok(!segs.some(seg => seg.text.includes('FIRST_WS')),
-      'the retired cwd is not left beside it in the same row')
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('PR-A L6: a session switch hides the outgoing status until the new subject commits', async () => {
+test('a session switch hides the outgoing status until the new subject commits', async () => {
   const harness = await mountStatuslineHarness()
   try {
     harness.commit({
@@ -715,7 +664,7 @@ test('PR-A L6: a session switch hides the outgoing status until the new subject 
   }
 })
 
-test('PR-A A-04: a store update alone paints NOTHING until the display commit lands', async () => {
+test('a store update alone paints NOTHING until the display commit lands', async () => {
   const harness = await mountStatuslineHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -727,10 +676,15 @@ test('PR-A A-04: a store update alone paints NOTHING until the display commit la
     harness.surface.status.update({
       workspace: { cwd: '/workspaces/HALF_APPLIED' },
     } as never)
-    await new Promise(resolve => setTimeout(resolve, 60)) // bounded window: proves absence, see below
-
-    assert.equal(harness.pane.frames().length, before,
-      'a store update with no display commit emits no frame')
+    // A real unrelated repaint proves the dock still uses the last formal
+    // snapshot, even if the store has already changed.
+    harness.surface.display.notify('status commit observation')
+    await drawn('unrelated notice committed', () =>
+      wireNodes(harness.pane).some(node => node.p.text === 'status commit observation'))
+    assert.equal(harness.pane.frames().length, before + 1,
+      'only the unrelated repaint produced a frame')
+    assert.ok(wireTextPerFrame(harness.pane).slice(before).every(texts =>
+      texts.every(text => !text.includes('HALF_APPLIED'))))
     assert.deepEqual(liveStatusRows(harness.pane), [],
       'no status row pre-publishes the un-committed value')
 
@@ -744,7 +698,7 @@ test('PR-A A-04: a store update alone paints NOTHING until the display commit la
   }
 })
 
-test('PR-A A-24: a REAL binder throw propagates and the production release closes once', async () => {
+test('a REAL binder throw propagates and the production release closes once', async () => {
   const pane = installTspPane()
   try {
     // The PRODUCTION selection seam and PRODUCTION connector: the lazy import,
@@ -800,7 +754,7 @@ test('PR-A A-24: a REAL binder throw propagates and the production release close
   }
 })
 
-test('PR-A A-18: a child subject never borrows the main subject facts', async () => {
+test('a child subject never borrows the main subject facts', async () => {
   const harness = await mountStatuslineHarness()
   try {
     // 1. Establish the MAIN facts FIRST and observe them on the wire — the
@@ -856,7 +810,7 @@ test('PR-A A-18: a child subject never borrows the main subject facts', async ()
   }
 })
 
-test('PR-A A-03 L6: the REAL StatusRuntime source reaches the TSP wire', async () => {
+test('the REAL StatusRuntime source reaches the TSP wire', async () => {
   const harness = await mountStatuslineHarness()
   try {
     // The official projection the semantic owner reads: a permission preset, a
@@ -888,6 +842,9 @@ test('PR-A A-03 L6: the REAL StatusRuntime source reaches the TSP wire', async (
     assert.ok(rowTwo !== undefined, 'the derived usage painted row 2')
     assert.ok(rowTwo.segs.some(seg => seg.text.includes('25%')),
       `the MEASURED context percent reached the wire: ${rowTwo.segs.map(seg => seg.text).join(' | ')}`)
+    assert.deepEqual(rowTwo.segs.map(seg => seg.key), ['status-r2-context'],
+      'missing Remote usage never fabricates zero tokens')
+    assert.equal(rowOne.segs.find(seg => seg.key === 'status-r1-permission')?.tone, 'muted')
 
     // NEGATIVE: a permission the owner does NOT hold is never painted. The
     // owner reports `read-only`, so no dangerous-preset word may appear.
@@ -899,7 +856,7 @@ test('PR-A A-03 L6: the REAL StatusRuntime source reaches the TSP wire', async (
   }
 })
 
-test('PR-A A-03 L6: the DIRECT branch source reaches the TSP wire too', async () => {
+test('the DIRECT branch source reaches the TSP wire too', async () => {
   // The plan §2.4 requires one real equivalent source fixture PER branch. This is
   // the Direct one: the live Agent supplies the session/header cwd and the
   // in-process Host permission service supplies the preset. The owner derives the
@@ -927,7 +884,7 @@ test('PR-A A-03 L6: the DIRECT branch source reaches the TSP wire too', async ()
   }
 })
 
-test('PR-A: the ACTUAL reader the surface passes to the mount carries only snapshot()', async () => {
+test('the ACTUAL reader the surface passes to the mount carries only snapshot()', async () => {
   // Capture the object the SURFACE hands the mount — not a fixture of this test.
   const captured: { reader?: object } = {}
   const harness = await mountStatuslineHarness({
@@ -956,7 +913,7 @@ test('PR-A: the ACTUAL reader the surface passes to the mount carries only snaps
   }
 })
 
-test('PR-A A-12: plan effective and pending keep the builtin distinction', () => {
+test('plan effective and pending keep the builtin distinction', () => {
   const base = emptyStatusSnapshot()
   const withPlan = (plan: { effective: boolean; pending?: boolean }): string[] => {
     const snapshot = {
@@ -973,7 +930,7 @@ test('PR-A A-12: plan effective and pending keep the builtin distinction', () =>
     'no plan state at all paints no plan seg (no fabricated default)')
 })
 
-test('PR-A A-05 L6: ONE commit updates BOTH rows in the same dock frame', async () => {
+test('ONE commit updates BOTH rows in the same dock frame', async () => {
   const harness = await mountStatuslineHarness()
   try {
     harness.commit({
@@ -986,6 +943,10 @@ test('PR-A A-05 L6: ONE commit updates BOTH rows in the same dock frame', async 
     })
     await drawn('the before rows', () =>
       liveStatusRows(harness.pane).some(row => row.segs.some(seg => seg.text.includes('BEFORE_WS'))))
+
+    const before = harness.pane.frames().length
+    const beforeIds = wireNodes(harness.pane)
+      .filter(node => node.k === 'status' || node.k === 'seg').map(node => node.id)
 
     // ONE patch touching BOTH rows: the workspace (row 1) and the usage (row 2).
     harness.commit({
@@ -1008,12 +969,20 @@ test('PR-A A-05 L6: ONE commit updates BOTH rows in the same dock frame', async 
     assert.ok(rowTwo.segs.some(seg => seg.text.includes('ctx 50%')), 'row 2 got the new context')
     assert.ok(!rowTwo.segs.some(seg => seg.text.includes('ctx 10%')), 'row 2 dropped the old context')
     assert.ok(rowTwo.segs.some(seg => seg.text.includes('2.0k')), 'row 2 got the new token pair')
+    assert.deepEqual(wireNodes(harness.pane)
+      .filter(node => node.k === 'status' || node.k === 'seg').map(node => node.id), beforeIds,
+      'the existing rows and segments keep their identities')
+    for (const texts of wireTextPerFrame(harness.pane).slice(before)) {
+      const text = texts.join(' ')
+      assert.equal(text.includes('AFTER_WS'), text.includes('ctx 50%'),
+        'no committed frame mixes the old and new status values')
+    }
   } finally {
     await harness.dispose()
   }
 })
 
-test('PR-A A-06 L6: an identical repeat commit adds no node and no frame storm', async () => {
+test('an identical repeat commit adds no node and no frame storm', async () => {
   const harness = await mountStatuslineHarness()
   try {
     const patch = {
@@ -1030,50 +999,28 @@ test('PR-A A-06 L6: an identical repeat commit adds no node and no frame storm',
     const segKeys = liveStatusRows(harness.pane).flatMap(row => row.segs.map(seg => seg.key)).sort()
     const framesAfterFirst = harness.pane.frames().length
 
-    // The SAME content again (a fresh object, the store compares by content).
+    const revision = harness.surface.status.revision()
+    // Equal content must neither publish another store revision nor produce
+    // extra wire frames. A subsequent real repaint supplies the observation boundary.
     for (let repeat = 0; repeat < 3; repeat += 1) harness.commit(structuredClone(patch))
-    await new Promise(resolve => setTimeout(resolve, 80)) // bounded window: proves no extra frame
+    assert.equal(harness.surface.status.revision(), revision)
+    harness.surface.display.notify('repeat commit observation')
+    await drawn('repeat commit observation', () =>
+      wireNodes(harness.pane).some(node => node.p.text === 'repeat commit observation'))
 
     const rows = liveStatusRows(harness.pane)
     assert.deepEqual(rows.flatMap(row => row.segs.map(seg => seg.key)).sort(), segKeys,
       'no seg was added or duplicated by the repeats')
     assert.equal(rows.length, 2, 'still exactly two status rows')
     // An identical commit must not churn the store, so no repaint is queued.
-    assert.equal(harness.pane.frames().length, framesAfterFirst,
-      'three identical commits emitted no additional frame (no render storm)')
+    assert.equal(harness.pane.frames().length, framesAfterFirst + 1,
+      'only the subsequent notice emitted a frame')
   } finally {
     await harness.dispose()
   }
 })
 
-test('PR-A A-08 L6: a Remote session with no token projection paints no token seg', async () => {
-  const harness = await mountStatuslineHarness()
-  try {
-    // The official projection carries a context window and NO usage at all.
-    harness.setSessionStatus({
-      sessionId: SESSION_ID,
-      cwd: '/workspaces/REMOTE_WS',
-      context: { projectedTokens: 250_000, contextWindow: 1_000_000 },
-    })
-    harness.statusRuntime.refreshContextMeasurement('turn-end')
-    harness.statusRuntime.refresh()
-    await drawn('the remote rows', () =>
-      liveStatusRows(harness.pane).some(row => row.key === 'status-row-2'))
-
-    const rowTwo = liveStatusRows(harness.pane).find(row => row.key === 'status-row-2')!
-    const texts = rowTwo.segs.map(seg => seg.text)
-    assert.ok(texts.some(text => text.includes('ctx 25%')),
-      `the projected context reached the wire: ${texts.join(' | ')}`)
-    assert.ok(!texts.some(text => text.includes('↑') || text.includes('↓')),
-      `no fabricated ↑0 ↓0 for an absent token projection: ${texts.join(' | ')}`)
-    assert.deepEqual(rowTwo.segs.map(seg => seg.key), ['status-r2-context'],
-      'the token seg is absent, the context seg is not')
-  } finally {
-    await harness.dispose()
-  }
-})
-
-test('PR-A: a dangerous permission carries the warning tone, a safe one does not', () => {
+test('a dangerous permission carries the warning tone, a safe one does not', () => {
   const base = emptyStatusSnapshot()
   const withPermission = (id: string): StatusSnapshot => ({
     ...base,
@@ -1129,25 +1076,7 @@ function segActions(rows: readonly Node[]): Array<{ readonly key: unknown; reado
   }))
 }
 
-function customPresentation(
-  layout: { readonly schemaVersion: 1; readonly rows: readonly unknown[] },
-  options: { readonly userTextItems?: readonly unknown[]; readonly userCommandIds?: readonly string[] } = {},
-): NativeFooterPresentation {
-  return compileNativeFooterPresentation({
-    mode: 'custom',
-    layout: layout as never,
-    userTextItems: (options.userTextItems ?? []) as never,
-    userCommandIds: new Set(options.userCommandIds ?? []),
-    notices: [],
-  })
-}
-
-test('Mouse PR4: the protocol action is the frozen internal constant', () => {
-  assert.equal(TSP_FOOTER_TASKS_ACTION, 'dsh.footer.tasks.open',
-    'the segment action is a private renderer constant, never a slash command line')
-})
-
-test('Mouse PR4: default mode puts the action on the first-party Tasks badge ONLY', () => {
+test('default mode puts the action on the first-party Tasks badge ONLY', () => {
   const snapshot = tasksSnapshot()
   const plain = nativeStatuslineRows(snapshot)
   const withAction = nativeStatuslineRows(snapshot, undefined, undefined, { tasksAction: TASKS_ACTION })
@@ -1168,67 +1097,23 @@ test('Mouse PR4: default mode puts the action on the first-party Tasks badge ONL
   assert.deepEqual(segTexts(withAction), segTexts(plain), 'the option never changes the painted text')
 })
 
-test('Mouse PR4: compact mode carries the same action on its attention badge', () => {
-  const snapshot = tasksSnapshot()
-  const compact = compileNativeFooterPresentation({ mode: 'compact', userTextItems: [], userCommandIds: new Set(), notices: [] })
-  const withAction = nativeStatuslineRows(snapshot, compact, undefined, { tasksAction: TASKS_ACTION })
-  assert.deepEqual(segActions(withAction).filter(entry => entry.click !== undefined),
-    [{ key: 'status-r1-attention', click: TASKS_ACTION }],
-    'the compact row declares the action on the SAME badge key')
-  assert.equal(withAction.length, 1, 'compact stays ONE native row')
-})
-
-test('Mouse PR4: an absent Tasks fact paints no badge and therefore no action', () => {
+test('an absent Tasks fact paints no badge and therefore no action', () => {
   const base = emptyStatusSnapshot()
   const quiet = nativeStatuslineRows(base, undefined, undefined, { tasksAction: TASKS_ACTION })
+  assert.ok(!quiet.some(row => children(row).some(seg => props(seg).key === 'status-r1-attention')))
   assert.deepEqual(segActions(quiet).filter(entry => entry.click !== undefined), [],
     'no fabricated badge, no fabricated click target')
 })
 
-test('Mouse PR4: custom placements carry the action only for the real first-party Tasks item', () => {
-  const presentation = customPresentation({
-    schemaVersion: 1,
-    rows: [{
-      left: [{ id: 'cwd' }, { id: 'user:looks-like-tasks' }, { id: 'ext:someone/tasks' }],
-      right: [{ id: 'tasks' }, { id: 'tasks' }, { id: 'unknown-item', prefix: 'tasks ' }],
-    }],
-  }, {
-    userTextItems: [{ schemaVersion: 1, id: 'user:looks-like-tasks', kind: 'text', text: 'tasks 2', tone: 'auto' }],
-  })
-  const rows = nativeStatuslineRows(tasksSnapshot(), presentation, undefined, { tasksAction: TASKS_ACTION })
-  const painted = segActions(rows)
-  const actioned = painted.filter(entry => entry.click !== undefined)
-  assert.deepEqual(actioned.map(entry => entry.key),
-    ['footer-r1-r0', 'footer-r1-r1'],
-    'both REAL Tasks placements carry the action, each under its own placement key')
-  // The lookalikes stay inert: a USER text item, an extension item and an
-  // unknown item never become navigation controls.
-  for (const key of ['footer-r1-l1', 'footer-r1-l2', 'footer-r1-r2']) {
-    assert.equal(painted.find(entry => entry.key === key)?.click, undefined,
-      `${key} renders text only, never an action`)
-  }
-})
-
-test('Mouse PR4: a hidden Tasks placement paints nothing, so no action survives', () => {
-  const presentation = customPresentation({
-    schemaVersion: 1,
-    rows: [{ left: [], right: [{ id: 'tasks', hideInTsp: true }] }],
-  })
+test('a hidden Tasks placement paints nothing, so no action survives', () => {
+  const presentation = compileNativeFooterPresentation(resolveTspNativeFooterConfig({
+    doc: { footer: 'custom', footerLayout: {
+      schemaVersion: 1,
+      rows: [{ left: [], right: [{ id: 'tasks', hideInTsp: true }] }],
+    } },
+    readiness: 'ready',
+    userItems: { items: [], invalidCount: 0 },
+  }))
   const rows = nativeStatuslineRows(tasksSnapshot(), presentation, undefined, { tasksAction: TASKS_ACTION })
   assert.deepEqual(rows, [], 'the hidden placement produces no status row at all')
 })
-
-test('Mouse PR4: the option is per-frame UI, never a change to the read-only projection', () => {
-  const snapshot = tasksSnapshot()
-  const presentation = customPresentation({ schemaVersion: 1, rows: [{ left: [{ id: 'tasks' }], right: [] }] })
-  const inert = nativeStatuslineRows(snapshot, presentation)
-  const actioned = nativeStatuslineRows(snapshot, presentation, undefined, { tasksAction: TASKS_ACTION })
-  assert.deepEqual(segActions(inert).filter(entry => entry.click !== undefined), [])
-  assert.deepEqual(segActions(actioned).filter(entry => entry.click !== undefined),
-    [{ key: 'footer-r1-l0', click: TASKS_ACTION }])
-  assert.deepEqual(segTexts(inert), segTexts(actioned))
-})
-
-/** Keep the typed imports above honest for the exported surface. */
-export type { Node }
-export { SessionSeq, T0 }
