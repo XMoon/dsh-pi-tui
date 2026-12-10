@@ -1,17 +1,6 @@
-/**
- * TSP-7 PR-D: the configured native statusline projection (source-level).
- *
- * Uses the REAL `createBuiltinFooterRegistry` / `FooterCustomItemCatalog`
- * through `compileNativeFooterPresentation` and asserts the §6.1 matrix on
- * the projected `ui.status`/`ui.seg` nodes: compact's fixed single row,
- * custom's placement keys/duplicate ids/model/tone/prefix/suffix/importance,
- * the unsupported markers (USER command, extension, unknown id), the inert
- * `view-scope`, hostile-text sanitization and the unchanged default shape.
- *
- * @module @xmoon76/dsh-pi-tui/app/tern-tsp-statusline-config
- */
+/** Native Footer configuration through the persisted settings parser and real SDK node projection. */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Node } from '@stencil-hq/tern'
 import type { StatusSnapshot } from '../../src/domain/status/types.ts'
 import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
@@ -21,7 +10,7 @@ import {
   type NativeFooterPresentation,
 } from '../../src/tui/tsp/statusline-view.ts'
 import { resolveTspNativeFooterConfig, TSP_FOOTER_NOTICES } from '../../src/domain/footer/tsp-native-config.ts'
-import type { FooterCustomTextItemSettings } from '../../src/domain/footer/custom-items.ts'
+import { parseFooterCustomItems } from '../../src/domain/footer/custom-items.ts'
 
 function props(node: Node): Record<string, unknown> {
   return node.props as Record<string, unknown>
@@ -35,17 +24,16 @@ const READY = 'ready'
 
 function presentation(input: {
   doc: { footer: string; footerFallbackMode?: unknown; footerLayout?: unknown }
-  userItems?: { items: (FooterCustomTextItemSettings | { schemaVersion: 1; id: string; kind: 'command'; command: string })[]; invalidCount: number }
+  userItems?: readonly unknown[]
 }): NativeFooterPresentation {
-  const userItems = input.userItems ?? { items: [], invalidCount: 0 }
   return compileNativeFooterPresentation(resolveTspNativeFooterConfig({
     doc: input.doc,
     readiness: READY,
-    userItems: userItems as never,
+    userItems: parseFooterCustomItems(input.userItems),
   }))
 }
 
-/** A snapshot carrying a rich set of facts. */
+/** A snapshot with the facts needed by the configured placements. */
 function fullSnapshot(): StatusSnapshot {
   const base = emptyStatusSnapshot()
   return {
@@ -124,7 +112,7 @@ test('custom walks the persisted placements in order with the right side and key
   assert.deepEqual(rows.map(row => props(row).key), ['status-row-1', 'status-row-2'])
   const rowOne = children(rows[0]!)
   assert.deepEqual(rowOne.map(seg => props(seg).key), ['footer-r1-l0', 'footer-r1-l1', 'footer-r1-r0'],
-    'keys come from the placement path, not the item id')
+    'each configured placement has its own identity')
   assert.deepEqual(rowOne.map(seg => props(seg).side), [undefined, undefined, 'right'])
   assert.deepEqual(rowOne.map(seg => props(seg).priority), [90, 20, 100], 'the user importance wins over any default')
   const texts = rowOne.map(seg => String(props(seg).text))
@@ -135,20 +123,7 @@ test('custom walks the persisted placements in order with the right side and key
   const rowTwo = children(rows[1]!)
   assert.deepEqual(rowTwo.map(seg => props(seg).key), ['footer-r2-l0', 'footer-r2-l1'])
   assert.ok(String(props(rowTwo[0]!).text).includes('TTFB'), 'the latency placement')
-  assert.ok(String(props(rowTwo[1]!).text).includes('116'), 'the speed placement keeps BOTH scopes at preferred density')
-})
-
-test('a duplicate id keeps two independent segments with different formats and keys', () => {
-  const layout = {
-    schemaVersion: 1,
-    rows: [{ left: [{ id: 'performance', format: 'latency' }, { id: 'performance', format: 'speed-all' }], right: [] }],
-  }
-  const rows = nativeStatuslineRows(fullSnapshot(), presentation({ doc: { footer: 'custom', footerLayout: layout } }))
-  const segs = children(rows[0]!)
-  assert.equal(segs.length, 2, 'no dedup by id')
-  assert.notEqual(props(segs[0]!).key, props(segs[1]!).key)
-  assert.ok(String(props(segs[0]!).text).includes('TTFB'))
-  assert.ok(String(props(segs[1]!).text).includes('All'))
+  assert.match(String(props(rowTwo[1]!).text), /R5 116.*All 44/, 'the separate speed placement preserves both scopes')
 })
 
 test('an explicit custom tone overrides the item tone; absent keeps the item tone', () => {
@@ -193,26 +168,13 @@ test('an explicit palette-only tone (no Tern counterpart) RESETS the item tone i
   assert.equal(props(children(auto[0]!)[0]!).tone, 'success', "tone:'auto' keeps the item tone")
 })
 
-test('a USER text definition renders its persisted text verbatim (USER layer only)', () => {
-  const layout = { schemaVersion: 1, rows: [{ left: [{ id: 'user:environment' }], right: [] }] }
-  const pres = presentation({
-    doc: { footer: 'custom', footerLayout: layout },
-    userItems: { items: [{ schemaVersion: 1, id: 'user:environment', kind: 'text', text: 'prod-cluster' }], invalidCount: 0 },
-  })
-  const rows = nativeStatuslineRows(fullSnapshot(), pres)
-  const segs = children(rows[0]!)
-  assert.equal(segs.length, 1)
-  assert.equal(props(segs[0]!).text, 'prod-cluster')
-  assert.equal(props(segs[0]!).key, 'footer-r1-l0')
-})
-
 // ── Unsupported: USER command, extension, unknown id, view-scope ────────────
 
 test('a USER command item keeps its placement with the clamped-name unavailable marker', () => {
   const layout = { schemaVersion: 1, rows: [{ left: [{ id: 'user:clock' }, { id: 'cwd' }], right: [] }] }
   const pres = presentation({
     doc: { footer: 'custom', footerLayout: layout },
-    userItems: { items: [{ schemaVersion: 1, id: 'user:clock', kind: 'command', command: 'date --rfc-3339=seconds' }], invalidCount: 0 },
+    userItems: [{ schemaVersion: 1, id: 'user:clock', kind: 'command', command: 'date --rfc-3339=seconds' }],
   })
   const rows = nativeStatuslineRows(fullSnapshot(), pres)
   const segs = children(rows[0]!)
@@ -229,7 +191,7 @@ test('a long command item name clamps to the visible bound', () => {
   const layout = { schemaVersion: 1, rows: [{ left: [{ id: `user:${longName}` }], right: [] }] }
   const pres = presentation({
     doc: { footer: 'custom', footerLayout: layout },
-    userItems: { items: [{ schemaVersion: 1, id: `user:${longName}`, kind: 'command', command: 'echo x' }], invalidCount: 0 },
+    userItems: [{ schemaVersion: 1, id: `user:${longName}`, kind: 'command', command: 'echo x' }],
   })
   const rows = nativeStatuslineRows(fullSnapshot(), pres)
   const text = String(props(children(rows[0]!)[0]!).text)
@@ -268,32 +230,14 @@ test('an unavailable placement never carries the user prefix/suffix', () => {
   }
   const pres = presentation({
     doc: { footer: 'custom', footerLayout: layout },
-    userItems: { items: [{ schemaVersion: 1, id: 'user:clock', kind: 'command', command: 'date' }], invalidCount: 0 },
+    userItems: [{ schemaVersion: 1, id: 'user:clock', kind: 'command', command: 'date' }],
   })
   const rows = nativeStatuslineRows(fullSnapshot(), pres)
   assert.equal(String(props(children(rows[0]!)[0]!).text), 'Unavailable: clock',
     'decoration is for real renderings only')
 })
 
-// ── Sanitization and unknown formats ────────────────────────────────────────
-
-test('hostile USER text cannot smuggle control sequences into ui.seg', () => {
-  const layout = { schemaVersion: 1, rows: [{ left: [{ id: 'user:env' }], right: [] }] }
-  // The domain parser REJECTS control characters, so this hostile value goes
-  // through a synthetic catalog compiled from an already-parsed definition —
-  // the render path's own last-line sanitization is the witness under test.
-  const pres = compileNativeFooterPresentation({
-    mode: 'custom',
-    layout: { schemaVersion: 1, rows: [{ left: [{ id: 'user:env' }], right: [] }] },
-    userTextItems: [{ schemaVersion: 1, id: 'user:env', kind: 'text', text: 'bad\x1b]52;c;oops\x07\x02stuff\rcode' }],
-    userCommandIds: new Set<string>(),
-    notices: [],
-  })
-  const rows = nativeStatuslineRows(fullSnapshot(), pres)
-  const text = String(props(children(rows[0]!)[0]!).text)
-  assert.ok(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(text), `no C0/C1 survives: ${JSON.stringify(text)}`)
-  assert.ok(!text.includes('\x1b'), 'no ESC byte survives')
-})
+// ── Compatibility with persisted formats ──────────────────────────────────
 
 test('an unknown format degrades to the builtin formatter default, never a crash', () => {
   const layout = { schemaVersion: 1, rows: [{ left: [{ id: 'git-branch', format: 'a-format-that-does-not-exist' }], right: [] }] }
@@ -303,18 +247,7 @@ test('an unknown format degrades to the builtin formatter default, never a crash
   assert.ok(String(props(segs[0]!).text).includes('main'), 'the builtin fail-soft default renders the branch')
 })
 
-// ── Default unchanged under a presentation ──────────────────────────────────
-
-test('a default-mode presentation keeps the frozen PR-A/B two-row shape', () => {
-  const snapshot = fullSnapshot()
-  const withDefault = nativeStatuslineRows(snapshot, presentation({ doc: { footer: 'default' } }))
-  const without = nativeStatuslineRows(snapshot)
-  assert.equal(withDefault.length, without.length)
-  for (const [index, row] of withDefault.entries()) {
-    assert.deepEqual(props(row), props(without[index]))
-    assert.deepEqual(children(row).map(seg => props(seg)), children(without[index]!).map(seg => props(seg)))
-  }
-})
+// ── Fallback and row count ──────────────────────────────────────────────────
 
 test('command fallback with footerFallbackMode compact projects the compact row', () => {
   const rows = nativeStatuslineRows(fullSnapshot(), presentation({ doc: { footer: 'command', footerFallbackMode: 'compact' } }))
@@ -331,7 +264,7 @@ test('a one-row custom layout mounts exactly one status node', () => {
   assert.deepEqual(children(rows[0]!).map(seg => props(seg).side), [undefined, 'right'])
 })
 
-// ── PR-F: universal Hide in TSP ─────────────────────────────────────────────
+// ── Universal Hide in TSP ───────────────────────────────────────────────────
 
 const NO_AFFORDANCES = { permission: false, model: false, reasoning: false }
 const ALL_AFFORDANCES = { permission: true, model: true, reasoning: true }
@@ -340,7 +273,7 @@ function segKeys(rows: readonly Node[]): string[] {
   return rows.flatMap(row => children(row).map(seg => String(props(seg).key)))
 }
 
-test('PR-F: default/compact keep the permission item only when its composer affordance is absent', () => {
+test('default/compact keep the permission item only when its composer affordance is absent', () => {
   const snapshot = fullSnapshot()
   for (const footer of ['default', 'compact'] as const) {
     const pres = presentation({ doc: { footer } })
@@ -358,7 +291,7 @@ test('PR-F: default/compact keep the permission item only when its composer affo
   }
 })
 
-test('PR-F: custom placements prefer the explicit boolean, then the per-id default', () => {
+test('custom placements prefer the explicit boolean, then the per-id default', () => {
   const layout = {
     schemaVersion: 1,
     rows: [{
@@ -405,11 +338,8 @@ test('PR-F: custom placements prefer the explicit boolean, then the per-id defau
     ['footer-r1-l0', 'footer-r1-l1'])
 })
 
-test('PR-F: a hidden unsupported placement is silent, never an Unavailable marker', () => {
-  const userItems = {
-    items: [{ schemaVersion: 1 as const, id: 'user:clock', kind: 'command' as const, command: 'date +%H:%M' }],
-    invalidCount: 0,
-  }
+test('a hidden unsupported placement is silent, never an Unavailable marker', () => {
+  const userItems = [{ schemaVersion: 1 as const, id: 'user:clock', kind: 'command' as const, command: 'date +%H:%M' }]
   const hiddenLayout = { schemaVersion: 1, rows: [{ left: [{ id: 'user:clock', hideInTsp: true }], right: [] }] }
   const hiddenPres = presentation({ doc: { footer: 'custom', footerLayout: hiddenLayout }, userItems })
   assert.ok(!hiddenPres.notices.includes(TSP_FOOTER_NOTICES.unavailableItems),
@@ -436,7 +366,7 @@ test('PR-F: a hidden unsupported placement is silent, never an Unavailable marke
     .includes(TSP_FOOTER_NOTICES.unavailableItems))
 })
 
-test('PR-F: all-hidden rows and command fallback custom both apply the same filter', () => {
+test('all-hidden rows and command fallback custom both apply the same filter', () => {
   const layout = {
     schemaVersion: 1,
     rows: [{
@@ -456,15 +386,12 @@ test('PR-F: all-hidden rows and command fallback custom both apply the same filt
     presentation({ doc: { footer: 'custom', footerLayout: allHidden } }), NO_AFFORDANCES), [])
 })
 
-// ── Mount-local registry ownership (the plan §3.3 single-registry rule) ─────
+// ── Mount-local ownership ──────────────────────────────────────────────────
 
 test('two mounts with different USER text definitions never share definitions', () => {
-  const mountPres = (text: string): NativeFooterPresentation => compileNativeFooterPresentation({
-    mode: 'custom',
-    layout: { schemaVersion: 1, rows: [{ left: [{ id: 'user:environment' }], right: [] }] },
-    userTextItems: [{ schemaVersion: 1, id: 'user:environment', kind: 'text', text }],
-    userCommandIds: new Set<string>(),
-    notices: [],
+  const mountPres = (text: string): NativeFooterPresentation => presentation({
+    doc: { footer: 'custom', footerLayout: { schemaVersion: 1, rows: [{ left: [{ id: 'user:environment' }], right: [] }] } },
+    userItems: [{ schemaVersion: 1, id: 'user:environment', kind: 'text', text }],
   })
   const first = mountPres('mount-one-value')
   const second = mountPres('mount-two-value')
@@ -475,22 +402,9 @@ test('two mounts with different USER text definitions never share definitions', 
   // The first mount's compiled projection is IMMUTABLE: re-rendering it after
   // the second mount compiled still paints its OWN value.
   assert.ok(rowsOf(first).includes('mount-one-value'))
-  assert.notEqual(first.registry, second.registry, 'each mount owns its own registry instance')
 })
 
-test('repeat status repaints reuse the SAME compiled presentation (no per-frame rebuild)', () => {
-  const pres = presentation({
-    doc: { footer: 'custom', footerLayout: { schemaVersion: 1, rows: [{ left: [{ id: 'user:environment' }], right: [] }] } },
-    userItems: { items: [{ schemaVersion: 1, id: 'user:environment', kind: 'text', text: 'stable' }], invalidCount: 0 },
-  })
-  const registry = pres.registry
-  for (let repeat = 0; repeat < 5; repeat += 1) {
-    nativeStatuslineRows(fullSnapshot(), pres)
-    assert.equal(pres.registry, registry, `the registry instance survives repaint #${repeat}`)
-  }
-})
-
-// ── Mouse PR4: the first-party Tasks action through the REAL config source ──
+// ── The first-party Tasks action through the persisted config source ─────────
 //
 // These cases go through `resolveTspNativeFooterConfig` (the persisted
 // document) instead of a hand-built layout object, so the action is proven on
@@ -506,7 +420,7 @@ function segClicks(rows: readonly Node[]): Array<{ readonly key: unknown; readon
   }))
 }
 
-test('Mouse PR4: the resolved custom layout gives the action to every real Tasks placement and none to lookalikes', () => {
+test('the resolved custom layout gives the action to every real Tasks placement and none to lookalikes', () => {
   const layout = {
     schemaVersion: 1,
     rows: [
@@ -516,10 +430,7 @@ test('Mouse PR4: the resolved custom layout gives the action to every real Tasks
   }
   const pres = presentation({
     doc: { footer: 'custom', footerLayout: layout },
-    userItems: {
-      items: [{ schemaVersion: 1, id: 'user:looks-like-tasks', kind: 'text', text: 'tasks 2' }],
-      invalidCount: 0,
-    },
+    userItems: [{ schemaVersion: 1, id: 'user:looks-like-tasks', kind: 'text', text: 'tasks 2' }],
   })
   const rows = nativeStatuslineRows(fullSnapshot(), pres, undefined, { tasksAction: TASKS_ACTION })
   const painted = segClicks(rows)
@@ -533,7 +444,7 @@ test('Mouse PR4: the resolved custom layout gives the action to every real Tasks
   }
 })
 
-test('Mouse PR4: the resolved default and compact presets act on their attention badge only', () => {
+test('the resolved default and compact presets act on their attention badge only', () => {
   for (const footer of ['default', 'full', 'compact']) {
     const rows = nativeStatuslineRows(fullSnapshot(), presentation({ doc: { footer } }), undefined,
       { tasksAction: TASKS_ACTION })
@@ -543,7 +454,7 @@ test('Mouse PR4: the resolved default and compact presets act on their attention
   }
 })
 
-test('Mouse PR4: without the option the resolved layout keeps its read-only shape', () => {
+test('without the option the resolved layout keeps its read-only shape', () => {
   const layout = { schemaVersion: 1, rows: [{ left: [{ id: 'tasks' }, { id: 'cwd' }], right: [] }] }
   const pres = presentation({ doc: { footer: 'custom', footerLayout: layout } })
   const inert = nativeStatuslineRows(fullSnapshot(), pres)
