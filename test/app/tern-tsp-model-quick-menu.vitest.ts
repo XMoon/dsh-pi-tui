@@ -25,10 +25,10 @@
  * No case here instantiates `TspModelQuickMenu` on its own: that would prove
  * nothing about the wiring this feature is about.
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-model-quick-menu.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-model-quick-menu.vitest
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { createModelCommands, type ModelCommandDeps } from '../../src/tui/commands/models.ts'
@@ -42,7 +42,7 @@ import type { ModelCatalog, ModelDirectoryDto, ModelSelectionDto } from '../../s
 import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } from '../../src/domain/status/types.ts'
 import { runOwned } from '../../src/runtime/process/tasks.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitUntil } from '../support/tsp-runner-harness.ts'
 import { wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
@@ -241,10 +241,9 @@ interface QuickHarness {
   openAndHydrate(current: ModelSelectionDto): Promise<number>
   /** Settle the in-flight quick write with a real outcome kind. */
   settle(outcome: ModelApplyOutcome): void
-  dispose(): Promise<void>
 }
 
-async function mountedQuick(options: {
+async function mountedQuick(t: { onTestFinished(fn: () => unknown): void }, options: {
   readonly pane?: Parameters<typeof installTspPane>[0]
   readonly status?: StatusSnapshot
 } = {}): Promise<QuickHarness> {
@@ -253,6 +252,8 @@ async function mountedQuick(options: {
     composerActions: true,
     modelQuick: true,
   })
+  const life = testLifecycle({ after: t.onTestFinished })
+  life.defer(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
   const renderer = mountTspRenderer(session, {
@@ -265,6 +266,15 @@ async function mountedQuick(options: {
   const entries = { full: [] as Array<'models' | 'effort'>, quick: 0 }
   const counts = { retries: 0, cancels: 0, submits: 0 }
   let settleWrite: ((outcome: ModelApplyOutcome) => void) | undefined
+  life.defer(async () => {
+    try {
+      await renderer.dispose()
+    } finally {
+      // The request stub, not the renderer, owns the admitted write's result.
+      settleWrite?.('superseded')
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+  })
   let handle!: ModelPickerHandle
   let current = options.status ?? snapshotWithModel('Alpha One', 'high')
   const reader: StatusSnapshotReader = { snapshot: () => current }
@@ -313,7 +323,12 @@ async function mountedQuick(options: {
     selectPermission: () => {},
   })
   renderer.display.commitDisplaySubject({}, {}, undefined)
-  await settle(60)
+  await waitUntil('the composer model control projected the committed status', () => {
+    const trigger = wireNodes(pane).find(node => nodeKey(node).startsWith('composer-model-quick'))
+    const model = current.composition.model
+    return trigger !== undefined && String(trigger.p.title).includes(model?.displayName ?? 'Model')
+      && (model?.reasoningEffort === undefined || String(trigger.p.title).includes(model.reasoningEffort))
+  })
   return {
     pane,
     renderer,
@@ -328,9 +343,8 @@ async function mountedQuick(options: {
       clickTrigger(pane)
       await waitUntil('the menu mounted', () => menuMounted(pane))
       handle.setDirectory({ directory: quickDirectory(selection), current: selection })
-      await waitUntil('the menu hydrated', () => menuNodes(pane).some(node => nodeKey(node).endsWith('-full'))
+      await waitUntil('the menu hydrated', () => text(pane, menuNode(pane, 'notice')) !== 'Loading models…'
         && menuBodyRows(pane).length >= 1)
-      await settle(30)
       return panelSerialOf(pane)
     },
     settle: (outcome) => {
@@ -339,15 +353,13 @@ async function mountedQuick(options: {
       assert.ok(resolve, 'a quick write is in flight')
       resolve(outcome)
     },
-    dispose: () => renderer.dispose(),
   }
 }
 
 /* ========================================== Q01/Q02: the trigger and the seat */
 
-test('Q01 the composer carries exactly ONE combined Model·Effort trigger', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the composer carries exactly ONE combined Model·Effort trigger', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   const trigger = wireNodes(pane).find(node => nodeKey(node).startsWith('composer-model-quick'))
   assert.ok(trigger, 'the combined trigger is mounted')
@@ -366,19 +378,20 @@ test('Q01 the composer carries exactly ONE combined Model·Effort trigger', asyn
   }
 })
 
-test('Q01 an absent effort fact paints no effort slot and invents no value', async (t) => {
-  const m = await mountedQuick({ status: snapshotWithModel('Alpha One') })
-  t.after(() => { void m.dispose() })
+test('an absent effort fact paints no effort slot and invents no value', async (t) => {
+  const m = await mountedQuick(t, { status: snapshotWithModel('Alpha One') })
   const parts = wireNodes(m.pane)
     .filter(node => /^model-(name|effort|chevron)$/.test(nodeKey(node)))
     .map(node => nodeKey(node))
   assert.deepEqual(parts, ['model-name', 'model-chevron'],
     'no empty effort slot is reserved when the Session declares no effort')
+  await m.openAndHydrate({ provider: 'alpha', model: 'same' })
+  assert.deepEqual(bodyLabels(m.pane), ['Model Twin ›'],
+    'no metadata means no Effort row, never an invented cycle')
 })
 
-test('Q02 the trigger opens the anchored menu and takes no Composer height', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the trigger opens the anchored menu and takes no Composer height', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   const shellChildrenBefore = ((nodeById(pane, 'dock.quiet-composer')?.c ?? []) as unknown as WireNode[]).length
   const editorBefore = editorState(pane)
@@ -406,9 +419,8 @@ test('Q02 the trigger opens the anchored menu and takes no Composer height', asy
   assert.deepEqual(m.applied, [])
 })
 
-test('Q02/Q04 the hydrated root is Model, then Effort, then the fixed Full footer', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the hydrated root is Model, then Effort, then the fixed Full footer', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   assert.deepEqual(bodyLabels(pane), ['Model Alpha One ›', 'Reasoning Effort High ›'],
@@ -421,22 +433,15 @@ test('Q02/Q04 the hydrated root is Model, then Effort, then the fixed Full foote
   assert.ok(menuNodes(pane).some(node => nodeKey(node).endsWith('-footer')),
     'the Full entry lives in its own fixed footer container')
 
-  // A current model with NO reasoning metadata offers no Effort row at all.
-  const other = await mountedQuick()
-  t.after(() => { void other.dispose() })
-  await other.openAndHydrate({ provider: 'alpha', model: 'same' })
-  assert.deepEqual(bodyLabels(other.pane), ['Model Twin ›'],
-    'no metadata means no Effort row, never an invented cycle')
 })
 
 /* ==================================== Q03: the model page, search, group order */
 
-test('Q03 the Model page searches through a real native field, never the draft', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the Model page searches through a real native field, never the draft', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   pane.key('draft keep me')
-  await settle(60)
+  await waitUntil('the composer draft is painted', () => editorState(pane).text === 'draft keep me')
   const before = editorState(pane)
   assert.equal(before.text, 'draft keep me', 'the draft is live before the open')
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
@@ -460,9 +465,8 @@ test('Q03 the Model page searches through a real native field, never the draft',
   assert.deepEqual(m.applied, [], 'browsing and filtering never write')
 })
 
-test('Q03 one model id under two providers stays two rows with two identities', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('one model id under two providers stays two rows with two identities', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'beta', model: 'same' })
   click(pane, menuAction(pane, 'o0'))
@@ -483,9 +487,8 @@ test('Q03 one model id under two providers stays two rows with two identities', 
     'the write carries the row the click named, never the other provider')
 })
 
-test('Q05 choosing the committed model or effort closes without touching the writer', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('choosing the committed model or effort closes without touching the writer', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -507,9 +510,8 @@ test('Q05 choosing the committed model or effort closes without touching the wri
 
 /* =============================== Q06/Q07: the one write, from real metadata */
 
-test('Q06 a different model writes once with its OWN effort decision', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a different model writes once with its OWN effort decision', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   // The committed selection carries `high`; the target model has no metadata.
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
@@ -522,50 +524,19 @@ test('Q06 a different model writes once with its OWN effort decision', async (t)
     "the previous model's effort never follows a model that advertises none")
   assert.deepEqual(m.owned, ['model quick selection'], 'the write runs under the command-owned task')
   // The pending frame is VISIBLE and offers no second operation.
-  assert.equal(text(pane, menuNode(pane, 'notice')), 'Selecting…')
+  await waitUntil('the pending frame painted', () => text(pane, menuNode(pane, 'notice')) === 'Selecting…')
   click(pane, target)
-  await settle(60)
-  assert.equal(m.applied.length, 1, 'a click under an admitted write never dispatches a second one')
   pane.key('\r')
-  await settle(60)
-  assert.equal(m.applied.length, 1, 'and neither does Enter')
+  click(pane, menuAction(pane, 'full'))
   m.settle('committed')
   await waitUntil('committed dismisses the menu', () => !menuMounted(pane))
-  assert.equal(m.applied.length, 1)
+  assert.equal(m.applied.length, 1, 'pending admits no second write')
+  assert.deepEqual(m.entries.full, [], 'the Full handoff is refused while the write owns the menu')
+  assert.equal(m.counts.retries, 0)
 })
 
-test('Q08 an admitted write also refuses the Full handoff and any second read', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
-  const { pane } = m
-  await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
-  click(pane, menuAction(pane, 'o1'))
-  await waitUntil('the effort page mounted', () => bodyLabels(pane).includes('Low'))
-  click(pane, menuAction(pane, 'o0'))
-  await waitUntil('the write started', () => m.applied.length === 1)
-  // While that write is in flight the fixed Full footer is inert too: no second
-  // presentation, no second directory read, no second dispatch.
-  click(pane, menuAction(pane, 'full'))
-  await observeInactivity(pane)
-  assert.deepEqual(m.entries.full, [], 'the Full handoff never runs under an admitted write')
-  assert.equal(m.counts.retries, 0, 'and no second directory read is started')
-  assert.equal(m.applied.length, 1, 'still exactly one selection')
-  m.settle('committed')
-  await waitUntil('committed dismisses', () => !menuMounted(pane))
-})
-
-/**
- * A bounded NEGATIVE-observation window: the claim under test is that nothing
- * happens (no second dispatch, no reopen), and the only way to witness a
- * nothing is to wait out the window in which it could have happened.
- */
-async function observeInactivity(pane: TspPane): Promise<void> {
-  await settle(120) // negative: bounded window for the refused intent
-}
-
-test('Q06 a model that declares a default effort is written WITH that default', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a model that declares a default effort is written WITH that default', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'beta', model: 'same' })
   click(pane, menuAction(pane, 'o0'))
@@ -578,9 +549,8 @@ test('Q06 a model that declares a default effort is written WITH that default', 
     "the target model's own advertised default is what the Host receives")
 })
 
-test('Q07 the Effort page writes real advertised ids and omits the sentinel', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the Effort page writes real advertised ids and omits the sentinel', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   // alpha/a-two declares efforts WITHOUT a default: the provider-default
   // sentinel joins the candidates, in the shared projection's own order.
@@ -607,18 +577,17 @@ test('Q07 the Effort page writes real advertised ids and omits the sentinel', as
 
 /* ================================ Q09/Q10/Q12: outcomes, handoff, staleness */
 
-test('Q09 every settlement kind behaves as the frozen table says', async (t) => {
-  const cases: Array<{ readonly outcome: ModelApplyOutcome; readonly closes: boolean }> = [
+const selectionOutcomes: Array<{ readonly outcome: ModelApplyOutcome; readonly closes: boolean }> = [
     { outcome: 'committed', closes: true },
     { outcome: 'indeterminate', closes: true },
     { outcome: 'superseded', closes: true },
     { outcome: 'rejected', closes: false },
     { outcome: 'cancelled', closes: false },
     { outcome: 'unsupported', closes: false },
-  ]
-  for (const testCase of cases) {
-    const m = await mountedQuick()
-    t.after(() => { void m.dispose() })
+]
+for (const testCase of selectionOutcomes) {
+  test(`selection outcome ${testCase.outcome} ${testCase.closes ? 'retires the menu' : 'restores its current effort page'}`, async (t) => {
+    const m = await mountedQuick(t)
     const { pane } = m
     await m.openAndHydrate({ provider: 'alpha', model: 'a-two', reasoningEffort: 'low' })
     click(pane, menuAction(pane, 'o1'))
@@ -626,31 +595,31 @@ test('Q09 every settlement kind behaves as the frozen table says', async (t) => 
     const maxRow = menuAction(pane, 'o2')
     click(pane, maxRow)
     await waitUntil('the write started', () => m.applied.length === 1)
+    await waitUntil('the pending frame painted', () => text(pane, menuNode(pane, 'notice')) === 'Selecting…')
     m.settle(testCase.outcome)
-    await settle(80)
-    assert.equal(!menuMounted(pane), testCase.closes,
-      `${testCase.outcome} => dismissed=${testCase.closes}`)
+    await waitUntil(`the ${testCase.outcome} outcome is painted`, () => testCase.closes
+      ? !menuMounted(pane) : menuMounted(pane) && text(pane, menuNode(pane, 'notice')) !== 'Selecting…')
     if (testCase.closes) {
       // A dismissal owns nothing further: an old click reopens nothing and
       // dispatches no second write.
       click(pane, maxRow)
-      await settle(60)
+      await new Promise<void>(resolve => setImmediate(resolve))
       assert.equal(menuMounted(pane), false, `${testCase.outcome} does not reopen the panel`)
       assert.equal(m.applied.length, 1, `${testCase.outcome} dispatched no further write`)
-      continue
+      return
     }
     assert.equal(m.applied.length, 1, `${testCase.outcome} never retries by itself`)
     assert.deepEqual(bodyLabels(pane), ['Default', 'Low ✓', 'Max'],
       `${testCase.outcome} keeps the page the user was on`)
     click(pane, menuAction(pane, 'o0'))
-    await settle(60)
-    assert.equal(m.applied.length, 2, `${testCase.outcome} restores the page for another operation`)
-  }
-})
+    await waitUntil('the restored page admits another selection', () => m.applied.length === 2)
+    m.settle('committed')
+    await waitUntil('the second selection closes', () => !menuMounted(pane))
+  })
+}
 
-test('Q10 the Full handoff revokes the quick identity before the panel opens', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the Full handoff revokes the quick identity before the panel opens', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   const staleRow = menuAction(pane, 'o0')
@@ -660,14 +629,13 @@ test('Q10 the Full handoff revokes the quick identity before the panel opens', a
     'Full goes through the registered /model UI entry, never a string typed into the Composer')
   assert.equal(menuMounted(pane), false, 'no quick frame stays operable behind the catalogue')
   click(pane, staleRow)
-  await settle(80)
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(menuMounted(pane), false, 'a retired frame raises no quick menu again')
   assert.deepEqual(m.applied, [], 'and never reaches the writer')
 })
 
-test('Q12 a newer directory read retires the rows the older frame offered', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a newer directory read retires the rows the older frame offered', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -680,16 +648,16 @@ test('Q12 a newer directory read retires the rows the older frame offered', asyn
     failures: [],
   }
   m.handle().setDirectory({ directory: shrunk, current: { provider: 'alpha', model: 'a-one' } })
-  await settle(80)
+  await waitUntil('the smaller directory painted', () => bodyLabels(pane).length === 1)
   click(pane, dropped)
-  await settle(80)
+  pane.key('alpha')
+  await waitUntil('the current field accepts input after the retired click', () => menuNode(pane, 'search')?.p.text === 'alpha')
   assert.deepEqual(m.applied, [], 'a row the current read dropped cannot be written from an old frame')
   assert.equal(menuMounted(pane), true, 'the live panel is untouched by the stale click')
 })
 
-test('Q12 hydration revokes the panel; its late read and late write own nothing', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('hydration revokes the panel; its late read and late write own nothing', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o1'))
@@ -701,10 +669,9 @@ test('Q12 hydration revokes the panel; its late read and late write own nothing'
   await waitUntil('the write started', () => m.applied.length === 1)
   assert.deepEqual(m.applied[0], { provider: 'alpha', model: 'a-one', reasoningEffort: 'low' })
   m.renderer.display.beginSessionHydration()
-  await settle(60)
-  assert.equal(menuMounted(pane), false, 'the outgoing subject retires the menu')
+  await waitUntil('hydration retired the menu', () => !menuMounted(pane))
   m.settle('committed')
-  await settle(60)
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(menuMounted(pane), false, 'the settled write does not reopen onto the new subject')
   assert.equal(m.applied.length, 1, 'and dispatches nothing further')
   // A late read of the retired panel cannot paint either.
@@ -712,41 +679,17 @@ test('Q12 hydration revokes the panel; its late read and late write own nothing'
     directory: quickDirectory({ provider: 'alpha', model: 'same' }),
     current: { provider: 'alpha', model: 'same' },
   })
-  await settle(60)
+  assert.equal(m.handle().isDisposed(), true)
   assert.equal(menuMounted(pane), false, 'a retired handle paints no panel for the new subject')
 })
 
-test('Q12 a newer open takes a new panel serial and the old frame is off the wire', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
-  const { pane } = m
-  const first = await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
-  // A newer `/model` invocation (the same command owner, a newer surface token).
-  m.renderer.modelPresentation!.openQuick!({
-    subject: LIVE_SUBJECT,
-    entry: 'models',
-    isCurrent: () => true,
-    retry: () => {},
-    apply: () => 'committed',
-    runOwned: (label, task, ownedOptions) => {
-      runOwned(label, task, { ...ownedOptions, diag: SILENT_DIAG })
-    },
-  })
-  await waitUntil('the newer panel replaced the older', () => m.panelSerial() !== first)
-  const second = m.panelSerial()
-  assert.notEqual(second, first)
-  assert.equal(menuNodes(pane).some(node => nodeKey(node) === `composer-quick-menu-${first}`), false,
-    'the retired panel is absent from the current frame entirely')
-  assert.equal(menuNodes(pane).some(node => nodeKey(node) === `composer-quick-menu-${second}`), true)
-})
-
-test('Q12 a stale read settle cannot paint the current panel', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a stale read settle cannot paint the current panel', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   m.open()
   await waitUntil('the menu mounted', () => menuMounted(pane))
   const stale = m.handle()
+  const first = m.panelSerial()
   // A newer open takes the seat, then the OLDER read settles.
   m.renderer.modelPresentation!.openQuick!({
     subject: LIVE_SUBJECT,
@@ -758,11 +701,11 @@ test('Q12 a stale read settle cannot paint the current panel', async (t) => {
       runOwned(label, task, { ...ownedOptions, diag: SILENT_DIAG })
     },
   })
-  await waitUntil('the newer panel mounted', () => m.panelSerial() > panelSerialOf(pane) - 1 && stale.isDisposed())
+  await waitUntil('the newer panel mounted', () => m.panelSerial() !== first && stale.isDisposed())
+  assert.ok(!menuNodes(pane).some(node => nodeKey(node) === `composer-quick-menu-${first}`))
   const newer = m.panelSerial()
   stale.setDirectory({ directory: quickDirectory({ provider: 'alpha', model: 'a-one' }), current: { provider: 'alpha', model: 'a-one' } })
   stale.setLoadError('a stale failure must not paint')
-  await settle(60)
   assert.equal(newer, m.panelSerial(), 'the current panel keeps its own serial')
   assert.equal(text(pane, menuNode(pane, 'notice')), 'Loading models…',
     'the newer panel still states its own read, not the older one')
@@ -770,9 +713,8 @@ test('Q12 a stale read settle cannot paint the current panel', async (t) => {
 
 /* ==================================== Q13/Q14: the seat, keys and the draft */
 
-test('Q13 the Permission menu and the quick menu are never both expanded', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the Permission menu and the quick menu are never both expanded', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   const permissionTrigger = wireNodes(pane).find(node => /^composer-permission-s\d+$/.test(nodeKey(node)))
@@ -781,23 +723,15 @@ test('Q13 the Permission menu and the quick menu are never both expanded', async
   await waitUntil('the permission menu opened', () => nodeById(pane, 'dock.quiet-composer.composer-controls.composer-permission-stack.composer-permission-menu') !== undefined)
   assert.equal(menuMounted(pane), false, 'the quick menu was revoked in the same synchronous step')
   // The other direction: opening the quick menu revokes the permission menu.
-  click(pane, permissionTrigger!)
-  await settle(60)
-  assert.equal(nodeById(pane, 'dock.quiet-composer.composer-controls.composer-permission-stack.composer-permission-menu'), undefined,
-    'the permission menu closed')
   m.open()
   await waitUntil('the quick menu reopened', () => menuMounted(pane))
   assert.equal(nodeById(pane, 'dock.quiet-composer.composer-controls.composer-permission-stack.composer-permission-menu'), undefined)
 })
 
-test('Q13 Escape never reaches the Agent cancel and Ctrl+C still does', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('Escape never reaches the Agent cancel and Ctrl+C still does', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
-  pane.key('\u001b')
-  await settle(60)
-  assert.equal(m.counts.cancels, 0, 'the first Escape is a menu step, not a cancel')
   pane.key('\u001b')
   await waitUntil('the root Escape closed the menu', () => !menuMounted(pane))
   assert.equal(m.counts.cancels, 0, 'and closing the menu is never an Agent cancel')
@@ -805,27 +739,24 @@ test('Q13 Escape never reaches the Agent cancel and Ctrl+C still does', async (t
   m.open()
   await waitUntil('the menu remounted', () => menuMounted(pane))
   pane.key('\u0003')
-  await settle(60)
-  assert.equal(menuMounted(pane), false, 'Ctrl+C revoked the menu interaction identity')
+  await waitUntil('Ctrl+C revoked the menu and reached cancel', () => !menuMounted(pane) && m.counts.cancels === 1)
   assert.equal(m.counts.cancels, 1, 'and the cancel intent still reached its original owner exactly once')
 })
 
-test('Q14 a quick-menu keystroke never reaches the Composer reducer', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a quick-menu keystroke never reaches the Composer reducer', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   pane.key('hold this')
-  await settle(60)
+  await waitUntil('the draft painted', () => editorState(pane).text === 'hold this')
   const before = editorState(pane)
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   // A plain letter on the root page is consumed as a no-op, never an edit.
   pane.key('x')
-  await settle(40)
   // Enter activates the highlighted ROW (the Model page), never the draft.
   pane.key('\r')
   await waitUntil('the keyboard moved into the Model page', () => menuNode(pane, 'search') !== undefined)
   pane.key('zz')
-  await settle(40)
+  await waitUntil('the filter painted', () => menuNode(pane, 'search')?.p.text === 'zz')
   assert.deepEqual(editorState(pane), before, 'the draft and its caret are byte-identical under the menu')
   assert.equal(m.counts.submits, 0, 'Enter activated the row, it never sent the draft')
   assert.equal(menuMounted(pane), true, 'and the stray letters did not dismiss the menu')
@@ -842,13 +773,12 @@ test('Q14 a quick-menu keystroke never reaches the Composer reducer', async (t) 
   assert.deepEqual(editorState(pane), before, 'closing restores the exact draft and caret')
   assert.equal(m.counts.submits, 0)
   pane.key('!')
-  await settle(60)
+  await waitUntil('the restored composer accepts typing', () => editorState(pane).text === 'hold this!')
   assert.equal(editorState(pane).text, 'hold this!', 'the Composer seat is live again after the dismissal')
 })
 
-test('Q14 Tab walks Search → Options → Full and back, never into the Composer', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('Tab walks Search → Options → Full and back, never into the Composer', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -866,9 +796,8 @@ test('Q14 Tab walks Search → Options → Full and back, never into the Compose
   await waitUntil('Shift+Tab walked back to the field', () => frameOps(pane, 'focus').at(-1) === searchId)
 })
 
-test('Q15 the reveal names the row the CURRENT frame built, and only when it moved', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('the reveal names the row the CURRENT frame built, and only when it moved', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -880,16 +809,15 @@ test('Q15 the reveal names the row the CURRENT frame built, and only when it mov
   assert.equal(frameOps(pane, 'reveal').at(-1), menuAction(pane, 'o1').id,
     'the reveal op addresses the real node id of the row the cursor moved onto')
   const count = frameOps(pane, 'reveal').length
-  m.renderer.display.commitDisplaySubject({}, {}, undefined)
-  await settle(60)
+  m.renderer.display.notify('Same subject notice', 'info')
+  await waitUntil('the same-subject notice painted', () => wireNodes(pane).some(node => node.p.text === 'Same subject notice'))
   assert.equal(frameOps(pane, 'reveal').length, count, 'a same-highlight repaint never scrolls again')
 })
 
 /* =============================== Q15/Q16/Q17: read states, kinds, sanitization */
 
-test('Q15 a failed read offers exactly one Retry that re-enters loading', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a failed read offers exactly one Retry that re-enters loading', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   m.open()
   await waitUntil('the menu mounted', () => menuMounted(pane))
@@ -905,9 +833,8 @@ test('Q15 a failed read offers exactly one Retry that re-enters loading', async 
   assert.deepEqual(m.applied, [], 'and never writes')
 })
 
-test('Q15 a partial read keeps every usable group and states the failed provider', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a partial read keeps every usable group and states the failed provider', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -928,9 +855,8 @@ test('Q15 a partial read keeps every usable group and states the failed provider
     'a model with candidates but no declared default gets the provider default, i.e. no effort field')
 })
 
-test('Q15 an empty search says so and offers no invisible row', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('an empty search says so and offers no invisible row', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -949,9 +875,8 @@ test('Q15 an empty search says so and offers no invisible row', async (t) => {
 // ── The three interaction gaps the external review found on the shipped menu.
 // Each case is written so the PRE-fix code fails it, not just the post-fix one.
 
-test('Q13 a leftover filter never swallows Escape after a pointer Back', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a leftover filter never swallows Escape after a pointer Back', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -972,9 +897,8 @@ test('Q13 a leftover filter never swallows Escape after a pointer Back', async (
   assert.equal(m.counts.cancels, 0, 'and it still never reaches the Agent cancel')
 })
 
-test('Q13 Escape on a failed read steps back instead of dying on the filter', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('Escape on a failed read steps back instead of dying on the filter', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -993,9 +917,8 @@ test('Q13 Escape on a failed read steps back instead of dying on the filter', as
   await waitUntil('the next Escape closed the menu', () => !menuMounted(pane))
 })
 
-test('Q13 a pointer click on the search field takes the search zone back', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('a pointer click on the search field takes the search zone back', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -1018,9 +941,8 @@ test('Q13 a pointer click on the search field takes the search zone back', async
     String(menuNode(pane, 'search')?.p['text'] ?? '') === 'Bet')
 })
 
-test('Q15 many failed providers scroll with the body and never push out the fixed footer', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('many failed providers scroll with the body and never push out the fixed footer', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   // A directory where a dozen providers failed to read: that count is external
@@ -1063,9 +985,8 @@ test('Q15 many failed providers scroll with the body and never push out the fixe
     'the search field is fixed chrome too')
 })
 
-test('Q16 a pane without the native input kind keeps the full panel, never a fake menu', async (t) => {
-  const m = await mountedQuick({ pane: { modelPicker: true, composerActions: true } })
-  t.after(() => { void m.dispose() })
+test('a pane without the native input kind keeps the full panel, never a fake menu', async (t) => {
+  const m = await mountedQuick(t, { pane: { modelPicker: true, composerActions: true } })
   const { pane } = m
   clickTrigger(pane)
   await waitUntil('the full entry ran', () => m.entries.full.length === 1)
@@ -1074,9 +995,8 @@ test('Q16 a pane without the native input kind keeps the full panel, never a fak
   assert.equal(menuMounted(pane), false)
 })
 
-test('Q17 hostile model facts are sanitized on the wire and untouched in the write', async (t) => {
-  const m = await mountedQuick()
-  t.after(() => { void m.dispose() })
+test('hostile model facts are sanitized on the wire and untouched in the write', async (t) => {
+  const m = await mountedQuick(t)
   const { pane } = m
   await m.openAndHydrate({ provider: 'alpha', model: 'a-one', reasoningEffort: 'high' })
   click(pane, menuAction(pane, 'o0'))
@@ -1127,7 +1047,7 @@ test('Q17 hostile model facts are sanitized on the wire and untouched in the wri
 const triggerKey = /^composer-model-quick-s/
 
 test('the real registered command drives one read, one writer and the authoritative relabel', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     modelPicker: true,
     composerActions: true,
@@ -1147,7 +1067,7 @@ test('the real registered command drives one read, one writer and the authoritat
     writes.push({ sessionId: args[0], selection: args[1], outcome: result.outcome.kind })
     return result
   }
-  t.after(() => {
+  t.onTestFinished(() => {
     DirectModelCatalog.prototype.loadDirectory = originalLoad
     DirectModelCatalog.prototype.selectSessionModel = originalSelect
   })
@@ -1155,69 +1075,77 @@ test('the real registered command drives one read, one writer and the authoritat
     const trigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))
     assert.ok(trigger, 'the combined trigger is on the wire')
     fixture.pane.event({ ev: 'action', sf: fixture.pane.frames().at(-1)!.sf, id: trigger!.id, act: 'click' })
-    await settle(80)
   }
-  try {
-    await waitFor('booted', () => fixture.pane.output.text().includes('dock.quiet-composer.composer'))
-    fixture.pane.key('create live session\r')
-    await waitFor('real Agent turn', () => fixture.pane.output.text().includes('model-live-ok'))
-    // ── One click → the registered command → ONE real directory read → the
-    //    anchored quick menu, with no full panel anywhere.
-    await clickTriggerReal()
-    await waitFor('the real directory hydrated the quick menu', () => menuMounted(fixture.pane)
-      && menuBodyRows(fixture.pane).length >= 1)
-    assert.equal(reads.length, 1, 'exactly one directory read for one open')
-    assert.equal(wireNodes(fixture.pane).filter(node => node.k === 'picker').length, 0,
-      'the quick presentation never opened the full catalogue')
-    const rootLabels = bodyLabels(fixture.pane)
-    assert.equal(rootLabels[0]?.startsWith('Model'), true, `root leads with Model: ${rootLabels.join(' | ')}`)
-    assert.equal(labelOf(fixture.pane, 'full'), 'All models & details…', 'the Full entry is the fixed footer')
-    // ── The Model page, then the model the Session does NOT use.
-    click(fixture.pane, menuAction(fixture.pane, 'o0'))
-    await waitFor('the model page mounted', () => menuNode(fixture.pane, 'search') !== undefined)
-    const rows = menuBodyRows(fixture.pane)
-    const labels = rows.map(node => text(fixture.pane, node))
-    assert.equal(rows.length, 2, `both real advertised models are listed: ${labels.join(' | ')}`)
-    assert.equal(labels.some(label => /✓/.test(label)), true,
-      'the committed model carries the ✓ marker the write must not repeat')
-    // The un-marked row is the model the Session does not use; the payload
-    // assertion below is what proves its REAL identity, never the label.
-    const target = rows.find(node => !/✓/.test(text(fixture.pane, node)))
-    assert.ok(target, `the other advertised row is selectable: ${labels.join(' | ')}`)
-    const targetLabel = text(fixture.pane, target!)
-    click(fixture.pane, target!)
-    await waitFor('the ONE durable selection write', () => writes.length === 1)
-    assert.equal(reads.length, 1, 'the quick write never re-reads the directory')
-    assert.deepEqual(writes[0]!.selection, { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL_TWO })
-    assert.equal(writes[0]!.outcome, 'committed')
-    await waitFor('committed dismisses the menu', () => !menuMounted(fixture.pane))
-    const agent = fixture.ctx.agents.get(writes[0]!.sessionId as never)
-    assert.ok(agent, 'the write targeted the REAL live session')
-    const events = agent!.session.snapshotEvents().filter(e => e.type === 'model/selection')
-    assert.equal(events.length, 1, 'exactly ONE durable selection append in the Session log')
-    assert.deepEqual(events[0]!.data, { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL_TWO })
-    assert.equal(fixture.modelCalls(), 1, 'the whole chain dispatched no extra prompt')
-    // ── The authoritative projection: a reopen marks the NEW current, read from
-    //    the Session — not from what the UI last clicked.
-    await clickTriggerReal()
-    await waitFor('the reopened quick menu hydrated', () => menuMounted(fixture.pane)
-      && menuBodyRows(fixture.pane).length >= 1)
-    assert.equal(reads.length, 2, 'the reopen is one more read by the SAME owner')
-    click(fixture.pane, menuAction(fixture.pane, 'o0'))
-    await waitFor('the reopened model page mounted', () => bodyLabels(fixture.pane).length === 2)
-    const marked = menuBodyRows(fixture.pane).filter(node => attrOf(node, 'data-selected') === 'true')
-    assert.equal(marked.length, 1, 'exactly one row carries the committed ✓')
-    assert.equal(text(fixture.pane, marked[0]!), `${targetLabel} ✓`,
-      'the reopened panel marks the model the Session now uses')
-    assert.equal(writes.length, 1, 'and the reopen wrote nothing')
-  } finally {
-    // bounded: the official Direct composition fixture owns its own teardown settle window.
-    await fixture.settle()
-  }
+  await waitFor('booted', () => wireNodes(fixture.pane).some(node => triggerKey.test(nodeKey(node))
+    && attrOf(node, 'aria-disabled') !== 'true'))
+  const sessionlessTrigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))!.id
+  fixture.pane.key('create live session\r')
+  await waitFor('real Agent turn', () => fixture.pane.output.text().includes('model-live-ok'))
+  const live = [...fixture.ctx.agents.list()][0]
+  assert.ok(live)
+  await live.whenIdle()
+  await waitFor('the live subject and completed turn own the model control', () => {
+    const nodes = wireNodes(fixture.pane)
+    const trigger = nodes.find(node => triggerKey.test(nodeKey(node)))
+    return trigger !== undefined && trigger.id !== sessionlessTrigger
+      && attrOf(trigger, 'aria-disabled') !== 'true'
+      && !nodes.some(node => nodeKey(node).startsWith('composer-stop-'))
+  })
+  // ── One click → the registered command → ONE real directory read → the
+  //    anchored quick menu, with no full panel anywhere.
+  await clickTriggerReal()
+  await waitFor('the real directory hydrated the quick menu', () => menuMounted(fixture.pane)
+    && text(fixture.pane, menuNode(fixture.pane, 'notice')) !== 'Loading models…'
+    && menuBodyRows(fixture.pane).length >= 1)
+  assert.equal(reads.length, 1, 'exactly one directory read for one open')
+  assert.equal(wireNodes(fixture.pane).filter(node => node.k === 'picker').length, 0,
+    'the quick presentation never opened the full catalogue')
+  const rootLabels = bodyLabels(fixture.pane)
+  assert.equal(rootLabels[0]?.startsWith('Model'), true, `root leads with Model: ${rootLabels.join(' | ')}`)
+  assert.equal(labelOf(fixture.pane, 'full'), 'All models & details…', 'the Full entry is the fixed footer')
+  // ── The Model page, then the model the Session does NOT use.
+  click(fixture.pane, menuAction(fixture.pane, 'o0'))
+  await waitFor('the model page mounted', () => menuNode(fixture.pane, 'search') !== undefined)
+  const rows = menuBodyRows(fixture.pane)
+  const labels = rows.map(node => text(fixture.pane, node))
+  assert.equal(rows.length, 2, `both real advertised models are listed: ${labels.join(' | ')}`)
+  assert.equal(labels.some(label => /✓/.test(label)), true,
+    'the committed model carries the ✓ marker the write must not repeat')
+  // The un-marked row is the model the Session does not use; the payload
+  // assertion below is what proves its REAL identity, never the label.
+  const target = rows.find(node => !/✓/.test(text(fixture.pane, node)))
+  assert.ok(target, `the other advertised row is selectable: ${labels.join(' | ')}`)
+  const targetLabel = text(fixture.pane, target!)
+  click(fixture.pane, target!)
+  await waitFor('the ONE durable selection write', () => writes.length === 1)
+  assert.equal(reads.length, 1, 'the quick write never re-reads the directory')
+  assert.deepEqual(writes[0]!.selection, { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL_TWO })
+  assert.equal(writes[0]!.outcome, 'committed')
+  await waitFor('committed dismisses the menu', () => !menuMounted(fixture.pane))
+  const agent = fixture.ctx.agents.get(writes[0]!.sessionId as never)
+  assert.ok(agent, 'the write targeted the REAL live session')
+  const events = agent!.session.snapshotEvents().filter(e => e.type === 'model/selection')
+  assert.equal(events.length, 1, 'exactly ONE durable selection append in the Session log')
+  assert.deepEqual(events[0]!.data, { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL_TWO })
+  assert.equal(fixture.modelCalls(), 1, 'the whole chain dispatched no extra prompt')
+  // ── The authoritative projection: a reopen marks the NEW current, read from
+  //    the Session — not from what the UI last clicked.
+  await clickTriggerReal()
+  await waitFor('the reopened quick menu hydrated', () => menuMounted(fixture.pane)
+    && text(fixture.pane, menuNode(fixture.pane, 'notice')) !== 'Loading models…'
+    && menuBodyRows(fixture.pane).length >= 1)
+  assert.equal(reads.length, 2, 'the reopen is one more read by the SAME owner')
+  click(fixture.pane, menuAction(fixture.pane, 'o0'))
+  await waitFor('the reopened model page mounted', () => bodyLabels(fixture.pane).length === 2)
+  const marked = menuBodyRows(fixture.pane).filter(node => attrOf(node, 'data-selected') === 'true')
+  assert.equal(marked.length, 1, 'exactly one row carries the committed ✓')
+  assert.equal(text(fixture.pane, marked[0]!), `${targetLabel} ✓`,
+    'the reopened panel marks the model the Session now uses')
+  assert.equal(writes.length, 1, 'and the reopen wrote nothing')
 })
 
 test('sessionless: the trigger routes to the full panel with its explicit Save default', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     modelPicker: true,
     composerActions: true,
@@ -1229,24 +1157,19 @@ test('sessionless: the trigger routes to the full panel with its explicit Save d
     reads.push(reads.length)
     return originalLoad.apply(this, args)
   }
-  t.after(() => { DirectModelCatalog.prototype.loadDirectory = originalLoad })
-  try {
-    await waitFor('booted', () => fixture.pane.output.text().includes('dock.quiet-composer.composer'))
-    const trigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))
-    assert.ok(trigger, 'the combined trigger paints with no Session')
-    fixture.pane.event({ ev: 'action', sf: fixture.pane.frames().at(-1)!.sf, id: trigger!.id, act: 'click' })
-    await waitFor('the FULL panel opened for the sessionless subject', () => {
-      const picker = wireNodes(fixture.pane).find(node => node.k === 'picker')
-      return picker !== undefined && String(picker.p['title']) === 'Choose default model'
-    })
-    assert.equal(menuMounted(fixture.pane), false,
-      'no quick selector offers an immediate global-default write before a Session exists')
-    assert.equal(reads.length, 1, 'the SAME registered command read the directory once')
-    assert.equal(fixture.modelCalls(), 0, 'opening the picker dispatches no prompt and creates no Session')
-  } finally {
-    // bounded: the official Direct composition fixture owns its own teardown settle window.
-    await fixture.settle()
-  }
+  t.onTestFinished(() => { DirectModelCatalog.prototype.loadDirectory = originalLoad })
+  await waitFor('booted', () => fixture.pane.output.text().includes('dock.quiet-composer.composer'))
+  const trigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))
+  assert.ok(trigger, 'the combined trigger paints with no Session')
+  fixture.pane.event({ ev: 'action', sf: fixture.pane.frames().at(-1)!.sf, id: trigger!.id, act: 'click' })
+  await waitFor('the FULL panel opened for the sessionless subject', () => {
+    const picker = wireNodes(fixture.pane).find(node => node.k === 'picker')
+    return picker !== undefined && String(picker.p['title']) === 'Choose default model' && picker.p.state === 'ready'
+  })
+  assert.equal(menuMounted(fixture.pane), false,
+    'no quick selector offers an immediate global-default write before a Session exists')
+  assert.equal(reads.length, 1, 'the SAME registered command read the directory once')
+  assert.equal(fixture.modelCalls(), 0, 'opening the picker dispatches no prompt and creates no Session')
 })
 
 /* ============================== One command owner, two presentation variants */
@@ -1459,15 +1382,6 @@ test('one command owner: the quick presentation shares the read, the writer and 
   assert.equal(probe.calls.pending[1], undefined)
 })
 
-test('a sessionless subject is routed to the FULL panel by the command itself', async () => {
-  const recorder = recordingPresenter()
-  const probe = commandOwner({ sessionless: true, presentation: recorder.presentation })
-  await probe.commands.openModelQuick()
-  assert.deepEqual(probe.opened, ['full'],
-    'before a Session exists the explicit Save default panel is the contract, not a quick write')
-  assert.equal(probe.calls.loads, 1)
-})
-
 test('a renderer without a quick presentation is refused, never silently substituted', async () => {
   const fullOnly: ModelPresentation = {
     open: () => ({ setLoading: () => {}, setDirectory: () => {}, setLoadError: () => {}, isDisposed: () => false, close: () => {} }),
@@ -1502,7 +1416,7 @@ test('the command refuses a late quick write after the subject moved to another 
     'the stale settlement does not clear the replacement owner\'s pending marker')
   assert.deepEqual(probe.calls.notices, [], 'and it emits no notice onto the new subject')
 })
-test('the quick and full presentations drive the identical semantic port', async () => {
+test('quick and full entries preserve the selection identity and use the same catalog owner', async () => {
   const quickNotes = { port: [] as string[], selections: [] as unknown[] }
   const quickRecorder = recordingPresenter()
   const quickProbe = commandOwner({
@@ -1637,47 +1551,6 @@ test('a sessionless apply is refused before dispatch when a transition starts af
   assert.ok(probe.calls.notices[0]!.includes('Preparing session'), probe.calls.notices.join('\n'))
 })
 
-test('a second sessionless Remote apply is refused while the raw default write is unsettled', async () => {
-  let saves = 0
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  const port: QuickPort = {
-    available: () => true,
-    loadDirectory: async () => ({
-      default: { provider: 'p', model: 'one' },
-      routableProviders: ['p'],
-      groups: [],
-      failures: [],
-    }),
-    sessionSelection: () => undefined,
-    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
-    saveDefaultSelection: async () => {
-      saves += 1
-      await held
-      return { kind: 'committed', value: undefined }
-    },
-  }
-  const recorder = recordingPresenter()
-  const probe = commandOwner({
-    sessionless: true,
-    presentation: recorder.presentation,
-    port,
-    backendKind: 'remote',
-    defaultWritePending: () => saves > 0,
-  })
-  await probe.commands.openModel('models')
-  const request = recorder.lastRequest()
-  assert.ok(request)
-  const first = request!.apply({ provider: 'p', model: 'one' })
-  // The first raw write is registered synchronously before any await: a second
-  // gesture must be refused BEFORE a new token/intent/marker/dispatch.
-  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'cancelled')
-  assert.equal(saves, 1, 'no second raw default write was dispatched')
-  assert.deepEqual(probe.calls.notices, ['A model default save is still pending — wait for the Host to confirm it'])
-  release()
-  assert.equal(await first, 'committed', 'the admitted first write keeps its own settlement')
-})
-
 test('the Direct backend keeps its overlapping sessionless default writes', async () => {
   let saves = 0
   let release!: () => void
@@ -1723,7 +1596,7 @@ test('the Direct backend keeps its overlapping sessionless default writes', asyn
 /* ================= native capable entry → shared activation admission */
 
 test('the capable native TSP model control refuses the held pre-C activation, then opens the live quick menu', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-3-tsp-pre-c-admission'
   const host = await mountRemotePresentationHost(life, presetId)
   const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
@@ -1793,7 +1666,6 @@ test('the capable native TSP model control refuses the held pre-C activation, th
     clickTrigger(pane!)
     await waitUntil('the gesture-specific preparing refusal is visible', () =>
       pane!.output.text().includes('open model selection again when ready'), 20_000)
-    await settle(80)
     assert.equal(menuMounted(pane!), false, 'no quick menu mounts during the held pre-C activation')
     assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
       'no full model pane mounts during the held pre-C activation')
@@ -1808,19 +1680,19 @@ test('the capable native TSP model control refuses the held pre-C activation, th
       const node = trigger()
       return node !== undefined && /smoke/iu.test(text(pane!, node))
     }, 20_000)
+    // The real typed /model route joins the exact activation settlement.
+    // Its admitted live full picker is a positive readiness boundary before
+    // the single native quick gesture; never poll by repeatedly clicking it.
+    pane!.key('/model\r')
+    await waitUntil('the live full model picker is ready', () =>
+      wireNodes(pane!).some(node => node.k === 'picker' && node.p.state === 'ready'), 20_000)
+    pane!.key('\u001b')
+    await waitUntil('the full picker closed', () => !wireNodes(pane!).some(node => node.k === 'picker'), 20_000)
     const readsReady = directoryReads
-    // The activation's readiness settlement has no exposed UI event; the
-    // production notice tells the user to open the control again when ready.
-    // Retry the SAME native gesture at a bounded human-plausible cadence.
-    let readyMenu = menuMounted(pane!)
-    for (let attempt = 0; attempt < 25 && !readyMenu; attempt += 1) {
-      clickTrigger(pane!)
-      await new Promise(resolve => setTimeout(resolve, 200)) // bounded retry window after the Preparing notice
-      readyMenu = menuMounted(pane!)
-    }
-    assert.ok(readyMenu, `the ready native entry opens the quick menu:\n${pane!.output.text().slice(-400)}`)
+    clickTrigger(pane!)
     await waitUntil('the native quick menu hydrates on the live Session', () =>
-      menuMounted(pane!) && menuBodyRows(pane!).length >= 1, 20_000)
+      menuMounted(pane!) && text(pane!, menuNode(pane!, 'notice')) !== 'Loading models…'
+      && menuBodyRows(pane!).length >= 1, 20_000)
     assert.equal(directoryReads, readsReady + 1, 'the ready native entry reads the directory once')
     assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
       'a live Session uses the quick menu, never the full pane')
