@@ -1,30 +1,23 @@
 /**
  * Cross-owner proof for a terminal pasted image path: the Client-local intake
- * stages the file's REAL bytes in the existing draft store, and BOTH transport
- * preparations consume those bytes — never the pasted absolute path string.
- *
- * The Remote half runs the production serializer used by the Remote prompt
- * route; the Direct half runs the production Direct message preparation. The
- * file itself is read from the test's own isolated Client directory.
- * @module @xmoon76/dsh-pi-tui/remote-pasted-image-bytes.test
+ * stages the file's REAL bytes in the existing draft store. The production
+ * Remote serializer consumes those bytes, never the Client path string.
+ * Direct durable-byte evidence lives in pasted-image-path-direct-submission.vitest.ts.
+ * @module @xmoon76/dsh-pi-tui/remote-pasted-image-bytes.vitest
  */
 
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { afterEach } from 'node:test'
+import { test } from 'vitest'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
-import { setImageReadForTest } from '../../src/client/media/image/intake.ts'
 import { createPastedImageIntakeOwner } from '../../src/app/surface/pasted-image-intake.ts'
 import type { SubmissionComposerPort } from '../../src/app/submission/composer-port.ts'
-import { prepareUserMessage } from '../../src/app/submission/direct-message-preparation.ts'
 import { preparePrompt } from '../../src/app/submission/prepared-prompt.ts'
 import { RemotePromptSerializerProduction } from '../../src/runtime/remote/prompt-serializer-remote.ts'
 import { PasteRangeTracker, pastedBodySpan } from '../../src/tui/interaction/pasted-path-range.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-
-afterEach(() => { setImageReadForTest(undefined) })
 
 const abort = new AbortController().signal
 
@@ -77,6 +70,7 @@ async function stagedPaste(t: Parameters<typeof testLifecycle>[0]): Promise<{
   assert.ok(span !== undefined)
   const id = tracker.add(span)
   assert.ok(id !== undefined)
+  let completion: Promise<void> | undefined
   const owner = createPastedImageIntakeOwner({
     drafts: { images, files },
     composer: () => composer,
@@ -87,7 +81,7 @@ async function stagedPaste(t: Parameters<typeof testLifecycle>[0]): Promise<{
       currentSessionId: () => 'session-a',
       isCleanedUp: () => false,
       runOwned: (_label, task, options) => {
-        void task().catch((error: unknown) => { options.onError(error) })
+        completion = task().catch((error: unknown) => { options.onError(error); throw error })
       },
     },
   })
@@ -105,9 +99,8 @@ async function stagedPaste(t: Parameters<typeof testLifecycle>[0]): Promise<{
       return true
     },
   })
-  for (let attempt = 0; attempt < 200 && images.size() === 0; attempt += 1) {
-    await new Promise(resolve => setTimeout(resolve, 2))
-  }
+  assert.ok(completion, 'the paste starts an owned read')
+  await completion
   assert.equal(images.size(), 1, 'the real intake staged the file')
   const staged = images.values()[0]!
   assert.deepEqual([...staged.bytes], [...bytes], 'the store holds the REAL file bytes')
@@ -115,7 +108,7 @@ async function stagedPaste(t: Parameters<typeof testLifecycle>[0]): Promise<{
 }
 
 test('the Remote serializer uploads the pasted file BYTES, never the Client path string', async (t) => {
-  const { images, text, placeholder } = await stagedPaste(t)
+  const { images, text, placeholder } = await stagedPaste({ after: t.onTestFinished })
   const serializer = new RemotePromptSerializerProduction()
   const prompt = preparePrompt('session-a', text, { images }, 'req-pasted')
   const preflight = serializer.preflight(prompt)
@@ -130,40 +123,4 @@ test('the Remote serializer uploads the pasted file BYTES, never the Client path
   assert.equal(JSON.stringify(serialized.content).includes('/shot.png'), false,
     'the Client-local absolute path never reaches the wire content')
   assert.ok(text.startsWith(placeholder), 'the submitted text carries the canonical token')
-})
-
-test('the Direct preparation uploads the pasted file BYTES through the same draft', async (t) => {
-  const { images, text } = await stagedPaste(t)
-  let saved: readonly Uint8Array[] = []
-  const message = await prepareUserMessage(text, images, {
-    attachments: {
-      imageLimits: {
-        maxImageBytes: 20 * 1024 * 1024,
-        maxImagesPerMessage: 20,
-        maxMessageImageBytes: 200 * 1024 * 1024,
-        maxImagePixels: 64_000_000,
-        maxImageDimension: 8192,
-        mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-      },
-      async saveImages(inputs) {
-        saved = inputs.map(input => input.data)
-        return inputs.map((input, index) => ({
-          attachmentId: `att-${index + 1}`,
-          mediaType: input.mediaType,
-          bytes: input.data.byteLength,
-          width: 64,
-          height: 48,
-          name: input.name,
-        }))
-      },
-    },
-    llm: { async resolveModelInfo() { return { inputModalities: ['text', 'image'] } } } as never,
-    currentModel: () => ({ provider: 'provider', model: 'model' }),
-    canonicalizeMentions: async (draft) => draft,
-  })
-  assert.equal(saved.length, 1)
-  assert.deepEqual([...saved[0]!], [...pngBytes()], 'the Direct admission received the REAL file bytes')
-  assert.ok(message.content.some(block => block.type === 'image'), 'the draft image becomes a real block')
-  assert.equal(JSON.stringify(message.content).includes('/shot.png'), false,
-    'the Client-local absolute path never reaches the Direct message')
 })

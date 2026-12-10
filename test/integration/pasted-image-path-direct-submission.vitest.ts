@@ -3,11 +3,11 @@
  * Direct application composition (the plan's L6 application evidence: the real
  * runner, the real intake owner, the real SubmissionController and the real
  * Host attachment chain; only the model and the tty are scripted).
- * @module @xmoon76/dsh-pi-tui/pasted-image-path-direct-submission.test
+ * @module @xmoon76/dsh-pi-tui/pasted-image-path-direct-submission.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -16,30 +16,15 @@ import { createDirectTspFixture, waitFor, waitForInputDelivery } from '../suppor
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { readTspBlobMessages } from '../support/tsp-blob-wire.ts'
 
-/** The latest controlled editor text on the wire for `dock.composer`. */
-function latestComposerText(wire: string): string | undefined {
-  let text: string | undefined
-  let seen = false
-  for (const match of wire.matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    const frame = JSON.parse(match[1]!) as { ops: unknown[][] }
-    for (const op of frame.ops) {
-      if (op[0] === 'add') {
-        const node = op[4] as { c?: Array<{ id?: string; p?: { text?: string } }> } | undefined
-        const editor = node?.c?.find(child => child.id === 'dock.composer')
-        if (editor?.p?.text !== undefined) text = editor.p.text
-        seen = true
-      } else if (op[0] === 'set' && op[1] === 'dock.composer' && (op[2] as { text?: string }).text !== undefined) {
-        text = (op[2] as { text: string }).text
-      } else if (op[0] === 'text' && op[1] === 'dock.composer') {
-        text = op[2] === 'append' ? (text ?? '') + (op[3] as string) : (op[3] as string)
-      }
-    }
-  }
-  return seen ? text : undefined
+import { wireNodes } from '../support/tsp-picker-wire.ts'
+
+function latestComposerText(pane: Parameters<typeof wireNodes>[0]): string | undefined {
+  const node = wireNodes(pane).find(node => node.id === 'dock.composer')
+  return node === undefined ? undefined : String(node.p.text ?? '')
 }
 
 test('a real bracketed paste of a local PNG path becomes a durable Direct image block', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['L6', '-PASTED', '-OK'],
     nativeImages: true,
@@ -58,22 +43,24 @@ test('a real bracketed paste of a local PNG path becomes a durable Direct image 
     writeFileSync(pastedPath, png)
 
     await waitForInputDelivery(fixture.pane)
-    assert.equal(latestComposerText(fixture.pane.output.text()) ?? '', '', 'the composer starts empty')
+    assert.equal(latestComposerText(fixture.pane) ?? '', '', 'the composer starts empty')
     // The REAL terminal bytes Tern/Hedr send: bracketed paste + absolute path
     // + one trailing ASCII space.
     fixture.pane.input.type(`\u001b[200~${pastedPath} \u001b[201~`)
     await waitFor('the composer to hold the canonical image token', () =>
-      /\[image #\d+ \(8×8\)\]/u.test(latestComposerText(fixture.pane.output.text()) ?? ''), 25_000)
+      /\[image #\d+ \(8×8\)\]/u.test(latestComposerText(fixture.pane) ?? ''), 25_000)
 
-    const draft = latestComposerText(fixture.pane.output.text()) ?? ''
+    const draft = latestComposerText(fixture.pane) ?? ''
     assert.match(draft, /\[image #\d+ \(8×8\)\]/u, 'the pasted path became the canonical token')
     assert.equal(draft.includes(pastedPath), false, 'the raw client path is gone from the draft')
+    await waitFor('the staged blob', () => fixture.pane.blobIds().includes(expectedBlobId), 25_000)
     assert.equal(fixture.pane.blobIds().includes(expectedBlobId), true,
       'the staged bytes reached the ONE SDK blob sender through the production path')
 
     fixture.pane.input.type('\r')
     await waitFor('the settled prompt write', () => recorder.calls() >= 1, 30_000)
 
+    assert.equal(recorder.calls(), 1)
     const wire = JSON.stringify(prepared[0])
     assert.ok(wire.includes('"type":"image"'), `a real image block was prepared (got ${wire.slice(0, 240)})`)
     assert.equal(wire.includes('[image #'), false, 'no canonical token text reached the model content')

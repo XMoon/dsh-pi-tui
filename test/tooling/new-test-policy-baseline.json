@@ -49,7 +49,6 @@
     "integration/tern-tsp-controller-stale.test.ts": 2,
     "integration/tern-tsp-direct-application.test.ts": 5,
     "integration/tern-tsp-headless-commands.test.ts": 34,
-    "integration/tern-tsp-runner-interactive.test.ts": 14,
     "integration/tern-tsp-runner-teardown.test.ts": 18,
     "runtime/direct/projections-workflow.test.ts": 2,
     "runtime/direct/tern-tsp-preset-runner.test.ts": 12,
