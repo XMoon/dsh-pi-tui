@@ -13,12 +13,13 @@
  *     → TaskPanelItem → TaskBrowserPanel (list / detail / Stop confirmation)
  *     → TaskRuntime notice → TuiApp.notify → the ONE transient notice line.
  *
- * @module @xmoon76/dsh-pi-tui/task-browser-text-safety.test
+ * @module @xmoon76/dsh-pi-tui/task-browser-text-safety.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createTaskRuntime, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
@@ -40,10 +41,6 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
-
 /** Assert the RAW terminal stream carries none of the Host's control bytes.
  *  `\x1b[2J` is checked against a benign-label control (see the success case):
  *  a legitimate full-screen clear would otherwise make the guard vacuous. */
@@ -59,25 +56,32 @@ class JobObservationDouble implements JobObservationPort {
   stopFailure: Error | undefined
   /** Hold `stop` until `releaseStop()` — the late-settlement currentness case. */
   holdStop = false
-  private pendingStop: { resolve: (outcome: JobStopOutcome) => void } | undefined
+  private pendingStop: { promise: Promise<JobStopOutcome>; resolve: (outcome: JobStopOutcome) => void } | undefined
 
   open(): () => void {
     return () => {}
   }
 
-  async stop(_sessionId: string, jobId: string): Promise<JobStopOutcome> {
+  stop(_sessionId: string, jobId: string): Promise<JobStopOutcome> {
     this.stops.push(jobId)
-    if (this.stopFailure !== undefined) throw this.stopFailure
+    if (this.stopFailure !== undefined) return Promise.reject(this.stopFailure)
     if (this.holdStop) {
-      return await new Promise<JobStopOutcome>((resolve) => { this.pendingStop = { resolve } })
+      let resolve!: (outcome: JobStopOutcome) => void
+      const promise = new Promise<JobStopOutcome>(done => { resolve = done })
+      this.pendingStop = { promise, resolve }
+      return promise
     }
-    return this.stopOutcome
+    return Promise.resolve(this.stopOutcome)
   }
 
-  releaseStop(outcome: JobStopOutcome): void {
+  releaseStop(outcome: JobStopOutcome): Promise<JobStopOutcome> {
     const pending = this.pendingStop
+    assert.ok(pending, 'the Stop operation must be dispatched before releasing it')
     this.pendingStop = undefined
-    pending?.resolve(outcome)
+    pending.resolve(outcome)
+    // runOwned registers its synchronous result consumer on this same promise
+    // at dispatch, before this caller awaits it.
+    return pending.promise
   }
 }
 
@@ -103,7 +107,7 @@ interface HarnessOptions {
   readonly subjectCurrent?: () => boolean
 }
 
-function startHarness(options: HarnessOptions = {}): Harness {
+async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
   const vt = new VirtualTerminal(100, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {})
   app.start()
@@ -174,6 +178,7 @@ function startHarness(options: HarnessOptions = {}): Harness {
     publishActivity: () => {},
   })
   tasks.attachTasks(source, { diag: createDiag({ filePath: undefined, stderrLevel: 'off' }), isCleanedUp: () => false })
+  if (options.subagentLabel !== undefined) await vi.waitFor(() => assert.ok(tasks.hasTask('child-a')))
   return { vt, app, tasks, observation, interrupts, notices, stream: () => written.join('') }
 }
 
@@ -193,17 +198,16 @@ async function openBrowserAndStop(harness: Harness): Promise<void> {
   harness.tasks.openTasksBrowser('full')
   await harness.vt.waitForRender()
   harness.vt.sendInput('S')
-  await harness.vt.waitForRender()
+  await waitForFrame(() => harness.vt.getViewport().join('\n'), frame => frame.includes('Y confirm stop'), () => harness.vt.waitForRender(), 'the Stop confirmation is armed')
   harness.vt.sendInput('y')
-  await flush()
+  await vi.waitFor(() => assert.equal(harness.notices.length, 1))
   await harness.vt.waitForRender()
 }
 
 // ── S-02: the real Job Stop notice ─────────────────────────────────────────
 
 test('a hostile Job label never reaches the terminal through a real Task Browser Stop', async () => {
-  const harness = startHarness({ jobLabel: HOSTILE })
-  await flush()
+  const harness = await startHarness({ jobLabel: HOSTILE })
   await openBrowserAndStop(harness)
 
   // The Stop is dispatched exactly ONCE, through the SAME port mutation.
@@ -214,16 +218,13 @@ test('a hostile Job label never reaches the terminal through a real Task Browser
   // its readable content (the sanitized projection, not the raw label).
   assert.ok(stream.includes('stopping echo ok'),
     'the requested notice is painted with the sanitized label')
-  // …while the ONE notice authority still holds the caller's RAW notice text:
-  // the display projection never rewrites the notice source.
   assert.deepEqual(harness.notices, [{ text: `stopping ${HOSTILE}`, kind: 'info' }],
-    'the notice source keeps the official raw label and its info level')
+    'the notice source retains the official raw label and severity')
   harness.app.stop()
 })
 
 test('a hostile Job label never reaches the terminal through a FAILED Stop notice', async () => {
-  const harness = startHarness({ jobLabel: HOSTILE })
-  await flush()
+  const harness = await startHarness({ jobLabel: HOSTILE })
   harness.observation.stopOutcome = { kind: 'rejected', message: 'the registry refused' }
   await openBrowserAndStop(harness)
 
@@ -232,15 +233,13 @@ test('a hostile Job label never reaches the terminal through a FAILED Stop notic
   assertNoHostileBytes(stream, 'rejected Stop')
   assert.ok(stream.includes('could not stop echo ok: the registry refused'),
     'the error notice is painted with the sanitized label and the real reason')
-  assert.deepEqual(harness.notices,
-    [{ text: `could not stop ${HOSTILE}: the registry refused`, kind: 'error' }],
-    'the error level and the raw label are preserved on the notice source')
+  assert.deepEqual(harness.notices, [{ text: `could not stop ${HOSTILE}: the registry refused`, kind: 'error' }],
+    'the notice source retains the official raw label and severity')
   harness.app.stop()
 })
 
 test('a hostile Job label never reaches the terminal through a THROWING Stop dispatch', async () => {
-  const harness = startHarness({ jobLabel: HOSTILE })
-  await flush()
+  const harness = await startHarness({ jobLabel: HOSTILE })
   harness.observation.stopFailure = new Error('kill admission refused')
   await openBrowserAndStop(harness)
 
@@ -249,15 +248,13 @@ test('a hostile Job label never reaches the terminal through a THROWING Stop dis
   assertNoHostileBytes(stream, 'throwing Stop')
   assert.ok(stream.includes('could not stop echo ok: kill admission refused'),
     'the dispatch failure is painted with the sanitized label and the real reason')
-  assert.deepEqual(harness.notices,
-    [{ text: `could not stop ${HOSTILE}: kill admission refused`, kind: 'error' }],
-    'the dispatch failure keeps the raw label and its error level')
+  assert.deepEqual(harness.notices, [{ text: `could not stop ${HOSTILE}: kill admission refused`, kind: 'error' }],
+    'the notice source retains the official raw label and severity')
   harness.app.stop()
 })
 
 test('a benign label is unchanged, so the hostile-byte guard is not vacuous', async () => {
-  const harness = startHarness({ jobLabel: 'plain build' })
-  await flush()
+  const harness = await startHarness({ jobLabel: 'plain build' })
   await openBrowserAndStop(harness)
   const stream = harness.stream()
   // The SAME capture pipeline carries no legitimate `\x1b[2J`, which is what
@@ -269,8 +266,7 @@ test('a benign label is unchanged, so the hostile-byte guard is not vacuous', as
 })
 
 test('Fullscreen SGR Stop and Confirm reach the original TaskRuntime sink once', async () => {
-  const harness = startHarness({ jobLabel: 'plain build' })
-  await flush()
+  const harness = await startHarness({ jobLabel: 'plain build' })
   harness.app.setFullscreen(true)
   await harness.vt.waitForRender()
   harness.tasks.openTasksBrowser('full')
@@ -283,7 +279,7 @@ test('Fullscreen SGR Stop and Confirm reach the original TaskRuntime sink once',
 
   await clickFullscreenAction(harness.vt, 'Stop [')
   await clickFullscreenAction(harness.vt, 'Confirm stop [Y]')
-  await flush()
+  await vi.waitFor(() => assert.equal(harness.notices.length, 1))
   await harness.vt.waitForRender()
   assert.deepEqual(harness.observation.stops, ['job-a'], 'Confirm dispatches the original Stop exactly once')
   assert.ok(harness.notices.some(notice => notice.text === 'stopping plain build'),
@@ -294,8 +290,7 @@ test('Fullscreen SGR Stop and Confirm reach the original TaskRuntime sink once',
 // ── S-03: the symmetric Subagent interrupt notices ─────────────────────────
 
 test('a hostile Subagent label never reaches the terminal through a committed interrupt', async () => {
-  const harness = startHarness({ subagentLabel: HOSTILE, interrupt: async () => ({ kind: 'committed' }) })
-  await flush()
+  const harness = await startHarness({ subagentLabel: HOSTILE, interrupt: async () => ({ kind: 'committed' }) })
   await openBrowserAndStop(harness)
 
   assert.deepEqual([...harness.interrupts], [{ parentSessionId: 'sess-main', childSessionId: 'child-a' }],
@@ -304,16 +299,15 @@ test('a hostile Subagent label never reaches the terminal through a committed in
   assertNoHostileBytes(stream, 'committed interrupt')
   assert.ok(stream.includes('stopping echo ok'), 'the committed notice is painted sanitized')
   assert.deepEqual(harness.notices, [{ text: `stopping ${HOSTILE}`, kind: 'info' }],
-    'the committed notice keeps the raw child label and its info level')
+    'the notice source retains the official raw label and severity')
   harness.app.stop()
 })
 
 test('a hostile Subagent label never reaches the terminal through a rejected interrupt', async () => {
-  const harness = startHarness({
+  const harness = await startHarness({
     subagentLabel: HOSTILE,
     interrupt: async () => ({ kind: 'rejected', reason: { kind: 'error', message: 'denied' } }),
   })
-  await flush()
   await openBrowserAndStop(harness)
 
   assert.deepEqual([...harness.interrupts], [{ parentSessionId: 'sess-main', childSessionId: 'child-a' }])
@@ -321,16 +315,16 @@ test('a hostile Subagent label never reaches the terminal through a rejected int
   assertNoHostileBytes(stream, 'rejected interrupt')
   assert.ok(stream.includes('could not stop echo ok: denied'),
     'the rejection notice is painted with the sanitized label and the real reason')
-  assert.deepEqual(harness.notices, [{ text: `could not stop ${HOSTILE}: denied`, kind: 'error' }])
+  assert.deepEqual(harness.notices, [{ text: `could not stop ${HOSTILE}: denied`, kind: 'error' }],
+    'the notice source retains the official raw label and severity')
   harness.app.stop()
 })
 
 test('a hostile Subagent label never reaches the terminal through an indeterminate interrupt', async () => {
-  const harness = startHarness({
+  const harness = await startHarness({
     subagentLabel: HOSTILE,
     interrupt: async () => ({ kind: 'indeterminate', message: 'carrier went away' }),
   })
-  await flush()
   await openBrowserAndStop(harness)
 
   const stream = harness.stream()
@@ -344,11 +338,10 @@ test('a hostile Subagent label never reaches the terminal through an indetermina
 })
 
 test('a hostile Subagent label never reaches the terminal through a THROWING interrupt dispatch', async () => {
-  const harness = startHarness({
+  const harness = await startHarness({
     subagentLabel: HOSTILE,
     interrupt: async () => { throw new Error('admission refused') },
   })
-  await flush()
   await openBrowserAndStop(harness)
 
   assert.deepEqual([...harness.interrupts], [{ parentSessionId: 'sess-main', childSessionId: 'child-a' }],
@@ -358,18 +351,17 @@ test('a hostile Subagent label never reaches the terminal through a THROWING int
   assert.ok(stream.includes('could not stop echo ok: admission refused'),
     'the onError notice is painted with the sanitized label and the real reason')
   assert.deepEqual(harness.notices, [{ text: `could not stop ${HOSTILE}: admission refused`, kind: 'error' }],
-    'the onError notice keeps the raw label and its error level')
+    'the notice source retains the official raw label and severity')
   harness.app.stop()
 })
 
 test('a superseded parent subject never dispatches the selected child Stop', async () => {
   let current = true
-  const harness = startHarness({
+  const harness = await startHarness({
     subagentLabel: 'plain child',
     interrupt: async () => ({ kind: 'committed' }),
     subjectCurrent: () => current,
   })
-  await flush()
   harness.app.setFullscreen(true)
   await harness.vt.waitForRender()
   harness.tasks.openTasksBrowser('full')
@@ -378,7 +370,6 @@ test('a superseded parent subject never dispatches the selected child Stop', asy
   // The owner generation moves between arming and confirming the Stop.
   current = false
   await clickFullscreenAction(harness.vt, 'Confirm stop [Y]')
-  await flush()
   await harness.vt.waitForRender()
   assert.deepEqual([...harness.interrupts], [],
     'a superseded parent subject must never dispatch the selected child Stop')
@@ -390,15 +381,13 @@ test('a superseded parent subject never dispatches the selected child Stop', asy
 // ── S-04: currentness — a closed browser receives no late notice ────────────
 
 test('a browser closed before the Stop settles receives no late notice', async () => {
-  const harness = startHarness({ jobLabel: HOSTILE })
-  await flush()
+  const harness = await startHarness({ jobLabel: HOSTILE })
   harness.observation.holdStop = true
   harness.tasks.openTasksBrowser('full')
   await harness.vt.waitForRender()
   harness.vt.sendInput('S')
   await harness.vt.waitForRender()
   harness.vt.sendInput('y')
-  await flush()
   harness.vt.waitForRender()
   assert.deepEqual(harness.observation.stops, ['job-a'], 'the Stop really dispatched')
 
@@ -407,8 +396,7 @@ test('a browser closed before the Stop settles receives no late notice', async (
   await harness.vt.waitForRender()
   // …then the authoritative settlement lands: the browser token fence must
   // drop it (no notice for a surface the user already left).
-  harness.observation.releaseStop({ kind: 'requested' })
-  await flush(12)
+  await harness.observation.releaseStop({ kind: 'requested' })
   await harness.vt.waitForRender()
   assert.deepEqual([...harness.notices], [], 'a retired browser must not notify a late settlement')
   assertNoHostileBytes(harness.stream(), 'late settlement')

@@ -1,15 +1,16 @@
 /**
- * FR2 real Fullscreen pointer route: the mounted `TuiApp` + `VirtualTerminal`
+ * Fullscreen pointer route: the mounted `TuiApp` + `VirtualTerminal`
  * SGR mouse path through the REAL Task Center overlay and `TaskBrowserPanel`.
  * Proves a press→repaint→release sequence still commits the pressed Team task
  * (the last-painted gesture identity survives the press-triggered repaint), and
- * the PR-B Owner-approved exits close through the painted `Close [Esc]` spans.
+ * the exits close through the painted `Close [Esc]` spans.
  *
- * @module @xmoon76/dsh-pi-tui/task-center-pointer.test
+ * @module @xmoon76/dsh-pi-tui/task-center-pointer.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createTaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
@@ -25,8 +26,8 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => { disposeStartedApps() })
 
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
+function waitFrame(vt: VirtualTerminal, predicate: (frame: string) => boolean, reason: string): Promise<void> {
+  return waitForFrame(() => vt.getViewport().join('\n'), predicate, () => vt.waitForRender(), reason)
 }
 
 function taskSource(
@@ -142,11 +143,13 @@ async function startTasks(
     publishActivity: () => {},
   })
   tasks.attachTasks(sourceOverride ?? taskSource(subject, descendants), { diag: createDiag({ filePath: undefined, stderrLevel: 'off' }), isCleanedUp: () => false })
-  await flush()
+  if (descendants.length > 0) {
+    await vi.waitFor(() => assert.ok(descendants.every(entry => tasks.hasTask(entry.id))))
+  }
   app.setFullscreen(true)
   await vt.waitForRender()
   tasks.openTasksBrowser('full')
-  await vt.waitForRender()
+  await waitFrame(vt, frame => frame.includes('Close [Esc]'), 'the Task Center is mounted')
   return { vt, app, tasks }
 }
 
@@ -161,7 +164,6 @@ async function clickText(vt: VirtualTerminal, text: string): Promise<void> {
   await vt.waitForRender()
   vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`)
   await vt.waitForRender()
-  await flush(2)
 }
 
 test('real Fullscreen SGR press → repaint → release expands the pressed Team task', async () => {
@@ -253,7 +255,8 @@ test('real Fullscreen job history: Show → history Job → Job Workspace → ba
   assert.ok(expanded.includes('bash · lint') && expanded.includes('bash · failed'))
 
   await clickText(vt, 'bash · failed')
-  await flush(2)
+  await waitFrame(vt, frame => frame.includes('Job · job-3 · bash'), 'the selected Job Workspace mounts')
+  await vi.waitFor(() => assert.deepEqual(observation.opens, ['job-3']))
   const jobFrame = vt.getViewport().join('\n')
   assert.ok(jobFrame.includes('Job · job-3 · bash'), `clicking the history row opens the existing Job Workspace:\n${jobFrame}`)
   assert.deepEqual(observation.opens, ['job-3'])
@@ -269,7 +272,7 @@ test('real Fullscreen job history: Show → history Job → Job Workspace → ba
   assert.ok(!hidden.includes('bash · lint') && !hidden.includes('bash · failed'))
   await clickText(vt, 'Close [Esc]')
   assert.ok(!vt.getViewport().join('\n').includes('[TRACKED]'), 'the painted Close span dismisses the browser')
-  assert.deepEqual(observation.closes, ['job-3'], 'the Job observer is released exactly once')
+  await vi.waitFor(() => assert.deepEqual(observation.closes, ['job-3'], 'the Job observer is released exactly once'))
   app.stop()
 })
 
@@ -301,7 +304,7 @@ test('real Fullscreen 80x10: the painted filter Cancel closes the filter without
   app.stop()
 })
 
-test('real Fullscreen failure attention stays pending until the expanded Job row is physically painted', async () => {
+test('real Fullscreen failure attention stays pending until the expanded Job row is painted in the virtual terminal', async () => {
   const roster = {
     rows: [
       { id: 'job-1', kind: 'bash', label: 'bash · build', status: 'running', startedAt: 1 },
@@ -315,19 +318,17 @@ test('real Fullscreen failure attention stays pending until the expanded Job row
   // The SAME running Job transitions to failed in the live roster.
   roster.rows[0] = { id: 'job-1', kind: 'bash', label: 'bash · failed', status: 'failed', startedAt: 2, finishedAt: 3 }
   for (const listener of roster.listeners) listener({ type: 'changed' })
-  await flush(12)
-  await vt.waitForRender()
+  await waitFrame(vt, frame => frame.includes('!1 unreviewed') && frame.includes('! 1 failed'), 'failed row remains unreviewed while history is collapsed')
   const pending = vt.getViewport().join('\n')
   assert.ok(pending.includes('Show 1 jobs [J]') && pending.includes('!1 unreviewed'),
     `the failure is summarised on the control:\n${pending}`)
   assert.ok(pending.includes('! 1 failed'), 'the footer failure summary is still armed before any row is painted')
 
   await clickText(vt, 'Show 1 jobs')
-  await flush(4)
-  await vt.waitForRender()
+  await waitFrame(vt, frame => frame.includes('bash · failed') && !frame.includes('! 1 failed'), 'the expanded painted row acknowledges failure')
   const painted = vt.getViewport().join('\n')
   assert.ok(painted.includes('bash · failed'), 'the expanded row is painted')
-  assert.ok(!painted.includes('!1 unreviewed'), 'the physically painted row is acknowledged exactly once')
+  assert.ok(!painted.includes('!1 unreviewed'), 'the painted in the virtual terminal row is acknowledged exactly once')
   assert.ok(!painted.includes('! 1 failed'), 'the footer summary drops only after the row is really visible')
 
   // Collapsing and re-opening the acknowledged history never re-arms the
@@ -339,14 +340,13 @@ test('real Fullscreen failure attention stays pending until the expanded Job row
   await vt.waitForRender()
   assert.ok(vt.getViewport().join('\n').includes('bash · failed'), 'the history re-opens')
   assert.ok(!vt.getViewport().join('\n').includes('! 1 failed'), 'an acknowledged row is not a new attention event')
+  roster.rows[0] = { ...roster.rows[0]!, label: 'bash · failed updated' }
   for (const listener of roster.listeners) listener({ type: 'changed' })
-  await flush(8)
-  await vt.waitForRender()
-  assert.ok(!vt.getViewport().join('\n').includes('! 1 failed'), 'a same-roster update never re-arms an acknowledged failure')
+  await waitFrame(vt, frame => frame.includes('bash · failed updated'), 'the current roster refresh repaints the same id')
+  assert.ok(!vt.getViewport().join('\n').includes('! 1 failed'), 'a same-id roster update never re-arms an acknowledged failure')
 
   // Session replacement must not leak the old failure id into the new session.
   tasks.resetTasks()
-  await flush(4)
   assert.deepEqual(tasks.globalRows(), [], 'a reset drops the old roster/attention rows')
   app.stop()
 })

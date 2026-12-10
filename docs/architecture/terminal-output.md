@@ -812,8 +812,8 @@ applications are load-bearing:
   `chromeText()` projection. The Search row is user/query text and is outside
   this boundary. Never sanitize after theme styling, never sanitize the copy
   payload/DTO, and do not add a second single-line helper.
-  Proof: `test/app/task-browser-text-safety.test.ts`,
-  `test/app/task-center-refactor.test.ts`.
+  Proof: `test/app/task-browser-text-safety.vitest.ts`,
+  `test/app/task-center-refactor.vitest.ts`.
 - **Job Command / Output copy.** Output Copy sends the captured
   `JobObservedSnapshot.text` verbatim; Command Copy All sends the original
   `label` byte-exact (whitespace/TAB/CRLF/trailing newline survive); drag sends
