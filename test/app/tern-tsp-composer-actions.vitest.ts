@@ -286,11 +286,10 @@ test('Send refuses an empty draft and shares the actual clear-first Enter and bu
   assert.equal((send.p.attrs as Record<string, unknown>)['aria-disabled'], 'true')
   assert.equal(composerButtons(pane).has('composer-effort'), false)
   click(pane, send)
-  await settle(80) // reason: a refused empty click owes no frame; bounded absence before fresh input
-  assert.equal(calls.submits.length, 0)
   pane.key('hello composer')
   await waitUntil('typed draft and enabled Send', () => renderer.composer.getDraft() === 'hello composer'
     && (composerButtons(pane).get('composer-send')?.p.attrs as Record<string, unknown> | undefined)?.['aria-disabled'] !== 'true')
+  assert.equal(calls.submits.length, 0)
   click(pane, composerButtons(pane).get('composer-send')!)
   await waitUntil('click submit', () => calls.submits.length === 1)
   assert.equal(calls.submits[0]?.text, 'hello composer')
@@ -358,9 +357,10 @@ test('Stop cancels the current busy run without editing its draft, and a retired
   await m.commitStatus(snapshotFor({ busy: false }))
   assert.equal(composerButtons(pane).has('composer-stop'), false)
   click(pane, stop)
-  await settle(80) // reason: the retired idle target owes no frame
+  pane.key(' still editable')
+  await waitUntil('idle composer received input after the retired Stop',
+    () => renderer.composer.getDraft() === 'keep this draft still editable')
   assert.equal(calls.cancels, 1)
-  assert.equal(renderer.composer.getDraft(), 'keep this draft')
 })
 
 test('composer actions: a Stop click from the PREVIOUS session cannot cancel the next busy session', async (t) => {
@@ -387,13 +387,16 @@ test('composer actions: a Stop click from the PREVIOUS session cannot cancel the
     'the epoch-scoped keys give the successor session its OWN node identity')
   // A's click arrives now (after B's frame): address A's retired id directly.
   click(pane, stale!)
-  await settle(80) // reason: rejected event owes no frame; bounded absence observation
+  pane.key('successor session draft')
+  await waitUntil('successor session received the key after the stale click',
+    () => renderer.composer.getDraft() === 'successor session draft')
   assert.equal(calls.cancels, 0,
     'a click minted under session A never cancels session B — the id is not in B\'s view')
   // B's OWN Stop still works: the refusal above was A's id, not a dead control.
   click(pane, freshStop!)
   await waitUntil('successor Stop cancels', () => calls.cancels === 1)
   assert.equal(calls.cancels, 1, 'the CURRENT session\'s Stop cancels exactly once')
+  assert.equal(renderer.composer.getDraft(), 'successor session draft')
 })
 
 test('composer actions: a Stop click from the PREVIOUS run cannot cancel the next run of the SAME session', async (t) => {
@@ -402,7 +405,7 @@ test('composer actions: a Stop click from the PREVIOUS run cannot cancel the nex
   // carries a busy-lifetime serial, so B's button paints under a NEW node id
   // and A's late click resolves to nothing.
   const m = await mountComposerActions(t, { kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'el'] })
-  const { pane, calls } = m
+  const { pane, calls, renderer } = m
   const MODEL = { displayName: 'same-session', id: 's' }
   await m.commitStatus(snapshotFor({ busy: true, model: MODEL }))
   const turnAStop = composerButtons(pane).get('composer-stop')
@@ -418,13 +421,16 @@ test('composer actions: a Stop click from the PREVIOUS run cannot cancel the nex
     'the busy-lifetime serial gives turn B its OWN node identity within one session')
   // A's late click arrives after B's frame: address A's retired id directly.
   click(pane, turnAStop!)
-  await settle(80) // reason: rejected event owes no frame; bounded absence observation
+  pane.key('successor run draft')
+  await waitUntil('successor run received the key after the stale click',
+    () => renderer.composer.getDraft() === 'successor run draft')
   assert.equal(calls.cancels, 0,
     'a click minted under turn A never cancels turn B — the id is not in the current view')
   // B's OWN Stop still works (non-vacuous control).
   click(pane, turnBStop!)
   await waitUntil('successor run cancels', () => calls.cancels === 1)
   assert.equal(calls.cancels, 1, 'turn B\'s own Stop cancels exactly once')
+  assert.equal(renderer.composer.getDraft(), 'successor run draft')
   // A continuous busy commit (no false edge) keeps the SAME identity — the
   // serial tracks RUNS, not status revisions (§4.1's stable-key contract).
   await m.commitStatus(snapshotFor({ busy: true, model: { ...MODEL, displayName: 'updated same session' } }))

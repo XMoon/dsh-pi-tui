@@ -141,11 +141,6 @@ test('hydration blocks edits and submits, retains Loading and cancel, then the n
   // The draft is preserved and untouchable: neither edits nor submits cross.
   harness.input.type('X')
   harness.input.type('\r')
-  // reason: hydration intentionally consumes these keys without emitting a frame or callback.
-  await settle()
-  assert.equal(harness.renderer.composer.getDraft(), 'draft of the outgoing subject',
-    'the fenced composer kept the outgoing draft verbatim')
-  assert.deepEqual(submissions, [], 'no submit crossed the never-lifted fence')
   // The LIFECYCLE intents stay live (the fence must not lock the user in).
   harness.input.type('\u001b')
   // The cancel intent is the completion signal, and the case asserts it:
@@ -153,6 +148,9 @@ test('hydration blocks edits and submits, retains Loading and cancel, then the n
   // the host.
   await awaitFact(() => cancels === 1, 'the cancel intent to reach the host')
   assert.equal(cancels, 1, 'Escape still reaches the cancel intent (fail-closed, never locked)')
+  assert.equal(harness.renderer.composer.getDraft(), 'draft of the outgoing subject',
+    'the fenced composer kept the outgoing draft verbatim')
+  assert.deepEqual(submissions, [], 'no submit crossed the never-lifted fence')
   assert.equal(exits, 0, 'the fence itself never exits the TUI')
   assert.ok(nodes(harness).some(n => n.p.text === 'Loading session…'))
   harness.renderer.display.setTranscript([], undefined, undefined, undefined, undefined, { subject: 'new' })
@@ -400,14 +398,14 @@ test('a refused TSP paste leaves no occurrence, and a blank handover allocates n
   // N01 (the paste half) + the blank rule: the refusal happens BEFORE the
   // clear, so the draft/caret survive and the recall never saw the input.
   let admit = false
+  let admissionReads = 0
   let remembered = 0
   const sent: Sent[] = []
   const harness = await mountPane(t, (text, _request, scopeToken) => {
     sent.push({ text, gesture: String(_request), scopeToken })
-  }, { admitPastedPathDelivery: () => admit, shouldRememberInput: () => { remembered += 1; return true } })
+  }, { admitPastedPathDelivery: () => { admissionReads += 1; return admit }, shouldRememberInput: () => { remembered += 1; return true } })
   await recordEnter(harness, '/tmp/shot.png')
-  // reason: refused delivery emits no submission callback; observe the unchanged draft and policy sink.
-  await settle(200)
+  await awaitFact(() => admissionReads === 1, 'the first Enter reached paste admission and was refused')
   assert.equal(sent.length, 0, 'a paste still attaching submits nothing')
   assert.equal(remembered, 0, 'refusal never reaches recall admission')
   assert.equal(composerProps(harness).text, '/tmp/shot.png')
@@ -418,6 +416,7 @@ test('a refused TSP paste leaves no occurrence, and a blank handover allocates n
   harness.input.type('\r')
   await awaitFact(() => sent.length === 1, 'the retried submit')
   assert.equal(sent[0]!.text, '/tmp/shot.png')
+  assert.equal(admissionReads, 2)
   assert.equal(remembered, 1)
   assert.equal(typeof sent[0]!.scopeToken, 'number',
     'the retry is a REAL accepted occurrence (the refusal left no trace)')

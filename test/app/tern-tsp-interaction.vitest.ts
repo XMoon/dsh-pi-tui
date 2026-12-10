@@ -1609,23 +1609,29 @@ test('the Review buttons admit only their own exact current node; Back keeps dra
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: 'layer.modal-1.review-9.submit', act: 'review-submit' })
     let settled = false
     void answers.then(() => { settled = true })
-    await waitForKeyDeliveryWindow()
-    assert.equal(settled, false, 'a mismatched node/action pair never commits')
     // Back leaves Review, and re-entering it mints a NEW row: the old Submit id
     // is then a node of a superseded visit.
     const back = wireNodes(harness.pane).find(node => node.k === 'button' && node.id.endsWith('.back'))
     assert.ok(back !== undefined, 'Review paints a real Back button')
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: back.id, act: 'review-back' })
     await nativeFormReady(harness.pane, 'Back returned to the question')
+    assert.equal(settled, false, 'a mismatched node/action pair never commits')
     assert.deepEqual((nativeForm(harness.pane).p.answers as Record<string, unknown>)['q-0'], 'o-0',
       'Back kept the draft (it is a presentation move, not a reset)')
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: nativeForm(harness.pane).id, act: 'submit' })
     await waitFor(() => wireNodes(harness.pane).some(node => node.k === 'button' && node.id.endsWith('.submit') && node.id !== submit.id),
       'the revisited Review is a NEW node id')
+    const revisited = wireNodes(harness.pane).find(node => node.k === 'button' && node.id.endsWith('.submit'))!
+    const currentBack = await waitForButton(harness.pane, '.back')
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: submit.id, act: 'review-submit' })
-    await waitForKeyDeliveryWindow()
+    harness.pane.event({ ev: 'action', sf: BASE_SF, id: currentBack.id, act: 'review-back' })
+    await nativeFormReady(harness.pane, 'current Back after the stale Submit')
     assert.equal(settled, false, 'the superseded Review button is inert')
-    const fresh = wireNodes(harness.pane).find(node => node.k === 'button' && node.id.endsWith('.submit'))!
+    assert.deepEqual((nativeForm(harness.pane).p.answers as Record<string, unknown>)['q-0'], 'o-0')
+    harness.pane.event({ ev: 'action', sf: BASE_SF, id: nativeForm(harness.pane).id, act: 'submit' })
+    await waitFor(() => wireNodes(harness.pane).some(node => node.k === 'button' && node.id.endsWith('.submit') && node.id !== revisited.id),
+      'the current Review opened after Back')
+    const fresh = await waitForButton(harness.pane, '.submit')
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: fresh.id, act: 'review-submit' })
     assert.deepEqual(await answers, [{ id: 'q7', selected: ['a'] }])
   } finally {
@@ -1812,12 +1818,11 @@ test('the approval Allow/Deny buttons settle the ORIGINAL promise once, and noth
     const successorSettles: ApprovalOutcome[] = []
     void successor.then(value => { successorSettles.push(value) })
     await waitFor(() => toolNode(harness.pane)?.id !== undefined && toolNode(harness.pane)?.id !== tool.id, 'the successor has its own current id')
-    harness.pane.event({ ev: 'action', sf: BASE_SF, id: tool.id, act: 'deny' })
-    await waitForKeyDeliveryWindow()
-    assert.deepEqual(successorSettles, [])
     const current = toolNode(harness.pane)!
+    harness.pane.event({ ev: 'action', sf: BASE_SF, id: tool.id, act: 'allow' })
     harness.pane.event({ ev: 'action', sf: BASE_SF, id: current.id, act: 'deny' })
     assert.equal(await successor, 'rejected')
+    assert.deepEqual(successorSettles, ['rejected'])
     assert.deepEqual(settles, ['allowed-once'], 'a repeated click on the retired tool cannot settle twice')
   } finally {
     await harness.dispose()

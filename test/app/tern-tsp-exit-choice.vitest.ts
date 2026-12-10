@@ -252,16 +252,13 @@ test('TSP native choice: Esc means Stay and a stale-epoch pointer event is dropp
     const select = (option: ExitChoiceOption): void => { selections.push(option) }
     h.renderer.exitChoice.open(choiceModel(select))
     await waitFor(() => exitOptionIds(h).length === 3, 'the choice opened')
-    const staleId = exitOptionIds(h).find(id => id.endsWith('.opt-1'))!
+    const oldIds = exitOptionIds(h)
+    const staleId = oldIds.find(id => id.endsWith('.opt-0'))!
     // A phase update bumps the frame epoch: the old button id is unreachable.
     h.renderer.exitChoice.update(choiceModel(select))
-    await waitFor(() => exitOptionIds(h).length === 3 && exitOptionIds(h).every(id => id !== staleId), 'the repaint minted three new ids')
-    h.pane.event({ ev: 'action', sf: SURFACE_ID, id: staleId, act: EXIT_ACTION })
-    // reason: bounded negative-observation window — a dropped stale action has
-    // no positive sink to await; the window covers one event dispatch.
-    await new Promise(resolve => setTimeout(resolve, 60))
-    assert.deepEqual(selections, [], 'a superseded frame click performs no action')
+    await waitFor(() => exitOptionIds(h).length === 3 && exitOptionIds(h).every(id => !oldIds.includes(id)), 'the repaint minted three new ids')
     const currentStop = exitOptionIds(h).find(id => id.endsWith('.opt-1'))!
+    h.pane.event({ ev: 'action', sf: SURFACE_ID, id: staleId, act: EXIT_ACTION })
     // External review P2: a real button is an action, not a focus-then-confirm
     // list row. The FIRST current-epoch click must activate.
     h.pane.event({ ev: 'action', sf: SURFACE_ID, id: currentStop, act: EXIT_ACTION })

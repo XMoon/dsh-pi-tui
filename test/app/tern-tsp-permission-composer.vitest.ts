@@ -232,15 +232,13 @@ test('permission menu: an old expansion identity can never dispatch after close/
   await waitUntil('old menu closed', () => permissionOptions(pane).length === 0)
   click(pane, permissionTrigger(pane)) // reopen => a NEW menuEpoch
   await waitUntil('new menu opened', () => permissionOptions(pane).length === 3)
+  const currentFullAccess = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))!
+  assert.notEqual(currentFullAccess.id, oldOption!.id)
+  const fresh = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Read Only'))!
   click(pane, oldOption!) // a stale node id from the previous expansion
-  await settle(80) // reason: retired click owes no frame; observe absence before the fresh positive control
-  assert.deepEqual(m.calls.selects, [], 'the old expansion id cannot dispatch a write')
-  assert.equal(permissionOptions(pane).length, 3, 'the current menu stays open')
-  const fresh = permissionOptions(pane).find(node => textOf(pane, node).startsWith('Full Access'))!
-  assert.notEqual(fresh.id, oldOption!.id)
   click(pane, fresh)
   await waitUntil('fresh option accepted', () => m.calls.selects.length === 1 && permissionOptions(pane).length === 0)
-  assert.deepEqual(m.calls.selects, ['danger-full-access'])
+  assert.deepEqual(m.calls.selects, ['read-only'], 'only the current, distinct option writes')
 })
 
 test('permission menu: hydration closes it, and a stale option then cannot act', async (t) => {
