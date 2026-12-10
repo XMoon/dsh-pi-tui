@@ -605,6 +605,8 @@ test('a live SGR wheel keeps Enter on the selected painted Quick row', async () 
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
 
+  h.app.setDraft('a draft line')
+  await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B') // enter Quick through the effective editor binding
   await h.vt.waitForRender()
   const before = h.band()
@@ -619,6 +621,9 @@ test('a live SGR wheel keeps Enter on the selected painted Quick row', async () 
   const after = h.band()
   assert.match(strip(rawView(h.vt)[after.identity]!), /showing 2-4\/5$/, `the wheel advances the painted window:\n${view(h.vt)}`)
   assert.match(strip(after.items[0]!), /^> .*bash · test/, `selection moves to the visible edge row:\n${view(h.vt)}`)
+  h.vt.sendInput('x')
+  await h.vt.waitForRender()
+  assert.equal(h.app.getDraft(), 'a draft line', 'wheel and ordinary Quick input never change the hidden draft')
 
   h.vt.sendInput('\r')
   await h.vt.waitForRender()

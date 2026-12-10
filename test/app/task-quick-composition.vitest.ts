@@ -23,12 +23,12 @@
  *   passive window acknowledges NOTHING; and a display seam without Task Center
  *   support mounts nothing.
  *
- * @module @xmoon76/dsh-pi-tui/task-quick-composition.test
+ * @module @xmoon76/dsh-pi-tui/task-quick-composition.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Text, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createTaskRuntime, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
@@ -55,10 +55,6 @@ const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecy
 afterEach(() => {
   disposeStartedApps()
 })
-
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
 
 /** The painted frame, sequence-free: every assertion below reads what the
  *  terminal actually shows, and the helpers project each row through the same
@@ -125,7 +121,7 @@ interface QuickHarness {
   releaseCatalog(): void
 }
 
-function startQuick(options: {
+async function startQuick(options: {
   cols?: number
   rows?: number
   taskRead?: boolean
@@ -139,7 +135,7 @@ function startQuick(options: {
    *  `SurfaceHost`, so the accessory's coexistence with the public slot is
    *  witnessed on the painted frame. */
   widgetBelow?: string
-}): QuickHarness {
+}): Promise<QuickHarness> {
   const columns = options.cols ?? 120
   const terminalRows = options.rows ?? 40
   const vt = new VirtualTerminal(columns, terminalRows)
@@ -238,13 +234,14 @@ function startQuick(options: {
   const releaseCatalog = (): void => {
     for (const release of pendingCatalogReads.splice(0)) release()
   }
+  await vt.waitForRender()
   return { vt, app, tasks, roster, attention, descendants, band, editor, releaseCatalog }
 }
 
 // ── B4A-01: the passive projection reaches the frame with no browser open ──
 
 test('the Job roster paints below the editor with NO Task Browser open', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     roster: [
       job('j1', 'build', 'running'),
       job('j2', 'test', 'running', 'pwsh'),
@@ -252,7 +249,6 @@ test('the Job roster paints below the editor with NO Task Browser open', async (
       job('j4', 'review', 'running', 'subagent'),
     ],
   })
-  await flush()
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -289,11 +285,10 @@ test('the Job roster paints below the editor with NO Task Browser open', async (
 })
 
 test('the Jobs-only fallback (no subagent catalog) also paints below the editor', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     taskRead: false,
     roster: [job('j1', 'build', 'running'), job('j2', 'deploy', 'failed')],
   })
-  await flush()
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -308,8 +303,7 @@ test('the Jobs-only fallback (no subagent catalog) also paints below the editor'
 })
 
 test('a transient roster read failure keeps the RETAINED rows', async () => {
-  const h = startQuick({ taskRead: false, roster: [job('j1', 'build', 'running')] })
-  await flush()
+  const h = await startQuick({ taskRead: false, roster: [job('j1', 'build', 'running')] })
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -324,28 +318,8 @@ test('a transient roster read failure keeps the RETAINED rows', async () => {
   assert.match(strip(h.band().items[0]!), /bash · build\s+‣ Running$/)
 })
 
-test('the coordinator path (semantic Task read) feeds the SAME window', async () => {
-  const h = startQuick({
-    roster: [job('j1', 'build', 'running')],
-    descendants: [{
-      kind: 'child', id: 'child-a', label: 'review', mode: 'continuable',
-      activity: 'running', hasChildren: false, parentId: '', depth: 1,
-    } as unknown as TaskSubagentEntry],
-  })
-  await flush()
-  await h.vt.waitForRender()
-  await h.vt.waitForRender()
-  // B4-B: hidden by default; the production entry opens the ACTIVE frame.
-  assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
-  await h.vt.waitForRender()
-  const band = h.band()
-  assert.ok(band.identity >= 0, `the coordinator commit must reach the accessory:\n${view(h.vt)}`)
-  const painted = band.items.map(line => `${line.trimEnd()}`)
-  assert.ok(painted.some(line => /subagent · review/.test(line)), `the descendant row must paint:\n${view(h.vt)}`)
-})
-
 test('a Workflow-scoped Task Browser never narrows the resident window', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     roster: [job('j1', 'build', 'running')],
     descendants: [
       {
@@ -358,7 +332,6 @@ test('a Workflow-scoped Task Browser never narrows the resident window', async (
       },
     ] as unknown as TaskSubagentEntry[],
   })
-  await flush()
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -370,7 +343,6 @@ test('a Workflow-scoped Task Browser never narrows the resident window', async (
     kind: 'open-phase-agents', runId: 'run-1', name: 'wf', phaseLabel: 'Phase 1', childIds: ['c1'],
   })
   await h.vt.waitForRender()
-  await flush(2)
   await h.vt.waitForRender()
   assert.ok(view(h.vt).includes('Workflow · wf · Phase 1 · 1 agent'), `the modal is scoped:\n${view(h.vt)}`)
   // B4-B: the modal open displaced the ACTIVE accessory (owner displacement,
@@ -379,7 +351,6 @@ test('a Workflow-scoped Task Browser never narrows the resident window', async (
   // (never the Workflow dataset scope).
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
-  await flush(2)
   assert.equal(h.app.enterTaskQuick(), true, 'the entry must admit the resident projection')
   await h.vt.waitForRender()
   const resident = itemRows(h.vt)
@@ -389,7 +360,7 @@ test('a Workflow-scoped Task Browser never narrows the resident window', async (
 })
 
 test('the window paints the PROJECTED activity in tree order, never a running lie', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     roster: [],
     descendants: [
       {
@@ -402,7 +373,6 @@ test('the window paints the PROJECTED activity in tree order, never a running li
       },
     ] as unknown as TaskSubagentEntry[],
   })
-  await flush()
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -414,23 +384,6 @@ test('the window paints the PROJECTED activity in tree order, never a running li
   // is never relabelled to match its running descendant.
   assert.match(items[0]!, /subagent · parent · continuable\s+‣ Inactive$/)
   assert.match(items[1]!, /subagent · child · continuable\s+‣ Running$/)
-})
-
-test('a session reset clears the window with the rest of the Task Center state', async () => {
-  const h = startQuick({ taskRead: false, roster: [job('j1', 'build', 'running')] })
-  await flush()
-  await h.vt.waitForRender()
-  await h.vt.waitForRender()
-  // B4-B: hidden by default; the production entry opens the ACTIVE frame.
-  assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
-  await h.vt.waitForRender()
-  assert.equal(itemRows(h.vt).length, 1)
-  h.tasks.resetTasks()
-  await h.vt.waitForRender()
-  await h.vt.waitForRender()
-  assert.deepEqual(itemRows(h.vt), [], `the new session must not inherit the old rows:\n${view(h.vt)}`)
-  assert.equal(rowOf(h.vt, 'Task Quick'), -1, 'no orphan identity row after the reset')
-  assert.equal(h.app.getDraft(), '', 'the reset itself never touches the draft')
 })
 
 // ── B4A-05: the frozen size matrix ─────────────────────────────────────────
@@ -446,7 +399,7 @@ test('the 3/1/0 ladder on the frozen matrix, editor/footer/transcript preserved'
     [44, 20, 3],
   ]
   for (const [cols, rows, expected] of sizes) {
-    const h = startQuick({
+    const h = await startQuick({
       cols,
       rows,
       taskRead: false,
@@ -460,7 +413,6 @@ test('the 3/1/0 ladder on the frozen matrix, editor/footer/transcript preserved'
         job('j4', 'lint', 'running'),
       ],
     })
-    await flush()
     await h.vt.waitForRender()
       await h.vt.waitForRender()
     // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -515,11 +467,10 @@ test('the fullscreen root keeps a real transcript viewport beside the window', a
     [44, 20, 3],
   ]
   for (const [cols, rows, expected] of cells) {
-    const h = startQuick({ cols, rows, taskRead: false, roster: [
+    const h = await startQuick({ cols, rows, taskRead: false, roster: [
       job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
       job('j4', 'deploy', 'running'),
     ] })
-    await flush()
       h.app.setFullscreen(true)
     await h.vt.waitForRender()
     // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -545,28 +496,10 @@ test('the fullscreen root keeps a real transcript viewport beside the window', a
   }
 })
 
-test('an extreme frame degrades to ZERO rows instead of eating the transcript', async () => {
-  const h = startQuick({ cols: 80, rows: 6, taskRead: false, roster: [
-    job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
-  ] })
-  await flush()
-  await h.vt.waitForRender()
-  await h.vt.waitForRender()
-  // B4-B: the frame has no room for a task row, so the production entry
-  // DECLINES (the zero-row contract) and the accessory never paints.
-  assert.equal(h.app.enterTaskQuick(), false, 'a 0-grant frame must decline the entry')
-  await h.vt.waitForRender()
-  assert.deepEqual(itemRows(h.vt), [], `a frame with no room paints nothing:\n${view(h.vt)}`)
-  assert.equal(rowOf(h.vt, 'Task Quick'), -1, 'no orphan identity row without a task row')
-  assert.ok(rowOf(h.vt, '❯') >= 0, 'the editor seat still owns its rows')
-  h.app.dispose()
-})
-
 test('a nonempty multi-line draft never invades the transcript floor', async () => {
-  const h = startQuick({ cols: 80, rows: 10, taskRead: false, roster: [
+  const h = await startQuick({ cols: 80, rows: 10, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
   ] })
-  await flush()
   h.app.setEditorText('first\nsecond\nthird')
   await h.vt.waitForRender()
   await h.vt.waitForRender()
@@ -587,7 +520,7 @@ test('a nonempty multi-line draft never invades the transcript floor', async () 
 })
 
 test('a superseded session late catalog result never paints into the new session', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     holdCatalog: true,
     roster: [job('j1', 'build', 'running')],
     descendants: [{
@@ -595,7 +528,6 @@ test('a superseded session late catalog result never paints into the new session
       activity: 'running', hasChildren: false, parentId: '', depth: 1,
     } as unknown as TaskSubagentEntry],
   })
-  await flush()
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
@@ -610,7 +542,6 @@ test('a superseded session late catalog result never paints into the new session
   assert.deepEqual(itemRows(h.vt), [], `the new session starts empty:\n${view(h.vt)}`)
   // The OLD read now settles with its old-session snapshot: it must not paint.
   h.releaseCatalog()
-  await flush(4)
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   assert.deepEqual(itemRows(h.vt), [], `a stale catalog result must never reach the new session:\n${view(h.vt)}`)
@@ -618,7 +549,7 @@ test('a superseded session late catalog result never paints into the new session
 
 // ── B4A-03: Question attention, driven through the REAL controller ─────────
 
-test('the production Question controller subscription reaches the painted window', async () => {
+test('the production Question controller subscription reaches the painted window', async ({ onTestFinished }) => {
   const QUESTIONS: readonly AskUserQuestionItem[] = [{ id: 'q1', question: 'Use staging or production?' }]
   const SESSION = 'sess-main'
   const CALL = 'call-continued'
@@ -654,6 +585,7 @@ test('the production Question controller subscription reaches the painted window
     isAdmissibleSession: sessionId => sessionId === SESSION,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
   })
+  onTestFinished(() => controller.dispose())
   const publishAttention = (): void => {
     app.setQuestionAttention(controller.attentionRows().filter(row => row.presentation === 'parked').length)
   }
@@ -687,7 +619,6 @@ test('the production Question controller subscription reaches the painted window
     tasks.refreshAttentionRows()
   })
   controller.attach()
-  await flush()
   await vt.waitForRender()
 
   // Cold discovery with authority exposing a CONTINUED call: the controller
@@ -700,7 +631,6 @@ test('the production Question controller subscription reaches the painted window
   }
   for (const listener of [...subscribers]) listener()
   controller.reconcile()
-  await flush()
   await vt.waitForRender()
   // B4-B: the ACTIVE frame under test — the parked row paints on entry.
   assert.equal(app.enterTaskQuick(), true, 'the production entry must admit a real projection')
@@ -712,9 +642,7 @@ test('the production Question controller subscription reaches the painted window
   // The user reopens it: the controller's own subscription moves it to `visible`
   // (the flow owns the editor seat) and the resident window must drop it.
   assert.equal(controller.reopen(SESSION, CALL), true)
-  await flush()
   await vt.waitForRender()
-  await flush(2)
   assert.deepEqual(itemRows(vt), [], `a visible Question never duplicates into the window:\n${view(vt)}`)
   assert.ok(!view(vt).includes('? 1 awaiting'), 'the parked count returns to zero')
   subscription()
@@ -723,7 +651,7 @@ test('the production Question controller subscription reaches the painted window
 // ── B4A-03: Question attention ─────────────────────────────────────────────
 
 test('a PARKED Question is its own typed row and a VISIBLE one never duplicates', async () => {
-  const h = startQuick({ taskRead: false, roster: [], })
+  const h = await startQuick({ taskRead: false, roster: [], })
   h.attention.push({ sessionId: 'sess-main', callId: 'c1', questions: [{ id: 'q1', question: 'Continue with the deploy?' }], presentation: 'parked' })
   // The Question controller's own two publications for one attention change:
   // the Task Center rows (`TaskRuntime.refreshAttentionRows`) and the footer
@@ -752,55 +680,11 @@ test('a PARKED Question is its own typed row and a VISIBLE one never duplicates'
 
 // ── B4A-04 / B4A-06: the pointer and the acknowledgement ledger ────────────
 
-test('the alt screen delivers a real SGR wheel to the painted window only', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
-    job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
-    job('j4', 'deploy', 'running'), job('j5', 'audit', 'running'),
-  ] })
-  await flush()
-  await h.vt.waitForRender()
-  h.app.setEditorText('a draft line')
-  h.app.setFullscreen(true)
-  await h.vt.waitForRender()
-  // B4-B: hidden by default; the production entry opens the ACTIVE frame.
-  assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
-  await h.vt.waitForRender()
-  const before = h.band()
-  assert.match(strip(rawView(h.vt)[before.identity]!), /showing 1-3\/5$/)
-  const firstItemRow = before.identity + 1
-  // ONE native SGR wheel notch DOWN over the first painted task row.
-  h.vt.sendInput(`\x1b[<65;5;${firstItemRow + 1}M`)
-  await h.vt.waitForRender()
-  await h.vt.waitForRender()
-  await flush(2)
-  await h.vt.waitForRender()
-  const after = h.band()
-  assert.match(strip(rawView(h.vt)[after.identity]!), /showing 2-4\/5$/, `the wheel must move the window:\n${view(h.vt)}`)
-  assert.match(strip(after.items[0]!), /bash · test\s+‣ Running$/)
-  // The editor draft and the transcript viewport are untouched by the wheel.
-  assert.equal(h.app.getDraft(), 'a draft line', 'the wheel must never touch the draft')
-  // B4-B: the accessory is ACTIVE, so a printable key is a consumed no-op IN
-  // Quick — the background editor never receives it (plan §1.3).
-  h.vt.sendInput('x')
-  await h.vt.waitForRender()
-  assert.equal(h.app.getDraft(), 'a draft line', 'a printable key while ACTIVE never reaches the editor')
-  // Exit (Esc) and the editor owns the keyboard again.
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  h.vt.sendInput('x')
-  await h.vt.waitForRender()
-  assert.equal(h.app.getDraft(), 'a draft linex', 'the editor still owns the keyboard after Quick leaves')
-  // B4-B: the accessory left (Esc), so nothing owns a band any more — the
-  // final wheel lands on the transcript with no Quick window to move.
-  assert.equal(h.band().identity, -1, 'the accessory is hidden after its Esc')
-})
-
 test('a wheel on the window never scrolls the transcript behind it, boundary included', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
     job('j4', 'deploy', 'running'), job('j5', 'audit', 'running'), job('j6', 'docs', 'running'),
   ] })
-  await flush()
   // A scrollable transcript behind the window: an unconsumed wheel WOULD move it.
   h.app.setTranscript(Array.from({ length: 40 }, (_, index) => ({
     kind: 'assistant' as const, turn: index, text: `history row ${index}`,
@@ -819,7 +703,6 @@ test('a wheel on the window never scrolls the transcript behind it, boundary inc
   // At the window's TOP boundary an upward wheel must stay with the window.
   h.vt.sendInput(`\x1b[<64;5;${band.identity + 2}M`)
   await h.vt.waitForRender()
-  await flush(2)
   await h.vt.waitForRender()
   const afterUp = h.app.fullscreenScrollForTest()!
   assert.equal(afterUp.scrollTop, before.scrollTop, `the transcript must not move under a boundary wheel:\n${view(h.vt)}`)
@@ -828,11 +711,10 @@ test('a wheel on the window never scrolls the transcript behind it, boundary inc
 })
 
 test('a resize that has not been repainted refuses the wheel, then resolves against the new frame', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
     job('j4', 'deploy', 'running'),
   ] })
-  await flush()
   // B4-B: hidden by default; the production entry opens the ACTIVE frame.
   assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
   await h.vt.waitForRender()
@@ -852,7 +734,6 @@ test('a resize that has not been repainted refuses the wheel, then resolves agai
   h.vt.resize(120, 8)
   h.vt.sendInput(`\x1b[<65;5;${itemRow + 1}M`)
   await h.vt.waitForRender()
-  await flush(2)
   await h.vt.waitForRender()
   // The repainted frame proves the refusal: the window is still at its first row
   // (an accepted stale wheel would have moved it to `2-2/4`).
@@ -866,11 +747,10 @@ test('a resize that has not been repainted refuses the wheel, then resolves agai
 })
 
 test('a stale width resize still owns the in-band wheel: the transcript never scrolls', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
     job('j4', 'deploy', 'running'), job('j5', 'audit', 'running'),
   ] })
-  await flush()
   // A scrollable transcript behind the window: an unconsumed wheel WOULD move it.
   h.app.setTranscript(Array.from({ length: 40 }, (_, index) => ({
     kind: 'assistant' as const, turn: index, text: `history row ${index}`,
@@ -889,24 +769,21 @@ test('a stale width resize still owns the in-band wheel: the transcript never sc
   // over the painted band of the old frame.
   h.vt.resize(100, 40)
   h.vt.sendInput(`\x1b[<64;5;${itemRow + 1}M`)
-  await flush(1)
   const mid = h.app.fullscreenScrollForTest()!
   assert.equal(mid.scrollTop, before.scrollTop,
     'a stale in-band wheel must not fall through and scroll the transcript')
   assert.equal(mid.isFollowingEnd, before.isFollowingEnd, 'the follow state must not flip')
   // After the repaint the window's own anchor is unchanged as well.
   await h.vt.waitForRender()
-  await flush(2)
   assert.deepEqual(itemRows(h.vt).map(line => line.split(/\s+‣\s+/)[0]), windowBefore.map(line => line.split(/\s+‣\s+/)[0]))
   assert.equal(h.app.fullscreenScrollForTest()!.scrollTop, before.scrollTop, 'the transcript is still untouched')
 })
 
 test('an emptied roster owns its band until the blank frame is painted', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
     job('j4', 'deploy', 'running'),
   ] })
-  await flush()
   // A scrollable transcript behind the window: an unconsumed wheel WOULD move it.
   h.app.setTranscript(Array.from({ length: 40 }, (_, index) => ({
     kind: 'assistant' as const, turn: index, text: `history row ${index}`,
@@ -925,14 +802,12 @@ test('an emptied roster owns its band until the blank frame is painted', async (
   h.roster.rows = []
   h.tasks.refreshTasks()
   h.vt.sendInput(`\x1b[<64;5;${itemRow + 1}M`)
-  await flush(1)
   const mid = h.app.fullscreenScrollForTest()!
   assert.equal(mid.scrollTop, before.scrollTop,
     'an in-band wheel during the emptied-but-unpainted window must not scroll the transcript')
   assert.equal(mid.isFollowingEnd, before.isFollowingEnd, 'the follow state must not flip')
   // The repaint paints the blank band and retires the hit geometry.
   await h.vt.waitForRender()
-  await flush(2)
   assert.deepEqual(itemRows(h.vt), [], `the emptied window paints nothing:\n${view(h.vt)}`)
   // The band's rows return to the transcript pane, which stays FOLLOWING the end:
   // its scrollTop settles on the new (larger-viewport) maximum — a layout
@@ -943,11 +818,10 @@ test('an emptied roster owns its band until the blank frame is painted', async (
 })
 
 test('the ordinary main screen has NO application mouse: the wheel moves nothing', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
     job('j4', 'deploy', 'running'),
   ] })
-  await flush()
   await h.vt.waitForRender()
   // B4-B: the ACTIVE frame under test — open through the production entry.
   assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
@@ -958,7 +832,6 @@ test('the ordinary main screen has NO application mouse: the wheel moves nothing
   const firstItemRow = before.identity + 1
   h.vt.sendInput(`\x1b[<65;5;${firstItemRow + 1}M`)
   await h.vt.waitForRender()
-  await flush(2)
   // H3A-16: the regular root writes no mouse mode, so the terminal never sends
   // the event in the first place; an injected one must change nothing.
   assert.match(strip(rawView(h.vt)[h.band().identity]!), /showing 1-3\/4$/)
@@ -976,10 +849,9 @@ test('painting, resizing and wheeling the passive window acknowledge NOTHING', a
     // The coordinator path: the acknowledgement ledger lives in the
     // `TaskBrowserRuntime` the semantic Task read owns, so this is the only
     // configuration in which the witness can have a positive control at all.
-    const h = startQuick({ cols: 120, rows: 40, roster: [
+    const h = await startQuick({ cols: 120, rows: 40, roster: [
       job('j1', 'build', 'running'), job('j2', 'deploy', 'failed'),
     ] })
-    await flush()
     await h.vt.waitForRender()
     // B4-B: the ACTIVE frame under test — open through the production entry.
     assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
@@ -996,10 +868,12 @@ test('painting, resizing and wheeling the passive window acknowledge NOTHING', a
     await h.vt.waitForRender()
     h.app.setFullscreen(true)
     await h.vt.waitForRender()
+    assert.equal(h.app.enterTaskQuick(), true, 're-enter on the alt root before probing passive wheel')
+    await h.vt.waitForRender()
     const band = h.band()
+    assert.ok(band.identity >= 0)
     h.vt.sendInput(`\x1b[<65;5;${band.identity + 2}M`)
     await h.vt.waitForRender()
-    await flush(2)
     assert.equal(calls, 0, 'the passive window acknowledges no failure')
     assert.ok(view(h.vt).includes('! 1 failed'), `the footer attention is still pending:\n${view(h.vt)}`)
     // Positive control: the modal Task Browser DOES acknowledge the visible
@@ -1010,18 +884,21 @@ test('painting, resizing and wheeling the passive window acknowledge NOTHING', a
     await h.vt.waitForRender()
     h.vt.sendInput('j') // terminal Jobs are collapsed by default: open the history
     await h.vt.waitForRender()
-    await flush(2)
     assert.ok(calls >= 1, `opening the modal browser on the failure row must acknowledge:\n${view(h.vt)}`)
+    assert.match(view(h.vt), /deploy[^\n]*Failed/i, 'acknowledging does not change the failed state')
+    h.vt.sendInput('\x1b')
+    await h.vt.waitForRender()
+    assert.ok(!view(h.vt).includes('! 1 failed'), 'acknowledgment clears footer attention')
+    assert.equal(h.app.enterTaskQuick(), false, 'no active work remains to open Quick')
   } finally {
     TaskBrowserRuntime.prototype.acknowledge = original
   }
 })
 
 test('the painted window uses the frozen role tokens, live across a theme switch', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'build', 'running'), job('j2', 'deploy', 'failed'),
   ] })
-  await flush()
   await h.vt.waitForRender()
   // B4-B: the ACTIVE frame under test — open through the production entry.
   assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
@@ -1070,10 +947,9 @@ test('the painted window uses the frozen role tokens, live across a theme switch
 })
 
 test('the resident window coexists with a live PUBLIC below widget', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, widgetBelow: 'BELOW-WIDGET', roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, widgetBelow: 'BELOW-WIDGET', roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'),
   ] })
-  await flush()
   await h.vt.waitForRender()
   // B4-B: the ACTIVE frame under test — open through the production entry.
   assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
@@ -1100,10 +976,9 @@ test('the resident window coexists with a live PUBLIC below widget', async () =>
 })
 
 test('the FULLSCREEN root paints the public below widget beside the window', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, widgetBelow: 'BELOW-WIDGET', roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, widgetBelow: 'BELOW-WIDGET', roster: [
     job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
   ] })
-  await flush()
   // Swap FIRST: a Quick opened on the regular root must be retired by the
   // screen hand-off (main-plan §5), then re-entered on the alt root.
   h.app.setFullscreen(true)
@@ -1137,80 +1012,7 @@ test('the FULLSCREEN root paints the public below widget beside the window', asy
   }
 })
 
-test('after the modal acknowledges, the window still paints the REAL failed state', async () => {
-  const h = startQuick({ cols: 120, rows: 40, roster: [job('j2', 'deploy', 'failed')] })
-  await flush()
-  await h.vt.waitForRender()
-  // B4-B: the ACTIVE frame under test — open through the production entry.
-  assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
-  await h.vt.waitForRender()
-  assert.ok(view(h.vt).includes('! 1 failed'), `the unacknowledged failure is footer attention:\n${view(h.vt)}`)
-  assert.match(itemRows(h.vt)[0]!, /bash · deploy\s+‣ Failed$/)
-  h.tasks.openTasksBrowser('full')
-  await h.vt.waitForRender()
-  h.vt.sendInput('j') // terminal Jobs are collapsed by default: open the history
-  await h.vt.waitForRender()
-  await flush(2)
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  await flush(2)
-  // The acknowledgement clears the FOOTER attention…
-  assert.ok(!view(h.vt).includes('! 1 failed'), `the acknowledged failure leaves the badge:\n${view(h.vt)}`)
-  // B4-B: with the failure acknowledged and NO live work left, `tasksActive`
-  // (the plan's admission authority) drops — a session with nothing active
-  // has no Quick to enter. The acknowledged row is NOT unfailed; it stays
-  // reachable in the Full Task Center (the modal above already showed it).
-  assert.equal(h.app.enterTaskQuick(), false, 'an inactive session has no Quick (tasksActive dropped)')
-  await h.vt.waitForRender()
-})
-
 // ── The band is a pinned row: every bottom-anchored hit test must follow it ─
-
-test('the fullscreen Todo/dock hit follows the band-pushed layout', async () => {
-  const h = startQuick({ cols: 80, rows: 24, taskRead: false, roster: [
-    job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
-    job('j4', 'deploy', 'running'),
-  ] })
-  await flush()
-  // Nine todos give the panel real overflow, so the compact -> full step is a
-  // real state change (with no overflow a panel click closes the panel instead).
-  h.app.setTodoSummary(Array.from({ length: 9 }, (_, index) => ({
-    id: `t-${index}`,
-    content: index === 0 ? 'first todo' : `todo item ${index}`,
-    status: index === 0 ? 'in_progress' as const : 'pending' as const,
-  })))
-  h.app.setFullscreen(true)
-  await h.vt.waitForRender()
-  // B4-B: the ACTIVE band is the layout fact under test — the swap retired
-  // nothing here (Quick was never open on the regular root); enter it on the
-  // alt root through the production entry.
-  assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
-  await h.vt.waitForRender()
-  assert.equal(itemRows(h.vt).length, 3, `the band paints three task rows at 80x24:\n${view(h.vt)}`)
-  const editor = h.editor()
-  const dockRow = rowOf(h.vt, '☑')
-  assert.ok(dockRow >= 0, `the todo dock summary must paint:\n${view(h.vt)}`)
-  // The dock sits directly above the seat, which the band has pushed UP: the
-  // painted geometry is the only authority for the hit.
-  assert.equal(dockRow + 1, editor.top, `the dock is the row above the seat:\n${view(h.vt)}`)
-  assert.ok(!h.app.isTodoPanelVisible(), 'the panel starts closed')
-  // ONE click on the painted dock row opens the panel. With the band missing
-  // from the bottom-anchored computation this row resolves to nothing.
-  click(h.vt, 20, dockRow + 1)
-  await h.vt.waitForRender()
-  assert.ok(h.app.isTodoPanelVisible(), `clicking the painted dock row must open the panel:\n${view(h.vt)}`)
-  assert.ok(!h.app.isTodoPanelExpanded(), 'it opens compact')
-  // The compact panel's own region uses the same offset: a fresh click on a
-  // PANEL row runs the compact -> full step.
-  // Beyond the Todo click-coalescing window (500ms), so this is a DELIBERATE
-  // second gesture rather than a rapid double-click of the same family.
-  await new Promise<void>(resolve => setTimeout(resolve, 600))
-  const panelRow = rowOf(h.vt, 'first todo')
-  assert.ok(panelRow >= 0, `the compact panel must paint its rows:\n${view(h.vt)}`)
-  click(h.vt, 20, panelRow + 1)
-  await h.vt.waitForRender()
-  assert.ok(h.app.isTodoPanelExpanded(), `a panel-row click must expand the panel:\n${view(h.vt)}`)
-})
 
 test('Todo/Dock hit follows the actual Quick heights 0, 1 and 5', async () => {
   const cases = [
@@ -1220,12 +1022,11 @@ test('Todo/Dock hit follows the actual Quick heights 0, 1 and 5', async () => {
   ] as const
 
   for (const scenario of cases) {
-    const h = startQuick({ cols: 80, rows: scenario.rows, taskRead: false, roster: [
+    const h = await startQuick({ cols: 80, rows: scenario.rows, taskRead: false, roster: [
       job('j1', 'build', 'running'), job('j2', 'test', 'running'),
       job('j3', 'lint', 'running'), job('j4', 'deploy', 'running'),
     ] })
     try {
-      await flush()
       h.app.setTodoSummary(Array.from({ length: 9 }, (_, index) => ({
         id: `todo-${scenario.name}-${index}`,
         content: index === 0 ? 'first todo' : `todo item ${index}`,
@@ -1259,52 +1060,20 @@ test('Todo/Dock hit follows the actual Quick heights 0, 1 and 5', async () => {
       click(h.vt, 20, dockRow + 1)
       await h.vt.waitForRender()
       assert.ok(h.app.isTodoPanelVisible(), `the actual Dock row opens Todo at ${scenario.name}:\n${view(h.vt)}`)
+      if (scenario.expectedHeight === 5) {
+        assert.ok(!h.app.isTodoPanelExpanded(), 'the panel opens compact')
+        // Real time is required here: the user gesture must be outside the 500ms Todo click-coalescing contract.
+        await new Promise<void>(resolve => setTimeout(resolve, 600))
+        const panelRow = rowOf(h.vt, 'first todo')
+        assert.ok(panelRow >= 0, 'the compact panel paints the Todo row')
+        click(h.vt, 20, panelRow + 1)
+        await h.vt.waitForRender()
+        assert.ok(h.app.isTodoPanelExpanded(), 'a distinct panel-row gesture expands Todo')
+      }
     } finally {
       h.app.dispose()
     }
   }
-})
-
-test('the Question option hit uses geometry after the blocking owner retires Quick', async () => {
-  const h = startQuick({ cols: 80, rows: 24, taskRead: false, roster: [
-    job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'),
-    job('j4', 'deploy', 'running'),
-  ] })
-  await flush()
-  h.app.setFullscreen(true)
-  await h.vt.waitForRender()
-  // B4-B: the ACTIVE frame under test — enter on the alt root after the swap
-  // (a regular-root band would have been retired by the hand-off).
-  assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
-  await h.vt.waitForRender()
-  assert.equal(itemRows(h.vt).length, 3, `the band paints under the footer:\n${view(h.vt)}`)
-  const question = h.app.askQuestions([{
-    id: 'q', question: 'PICK-ONE-B4A?', options: [{ label: 'OPTION-A' }, { label: 'OPTION-B' }],
-  }])
-  await flush(2)
-  await h.vt.waitForRender()
-  const optionRow = rowOf(h.vt, 'OPTION-B')
-  assert.ok(optionRow >= 0, `the second option must paint in the seat frame:\n${view(h.vt)}`)
-  // B4-B (main §5): a blocking owner retires the on-demand band at its
-  // composition commit — the Question seat paints alone.
-  assert.ok(itemRows(h.vt).length === 0, `the Question retires the band:\n${view(h.vt)}`)
-  click(h.vt, 10, optionRow + 1)
-  await flush(2)
-  await h.vt.waitForRender()
-  // A single-select option click CHOOSES the row and advances to the review
-  // step, which paints the chosen answer. Asserting THAT (before submitting)
-  // keeps a wrong hit a fast, bounded failure instead of a test that hangs
-  // waiting for a submit the flow is not ready for.
-  const reviewed = rawView(h.vt)
-  assert.ok(reviewed.some(line => line.includes('Submit [Enter]')),
-    `the click must advance to the review step:\n${view(h.vt)}`)
-  assert.ok(reviewed.some(line => line.includes('OPTION-B')),
-    `the review step must carry the chosen answer:\n${view(h.vt)}`)
-  assert.ok(!reviewed.some(line => /\[1\] OPTION-A/.test(line)),
-    `the option list must be behind the review step:\n${view(h.vt)}`)
-  h.vt.sendInput('\r')
-  const answers = await question
-  assert.equal(answers[0]?.selected[0], 'OPTION-B', 'the click selects the option the user pointed at')
 })
 
 test('Question option hits rebase after real Quick heights 0, 1 and 5 retire', async () => {
@@ -1315,13 +1084,12 @@ test('Question option hits rebase after real Quick heights 0, 1 and 5 retire', a
   ] as const
 
   for (const scenario of cases) {
-    const h = startQuick({ cols: 80, rows: scenario.rows, taskRead: false, roster: [
+    const h = await startQuick({ cols: 80, rows: scenario.rows, taskRead: false, roster: [
       job('j1', 'build', 'running'), job('j2', 'test', 'running'),
       job('j3', 'lint', 'running'), job('j4', 'deploy', 'running'),
     ] })
     let question: Promise<readonly { selected: readonly string[] }[]> | undefined
     try {
-      await flush()
       h.app.setFullscreen(true)
       await h.vt.waitForRender()
       if (scenario.enterQuick) {
@@ -1343,7 +1111,6 @@ test('Question option hits rebase after real Quick heights 0, 1 and 5 retire', a
         options: [{ label: 'OPTION-A' }, { label: 'OPTION-B' }],
       }])
       question.catch(() => {})
-      await flush(2)
       await h.vt.waitForRender()
       assert.equal(h.app.taskQuickFocusedForTest(), false, 'the blocking Question owner retires Quick before painting')
       assert.equal(itemRows(h.vt).length, 0, `the new Question frame paints with zero Quick task rows:\n${view(h.vt)}`)
@@ -1367,7 +1134,6 @@ test('Question option hits rebase after real Quick heights 0, 1 and 5 retire', a
       await h.vt.waitForRender()
       assert.ok(view(h.vt).includes('OPTION-B'), `outside-frame click must not choose/advance the Question:\n${view(h.vt)}`)
       click(h.vt, 10, optionRow + 1)
-      await flush(2)
       await h.vt.waitForRender()
       const reviewed = rawView(h.vt)
       assert.ok(reviewed.some(line => line.includes('Submit [Enter]')) && reviewed.some(line => line.includes('OPTION-B')),
@@ -1384,11 +1150,10 @@ test('Question option hits rebase after real Quick heights 0, 1 and 5 retire', a
 // ── B4A-07 / B4A-10 ────────────────────────────────────────────────────────
 
 test('a resize re-budgets the window and keeps the anchored row visible', async () => {
-  const h = startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
+  const h = await startQuick({ cols: 120, rows: 40, taskRead: false, roster: [
     job('j1', 'a', 'running'), job('j2', 'b', 'running'), job('j3', 'c', 'running'),
     job('j4', 'd', 'running'), job('j5', 'e', 'running'), job('j6', 'f', 'running'),
   ] })
-  await flush()
   await h.vt.waitForRender()
   // B4-B: the ACTIVE frame under test — open through the production entry.
   assert.equal(h.app.enterTaskQuick(), true, 'the production entry must admit a real projection')
@@ -1405,11 +1170,10 @@ test('a resize re-budgets the window and keeps the anchored row visible', async 
 })
 
 test('a display seam without Task Center support mounts no fake window', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     cols: 120, rows: 40, taskRead: false, supportsTaskCenter: false,
     roster: [job('j1', 'build', 'running')],
   })
-  await flush()
   await h.vt.waitForRender()
   // B4-B: without Task Center support no projection is ever published, so the
   // production entry DECLINES and no fake window mounts.
@@ -1420,13 +1184,12 @@ test('a display seam without Task Center support mounts no fake window', async (
 })
 
 test('the Full Task Center terminal-Job disclosure never leaks into the passive Quick window', async () => {
-  const h = startQuick({
+  const h = await startQuick({
     roster: [
       job('j1', 'build', 'running'),
       job('j2', 'old lint', 'completed'),
     ],
   })
-  await flush()
   await h.vt.waitForRender()
   assert.equal(h.app.enterTaskQuick(), true, 'the production entry admits the live Quick projection')
   await h.vt.waitForRender()
