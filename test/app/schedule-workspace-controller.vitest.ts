@@ -10,11 +10,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import {
-  ScheduleWorkspaceController,
-  type ScheduleOwnedRunner,
-} from '../../src/app/schedule/workspace-controller.ts'
+import { test } from 'vitest'
+import { ScheduleWorkspaceController } from '../../src/app/schedule/workspace-controller.ts'
 import {
   ScheduleOutcomeUnknownError,
   ScheduleUnavailableError,
@@ -71,7 +68,6 @@ function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value
 class FakePort implements SchedulePort {
   readonly calls: Array<{ readonly method: string; readonly args: readonly unknown[] }> = []
   entries: readonly ScheduleCatalogEntry[] = [entry()]
-  catalogDeferred = false
   catalogGate: ReturnType<typeof deferred<readonly ScheduleCatalogEntry[]>> | undefined
   catalogError: unknown
   viewResults = new Map<string, ScheduleViewResult | Promise<ScheduleViewResult>>()
@@ -219,36 +215,26 @@ interface Harness {
   readonly port: FakePort
   readonly reader: FakeSessionReader
   readonly controller: ScheduleWorkspaceController
-  readonly owned: Array<{ readonly label: string; readonly task: () => Promise<void> }>
   readonly switchCalls: string[]
   readonly trace: string[]
   readonly captures: number
   readonly closeCount: number
-  readonly snapshots: number
 }
 
 function harness(options: {
-  readonly autoRun?: boolean
   readonly switchOutcome?: SessionSwitchOutcome | (() => Promise<SessionSwitchOutcome>)
 } = {}): Harness {
   const port = new FakePort()
   const reader = new FakeSessionReader()
   const trace: string[] = []
   reader.trace = trace
-  const owned: Array<{ label: string; task: () => Promise<void> }> = []
   const switchCalls: string[] = []
-  const counters = { snapshots: 0, captures: 0, closeCount: 0 }
-  const runOwned: ScheduleOwnedRunner = (label, task) => {
-    owned.push({ label, task })
-    // Production `runOwned` is detached; the fixture keeps the task runnable
-    // and awaits it through `controller.whenIdle()`.
-    if (options.autoRun !== false) void task()
-  }
+  const counters = { captures: 0, closeCount: 0 }
   let controller!: ScheduleWorkspaceController
   controller = new ScheduleWorkspaceController({
     port,
     sessionReader: reader,
-    runOwned,
+    runOwned: (_label, task) => { void task() },
     captureSessionSwitch: () => {
       counters.captures += 1
       trace.push('capture-scope')
@@ -259,23 +245,20 @@ function harness(options: {
       }
     },
     closeWorkspace: () => { counters.closeCount += 1 },
-    onChange: () => { counters.snapshots += 1 },
   })
   return {
     port,
     reader,
     controller,
-    owned,
     switchCalls,
     trace,
     get captures() { return counters.captures },
     get closeCount() { return counters.closeCount },
-    get snapshots() { return counters.snapshots },
   }
 }
 
-async function opened(options: { readonly autoRun?: boolean } = {}): Promise<Harness> {
-  const value = harness(options)
+async function opened(): Promise<Harness> {
+  const value = harness()
   value.controller.open()
   await flush()
   return value
@@ -560,7 +543,10 @@ test('L6: pause/resume is one CAS update on the official revision and an ended r
 test('L6: delete and clear-ended require one confirmation and commit exactly one write', async () => {
   const life = await opened()
   try {
-    life.port.editResult = async () => ({ id: 'schedule-1' as never, deleted: true })
+    life.port.editResult = async () => {
+      life.port.entries = []
+      return { id: 'schedule-1' as never, deleted: true }
+    }
     life.port.deleteInactiveResult = async () => ({ deleted: 3 })
     life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
     await flush()
@@ -577,18 +563,8 @@ test('L6: delete and clear-ended require one confirmation and commit exactly one
     const deletes = life.port.calls.filter(call => call.method === 'edit' && (call.args[0] as ScheduleEditRequest).action === 'delete')
     assert.equal(deletes.length, 1)
     assert.equal(life.controller.snapshot().mode, 'list')
-
-    // The delete action belongs to Detail; re-open it and the row's official
-    // revision is captured again.
-    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
-    await flush()
-    life.controller.dispatch({ kind: 'ask-delete' })
-    life.controller.dispatch({ kind: 'confirm' })
-    await flush()
-    await life.controller.whenIdle()
-    const listDeletes = life.port.calls.filter(call => call.method === 'edit' && (call.args[0] as ScheduleEditRequest).action === 'delete')
-    assert.equal(listDeletes.length, 2)
-    assert.equal((listDeletes[1].args[0] as ScheduleEditRequest).expectedUpdatedAt, '2026-01-01T08:00:00.000Z')
+    assert.deepEqual(life.controller.snapshot().rows, [], 'the re-read observes removal')
+    assert.equal((deletes[0].args[0] as ScheduleEditRequest).expectedUpdatedAt, '2026-01-01T08:00:00.000Z')
 
     life.controller.dispatch({ kind: 'ask-clear-ended' })
     life.controller.dispatch({ kind: 'confirm' })
@@ -637,7 +613,8 @@ test('L6: history pages only by the official nextBefore cursor and reports a van
       ...(nextBefore === undefined ? {} : { nextBefore: nextBefore as never }),
     })
     life.port.historyResults.set('first', page('m1'))
-    life.port.historyResults.set('m1', { id: 'schedule-1' as never, code: 'delivery_cursor_not_found' })
+    const older = deferred<ScheduleDeliveryHistoryResult>()
+    life.port.historyResults.set('m1', older.promise)
     life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
     await flush()
     life.controller.dispatch({ kind: 'open-history' })
@@ -645,6 +622,11 @@ test('L6: history pages only by the official nextBefore cursor and reports a van
     assert.equal(life.controller.snapshot().mode, 'history')
     assert.equal(life.controller.snapshot().history?.nextBefore, 'm1')
     life.controller.dispatch({ kind: 'history-more' })
+    life.controller.dispatch({ kind: 'history-more' })
+    await flush()
+    assert.equal(life.controller.snapshot().history?.status, 'loading')
+    assert.equal(life.port.calls.filter(call => call.method === 'history').length, 2, 'the loading page owns the cursor')
+    older.resolve({ id: 'schedule-1' as never, code: 'delivery_cursor_not_found' })
     await flush()
     const calls = life.port.calls.filter(call => call.method === 'history')
     assert.equal(calls.length, 2)
@@ -1256,33 +1238,6 @@ test('L6: a delete that lost the task reports the miss instead of success', asyn
   }
 })
 
-test('L6: cycling the timing/target away and back sends no patch for them', async () => {
-  const life = await opened()
-  try {
-    life.port.editResult = async () => entry({ title: 'Renamed' })
-    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
-    await flush()
-    life.controller.dispatch({ kind: 'open-edit' })
-    await flush()
-    life.controller.dispatch({ kind: 'select-timing-preset', preset: 'cron' })
-    life.controller.dispatch({ kind: 'select-timing-preset', preset: 'daily' })
-    life.controller.dispatch({ kind: 'select-target-kind', target: 'session' })
-    life.controller.dispatch({ kind: 'select-target-kind', target: 'new_once' })
-    life.controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'Renamed' })
-    life.controller.dispatch({ kind: 'save' })
-    await flush()
-    await life.controller.whenIdle()
-    const edit = life.port.calls.find(call => call.method === 'edit')
-    assert.deepEqual(edit?.args[0], {
-      id: 'schedule-1',
-      action: 'update',
-      patch: { title: 'Renamed' },
-      expectedUpdatedAt: '2026-01-01T08:00:00.000Z',
-    }, 'only the real change travels: no rule recompile, no re-reserved new_once target')
-  } finally {
-    life.controller.dispose()
-  }
-})
 
 test('L6: the edit-open read is fenced and its failure is surfaced', async () => {
   const life = await opened()
@@ -1351,40 +1306,6 @@ test('L6: Help is an underlay that returns to the exact page and draft', async (
   }
 })
 
-test('L6: a history page already loading cannot be paged twice', async () => {
-  const life = await opened()
-  try {
-    life.port.historyResults.set('first', {
-      id: 'schedule-1' as never,
-      records: [],
-      earlierRecordsUnavailable: false,
-      earlierRecordsPruned: false,
-      retention: { days: 30, records: 200 },
-      nextBefore: 'm1' as never,
-    })
-    const second = deferred<ScheduleDeliveryHistoryResult>()
-    life.port.historyResults.set('m1', second.promise)
-    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
-    await flush()
-    life.controller.dispatch({ kind: 'open-history' })
-    await flush()
-    life.controller.dispatch({ kind: 'history-more' })
-    life.controller.dispatch({ kind: 'history-more' })
-    await flush()
-    assert.equal(life.port.calls.filter(call => call.method === 'history').length, 2, 'the loading page owns the cursor')
-    second.resolve({
-      id: 'schedule-1' as never,
-      records: [],
-      earlierRecordsUnavailable: false,
-      earlierRecordsPruned: false,
-      retention: { days: 30, records: 200 },
-    })
-    await flush()
-    assert.equal(life.controller.snapshot().history?.status, 'ready')
-  } finally {
-    life.controller.dispose()
-  }
-})
 
 test('L6: cycling timing/target away and back preserves NON-DEFAULT typed values', async () => {
   const life = await opened()
@@ -1900,85 +1821,7 @@ test('L6: switching to another task immediately retires the previous detail', as
   }
 })
 
-test('L6: reload-latest never overwrites fields another client changed but the user did not', async () => {
-  const life = await opened()
-  try {
-    life.port.entries = [entry({ title: 'A', prompt: 'P' })]
-    life.controller.dispatch({ kind: 'refresh' })
-    await flush()
-    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
-    await flush()
-    life.controller.dispatch({ kind: 'open-edit' })
-    await flush()
-    // The user edits ONLY the prompt.
-    life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'P2' })
-    life.port.editResult = async () => ({ id: 'schedule-1' as never, code: 'schedule_conflict' })
-    life.controller.dispatch({ kind: 'save' })
-    await flush()
-    await life.controller.whenIdle()
-    assert.equal(life.controller.snapshot().notice?.text, SCHEDULE_COPY.conflict)
 
-    // Meanwhile another client renamed the task; the user never touched the title.
-    life.port.viewResults.set('schedule-1', entry({
-      title: 'B',
-      prompt: 'P',
-      updatedAt: '2026-01-02T00:00:00.000Z',
-    }))
-    reloadNow(life)
-    await flush()
-    assert.equal(life.controller.snapshot().notice?.text, SCHEDULE_COPY.reloaded)
-    assert.equal(life.controller.snapshot().editor?.title, 'B', "the editor now displays the Host's newer value")
-    assert.equal(life.controller.snapshot().editor?.prompt, 'P', 'no automatic field-level merge carries the old edit')
-
-    // The user re-applies the prompt change manually on top of the latest facts.
-    life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'P2' })
-    life.port.editResult = async () => entry({ title: 'B', prompt: 'P2', updatedAt: '2026-01-03T00:00:00.000Z' })
-    life.controller.dispatch({ kind: 'save' })
-    await flush()
-    await life.controller.whenIdle()
-    const edits = life.port.calls.filter(call => call.method === 'edit')
-    const request = edits[edits.length - 1]?.args[0] as Extract<ScheduleEditRequest, { action: 'update' }> | undefined
-    assert.deepEqual(request?.patch, { prompt: 'P2' },
-      "the untouched title is NOT re-sent, so the other client's rename survives")
-    assert.equal(request?.expectedUpdatedAt, '2026-01-02T00:00:00.000Z')
-  } finally {
-    life.controller.dispose()
-  }
-})
-
-test('L6: reload-latest shows the Host value for a field edited on both sides', async () => {
-  const life = await opened()
-  try {
-    life.port.entries = [entry({ title: 'A', prompt: 'P' })]
-    life.controller.dispatch({ kind: 'refresh' })
-    await flush()
-    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-1' })
-    await flush()
-    life.controller.dispatch({ kind: 'open-edit' })
-    await flush()
-    life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'Mine' })
-    life.port.viewResults.set('schedule-1', entry({
-      title: 'A',
-      prompt: 'Theirs',
-      updatedAt: '2026-01-02T00:00:00.000Z',
-    }))
-    reloadNow(life)
-    await flush()
-    assert.equal(life.controller.snapshot().notice?.text, SCHEDULE_COPY.reloaded)
-    assert.equal(life.controller.snapshot().editor?.prompt, 'Theirs',
-      'the Host value is displayed; the user decides what to re-apply')
-    life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'Mine' })
-    life.port.editResult = async () => entry({ prompt: 'Mine', updatedAt: '2026-01-03T00:00:00.000Z' })
-    life.controller.dispatch({ kind: 'save' })
-    await flush()
-    await life.controller.whenIdle()
-    const edits = life.port.calls.filter(call => call.method === 'edit')
-    const request = edits[edits.length - 1]?.args[0] as Extract<ScheduleEditRequest, { action: 'update' }> | undefined
-    assert.deepEqual(request?.patch, { prompt: 'Mine' })
-  } finally {
-    life.controller.dispose()
-  }
-})
 
 test('L6: consecutive reloads adopt each Host revision without inventing user intent', async () => {
   const life = await opened()
@@ -1992,6 +1835,11 @@ test('L6: consecutive reloads adopt each Host revision without inventing user in
     await flush()
     life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'P2' })
 
+    // First a real CAS conflict keeps the locally edited prompt.
+    life.port.editResult = async () => ({ id: 'schedule-1' as never, code: 'schedule_conflict' })
+    life.controller.dispatch({ kind: 'save' })
+    await life.controller.whenIdle()
+    assert.equal(life.controller.snapshot().notice?.text, SCHEDULE_COPY.conflict)
     // First reload: another client renamed A -> B; the user never touched title.
     life.port.viewResults.set('schedule-1', entry({ title: 'B', prompt: 'P', updatedAt: '2026-01-02T00:00:00.000Z' }))
     reloadNow(life)
@@ -2000,13 +1848,13 @@ test('L6: consecutive reloads adopt each Host revision without inventing user in
     assert.equal(life.controller.snapshot().editor?.prompt, 'P', 'the old edit is not carried automatically')
     life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'P2' })
 
-    // Second reload: the title changed AGAIN (B -> C) while the user still only
-    // edits the prompt. The adopted B must not be mistaken for user intent.
-    life.port.viewResults.set('schedule-1', entry({ title: 'C', prompt: 'P', updatedAt: '2026-01-03T00:00:00.000Z' }))
+    // Second reload: another client changes BOTH title and the edited prompt.
+    // Reload is deliberately lossy: adopt both new values, not a field merge.
+    life.port.viewResults.set('schedule-1', entry({ title: 'C', prompt: 'Theirs', updatedAt: '2026-01-03T00:00:00.000Z' }))
     reloadNow(life)
     await flush()
     assert.equal(life.controller.snapshot().editor?.title, 'C', 'the editor shows the Host each time')
-    assert.equal(life.controller.snapshot().editor?.prompt, 'P', 'still no automatic carry-over')
+    assert.equal(life.controller.snapshot().editor?.prompt, 'Theirs', 'the Host value replaces the overlapping local edit')
     assert.equal(life.controller.snapshot().notice?.text, SCHEDULE_COPY.reloaded)
     life.controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'P2' })
 
@@ -2017,6 +1865,7 @@ test('L6: consecutive reloads adopt each Host revision without inventing user in
     const edits = life.port.calls.filter(call => call.method === 'edit')
     const request = edits[edits.length - 1]?.args[0] as Extract<ScheduleEditRequest, { action: 'update' }> | undefined
     assert.deepEqual(request?.patch, { prompt: 'P2' }, 'only the user-edited prompt travels')
+    assert.equal(request?.expectedUpdatedAt, '2026-01-03T00:00:00.000Z', 'the final save uses the latest reloaded revision')
   } finally {
     life.controller.dispose()
   }

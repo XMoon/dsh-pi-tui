@@ -2660,7 +2660,7 @@ Proof: `test/runtime/schedule-port.test.ts`,
 `test/runtime/direct/schedule-direct.test.ts`,
 `test/runtime/remote/schedule-remote.test.ts`,
 `test/runtime/parity/schedule-management-parity.test.ts`,
-`test/app/schedule-workspace-controller.test.ts`,
+`test/app/schedule-workspace-controller.vitest.ts`,
 `test/app/schedule-host-profile.test.ts`.
 
 ## Agent Team mode
