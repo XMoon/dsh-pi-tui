@@ -366,26 +366,28 @@ async function powershellProbe(run: RunCommand, wsl: boolean): Promise<Clipboard
  * available; best-effort, never throws.
  */
 export async function readClipboardText(run: RunCommand, env: ClipboardEnvironment): Promise<string | undefined> {
-  const platformCommand = (): { command: string; args: string[]; syntheticTrailingNewline: boolean } | undefined => {
-    if (isTermux(env)) return { command: 'termux-clipboard-get', args: [], syntheticTrailingNewline: false }
-    if (env.platform === 'darwin') return { command: 'pbpaste', args: [], syntheticTrailingNewline: false }
+  const platformCommand = (): { command: string; args: string[] } | undefined => {
+    if (isTermux(env)) return { command: 'termux-clipboard-get', args: [] }
+    if (env.platform === 'darwin') return { command: 'pbpaste', args: [] }
     if (env.platform === 'win32' || isWsl(env)) {
-      // Get-Clipboard SYNTHESIZES a trailing CRLF that is NOT part of the
-      // copied text; every other backend returns the clipboard verbatim
-      // (a real trailing newline belongs to the content and must survive).
+      // Read one string and write UTF-8 bytes directly: PowerShell pipeline
+      // formatting can split lines and append terminators indistinguishable
+      // from real clipboard content.
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        '$bytes = [System.Text.Encoding]::UTF8.GetBytes([string](Get-Clipboard -Raw))',
+        '[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)',
+      ].join('; ')
       return {
         command: isWsl(env) ? 'powershell.exe' : 'powershell',
-        args: ['-NoProfile', '-Command', 'Get-Clipboard'],
-        syntheticTrailingNewline: true,
+        args: ['-NoProfile', '-Command', script],
       }
     }
     if (env.env.WAYLAND_DISPLAY !== undefined && env.exists('wl-paste')) {
-      // NO --no-newline: wl-paste would strip a REAL trailing newline from
-      // the copied content — only PowerShell's synthetic CRLF is removed.
-      return { command: 'wl-paste', args: [], syntheticTrailingNewline: false }
+      return { command: 'wl-paste', args: [] }
     }
     if (env.env.DISPLAY !== undefined && env.exists('xclip')) {
-      return { command: 'xclip', args: ['-selection', 'clipboard', '-o'], syntheticTrailingNewline: false }
+      return { command: 'xclip', args: ['-selection', 'clipboard', '-o'] }
     }
     return undefined
   }
@@ -394,9 +396,7 @@ export async function readClipboardText(run: RunCommand, env: ClipboardEnvironme
   try {
     const result = await run(target.command, target.args, { timeoutMs: 2000 })
     if (result.code !== 0) return undefined
-    const text = result.stdout.toString('utf8')
-    if (!target.syntheticTrailingNewline) return text
-    return text.replace(/\r\n$/, '').replace(/\n$/, '')
+    return result.stdout.toString('utf8')
   } catch {
     return undefined
   }
