@@ -150,7 +150,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['client/image-collapse.test.ts', 14.6],
   ['integration/kitty-tmux-screen.test.ts', 14.0],
   ['client/herdr-reporter.test.ts', 12.7],
-  ['domain/footer-command-runner.test.ts', 12.5],
   ['app/focus-ui.test.ts', 12.4],
   ['integration/tern-tsp-remote-image-result.test.ts', 12.2],
   ['app/settings-auth-end-to-end.test.ts', 12.0],
