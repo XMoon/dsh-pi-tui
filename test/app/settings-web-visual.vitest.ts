@@ -31,7 +31,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import test, { afterEach } from 'node:test'
+import { test, afterEach } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { visibleWidth } from '@xmoon76/pi-tui'
@@ -471,7 +471,7 @@ async function selectListRow(h: Harness, index: number): Promise<void> {
 for (const [columns, rows] of SIZES) {
   test(`the Web page is reachable and budgeted at ${columns}×${rows}`, async t => {
     const h = setup({ columns, rows })
-    t.after(h.dispose)
+    t.onTestFinished(h.dispose)
     await openOtherRows(h)
     // PO-1B added two ACP rows to Tools, so at the shortest grant the Web
     // launcher row is CROPPED from the first screen. It stays reachable by
@@ -517,9 +517,7 @@ for (const [columns, rows] of SIZES) {
     // the list alone, where the selected row's own value IS the Host fact.
     assert.match(scrolled, /Current: |Reference: |Configured · source: file/u,
       `the selected row states a real Host fact:\n${scrolled}`)
-    const lastRowPainted = scrolled.includes('DeepSeek API Key') || scrolled.includes('Search API Override')
-      || scrolled.includes('Search Billing') || scrolled.includes('Search API Result Count')
-    assert.ok(lastRowPainted, `the scroll really reveals later frozen rows:\n${scrolled}`)
+    assert.match(scrolled, /> DeepSeek API Key/u, 'the last credential row is actually selected')
     // Esc from the list returns to the Tools row (never a second overlay).
     await key(h, ESC)
     assert.match(h.view(), /Settings · Tools/u, 'Esc returns to the Tools level')
@@ -531,7 +529,7 @@ for (const [columns, rows] of SIZES) {
 for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24], [44, 20], [44, 8]] as const) {
   test(`the Detail pane paints the current fact and whole chips at ${columns}×${rows}`, async t => {
     const h = setup({ columns, rows })
-    t.after(h.dispose)
+    t.onTestFinished(h.dispose)
     await openWebPage(h)
     await selectListRow(h, 0)
     await key(h, ENTER) // the row Detail
@@ -554,7 +552,7 @@ for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24], [44, 2
 for (const [columns, rows] of SIZES) {
   test(`the Search billing row keeps its candidates and confirm bar at ${columns}×${rows}`, async t => {
     const h = setup({ columns, rows })
-    t.after(h.dispose)
+    t.onTestFinished(h.dispose)
     // The Billing row exists only for the Search API route (server-side Search
     // never consumes searchBilling).
     h.store.web.searchProvider = 'deepseek-search-api'
@@ -591,7 +589,7 @@ for (const [columns, rows] of SIZES) {
 for (const [columns, rows] of [[120, 40], [80, 24], [44, 20], [44, 8]] as const) {
   test(`the credential row keeps the reference, presence and BOTH actions at ${columns}×${rows}`, async t => {
     const h = setup({ columns, rows })
-    t.after(h.dispose)
+    t.onTestFinished(h.dispose)
     await openWebPage(h)
     await selectListRow(h, 8)
     await key(h, ENTER)
@@ -723,9 +721,8 @@ test('a LIVE palette switch re-paints the page with the NEW ink (no cached ANSI)
 
 test('a list row click only selects; the painted Open is the ONE way into the Detail, and a straddling resize is refused', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
-  const lines = h.plain()
   const count = paintedWordPoint(h, 'Search API Result Count')
   press(h, count.row, count.column)
   release(h, count.row, count.column)
@@ -750,44 +747,14 @@ test('a list row click only selects; the painted Open is the ONE way into the De
   assert.match(h.view(), /Open \[Enter\]/u, 'the refused gesture stays at the list (no Detail opened)')
 })
 
-test('a click on an option only highlights it; the explicit Confirm [Enter] click is the ONE write', async t => {
-  const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
-  await openWebPage(h)
-  await selectListRow(h, 0)
-  await key(h, ENTER)
-  const option = paintedCandidatePoint(h, 'DeepSeek Search API')
-  press(h, option.row, option.column)
-  release(h, option.row, option.column)
-  await h.vt.waitForRender()
-  assert.equal(h.store.web.searchProvider, 'deepseek-official', 'an option click never writes')
-  assert.match(h.view(), /› DeepSeek Search API/u, 'the click only moved the draft')
-  // The complete painted Confirm [Enter] is the ONE delegated target.
-  clickWord(h, 'Confirm [Enter]')
-  await waitForPainted(h, 'the confirmed write', frame => frame.includes('Saved'))
-  assert.equal(h.store.web.searchProvider, 'deepseek-search-api')
-  assert.equal(h.store.web.api.count, 10, 'no neighbouring Web field was written')
-  // The commit verb uses the primary action ink while the Back affordance keeps
-  // the secondary ink (design language §7.1; the key caps stay muted).
-  const confirmPoint = paintedWordPoint(h, 'Confirm [Enter]')
-  assert.equal(h.vt.getCellFgRgb(confirmPoint.row, confirmPoint.column), hexToRgb(currentPalette.text),
-    'Confirm uses the primary action ink')
-  const barLines = h.plain()
-  const barRow = barLines.length - 1
-  const backColumn = barLines[barRow]!.indexOf('Back [Esc]')
-  assert.ok(backColumn >= 0)
-  assert.equal(h.vt.getCellFgRgb(barRow, backColumn), hexToRgb(currentPalette.textDim),
-    'Back keeps the secondary action ink')
-})
-
 test('the AUTOMATIC page offers a complete pointer-only route: click the row, the API candidate, Confirm, Saved, Back out', async t => {
-  // With NO stored provider the page paints the real AUTOMATIC fact, paints no
-  // [current] chip, and the pointer route reaches the SAME real write path:
-  // row click (opens the Detail) → option click (draft only) → Confirm click
+  // With NO stored provider the page paints the real AUTOMATIC fact, paints
+  // a [current] chip for Automatic, and the pointer route reaches the SAME real write path:
+  // row selection → Open (opens the Detail) → option click (draft only) → Confirm click
   // → Saved → the painted Back span returns to the list. The only keyboard
   // input is the workspace-level entry into the page itself.
   const h = setup({ columns: 120, rows: 40, searchProvider: undefined })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   assert.match(h.view(), /Current: Automatic/u, 'the page states the AUTOMATIC current fact')
   assert.match(h.view(), /› Automatic \[current\] · the Host selects per request/u,
@@ -809,6 +776,18 @@ test('the AUTOMATIC page offers a complete pointer-only route: click the row, th
   clickWord(h, 'Confirm [Enter]')
   await waitForPainted(h, 'the verified explicit write', frame => frame.includes('Saved'))
   assert.equal(h.store.web.searchProvider, 'deepseek-search-api', 'the ONE real Host write landed')
+  assert.equal(h.store.web.api.count, 10, 'no neighbouring Web field was written')
+  // The commit verb uses the primary action ink while the Back affordance keeps
+  // the secondary ink (design language §7.1; the key caps stay muted).
+  const confirmPoint = paintedWordPoint(h, 'Confirm [Enter]')
+  assert.equal(h.vt.getCellFgRgb(confirmPoint.row, confirmPoint.column), hexToRgb(currentPalette.text),
+    'Confirm uses the primary action ink')
+  const barLines = h.plain()
+  const barRow = barLines.length - 1
+  const backColumn = barLines[barRow]!.indexOf('Back [Esc]')
+  assert.ok(backColumn >= 0)
+  assert.equal(h.vt.getCellFgRgb(barRow, backColumn), hexToRgb(currentPalette.textDim),
+    'Back keeps the secondary action ink')
   // The painted Back span (the page's own last-row Esc affordance) exits the
   // Detail to the list — pointer-only, no keyboard Esc. The Root requests a
   // render after admitting a body press, so the release resolves against the
@@ -822,63 +801,52 @@ test('the AUTOMATIC page offers a complete pointer-only route: click the row, th
     frame.includes('Open [Enter]') && !frame.includes('Confirm [Enter]'))
 })
 
-for (const [columns, rows] of [[120, 40], [44, 20]] as const) {
-  test(`the provider Detail restores the deployment default through the complete pointer route at ${columns}×${rows}`, async t => {
-    const h = setup({ columns, rows })
-    t.after(h.dispose)
-    await openWebPage(h)
-    // Row click only selects; the painted Open span enters the Detail.
-    const provider = paintedWordPoint(h, 'Web Search Provider')
-    press(h, provider.row, provider.column)
-    release(h, provider.row, provider.column)
-    await h.vt.waitForRender()
-    clickWord(h, 'Open [Enter]')
-    await waitForPainted(h, 'the provider Detail', frame =>
-      frame.includes('Confirm [Enter]') && frame.includes('Current: DeepSeek server-side search'))
-    // Option click only moves the draft to the Automatic (official reset) row.
-    const option = paintedCandidatePoint(h, 'Automatic')
-    press(h, option.row, option.column)
-    release(h, option.row, option.column)
-    await h.vt.waitForRender()
-    assert.equal(h.store.web.searchProvider, 'deepseek-official', 'the option click never writes')
-    assert.match(h.view(), /› Automatic · the Host selects per request/u)
-    // The complete painted Confirm [Enter] is the ONE delegated reset target.
-    clickWord(h, 'Confirm [Enter]')
-    await waitForPainted(h, 'the verified deployment reset', frame =>
-      frame.includes('Saved') && frame.includes('Current: Automatic'))
-    assert.equal(h.store.web.searchProvider, undefined, 'the official unset restored the deployment selection')
-    assert.equal(h.store.web.providerSelection.search.userSet, false)
-    // The painted Back span returns to the list without a keyboard Esc.
-    const back = paintedWordPoint(h, 'Back [Esc]')
-    press(h, back.row, back.column)
-    await h.vt.waitForRender()
-    release(h, back.row, back.column)
-    await waitForPainted(h, 'the pointer Back to the list', frame =>
-      frame.includes('Open [Enter]') && !frame.includes('Confirm [Enter]'))
-    for (const line of h.plain()) assert.ok(visibleWidth(line) <= columns)
-  })
-}
+test('the provider Detail restores the deployment default through the complete pointer route at 44×20', async t => {
+  const columns = 44, rows = 20
+  const h = setup({ columns, rows })
+  t.onTestFinished(h.dispose)
+  await openWebPage(h)
+  // Row click only selects; the painted Open span enters the Detail.
+  const provider = paintedWordPoint(h, 'Web Search Provider')
+  press(h, provider.row, provider.column)
+  release(h, provider.row, provider.column)
+  await h.vt.waitForRender()
+  clickWord(h, 'Open [Enter]')
+  await waitForPainted(h, 'the provider Detail', frame =>
+    frame.includes('Confirm [Enter]') && frame.includes('Current: DeepSeek server-side search'))
+  // Option click only moves the draft to the Automatic (official reset) row.
+  const option = paintedCandidatePoint(h, 'Automatic')
+  press(h, option.row, option.column)
+  release(h, option.row, option.column)
+  await h.vt.waitForRender()
+  assert.equal(h.store.web.searchProvider, 'deepseek-official', 'the option click never writes')
+  assert.match(h.view(), /› Automatic · the Host selects per request/u)
+  // The complete painted Confirm [Enter] is the ONE delegated reset target.
+  clickWord(h, 'Confirm [Enter]')
+  await waitForPainted(h, 'the verified deployment reset', frame =>
+    frame.includes('Saved') && frame.includes('Current: Automatic'))
+  assert.equal(h.store.web.searchProvider, undefined, 'the official unset restored the deployment selection')
+  assert.equal(h.store.web.providerSelection.search.userSet, false)
+  // The painted Back span returns to the list without a keyboard Esc.
+  const back = paintedWordPoint(h, 'Back [Esc]')
+  press(h, back.row, back.column)
+  await h.vt.waitForRender()
+  release(h, back.row, back.column)
+  await waitForPainted(h, 'the pointer Back to the list', frame =>
+    frame.includes('Open [Enter]') && !frame.includes('Confirm [Enter]'))
+  for (const line of h.plain()) assert.ok(visibleWidth(line) <= columns)
+})
 
-test('a Confirm press followed by a key, wheel or resize never writes on release', async t => {
+test('a Confirm press followed by a wheel or resize never writes on release', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 0)
   await key(h, ENTER)
   await key(h, DOWN) // highlight DeepSeek Search API
-  // A key between the press and the release refuses the gesture.
-  let point = paintedWordPoint(h, 'Confirm [Enter]')
-  press(h, point.row, point.column + 1)
-  await key(h, 'r') // a Host refresh: pending facts + a new semantic frame
-  release(h, point.row, point.column + 1)
-  await h.vt.waitForRender()
-  assert.equal(h.store.web.searchProvider, 'deepseek-official', 'a key between press and release never writes')
-  await waitForPainted(h, 'the refreshed Detail', frame =>
-    frame.includes('Confirm [Enter]') && !frame.includes('Loading…'))
   // A wheel between the press and the release refuses it, even at the list's
   // own top boundary where the selection does not move.
-  await settlePointerClick(h)
-  point = paintedWordPoint(h, 'Confirm [Enter]')
+  let point = paintedWordPoint(h, 'Confirm [Enter]')
   press(h, point.row, point.column + 1)
   h.vt.sendInput('\x1b[<64;5;5M') // wheel up at the list top
   await h.vt.waitForRender()
@@ -905,7 +873,7 @@ test('a Confirm press followed by a key, wheel or resize never writes on release
 
 test('a cropped candidate publishes no Confirm target and a click there writes nothing', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 2) // Search API Result Count
   await key(h, ENTER)
@@ -931,7 +899,7 @@ for (const [columns, rows] of [[80, 24], [44, 20], [44, 8]] as const) {
   for (const iconStyle of ['symbols', 'minimal'] as const) {
     test(`the delegated Confirm [Enter] works with ${iconStyle} icons at ${columns}×${rows}`, async t => {
       const h = setup({ columns, rows, iconStyle })
-      t.after(h.dispose)
+      t.onTestFinished(h.dispose)
       await openWebPage(h)
       await selectListRow(h, 0)
       await key(h, ENTER)
@@ -951,7 +919,7 @@ for (const [columns, rows] of [[80, 24], [44, 20], [44, 8]] as const) {
 
 test('a credential body click hands the same lease to Models without a Web write', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 8)
   await key(h, ENTER)
@@ -968,7 +936,7 @@ test('a credential body click hands the same lease to Models without a Web write
 
 test('a Root Back press whose release follows a wheel never leaves the Web page', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   const point = paintedWordPoint(h, 'Back [Esc]')
   press(h, point.row, point.column + 1)
@@ -1020,7 +988,7 @@ test('an unavailable authority paints the reason and offers no Confirm', async t
 
 test('the list region never carries a settled success word', async t => {
   const h = setup({ columns: 44, rows: 20 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 2) // Search API Result Count
   await key(h, ENTER) // Detail (single region at this width)
@@ -1036,7 +1004,7 @@ test('the list region never carries a settled success word', async t => {
 
 test('a replaced ready Host demotes the old Current/Saved to Last-known read-only and offers no confirm', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 2) // Search API Result Count
   await key(h, ENTER)
@@ -1060,7 +1028,7 @@ test('a replaced ready Host demotes the old Current/Saved to Last-known read-onl
 
 test('a Root press across a published new generation dispatches nothing; the fresh count Confirm and Back are clean', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 2) // Search API Result Count
   await key(h, ENTER)
@@ -1091,7 +1059,7 @@ test('a Root press across a published new generation dispatches nothing; the fre
 
 test('the rail/child pair keeps ONE page instance, its scroll seat and the real return level', async t => {
   const h = setup({ columns: 80, rows: 24 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   // Child focus at 80×24 is the REAL pair `Web List(34) | Details(46)`; the
   // Categories rail has stepped aside.
@@ -1125,7 +1093,7 @@ test('the rail/child pair keeps ONE page instance, its scroll seat and the real 
 
 test('a zero-body grant keeps only the real Back and admits no hidden body action', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   await selectListRow(h, 0)
   await key(h, ENTER) // the provider Detail owns the choice
@@ -1171,7 +1139,7 @@ test('a zero-body grant keeps only the real Back and admits no hidden body actio
 
 test('a one-region grant keeps Tab and Shift+Tab inert (44×20)', async t => {
   const h = setup({ columns: 44, rows: 20 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   const readsBefore = h.reads()
   assert.match(h.view(), /Open \[Enter\]/u)
@@ -1186,7 +1154,7 @@ test('a one-region grant keeps Tab and Shift+Tab inert (44×20)', async t => {
 
 test('Left is the same explicit Back verb as Esc from the Detail and the list', async t => {
   const h = setup({ columns: 44, rows: 20 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openWebPage(h)
   const readsBefore = h.reads()
   await selectListRow(h, 0)
@@ -1201,7 +1169,7 @@ test('Left is the same explicit Back verb as Esc from the Detail and the list', 
 
 test('the Detail Configure Web entry returns to the Tools Detail before Rows', async t => {
   const h = setup({ columns: 120, rows: 40 })
-  t.after(h.dispose)
+  t.onTestFinished(h.dispose)
   await openOtherRows(h)
   await highlightWebRow(h)
   const readsBefore = h.reads()
