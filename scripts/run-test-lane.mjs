@@ -155,7 +155,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['integration/tern-tsp-remote-image-result.test.ts', 12.2],
   ['app/settings-auth-end-to-end.test.ts', 12.0],
   ['app/runner-remote-presentation.test.ts', 11.9],
-  ['domain/footer-configurator-ui.test.ts', 11.9],
   ['tui/transcript-search-navigation.test.ts', 11.3],
   ['app/plugin-manager-workspace-navigation.test.ts', 11.1],
   ['tui/transcript-search-interaction.test.ts', 11.1],

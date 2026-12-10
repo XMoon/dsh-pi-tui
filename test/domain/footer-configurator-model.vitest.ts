@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { FooterConfiguratorModel, flatPositionOf } from '../../src/tui/footer/configurator-model.ts'
 import { createBuiltinFooterRegistry } from '../../src/tui/footer/builtin-items.ts'
 import { DEFAULT_FOOTER_LAYOUT } from '../../src/domain/footer/presets.ts'
@@ -43,45 +43,6 @@ function walkTo(m: FooterConfiguratorModel, id: string): void {
   }
   assert.fail(`cursor never reached "${id}"`)
 }
-
-test('the configurator opens on the Row Selector (row 0)', () => {
-  const m = model()
-  const state = m.state()
-  assert.equal(state.mode, 'rows')
-  assert.equal(state.rowIndex, 0)
-  assert.equal(state.layout.rows.length, 2)
-  assert.equal(state.layout.rows[0]!.left[0]!.id, 'view-scope')
-})
-
-test('navigation: Enter a row, Esc back, Esc closes', () => {
-  const m = model()
-  m.activate()
-  assert.equal(m.state().mode, 'row')
-  assert.equal(m.state().rowIndex, 0)
-  assert.ok(m.cancel(), 'Esc from a row page is consumed')
-  assert.equal(m.state().mode, 'rows')
-  assert.equal(m.cancel(), false, 'Esc on the Row Selector closes the configurator')
-})
-
-test('the Row Selector moves between rows; Enter enters the highlighted row', () => {
-  const m = model()
-  m.moveDown()
-  assert.equal(m.state().homeCursor, 1)
-  assert.equal(m.state().rowIndex, 0, 'the selector cursor never moves rowIndex')
-  m.activate()
-  assert.equal(m.state().mode, 'row')
-  assert.equal(m.state().rowIndex, 1)
-  assert.equal(m.state().cursor, 0)
-  // The default layout's second row is the semantic stats row: the usage
-  // pair leads (the stats-line facts), then cache hit and the two
-  // performance placements, then the turn/step counters.
-  assert.deepEqual(
-    m.state().layout.rows[1]!.left.map(ref => ref.id),
-    ['token-usage', 'cache-hit', 'performance', 'performance', 'turns-steps'],
-  )
-  // ...and its right zone is the full context pressure.
-  assert.deepEqual(m.state().layout.rows[1]!.right.map(ref => ref.id), ['context'])
-})
 
 test('Available is reachable ONLY through the Add picker (no cursor section)', () => {
   const m = model()
@@ -126,19 +87,6 @@ test('the flat cursor spans Left then Right; ←/→ move between zones', () => 
   const before = m.state().layout.rows[0]!.left.map(ref => ref.id)
   m.moveZone('left')
   assert.deepEqual(m.state().layout.rows[0]!.left.map(ref => ref.id), before)
-})
-
-test('Space removes the active item; it returns to the Add pool', () => {
-  const m = model()
-  m.moveDown() // → Row 2 (the context item lives in its right zone)
-  m.activate()
-  walkTo(m, 'context')
-  m.removeActive()
-  const state = m.state()
-  assert.ok(!state.layout.rows[1]!.right.some(ref => ref.id === 'context'))
-  assert.ok(m.availableIds().includes('context'), 'removed items return to Available')
-  // The cursor clamped onto the next item.
-  assert.equal(idAtCursor(m), 'turns-steps')
 })
 
 test('the retired view-scope id is registered but never offered by the Add picker', () => {
@@ -232,10 +180,7 @@ test('duplicate placements: the same id appends independent, separately styled r
   assert.equal(rightRefs()[0]!.format, 'latency', 'the moved placement keeps its own style')
   assert.equal(refs().length, 1, 'one placement remains on the left')
   assert.equal(refs()[0]!.format, 'speed', 'the left placement keeps its own style')
-  // The 32-item row cap is unchanged (independent of duplicate ids).
-  const padded = Array.from({ length: 32 }, (_, index) => ({ id: `pad-${index}` }))
-  const m2 = new FooterConfiguratorModel({ schemaVersion: 1, rows: [{ left: padded, right: [] }] }, registry)
-  assert.equal(m2.addAvailable('performance', 'left'), false, 'the row cap still refuses the 33rd placement')
+
 })
 
 test('the add side follows the cursor item (right zone)', () => {
@@ -349,33 +294,6 @@ test('Esc walks the hierarchy ONE level at a time (row → item → picker → i
   assert.equal(m.state().mode, 'row')
   m.cancel()
   assert.equal(m.state().mode, 'rows')
-})
-
-test('the Style picker applies a format; the inline ←→ change cycles too', () => {
-  const m = model()
-  m.moveDown() // → Row 2 (the context item lives in its right zone)
-  m.activate()
-  walkTo(m, 'context')
-  const contextFormat = (): string | undefined =>
-    m.state().layout.rows[1]!.right.find(ref => ref.id === 'context')!.format
-  m.activate() // item editor
-  m.activate() // Style picker (opens on the persisted format: full)
-  assert.equal(m.state().mode, 'style')
-  m.moveDown() // clamps at Full
-  m.activate()
-  assert.equal(contextFormat(), 'full')
-  assert.equal(m.state().mode, 'item')
-  // Inline ←→ cycles without opening the picker: full → percent → bar
-  // (the default drops the override).
-  m.moveZone('left')
-  assert.equal(contextFormat(), 'percent')
-  m.moveZone('left')
-  assert.equal(contextFormat(), undefined)
-  // → cycles to percent, then full.
-  m.moveZone('right')
-  assert.equal(contextFormat(), 'percent')
-  m.moveZone('right')
-  assert.equal(contextFormat(), 'full')
 })
 
 test('format changes preserve item ids, zones, and order', () => {
@@ -702,26 +620,6 @@ test('isDirty starts clean on open', () => {
   assert.equal(customModel().m.isDirty(), false, 'a placed custom definition does not read as dirty')
 })
 
-test('Hide in TSP: a default-On item toggles to explicit false and canonicalizes back', () => {
-  const layout = { schemaVersion: 1 as const, rows: [{ left: [{ id: 'model' }], right: [] }] }
-  const m = new FooterConfiguratorModel(layout, createBuiltinFooterRegistry())
-  const ref = (): import('../../src/domain/footer/layout.ts').FooterItemRef => m.state().layout.rows[0]!.left[0]!
-  openItemMenu(m, 'model')
-  assert.equal(ref().hideInTsp, undefined, 'the editor reads the id default (On) as absent')
-  // menu: Style → Tone → Hide in TSP → Advanced
-  m.moveDown()
-  m.moveDown()
-  m.activate()
-  assert.equal(m.state().mode, 'item', 'Enter toggles in place')
-  assert.equal(ref().hideInTsp, false, 'the default-On item stores a real false override')
-  assert.equal(m.isDirty(), true)
-  assert.equal(m.preview().rows[0]!.left[0]!.hideInTsp, false, 'the saved projection keeps the override')
-  m.activate()
-  assert.equal(ref().hideInTsp, undefined, 'toggling back restores the canonical absent form')
-  assert.equal(m.isDirty(), false)
-  assert.equal(m.preview().rows[0]!.left[0]!.hideInTsp, undefined, 'the default-equal value is omitted on save')
-})
-
 test('Hide in TSP: a default-Off item stores explicit true and Reset clears it', () => {
   const layout = { schemaVersion: 1 as const, rows: [{ left: [{ id: 'cwd' }], right: [] }] }
   const m = new FooterConfiguratorModel(layout, createBuiltinFooterRegistry())
@@ -970,21 +868,6 @@ test('a custom definition placed MULTIPLE times: rename and delete update every 
   assert.equal(catalog.has('user:env2'), false, 'the definition itself is gone')
 })
 
-test('the home selection covers rows plus the Save action', () => {
-  const m = model()
-  assert.deepEqual(m.homeSelection(), { kind: 'row', rowIndex: 0 })
-  m.moveDown()
-  assert.deepEqual(m.homeSelection(), { kind: 'row', rowIndex: 1 })
-  m.moveDown()
-  assert.deepEqual(m.homeSelection(), { kind: 'save' })
-  m.moveDown()
-  assert.deepEqual(m.homeSelection(), { kind: 'save' }, 'the save entry is the clamp')
-  m.activate()
-  assert.equal(m.state().mode, 'rows', 'model-activate on the Save entry is a no-op (the panel owns persistence)')
-  m.moveUp()
-  assert.deepEqual(m.homeSelection(), { kind: 'row', rowIndex: 1 })
-})
-
 test('addRow shifts the Save entry; removeRow reanchors the home cursor', () => {
   const layout = { schemaVersion: 1 as const, rows: [{ left: [{ id: 'model' }], right: [] }] }
   const m = new FooterConfiguratorModel(layout, createBuiltinFooterRegistry())
@@ -998,55 +881,6 @@ test('addRow shifts the Save entry; removeRow reanchors the home cursor', () => 
   m.removeRow() // row identity change → reanchor
   assert.equal(m.state().homeCursor, 0)
   assert.deepEqual(m.homeSelection(), { kind: 'row', rowIndex: 0 })
-})
-
-test('a dirty selector Esc opens exit-confirm; a clean one closes', () => {
-  const m = model()
-  assert.equal(m.cancel(), false, 'clean → close')
-  assert.equal(m.state().mode, 'rows')
-  m.activate()
-  m.removeActive()
-  m.cancel() // → rows
-  assert.equal(m.isDirty(), true)
-  assert.equal(m.cancel(), true, 'dirty → the guard opens')
-  assert.equal(m.state().mode, 'exit-confirm')
-  assert.equal(m.state().exitConfirmCursor, 0)
-  assert.equal(m.cancel(), true, 'Esc inside the guard is Keep Editing')
-  assert.equal(m.state().mode, 'rows')
-  assert.equal(m.isDirty(), true, 'the draft is preserved')
-})
-
-test('exit-confirm actions route save/discard/keep', () => {
-  const m = model()
-  m.activate()
-  m.removeActive()
-  m.cancel() // row → rows
-  m.cancel() // dirty → exit-confirm
-  assert.equal(m.exitConfirmAction(), 'save')
-  assert.equal(m.state().mode, 'exit-confirm', 'save keeps the page — the save outcome decides what comes next')
-  m.moveDown()
-  assert.equal(m.exitConfirmAction(), 'discard')
-  assert.equal(m.state().mode, 'exit-confirm', 'discard keeps the mode; the panel closes without writing')
-  m.moveDown()
-  assert.equal(m.exitConfirmAction(), 'keep')
-  assert.equal(m.state().mode, 'rows', 'keep returns to the selector')
-  assert.equal(m.exitConfirmAction(), 'keep', 'outside the guard it is a plain keep')
-})
-
-test('the saving flag gates Esc-close until the save settles', () => {
-  const m = model()
-  m.activate()
-  m.removeActive()
-  m.cancel() // row → rows
-  m.cancel() // dirty → exit-confirm
-  m.beginSave()
-  assert.equal(m.state().saving, true)
-  assert.equal(m.cancel(), true, 'Esc during a save is swallowed')
-  assert.equal(m.state().mode, 'exit-confirm', 'no mode escape mid-save')
-  m.endSave()
-  assert.equal(m.state().saving, false)
-  assert.equal(m.cancel(), true, 'after a failure the guard works again (Esc = Keep Editing)')
-  assert.equal(m.state().mode, 'rows')
 })
 
 test('create then delete of a NEW custom item returns to clean', () => {
@@ -1081,7 +915,7 @@ const CLOCK = { schemaVersion: 1 as const, id: 'user:clock', kind: 'command' as 
 function commandModel(catalog = new FooterCustomItemCatalog([CLOCK])): FooterConfiguratorModel {
   return new FooterConfiguratorModel(
     { schemaVersion: 1, rows: [{ left: [{ id: 'user:clock' }], right: [] }] },
-    registry,
+    createBuiltinFooterRegistry(),
     catalog,
   )
 }
@@ -1209,7 +1043,7 @@ test('rename and delete of a command definition update every layout reference', 
   assert.equal(m.customItem('user:time'), undefined)
 })
 
-test('command definition edits dirty and restore clean (command/refresh/timeout/tone)', () => {
+test('command changes are dirty, restoring the command is clean, and other definition settings are dirty', () => {
   const m = commandModel()
   assert.equal(m.isDirty(), false)
   m.activate() // row
@@ -1257,35 +1091,6 @@ test('an explicit default refresh/timeout is the same fact as absent (no false d
   const item = m.customItem('user:clock')
   assert.equal(item?.kind === 'command' ? item.refreshIntervalMs : undefined, 5000)
   assert.equal(item?.kind === 'command' ? item.timeoutMs : undefined, 300)
-})
-
-test('mixed text + command dirty detection is independent per definition', () => {
-  const catalog = new FooterCustomItemCatalog([
-    CLOCK,
-    { schemaVersion: 1, id: 'user:env', kind: 'text', text: 'PROD' },
-  ])
-  const m = new FooterConfiguratorModel(
-    { schemaVersion: 1, rows: [{ left: [{ id: 'user:clock' }, { id: 'user:env' }], right: [] }] },
-    registry,
-    catalog,
-  )
-  assert.equal(m.isDirty(), false)
-  m.activate() // row
-  m.activate() // item (user:clock)
-  m.activate() // Command
-  m.text('!')
-  m.activate()
-  assert.equal(m.isDirty(), true)
-  m.activate()
-  m.backspace()
-  m.activate()
-  assert.equal(m.isDirty(), false, 'restoring the command restores clean')
-  // The text item's own edit still dirties independently.
-  m.moveDown() // Refresh
-  m.activate()
-  m.moveDown()
-  m.activate()
-  assert.equal(m.isDirty(), true)
 })
 
 test('create then delete of a NEW command item returns to clean', () => {

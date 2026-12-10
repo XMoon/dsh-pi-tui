@@ -32,7 +32,6 @@
     "client/tui-app.test.ts": 2,
     "domain/footer-command-item-runtime.test.ts": 3,
     "domain/footer-command-runner.test.ts": 6,
-    "domain/footer-configurator-ui.test.ts": 17,
     "domain/runner-direct-working-directory.test.ts": 7,
     "domain/runner-session-navigation.vitest.ts": 62,
     "extension/extension-layout-budget.test.ts": 24,

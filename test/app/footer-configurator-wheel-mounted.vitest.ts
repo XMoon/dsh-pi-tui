@@ -1,5 +1,5 @@
 /**
- * PR-3 / F3 — the Footer Configurator body wheel through the REAL Settings
+ * Footer Configurator body wheel through the REAL Settings
  * workspace lease.
  *
  * The composition is the production one: a real `TuiApp` owns the fullscreen
@@ -14,11 +14,11 @@
  * VirtualTerminal, so this is the Root → Child translation path, not the
  * page-only harness.
  *
- * @module @xmoon76/dsh-pi-tui/app/footer-configurator-wheel-mounted.test
+ * @module @xmoon76/dsh-pi-tui/app/footer-configurator-wheel-mounted.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { TuiApp, type SettingsWorkspaceHandle } from '../../src/tui-app.ts'
 import { FooterConfiguratorModel } from '../../src/tui/footer/configurator-model.ts'
@@ -304,9 +304,9 @@ test('wheel -> painted item edit -> explicit Save once; a failed save keeps the 
   await h.paint()
   h.vt.sendInput(`\x1b[<0;6;${saveRow + 1}m`)
   await h.paint()
+  await vi.waitFor(() => assert.ok(h.panel()!.isDisposed()))
   assert.equal(h.saves.length, 1, 'the explicit painted Save click runs the ONE save path once')
   assert.equal(h.saves[0]!.layout.rows[0]!.left[31]!.hideInTsp, true, 'the saved draft carries the clicked option')
-  assert.ok(h.panel()!.isDisposed(), 'a successful save closes the page')
   h.close()
   h.app.dispose()
   started.delete(h.app)
@@ -329,8 +329,10 @@ test('wheel -> painted item edit -> explicit Save once; a failed save keeps the 
   await retry.paint()
   retry.vt.sendInput(`\x1b[<0;6;${saveRow + 1}m`)
   await retry.paint()
-  assert.equal(retry.saves.length, 1, 'one failed save attempt reached the sink')
-  assert.equal(retry.page()!.state().saving, false)
+  await vi.waitFor(() => {
+    assert.equal(retry.saves.length, 1, 'one failed save attempt reached the sink')
+    assert.equal(retry.page()!.state().saving, false)
+  })
   assert.ok(retry.page()!.isDirty(), 'the failed save keeps the draft dirty')
   assert.equal(retry.panel()!.isDisposed(), false, 'the failed save keeps the editor open')
   // The failed draft is still really editable: an observable remove, then save.
@@ -348,10 +350,10 @@ test('wheel -> painted item edit -> explicit Save once; a failed save keeps the 
   retry.saveError.value = undefined
   retry.vt.sendInput('s') // retry through the ONE save path
   await retry.paint()
+  await vi.waitFor(() => assert.ok(retry.panel()!.isDisposed()))
   assert.equal(retry.saves.length, 2, 'the retry reaches the ONE save sink exactly once more')
   assert.equal(retry.saves[1]!.layout.rows[0]!.left.length, itemsAfterFailure - 1,
     'the retry persists the post-failure edit')
-  assert.ok(retry.panel()!.isDisposed(), 'the successful retry closes the page')
   retry.close()
   retry.app.dispose()
   started.delete(retry.app)

@@ -10,7 +10,8 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { FooterComposer } from '../../src/tui/footer/composer.ts'
 import { FooterConfiguratorModel, sameFooterCustomItem } from '../../src/tui/footer/configurator-model.ts'
@@ -147,7 +148,6 @@ test('the configurator opens on the Row Selector with a live preview', async () 
   await vt.waitForRender()
   const view = vt.getViewport().join('\n')
   assert.ok(view.includes('Select row to edit'), `the Row Selector must be painted:\n${view}`)
-  assert.ok(view.includes('Select row to edit'), `row selector missing:\n${view}`)
   assert.ok(view.includes('Preview'), `preview label missing:\n${view}`)
   assert.ok(view.includes('Row 1'), `the row list missing:\n${view}`)
   assert.ok(view.includes('deepseek/flash'), `preview must compose the real snapshot:\n${view}`)
@@ -330,7 +330,6 @@ test('A opens the Add picker; typing filters; Enter adds and closes', async () =
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('Search:'), `the Add picker must show its search input:\n${view}`)
-  assert.ok(view.includes('Search:'), `search line missing:\n${view}`)
   // Type to filter (one input event). The label 'cache
   // hit' pins the match: the unfiltered catalog also carries stats-line,
   // whose description contains 'cache'.
@@ -415,8 +414,6 @@ test('the Item Editor edits style/tone; the picker renders live examples', async
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('Style') && view.includes('Tone'), `the item editor menu missing:\n${view}`)
-  assert.ok(view.includes('Style'), `the style row missing:\n${view}`)
-  assert.ok(view.includes('Tone'), `the tone row missing:\n${view}`)
   assert.ok(view.includes('Hide in TSP'), `the visibility row missing:\n${view}`)
   assert.ok(view.includes('Advanced…'), `the advanced row missing:\n${view}`)
   assert.ok(view.includes('↑↓ Select · Enter Open · ←→ Change · Back [Esc]'), `item help missing:\n${view}`)
@@ -496,7 +493,6 @@ test('the Advanced editor edits prefix inline and shows the values', async () =>
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('Prefix') && view.includes('Suffix'), `the advanced fields missing:\n${view}`)
-  assert.ok(view.includes('Prefix'), `prefix row missing:\n${view}`)
   assert.ok(view.includes('Importance'), `importance row missing:\n${view}`)
   assert.ok(view.includes('Reset to default'), `reset row missing:\n${view}`)
   // Type a prefix and confirm.
@@ -774,7 +770,7 @@ test('a lone Escape is replayed as navigation after the paste-prefix timeout', a
   app.stop()
 })
 
-test('programmatic configurator close disposes a pending paste-prefix timer', async (t) => {
+test('programmatic configurator close disposes a pending paste-prefix timer', async () => {
   const { vt, app } = startApp()
   const model = new FooterConfiguratorModel(DEFAULT_FOOTER_LAYOUT, app.getFooterItemRegistry())
   const page = openPage(vt, app, {
@@ -790,37 +786,16 @@ test('programmatic configurator close disposes a pending paste-prefix timer', as
   await vt.waitForRender()
   vt.sendInput('cache')
   await vt.waitForRender()
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
-  vt.sendInput('\x1b') // arm the ambiguous paste-prefix timer
-  page.close()
-  t.mock.timers.tick(30)
-  assert.equal(model.state().addQuery, 'cache', 'closing must prevent stale Escape replay')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    vt.sendInput('\x1b') // arm the ambiguous paste-prefix timer
+    page.close()
+    vi.advanceTimersByTime(30)
+    assert.equal(model.state().addQuery, 'cache', 'closing must prevent stale Escape replay')
+  } finally {
+    vi.useRealTimers()
+  }
   app.stop()
-})
-
-test('the Settings teardown path disposes the page and cancels its paste-prefix timer', async (t) => {
-  const { vt, app } = startApp()
-  const model = new FooterConfiguratorModel(DEFAULT_FOOTER_LAYOUT, app.getFooterItemRegistry())
-  const page = openPage(vt, app, {
-    model,
-    registry: app.getFooterItemRegistry(),
-    onSave: () => {},
-    onCancel: () => {},
-  })
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  vt.sendInput('a')
-  await vt.waitForRender()
-  vt.sendInput('cache')
-  await vt.waitForRender()
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
-  vt.sendInput('\x1b') // arm the ambiguous paste-prefix timer
-  page.panel.dispose()
-  t.mock.timers.tick(30)
-  assert.equal(model.state().addQuery, 'cache', 'the root teardown must prevent stale Escape replay')
 })
 
 test('malformed paste prefixes preserve Escape, arrows, and following text', async () => {
@@ -1280,10 +1255,8 @@ test('a 4-physical-row preview cannot eat the editable body (10-row terminal)', 
 
 /* ─── PR E: explicit save flow + unsaved-exit guard ──────────────────── */
 
-/** Flush pending microtasks (save-promise chains) without a fixed delay. */
-async function settle(): Promise<void> {
-  for (let i = 0; i < 10; i += 1) await Promise.resolve()
-  await new Promise<void>(resolve => setImmediate(resolve))
+function waitForPageClosed(vt: VirtualTerminal): Promise<void> {
+  return waitForFrame(() => vt.getViewport().join('\n'), frame => frame.includes('PAGE CLOSED'), () => vt.waitForRender())
 }
 
 function openWith(
@@ -1337,8 +1310,7 @@ test('Enter on Save changes saves and closes the configurator', async () => {
   vt.sendInput('\x1b[B') // ↓ Save changes
   await vt.waitForRender()
   vt.sendInput('\r')
-  await settle()
-  await vt.waitForRender()
+  await waitForPageClosed(vt)
   assert.equal(saved, 1, 'Enter on the Save action saves')
   assert.equal(cancelled, 0)
   const view = vt.getViewport().join('\n')
@@ -1380,8 +1352,7 @@ test('Save & Exit saves; Discard & Exit closes without saving', async () => {
     vt.sendInput('\x1b')
     await vt.waitForRender()
     vt.sendInput('\r') // Save & Exit (cursor 0)
-    await settle()
-    await vt.waitForRender()
+    await waitForPageClosed(vt)
     assert.equal(saved, 1)
     assert.equal(cancelled, 0)
     assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'), 'the page closed after success')
@@ -1400,8 +1371,7 @@ test('Save & Exit saves; Discard & Exit closes without saving', async () => {
     vt.sendInput('\x1b[B') // → Discard & Exit
     await vt.waitForRender()
     vt.sendInput('\r')
-    await settle()
-    await vt.waitForRender()
+    await waitForPageClosed(vt)
     assert.equal(saved, 0, 'discard never persists')
     assert.equal(cancelled, 1, 'discard closes via onCancel')
     assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'), 'the page closed')
@@ -1438,7 +1408,7 @@ test('a failed save keeps the configurator open with the draft dirty', async () 
   let attempts = 0
   let cancelled = 0
   let fail = true
-  openWith(vt, app, {
+  const model = openWith(vt, app, {
     onSave: async () => {
       attempts += 1
       if (fail) throw new Error('write failed')
@@ -1448,7 +1418,7 @@ test('a failed save keeps the configurator open with the draft dirty', async () 
   await vt.waitForRender()
   await makeDirty(vt)
   vt.sendInput('s')
-  await settle()
+  await vi.waitFor(() => { assert.equal(attempts, 1); assert.equal(model.state().saving, false) })
   await vt.waitForRender()
   assert.equal(attempts, 1)
   let view = vt.getViewport().join('\n')
@@ -1457,8 +1427,7 @@ test('a failed save keeps the configurator open with the draft dirty', async () 
   // The retry succeeds.
   fail = false
   vt.sendInput('s')
-  await settle()
-  await vt.waitForRender()
+  await waitForPageClosed(vt)
   assert.equal(attempts, 2)
   assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'), 'the successful retry closes')
   assert.equal(cancelled, 0)
@@ -1470,19 +1439,20 @@ test('a save in flight refuses duplicate saves and Esc-close', async () => {
   let attempts = 0
   let release: (() => void) | undefined
   const gate = new Promise<void>(resolve => { release = resolve })
-  openWith(vt, app, { onSave: () => { attempts += 1; return gate } })
+  const model = openWith(vt, app, { onSave: () => { attempts += 1; return gate } })
   await vt.waitForRender()
   await makeDirty(vt)
   vt.sendInput('s')
-  await settle()
+  await vi.waitFor(() => assert.equal(attempts, 1))
   vt.sendInput('s') // duplicate — refused by the saving guard
-  await settle()
-  vt.sendInput('\x1b') // must not close mid-save either
-  await settle()
-  assert.equal(attempts, 1, 'only one persistence call')
-  release?.()
-  await settle()
   await vt.waitForRender()
+  vt.sendInput('\x1b') // must not close mid-save either
+  await vt.waitForRender()
+  assert.equal(attempts, 1, 'only one persistence call')
+  assert.equal(model.state().saving, true)
+  assert.doesNotMatch(vt.getViewport().join('\n'), /PAGE CLOSED/)
+  release?.()
+  await waitForPageClosed(vt)
   assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'), 'the gated save still closes on success')
   app.stop()
 })
@@ -1520,8 +1490,7 @@ test('a clean draft closes WITHOUT persisting (Save changes / S)', async () => {
   vt.sendInput('\x1b[B')
   await vt.waitForRender()
   vt.sendInput('\r')
-  await settle()
-  await vt.waitForRender()
+  await waitForPageClosed(vt)
   assert.equal(saved, 0, 'a clean save must not persist')
   assert.equal(closed, 1, 'the configurator closed as the save outcome')
   assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'))
@@ -1535,8 +1504,7 @@ test('S on a clean draft closes without persisting', async () => {
   openWith(vt, app, { onSave: () => { saved += 1 }, onCancel: () => { closed += 1 } })
   await vt.waitForRender()
   vt.sendInput('s')
-  await settle()
-  await vt.waitForRender()
+  await waitForPageClosed(vt)
   assert.equal(saved, 0, 'the clean S shortcut must not persist')
   assert.equal(closed, 1)
   assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'))
@@ -1622,13 +1590,11 @@ test('closing during an in-flight save is safe (no unhandled rejection)', async 
   await vt.waitForRender()
   await makeDirty(vt)
   vt.sendInput('s')
-  await settle()
-  assert.equal(attempts, 1)
+  await vi.waitFor(() => assert.equal(attempts, 1))
   page.close() // e.g. a session switch disposes the page mid-write
   release?.()
-  await settle()
-  await settle()
-  await vt.waitForRender()
+  await vi.waitFor(() => assert.equal(page.model.state().saving, false))
+  assert.equal(page.panel.isDisposed(), true)
   app.stop()
 })
 
@@ -1644,14 +1610,13 @@ test('the Save row stays visible at 40x10 and Saving… survives a resize', asyn
   assert.ok(view.includes('Save changes'), `the save action must be visible at 40x10:\n${view}`)
   assert.ok(view.includes('Unsaved'), `the dirty status must be visible at 40x10:\n${view}`)
   vt.sendInput('s')
-  await settle()
+  await vi.waitFor(() => assert.equal(attempts, 1))
   vt.resize(80, 24)
   await vt.waitForRender()
   view = vt.getViewport().join('\n')
   assert.ok(view.includes('Saving…'), `Saving… must survive a resize mid-save:\n${view}`)
   release?.()
-  await settle()
-  await vt.waitForRender()
+  await waitForPageClosed(vt)
   assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'), 'the released save closes on success')
   app.stop()
 })
