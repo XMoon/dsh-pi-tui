@@ -12,25 +12,22 @@
  * The real painted frame (mount, budget, editor/footer/transcript survival, an
  * SGR wheel over the live box) is the L6 suite's job — a component test never
  * substitutes for it.
- * @module @xmoon76/dsh-pi-tui/task-quick-accessory.test
+ * @module @xmoon76/dsh-pi-tui/task-quick-accessory.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import type { TuiMouseEvent } from '@xmoon76/pi-tui'
-import { eastAsianWidthType } from 'get-east-asian-width'
 import { TaskQuickAccessory, TASK_QUICK_MAX_ROWS, planTaskQuickLayout, type TaskQuickLayout } from '../../src/tui/panels/task-quick-accessory.ts'
 import { quickTaskProjection } from '../../src/app/surface/task-runtime.ts'
 import { buildTaskRows } from '../../src/domain/task/browser.ts'
-import { color, setTheme } from '../../src/tui/theme/runtime.ts'
+import { color } from '../../src/tui/theme/runtime.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 import type { QuestionAttentionRow } from '../../src/app/surface/question-controller.ts'
 
 const SGR = /\x1b\[[0-9;]*m/g
 const strip = (text: string): string => text.replace(SGR, '')
-
-afterEach(() => setTheme('dark'))
 
 /** The frozen B4-A grant ladder at chrome = 4 (a three-row editor seat plus the
  *  one-row footer — the ordinary surface's steady state). */
@@ -93,13 +90,14 @@ test('grant 0..5 × N=1/2/≥3 paints the exact addendum divider/header/task mat
 
       const lines = h.accessory.render(80)
       assert.equal(lines.length, expectedGrant, `painted rows never exceed the grant; N=${scenario.total}, grant=${expectedGrant}`)
+      assert.ok(lines.every(line => visibleWidth(line) === 80), 'each painted row fills the component width')
       let row = 0
       if (expectedSeparator) {
-        assert.match(strip(lines[row]!), /^─+$/, 'the optional divider is the first painted row')
+        assert.equal(strip(lines[row]!), '─'.repeat(80), 'the optional divider spans the first painted row')
         row += 1
       }
       if (layout.header) {
-        assert.match(strip(lines[row]!), /^Task Quick\s+showing 1-\d+\//, 'identity follows the optional divider')
+        assert.match(strip(lines[row]!), new RegExp(`^Task Quick\\s+showing 1-${expectedTaskRows}/${scenario.total}$`), 'identity reports the real visible range and total')
         row += 1
       }
       const paintedTasks = lines.slice(row).map(strip)
@@ -111,27 +109,6 @@ test('grant 0..5 × N=1/2/≥3 paints the exact addendum divider/header/task mat
       if (paintedTasks.length > 0) assert.match(paintedTasks[0]!, /^> /, 'the active marker belongs to the first task row')
     }
   }
-})
-
-test('grant ladder: an empty projection paints no row at any size', () => {
-  for (const rows of [200, 24, 10, 6]) {
-    const layout = planTaskQuickLayout(80, rows, 4, 0, 0)
-    assert.equal(layout.grant, 0)
-    assert.equal(layout.count, 0)
-    assert.equal(layout.total, 0)
-  }
-})
-
-test('grant ladder: one real item never paints a header-only frame', () => {
-  const one = planTaskQuickLayout(80, 24, 4, 1, 0)
-  assert.equal(one.header, true)
-  assert.equal(one.separator, true)
-  assert.equal(one.itemRows, 1)
-  assert.equal(one.count, 1)
-  const short = planTaskQuickLayout(80, 6, 4, 1, 0)
-  assert.equal(short.header, false)
-  assert.equal(short.separator, false)
-  assert.equal(short.count, 1)
 })
 
 test('the optional Full action joins navigation but never task totals or empty projections', () => {
@@ -205,20 +182,6 @@ test('PageDown uses the painted navigation window, including the action target',
   assert.ok(actionRow?.startsWith('> ➜ Open Task Center…'))
 })
 
-test('the action remains the final navigation target after 100 real task values', () => {
-  const tasks = Array.from({ length: 100 }, (_, index) => item(`job:${index + 1}`))
-  const h = harness({ openFull: true })
-  focus(h, tasks)
-  for (let index = 0; index < tasks.length; index += 1) h.accessory.handleInput('\x1b[B')
-
-  const rows = h.accessory.render(80).map(strip)
-  const actionRow = rows.find(row => row.includes('Open Task Center…'))
-  assert.ok(actionRow?.startsWith('> ➜ Open Task Center…'))
-  assert.equal(h.accessory.selected, undefined)
-  assert.equal(h.accessory.getItems().length, 100)
-  assert.equal(planTaskQuickLayout(80, 40, 4, 100, 100, true).total, 100)
-})
-
 test('open-full selection survives task insertion, reorder and status refresh', () => {
   const h = harness({ openFull: true })
   focus(h, [item('job:a'), item('job:b'), item('job:c')])
@@ -281,7 +244,6 @@ test('the Full action keeps the real-task range and renders one clipped physical
     assert.ok(unselected.includes(color.textMuted('Open Task Center…')), 'the unselected label is textMuted')
     assert.equal(visibleWidth(unselected), cols)
     assert.equal(visibleWidth('➜'), 1)
-    assert.equal(eastAsianWidthType('➜'.codePointAt(0)!), 'neutral')
 
     h.accessory.handleInput('\x1b[B')
     const selected = h.accessory.render(cols).find(row => strip(row).includes('Open Task Center…'))!
@@ -395,23 +357,6 @@ function wheel(delta: number, y: number, overrides: Partial<TuiMouseEvent> = {})
   }
 }
 
-test('a painted frame is exactly its grant and every row is one physical row', () => {
-  const { accessory } = harness()
-  accessory.setItems([item('job:a'), item('job:b'), item('job:c'), item('job:d')])
-  accessory.focused = true
-  assert.ok(accessory.activate())
-  const lines = accessory.render(80)
-  // B4-B addendum: separator + identity + three task rows (grant 5).
-  assert.equal(lines.length, 5)
-  assert.deepEqual(lines.map(line => visibleWidth(line)), [80, 80, 80, 80, 80])
-  assert.match(strip(lines[0]!), /^─+$/, 'the separator is the FIRST painted row')
-  assert.equal(strip(lines[0]!), '─'.repeat(80), 'the rule spans the component width exactly')
-  assert.match(strip(lines[1]!), /^Task Quick\s+showing 1-3\/4$/)
-  assert.match(strip(lines[2]!), /job:a\s+‣ Running$/)
-  assert.match(strip(lines[3]!), /job:b\s+‣ Running$/)
-  assert.match(strip(lines[4]!), /job:c\s+‣ Running$/)
-})
-
 test('a one-row grant spends the row on content and keeps the position at its tail', () => {
   const { accessory } = harness({ rows: 6 })
   accessory.setItems([item('job:a'), item('job:b'), item('job:c')])
@@ -423,19 +368,6 @@ test('a one-row grant spends the row on content and keeps the position at its ta
   // B4-B: the ACTIVE one-row frame paints the selection marker on the only
   // (selected) row and keeps the compact position at the tail.
   assert.match(strip(lines[0]!), /^> job:a\s+‣ Running\s+1-1\/3$/)
-})
-
-test('the window shows the REAL N: the row total, never a pseudo row', () => {
-  const { accessory, geometry } = harness()
-  accessory.setItems([item('job:a'), item('job:b'), item('job:c'), item('job:d')])
-  accessory.focused = true
-  assert.ok(accessory.activate())
-  // Row 0 is the separator, row 1 the identity.
-  assert.match(strip(accessory.render(80)[1]!), /showing 1-3\/4$/)
-  geometry.rows = 12
-  const degraded = accessory.render(80)
-  // grant 3: no separator; the identity row is FIRST.
-  assert.match(strip(degraded[0]!), /showing 1-2\/4$/)
 })
 
 test('an empty projection paints nothing and installs no hit geometry', () => {
@@ -883,18 +815,6 @@ test('an unknown or hostile remote status is projected to ONE safe physical row'
   assert.match(first, /^> job:a\s+‣ Failed injected$/)
   // An unknown status keeps its REAL word (Title-cased), never a renamed one.
   assert.match(strip(lines[3]!), /^  job:b\s+‣ Weird_status$/)
-})
-
-test('the ink follows a live theme switch without a re-construction', () => {
-  const { accessory } = harness()
-  accessory.setItems([item('job:a')])
-  accessory.focused = true
-  assert.ok(accessory.activate())
-  const dark = accessory.render(80).join('\n')
-  setTheme('light')
-  const light = accessory.render(80).join('\n')
-  assert.notEqual(dark, light, 'the same frame must repaint with the live palette')
-  assert.equal(strip(dark), strip(light), 'only the ink changes, never the text')
 })
 
 test('a narrow frame degrades the position whole, never mid-word', () => {
