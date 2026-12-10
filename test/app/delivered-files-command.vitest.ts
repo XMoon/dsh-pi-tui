@@ -8,11 +8,11 @@
  * capability the bootstrap injects, so the assertion chain is
  * command/painted-cell → surface decision → mounted panel, never a handler
  * return value alone.
- * @module @xmoon76/dsh-pi-tui/app/delivered-files-command.test
+ * @module @xmoon76/dsh-pi-tui/app/delivered-files-command.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import type { CommandDefinition, CommandInvocation } from '@deepseek-ai/dsh-commands'
 import { LOCAL_COMMANDS, SESSIONLESS_COMMANDS } from '../../src/index.ts'
@@ -135,22 +135,6 @@ test('arguments are refused instead of opening a different subject', async () =>
   assert.ok(!(await viewport(vt)).includes('Delivered files · Turn'))
 })
 
-test('/deliverables really mounts the ONE managed overlay on the newest Turn', async () => {
-  const vt = new VirtualTerminal(100, 30)
-  const snap = snapshot([
-    { turn: 9, files: [{ path: '/ws/report.md', description: 'Final analysis' }] },
-    { turn: 4, files: ['/ws/old.md'] },
-  ])
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { deliveredFiles: capability(snap) })
-  app.start()
-  startedApps.add(app)
-  const command = deliverablesCommand(app, () => snap)
-  assert.deepEqual(command.result(), { kind: 'success' })
-  const view = await viewport(vt)
-  assert.ok(view.includes('Delivered files · Turn 9'), `the overlay header is painted:\n${view}`)
-  assert.ok(view.includes('> report.md'), `the first file is selected:\n${view}`)
-  assert.ok(view.includes('Enter Preview · ↑↓ Select'), `the real key path is advertised in the §7.2 order:\n${view}`)
-})
 
 test('a snapshot that stopped being current never mounts', async () => {
   const vt = new VirtualTerminal(100, 30)
@@ -307,6 +291,7 @@ test('the composed chain: canonical events → folder → surface snapshot → c
     const view = await viewport(vt)
     assert.ok(view.includes('Delivered files · Turn 9'), `the newest delivered Turn opened:\n${view}`)
     assert.ok(view.includes('> composed-report.md'), `the fold's real declaration is listed:\n${view}`)
+    assert.ok(view.includes('Enter Preview · ↑↓ Select'), 'the real key path is advertised in the action-bar order')
     assert.ok(!view.includes('older.md'), 'the newest Turn owns the Files page')
 
     // Enter opens Details, which is the ONE place the DECLARED path and
@@ -463,70 +448,6 @@ test('panel keystrokes never reach the composer draft', async () => {
   assert.equal(app.getDraft(), 'keep me', 'the overlay owned every keystroke')
 })
 
-test('a typed /deliverables is claimed + executed by the production client command plane', async () => {
-  // REAL parser → REAL ClientCommandRegistry → the REAL artifacts registrar's
-  // definition → the production classification/admission predicates → the
-  // production local SINK. No handler is invoked by hand here.
-  const { parseCommand } = await import('@deepseek-ai/dsh-commands')
-  const { createClientCommandRegistry } = await import('../../src/app/command/client-command-registry.ts')
-  const { classifyCommandLine } = await import('../../src/domain/command/policy.ts')
-  const { resolveSubmitDelivery } = await import('../../src/app/submission/command-policy.ts')
-  const clientCommands = createClientCommandRegistry(parseCommand)
-  const vt = new VirtualTerminal(100, 30)
-  const snap = snapshot([{ turn: 5, files: ['/ws/dispatch-report.md'] }])
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { deliveredFiles: capability(snap) })
-  app.start()
-  startedApps.add(app)
-
-  // The SAME registration seam the coordinator uses: every TUI-local spec
-  // becomes one Client definition per name (aliases register separately).
-  const registerOne = (definition: Parameters<typeof clientCommands.register>[0]) => {
-    clientCommands.register(definition)
-    return () => {}
-  }
-  const commands = createArtifactsCommands({
-    runner: {
-      app,
-      deliveredFilesSnapshot: () => snap,
-    } as unknown as Parameters<typeof createArtifactsCommands>[0]['runner'],
-    app,
-    composer: () => app,
-    registerOne,
-    registerTuiCommand: (spec) => {
-      registerOne({
-        name: spec.name,
-        description: spec.description,
-        ...(spec.input === undefined ? {} : { input: spec.input }),
-        handler: spec.handler,
-      })
-    },
-    detach: () => {},
-    notifyOutcome: () => {},
-  })
-  commands.registerDeliverables()
-
-  const parsed = parseCommand('/deliverables')
-  assert.ok(parsed !== undefined)
-  assert.equal(clientCommands.claimsLine(parsed), true, 'the live Client registry owns the exact line')
-  assert.deepEqual(classifyCommandLine({
-    hostOriginClaim: undefined,
-    tuiCommand: clientCommands.claimsLine(parsed),
-    extensionCommand: false,
-    skillInvocation: false,
-  }), { kind: 'client-command', source: 'tui' }, 'the production classifier routes it to the Client plane')
-  assert.equal(resolveSubmitDelivery(parsed, false, 'enter', undefined, true), 'queue',
-    'a claimed local line never follows the prompt delivery policy')
-
-  // The production local SINK executes the registered handler.
-  const execution = await clientCommands.execute({ line: '/deliverables', signal: new AbortController().signal })
-  assert.equal(execution?.result.kind, 'success', 'the Client plane executed the real handler')
-  const view = await viewport(vt)
-  assert.ok(view.includes('Delivered files · Turn 5'), `the dispatched command mounted the panel:\n${view}`)
-
-  // An argued line is NOT an invocation of a definition without `input`.
-  assert.equal(clientCommands.claimsLine(parseCommand('/deliverables other')), false,
-    'an argued line falls through instead of reaching the handler')
-})
 
 test('a newer lease survives when the OLD mount itself fails after re-entry', async () => {
   const vt = new VirtualTerminal(100, 30)
@@ -581,8 +502,7 @@ test('a newer lease survives when the OLD mount itself fails after re-entry', as
 })
 
 test('a typed /deliverables reaches the panel through the REAL submission controller', async () => {
-  // RFL-003: the previous test proved the Client plane in isolation. THIS test
-  // drives the production user entry — TuiApp Enter → `onSubmit` →
+  // Drive the production user entry — TuiApp Enter → `onSubmit` →
   // `createSubmissionController.submit` → `runLocalCommand` (live claim +
   // registered handler) — and asserts the consequence (the panel is painted, no
   // Session is created, nothing reaches the model sink) plus a POSITIVE control
@@ -766,6 +686,8 @@ test('a typed /deliverables reaches the panel through the REAL submission contro
   })
   classifier.registerDeliverables()
 
+  assert.equal(clientCommands.claimsLine(parseCommand('/deliverables')), true, 'the live registry claims the real command')
+  assert.equal(clientCommands.claimsLine(parseCommand('/deliverables other')), false, 'an argued line is not a local claim')
   // Type the line through the REAL editor + submit gesture.
   vt.sendInput('/deliverables')
   vt.sendInput('\r')
