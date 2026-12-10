@@ -24,7 +24,7 @@
     "app/task-center-external-leaf.vitest.ts": 7,
     "app/task-quick-composition.test.ts": 1,
     "app/tern-tsp-interaction-runner.vitest.ts": 5,
-    "app/tern-tsp-live-mount.test.ts": 38,
+    "app/tern-tsp-live-mount.test.ts": 39,
     "app/tern-tsp-live-projection.test.ts": 10,
     "app/tern-tsp-model-picker.test.ts": 6,
     "app/tern-tsp-port-isolation.test.ts": 1,

@@ -47,6 +47,7 @@ test('a TUI builtin with PiTui UI is refused on TSP with the draft restored', as
     assert.equal(owned.harness.createdSessions.length, 0,
       'a refused builtin never ensured/created a Session')
   } finally {
+    // reason: await owned renderer/context disposal, not a fixed-duration wait.
     await owned.settle()
   }
 })
@@ -66,6 +67,7 @@ test('`/exit` is allowed through (the exit pair is the only supported TUI builti
     await waitUntil('the exit orchestration', () => exited)
     assert.equal(exited, true, '/exit routed the existing exit orchestration')
   } finally {
+    // reason: await owned renderer/context disposal, not a fixed-duration wait.
     await owned.settle()
   }
 })
@@ -86,6 +88,7 @@ test('`/quit` exits through the registered alias (the true catalog claim)', asyn
     await waitUntil('the /quit exit orchestration', () => exited)
     assert.equal(exited, true, '/quit resolved through its registered alias and exited')
   } finally {
+    // reason: await owned renderer/context disposal, not a fixed-duration wait.
     await owned.settle()
   }
 })
@@ -120,6 +123,7 @@ for (const line of ['!echo hi', '!!echo hi']) {
       assert.equal(latestComposerText(owned.pane), line,
         'the refused line is live draft content again')
     } finally {
+      // reason: await owned renderer/context disposal, not a fixed-duration wait.
       await owned.settle()
     }
   })
@@ -174,6 +178,7 @@ test('an unregistered slash line reaches the ordinary committed application subm
     assert.ok(JSON.stringify(delivered[0]).includes('/not-a-registered-command body'),
       'the committed occurrence carries the typed draft')
   } finally {
+    // reason: await owned renderer/context disposal, not a fixed-duration wait.
     await owned.settle()
   }
 })
@@ -206,6 +211,7 @@ test('a `!` HELD with the SDK handshake is refused too — no shell/session side
     assert.equal(owned.harness.createdSessions.length, 0,
       'the held `!` created no Session at the bind replay')
   } finally {
+    // reason: await owned renderer/context disposal, not a fixed-duration wait.
     await owned.settle()
   }
 })
