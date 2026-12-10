@@ -11,11 +11,11 @@
  * Host stand-in, or a throwing document) and the unavailable Host config
  * sections. Assertions read the terminal the user really sees and the authority
  * the write really reached.
- * @module @xmoon76/dsh-pi-tui/settings-specialized-editors.test
+ * @module @xmoon76/dsh-pi-tui/settings-specialized-editors.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
@@ -31,6 +31,8 @@ import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { KeybindingEditorPanel } from '../../src/tui/keybindings/ui/list.ts'
+import { waitForFrame } from '../support/frame-wait.ts'
 
 const startedApps = new Set<TuiApp>()
 afterEach(() => {
@@ -272,10 +274,9 @@ async function press(vt: VirtualTerminal, data: string): Promise<void> {
   await vt.waitForRender()
 }
 
-/** Flush the owned mutation promise chain (no fixed wall-clock sleep). */
-async function flushOwnedTurns(): Promise<void> {
-  for (let tick = 0; tick < 10; tick += 1) await Promise.resolve()
-  await new Promise<void>(resolve => setImmediate(resolve))
+/** Wait on a visible settlement rather than counting speculative frames. */
+async function settledFrame(h: Harness, pattern: RegExp): Promise<void> {
+  await waitForFrame(h.view, frame => pattern.test(frame), () => h.vt.waitForRender())
 }
 
 function lastLine(h: Harness): string {
@@ -311,7 +312,7 @@ test('/footer deeplinks into the same lease, edits and saves through the one Foo
   await press(h.vt, '\x1b')
   assert.match(h.view(), /Unsaved/u, 'the draft is dirty before Save')
   await press(h.vt, 's')
-  await frames(h.vt, 4)
+  await settledFrame(h, /Settings · Appearance · Rows/u)
   const doc = h.fixture!.document()
   assert.equal(doc.footer, 'custom', 'S persists the custom mode')
   assert.equal(doc.footerFallbackMode, 'custom', 'the restart fallback rides along')
@@ -350,8 +351,7 @@ test('browsing and Esc write nothing; a compact Confirm persists both modes and 
   await press(h.vt, '\r') // choice again
   await press(h.vt, '\x1b[B') // default -> compact
   await press(h.vt, '\r') // explicit Confirm
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Status\s+Verified/u)
   const doc = fixture.document()
   assert.equal(doc.footer, 'compact', 'compact is persisted')
   assert.equal(doc.footerFallbackMode, 'compact', 'the restart fallback is persisted alongside')
@@ -372,8 +372,7 @@ test('an unreadable USER footer layer refuses the mode write with zero calls', a
   await press(h.vt, '\r') // choice
   await press(h.vt, '\x1b[B') // compact
   await press(h.vt, '\r') // Confirm
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Not saved/u)
   assert.equal(fixture.calls.length, 0, 'the USER raw inability refuses BEFORE settings.replace')
   assert.equal(fixture.document().footer, 'default', 'the stored mode is unchanged')
   assert.match(h.view(), /Not saved/u, 'the refusal is stated, never presented as saved')
@@ -393,8 +392,7 @@ test('the Footer mode writer seeds a custom layout and persists the restart fall
   await press(h.vt, '\x1b[B') // default -> compact
   await press(h.vt, '\x1b[B') // compact -> custom
   await press(h.vt, '\r') // explicit Confirm
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Status\s+Verified/u)
   const doc = fixture.document()
   assert.equal(doc.footer, 'custom', 'custom is persisted')
   assert.equal(doc.footerFallbackMode, 'custom', 'the fallback is persisted alongside')
@@ -605,8 +603,7 @@ test('a forced Settings workspace close still surfaces a failed Footer write', a
   assert.ok(lease !== undefined)
   lease.close()
   releaseReplace()
-  await flushOwnedTurns()
-  await flushOwnedTurns()
+  await waitForFrame(() => JSON.stringify(notices), frame => /footer layout save failed/u.test(frame), () => h.vt.waitForRender())
   assert.equal(fixture.document().footer, 'default', 'the failed write stored nothing')
   assert.ok(notices.some(notice => notice.level === 'error' && /footer layout save failed/u.test(notice.message)),
     `the still-running app states the failure even though the page is gone: ${JSON.stringify(notices)}`)
@@ -651,8 +648,8 @@ test('a forced Settings workspace close keeps the committed Footer write but nev
   lease.close()
   assert.equal(h.app.isDisposed(), false, 'only the Settings workspace was forced down')
   releaseReplace()
-  await flushOwnedTurns()
-  await flushOwnedTurns()
+  await waitForFrame(() => h.app.getFooterMode(), mode => mode === 'custom', () => h.vt.waitForRender())
+  await h.vt.waitForRender()
   assert.equal((h.app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined,
     'the forced teardown leaves no workspace lease to remount')
   assert.equal(lease.panel.disposed, true, 'the Footer page itself was disposed')
@@ -666,8 +663,18 @@ test('a forced Settings workspace close keeps the committed Footer write but nev
 
 test('bare /keybindings deeplinks into the same lease; recording writes the USER document and applies the live keymap', async () => {
   const h = setup({ fixture: createDirectSettingsFixture({ footer: 'default' }) })
+  let teardowns = 0
+  let mounted = 0
+  const track = h.app.trackKeybindingEditor
+  h.app.trackKeybindingEditor = function (panel) {
+    const unregister = track.call(this, panel)
+    if (!(panel instanceof KeybindingEditorPanel)) return unregister
+    mounted += 1
+    return () => { teardowns += 1; unregister() }
+  }
   const result = await h.invoke('keybindings')
   assert.deepEqual(result, { kind: 'success' })
+  assert.equal(mounted, 1)
   await frames(h.vt)
   assertOneSettingsChrome(h)
   assert.match(h.view(), /Settings · Input & Terminal · Keyboard shortcuts…/u)
@@ -680,8 +687,7 @@ test('bare /keybindings deeplinks into the same lease; recording writes the USER
   await press(h.vt, '\r') // record the selected default binding
   assert.match(h.view(), /Record shortcut/u, 'the recorder is a page sub-view')
   h.vt.sendInput('\x18') // Ctrl+X
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Keyboard shortcut settings saved/u)
   const doc = h.fixture!.document()
   assert.ok(doc.keybindings !== undefined, `the recorder mutation must write the USER document:\n${h.view()}`)
   assert.equal((doc.keybindings as Record<string, unknown>)['app.input.submit'], 'ctrl+x', 'the recorder writes the USER binding')
@@ -701,7 +707,14 @@ test('bare /keybindings deeplinks into the same lease; recording writes the USER
   assert.doesNotMatch(h.view(), /Search:|Keymap:/u, 'the page body is gone')
   assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
     'the whole Esc ladder never replaced the Settings lease')
-  h.app.stop()
+  assert.equal(teardowns, 1, 'the child page unregisters exactly once')
+  await press(h.vt, '\x1b')
+  assert.match(h.view(), /Settings · Categories/u)
+  await press(h.vt, '\x1b')
+  assert.doesNotMatch(h.view(), /Settings · /u)
+  h.app.dispose()
+  startedApps.delete(h.app)
+  assert.equal(teardowns, 1, 'closing the lease and disposing the app do not unregister the retired page again')
 })
 
 test('/keybindings conflicts enters the SAME lease in its Conflicts view and repairs a real conflict', async () => {
@@ -737,8 +750,7 @@ test('/keybindings conflicts enters the SAME lease in its Conflicts view and rep
   await press(h.vt, '\r') // Submit draft detail (the first affected action)
   assert.match(h.view(), /Action ID: app\.input\.submit/u)
   await press(h.vt, 'r') // reset this action's shortcut
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Keyboard shortcut settings saved/u)
   assert.equal(fixture.calls.length, callsBefore + 1, 'exactly ONE settings.replace through the existing controller')
   assert.equal((fixture.document().keybindings as Record<string, unknown> | undefined)?.['app.input.submit'], undefined,
     'the repaired action declaration is gone from the USER document')
@@ -837,8 +849,7 @@ test('a pending keybinding write owns the detail page until its result is painte
   await press(h.vt, '\x1b')
   assert.match(h.view(), /Settings · Input & Terminal · Keyboard shortcuts…/u, 'the lease is unchanged')
   releaseReplace()
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Keyboard shortcut settings saved/u)
   assert.match(h.view(), /Action ID: app\.input\.submit/u)
   await press(h.vt, '\x1b')
   assert.match(h.view(), /Search: submit/u, 'Esc leaves only after the settlement painted')
@@ -956,10 +967,14 @@ test('a settled-but-unpainted keybinding result survives non-Esc keys and the ro
   await frames(h.vt, 2)
   // Settle while the settlement frame is still only queued.
   releaseReplace()
-  await flushOwnedTurns()
+  await new Promise<void>(resolve => setImmediate(resolve)) // drain the released Host promise and its result callback, before awaiting a frame
+  const page = (h.app as unknown as {
+    workspaceLease: { panel: { specialistPage: { settlementAwaitingPaint: boolean } } }
+  }).workspaceLease.panel.specialistPage
+  assert.equal(page.settlementAwaitingPaint, true, 'the result arrived before its first paint')
   // A non-Esc key before that frame must not mask the unread failure.
   h.vt.sendInput('\x1b[B')
-  await frames(h.vt, 2)
+  await settledFrame(h, /the authority refused the reset/u)
   assert.match(h.view(), /the authority refused the reset/u,
     `the failure really reached the screen:\n${h.view()}`)
   await press(h.vt, '\x1b')
@@ -1099,7 +1114,7 @@ test('a failed Footer write keeps the dirty page and never applies the runtime l
   await press(h.vt, '\x1b')
   const before = h.app.getFooterMode()
   await press(h.vt, 's')
-  await frames(h.vt, 4)
+  await settledFrame(h, /footer layout save failed/u)
   assert.match(h.view(), /Unsaved/u, 'the page stays dirty after a failed save')
   assert.match(h.view(), /footer layout save failed/u, 'the failure is explicitly stated')
   assert.equal(h.app.getFooterMode(), before, 'the runtime never applies a failed persistence')
@@ -1153,10 +1168,15 @@ test('/keybindings conflicts: pointer mode span → Action detail → save → v
   let view = lines()
   let modeRow = view.findIndex(line => line.includes('View: '))
   assert.ok(modeRow >= 0)
+  const writes = fixture.calls.length
+  await click(view[modeRow]!.indexOf('All'), modeRow)
+  view = lines()
+  assert.match(view[modeRow]!, /View: \[All\] · Conflicts \(2 affected actions\)/u)
   await click(view[modeRow]!.indexOf('Conflicts ('), modeRow)
   view = lines()
   assert.match(view[modeRow]!, /View: All · \[Conflicts \(2 affected actions\)\]/u,
     `the real pointer press+release switched the mode:\n${view.join('\n')}`)
+  assert.equal(fixture.calls.length, writes, 'view switching is read-only')
 
   const actionRow = view.findIndex(line => line.includes('Submit draft'))
   assert.ok(actionRow >= 0)
@@ -1170,8 +1190,7 @@ test('/keybindings conflicts: pointer mode span → Action detail → save → v
   assert.match(lines().join('\n'), /Record shortcut/u, 'the painted binding row started the existing recorder')
   // Recording a shortcut is the ONE documented keyboard-owned capture step.
   h.vt.sendInput('\x18')
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /Keyboard shortcut settings saved/u)
   view = lines()
   assert.match(view.join('\n'), /Keyboard shortcut settings saved|Keyboard shortcut settings saved\./u)
   assert.equal((h.fixture!.document().keybindings as Record<string, unknown> | undefined)?.['app.input.submit'], 'ctrl+x')
@@ -1212,8 +1231,7 @@ test('/keybindings conflicts: a failed Action write stays readable and exitable 
   h.vt.resize(120, 5) // the grant shrinks WHILE the write is pending
   await frames(h.vt, 2)
   failReplace() // settlement arrives on the one-row grant
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await settledFrame(h, /save failed on the host/u)
   const view = h.vt.getViewport().map(stripTerminalSequences)
   const last = view[view.length - 1] ?? ''
   assert.match(last, /save failed on the host/u, `the one-row settlement stays visible:\n${view.join('\n')}`)
@@ -1274,4 +1292,33 @@ test('/keybindings conflicts: pointer journey opens c details and returns throug
   assert.match(view.join('\n'), /View: All · \[Conflicts/u, 'the second Back returns to the conflicts list')
   h.app.dispose()
   startedApps.delete(h.app)
+})
+
+test('/keybindings conflicts keeps its mode row and ONE last-row bar across the frozen matrix', async () => {
+  for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24], [80, 10], [72, 24], [44, 20]] as const) {
+    const h = setup({ columns, rows })
+    assert.deepEqual(await h.invoke('keybindings', 'conflicts'), { kind: 'success' })
+    await h.vt.waitForRender()
+    let lines = h.view().split('\n')
+    assert.match(lines.join('\n'), /Settings · Input & Terminal · Keyboard shor/u,
+      `${columns}x${rows}: the conflicts deeplink owns the same Settings lease:\n${lines.join('\n')}`)
+    const filterLine = lines.find(line => line.includes('View: '))
+    assert.ok(filterLine !== undefined, `${columns}x${rows}: the mode row is painted:\n${lines.join('\n')}`)
+    assert.match(filterLine!, /Conflicts/u)
+    assert.match(lines[lines.length - 1]!, /(?:Back|Clear) \[Esc\]/u,
+      `${columns}x${rows}: the ONE physical Action Bar is the last row`)
+    assert.ok(lines.every(line => visibleWidth(line) <= columns),
+      `${columns}x${rows}: no frame line may exceed the terminal width:\n${lines.join('\n')}`)
+    const writes = h.fixture!.calls.length
+    // Tab is advertised with the complete mode row; it must switch without a write.
+    h.vt.sendInput('\t')
+    await h.vt.waitForRender()
+    lines = h.view().split('\n')
+    assert.match(lines.find(line => line.includes('View: '))!, /View: \[All\]/u,
+      `${columns}x${rows}: Tab switches to All:\n${lines.join('\n')}`)
+    assert.match(lines[lines.length - 1]!, /(?:Back|Clear) \[Esc\]/u)
+    assert.equal(h.fixture!.calls.length, writes, 'switching view never writes')
+    h.app.dispose()
+    startedApps.delete(h.app)
+  }
 })
