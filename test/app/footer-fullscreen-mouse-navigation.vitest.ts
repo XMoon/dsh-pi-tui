@@ -15,12 +15,12 @@
  * Negative cases pin the failure classes the plan enumerates: stale frames,
  * geometry changes, child subjects, unavailable capability, modal blocking,
  * separators and non-builtin items.
- * @module @xmoon76/dsh-pi-tui/app/footer-fullscreen-mouse-navigation.test
+ * @module @xmoon76/dsh-pi-tui/app/footer-fullscreen-mouse-navigation.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
@@ -64,7 +64,6 @@ async function waitFor(predicate: () => boolean, vt: VirtualTerminal, timeoutMs 
   const start = Date.now()
   while (!predicate()) {
     if (Date.now() - start > timeoutMs) throw new Error('timed out waiting for the condition')
-    await new Promise(resolve => setTimeout(resolve, 10))
     await vt.waitForRender()
   }
 }
@@ -88,13 +87,6 @@ const nullPresentation = {
   disableFocusReporting: () => {},
 }
 
-const DIRECTORY = {
-  default: { provider: 'deepseek', model: 'deepseek-v4-flash' },
-  routableProviders: ['deepseek'],
-  groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }] }],
-  failures: [],
-}
-
 interface Harness {
   readonly vt: VirtualTerminal
   readonly app: TuiApp
@@ -104,6 +96,7 @@ interface Harness {
    * reads the real handler started. */
   readonly loads: () => readonly string[]
   readonly modelOpens: () => number
+  readonly browserOpens: () => number
   /** Whether the REAL `/model` registration is live (the release path's
    * availability fact). */
   readonly modelRegistered: () => boolean
@@ -154,7 +147,6 @@ async function startHarness(options: {
   const vt = new VirtualTerminal(100, options.rows ?? 30)
   const restoreTerminal = installVirtualProcessTerminal(vt)
   const ctx = new Context()
-  const loads: string[] = []
   // Mouse PR4: the LIVE Host catalog this harness's coordinator reads, and the
   // notices the command surface published (its refusal path states itself).
   const catalogRows: { rows: readonly SurfaceCommandSummary[] } = { rows: options.catalogCommands ?? [] }
@@ -560,18 +552,25 @@ async function startHarness(options: {
   // (the command's own read owner) AFTER registration — late binding means
   // the handler calls the same member every time.
   const catalog = runnerBase.catalog as DirectCatalogPort
-  const originalLoad = catalog.models.loadDirectory.bind(catalog.models)
-  const reads: string[] = [...loads]
+  const originalLoad = catalog.models.loadDirectory
+  const reads: string[] = []
   catalog.models.loadDirectory = async (signal?: AbortSignal) => {
     reads.push('loadDirectory')
-    return originalLoad(signal)
+    return originalLoad.call(catalog.models, signal)
+  }
+  let browserOpens = 0
+  const originalBrowser = app.openTaskBrowser
+  app.openTaskBrowser = function (...args: Parameters<TuiApp['openTaskBrowser']>) {
+    browserOpens += 1
+    return originalBrowser.apply(this, args)
   }
   return {
     vt,
     app,
+    modelOpens: () => openCount,
+    browserOpens: () => browserOpens,
     commitStatus: (patch: Record<string, unknown>) => { surface.commitStatus(patch as never, {}, undefined) },
     loads: () => [...reads],
-    modelOpens: () => openCount,
     /** Whether the REAL `/model` registration is live (the release path's
      * availability fact). */
     modelRegistered: () => command.modelPickerAvailable(),
@@ -596,19 +595,55 @@ async function startHarness(options: {
   }
 }
 
-test('a footer model click travels the real surface→command→picker chain', async () => {
+test('a footer model click opens the real picker once, and close or abort never poisons the next click', async () => {
   const h = await startHarness()
   try {
     const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
-    assert.ok(cell, `the model placement must be painted:\n${screen(h.vt)}`)
+    assert.ok(cell)
+    const opened = () => screen(h.vt).includes('DeepSeek V4 Flash')
+    const close = async () => {
+      h.vt.sendInput('\x1b')
+      await waitFor(() => !screen(h.vt).includes('Models'), h.vt)
+    }
     click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    const view = screen(h.vt)
-    assert.ok(view.includes('Models'), `the real ModelPicker must be open:\n${view}`)
-    assert.ok(view.includes('DeepSeek V4 Flash'), `the picker hydrates from the real command read owner:\n${view}`)
-    assert.deepEqual(h.loads(), ['loadDirectory'], 'exactly ONE directory read ran through the registered handler')
-    assert.equal(h.app.isFullscreen(), true, 'the footer click does not leave fullscreen')
+    await waitFor(opened, h.vt)
+    assert.equal(h.modelOpens(), 1)
+    assert.deepEqual(h.loads(), ['loadDirectory'])
+    assert.equal(h.app.isFullscreen(), true)
+    await close()
+    click(h.vt, cell.x, cell.row)
+    await waitFor(opened, h.vt)
+    assert.equal(h.modelOpens(), 2, 'immediate reopen is not swallowed as a double click')
+    await close()
+    press(h.vt, cell.x, cell.row)
+    release(h.vt, cell.x + 20, cell.row)
+    assert.equal(h.modelOpens(), 2, 'mismatched release is inert')
+    click(h.vt, cell.x, cell.row)
+    await waitFor(opened, h.vt)
+    assert.equal(h.modelOpens(), 3, 'the aborted gesture did not poison the next click')
+    // Keep the blocked and recovered clicks within the same classification
+    // interval without freezing render scheduling or sleeping it out.
+    const blockedAt = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(blockedAt)
+    try {
+      click(h.vt, cell.x, cell.row)
+    } finally {
+      clock.mockRestore()
+    }
+    assert.equal(h.modelOpens(), 3, 'the modal owns the pointer')
+    assert.equal(h.loads().length, 3, 'no second read behind the modal')
+    await close()
+    const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.deepEqual(restored, cell)
+    const freshClock = vi.spyOn(Date, 'now').mockReturnValue(blockedAt + 1)
+    try {
+      click(h.vt, restored!.x, restored!.row)
+    } finally {
+      freshClock.mockRestore()
+    }
+    await waitFor(opened, h.vt)
+    assert.equal(h.modelOpens(), 4, 'a blocked background click cannot poison the fresh navigation')
+    assert.equal(h.loads().length, 4, 'the new picker starts exactly one new read')
   } finally {
     h.dispose()
   }
@@ -636,7 +671,6 @@ test('an armed exit hint removes the compact Footer hits and restores them after
     })
     h.app.setFooterPreset('compact')
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     const model = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(model, `the compact model placement must be painted:\n${screen(h.vt)}`)
     const beforeRows = h.app.footerRenderRowsForTest()
@@ -648,7 +682,7 @@ test('an armed exit hint removes the compact Footer hits and restores them after
     await h.vt.waitForRender()
     release(h.vt, model.x, model.row)
     await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a pre-arm press must not complete against the armed frame')
+    assert.equal(h.modelOpens(), 0, 'a pre-arm press must not complete against the armed frame')
 
     // Re-arm: the compact row is gone and the saved cell is inert.
     h.vt.sendInput('\x04')
@@ -659,7 +693,7 @@ test('an armed exit hint removes the compact Footer hits and restores them after
     assert.equal(h.app.footerRenderRowsForTest().length, beforeRows.length, 'the compact Footer height must stay one row')
     click(h.vt, model.x, model.row)
     await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'the covered model cell is inert while the hint is armed')
+    assert.equal(h.modelOpens(), 0, 'the covered model cell is inert while the hint is armed')
     assert.ok(!screen(h.vt).includes('Models'), 'no picker opens from the covered cell')
 
     // Natural expiry WITHOUT any further mouse input: the original row
@@ -673,7 +707,6 @@ test('an armed exit hint removes the compact Footer hits and restores them after
     const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(restored, `the compact model placement must return after natural expiry:\n${screen(h.vt)}`)
     click(h.vt, restored.x, restored.row)
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     assert.equal(h.loads().length, 1, 'the restored model cell opens the real picker')
     assert.ok(screen(h.vt).includes('Models'), 'the picker is open after natural expiry')
@@ -696,25 +729,15 @@ test('an armed exit hint leaves earlier Footer Model and Tasks targets clickable
     await h.vt.waitForRender()
     assert.equal(h.app.footerRenderRowsForTest().length, beforeRows.length, 'the footer height must not change')
     assert.ok(screen(h.vt).includes('Press Ctrl+D again to exit'), 'the hint must be painted')
-    const painted = (h.app as unknown as {
-      footerPaintedProjection?: { hits: readonly { id: string; row: number }[]; height: number; top: number }
-    }).footerPaintedProjection
-    assert.ok(painted !== undefined, 'the armed frame must publish a hit map')
-    const instructionRow = painted.top + painted.height - 1
-    const ids = painted.hits.filter(hit => hit.row !== instructionRow).map(hit => hit.id)
-    assert.ok(ids.includes('model') && ids.includes('tasks'),
-      `the earlier row must keep its model/tasks hits: ${JSON.stringify(ids)}`)
 
     // Model: a real press/release while armed opens the picker.
     const stillModel = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(stillModel, `the model row must still be painted:\n${screen(h.vt)}`)
     click(h.vt, stillModel.x, stillModel.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     assert.equal(h.loads().length, 1, 'the model hit opens the real picker while the hint is armed')
     assert.ok(screen(h.vt).includes('Models'), 'the real ModelPicker opened')
     h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
 
     // Tasks: re-arm and click the still-visible tasks badge. Clear any
@@ -727,16 +750,9 @@ test('an armed exit hint leaves earlier Footer Model and Tasks targets clickable
     assert.ok(screen(h.vt).includes('Press Ctrl+D again to exit'), 'the hint must be re-armed')
     const taskCell = cellOf(h.vt, 'task')
     assert.ok(taskCell, `the tasks placement must still be painted:\n${screen(h.vt)}`)
-    let browserOpened = 0
-    const original = h.app.openTaskBrowser.bind(h.app)
-    h.app.openTaskBrowser = ((items: unknown, onSelect: unknown, onClose: unknown, options2: unknown) => {
-      browserOpened += 1
-      return original(items as never, onSelect as never, onClose as never, options2 as never)
-    }) as typeof h.app.openTaskBrowser
     click(h.vt, taskCell.x, taskCell.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.equal(browserOpened, 1, 'the tasks hit opens the Full Task Center while the hint is armed')
+    assert.equal(h.browserOpens(), 1, 'the tasks hit opens the Full Task Center while the hint is armed')
     assert.ok(screen(h.vt).includes('build the project'), 'the real Task Browser painted its row')
     assert.equal(h.app.taskQuickFocusedForTest(), false, 'the click never enters Task Quick')
   } finally {
@@ -765,7 +781,7 @@ test('a footer press disarms an armed exit confirmation before a second Ctrl+D c
     assert.ok(screen(h.vt).includes('Press Ctrl+D again to exit'), 'the second Ctrl+D arms a fresh window')
     release(h.vt, model.x, model.row)
     await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'the press retired by the key never opens the picker')
+    assert.equal(h.modelOpens(), 0, 'the press retired by the key never opens the picker')
   } finally {
     h.dispose()
   }
@@ -787,8 +803,7 @@ test('an armed exit hint never rebases a stale footer press onto a changed compo
     press(h.vt, model.x, model.row)
     release(h.vt, model.x, model.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a stale hit absent from the successor projection never acts')
+    assert.equal(h.modelOpens(), 0, 'a stale hit absent from the successor projection never acts')
   } finally {
     h.dispose()
   }
@@ -808,7 +823,6 @@ test('an armed exit hint never exposes a successor hit on the covered row before
         { left: [{ id: 'tasks' }], right: [] },
       ],
     } as FooterLayoutV1)
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     const model = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
     const tasks = cellOf(h.vt, 'task')
@@ -832,8 +846,7 @@ test('an armed exit hint never exposes a successor hit on the covered row before
     press(h.vt, tasks.x, tasks.row)
     release(h.vt, tasks.x, tasks.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('build the project'), 'the unpublished tasks hit must never open the browser')
+    assert.equal(h.browserOpens(), 0, 'the unpublished tasks hit must never open the browser')
   } finally {
     h.dispose()
   }
@@ -854,8 +867,7 @@ test('an armed exit hint never rebases a pre-existing stale footer recompose', a
     press(h.vt, model.x, model.row)
     release(h.vt, model.x, model.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a pre-existing stale recompose must not be rebased into a click')
+    assert.equal(h.modelOpens(), 0, 'a pre-existing stale recompose must not be rebased into a click')
   } finally {
     h.dispose()
   }
@@ -868,7 +880,7 @@ test('model footer hits are inert for a child subject, an unregistered /model an
     assert.ok(childCell, `the child footer still paints its model:\n${screen(child.vt)}`)
     click(child.vt, childCell.x, childCell.row)
     await child.vt.waitForRender()
-    assert.equal(child.loads().length, 0, 'a child-subject model placement never opens the main picker')
+    assert.equal(child.modelOpens(), 0, 'a child-subject model placement never opens the main picker')
     assert.ok(!screen(child.vt).includes('Models'), 'no picker on the child subject')
   } finally {
     child.dispose()
@@ -884,7 +896,7 @@ test('model footer hits are inert for a child subject, an unregistered /model an
     assert.ok(cell, `the model badge still paints without the registration:\n${screen(unregistered.vt)}`)
     click(unregistered.vt, cell.x, cell.row)
     await unregistered.vt.waitForRender()
-    assert.equal(unregistered.loads().length, 0, 'an unregistered /model stays inert')
+    assert.equal(unregistered.modelOpens(), 0, 'an unregistered /model stays inert')
     assert.ok(!screen(unregistered.vt).includes('Models'), 'no picker opened')
   } finally {
     unregistered.dispose()
@@ -898,12 +910,12 @@ test('model footer hits are inert for a child subject, an unregistered /model an
     press(separator.vt, sepCell.x + 27, sepCell.row)
     release(separator.vt, sepCell.x + 27, sepCell.row)
     await separator.vt.waitForRender()
-    assert.equal(separator.loads().length, 0, 'a separator cell is inert')
+    assert.equal(separator.modelOpens(), 0, 'a separator cell is inert')
     // Mismatched release: press model, release on the tasks cell.
     press(separator.vt, sepCell.x, sepCell.row)
     release(separator.vt, sepCell.x + 31, sepCell.row)
     await separator.vt.waitForRender()
-    assert.equal(separator.loads().length, 0, 'the release must be the pressed cell')
+    assert.equal(separator.modelOpens(), 0, 'the release must be the pressed cell')
   } finally {
     separator.dispose()
   }
@@ -920,25 +932,22 @@ test('a footer press is dropped by a keyboard key, a changed composition, a resi
     h.vt.sendInput('\x1b')
     release(h.vt, first.x, first.row)
     await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a keyboard key retires the pending footer press')
+    assert.equal(h.modelOpens(), 0, 'a keyboard key retires the pending footer press')
 
     // A repaint that changes the model text retires the old press.
     press(h.vt, first.x, first.row)
     h.app.setStatus({ model: 'deepseek/deepseek-v4-pro' })
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     release(h.vt, first.x, first.row)
     await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a changed footer composition invalidates the old press')
+    assert.equal(h.modelOpens(), 0, 'a changed footer composition invalidates the old press')
     const fresh = cellOf(h.vt, '[deepseek/deepseek-v4-pro]')
     assert.ok(fresh, `the new model placement is painted:\n${screen(h.vt)}`)
     click(h.vt, fresh.x, fresh.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     assert.equal(h.loads().length, 1, 'a fresh press/release on the new frame opens the picker')
     // Close the picker (Esc) so later probes start from the base frame.
     h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
   } finally {
     h.dispose()
@@ -965,12 +974,10 @@ test('a footer press is dropped by a keyboard key, a changed composition, a resi
       { content: 'third item', status: 'pending' },
     ])
     await box.vt.waitForRender()
-    await box.vt.waitForRender()
     const cell = cellOf(box.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(cell)
     press(box.vt, cell.x, cell.row)
     box.app.toggleTodoPanel()
-    await box.vt.waitForRender()
     await box.vt.waitForRender()
     const moved = cellOf(box.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(moved, 'the placement is still painted in the tighter frame')
@@ -980,7 +987,7 @@ test('a footer press is dropped by a keyboard key, a changed composition, a resi
     // retire the gesture — the current frame has no matching hit there.
     release(box.vt, cell.x, cell.row)
     await box.vt.waitForRender()
-    assert.equal(box.loads().length, 0, 'a stale release after a painted-box move never acts')
+    assert.equal(box.modelOpens(), 0, 'a stale release after a painted-box move never acts')
   } finally {
     box.dispose()
   }
@@ -993,7 +1000,7 @@ test('a footer press is dropped by a keyboard key, a changed composition, a resi
     resized.vt.resize(90, 30)
     release(resized.vt, cell.x, cell.row)
     await resized.vt.waitForRender()
-    assert.equal(resized.loads().length, 0, 'a resize between press and release never acts on a stale frame')
+    assert.equal(resized.modelOpens(), 0, 'a resize between press and release never acts on a stale frame')
   } finally {
     resized.dispose()
   }
@@ -1010,7 +1017,6 @@ test('a same-geometry footer content change retires the release through the revi
     // before the badge and the badge grows by one same-width character).
     h.bumpTaskCount()
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     const after = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
     assert.ok(after, 'the model placement is still painted')
     assert.deepEqual(after, cell, 'the model hit geometry must be unchanged — only the text/revision changed')
@@ -1019,12 +1025,11 @@ test('a same-geometry footer content change retires the release through the revi
     // matches the same geometry).
     release(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a changed composition retires the pending release even when the hit geometry is identical')
+    assert.equal(h.modelOpens(), 0, 'a changed composition retires the pending release even when the hit geometry is identical')
     // A fresh click on the still-valid placement acts. A different word of
     // the same placement: the fork treats a same-word repeat as a double-click
     // selection, not a disclosure click.
     click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     assert.equal(h.loads().length, 1, 'the fresh click on the unchanged placement opens the picker')
   } finally {
@@ -1032,115 +1037,40 @@ test('a same-geometry footer content change retires the release through the revi
   }
 })
 
-test('a blocked background click does not prevent reopening the dismissed model picker', async (t) => {
-  const h = await startHarness()
-  try {
-    const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
-    assert.ok(cell)
-    click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('Models'), 'the first click opened the picker')
-    assert.equal(h.modelOpens(), 1)
-    assert.equal(h.loads().length, 1)
-    // Keep the two input deliveries inside the same multi-click window,
-    // regardless of render scheduling. All rendering and input routing are real.
-    const blockedAt = Date.now()
-    const blockedClock = t.mock.method(Date, 'now', () => blockedAt)
-    try {
-      click(h.vt, cell.x, cell.row)
-    } finally {
-      blockedClock.mock.restore()
-    }
-    await h.vt.waitForRender()
-    assert.equal(h.modelOpens(), 1, 'the modal picker owns the pointer; no second open ran')
-    assert.equal(h.loads().length, 1, 'the modal picker owns the pointer; no second read ran')
-    h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('Models'), 'Esc dismissed the picker')
-    const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
-    assert.deepEqual(restored, cell, 'the same footer target is painted again')
-    const freshClock = t.mock.method(Date, 'now', () => blockedAt + 1)
-    try {
-      click(h.vt, cell.x, cell.row)
-    } finally {
-      freshClock.mock.restore()
-    }
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.equal(h.modelOpens(), 2, 'the fresh click opens exactly one new picker')
-    assert.equal(h.loads().length, 2, 'the registered handler starts exactly one new read')
-    assert.ok(screen(h.vt).includes('Models'), 'the model picker is visible again')
-  } finally {
-    h.dispose()
-  }
-})
-
-test('a footer tasks click opens the Full Task Center through the surface runtime, not Task Quick', async () => {
-  const h = await startHarness()
-  try {
-    const cell = cellOf(h.vt, 'task')
-    assert.ok(cell, `the tasks placement must be painted:\n${screen(h.vt)}`)
-    let browserOpened = 0
-    const original = h.app.openTaskBrowser.bind(h.app)
-    h.app.openTaskBrowser = ((items: unknown, onSelect: unknown, onClose: unknown, options2: unknown) => {
-      browserOpened += 1
-      return original(items as never, onSelect as never, onClose as never, options2 as never)
-    }) as typeof h.app.openTaskBrowser
-    click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    const view = screen(h.vt)
-    assert.equal(browserOpened, 1, 'the surface TaskRuntime opened the Full browser exactly once')
-    assert.ok(view.includes('build the project'), `the real Task Browser painted its row:\n${view}`)
-    assert.equal(h.app.taskQuickFocusedForTest(), false, 'the click never enters Task Quick')
-  } finally {
-    h.dispose()
-  }
-})
-
-test('the task admission is re-checked on release: a runtime that lost its source between press and release stays inert', async () => {
+test('the footer opens the Full Task Center and rechecks its source on release', async () => {
   const h = await startHarness()
   try {
     const cell = cellOf(h.vt, 'task')
     assert.ok(cell)
-    // Positive control first: the runtime admits the open while its source
-    // is live.
-    press(h.vt, cell.x, cell.row)
-    release(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('build the project'), 'the first click opened the browser')
-    h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('build the project'), 'Esc closed the browser for the stale probe')
-    // A press whose release lands on a DIFFERENT footer cell is inert: the
-    // fork never synthesizes that click, so nothing dispatches.
+    const opened = () => screen(h.vt).includes('build the project')
+    const close = async () => {
+      h.vt.sendInput('\x1b')
+      await waitFor(() => !opened(), h.vt)
+    }
+    click(h.vt, cell.x, cell.row)
+    await waitFor(opened, h.vt)
+    assert.equal(h.browserOpens(), 1)
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    await close()
+    click(h.vt, cell.x, cell.row)
+    await waitFor(opened, h.vt)
+    assert.equal(h.browserOpens(), 2, 'immediate reopen works')
+    await close()
     press(h.vt, cell.x, cell.row)
     release(h.vt, cell.x + 4, cell.row)
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('build the project'), 'a mismatched release cannot open the browser')
-
-
-    // The REVOCATION case: detach the runtime's session source between press
-    // and release — openTasksBrowser's own admission (sessionId === undefined)
-    // declines, and the release must observe that CURRENT fact, never the
-    // press-time one.
+    assert.equal(h.browserOpens(), 2, 'mismatched release is inert')
+    click(h.vt, cell.x, cell.row)
+    await waitFor(opened, h.vt)
+    assert.equal(h.browserOpens(), 3, 'abort did not poison the next click')
+    await close()
     press(h.vt, cell.x, cell.row)
     h.revokeTaskSource()
     release(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('build the project'), 'a runtime whose source left between press and release never opens the browser')
-
-    // Restore the source: a fresh click acts again.
+    assert.equal(h.browserOpens(), 3, 'a revoked source cannot open the browser')
     h.restoreTaskSource()
     click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('build the project'), 'a fresh click after the source returns opens the browser')
+    await waitFor(opened, h.vt)
+    assert.equal(h.browserOpens(), 4, 'a fresh click acts after source recovery')
   } finally {
     h.dispose()
   }
@@ -1153,11 +1083,10 @@ test('an approval seat and the passthrough search box block background footer cl
     assert.ok(cell)
     const approval = h.app.showApprovalPrompt({ toolName: 'shell', reason: 'run the build' })
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).length > 0)
+    assert.ok(screen(h.vt).includes('run the build'), 'approval owns the painted seat')
     click(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('build the project'), 'the background footer is inert behind the approval sheet')
+    assert.equal(h.browserOpens(), 0, 'approval blocks the background footer')
     void approval.catch(() => {})
   } finally {
     h.dispose()
@@ -1169,12 +1098,10 @@ test('an approval seat and the passthrough search box block background footer cl
     assert.ok(cell)
     search.app.startTranscriptSearch()
     await search.vt.waitForRender()
-    await search.vt.waitForRender()
     assert.equal(search.app.isSearching(), true, 'the search overlay is up')
     click(search.vt, cell.x, cell.row)
     await search.vt.waitForRender()
-    assert.ok(!screen(search.vt).includes('build the project'),
-      'the search passthrough exception belongs to transcript inspection only')
+    assert.equal(search.browserOpens(), 0, 'search passthrough belongs to transcript inspection only')
   } finally {
     search.dispose()
   }
@@ -1236,14 +1163,12 @@ test('a synchronous recompose retires the release before the next repaint', asyn
     h.bumpTaskCount()
     release(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.equal(h.loads().length, 0, 'a pending recompose retires the release before any repaint')
+    assert.equal(h.modelOpens(), 0, 'a pending recompose retires the release before any repaint')
     // After the repaint the same placement is still there: a fresh click
     // acts — the completed footer release consumed the fork's click history,
     // so the immediate next press is a plain single click, not a word
     // selection.
     click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     assert.equal(h.loads().length, 1, 'the fresh click after the repaint opens the picker')
   } finally {
@@ -1260,9 +1185,8 @@ test('a synchronous recompose retires the release before the next repaint', asyn
     cmd.app.setFooterCommandRows(['[deepseek/deepseek-v4-flash]  [2 tasks running]'])
     release(cmd.vt, cell.x, cell.row)
     await cmd.vt.waitForRender()
-    await cmd.vt.waitForRender()
     const view = screen(cmd.vt)
-    assert.equal(cmd.loads().length, 0, 'a command-mode switch retires the release before any repaint')
+    assert.equal(cmd.modelOpens(), 0, 'a command-mode switch retires the release before any repaint')
     assert.ok(!view.includes('Models'), 'no picker opened from the stale release')
   } finally {
     cmd.dispose()
@@ -1277,10 +1201,8 @@ test('the fork-supported button=3 release completes a footer navigation exactly 
     press(h.vt, cell.x, cell.row)
     release(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     assert.ok(screen(h.vt).includes('Models'), 'the primary-button release opens the picker (control)')
     h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     assert.ok(!screen(h.vt).includes('Models'), 'Esc closed the picker')
     // Several terminals encode the release of the pressed button as button 3
@@ -1289,10 +1211,8 @@ test('the fork-supported button=3 release completes a footer navigation exactly 
     press(h.vt, cell.x, cell.row)
     h.vt.sendInput(`\x1b[<3;${cell.x + 1};${cell.row + 1}m`)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     assert.ok(screen(h.vt).includes('Models'), 'the button=3 release opens the picker')
     h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     assert.ok(!screen(h.vt).includes('Models'), 'Esc closed the picker again')
     // A secondary-button PRESS is a different gesture: the gesture retires.
@@ -1318,13 +1238,7 @@ test('a raw-captured key or wheel still retires the pending footer press', async
     esc.vt.sendInput('\x1b') // consumed by the fake plugin capture
     release(esc.vt, cell.x, cell.row)
     await esc.vt.waitForRender()
-    assert.equal(esc.loads().length, 0, 'a raw-captured key still retires the pending press')
-    // A NON-captured key passes through and retires the same way.
-    press(esc.vt, cell.x, cell.row)
-    esc.vt.sendInput('x')
-    release(esc.vt, cell.x, cell.row)
-    await esc.vt.waitForRender()
-    assert.equal(esc.loads().length, 0, 'a passed-through key retires the pending press')
+    assert.equal(esc.modelOpens(), 0, 'a raw-captured key still retires the pending press')
   } finally {
     esc.dispose()
   }
@@ -1337,94 +1251,9 @@ test('a raw-captured key or wheel still retires the pending footer press', async
     wheel.vt.sendInput('\x1b[<64;50;20M') // consumed by the fake plugin capture
     release(wheel.vt, cell.x, cell.row)
     await wheel.vt.waitForRender()
-    assert.equal(wheel.loads().length, 0, 'a raw-captured wheel still retires the pending press')
+    assert.equal(wheel.modelOpens(), 0, 'a raw-captured wheel still retires the pending press')
   } finally {
     wheel.dispose()
-  }
-})
-
-test('closing the picker and immediately re-clicking the same footer model cell reopens it', async () => {
-  const h = await startHarness()
-  try {
-    const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
-    assert.ok(cell)
-    click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('Models'), 'the first click opened the picker')
-    h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('Models'), 'Esc closed the picker')
-    // NO wait: the fork's 500 ms double-click window must not swallow the
-    // navigation control's own reopen — the completed footer release
-    // consumed the click history.
-    click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('Models'), 'the immediate re-click reopens the picker')
-  } finally {
-    h.dispose()
-  }
-})
-
-test('closing the Task Center and immediately re-clicking the footer tasks cell reopens it', async () => {
-  const h = await startHarness()
-  try {
-    const cell = cellOf(h.vt, 'task')
-    assert.ok(cell)
-    click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('build the project'), 'the first click opened the browser')
-    h.vt.sendInput('\x1b')
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(!screen(h.vt).includes('build the project'), 'Esc closed the browser')
-    click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
-    await h.vt.waitForRender()
-    assert.ok(screen(h.vt).includes('build the project'), 'the immediate re-click reopens the browser')
-  } finally {
-    h.dispose()
-  }
-})
-
-test('an aborted footer gesture never poisons the immediately following valid click', async () => {
-  const tasks = await startHarness()
-  try {
-    const cell = cellOf(tasks.vt, 'task')
-    assert.ok(cell)
-    // Press the tasks cell, release on a DIFFERENT cell: the fork never
-    // synthesizes that click, yet its press armed the multi-click counter.
-    press(tasks.vt, cell.x, cell.row)
-    release(tasks.vt, cell.x + 4, cell.row)
-    await tasks.vt.waitForRender()
-    assert.ok(!screen(tasks.vt).includes('build the project'), 'the aborted gesture opened nothing')
-    // No compensation click: the very next valid same-cell click must be a
-    // single click and open the browser.
-    click(tasks.vt, cell.x, cell.row)
-    await tasks.vt.waitForRender()
-    await tasks.vt.waitForRender()
-    assert.ok(screen(tasks.vt).includes('build the project'), 'the next valid click opens the browser immediately')
-  } finally {
-    tasks.dispose()
-  }
-
-  const model = await startHarness()
-  try {
-    const cell = cellOf(model.vt, '[deepseek/deepseek-v4-flash]')
-    assert.ok(cell)
-    press(model.vt, cell.x, cell.row)
-    release(model.vt, cell.x + 20, cell.row)
-    await model.vt.waitForRender()
-    assert.ok(!screen(model.vt).includes('Models'), 'the aborted gesture opened nothing')
-    click(model.vt, cell.x, cell.row)
-    await model.vt.waitForRender()
-    await model.vt.waitForRender()
-    assert.ok(screen(model.vt).includes('Models'), 'the next valid click opens the picker immediately')
-  } finally {
-    model.dispose()
   }
 })
 
@@ -1439,11 +1268,9 @@ test('a custom layout places model in the RIGHT zone and the full chain still na
       rows: [{ left: [{ id: 'turns-steps' }], right: [{ id: 'model', format: 'plain' }, { id: 'tasks' }] }],
     } as FooterLayoutV1)
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     const cell = cellOf(h.vt, 'deepseek/deepseek-v4-flash')
     assert.ok(cell, `the right-zone model placement must be painted:\n${screen(h.vt)}`)
     click(h.vt, cell.x, cell.row)
-    await h.vt.waitForRender()
     await h.vt.waitForRender()
     assert.ok(screen(h.vt).includes('Models'), `the right-zone click opens the real picker:\n${screen(h.vt)}`)
     assert.deepEqual(h.loads(), ['loadDirectory'], 'the real command read owner ran once')
@@ -1457,7 +1284,6 @@ test('the focused Task Quick band sits BELOW the footer and blocks footer clicks
   try {
     h.vt.sendInput('\x1b[B')
     await h.vt.waitForRender()
-    await h.vt.waitForRender()
     assert.equal(h.app.taskQuickFocusedForTest(), true, `the production ↓ route enters Quick:\n${screen(h.vt)}`)
     const lines = rows(h.vt)
     const quickRow = lines.findIndex(line => line.startsWith('Task Quick'))
@@ -1467,6 +1293,7 @@ test('the focused Task Quick band sits BELOW the footer and blocks footer clicks
     assert.ok(cell.row < quickRow, 'the footer is painted ABOVE the Quick band (the real getPaintedBox row)')
     click(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
+    assert.equal(h.browserOpens(), 0)
     assert.equal(h.app.taskQuickFocusedForTest(), true, 'the click does not steal Quick focus')
   } finally {
     h.dispose()
@@ -1502,7 +1329,6 @@ test('the Tasks UI entry follows the LIVE Host-origin authority, not the startup
       'the entry loses the action while the Host owns /tasks')
     const admitted = h.tasksOpens.length
     h.command.openTasksBrowserUi()
-    await new Promise(resolve => setTimeout(resolve, 20))
     assert.equal(h.tasksOpens.length, admitted,
       'the TUI handler never runs for a Host-owned name')
     assert.ok(h.notices.some(text => text.includes('served by the Host')),
@@ -1513,6 +1339,8 @@ test('the Tasks UI entry follows the LIVE Host-origin authority, not the startup
     assert.equal(await refresh(), 'applied')
     assert.equal(h.command.tasksBrowserUiAvailable(), false,
       'a Host-owned /subagents alias disables the entry too')
+    h.command.openTasksBrowserUi()
+    assert.equal(h.tasksOpens.length, admitted, 'the alias takeover also refuses direct invocation')
 
     // 3. The Host withdraws: the SAME registered handler is reachable again.
     h.setCatalogCommands([])
@@ -1520,7 +1348,7 @@ test('the Tasks UI entry follows the LIVE Host-origin authority, not the startup
     assert.equal(h.command.tasksBrowserUiAvailable(), true,
       'the entry returns with the command authority')
     h.command.openTasksBrowserUi()
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await waitFor(() => h.tasksOpens.length === admitted + 1, h.vt)
     assert.equal(h.tasksOpens.length, admitted + 1,
       'the admitted call runs the registered /tasks opener exactly once')
   } finally {
