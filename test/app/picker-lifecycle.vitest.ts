@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { MARQUEE_STEP_MS } from '../../src/tui/components/marquee.ts'
 import type { PickerCategory } from '../../src/tui-app.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -68,48 +68,6 @@ test('a categorized picker defaults to the first category and Tab cycles it', as
   handle.close()
 })
 
-test('the search query is carried across category switches', async () => {
-  const { vt, app, picked } = startApp()
-  const categories: PickerCategory[] = [
-    {
-      id: 'main',
-      label: 'Main',
-      header: 'sessions · Main',
-      items: () => [
-        { value: 'session-root', label: 'alpha', description: '', group: 'w' },
-        { value: 'session-z', label: 'zulu', description: '', group: 'w' },
-      ],
-    },
-    {
-      id: 'sub',
-      label: 'Subagents',
-      header: 'sessions · Subagents',
-      items: () => [
-        { value: 'session-child', label: '  └─ zed', description: '', group: 'w' },
-        { value: 'session-other', label: '  └─ alex', description: '', group: 'w' },
-      ],
-    },
-  ]
-  const handle = app.openPicker(categories[0]!.items(), (value) => picked.push(value), () => {}, {
-    enableSearch: true,
-    header: categories[0]!.header,
-    categories,
-  })
-  await vt.waitForRender()
-  vt.sendInput('z')
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('zulu'), `filtered row missing:\n${view}`)
-  assert.ok(!view.includes('alpha'), `non-matching row visible:\n${view}`)
-
-  vt.sendInput('\t')
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(view.includes('zed'), `the query must carry into the new category:\n${view}`)
-  assert.ok(!view.includes('alex'), `the query must filter the new category:\n${view}`)
-  handle.close()
-})
-
 /** Two categories for the canonical-query lifecycle regressions (X041):
  * the first filters by 'z' (alpha/zulu), the second by 'z' (zed/alex), so
  * every assertion distinguishes the live query from the raw rows. */
@@ -167,35 +125,10 @@ test('initialQuery is consumed once: a cleared query never resurrects on Tab', a
   handle.close()
 })
 
-test('a programmatic setFilter survives category switches', async () => {
-  const { vt, app } = startApp()
-  const categories = queryLifecycleCategories()
-  const handle = app.openPicker(categories[0]!.items(), () => {}, () => {}, {
-    enableSearch: true,
-    header: 'sessions',
-    categories,
-  })
-  await vt.waitForRender()
-  handle.setFilter?.('z')
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.equal(handle.getFilter?.(), 'z')
-  assert.ok(view.includes('zulu'), `the programmatic filter must apply:\n${view}`)
-  assert.ok(!view.includes('alpha'), `a non-matching row must stay hidden:\n${view}`)
-
-  vt.sendInput('\t')
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.equal(handle.getFilter?.(), 'z', 'the programmatic query must survive the category switch')
-  assert.ok(view.includes('zed'), `the programmatic query must filter the new category:\n${view}`)
-  assert.ok(!view.includes('alex'), `a non-matching row must stay hidden:\n${view}`)
-  handle.close()
-})
-
 test('typed, programmatic and cleared queries share one live canonical query', async () => {
-  const { vt, app } = startApp()
+  const { vt, app, picked } = startApp()
   const categories = queryLifecycleCategories()
-  const handle = app.openPicker(categories[0]!.items(), () => {}, () => {}, {
+  const handle = app.openPicker(categories[0]!.items(), value => picked.push(value), () => {}, {
     enableSearch: true,
     header: 'sessions',
     categories,
@@ -221,6 +154,19 @@ test('typed, programmatic and cleared queries share one live canonical query', a
   assert.equal(handle.getFilter?.(), '', 'the cleared query must survive the switch back')
   view = vt.getViewport().join('\n')
   assert.ok(view.includes('alpha') && view.includes('zulu'), `the first category must be unfiltered again:\n${view}`)
+  handle.setFilter?.('z')
+  await vt.waitForRender()
+  assert.equal(handle.getFilter?.(), 'z')
+  view = vt.getViewport().join('\n')
+  assert.ok(view.includes('zulu') && !view.includes('alpha'))
+  vt.sendInput('\t')
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.equal(handle.getFilter?.(), 'z')
+  assert.ok(view.includes('zed') && !view.includes('alex'))
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.deepEqual(picked, ['session-child'])
   handle.close()
 })
 
@@ -660,24 +606,6 @@ test('picker setItems enriches rows and re-applies the active query', async () =
   await vt.waitForRender()
   view = vt.getViewport().join('\n')
   assert.ok(view.includes('fix footer rendering'), `enriched row missing:\n${view}`)
-  handle.close()
-})
-
-test('picker prefills the search from the initial query', async () => {
-  const { vt, app } = startApp()
-  const handle = app.openPicker(
-    [
-      { value: 'session-a', label: 'alpha' },
-      { value: 'session-b', label: 'zulu' },
-    ],
-    () => {},
-    () => {},
-    { enableSearch: true, initialQuery: 'z' },
-  )
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('zulu'), `prefiltered row missing:\n${view}`)
-  assert.ok(!view.includes('alpha'), `non-matching row visible:\n${view}`)
   handle.close()
 })
 

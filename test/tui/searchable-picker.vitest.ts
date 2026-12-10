@@ -4,11 +4,11 @@
  * side of X042): search, canonical query state, selection preservation,
  * groups, page keys, the responsive row budget, and search-Input focus
  * forwarding.
- * @module @xmoon76/dsh-pi-tui/searchable-picker.test
+ * @module @xmoon76/dsh-pi-tui/searchable-picker.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { CURSOR_MARKER, stripTerminalSequences, Text, TuiAltScreen, visibleWidth } from '@xmoon76/pi-tui'
 import {
   SearchablePicker,
@@ -84,18 +84,6 @@ test('search selects the filtered item on Enter', () => {
   assert.deepEqual(selected, ['b'])
 })
 
-test('initialQuery prefills the search box and filters on open', () => {
-  const items = [
-    { value: 'session-a', label: 'alpha' },
-    { value: 'session-b', label: 'zulu' },
-  ]
-  const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true, initialQuery: 'zu' })
-  assert.equal(picker.getFilter(), 'zu')
-  const rendered = picker.render(80)
-  assert.ok(rendered.some((line) => line.includes('zulu')), 'prefilled query must filter')
-  assert.ok(!rendered.some((line) => line.includes('alpha')), 'non-matching row must be hidden')
-})
-
 test('no match renders the no-match message and keeps the search input usable', () => {
   const picker = new SearchablePicker(
     [{ value: 'a', label: 'alpha' }],
@@ -113,22 +101,7 @@ test('no match renders the no-match message and keeps the search input usable', 
   assert.equal(picker.getFilter(), 'zza')
 })
 
-test('setFilter updates getFilter() and the rendered search box', () => {
-  const items = [
-    { value: 'session-a', label: 'alpha', description: 'first' },
-    { value: 'session-b', label: 'zulu', description: 'second' },
-    { value: 'session-c', label: 'mike', description: 'third' },
-  ]
-  const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true })
-  picker.setFilter('al')
-
-  assert.equal(picker.getFilter(), 'al', 'getFilter must reflect the programmatic filter')
-  const rendered = picker.render(80)
-  assert.ok(rendered.some((line) => line.includes('al')), 'search box must show the programmatic query')
-  assert.equal(picker.getSelectedItem()?.value, 'session-a')
-})
-
-test('user typing APPENDS to a programmatic filter instead of replacing it', () => {
+test('programmatic filter, typed continuation and refresh share the canonical query', () => {
   const items = [
     { value: 'session-a', label: 'alpha', description: 'first' },
     { value: 'session-b', label: 'zulu', description: 'second' },
@@ -136,37 +109,13 @@ test('user typing APPENDS to a programmatic filter instead of replacing it', () 
   ]
   const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true })
   picker.setFilter('alp')
+  assert.equal(picker.getFilter(), 'alp')
+  assert.ok(picker.render(80).some(line => stripTerminalSequences(line).trim() === '> alp'))
   picker.handleInput('h')
+  picker.setItems(items.map(item => ({ ...item, description: 'refreshed' })))
 
   assert.equal(picker.getFilter(), 'alph', 'the typed char must extend the programmatic query')
   assert.equal(picker.getSelectedItem()?.value, 'session-a')
-})
-
-test('a programmatic filter survives setItems() refreshes', () => {
-  const items = [
-    { value: 'session-a', label: 'alpha', description: 'first' },
-    { value: 'session-b', label: 'zulu', description: 'second' },
-    { value: 'session-c', label: 'mike', description: 'third' },
-  ]
-  const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true })
-  picker.setFilter('zu')
-  picker.setItems(items.map((item) => ({ ...item, description: 'refreshed' })))
-
-  assert.equal(picker.getFilter(), 'zu', 'setItems must re-apply the canonical query')
-  assert.equal(picker.getSelectedItem()?.value, 'session-b')
-})
-
-test('getFilter() reports the programmatic query with search disabled too', () => {
-  const items = [
-    { value: 'session-a', label: 'alpha', description: 'first' },
-    { value: 'session-b', label: 'zulu', description: 'second' },
-    { value: 'session-c', label: 'mike', description: 'third' },
-  ]
-  const picker = new SearchablePicker(items, 5, testTheme)
-  picker.setFilter('mi')
-
-  assert.equal(picker.getFilter(), 'mi')
-  assert.equal(picker.getSelectedItem()?.value, 'session-c')
 })
 
 test('initialQuery prefill leaves the cursor at the end (typing appends)', () => {
@@ -177,6 +126,8 @@ test('initialQuery prefill leaves the cursor at the end (typing appends)', () =>
   ]
   const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true, initialQuery: 'al' })
   assert.equal(picker.getFilter(), 'al')
+  assert.ok(picker.render(80).some(line => line.includes('alpha')))
+  assert.ok(!picker.render(80).some(line => line.includes('zulu')))
   picker.handleInput('p')
 
   assert.equal(picker.getFilter(), 'alp', 'the first keystroke must append, not prepend')
@@ -267,6 +218,8 @@ test('navigation is a no-op with zero matches and recovers after a matching filt
     { value: 'session-b', label: 'beta' },
   ]
   const picker = new SearchablePicker(items, 5, testTheme)
+  const selected: string[] = []
+  picker.onSelect = item => { selected.push(item.value) }
   picker.setFilter('zzz') // zero matches
   assert.equal(picker.getSelectedItem(), null)
   assert.equal(picker.getSelectedIndex(), 0, 'selection must start at 0 on an empty list')
@@ -284,12 +237,15 @@ test('navigation is a no-op with zero matches and recovers after a matching filt
   assert.equal(picker.getSelectedIndex(), 0, 'pageUp must be a no-op on an empty list')
   picker.handleInput('\x1b[6~') // pageDown
   assert.equal(picker.getSelectedIndex(), 0, 'pageDown must be a no-op on an empty list')
-  assert.equal(picker.getSelectedItem(), null, 'confirm must stay inert on an empty list')
+  picker.handleInput('\r')
+  assert.deepEqual(selected, [], 'confirm must stay inert on an empty list')
   // A later filter that matches again must restore navigation from the top.
   picker.setFilter('session-')
   assert.equal(picker.getSelectedItem()?.value, 'session-a')
   picker.handleInput('\x1b[B')
   assert.equal(picker.getSelectedItem()?.value, 'session-b')
+  picker.handleInput('\r')
+  assert.deepEqual(selected, ['session-b'])
 })
 
 test('navigates and selects within the filtered list only (search disabled)', () => {
@@ -308,6 +264,7 @@ test('navigates and selects within the filtered list only (search disabled)', ()
   // invisible rows (regression: navigation used the raw items while render
   // drew the filtered list).
   picker.setFilter('gamma')
+  assert.equal(picker.getFilter(), 'gamma')
   assert.equal(picker.getSelectedItem()?.value, 'session-c')
   picker.handleInput('\x1b[A') // up wraps within the filtered list
   assert.equal(picker.getSelectedItem()?.value, 'session-c')
@@ -806,30 +763,6 @@ test('paintedSelectedItem is the read-only LAST-PAINT answer (Image View bar)', 
   picker.setFilter('no-such-row')
   picker.render(40)
   assert.equal(picker.paintedSelectedItem(), null, 'a zero-match frame has no selected row')
-})
-
-test('delegated search press replaces the stale pressed value (mouse parity)', () => {
-  const items = Array.from({ length: 6 }, (_, index) => ({ value: `v${index}`, label: `item ${index}` }))
-  const activated: string[] = []
-  const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true })
-  picker.onSelect = (item) => { activated.push(item.value) }
-  picker.render(80)
-  // Rows: 0=search, 1=blank, 2=v0 ... 6=v4.
-  // 1. Press v4: the gesture latch is 'v4'.
-  picker.handleMouse(mouse('press', 5, 6, 80, 10))
-  // 2. Press the search row: the Input handles it (handled+focus, target
-  //    rewritten to the picker), but the parent's gesture identity must
-  //    be REPLACED — a delegated press is a fresh gesture, not a
-  //    continuation of the item press.
-  picker.handleMouse(mouse('press', 5, 0, 80, 10))
-  // 3. The terminal shrinks between press and release: the tail slice
-  //    drops the search box and v4 (the selected row) moves to row 0.
-  picker.setMaxRows(4)
-  picker.render(80)
-  // 4. Release on the same physical cell: the synthesized click must
-  //    NOT activate v4 — the stale latch was replaced by the search press.
-  picker.handleMouse(mouse('click', 5, 0, 80, 4))
-  assert.deepEqual(activated, [], 'the stale pressed value must not activate the moved item')
 })
 
 test('TUI click synthesis cannot activate a stale pressed value after a delegated search press (mouse parity)', async () => {
