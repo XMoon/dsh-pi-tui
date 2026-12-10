@@ -486,7 +486,7 @@ test('composer actions: a Host-owned /model stays ONE forwarded entry and paints
   assert.deepEqual(calls.quickEntries, [],
     'a pane with no registered quick entry never starts a quick read')
   // ONE forward through the registered entry — the COMMAND SURFACE owns the
-  // refusal (proven end-to-end in tern-tsp-model-picker.test.ts); the renderer
+  // refusal (proven end-to-end in tern-tsp-model-picker.vitest.ts); the renderer
   // never opens a menu of its own and never pretends a write happened.
   assert.deepEqual(calls.modelEntries, ['models'])
   assert.equal(dockNodes(pane).some(node => String(node.p['key'] ?? '').startsWith('composer-quick-menu')), false,
