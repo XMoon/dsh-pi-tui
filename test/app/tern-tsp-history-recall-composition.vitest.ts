@@ -24,7 +24,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -187,6 +187,7 @@ async function mountChain(
   life: import('../support/temp-lifecycle.ts').TestLifecycle,
   home: string,
   inputRecall?: InputMemoryRecall,
+  includeHistoryPolicy = true,
 ): Promise<ChainHarness> {
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -302,8 +303,10 @@ async function mountChain(
           controller.beginComposerSubmission(text, request, scopeToken),
       }),
       onExit: () => {},
-      shouldRememberInput: (text: string) => !draftHasAttachments(text, images, files)
-        && (pendingPastedPath === undefined || !text.includes(pendingPastedPath)),
+      ...(includeHistoryPolicy ? {
+        shouldRememberInput: (text: string) => !draftHasAttachments(text, images, files)
+          && (pendingPastedPath === undefined || !text.includes(pendingPastedPath)),
+      } : {}),
     },
     terminalPastedPath: {
       accept: () => {},
@@ -522,7 +525,7 @@ async function mountChain(
 test('a tokenless writer between two real Enters stays visible between them in the same mount recall', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-token-chain-')
-  const h = await mountChain(life, home)
+  const h = await mountChain(life, home, undefined, false)
   // The REAL formal publication seam (the same call the Session owner makes).
   h.surface.display.beginInputHistoryScope(SESSION_ID)
   {
@@ -572,6 +575,14 @@ test('a tokenless writer between two real Enters stays visible between them in t
     assert.equal(h.writes.length, 2, 'the arrows wrote no business prompt')
     assert.deepEqual(h.rawLines().map(line => (JSON.parse(line) as { content: string }).content), ['a', 'z', 'b'],
       'the JSONL is the file-level witness of the same append order')
+    assert.equal(h.renderer().scopeFactCountForTest(), 0, 'the reseed consumed the settled facts')
+    await h.enter('after the reseed')
+    assert.equal(h.submits.at(-1)?.token, undefined, 'the closed scope still submits without an occurrence')
+    assert.equal(h.renderer().scopeFactCountForTest(), 0)
+    h.surface.display.beginInputHistoryScope(SESSION_ID)
+    await h.enter('after publication')
+    assert.equal(typeof h.submits.at(-1)?.token, 'number', 'the same application seam reopens the scope')
+    assert.equal(h.renderer().scopeFactCountForTest(), 1)
   }
 })
 
@@ -579,10 +590,19 @@ test('the same chain keeps a written occurrence, a policy skip and two identical
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-recall-outcomes-')
   const h = await mountChain(life, home)
+  const settlement = vi.spyOn(h.renderer().display, 'settleScopeInput')
+  life.defer(() => { settlement.mockRestore() })
   h.surface.display.beginInputHistoryScope(SESSION_ID)
   {
     await h.enter('plain prompt')
     assert.equal(h.renderer().scopeFactCountForTest(), 1, 'the written occurrence holds its own fact')
+    const row = rowsOf(home)[0]!
+    assert.equal(typeof row.writeId, 'string')
+    assert.equal(settlement.mock.calls.length, 1)
+    assert.deepEqual(settlement.mock.calls[0]?.[0], {
+      token: h.submits[0]?.token, owner: SESSION_ID, outcome: 'written',
+      text: 'plain prompt', writeId: row.writeId,
+    })
     // The SAME text again: the real per-file consecutive dedupe SKIPS the row
     // but the controller still submits and the scope still keeps a distinct
     // occurrence with its own token.
@@ -590,6 +610,10 @@ test('the same chain keeps a written occurrence, a policy skip and two identical
     assert.equal(h.writes.length, 2, 'the identical repeat reached the real writer again')
     assert.equal(rowsOf(home).length, 1, 'the writer policy skipped the second row')
     assert.equal(h.renderer().scopeFactCountForTest(), 2, 'the skipped occurrence has its own settled fact')
+    assert.equal(settlement.mock.calls.length, 2)
+    assert.equal(settlement.mock.calls[1]?.[0].token, h.submits[1]?.token)
+    assert.notEqual(h.submits[0]?.token, h.submits[1]?.token)
+    assert.equal(settlement.mock.calls[1]?.[0].outcome, 'skipped')
 
     // A tokenless writer between two tokened Enters shifts the CWD dedupe
     // anchor, so the later Enter writes its own row again. The production
@@ -830,4 +854,31 @@ test('borrowed Directory recall keeps the normal placeholder, restores the brows
     assert.equal(recall.snapshot().includes(borrowed), false, 'the peer row never survives as own recall')
     assert.equal(h.writes.length, 1, 'browse and revoke dispatched no business prompt')
   }
+})
+
+
+test('the process root carrier reset retires the TSP browse and the next root owns its recall', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('pi-tui-tsp-recall-carrier-')
+  const recall = createInputMemoryRecall()
+  const a = { carrier: { connection: { id: 'carrier-a' }, binding: { id: 'binding-a' } }, sessionId: 'session-a' }
+  const b = { carrier: { connection: { id: 'carrier-b' }, binding: { id: 'binding-b' } }, sessionId: 'session-b' }
+  recall.bindScope(a)
+  recall.applySeed([
+    { messageId: 'a-new', text: 'A newest original' },
+    { messageId: 'a-old', text: 'A older original' },
+  ], 'session-a')
+  const h = await mountChain(life, home, recall)
+  await h.key(UP, { text: 'A newest original', cursor: 0 })
+  await h.key(UP, { text: 'A older original', cursor: 0 })
+  assert.equal(recall.bindScope(b), true)
+  h.surface.display.resetInputRecallScope()
+  await h.key(DOWN, { text: 'A older original', cursor: 'A older original'.length })
+  recall.applySeed([{ messageId: 'b-new', text: 'B only original' }], 'session-b')
+  h.surface.display.reseedInputRecall()
+  h.surface.composer.setDraft('')
+  await waitUntil('the new scope starts from the cleared composer', () => h.editor().text === '')
+  await h.key(UP, { text: 'B only original', cursor: 0 })
+  await h.key(DOWN, { text: '', cursor: 0 })
+  assert.deepEqual(h.writes, [], 'browsing does not submit')
 })

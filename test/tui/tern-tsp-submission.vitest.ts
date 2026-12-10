@@ -293,7 +293,7 @@ test('clearActiveDraft is PURE STATE — no render IO, no throw surface', async 
  *    handler is pinned elsewhere, and no case here may be read as covering it:
  *    the real application binding + the production `InputHistory` writer + the
  *    real JSONL row + the same-mount settlement are one run in
- *    `test/app/tern-tsp-live-mount.test.ts`, and the refused `!` line's
+ *    `test/app/tern-tsp-history-recall-composition.vitest.ts`, and the refused `!` line's
  *    business facts (no row, draft restored) are on the real Direct
  *    composition in `test/integration/tern-tsp-direct-admission.vitest.ts`.
  *  - NOT COVERED: the token's effect on the recall SNAPSHOT ORDER is a kernel
@@ -380,7 +380,7 @@ test('a TSP input the History policy refuses still submits and records no occurr
   // STILL hands the draft to the existing submit entry. The policy's real
   // attachment/paste content is the application owner's (the binding only
   // projects it — see the `SurfaceRuntime` case in
-  // `test/app/tern-tsp-live-mount.test.ts`); the business admission stays with
+  // `test/app/tern-tsp-history-recall-composition.vitest.ts`); the business admission stays with
   // the submission controller.
   const sent: Sent[] = []
   let reads = 0

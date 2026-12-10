@@ -559,6 +559,14 @@ test('a disposed mount takes no late arrow and commits no late recall state', as
   h.seed(['newest'])
   await h.key(UP)
   assert.deepEqual(h.editor(), { text: 'newest', cursor: 0 })
+  h.renderer.display.beginInputHistoryScope('late-owner')
+  h.renderer.composer.setDraft('late row')
+  await waitUntil('the unsettled input is painted', () => h.editor().text === 'late row')
+  h.pane.key(ENTER)
+  await waitUntil('the real Enter hands over its open-scope occurrence', () => h.calls.submits.length === 1)
+  const token = h.calls.submits[0]!.token
+  assert.equal(typeof token, 'number')
+  assert.equal(h.renderer.scopeFactCountForTest(), 0)
   await h.renderer.dispose()
   const frames = h.pane.frames().length
 
@@ -567,7 +575,7 @@ test('a disposed mount takes no late arrow and commits no late recall state', as
   assert.equal(h.pane.frames().length, frames, 'no key after the release paints a frame')
 
   h.renderer.display.resetInputHistory(['late row'], 'late-owner')
-  h.renderer.display.settleScopeInput({ token: 3, owner: 'late-owner', outcome: 'written', text: 'late row' })
+  h.renderer.display.settleScopeInput({ token, owner: 'late-owner', outcome: 'written', text: 'late row' })
   // Disposed seams are explicitly no-ops, with no event to await. The named
   // absence window bounds the "no state, no frame" assertions.
   await h.observeAbsence()

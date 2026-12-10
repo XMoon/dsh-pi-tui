@@ -11,7 +11,7 @@
  * The PiTui-visible half of the same rules (the editor ↑/↓ stack, the mirror,
  * the real submit entries) stays covered by `test/client/pitui-composer-recall.vitest.ts`; the
  * renderer wiring by `test/tui/tern-tsp-submission.vitest.ts` and
- * `test/app/tern-tsp-live-mount.test.ts`. Nothing here re-implements the merge:
+ * `test/app/tern-tsp-history-recall-composition.vitest.ts`. Nothing here re-implements the merge:
  * every expectation is the OUTCOME the public API must produce.
  * @module @xmoon76/dsh-pi-tui/history-recall-scope.test
  */
