@@ -235,8 +235,10 @@ async function assertSignalReachesDescendant(t, signal) {
     // The case proves the DELETE path; a developer's keep-mode toggle must not
     // turn its root-removal assertion into a different contract.
     env: { ...process.env, PROBE_MARKER: marker, DSH_TEST_KEEP_TMP: undefined },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += String(chunk) })
   const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
   const closed = new Promise((resolve) => child.once('close', resolve))
   // The test's OWN cleanup runs in `onTestFinished`, i.e. only AFTER its assertions;
@@ -252,9 +254,10 @@ async function assertSignalReachesDescendant(t, signal) {
 
   child.kill(signal)
   const result = await exited
+  await closed
   // The leader died BY the forwarded signal, and the runner reports it.
   const expectedExit = { SIGTERM: 143, SIGINT: 130 }[signal]
-  assert.equal(result.code, expectedExit, `the runner reports the child's signal exit, got ${JSON.stringify(result)}`)
+  assert.equal(result.code, expectedExit, `the runner reports the child's signal exit, got ${JSON.stringify(result)}\n${stderr}`)
 
   const log = readFileSync(marker, 'utf8')
   // The signal reached the DESCENDANT, not only the leader ...
@@ -265,8 +268,8 @@ async function assertSignalReachesDescendant(t, signal) {
     'the temp root must not be removed while a descendant still uses it')
 
   const survivors = await waitForNoExecuting([descendant], 5_000)
-  assert.deepEqual(survivors, [], `the SIGKILL escalation ended the descendant: ${JSON.stringify(survivors)}`)
-  assert.equal(existsSync(tmpRoot), false, 'the temp root is removed once the group is provably gone')
+  assert.deepEqual(survivors, [], `the SIGKILL escalation ended the descendant: ${JSON.stringify(survivors)}\n${stderr}`)
+  assert.equal(existsSync(tmpRoot), false, `the temp root is removed once the group is provably gone\n${stderr}`)
 }
 
 for (const signal of ['SIGTERM', 'SIGINT']) {

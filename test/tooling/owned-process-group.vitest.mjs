@@ -11,7 +11,10 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import { existsSync, readFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { test, beforeAll, afterAll } from 'vitest'
 import { fileURLToPath } from 'node:url'
@@ -267,6 +270,64 @@ test('a recorded witness proves the group after the leader was reaped and the es
   await exited
   const survivors = await waitForNoExecuting([descendant], 5_000)
   assert.deepEqual(survivors, [], `a verified witness authorizes the SIGKILL escalation: ${JSON.stringify(survivors)}`)
+})
+
+test('a process disappearing during the group scan does not invalidate a verified witness', { timeout: 30_000 }, async (t) => {
+  if (process.platform !== 'linux') t.skip('the /proc read race is Linux-only')
+  const { child, descendant } = await startOwnedGroup(t, 'owned-group-proc-exit-')
+  // An unrelated process exits between enumeration/open and read. Keep its
+  // already-open stat fd to reproduce the kernel's ESRCH deterministically.
+  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' })
+  const exited = once(unrelated, 'exit')
+  t.onTestFinished(async () => {
+    if (unrelated.exitCode === null && unrelated.signalCode === null) unrelated.kill('SIGKILL')
+    assert.ok(await settlesWithin(exited, 5_000), 'the unrelated test process was reaped')
+  })
+  let fd
+  try {
+    assert.ok(unrelated.pid !== undefined)
+    fd = fs.openSync(`/proc/${unrelated.pid}/stat`, 'r')
+    unrelated.kill('SIGKILL')
+    assert.ok(await settlesWithin(exited, 5_000), 'the process exited before the stat read')
+    assert.throws(() => fs.readFileSync(fd, 'utf8'), { code: 'ESRCH' })
+
+    // Reproduce this exact read boundary with the real group identities and
+    // the stale directory entry. Vitest isolates this file in its own worker;
+    // the synchronous scan and restoration do not span an async boundary.
+    const originalList = fs.readdirSync
+    const originalRead = fs.readFileSync
+    try {
+      fs.readdirSync = (path, ...args) => path === '/proc'
+        ? [String(unrelated.pid), String(child.pid), String(descendant.pid)]
+        : originalList(path, ...args)
+      fs.readFileSync = (path, ...args) => path === `/proc/${unrelated.pid}/stat`
+        ? originalRead(fd, ...args)
+        : originalRead(path, ...args)
+      syncBuiltinESMExports()
+      const members = listKernelGroupMembers(child.pid)
+      assert.ok(Array.isArray(members), `a departed process must not invalidate the scan: ${JSON.stringify(members)}`)
+      assert.ok(members.some(member => member.kind === 'alive'
+        && member.identity.pid === descendant.pid
+        && member.identity.startTicks === descendant.startTime
+        && member.identity.pgid === child.pid
+        && member.identity.sid === child.pid), 'the actual descendant remains a verified ownership witness')
+
+      // A real read failure is not absence. Do not authorize an incomplete
+      // scan just to tolerate the process-exit race.
+      fs.readFileSync = (path, ...args) => {
+        if (path === `/proc/${unrelated.pid}/stat`) throw Object.assign(new Error('read failed'), { code: 'EIO' })
+        return originalRead(path, ...args)
+      }
+      syncBuiltinESMExports()
+      assert.deepEqual(listKernelGroupMembers(child.pid), { kind: 'unknown', code: 'READ_FAILED' })
+    } finally {
+      fs.readdirSync = originalList
+      fs.readFileSync = originalRead
+      syncBuiltinESMExports()
+    }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
 })
 
 test('the FIRST group signal is not sent once the leader is already gone', { timeout: 30_000 }, async (t) => {
