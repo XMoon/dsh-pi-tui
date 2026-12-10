@@ -711,8 +711,9 @@ function assertConnectUrl(connectUrl: string, record: LocalInstanceRecord): void
 
 /**
  * Liveness is a negative selection fact, never readiness. A missing
- * `/proc/<pid>/stat` (ENOENT) is a definite dead PID; an unreadable or
- * malformed file is UNKNOWN and is a hard failure, never permission to spawn.
+ * `/proc/<pid>/stat` (ENOENT) or a reaped process's stat read (ESRCH) proves
+ * absence; other unreadable or malformed data is UNKNOWN and is a hard
+ * failure, never permission to spawn.
  * `procRoot` exists only so the fail-closed classification is testable.
  */
 export function inspectHostProcess(
@@ -738,7 +739,8 @@ export function inspectHostProcess(
   try {
     stat = readFileSync(join(procRoot, String(record.hostPid), 'stat'), 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'dead'
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ESRCH') return 'dead'
     throw new LocalScopeError(
       'PROCESS_STARTTIME_UNAVAILABLE',
       `local discovery: /proc/${String(record.hostPid)}/stat is not readable`,
