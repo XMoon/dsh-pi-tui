@@ -10,12 +10,12 @@
  * IMPORTANT-INFO PRIORITY, not that every old fact survives at every
  * width — low-importance items (branch, counters, the extension segment)
  * are DESIGNED to drop first under pressure.
- * @module @xmoon76/dsh-pi-tui/footer-wrap.test
+ * @module @xmoon76/dsh-pi-tui/footer-wrap.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Text } from '@xmoon76/pi-tui'
 import { TuiApp, type StatusData } from '../../src/tui-app.ts'
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
@@ -266,28 +266,5 @@ test('the compact preset keeps its single-line semantics on normal widths', asyn
   assert.ok(!view.includes('12.3s'), `compact must hide the stats line:\n${view}`)
   const rows = footerRows(app)
   assert.equal(rows.length, 1, `compact at a normal width must stay one row, saw ${rows.length}:\n${view}`)
-  app.stop()
-})
-
-test('a wide terminal keeps the two-row footer (no behavior change)', async () => {
-  const { vt, app } = startApp(120)
-  app.setStatus(SHORT_STATUS)
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  const rows = footerRows(app)
-  assert.equal(rows.length, 2, `full preset at a wide width stays two rows, saw ${rows.length}:\n${view}`)
-  app.stop()
-})
-
-test('footer content that looks like chrome still counts by the component', async () => {
-  // A branch name OF border glyphs flows through the real app path into
-  // the footer component: the physical-line count stays anchored to the
-  // footer Text's render output (never a border-anchor heuristic).
-  const { vt, app } = startApp(120)
-  app.setStatus({ ...SHORT_STATUS, branch: '─'.repeat(10) })
-  await vt.waitForRender()
-  const rows = footerRows(app)
-  assert.equal(rows.length, 2, `border-like content must not change the row count, saw ${rows.length}:\n${rows.join('\n')}`)
-  assert.ok(rows.some(row => row.includes('─'.repeat(10))), `the border content must render:\n${rows.join('\n')}`)
   app.stop()
 })

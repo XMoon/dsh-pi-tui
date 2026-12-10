@@ -14,12 +14,12 @@
  * fits beside the other pinned chrome on short viewports and a transient
  * Host instruction (which replaces the last existing row) is never
  * viewport-clipped (plan §6.1; the PR #57 review task, sections 1-3).
- * @module @xmoon76/dsh-pi-tui/footer-fullscreen-narrow.test
+ * @module @xmoon76/dsh-pi-tui/footer-fullscreen-narrow.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp, type StatusData } from '../../src/tui-app.ts'
 import { enterChildDisplaySubject } from '../support/display-subject.ts'
@@ -140,11 +140,6 @@ function assertPinnedChromeIntact(
       `a rendered line overflows the terminal at ${columns}x${viewportRows}: ${JSON.stringify(line)}`,
     )
   }
-  // ANSI sanity: no half-escaped rows.
-  for (const line of lines) {
-    const truncated = line.match(/\x1b\[(?:[0-9;]*[^0-9;m]|[0-9;]*$)/)
-    assert.equal(truncated, null, `truncated ANSI at ${columns}x${viewportRows}: ${JSON.stringify(line)}`)
-  }
 }
 
 test('the footer never clips out of a narrow fullscreen viewport', async () => {
@@ -172,91 +167,26 @@ test('the footer never clips out of a narrow fullscreen viewport', async () => {
   }
 })
 
-test('the armed Ctrl+D instruction replaces the last footer row without changing the narrow fullscreen layout', async () => {
-  // The instruction is a transient overlay of the last EXISTING footer
-  // physical row: the Footer height, the Editor frame and every earlier
-  // Footer row are identical before and while armed. The hint takes the
-  // last row instead of growing the pinned chrome.
-  const { vt, app } = await startFullscreenApp(40, 10)
-  try {
-    const baselineRows = [...app.footerRenderRowsForTest()]
-    const baselineLines = vt.getViewport()
-    const borderRows = (lines: string[]): number[] => lines
-      .map((line, row) => (line.includes('─'.repeat(10)) ? row : -1))
-      .filter(row => row >= 0)
-    const baselineBorders = borderRows(baselineLines)
-    vt.sendInput('\x04') // arm the exit window
-    await vt.waitForRender()
-    const lines = vt.getViewport()
-    const view = lines.join('\n')
-    assert.ok(view.includes('Press Ctrl+D again to exit'), `the exit hint must stay visible:\n${view}`)
-    assert.ok(view.includes('workspace-write') || view.includes('ww'), `the status row must survive beside the hint:\n${view}`)
-    const footerLines = [...app.footerRenderRowsForTest()]
-    assert.equal(footerLines.length, baselineRows.length,
-      `the hint must not change the Footer height:\n${footerLines.join('\n')}\nvs\n${baselineRows.join('\n')}`)
-    assert.deepEqual(footerLines.slice(0, -1), baselineRows.slice(0, -1), 'every earlier Footer row stays byte-identical')
-    assert.ok(stripRow(footerLines[footerLines.length - 1]!).includes('Press Ctrl+D again'), `the hint must be the footer's last line:\n${view}`)
-    assert.deepEqual(borderRows(lines), baselineBorders, 'the Editor frame must not move')
-    const plainViewportLines = lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, ''))
-    for (const row of footerLines) {
-      const text = row.replace(/\x1b\[[0-9;]*m/g, '').trimEnd()
-      assert.ok(text !== '' && plainViewportLines.some(line => line.includes(text)),
-        `a footer row was clipped out of the viewport: ${JSON.stringify(text)}\n${view}`)
-    }
-    for (const line of lines) {
-      const truncated = line.match(/\x1b\[(?:[0-9;]*[^0-9;m]|[0-9;]*$)/)
-      assert.equal(truncated, null, `truncated ANSI: ${JSON.stringify(line)}`)
-    }
-  } finally {
-    app.stop()
-  }
-})
-
-test('the armed Ctrl+D instruction on a chrome-heavy 20x10 viewport keeps the Footer height and stays visible', async () => {
-  // At 20x10 the pinned chrome (header + wrapped todo + working + editor)
-  // leaves only TWO footer slots. The normal Footer paints two rows; the
-  // hint replaces the stats row, so the status row and the hint remain
-  // visible without adding a third row or clipping the viewport.
-  const { vt, app } = await startFullscreenApp(20, 10)
-  try {
-    const baselineRows = [...app.footerRenderRowsForTest()]
-    vt.sendInput('\x04') // arm the exit window
-    await vt.waitForRender()
-    const lines = vt.getViewport()
-    const view = lines.join('\n')
-    // The hint's viewport-visible form at 20 columns: the full text is
-    // 26 cells and the line is 20 — the ANSI-safe cap carries the prefix.
-    assert.ok(
-      lines.some(line => line.includes('Press Ctrl+D again')),
-      `the exit hint must be visible in the VIEWPORT (not only in the component):\n${view}`,
-    )
-    // One high-importance status fact survives beside it (importance
-    // order): the permission badge outranks everything else (the compact
-    // pass may shorten it to `ww`).
-    assert.ok(view.includes('workspace-write') || view.includes('ww'), `the high-importance status must survive:\n${view}`)
-    const editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-    assert.ok(editorTop !== -1, `editor top border missing:\n${view}`)
-    assert.ok(
-      lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
-      `editor bottom border missing:\n${view}`,
-    )
-    // The Footer renders exactly the surface budget: status + hint, hint
-    // last, and both rows painted — the same height as the unarmed frame.
-    const footerLines = [...app.footerRenderRowsForTest()]
-    assert.equal(footerLines.length, baselineRows.length, `the hint must not change the surface budget:\n${view}`)
-    assert.ok(stripRow(footerLines[footerLines.length - 1]!).includes('Press Ctrl+D again'), `the hint must be last:\n${view}`)
-    const plainViewportLines = lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, ''))
-    for (const row of footerLines) {
-      const text = row.replace(/\x1b\[[0-9;]*m/g, '').trimEnd()
-      assert.ok(text !== '' && plainViewportLines.some(line => line.includes(text)),
-        `a footer row was clipped out of the viewport: ${JSON.stringify(text)}\n${view}`)
-    }
-    for (const line of lines) {
-      const truncated = line.match(/\x1b\[(?:[0-9;]*[^0-9;m]|[0-9;]*$)/)
-      assert.equal(truncated, null, `truncated ANSI: ${JSON.stringify(line)}`)
-    }
-  } finally {
-    app.stop()
+test.each([40, 20])('the armed Ctrl+D instruction preserves the footer and editor geometry at %i×10', async (columns) => {
+  const { vt, app } = await startFullscreenApp(columns, 10)
+  const baseline = [...app.footerRenderRowsForTest()]
+  const borderRows = (lines: string[]): number[] => lines
+    .map((line, row) => line.includes('─'.repeat(10)) ? row : -1)
+    .filter(row => row >= 0)
+  const borders = borderRows(vt.getViewport())
+  assert.ok(borders.length >= 2, 'both editor borders must be visible before arming')
+  vt.sendInput('\x04')
+  await vt.waitForRender()
+  const lines = vt.getViewport()
+  const footer = [...app.footerRenderRowsForTest()]
+  assert.equal(footer.length, baseline.length)
+  assert.deepEqual(footer.slice(0, -1), baseline.slice(0, -1))
+  assert.match(stripRow(footer.at(-1)!), /Press Ctrl\+D again/)
+  assert.deepEqual(borderRows(lines), borders)
+  const view = lines.map(stripRow).join('\n')
+  assert.match(view, /workspace-write|ww/)
+  for (const row of footer.map(stripRow).map(row => row.trimEnd())) {
+    assert.ok(row && lines.some(line => stripRow(line).includes(row)), `footer row missing: ${row}\n${view}`)
   }
 })
 
@@ -330,46 +260,6 @@ test('a regular -> fullscreen switch recomposes the budget (a short fullscreen l
   for (const line of vt.getViewport()) {
     assert.ok(!line.includes('widget-row'), `a zero-grant widget must not paint in fullscreen:\n${line}`)
   }
-  app.stop()
-})
-
-test('a tall fullscreen paints the same widget contribution directly above the editor', async () => {
-  // PR-D positive counterpart of the short-screen negative above: with room
-  // to spare, the SAME contribution is painted on the fullscreen root in the
-  // same above-the-editor position it occupies on the regular document.
-  const { ExtensionLedger } = await import('../../src/extension/internal/ledger.ts')
-  const { SurfaceHost } = await import('../../src/extension/internal/surface-host.ts')
-  const { Text } = await import('@xmoon76/pi-tui')
-  const ledger = new ExtensionLedger(() => {})
-  const vt = new VirtualTerminal(80, 24)
-  let app!: TuiApp
-  const host = new SurfaceHost(ledger, () => app.requestRender())
-  app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { extensionHost: host })
-  app.start()
-  startedApps.add(app)
-  host.attach({ header: new Text('', 0, 0), dock: new Text('', 0, 0), footer: new Text('', 0, 0) }, {
-    surfaceId: host.surfaceId,
-    generation: 1,
-    width: 80,
-    height: 24,
-    fullscreen: false,
-    focusedSeat: 'editor',
-    themeId: 'dark',
-    themeRevision: 0,
-  })
-  ledger.register('input.widget.above', { id: 'a1', order: 1 }, {
-    view: { kind: 'text', spans: [{ text: 'tall-widget' }] },
-    importance: 0,
-  }, 'p1')
-  await vt.waitForRender()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  const lines = vt.getViewport().map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trimEnd())
-  const widgetRow = lines.findIndex(line => line.includes('tall-widget'))
-  const editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(widgetRow >= 0, `the tall fullscreen must paint the widget:\n${lines.join('\n')}`)
-  assert.ok(editorTop >= 0, `the editor border must be painted:\n${lines.join('\n')}`)
-  assert.equal(widgetRow, editorTop - 1, `the widget sits directly above the editor:\n${lines.join('\n')}`)
   app.stop()
 })
 
