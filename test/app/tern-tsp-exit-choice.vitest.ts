@@ -1,5 +1,5 @@
 /**
- * M6 UX PR1 TSP contract tests: the bound raw exit keys follow the product rule
+ * TSP exit contracts: the bound raw exit keys follow the product rule
  * (editable drafts clear first, empty working Ctrl+C cancels once, idle needs
  * a same-key second press, empty unknown refuses), the pre-bind Ctrl+C stays the emergency exit, and the native Exit
  * Choice layer paints real buttons whose CURRENT-epoch pointer events and
@@ -8,11 +8,11 @@
  * The chain is the PRODUCTION mount `mountTspRenderer` over the scripted SDK
  * pane (`test/support/tsp-terminal-fixture.ts`); keys travel as real tty bytes
  * through the SDK's ONE input loop and the wire frames are the observation point.
- * @module @xmoon76/dsh-pi-tui/tern-tsp-exit-choice.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-exit-choice.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect as sdkConnect } from '@stencil-hq/tern'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
@@ -109,11 +109,17 @@ function exitOptionIds(harness: Harness): string[] {
 
 const EXIT_ACTION = 'exit-choice'
 
-test('TSP bound: working Ctrl+C cancels once and never exits', async () => {
+test('working Ctrl+C clears an editable draft, then cancels each empty-draft press without exiting', async () => {
   const h = await mountHarness()
   try {
     h.activity = 'working'
     bindInput(h)
+    h.pane.key('editable draft')
+    await waitFor(() => h.renderer.composer.getDraft() === 'editable draft', 'the actual typed draft is editable')
+    h.pane.key('\x03')
+    await waitFor(() => h.renderer.composer.getDraft() === '', 'the first interrupt clears the editable draft')
+    assert.deepEqual(h.cancels, [])
+    assert.deepEqual(h.exits, [])
     h.pane.key('\x03')
     await waitFor(() => h.cancels.length === 1, 'the cancel intent reached the application')
     assert.equal(h.exits.length, 0, 'a working Ctrl+C never exits')
@@ -144,79 +150,27 @@ test('TSP bound: working Ctrl+C preserves a held submission and cancels once', a
   }
 })
 
-test('TSP bound: idle Ctrl+C needs the same-key second press', async () => {
-  const h = await mountHarness()
-  try {
-    h.activity = 'idle'
-    bindInput(h)
-    h.pane.key('\x03')
-    await waitFor(() => h.pane.frames().length > 0, 'the renderer processed the first key')
-    assert.equal(h.exits.length, 0, 'one idle press never exits')
-    assert.equal(h.cancels.length, 0, 'an idle press never cancels either')
-    h.pane.key('\x03')
-    await waitFor(() => h.exits.length === 1, 'the second idle press routes the exit intent')
-  } finally {
-    await h.dispose()
-  }
-})
-
-test('TSP bound: empty-draft Ctrl+D needs the same-key second press', async () => {
-  const h = await mountHarness()
-  try {
-    h.activity = 'idle'
-    bindInput(h)
-    h.pane.key('\x04')
-    await waitFor(() => h.pane.frames().length > 0, 'the first Ctrl+D was processed')
-    assert.equal(h.exits.length, 0, 'the first Ctrl+D only arms')
-    h.pane.key('\x04')
-    await waitFor(() => h.exits.length === 1, 'the same key confirms the exit')
-  } finally {
-    await h.dispose()
-  }
-})
-
-test('TSP bound: C→D→C never confirms across the two exit keys', async () => {
-  const h = await mountHarness()
-  try {
-    h.activity = 'idle'
-    bindInput(h)
-    h.pane.key('a')
-    await waitFor(() => h.pane.frames().length > 0, 'the draft key was processed')
-    h.pane.key('\x03') // idle Ctrl+C: clears the draft and arms the interrupt key
-    // reason: a non-exiting arm has no positive sink; the bounded window
-    // covers the one dispatched key before the next gesture.
-    await new Promise(resolve => setTimeout(resolve, 60))
-    assert.equal(h.exits.length, 0)
-    h.pane.key('\x04') // a DIFFERENT exit key disarms, even as an editor no-op/arm
-    await new Promise(resolve => setTimeout(resolve, 60))
-    h.pane.key('\x03') // arms interrupt again, never confirms the old Ctrl+C
-    await new Promise(resolve => setTimeout(resolve, 60))
-    assert.equal(h.exits.length, 0, 'the third press re-armed instead of confirming across keys')
-    h.pane.key('\x03')
-    await waitFor(() => h.exits.length === 1, 'the same interrupt key confirms after re-arming')
-  } finally {
-    await h.dispose()
-  }
-})
-
-test('TSP bound: D→C→D never confirms across the two exit keys', async () => {
-  const h = await mountHarness()
-  try {
-    h.activity = 'idle'
-    bindInput(h)
-    h.pane.key('\x04') // arm exit
-    await new Promise(resolve => setTimeout(resolve, 60))
-    h.pane.key('\x03') // arms interrupt, disarms exit
-    await new Promise(resolve => setTimeout(resolve, 60))
-    h.pane.key('\x04') // arms exit again, disarms interrupt
-    await new Promise(resolve => setTimeout(resolve, 60))
-    assert.equal(h.exits.length, 0, 'no cross-key confirmation')
-    h.pane.key('\x04')
-    await waitFor(() => h.exits.length === 1, 'the same exit key confirms after re-arming')
-  } finally {
-    await h.dispose()
-  }
-})
+for (const [first, other] of [['\x03', '\x04'], ['\x04', '\x03']] as const) {
+  test('idle ' + (first === '\x03' ? 'Ctrl+C' : 'Ctrl+D') + ' confirms only after the same key is re-armed', async () => {
+    const h = await mountHarness()
+    try {
+      bindInput(h)
+      for (const key of [first, other, first]) {
+        h.pane.key(key)
+        // reason: arming has no emitted frame or callback; observe the exit and cancel sinks over one SDK dispatch window.
+        await new Promise(resolve => setTimeout(resolve, 60))
+        assert.deepEqual(h.exits, [], 'the first or intervening different key never exits')
+        assert.deepEqual(h.cancels, [], 'idle key never cancels')
+      }
+      h.pane.key(first)
+      await waitFor(() => h.exits.length === 1, 'the same key confirms after re-arming')
+      assert.deepEqual(h.immediateExits, [])
+      assert.deepEqual(h.fatals, [])
+    } finally {
+      await h.dispose()
+    }
+  })
+}
 
 test('TSP bound: unknown Ctrl+C clears a draft, then refuses to arm when empty', async () => {
   const h = await mountHarness()
@@ -280,7 +234,7 @@ test('TSP native choice: real buttons paint and keyboard selects through the ONE
     assert.ok(wire.includes('Stay in the TUI'))
     // ↓ moves the highlight to Stop; Enter routes the SAME selection callback.
     h.pane.key('\x1b[B')
-    await waitFor(() => JSON.stringify(h.ops()).includes('❯ Stop current work and disconnect'),
+    await waitFor(() => wireNodes(h.pane).some(node => node.id === exitOptionIds(h)[1] && String(node.p.text ?? '').includes('❯ Stop current work and disconnect')),
       'the focus marker moved to Stop')
     h.pane.key('\r')
     await waitFor(() => selections.length === 1, 'Enter selected the painted focus')
@@ -301,7 +255,7 @@ test('TSP native choice: Esc means Stay and a stale-epoch pointer event is dropp
     const staleId = exitOptionIds(h).find(id => id.endsWith('.opt-1'))!
     // A phase update bumps the frame epoch: the old button id is unreachable.
     h.renderer.exitChoice.update(choiceModel(select))
-    await waitFor(() => exitOptionIds(h).every(id => id !== staleId), 'the repaint minted new ids')
+    await waitFor(() => exitOptionIds(h).length === 3 && exitOptionIds(h).every(id => id !== staleId), 'the repaint minted three new ids')
     h.pane.event({ ev: 'action', sf: SURFACE_ID, id: staleId, act: EXIT_ACTION })
     // reason: bounded negative-observation window — a dropped stale action has
     // no positive sink to await; the window covers one event dispatch.
@@ -315,7 +269,7 @@ test('TSP native choice: Esc means Stay and a stale-epoch pointer event is dropp
     assert.deepEqual(selections, ['stop-and-disconnect'])
 
     h.renderer.exitChoice.open(choiceModel(select))
-    await waitFor(() => JSON.stringify(h.ops()).includes('Keep working and disconnect'), 'the choice reopened')
+    await waitFor(() => exitOptionIds(h).length === 3 && !exitOptionIds(h).includes(currentStop), 'the choice reopened with fresh ids')
     h.pane.key('\x1b')
     await waitFor(() => selections.length === 2, 'Esc selected Stay')
     assert.deepEqual(selections, ['stop-and-disconnect', 'stay'])
@@ -334,14 +288,17 @@ test('TSP native choice: an official modal withdraws the choice with zero busine
       ...exitChoiceAsking('daemon-busy', option => { selections.push(option) }, () => { dismissed += 1 }),
     })
     await waitFor(() => exitOptionIds(h).length === 3, 'the choice opened')
+    const stale = exitOptionIds(h)[1]!
     const pending: Promise<ApprovalOutcome> = h.renderer.interaction.showApprovalPrompt(
       { toolName: 'bash', reason: 'needs a shell', arguments: '{}' },
       true,
     )
-    await waitFor(() => dismissed === 1, 'the Client choice was withdrawn by the Host modal')
-    assert.deepEqual(selections, [], 'withdrawal is not a decision')
+    await waitFor(() => dismissed === 1 && exitOptionIds(h).length === 0 && wireNodes(h.pane).some(node => node.k === 'tool' && node.p.status === 'ask'), 'the Client choice was withdrawn and the Host approval painted')
+    h.pane.event({ ev: 'action', sf: SURFACE_ID, id: stale, act: EXIT_ACTION })
     h.pane.key('n')
     assert.equal(await pending, 'rejected', 'the official approval keeps its own outcome')
+    assert.deepEqual(selections, [], 'withdrawal and the old choice click are not a decision')
+    assert.equal(exitOptionIds(h).length, 0)
   } finally {
     await h.dispose()
   }
