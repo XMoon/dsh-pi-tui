@@ -582,6 +582,16 @@ test('a zero-body grant keeps only the page real safe bar in both projections', 
   mounted.page.dispose()
 })
 
+const MANY: CuaApplicationState = {
+  allowedApps: Array.from({ length: 10 }, (_, index) => ({
+    id: `app-${String(index + 1)}`,
+    name: `App ${String(index + 1)}`,
+    executablePath: `/Applications/App ${String(index + 1)}.app`,
+  })),
+  blockedApps: [],
+  persistentAvailable: true,
+}
+
 const MANY_LONG: CuaApplicationState = {
   allowedApps: Array.from({ length: 10 }, (_, index) => ({
     id: `app-${String(index + 1)}`,
@@ -946,5 +956,17 @@ test('a stale painted frame admits no keyboard or pointer action until it repain
   await settle(mounted, 'Action: Request sent')
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), ['request:accessibility:zh'],
     'a fresh painted frame restores the action')
+  mounted.page.dispose()
+})
+
+test('the list bar advertises Open only while the selected row is really painted', async () => {
+  const mounted = mount({ cua: { readApplications: async () => MANY } })
+  await enterApplications(mounted, { width: 96, rows: 6 })
+  assert.match(mounted.render(96).at(-1)!, /Enter open/u)
+  mounted.page.handleInput('\x1b[6~') // PageDown: the list scrolls, the selection stays
+  const paged = mounted.render(96)
+  assert.doesNotMatch(paged.at(-1)!, /Enter open/u, 'an offscreen selection advertises no Open')
+  mounted.page.handleInput('\x1b[B') // moving the selection reveals it again
+  assert.match(mounted.render(96).at(-1)!, /Enter open/u)
   mounted.page.dispose()
 })
