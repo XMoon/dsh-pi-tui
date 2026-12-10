@@ -26,12 +26,12 @@
  * - S14 `/tasks` Full works with Quick hidden (search filter applied);
  * - F11 focused Quick consumes Host submit/steer actions without touching the hidden draft.
  *
- * @module @xmoon76/dsh-pi-tui/task-quick-interaction.test
+ * @module @xmoon76/dsh-pi-tui/task-quick-interaction.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp, type TuiAppOptions } from '../../src/tui-app.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
@@ -46,6 +46,7 @@ import type { TaskSubagentEntry } from '../../src/runtime/task-read-port.ts'
 import type { SessionSubject } from '../../src/app/session/subject.ts'
 import type { JobObservationPort, JobStopOutcome } from '../../src/runtime/job-observation-port.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { JobInspectorPanel } from '../../src/tui/panels/job-inspector-panel.ts'
 import { SettingsWorkspacePanel, type SettingsWorkspaceSource } from '../../src/tui/panels/settings-workspace-panel.ts'
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
@@ -232,6 +233,10 @@ async function startQuick(options: {
   runtimeRef = tasks
   // The jobs-only feed publishes the badge AND the Quick projection.
   tasks.refreshTasks()
+  if (roster.rows.length > 0 || descendants.length > 0) {
+    await waitForFrame(() => view(vt), () => app.taskQuickItemCountForTest() > 0, () => vt.waitForRender(), 'Task Runtime did not publish its initial Quick projection')
+  }
+  await vt.waitForRender()
 
   const band = (): { identity: number; items: string[] } => {
     const lines = rawView(vt)
@@ -257,26 +262,22 @@ async function startQuick(options: {
   }
 }
 
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
-
 /** S1 — hidden by default with live tasks; the badge survives. */
 test('live tasks: the accessory paints ZERO rows and the badge keeps its counts', async () => {
   const h = await startQuick({
     roster: [job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running'), job('j4', 'review', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   const screen = view(h.vt)
   assert.equal(h.band().identity, -1, `the accessory must stay hidden:\n${screen}`)
   assert.ok(!screen.includes('Task Quick'), `no identity row at all:\n${screen}`)
-  assert.ok(screen.includes('4 task running') || /[1-4]\/4 tracked jobs/.test(screen) || screen.includes('task'),
+  assert.ok(/4 tasks? running/.test(screen),
     `the badge keeps its counts:\n${screen}`)
 })
 
 /** S1b — hidden with NO tasks as well. */
 test('no tasks: the accessory paints nothing (0 rows, 0 header)', async () => {
   const h = await startQuick({})
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   const screen = view(h.vt)
   assert.equal(h.band().identity, -1, `nothing to paint:\n${screen}`)
@@ -288,7 +289,6 @@ test('effective ↓ enters from the middle of the last visual line and preserves
   const h = await startQuick({
     roster: [job('j1', 'build', 'running'), job('j2', 'test', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   // Both lines fit the terminal width. Move the real caret left from the end
@@ -329,7 +329,6 @@ test('effective ↓ enters from the middle of the last visual line and preserves
   assert.ok(view(h.vt).includes('↓ view'), 'the effective keymap hint is available at the middle cursor')
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  await sleep(20)
   const band = h.band()
   assert.ok(band.identity >= 0, `the entry Down from the middle must paint Quick:\n${view(h.vt)}`)
   assert.equal(h.app.taskQuickFocusedForTest(), true, 'Quick owns focus after entry')
@@ -376,7 +375,6 @@ test('effective ↓ enters from the middle of the last visual line and preserves
 
 test('Quick returns the scrolled editor viewport, cursor and mode unchanged', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   const draft = Array.from({ length: 24 }, (_, index) => `draft line ${index + 1} with enough text`).join('\n')
   h.app.setDraft(draft)
@@ -413,7 +411,6 @@ test('Up/Down and PgUp/PgDn move by painted task rows; Up at the global first ro
       job('j4', 'delta', 'running'),
     ],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   // Enter from the empty editor's single visual line.
@@ -472,7 +469,6 @@ test('Enter opens the real Job workspace; a refused value never disturbs it', as
   const h = await startQuick({
     roster: [job('j1', 'build', 'running'), job('j2', 'test', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   const draftBefore = h.app.getDraft()
   const screenOpen = (): boolean => h.app.focusedComponentForTest() instanceof JobInspectorPanel
@@ -487,7 +483,6 @@ test('Enter opens the real Job workspace; a refused value never disturbs it', as
   await h.vt.waitForRender()
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j1'], `the Enter must route the EXACT selected value:\n${h.quickSelects().join('|')}`)
   assert.ok(screenOpen(), `the Enter must open the REAL Job workspace:\n${view(h.vt)}`)
   assert.ok(view(h.vt).includes('j1'), `the opened workspace is job:j1's:\n${view(h.vt)}`)
@@ -519,7 +514,6 @@ test('Post-B4-B Full action exits Quick before opening the same TaskRuntime Task
     withFullAction: true,
     roster: [job('j1', 'build', 'running'), job('j2', 'test', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   const draftBefore = h.app.getDraft()
   const fullTaskLabels = (): string[] => rawView(h.vt)
@@ -541,7 +535,6 @@ ${view(h.vt)}`)
 
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  await sleep(20)
   assert.equal(h.fullOpenCalls(), 1, 'Enter invokes the injected Full Task Center callback once')
   assert.deepEqual(h.quickFocusedAtFullOpen(), [false], 'Quick commits HIDDEN before the runtime opens Full')
   assert.deepEqual(h.editorFocusedAtFullOpen(), [true], 'the live Editor seat receives focus before the runtime opens Full')
@@ -570,7 +563,6 @@ ${view(h.vt)}`)
 
 test('Post-B4-B Full action accepts only a same-row Fullscreen SGR click', async () => {
   const h = await startQuick({ withFullAction: true, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
@@ -594,7 +586,6 @@ ${view(h.vt)}`)
   h.vt.sendInput(`\x1b[<0;10;${actionRow + 1}M`)
   h.vt.sendInput(`\x1b[<0;10;${actionRow + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.equal(h.fullOpenCalls(), 1, 'the matching painted action row opens Full exactly once')
   assert.deepEqual(h.quickFocusedAtFullOpen(), [false])
   assert.deepEqual(h.editorFocusedAtFullOpen(), [true], 'Fullscreen click restores Editor before opening Full')
@@ -610,7 +601,6 @@ test('a live SGR wheel keeps Enter on the selected painted Quick row', async () 
       job('j4', 'deploy', 'running'), job('j5', 'audit', 'running'),
     ],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
@@ -632,7 +622,6 @@ test('a live SGR wheel keeps Enter on the selected painted Quick row', async () 
 
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j2'], 'Enter opens the selected value from the painted window')
   assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel, `the real Job workspace opens:\n${view(h.vt)}`)
   assert.ok(view(h.vt).includes('j2'), `the opened workspace is the selected job:\n${view(h.vt)}`)
@@ -645,7 +634,6 @@ test('an async projection insertion keeps the surviving Enter selection painted'
       job('j4', 'deploy', 'running'), job('j5', 'audit', 'running'),
     ],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
@@ -658,7 +646,6 @@ test('an async projection insertion keeps the surviving Enter selection painted'
 
   // A later roster publication inserts two rows ahead of the selected identity
   // while leaving the first-visible anchor intact.
-  await sleep(0)
   h.roster.rows = [
     job('j1', 'build', 'running'), job('j6', 'setup', 'running'), job('j7', 'compile', 'running'),
     job('j2', 'test', 'running'), job('j3', 'lint', 'running'), job('j4', 'deploy', 'running'),
@@ -674,7 +661,6 @@ test('an async projection insertion keeps the surviving Enter selection painted'
 
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j2'], 'Enter routes the reconciled stable identity')
   assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel, `the real Job workspace opens:\n${view(h.vt)}`)
   assert.ok(view(h.vt).includes('j2'), `the opened workspace is the selected job:\n${view(h.vt)}`)
@@ -684,7 +670,6 @@ test('a deleted Quick selection cannot open its fallback before paint', async ()
   const h = await startQuick({
     roster: [job('j1', 'build', 'running'), job('j2', 'test', 'running'), job('j3', 'lint', 'running')],
   })
-  for (let i = 0; i < 8; i += 1) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
@@ -710,7 +695,6 @@ test('a deleted Quick selection cannot open its fallback before paint', async ()
 
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j3'], 'Enter routes the painted successor through Task Runtime')
   assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel, `the real Job workspace opens:\n${view(h.vt)}`)
   assert.ok(view(h.vt).includes('j3'), `the opened workspace is the painted successor:\n${view(h.vt)}`)
@@ -724,7 +708,6 @@ test('Enter routes a Quick Subagent through the real typed enterView authority',
       activity: 'running', hasChildren: false, parentId: '', depth: 1,
     }],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.ok(h.app.taskQuickItemCountForTest() >= 1, 'the semantic Task read publishes the child to the hidden projection')
 
@@ -734,7 +717,6 @@ test('Enter routes a Quick Subagent through the real typed enterView authority',
   assert.ok(view(h.vt).includes('subagent · review'), `the real Task projection paints the child row after entry:\n${view(h.vt)}`)
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  await sleep(20)
 
   assert.deepEqual(h.quickSelects(), ['agent:child-1'], 'Enter carries the selected stable child identity through the host callback')
   assert.deepEqual(h.enteredViews(), [['child-1', 'review', 'continuable', 'sess-main', 'running', 1]],
@@ -807,7 +789,6 @@ test('a parked Question enters the projection; a refused reopen reports no surfa
   })
   tasks.attachTasks(source, { diag: createDiag({ filePath: undefined, stderrLevel: 'off' }), isCleanedUp: () => false })
   runtimeRef = tasks
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
 
   attentionRows.push({ sessionId: 's1', callId: 'c1' })
   tasks.refreshAttentionRows()
@@ -830,7 +811,6 @@ test('a parked Question enters the projection; a refused reopen reports no surfa
   // helper called in isolation.
   vt.sendInput('\r')
   await vt.waitForRender()
-  await sleep(20)
   assert.ok(reopens.includes('s1:c1'), `the Enter must reopen through the controller entry:\n${reopens.join(' |')}`)
   assert.deepEqual(observedCallbackResults(), [true], 'the successful reopen reports the TRUE outcome')
   assert.equal(rawView(vt).findIndex(line => line.startsWith('Task Quick')), -1, 'the commit leaves Quick after the Question route')
@@ -846,7 +826,6 @@ test('a parked Question enters the projection; a refused reopen reports no surfa
   await vt.waitForRender()
   vt.sendInput('\r')
   await vt.waitForRender()
-  await sleep(20)
   assert.equal(reopens.filter(id => id === 's1:c1').length, 2, 'exactly the refusal dispatch happened')
   assert.deepEqual(observedCallbackResults(), [true, false], 'the refused reopen reports the FALSE outcome through the same callback')
   assert.equal(rawView(vt).findIndex(line => line.startsWith('Task Quick')), -1, 'a refused reopen keeps Quick closed (no fabricated reopen surface)')
@@ -858,7 +837,6 @@ test('fullscreen same-row SGR click opens; cross-row press/release refuses', asy
   const h = await startQuick({
     roster: [job('j1', 'alpha', 'running'), job('j2', 'bravo', 'running'), job('j3', 'charlie', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   // Swap first (a regular-root band would be retired by the hand-off), then
   // enter Quick on the alt root.
@@ -879,7 +857,6 @@ test('fullscreen same-row SGR click opens; cross-row press/release refuses', asy
   h.vt.sendInput(`\x1b[<0;10;${rowA + 1}M`)
   h.vt.sendInput(`\x1b[<0;10;${rowB + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), [], 'a moved press/release must not activate any row')
 
   // The separator is the row BEFORE the identity header (band().identity is
@@ -919,11 +896,9 @@ test('fullscreen same-row SGR click opens; cross-row press/release refuses', asy
   h.roster.rows = [job('j9', 'alpha2', 'running'), job('j2', 'bravo', 'running'), job('j3', 'charlie', 'running')]
   h.tasks.refreshTasks()
   await h.vt.waitForRender()
-  await sleep(40) // let the reflow frame clear the fork's render throttle
   await h.vt.waitForRender()
   h.vt.sendInput(`\x1b[<0;10;${rowA + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), [], 'a replaced pressed row must not activate on the stale identity')
 
   // The gesture state is clean after the refusal: a fresh same-cell
@@ -932,7 +907,6 @@ test('fullscreen same-row SGR click opens; cross-row press/release refuses', asy
   h.vt.sendInput(`\x1b[<0;10;${rowA + 1}M`)
   h.vt.sendInput(`\x1b[<0;10;${rowA + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j9'], `the fresh click must activate the CURRENT row:\n${h.quickSelects().join('|')}`)
   h.app.setFullscreen(false)
   await h.vt.waitForRender()
@@ -941,7 +915,6 @@ test('fullscreen same-row SGR click opens; cross-row press/release refuses', asy
 /** S10 — shell mode / autocomplete / a non-last line never enter Quick. */
 test('shell mode and a non-last visual line fail the admission closed', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   // Shell mode: the empty body is a command being composed.
@@ -977,7 +950,6 @@ test('owner displacement retires Quick before History, Settings, managed overlay
       captureHistoryScope: () => ({ sessionId: 'sess-main', isCurrent: () => true }),
     },
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   assert.equal(h.app.enterTaskQuick(), true, 'the production Quick entry must be active before History takes the seat')
@@ -1042,7 +1014,6 @@ test('owner displacement retires Quick before History, Settings, managed overlay
 
 test('Job and Settings workspace leases retire active Quick and never restore it', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   assert.equal(h.app.enterTaskQuick(), true)
@@ -1090,7 +1061,6 @@ test('a synchronous Footer callback workspace wins over an older Quick opener', 
     appOptions: { extensionHost: host },
   })
   app = h.app
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.equal(h.app.enterTaskQuick(), true)
 
@@ -1113,7 +1083,6 @@ test('a synchronous Footer callback workspace wins over an older Quick opener', 
 /** S11 — `app.tasks.open: false` drops the hint and the route; numbers stay. */
 test('a disabled action drops the hint and the route; the badge numbers survive', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   await h.vt.waitForRender()
   assert.ok(view(h.vt).includes('↓ view'), `the healthy map advertises ↓:\n${view(h.vt)}`)
@@ -1143,7 +1112,6 @@ test('the 44-col CJK wrapped draft enters; an extreme frame declines the entry',
     rows: 20,
     roster: [job('j1', '构建任务', 'running'), job('j2', '测试任务', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setDraft('中文草稿第一段非常长需要软换行\n末行')
   await h.vt.waitForRender()
@@ -1172,7 +1140,6 @@ test('the 44-col CJK wrapped draft enters; an extreme frame declines the entry',
   // next printable landing after the cursor; simpler witness: a printable
   // still edits the draft, proving the editor owns the keyboard).
   const small = await startQuick({ cols: 80, rows: 6, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await small.vt.waitForRender()
   const smallScreen = view(small.vt)
   assert.ok(!smallScreen.includes('↓ view'), `a 0-grant frame must not advertise ↓:\n${smallScreen}`)
@@ -1187,7 +1154,6 @@ test('the 44-col CJK wrapped draft enters; an extreme frame declines the entry',
 /** S13 — a session reset with Quick ACTIVE exits and leaves no stale rows. */
 test('a session reset with Quick ACTIVE exits and clears the projection', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
@@ -1198,7 +1164,6 @@ test('a session reset with Quick ACTIVE exits and clears the projection', async 
   // onEmpty → leaveTaskQuick).
   h.tasks.resetTasks()
   await h.vt.waitForRender()
-  await sleep(20)
   assert.equal(h.band().identity, -1, `the reset must exit the ACTIVE Quick:\n${view(h.vt)}`)
   assert.ok(!view(h.vt).includes('build'), `no stale row content:\n${view(h.vt)}`)
 })
@@ -1212,7 +1177,6 @@ test('a held press across a width-only resize never activates; a fresh gesture d
   const h = await startQuick({
     roster: [job('j1', 'alpha', 'running'), job('j2', 'bravo', 'running'), job('j3', 'charlie', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   // Swap first (a regular-root band would be retired by the hand-off), then
   // enter Quick on the alt root.
@@ -1231,7 +1195,6 @@ test('a held press across a width-only resize never activates; a fresh gesture d
   await h.vt.waitForRender()
   h.vt.resize(100, 40)
   await h.vt.waitForRender()
-  await sleep(40) // the resize frame clears the fork's render throttle
   await h.vt.waitForRender()
   const rowsAfter = rawView(h.vt)
   const rowAAfter = rowsAfter.findIndex(line => line.includes('alpha') && line.includes('‣'))
@@ -1242,14 +1205,12 @@ test('a held press across a width-only resize never activates; a fresh gesture d
   // observed at the SINK, not a painted word.
   h.vt.sendInput(`\x1b[<0;10;${rowA + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), [], 'a held press across a repaint must not activate')
 
   // The positive control: a FRESH same-cell gesture clicks the CURRENT row.
   h.vt.sendInput(`\x1b[<0;10;${rowAAfter + 1}M`)
   h.vt.sendInput(`\x1b[<0;10;${rowAAfter + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j1'], `a fresh post-resize click activates normally:\n${h.quickSelects().join('|')}`)
   h.app.setFullscreen(false)
   await h.vt.waitForRender()
@@ -1259,7 +1220,6 @@ test('a height-only terminal resize invalidates the held SGR row intent', async 
   const h = await startQuick({
     roster: [job('j1', 'alpha', 'running'), job('j2', 'bravo', 'running'), job('j3', 'charlie', 'running')],
   })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
@@ -1279,7 +1239,6 @@ test('a height-only terminal resize invalidates the held SGR row intent', async 
   await h.vt.waitForRender()
   h.vt.resize(120, 41)
   await h.vt.waitForRender()
-  await sleep(40)
   await h.vt.waitForRender()
   const after = rawView(h.vt)
   const rowAAfter = after.findIndex(line => line.includes('alpha') && line.includes('‣'))
@@ -1294,13 +1253,11 @@ test('a height-only terminal resize invalidates the held SGR row intent', async 
   // unchanged, but the terminal-height component of the painted frame differs.
   h.vt.sendInput(`\x1b[<0;10;${rowAAfter + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), [], 'the held press must not activate across a height-only repaint')
 
   h.vt.sendInput(`\x1b[<0;10;${rowAAfter + 1}M`)
   h.vt.sendInput(`\x1b[<0;10;${rowAAfter + 1}m`)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.deepEqual(h.quickSelects(), ['job:j1'], 'a fresh post-resize same-row gesture remains valid')
   h.app.setFullscreen(false)
   await h.vt.waitForRender()
@@ -1310,14 +1267,12 @@ test('a height-only terminal resize invalidates the held SGR row intent', async 
  *  the keyboard back instead of an invisible band consuming input. */
 test('an ACTIVE Quick resized to 0 grant exits and returns the editor', async () => {
   const h = await startQuick({ cols: 120, rows: 40, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
   assert.ok(h.band().identity >= 0, 'the Quick is ACTIVE before the resize')
   h.vt.resize(120, 4)
   await h.vt.waitForRender()
-  await sleep(30)
   assert.equal(h.band().identity, -1, `the lost grant must retire the band:\n${view(h.vt)}`)
   // The editor owns the keyboard again (the accessory consumes nothing).
   h.vt.sendInput('x')
@@ -1327,35 +1282,29 @@ test('an ACTIVE Quick resized to 0 grant exits and returns the editor', async ()
 
 /** Selection-currentness (B4B-08): deleting the SELECTED row falls back to
  *  its successor (predecessor at the tail) — never to the head. */
-test('deleted selection lands on successor/predecessor', async () => {
-  const h = await startQuick({ roster: [job('j1', 'alpha', 'running'), job('j2', 'bravo', 'running'), job('j3', 'charlie', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
+test('deleting the selected tail paints its predecessor before Enter routes it', async () => {
+  const h = await startQuick({ roster: [job('j1', 'alpha', 'running'), job('j2', 'bravo', 'running')] })
+  h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  h.vt.sendInput('\x1b[B') // enter; alpha selected
+  h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  h.vt.sendInput('\x1b[B') // select bravo
+  assert.match(strip(h.band().items[1]!), /^> .*bravo/)
+  h.roster.rows = [job('j1', 'alpha', 'running')]
+  h.tasks.refreshTasks()
+  h.vt.sendInput('\r')
+  assert.deepEqual(h.quickSelects(), [], 'the unpainted predecessor cannot open')
   await h.vt.waitForRender()
-  assert.match(strip(h.band().items[1]!), /^> /, 'bravo is selected')
-  const accessory = (h.app as unknown as { taskQuick?: { setItems(items: readonly unknown[]): void } }).taskQuick
-  assert.ok(accessory, 'the accessory must be reachable for the projection commit')
-  // Delete bravo: [alpha, charlie] → successor charlie selected.
-  accessory.setItems([
-    { value: 'job:j1', label: 'alpha', status: 'running', source: 'job' },
-    { value: 'job:j3', label: 'charlie', status: 'running', source: 'job' },
-  ])
+  assert.match(strip(h.band().items[0]!), /^> .*alpha/)
+  h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  assert.match(strip(h.band().items[1]!), /^> /, `charlie (successor) is selected:\n${h.band().items.map(strip).join('|')}`)
-  // Delete the tail (charlie): [alpha] → predecessor alpha selected.
-  accessory.setItems([{ value: 'job:j1', label: 'alpha', status: 'running', source: 'job' }])
-  await h.vt.waitForRender()
-  assert.match(strip(h.band().items[0]!), /^> /, `alpha (predecessor) is selected:\n${h.band().items.map(strip).join('|')}`)
+  assert.deepEqual(h.quickSelects(), ['job:j1'])
+  assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel)
 })
 
 /** Screen-swap retirement (main §5): entering fullscreen while Quick is
  *  ACTIVE must hide the band and return the keyboard to the editor. */
 test('a fullscreen hand-off retires the ACTIVE Quick', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
@@ -1364,7 +1313,6 @@ test('a fullscreen hand-off retires the ACTIVE Quick', async () => {
 
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.equal(h.band().identity, -1, `the swap must retire the ACTIVE band:\n${view(h.vt)}`)
   // The editor owns the keyboard on the new root: typing edits the draft.
   h.vt.sendInput('x')
@@ -1377,7 +1325,6 @@ test('a fullscreen hand-off retires the ACTIVE Quick', async () => {
   assert.ok(h.band().identity >= 0, 'the Quick can be re-entered on the alt root')
   h.app.setFullscreen(false)
   await h.vt.waitForRender()
-  await sleep(20)
   assert.equal(h.band().identity, -1, 'the reverse swap retires it again')
   // The reverse swap restores the EDITOR's keyboard on the main root: the
   // same input-owner proof as the forward direction (B4B-11/S13).
@@ -1389,7 +1336,6 @@ test('a fullscreen hand-off retires the ACTIVE Quick', async () => {
 /** S14 — /tasks Full works while the Quick stays hidden. */
 test('the /tasks Full browser opens and filters while the Quick stays hidden', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running'), job('j2', 'test', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   h.tasks.openTasksBrowser('full')
@@ -1436,7 +1382,6 @@ test('the /tasks Full browser opens and filters while the Quick stays hidden', a
 /** F2 — a PRE-ABORTED approval request is never a blocking owner. */
 test('a pre-aborted approval request does not retire the ACTIVE Quick', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
@@ -1465,7 +1410,6 @@ test('a pre-aborted approval request does not retire the ACTIVE Quick', async ()
 /** F6 — the Down fast path measures the chrome ONCE per frame (plan §9.3). */
 test('the admission probe measures the chrome once per render window', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   // Patch the PRODUCTION measurement seam on the live instance (the
   // one-to-one passthrough pattern): every chrome measurement the admission
@@ -1481,7 +1425,6 @@ test('the admission probe measures the chrome once per render window', async () 
   try {
     h.vt.sendInput('\x1b[B') // one Down: resolution + hint compose + dispatch
     await h.vt.waitForRender()
-    await sleep(20)
     assert.ok(h.band().identity >= 0, 'the Down enters the Quick')
     assert.ok(calls <= 2, `the whole keypress must measure the chrome at most twice, got ${calls}`)
     calls = 0
@@ -1498,7 +1441,6 @@ test('the admission probe measures the chrome once per render window', async () 
     const measuredBefore = calls
     h.vt.resize(120, 6)
     await h.vt.waitForRender()
-    await sleep(20)
     await h.vt.waitForRender()
     assert.ok(h.app.taskQuickItemCountForTest() >= 1, 'the projection must be NON-empty for this negative')
     assert.equal(h.app.enterTaskQuick(), false, 'the 0-grant entry declines through the measured probe')
@@ -1506,7 +1448,6 @@ test('the admission probe measures the chrome once per render window', async () 
     calls = 0
     h.vt.sendInput('\x1b[B')
     await h.vt.waitForRender()
-    await sleep(20)
     assert.equal(h.band().identity, -1, 'the 0-grant Down declines')
     assert.ok(calls <= 2, `a declined keypress must measure at most twice, got ${calls}`)
   } finally {
@@ -1523,7 +1464,6 @@ test('the admission probe measures the chrome once per render window', async () 
  *  a defect that skips either recompose fails here. */
 test('an autocomplete open/close with unchanged visual state recomposes both ways', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   // The dropdown needs a provider — the production MentionProvider is
   // installed via setCommandCompletions (the same path /tasks tests use).
@@ -1549,7 +1489,6 @@ test('an autocomplete open/close with unchanged visual state recomposes both way
  *  share one compose and navigation reuses the event fact. */
 test('onChange-only rewrap refreshes and coalesces the visual boundary', async () => {
   const h = await startQuick({ cols: 40, rows: 24, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   const app = h.app as unknown as {
     renderFooter(boundary?: { physicalWidth: number; onLastVisualLine: boolean }): void
@@ -1661,7 +1600,6 @@ test('TuiEditor admission uses the fork-clamped width at four columns', async ()
  *  truth is unchanged, so the production Footer must recompose in both ways. */
 test('jump arm and no-match completion refresh an unchanged-boundary hint', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.ok(view(h.vt).includes('↓ view'), 'the initial editor state advertises entry')
   h.vt.sendInput('\x1d')
@@ -1679,7 +1617,6 @@ test('jump arm and no-match completion refresh an unchanged-boundary hint', asyn
  *  the actual painted geometry and survives Footer hint/preset changes. */
 test('preflights the hint-enabled Footer and keeps ACTIVE Quick independent', async () => {
   const h = await startQuick({ cols: 30, rows: 7, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const app = h.app as unknown as { taskQuickChromeRows(width: number, footerRows?: number): number }
@@ -1741,13 +1678,11 @@ test('preflights the hint-enabled Footer and keeps ACTIVE Quick independent', as
     // closes Quick; a later row restores the hidden entry hint.
     h.roster.rows = []
     h.tasks.refreshTasks()
-    for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
     await h.vt.waitForRender()
     assert.equal(h.app.taskQuickFocusedForTest(), false, 'an empty task projection exits ACTIVE Quick')
     assert.equal(view(h.vt).includes('↓ view'), false, 'no entry hint remains without tasks')
     h.roster.rows = [job('j2', 'test', 'running')]
     h.tasks.refreshTasks()
-    for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
     await h.vt.waitForRender()
     assert.ok(view(h.vt).includes('↓ view'), `a refreshed task restores the valid entry hint:\n${view(h.vt)}`)
   } finally {
@@ -1833,10 +1768,8 @@ test('failure-only roster: the failure row reaches Quick and the footer keeps pr
   // RICH summary path is live (`refreshRuntime` early-returns without a catalog
   // key) — the failure count the badge and `tasksActive` are derived from.
   const h = await startQuick({ roster: [job('j1', 'build', 'failed')], descendants: [] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.tasks.refreshAgentRuntimeOnly()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const footerText = h.app.footerRenderRowsForTest().map(strip).join('\n')
@@ -1849,7 +1782,6 @@ test('failure-only roster: the failure row reaches Quick and the footer keeps pr
   // painted band carries the failed row.
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  await sleep(20)
   const band = h.band()
   assert.ok(band.identity >= 0, `Down must enter Quick for the failure-only roster:\n${view(h.vt)}`)
   assert.equal(h.app.taskQuickFocusedForTest(), true, 'Quick owns focus after the entry')
@@ -1876,7 +1808,6 @@ test('failure-only roster: the failure row reaches Quick and the footer keeps pr
  */
 test('a compose before the Editor republishes its layout heals through the existing convergence', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.ok(view(h.vt).includes('↓ view'), 'precondition: the eligible state advertises the hint')
 
@@ -1914,10 +1845,8 @@ test('a compose before the Editor republishes its layout heals through the exist
     // 3) No further status/task commits: let only the existing microtask and
     //    render queues settle.
     observed.length = 0
-    for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
     await h.vt.waitForRender()
     await h.vt.waitForRender()
-    await sleep(20)
 
     const healed = h.app.footerRenderRowsForTest().map(strip).join('\n')
     assert.ok(healed.includes('↓ view'),
@@ -1926,7 +1855,6 @@ test('a compose before the Editor republishes its layout heals through the exist
     // 4) The route must agree with the healed paint.
     h.vt.sendInput('\x1b[B')
     await h.vt.waitForRender()
-    await sleep(20)
     assert.ok(h.band().identity >= 0, `Down must enter Quick after the self-heal:\n${view(h.vt)}`)
     assert.equal(h.app.taskQuickFocusedForTest(), true, 'Quick owns focus after the healed entry')
     h.vt.sendInput('\x1b')
@@ -1950,7 +1878,6 @@ test('a compose before the Editor republishes its layout heals through the exist
  */
 test('returning from history browse repaints the ↓ hint the real Down route admits', async () => {
   const h = await startQuick({ cols: 40, rows: 24, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   // Seed ONE history entry through the REAL submit path.
@@ -1958,7 +1885,6 @@ test('returning from history browse repaints the ↓ hint the real Down route ad
   await h.vt.waitForRender()
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const paintedHint = (): boolean => h.app.footerRenderRowsForTest().map(strip).join('\n').includes('↓ view')
@@ -1971,7 +1897,6 @@ test('returning from history browse repaints the ↓ hint the real Down route ad
   // gate refuses Down.
   h.vt.sendInput('\x1b[A')
   await h.vt.waitForRender()
-  for (let i = 0; i < 4; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.ok(view(h.vt).includes('short'), `witness: the entry is recalled into the editor:\n${view(h.vt)}`)
   assert.equal(paintedHint(), false, `witness: browsing legitimately drops the hint:\n${view(h.vt)}`)
@@ -1979,7 +1904,6 @@ test('returning from history browse repaints the ↓ hint the real Down route ad
   // Down leaves the single-row entry and restores the saved draft.
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.equal(h.app.getDraft(), '', `the browse exited back to the saved draft:\n${view(h.vt)}`)
 
@@ -1989,7 +1913,6 @@ test('returning from history browse repaints the ↓ hint the real Down route ad
   const paintedAfterRestore = paintedHint()
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  await sleep(20)
   const routeEntered = h.band().identity >= 0
   const routeFocused = h.app.taskQuickFocusedForTest()
   assert.equal(routeEntered, true, `the real Down route enters Quick:\n${view(h.vt)}`)
@@ -2010,7 +1933,6 @@ test('returning from history browse repaints the ↓ hint the real Down route ad
  */
 test('opening the Todo panel removes the grant and the ↓ hint stops promising the refused route', async () => {
   const h = await startQuick({ cols: 60, rows: 12, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const app = h.app as unknown as { taskQuickGrantAvailable(): boolean }
@@ -2022,7 +1944,6 @@ test('opening the Todo panel removes the grant and the ↓ hint stops promising 
     { content: 'third', status: 'pending' },
     { content: 'fourth', status: 'pending' },
   ])
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.equal(app.taskQuickGrantAvailable(), true, `precondition: the CLOSED panel leaves band room:\n${view(h.vt)}`)
   assert.equal(paintedHint(), true, `precondition: the eligible state advertises the hint:\n${view(h.vt)}`)
@@ -2030,7 +1951,6 @@ test('opening the Todo panel removes the grant and the ↓ hint stops promising 
   // Open the panel with the REAL key: the band loses its room.
   h.vt.sendInput('\x14')
   await h.vt.waitForRender()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const grantAfterOpen = app.taskQuickGrantAvailable()
@@ -2038,7 +1958,6 @@ test('opening the Todo panel removes the grant and the ↓ hint stops promising 
   // The REAL route in the same state (it must refuse while the grant is gone).
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  await sleep(20)
   const routeAfterOpen = h.band().identity >= 0
   if (routeAfterOpen) {
     h.vt.sendInput('\x1b')
@@ -2060,7 +1979,6 @@ test('opening the Todo panel removes the grant and the ↓ hint stops promising 
  */
 test('closing the Todo panel restores the grant and the ↓ hint returns with the route', async () => {
   const h = await startQuick({ cols: 60, rows: 12, roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const app = h.app as unknown as { taskQuickGrantAvailable(): boolean }
@@ -2081,7 +1999,6 @@ test('closing the Todo panel restores the grant and the ↓ hint returns with th
   // MEASURED here; nothing edits it and renderFooter() is never called.
   h.roster.rows.push(job('j2', 'test', 'running'))
   h.tasks.refreshTasks()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   assert.equal(app.taskQuickGrantAvailable(), false, `precondition: the OPEN panel removes the band room:\n${view(h.vt)}`)
   assert.equal(paintedHint(), false, `precondition: no room means no hint:\n${view(h.vt)}`)
@@ -2089,14 +2006,12 @@ test('closing the Todo panel restores the grant and the ↓ hint returns with th
   // Close the panel with the REAL key: the grant returns.
   h.vt.sendInput('\x14')
   await h.vt.waitForRender()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   const grantAfterClose = app.taskQuickGrantAvailable()
   const paintedAfterClose = paintedHint()
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  await sleep(20)
   const routeAfterClose = h.band().identity >= 0
 
   assert.equal(routeAfterClose, true, `the real Down must enter Quick again after the panel closes:\n${view(h.vt)}`)
@@ -2116,7 +2031,6 @@ test('closing the Todo panel restores the grant and the ↓ hint returns with th
  */
 test('a fullscreen editor click leaves the editor as the input owner (hint and Down follow)', async () => {
   const h = await startQuick({ roster: [job('j1', 'build', 'running')] })
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
   h.app.setFullscreen(true)
   await h.vt.waitForRender()
@@ -2130,7 +2044,6 @@ test('a fullscreen editor click leaves the editor as the input owner (hint and D
   h.vt.sendInput(`\x1b[<0;3;${promptRow + 1}M`)
   h.vt.sendInput(`\x1b[<0;3;${promptRow + 1}m`)
   await h.vt.waitForRender()
-  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
   await h.vt.waitForRender()
 
   assert.equal(h.app.inputOwnerForTest(), h.app.seatEditorForTest().component,
@@ -2140,7 +2053,6 @@ test('a fullscreen editor click leaves the editor as the input owner (hint and D
   assert.ok(view(h.vt).includes('↓ view'), `the hint must survive the click:\n${view(h.vt)}`)
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
-  await sleep(20)
   assert.ok(h.band().identity >= 0, `Down must still enter Quick after the click:\n${view(h.vt)}`)
   h.app.setFullscreen(false)
   await h.vt.waitForRender()
