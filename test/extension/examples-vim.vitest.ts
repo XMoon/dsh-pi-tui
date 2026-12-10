@@ -3,11 +3,11 @@
  * the modal state machine driven through the public editor SDK (semantic
  * EditorInputEvent only, never raw bytes), proving the Advanced editor
  * seam is sufficient for a production-class modal editor prototype.
- * @module @xmoon76/dsh-pi-tui/examples-vim.test
+ * @module @xmoon76/dsh-pi-tui/examples-vim.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { EditorHost, EditorInputEvent, ExtensionEditor, NormalizedKey } from '../../src/extension/public-types.ts'
 
 /** A normalized key helper. */
@@ -171,7 +171,10 @@ test('vim example: the flat cursor offset round-trips through the seat shape', a
   assert.equal(editor.getCursor?.() ?? 0, 3, 'the flat offset of line 2 col 0 is 3')
   // setCursor(4) → line 2 col 1.
   editor.setCursor?.(4)
-  assert.equal(editor.getText(), 'ab\ncd')
+  assert.equal(editor.getCursor?.(), 4)
+  press(editor, 'i')
+  editor.handleInput?.({ kind: 'text', text: 'X' })
+  assert.equal(editor.getText(), 'ab\ncXd')
   // The rendered component reflects the buffer (a getter — fresh each read).
   const view = editor.component
   assert.equal(view.kind, 'rows')

@@ -751,3 +751,31 @@ test('submitted multimodal placeholders never enter recall while plain text rema
   assert.equal(app.getDraft(), 'plain prompt')
   assert.deepEqual([...app.getInputHistory()], ['plain prompt'])
 })
+
+test('shift+tab with no overlay cycles the permission through the host', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  let cycled = 0
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCyclePermission: () => { cycled += 1 } })
+  app.start()
+
+  startedApps.add(app)
+  await vt.waitForRender()
+  vt.sendInput('\x1b[Z') // shift+tab
+  await vt.waitForRender()
+  assert.equal(cycled, 1, `shift+tab must reach the host:\n`)
+  app.stop()
+})
+
+test('alt+up with no overlay reaches the dequeue host', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  let dequeued = 0
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onDequeue: () => { dequeued += 1 } })
+  app.start()
+
+  startedApps.add(app)
+  await vt.waitForRender()
+  vt.sendInput('\x1b[1;3A') // alt+up
+  await vt.waitForRender()
+  assert.equal(dequeued, 1, `alt+up must reach the host`)
+  app.stop()
+})

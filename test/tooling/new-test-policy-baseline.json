@@ -31,7 +31,6 @@
     "app/tern-tsp-preset-picker.test.ts": 13,
     "app/tern-tsp-renderer-selection.test.ts": 4,
     "app/tern-tsp-session-browser-direct.vitest.ts": 4,
-    "app/vim-fixture.test.ts": 1,
     "client/tui-app.test.ts": 2,
     "domain/footer-command-item-runtime.test.ts": 3,
     "domain/footer-command-runner.test.ts": 6,

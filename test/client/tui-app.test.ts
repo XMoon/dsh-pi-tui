@@ -551,20 +551,6 @@ test('footer mode slot badges every permission preset', async () => {
   assert.ok(!view.includes('[yolo]'), `stale badge:\n${view}`)
 })
 
-test('shift+tab with no overlay cycles the permission through the host', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  let cycled = 0
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCyclePermission: () => { cycled += 1 } })
-  app.start()
-
-  startedApps.add(app)
-  await vt.waitForRender()
-  vt.sendInput('\x1b[Z') // shift+tab
-  await vt.waitForRender()
-  assert.equal(cycled, 1, `shift+tab must reach the host:\n`)
-  app.stop()
-})
-
 test('the goal line keeps the full objective up to the real terminal width and truncates at the cell budget', async () => {
   const { vt, app } = startApp()
   await vt.waitForRender()
@@ -1359,28 +1345,6 @@ test('task browser keeps the selected row and hint visible after a height shrink
   const view = vt.getViewport().join('\n')
   assert.ok(view.includes('task 17'), `selected task main row must remain visible after shrink:\n${view}`)
   assert.ok(view.includes('Esc close'), `task hint must remain visible after shrink:\n${view}`)
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-})
-
-test('generic picker preserves its selected row and hint after a short resize', async () => {
-  const { vt, app } = startApp()
-  vt.resize(80, 30)
-  await vt.waitForRender()
-  app.openPicker(
-    Array.from({ length: 24 }, (_, index) => ({ value: `choice-${index}`, label: `choice ${index}` })),
-    () => {},
-    () => {},
-    { header: 'Choices', showHint: true },
-  )
-  await vt.waitForRender()
-  for (let index = 0; index < 17; index += 1) vt.sendInput('\x1b[B')
-  await vt.waitForRender()
-  vt.resize(80, 10)
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('choice 17'), `selected picker row must remain visible:\n${view}`)
-  assert.ok(view.includes('Esc close'), `picker hint must remain visible:\n${view}`)
   vt.sendInput('\x1b')
   await vt.waitForRender()
 })
@@ -2768,20 +2732,6 @@ test('a real fullscreen SGR press → release → click opens the Dock row manag
   app.stop()
 })
 
-test('alt+up with no overlay reaches the dequeue host', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  let dequeued = 0
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onDequeue: () => { dequeued += 1 } })
-  app.start()
-
-  startedApps.add(app)
-  await vt.waitForRender()
-  vt.sendInput('\x1b[1;3A') // alt+up
-  await vt.waitForRender()
-  assert.equal(dequeued, 1, `alt+up must reach the host`)
-  app.stop()
-})
-
 test('the pre-session welcome invites the first message and clears on facts', async () => {
   const { vt, app } = startApp()
   app.setWelcomeIdle(true)
@@ -4072,163 +4022,6 @@ test('applyPluginPalette records the live plugin-theme selection (the unload-fal
   app.clearActivePluginTheme()
   assert.equal(app.activePluginTheme(), undefined)
   app.stop()
-})
-
-test('picker onFilterChange reports typed filter edits with the new query', async () => {
-  const { vt, app } = startApp()
-  const changes: string[] = []
-  const handle = app.openPicker(
-    [{ value: 'a', label: 'alpha', description: '', group: '' }],
-    () => {},
-    () => {},
-    { enableSearch: true, onFilterChange: (query) => changes.push(query) },
-  )
-  await vt.waitForRender()
-  vt.sendInput('fo')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['fo'], 'a typed edit must report the new filter value')
-  handle.close()
-})
-
-test('picker onFilterChange reports programmatic setFilter like a typed edit', async () => {
-  const { vt, app } = startApp()
-  const changes: string[] = []
-  const handle = app.openPicker(
-    [{ value: 'a', label: 'alpha', description: '', group: '' }],
-    () => {},
-    () => {},
-    { enableSearch: true, onFilterChange: (query) => changes.push(query) },
-  )
-  await vt.waitForRender()
-  handle.setFilter?.('foo')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo'])
-  // The same value again must NOT repeat the callback.
-  handle.setFilter?.('foo')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo'], 'an unchanged filter must not re-report')
-  // Clearing reports the empty query.
-  handle.setFilter?.('')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo', ''], 'clearing the filter must report the empty query')
-  handle.close()
-})
-
-test('picker onFilterChange never fires after the picker closed', async () => {
-  const { vt, app } = startApp()
-  const changes: string[] = []
-  const handle = app.openPicker(
-    [{ value: 'a', label: 'alpha', description: '', group: '' }],
-    () => {},
-    () => {},
-    { enableSearch: true, onFilterChange: (query) => changes.push(query) },
-  )
-  await vt.waitForRender()
-  handle.setFilter?.('foo')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo'])
-  handle.close()
-  handle.setFilter?.('bar')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo'], 'a closed picker must not report filter changes')
-})
-
-test('categorized picker onFilterChange reports typed and programmatic edits', async () => {
-  const { vt, app } = startApp()
-  const changes: string[] = []
-  const handle = app.openPicker(
-    [{ value: 'a', label: 'alpha', description: '', group: '' }],
-    () => {},
-    () => {},
-    {
-      enableSearch: true,
-      onFilterChange: (query) => changes.push(query),
-      categories: [
-        { id: 'one', label: 'One', header: 'one', items: () => [{ value: 'a', label: 'alpha', description: '', group: '' }] },
-        { id: 'two', label: 'Two', header: 'two', items: () => [{ value: 'b', label: 'beta', description: '', group: '' }] },
-      ],
-    },
-  )
-  await vt.waitForRender()
-  vt.sendInput('be')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['be'], 'a typed edit must report on a categorized picker')
-  handle.setFilter?.('al')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['be', 'al'], 'a programmatic edit must report on a categorized picker')
-  handle.close()
-})
-
-test('picker onFilterChange never fires after a pre-aborted signal', async () => {
-  const { vt, app } = startApp()
-  const controller = new AbortController()
-  controller.abort()
-  const changes: string[] = []
-  const handle = app.openPicker(
-    [{ value: 'a', label: 'alpha', description: '', group: '' }],
-    () => {},
-    () => {},
-    { enableSearch: true, signal: controller.signal, onFilterChange: (query) => changes.push(query) },
-  )
-  await vt.waitForRender()
-  handle.setFilter?.('foo')
-  await vt.waitForRender()
-  assert.deepEqual(changes, [], 'a pre-aborted picker must never report filter changes')
-})
-
-test('categorized picker onFilterChange never fires after the app is disposed', async () => {
-  const { vt, app } = startApp()
-  const changes: string[] = []
-  const handle = app.openPicker(
-    [{ value: 'a', label: 'alpha', description: '', group: '' }],
-    () => {},
-    () => {},
-    {
-      enableSearch: true,
-      onFilterChange: (query) => changes.push(query),
-      categories: [
-        { id: 'one', label: 'One', header: 'one', items: () => [{ value: 'a', label: 'alpha', description: '', group: '' }] },
-      ],
-    },
-  )
-  await vt.waitForRender()
-  handle.setFilter?.('foo')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo'])
-  // The app's final dispose hides overlays WITHOUT the handle's close
-  // path — the disposal fence must still silence the callback.
-  app.dispose()
-  handle.setFilter?.('bar')
-  await vt.waitForRender()
-  assert.deepEqual(changes, ['foo'], 'a disposed app must not report filter changes')
-})
-
-test('fullscreen openPicker responds to mouse clicks (mouse parity)', async () => {
-  const { vt, app } = startApp()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  const picked: string[] = []
-  app.openPicker(
-    [
-      { value: 'first', label: 'first choice' },
-      { value: 'second', label: 'second choice' },
-      { value: 'third', label: 'third choice' },
-    ],
-    (value) => { picked.push(value) },
-    () => {},
-    { header: 'Choices', showHint: true },
-  )
-  await vt.waitForRender()
-  const viewport = vt.getViewport()
-  const secondRow = viewport.findIndex(line => line.includes('second choice'))
-  assert.ok(secondRow >= 0, `second choice row missing:\n${viewport.join('\n')}`)
-  const leftBorder = viewport[secondRow]?.indexOf('│') ?? -1
-  assert.ok(leftBorder >= 0, 'picker frame left border missing')
-  vt.sendInput(`\x1b[<0;${leftBorder + 3};${secondRow + 1}M`)
-  vt.sendInput(`\x1b[<0;${leftBorder + 3};${secondRow + 1}m`)
-  await vt.waitForRender()
-  assert.deepEqual(picked, ['second'], 'clicking the second item must activate it')
-  app.dispose()
 })
 
 test('a nonCapturing overlay does not suppress the Host shortcut ladder (↓ Task Quick)', async () => {

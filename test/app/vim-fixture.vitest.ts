@@ -9,12 +9,12 @@
  * and NOT a Stable-API completeness proof (plan §7): modal-mode behavior
  * (insert/normal) is not part of the Stable contract, and the remaining
  * public surfaces have their own dedicated tests.
- * @module @xmoon76/dsh-pi-tui/vim-fixture.test
+ * @module @xmoon76/dsh-pi-tui/vim-fixture.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
@@ -39,25 +39,7 @@ function startupPlugin(ctx: Context): void {
   ctx.provide(TUI_STARTUP_SERVICE, {})
 }
 
-async function settle(): Promise<void> {
-  await Promise.resolve()
-  await Promise.resolve()
-}
-
-/** Load the vim fixture at runtime (its module shape matches the Loader).
- * The fixture imports ONLY the public `@xmoon76/dsh-pi-tui/extensions`
- * subpath (the vim-plugin smoke gates that against the packed tarball);
- * here it resolves against the built dist via the workspace package.
- * The path is built dynamically so the main tsconfig (which excludes
- * test/fixtures) never follows this import for typechecking. */
-/** Load the vim fixture at runtime (its module shape matches the Loader).
- * The fixture imports ONLY the public `@xmoon76/dsh-pi-tui/extensions`
- * subpath (the vim-plugin smoke gates that against the packed tarball);
- * here it resolves against the BUILT dist via a temporary symlink exactly
- * like the smoke's offline-safe mirror (a real profile resolves the same
- * way). The symlink is removed afterwards. The path is built dynamically
- * so the main tsconfig (which excludes test/fixtures) never follows this
- * import for typechecking. */
+/** Load the external fixture through the public built-package entrypoint. */
 async function loadVimFixture(): Promise<(ctx: Context) => void> {
   const { dirname, join } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
@@ -67,7 +49,8 @@ async function loadVimFixture(): Promise<(ctx: Context) => void> {
   const linkDir = join(fixtureDir, 'node_modules', '@xmoon76')
   const link = join(linkDir, 'dsh-pi-tui')
   const packageRoot = join(dir, '..', '..')
-  if (!existsSync(link)) {
+  const created = !existsSync(link)
+  if (created) {
     mkdirSync(linkDir, { recursive: true })
     symlinkSync(packageRoot, link, 'dir')
   }
@@ -75,9 +58,7 @@ async function loadVimFixture(): Promise<(ctx: Context) => void> {
     const mod = await import(join(fixtureDir, 'src', 'index.ts'))
     return (mod as { apply(ctx: Context): void }).apply
   } finally {
-    // Leave the symlink in place for the test run; it is gitignored and
-    // the smoke creates its own scratch copies. (Removing it mid-run could
-    // break a second load.)
+    if (created) rmSync(link)
   }
 }
 
@@ -101,7 +82,8 @@ test('the vim fixture validates the editor-extension seam over semantic events',
     assert.equal(service.editors.winner()?.id, 'vim-editor', 'the vim fixture must win the editor seat')
 
     const vt = new VirtualTerminal(80, 24)
-    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    const submitted: string[] = []
+    const app = new TuiApp(vt, { onSubmit: text => submitted.push(text), onExit: () => {} }, {
       editorRegistry: service.editors,
       pluginActionFor: (key) => service.keybindings.actionFor(key),
     })
@@ -134,28 +116,11 @@ test('the vim fixture validates the editor-extension seam over semantic events',
     await vt.waitForRender()
     assert.equal(app.getDraft(), 'hel', `CSI-u backspace must behave identically to legacy (P1-5): ${before} -> ${app.getDraft()}`)
 
-    // Host-owned submission: Enter submits through the HOST path and
-    // clears the plugin draft — the plugin never re-implements it.
-    // Re-vendor lifecycle follow-up P3: the first app must be FINAL-DISPOSED
-    // before a second one starts — a stopped-but-alive surface still owns
-    // the process slot (its keybinding manager keeps syncing into the
-    // process-global fork keybindings); see src/tui/process-slot.ts.
-    app.dispose()
-    const submitted: string[] = []
-    const app2 = new TuiApp(vt, { onSubmit: (text) => submitted.push(text), onExit: () => {} }, {
-      editorRegistry: service.editors,
-      pluginActionFor: (key) => service.keybindings.actionFor(key),
-    })
-    app2.start()
-    startedApps.add(app2)
-    await vt.waitForRender()
-    vt.sendInput('draft')
-    await vt.waitForRender()
+    // The same live editor delegates submission to the Host.
     vt.sendInput('\r')
     await vt.waitForRender()
-    assert.deepEqual(submitted, ['draft'], 'Enter submits through the host path (P1-6)')
-    assert.equal(app2.getDraft(), '', 'the host submit clears the plugin draft')
-    app2.stop()
+    assert.deepEqual(submitted, ['hel'])
+    assert.equal(app.getDraft(), '')
 
     app.stop()
   } finally {
