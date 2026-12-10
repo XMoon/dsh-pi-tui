@@ -8,11 +8,11 @@
  * route) is proven by `test/app/settings-workspace-visual.test.ts` and
  * `test/tui/settings-workspace-panel.test.ts`.
  *
- * @module @xmoon76/dsh-pi-tui/web-ui-settings-page.test
+ * @module @xmoon76/dsh-pi-tui/web-ui-settings-page.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { mountEmbeddedPage, type EmbeddedPageMount } from '../support/embedded-page-harness.ts'
@@ -61,6 +61,7 @@ interface PageHarness {
   readonly bar: () => string
   readonly reads: () => number
   readonly writes: () => readonly boolean[]
+  readonly dispatched: () => readonly boolean[]
   readonly urlReads: () => number
   readonly opened: () => readonly string[]
   readonly copied: () => readonly string[]
@@ -95,6 +96,7 @@ interface PageHarness {
   readonly releaseUrl: () => void
   readonly key: (data: string) => Promise<void>
   readonly flush: () => Promise<void>
+  readonly settleOwned: () => Promise<void>
   readonly close: () => void
 }
 
@@ -111,6 +113,7 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
   let readiness = options.readiness ?? 'ready'
   let reads = 0
   const writes: boolean[] = []
+  const dispatched: boolean[] = []
   const urlReads = { count: 0 }
   const opened: string[] = []
   const copied: string[] = []
@@ -141,6 +144,7 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
       return status
     },
     setEnabled: async (enabled) => {
+      dispatched.push(enabled)
       // A refused/lost-receipt case settles immediately; the adopting Host
       // answers only when the case releases the held request.
       if (options.toggleFailure === undefined) await new Promise<void>(resolve => { heldToggle = resolve })
@@ -224,6 +228,7 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     bar: () => stripTerminalSequences(vt.getViewport().at(-1) ?? ''),
     reads: () => reads,
     writes: () => writes,
+    dispatched: () => dispatched,
     urlReads: () => urlReads.count,
     opened: () => opened,
     copied: () => copied,
@@ -262,6 +267,10 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     releaseUrl: () => { heldUrl?.(); heldUrl = undefined },
     key,
     flush: () => settleAll(vt),
+    settleOwned: async () => {
+      for (const task of tasks) await task
+      await vt.waitForRender()
+    },
     close: () => mountRef.close(),
   }
 }
@@ -270,7 +279,6 @@ async function settleAll(vt: VirtualTerminal): Promise<void> {
   // The page's owned tasks settle on their own owner; a HELD write stays
   // pending, so this only drains microtasks and paints — it never awaits a
   // dispatch the case intentionally keeps open.
-  for (let round = 0; round < 8; round += 1) await Promise.resolve()
   await vt.waitForRender()
 }
 
@@ -335,11 +343,12 @@ test('a pending runtime write leaves on Esc while its owner keeps settling, diag
   await h.key('\r') // Enable Web
   assert.match(h.frame(), /Waiting for the answer…/u)
   assert.match(h.bar(), /Back \[Esc\]/u, 'a pending write offers no second action')
+  assert.deepEqual(h.dispatched(), [true], 'the request was dispatched once')
   assert.equal(h.writes().length, 0, 'the Host call is still running')
   await h.key('\x1b')
   assert.equal(h.doneCalls(), 1, 'Esc leaves the page; it never cancels the dispatched write')
   h.releaseToggle()
-  await h.flush()
+  await h.settleOwned()
   assert.equal(h.writes().length, 1, 'the request settled under its own owner')
   assert.equal(h.diagnoses().length, 1, 'the gone page diagnoses the real outcome')
   assert.equal(h.diagnoses()[0]?.label, 'web ui runtime write')
@@ -351,11 +360,14 @@ test('a successful runtime enable is retired when the Host generation is replace
   const h = await mount({ status: { state: 'disabled' } })
   await h.key('\r')
   h.releaseToggle()
-  await h.flush()
+  await h.settleOwned()
   assert.match(h.frame(), /Status\s+Web enabled/u, 'the verified enable starts as a current success')
 
+  const reads = h.reads()
   h.bumpGeneration()
-  await h.flush()
+  await h.settleOwned()
+  assert.equal(h.reads(), reads + 1, 'the new Host is re-read exactly once')
+  assert.match(h.frame(), /Serving\s+Enabled/u)
   assert.doesNotMatch(h.frame(), /Status\s+Web enabled/u, 'the replacement never inherits the old success word')
   h.close()
 })
@@ -390,16 +402,6 @@ test('a successful next-start save is retired when the preference observation ch
   h.close()
 })
 
-test('a Host generation change revokes the actions and re-reads before any new action', async () => {
-  const h = await mount({ status: { state: 'enabled' } })
-  const readsBefore = h.reads()
-  h.bumpGeneration()
-  await h.flush()
-  assert.ok(h.reads() > readsBefore, 'the new Host is re-read')
-  assert.match(h.frame(), /Serving\s+Enabled/u)
-  h.close()
-})
-
 test('a generation change during a pending write reports Could not confirm change', async () => {
   const h = await mount({ status: { state: 'disabled' } })
   await h.key('\r') // Enable, held
@@ -407,6 +409,11 @@ test('a generation change during a pending write reports Could not confirm chang
   await h.flush()
   assert.match(h.frame(), /Status\s+Could not confirm change/u)
   assert.equal(h.writes().length, 0, 'the toggle had not even settled yet')
+  assert.deepEqual(h.dispatched(), [true])
+  h.releaseToggle()
+  await h.settleOwned()
+  assert.deepEqual(h.dispatched(), [true], 'a generation change never retries the dispatched request')
+  assert.doesNotMatch(h.frame(), /Status\s+Web enabled/u, 'the successor does not inherit the old success')
   h.close()
 })
 
@@ -442,23 +449,15 @@ test('the launch URL is requested only by an explicit Open/Copy and never painte
   assert.deepEqual(h.copied(), ['http://127.0.0.1:4321/?token=SECRET-LAUNCH-TOKEN'])
   assert.match(h.frame(), /Status\s+Link copied/u)
   assert.doesNotMatch(h.frame(), /SECRET-LAUNCH-TOKEN/u)
+  assert.doesNotMatch(h.vt.writes.join(''), /SECRET-LAUNCH-TOKEN/u, 'no transient frame emits the credential')
   h.close()
 })
 
-test('a refused URL or clipboard is an honest error, never a fake success', async () => {
-  const refused = await mount({ status: { state: 'enabled' }, urlFailure: 'the Host refused the link for http://127.0.0.1:4321/?token=SECRET-LAUNCH-TOKEN' })
-  await refused.key('\r')
-  await refused.flush()
-  assert.match(refused.frame(), /Status\s+Open failed/u)
-  assert.match(refused.frame(), /The access link could not be obtained or handed over\./u,
-    'a credential-bearing failure is a fixed safe fact')
-  assert.doesNotMatch(refused.frame(), /the Host refused the link|SECRET-LAUNCH-TOKEN/u,
-    'the original message, its cause and the URL are never painted')
-  refused.close()
+test('an unavailable clipboard is an honest failure, not a copied link', async () => {
   const noClipboard = await mount({ status: { state: 'enabled' }, copy: false })
   await noClipboard.key('\x1b[B')
   await noClipboard.key('\r')
-  await noClipboard.flush()
+  await noClipboard.settleOwned()
   assert.match(noClipboard.frame(), /Status\s+Clipboard unavailable/u)
   noClipboard.close()
 })
@@ -483,7 +482,7 @@ test('a short grant keeps ONE scrollable column and the Esc affordance', async (
   h.close()
 })
 
-test('a committed preference re-reads the persisted value, never the requested one', async () => {
+test('a committed preference carries the captured revision and generation without toggling the Host', async () => {
   const h = await mount({ status: { state: 'enabled' } })
   await focusPaintedRow(h, 'Start automatically')
   await h.key('\r') // candidates
@@ -491,11 +490,13 @@ test('a committed preference re-reads the persisted value, never the requested o
   await h.key('\r') // Confirm save
   await h.flush()
   assert.deepEqual(h.commits(), ['On'], 'the EXISTING writer received the staged candidate')
+  assert.deepEqual(h.commitRevisions(), [1])
   assert.equal(h.commitGenerations().length, 1)
   assert.ok(Object.is(h.commitGenerations()[0], h.configAuthority()),
     'the confirmation carried the SAME observation generation the choice was opened against')
   assert.match(h.frame(), /Status\s+Saved/u)
-  assert.equal(h.writes().length, 0, 'the preference write never toggles the running Host')
+  assert.match(h.frame(), /Start automatically\s+On/u)
+  assert.deepEqual(h.dispatched(), [], 'the preference write never toggles the running Host')
   h.close()
 })
 
@@ -767,7 +768,7 @@ test('a short grant never admits the disable confirmation until its complete ris
   assert.doesNotMatch(h.bar(), /Confirm/u, 'no Enter confirm is advertised')
   assert.match(h.bar(), /Cancel \[Esc\]/u, 'the safe Cancel/Esc stays reachable')
   await h.key('\r')
-  assert.equal(h.writes().length, 0, 'Enter on the blank accept performs no write')
+  assert.deepEqual(h.dispatched(), [], 'Enter on the blank accept performs no write')
   // A taller grant plus a real scroll home makes the WHOLE risk copy share the
   // painted viewport with the explicit accept row.
   h.vt.resize(44, 8)
@@ -794,7 +795,7 @@ test('a press from one window never completes on a newer painted frame', async (
   releaseCell(h, row, col)
   await h.flush()
   assert.doesNotMatch(h.frame(), /Stop serving the Web UI\?/u, 'the stale release never opens the confirmation')
-  assert.equal(h.writes().length, 0)
+  assert.deepEqual(h.dispatched(), [], 'the stale release dispatched nothing')
   h.close()
 })
 
@@ -806,6 +807,7 @@ test('credential-bearing link failures never reach the owned task logger or a pa
   assert.equal(url.ownedErrors().length, 0, 'the raw credential error never reached the owned task logger')
   assert.equal(url.diagnoses().length, 0)
   assert.doesNotMatch(url.frame(), new RegExp(canary, 'u'))
+  assert.doesNotMatch(url.vt.writes.join(''), new RegExp(canary, 'u'))
   assert.match(url.frame(), /Status\s+Open failed/u)
   assert.match(flat(url.frame()), /The access link could not be obtained or handed over\./u)
   assert.deepEqual(url.opened(), [], 'no URL reached the Client opener')
@@ -816,6 +818,7 @@ test('credential-bearing link failures never reach the owned task logger or a pa
   await opener.flush()
   assert.equal(opener.ownedErrors().length, 0, 'an opener throw is contained at the credential boundary')
   assert.doesNotMatch(opener.frame(), new RegExp(canary, 'u'))
+  assert.doesNotMatch(opener.vt.writes.join(''), new RegExp(canary, 'u'))
   assert.match(opener.frame(), /Status\s+Open failed/u)
   opener.close()
 
@@ -825,6 +828,7 @@ test('credential-bearing link failures never reach the owned task logger or a pa
   await clipboard.flush()
   assert.equal(clipboard.ownedErrors().length, 0, 'a clipboard rejection is contained at the credential boundary')
   assert.doesNotMatch(clipboard.frame(), new RegExp(canary, 'u'))
+  assert.doesNotMatch(clipboard.vt.writes.join(''), new RegExp(canary, 'u'))
   assert.match(clipboard.frame(), /Status\s+Clipboard unavailable/u)
   assert.match(flat(clipboard.frame()), /The access link could not be obtained or handed over\./u)
   clipboard.close()
