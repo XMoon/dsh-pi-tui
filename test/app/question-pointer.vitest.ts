@@ -7,11 +7,11 @@
  * PiTui event chain and the visible painted state; it is not a physical
  * mouse check and it does not claim the DSH Host answer wire.
  *
- * @module @xmoon76/dsh-pi-tui/question-pointer.test
+ * @module @xmoon76/dsh-pi-tui/question-pointer.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -98,6 +98,9 @@ test('a pointer-only journey navigates tabs, reviews and submits exactly once', 
   click(vt, cellOf(lines, 'Submit'))
   const answers = await answersPromise
   assert.equal(settled, true, 'only the bottom Submit commits')
+  vt.sendInput('fresh draft')
+  await view(vt)
+  assert.equal(app.getDraft(), 'fresh draft', 'the original editor accepts input after settlement')
   assert.deepEqual(answers, [
     { id: 'q1', selected: [] },
     { id: 'q2', selected: ['DELTA'] },
@@ -211,6 +214,9 @@ test('Regular/Main keeps no application Question pointer route', async () => {
   ])
   question.catch(() => {})
   let lines = await view(vt)
+  assert.ok(lines.some(line => line.includes('Review')))
+  assert.ok(lines.some(line => line.includes('↑↓ select') && line.includes('esc cancel')))
+  assert.ok(!lines.some(line => /Skip \[→\]|Continue \[→\]|Cancel \[Esc\]/.test(line)))
   click(vt, cellOf(lines, 'Q2'))
   lines = await view(vt)
   assert.ok(lines.join('\n').includes('FIRST-QUESTION?'), 'a Regular tab click must not navigate')
@@ -449,4 +455,188 @@ test('the real Question human latch refuses an archived owner, then settles the 
   assert.equal(commitCalls, 2, 'the second Submit re-enters the same latch (no shortcut)')
   assert.deepEqual(answers, [{ id: 'q1', selected: ['ALPHA'] }], 'the committed answer is the human selection')
   app.dispose()
+})
+
+test('question: Fullscreen Review Cancel rejects the original Request without answering', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const answers = app.askQuestions([
+    { id: 'q1', question: 'Choose a route', options: [{ label: 'A' }] },
+  ])
+  void answers.catch(() => {})
+  await vt.waitForRender()
+  click(vt, cellOf(await view(vt), '[1] A'))
+  await vt.waitForRender()
+  click(vt, cellOf(await view(vt), 'Cancel [Esc]'))
+  await assert.rejects(answers, /question flow cancelled/u)
+  assert.equal(app.focusSeatForTest(), 'editor', 'cancel restores the original editor seat')
+  app.stop()
+})
+
+test('question: Fullscreen frame border and padding presses cannot transfer to Cancel on release', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  let settled = false
+  const answers = app.askQuestions([
+    { id: 'q1', question: 'Choose a route', options: [{ label: 'A' }] },
+  ]).then(value => { settled = true; return value })
+  void answers.catch(() => {})
+  await vt.waitForRender()
+
+  const cancelLocation = (viewport: string[]): { row: number; column: number } => {
+    const row = viewport.findIndex(line => line.includes('Cancel [Esc]'))
+    assert.ok(row >= 0, `Cancel must be painted before the probe:\n${viewport.join('\n')}`)
+    const column = viewport[row]!.indexOf('Cancel [Esc]')
+    assert.ok(column >= 0)
+    return { row, column }
+  }
+  const sendMouse = (kind: 'press' | 'release', column: number, row: number): void => {
+    const suffix = kind === 'press' ? 'M' : 'm'
+    vt.sendInput(`\x1b[<0;${column + 1};${row + 1}${suffix}`)
+  }
+
+  for (const target of ['border', 'padding'] as const) {
+    const before = vt.getViewport()
+    const { row } = cancelLocation(before)
+    const leftBorder = before[row]!.indexOf('│')
+    assert.ok(leftBorder >= 0, `the Question frame border must be visible:\n${before.join('\n')}`)
+    const column = target === 'border' ? leftBorder : leftBorder + 1
+    if (target === 'padding') {
+      assert.equal(before[row]![column], ' ', `the press target must be Frame padding:\n${before[row]}`)
+    }
+    sendMouse('press', column, row)
+    await vt.waitForRender()
+
+    // Resolve the release cell from the current viewport, not the press frame.
+    const afterPress = vt.getViewport()
+    const release = cancelLocation(afterPress)
+    sendMouse('release', release.column, release.row)
+    await vt.waitForRender()
+    const view = vt.getViewport()
+    assert.ok(view.some(line => line.includes('Choose a route')), `${target} press must not close the Question:\n${view.join('\n')}`)
+    assert.equal(settled, false, `${target} press released over Cancel must not settle the flow`)
+  }
+
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  await assert.rejects(answers, /question flow cancelled/u)
+  app.stop()
+})
+
+test('question: a queued same-id flow cannot consume a stale Review Submit release', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const answers1 = app.askQuestions([
+    { id: 'same', question: 'Confirm?', options: [{ label: 'A' }] },
+  ])
+  const answers2 = app.askQuestions([
+    { id: 'same', question: 'Confirm?', options: [{ label: 'A' }] },
+  ])
+  void answers1.catch(() => {})
+  void answers2.catch(() => {})
+  await vt.waitForRender()
+  click(vt, cellOf(vt.getViewport(), '[1] A'))
+  await vt.waitForRender()
+
+  let view = vt.getViewport()
+  const submitRow = view.findIndex(line => line.includes('Submit [Enter]'))
+  assert.ok(submitRow >= 0, `the first flow must reach Review before the press:\n${view.join('\n')}`)
+  const submitColumn = view[submitRow]!.indexOf('Submit [Enter]')
+  assert.ok(submitColumn >= 0)
+  vt.sendInput(`\x1b[<0;${submitColumn + 1};${submitRow + 1}M`)
+  await vt.waitForRender()
+
+  vt.sendInput('\r') // keyboard Submit hands the seat to the queued flow
+  await vt.waitForRender()
+  assert.deepEqual(await answers1, [{ id: 'same', selected: ['A'] }])
+  vt.sendInput('\r') // answer the queued same-id question and reach Review
+  await vt.waitForRender()
+  view = vt.getViewport()
+  const nextSubmitRow = view.findIndex(line => line.includes('Submit [Enter]'))
+  assert.equal(nextSubmitRow, submitRow, `the queued Review action must occupy the pressed row:\n${view.join('\n')}`)
+  const nextSubmitColumn = view[nextSubmitRow]!.indexOf('Submit [Enter]')
+  assert.equal(nextSubmitColumn, submitColumn, `the queued Review action must occupy the pressed span:\n${view.join('\n')}`)
+
+  vt.sendInput(`\x1b[<0;${submitColumn + 1};${submitRow + 1}m`)
+  await vt.waitForRender()
+  view = vt.getViewport()
+  assert.ok(view.some(line => line.includes('Review your answer before submit')),
+    `the old flow's press must not Submit the queued flow:\n${view.join('\n')}`)
+  assert.ok(view.some(line => line.includes('✓ Review')), `the queued flow remains in Review:\n${view.join('\n')}`)
+
+  vt.sendInput('\r') // the queued Review remains open and can submit normally
+  await vt.waitForRender()
+  assert.deepEqual(await answers2, [{ id: 'same', selected: ['A'] }])
+  app.stop()
+})
+
+test('question: a press cannot transfer to the next question with a duplicate id (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const answers = app.askQuestions([
+    { id: 'same', question: 'Q1', options: [{ label: 'A' }, { label: 'B' }] },
+    { id: 'same', question: 'Q2', options: [{ label: 'C' }, { label: 'D' }] },
+  ])
+  await vt.waitForRender()
+  // Q1: option A on some row. Press it (no release): the press-time
+  // identity is Q1's question INDEX + option A.
+  const view = vt.getViewport()
+  const rowA = view.findIndex(line => line.includes('[1] A'))
+  const colA = view[rowA]?.indexOf('[1] A') ?? -1
+  assert.ok(colA >= 0)
+  assert.ok(rowA >= 0, `option A missing:\n${view.join('\n')}`)
+  press(vt, { x: colA + 1, y: rowA + 1 })
+  await vt.waitForRender()
+  // Keyboard Enter confirms A and advances to Q2 (same caller id).
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  // Q2: option C now occupies the same physical row.
+  const after = vt.getViewport()
+  assert.ok((after[rowA] ?? '').includes('[1] C'), `option C must occupy the pressed row:\n${after.join('\n')}`)
+  // Release on the SAME cell: the press from Q1 must NOT activate Q2's C
+  // (the question INDEX changed even though the caller id is duplicated).
+  release(vt, { x: colA + 1, y: rowA + 1 })
+  await vt.waitForRender()
+  // Q2 must not be answered: the flow stays on Q2.
+  const final = vt.getViewport()
+  assert.ok(final.some(line => line.includes('?  Q2')), `the flow must still be on Q2:\n${final.join('\n')}`)
+  answers.catch(() => {})
+  app.stop()
+})
+
+test('question: Esc between press and release cannot re-enter the free-text edit (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const answers = app.askQuestions([
+    { id: 'q1', question: 'Type your answer' },
+  ])
+  await vt.waitForRender()
+  // Type a unique marker into the actual free-text input.
+  vt.sendInput('unique-answer-marker')
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const pinnedRow = view.findIndex(line => line.includes('unique-answer-marker'))
+  const pinnedColumn = view[pinnedRow]?.indexOf('unique-answer-marker') ?? -1
+  assert.ok(pinnedColumn >= 0)
+  assert.ok(pinnedRow >= 0, `pinned input row missing:\n${view.join('\n')}`)
+  // ONE continuous batch: press the input row, Esc (exits the edit),
+  // release the same cell — all before the next repaint. The stale
+  // edit-state press must NOT re-enter the edit.
+  press(vt, { x: pinnedColumn + 1, y: pinnedRow + 1 })
+  vt.sendInput('\x1b')
+  release(vt, { x: pinnedColumn + 1, y: pinnedRow + 1 })
+  await vt.waitForRender()
+  // The flow must stay in optionless navigation state, whose fullscreen
+  // action row exposes Edit and Cancel instead of the keyboard hint.
+  const final = vt.getViewport()
+  assert.ok(final.some(line => line.includes('Edit [Enter]')), `the flow must stay in the navigation state:\n${final.join('\n')}`)
+  assert.ok(final.some(line => line.includes('Cancel [Esc]')), `navigation must retain its flow cancellation:\n${final.join('\n')}`)
+  assert.ok(!final.some(line => line.includes('Leave edit [Esc]')), 'the release must not re-enter the edit')
+  answers.catch(() => {})
+  app.stop()
 })
