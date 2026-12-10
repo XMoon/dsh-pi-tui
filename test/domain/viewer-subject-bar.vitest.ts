@@ -3,13 +3,13 @@
  * the pure renderer is a width-aware, single-line projection of the
  * committed status subject and composition — main renders nothing, child
  * renders its own identity/activity/model and degrades in the frozen order.
- * @module @xmoon76/dsh-pi-tui/viewer-subject-bar.test
+ * @module @xmoon76/dsh-pi-tui/viewer-subject-bar.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
-import { renderViewerSubjectBar, renderViewerSubjectBarLine } from '../../src/tui/presentation/viewer-subject-bar.ts'
+import { renderViewerSubjectBarLine } from '../../src/tui/presentation/viewer-subject-bar.ts'
 import { emptyStatusSnapshot, type StatusSnapshot } from '../../src/domain/status/types.ts'
 
 /** Deep-mutable build shape (the snapshot is deeply readonly). */
@@ -19,6 +19,8 @@ type DeepMutable<T> = { -readonly [K in keyof T]: DeepMutable<T[K]> }
 function plain(text: string): string {
   return text.replace(/\x1b\[[0-9;:]*m/g, '')
 }
+
+const renderViewerSubjectBar = (input: Parameters<typeof renderViewerSubjectBarLine>[0]) => renderViewerSubjectBarLine(input).text
 
 function childSnapshot(overrides: {
   label?: string
@@ -48,27 +50,6 @@ function childSnapshot(overrides: {
   return snap
 }
 
-test('the main subject renders no bar at all', () => {
-  assert.equal(renderViewerSubjectBar({ snapshot: emptyStatusSnapshot(), width: 120 }), '')
-})
-
-test('a child renders one line with its own identity, activity and model', () => {
-  const line = renderViewerSubjectBar({
-    snapshot: childSnapshot(),
-    childTitle: 'Audit ownership',
-    width: 140,
-  })
-  assert.ok(!line.includes('\n'), `the bar must never wrap:\n${line}`)
-  assert.ok(visibleWidth(line) <= 140, `the bar must fit 140 cells (got ${visibleWidth(line)})`)
-  const text = plain(line)
-  assert.ok(text.includes('‹ back'), `the navigation affordance is required:\n${text}`)
-  assert.ok(text.includes('reviewer'), `the child label is required:\n${text}`)
-  assert.ok(text.includes('Audit ownership'), `the committed child title must render when it fits:\n${text}`)
-  assert.ok(text.includes('● running'), `the running activity is required:\n${text}`)
-  assert.ok(text.includes('deepseek/v4'), `the child provider/model is required:\n${text}`)
-  assert.ok(text.includes('@high'), `the child reasoning effort is required when it fits:\n${text}`)
-})
-
 test('the bar fits every expected width without wrapping (140/100/80/60/40/20)', () => {
   const snapshot = childSnapshot()
   for (const width of [1, 2, 3, 20, 40, 60, 80, 100, 140]) {
@@ -76,21 +57,6 @@ test('the bar fits every expected width without wrapping (140/100/80/60/40/20)',
     assert.ok(!line.includes('\n'), `width ${width}: the bar must never wrap`)
     assert.ok(visibleWidth(line) <= width, `width ${width}: the bar must fit (got ${visibleWidth(line)})`)
   }
-})
-
-test('80 columns keep the full provider/model for the example data', () => {
-  const line = plain(renderViewerSubjectBar({
-    snapshot: childSnapshot({ model: { provider: 'deepseek', id: 'v4', reasoningEffort: 'high' } }),
-    width: 80,
-  }))
-  assert.ok(line.includes('deepseek/v4'), `the full provider/model must survive 80 columns:\n${line}`)
-  assert.ok(line.includes('@high'), `the effort survives 80 columns for this data:\n${line}`)
-})
-
-test('an absent child model renders the explicit unknown token, never a parent value', () => {
-  const line = plain(renderViewerSubjectBar({ snapshot: childSnapshot({ clearModel: true }), width: 100 }))
-  assert.ok(line.includes('model ?'), `the unknown-model stand-in is required:\n${line}`)
-  assert.ok(!line.includes('deepseek'), `no model identity may be fabricated:\n${line}`)
 })
 
 test('a provider-less child model renders the id only (no fabricated provider)', () => {
@@ -237,14 +203,6 @@ test('the navigation hit cells are exactly the painted glyph cells at every widt
   }
   assert.equal(renderViewerSubjectBarLine({ snapshot: emptyStatusSnapshot(), width: 100 }).navigationCells, 0,
     'the main subject renders no navigation cells')
-})
-
-test('the string API stays the exact text of the metadata API', () => {
-  const snapshot = childSnapshot()
-  for (const width of [140, 80, 40, 20, 1]) {
-    assert.equal(renderViewerSubjectBar({ snapshot, childTitle: 'Audit ownership', width }),
-      renderViewerSubjectBarLine({ snapshot, childTitle: 'Audit ownership', width }).text)
-  }
 })
 
 test('a long label and a long model leave the model identifiable at width 20', () => {

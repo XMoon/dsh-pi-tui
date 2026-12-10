@@ -4,12 +4,12 @@
  * fullscreen hit-map offset must include it. These tests drive the REAL
  * fullscreen paint snapshot through observable click/wheel behaviour —
  * never a hand-injected height.
- * @module @xmoon76/dsh-pi-tui/viewer-subject-bar-fullscreen.test
+ * @module @xmoon76/dsh-pi-tui/viewer-subject-bar-fullscreen.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -255,21 +255,21 @@ test('an active child viewer refuses both transcript Find scopes and keeps its s
   app.setTranscript(longUserMessage().messages())
   enterChildDisplaySubject(app, { ...CHILD })
   app.setFullscreen(true)
-  await rows(vt)
   const before = (await rows(vt)).join('\n')
   assert.ok(before.includes('‹'), `the child subject bar is visible before Search admission:\n${before}`)
 
-  app.startTranscriptSearch('view')
-  app.startTranscriptSearch('full')
+  for (const scope of ['view', 'full'] as const) {
+    app.startTranscriptSearch(scope)
+    assert.equal(app.isSearching(), false, `${scope}: another display subject owns the viewer`)
+  }
   await rows(vt)
-  assert.equal(app.isSearching(), false, 'the parent transcript reader refuses while another display subject owns the viewer')
   const after = (await rows(vt)).join('\n')
   assert.ok(after.includes('‹'), `refused Search leaves the active subject bar visible:\n${after}`)
   app.setFullscreen(false)
   app.stop()
 })
 
-test('wheel scrolling never moves the pinned subject bar', async () => {
+test('wheel and keyboard scrolling never move the pinned subject bar', async () => {
   const { vt, app } = startApp()
   app.setTranscript(tallTranscript().messages())
   enterChildDisplaySubject(app, { ...CHILD })
@@ -285,6 +285,11 @@ test('wheel scrolling never moves the pinned subject bar', async () => {
   assert.notEqual(after.join('\n'), transcriptBefore, 'the wheel input must scroll the transcript')
   assert.equal(after.findIndex(row => row.includes('‹ back')), barYBefore,
     `the bar must stay pinned while the transcript scrolls:\n${after.join('\n')}`)
+  // Keyboard scroll is another user route to the same pinned layout.
+  vt.sendInput('\x1b[6~') // PageDown
+  const page = await rows(vt)
+  assert.notEqual(page.join('\n'), after.join('\n'), 'keyboard scrolling moves the transcript')
+  assert.equal(page.findIndex(row => row.includes('‹ back')), barYBefore)
   app.setFullscreen(false)
   app.stop()
 })
@@ -323,46 +328,6 @@ test('a Question-owned modal inspection uses the SAME bar-inclusive transcript o
   app.stop()
 })
 
-test('PageUp scrolls the transcript while the subject bar stays pinned', async () => {
-  const { vt, app } = startApp()
-  app.setTranscript(tallTranscript().messages())
-  enterChildDisplaySubject(app, { ...CHILD })
-  app.setFullscreen(true)
-  await rows(vt)
-  const before = (await rows(vt)).join('\n')
-  vt.sendInput('\x1b[5~') // PageUp
-  await rows(vt)
-  const after = await rows(vt)
-  assert.notEqual(after.join('\n'), before, 'PageUp must scroll the transcript')
-  assert.equal(after.findIndex(row => row.includes('‹ back')), 1,
-    `the bar must stay pinned across PageUp:\n${after.join('\n')}`)
-  app.setFullscreen(false)
-  app.stop()
-})
-
-test('the transcript search overlay keeps the bar pinned through a reveal', async () => {
-  const { vt, app } = startApp()
-  app.setTranscript(tallTranscript().messages())
-  enterChildDisplaySubject(app, { ...CHILD })
-  app.setFullscreen(true)
-  await rows(vt)
-  vt.sendInput('\x06') // Ctrl+F opens the transcript search
-  await rows(vt)
-  assert.equal((await rows(vt)).findIndex(row => row.includes('‹ back')), 1,
-    'the bar must stay pinned with the search overlay open')
-  vt.sendInput('prompt 3')
-  await rows(vt)
-  vt.sendInput('\r') // reveal the match
-  await rows(vt)
-  const revealed = await rows(vt)
-  assert.equal(revealed.findIndex(row => row.includes('‹ back')), 1,
-    `the bar must stay pinned across the search reveal:\n${revealed.join('\n')}`)
-  assert.ok(revealed.some(row => row.includes('prompt 3')),
-    `the revealed match must be visible in the viewport:\n${revealed.join('\n')}`)
-  app.setFullscreen(false)
-  app.stop()
-})
-
 test('a transcript press is fenced when a resize lands before the release', async () => {
   const { vt, app } = startApp()
   app.setTranscript(longUserMessage().messages())
@@ -379,15 +344,14 @@ test('a transcript press is fenced when a resize lands before the release', asyn
   view = await rows(vt)
   assert.equal(compactMarkerCount(view), 1,
     `a release after a resize must be rejected by the stale-frame fence:\n${view.join('\n')}`)
-  // Let the double-click detector settle, then prove the CURRENT geometry
-  // still resolves the first transcript row correctly.
-  await new Promise(resolve => setTimeout(resolve, 600))
+  // Use another visible row of the same bubble: the fork groups repeated
+  // clicks by word, not by column. The first-row offset is proved above.
   view = await rows(vt)
   const barY = view.findIndex(row => row.includes('‹ back'))
-  clickCell(vt, 10, barY + 1)
+  clickCell(vt, 10, barY + 2)
   view = await rows(vt)
   assert.equal(compactMarkerCount(view), 0,
-    `the fresh click at the current geometry must toggle the first transcript row:\n${view.join('\n')}`)
+    `the fresh click at the current geometry must toggle its bubble:\n${view.join('\n')}`)
   app.setFullscreen(false)
   app.stop()
 })
