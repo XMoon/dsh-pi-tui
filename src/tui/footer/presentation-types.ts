@@ -35,12 +35,9 @@ export type FooterDensity = 'preferred' | 'compact'
  * state — the plan's §2.2 prohibition targets permission/plan/focus/stats/
  * git/model derivation). */
 export interface FooterRenderContext {
-  /** Whether ↓ would open the task browser RIGHT NOW — the exact routing
-   * gate: active tasks, no overlay entries, an EMPTY VISIBLE seat editor
-   * in prompt mode (a shell-mode body is composing a command, and a
-   * plugin replacement editor decides by its own text/mode — the host
-   * editor's draft is not the gate). Drives the task badge's `↓ view`
-   * hint. */
+  /** Whether ↓ can open Task Quick right now under the live routing gate.
+   * The focused host prompt editor may contain a draft; the cursor must be
+   * on its last visual line. Drives the task badge's `↓ view` hint. */
   readonly taskBrowserAvailable: boolean
   /** The extension footer segments' baked text (the ext:* synthetic item). */
   readonly extensionFooterText: string

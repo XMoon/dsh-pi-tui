@@ -28,6 +28,8 @@ test('editor model preserves defaults and exposes real category sections', () =>
     assert.deepEqual(unbound.effective, [{ kind: 'direct', key: 'down' }])
     assert.deepEqual(unbound.conditional, [{ kind: 'direct', key: 'down' }])
     assert.ok(unbound.conditionalDescription, 'the conditional affordance is distinguished from ordinary shortcuts')
+    assert.match(unbound.conditionalDescription, /last visual line/)
+    assert.match(unbound.conditionalDescription, /active tasks/)
     assert.equal(unbound.status, 'unbound')
     const trulyUnbound = model.rows.find(row => row.id === 'app.transcript.toggleFullscreen')!
     assert.deepEqual(trulyUnbound.effective, [])
