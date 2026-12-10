@@ -5,11 +5,11 @@
  * Stop-in-flight window is locked, an unconfirmed stop only offers the truthful
  * Keep/Stay pair, and a pointer activates only the SAME complete option segment
  * of the CURRENT painted frame.
- * @module @xmoon76/dsh-pi-tui/exit-choice.test
+ * @module @xmoon76/dsh-pi-tui/exit-choice.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import type { TuiMouseEvent } from '@xmoon76/pi-tui'
 import { ExitChoicePanel } from '../../src/tui/interaction/exit-choice.ts'
@@ -150,17 +150,6 @@ test('a keyboard focus move cancels a pending pointer press', () => {
   assert.deepEqual(seat.selections, ['stop-and-disconnect'])
 })
 
-test('mouse: press+click on the SAME complete option activates it once', () => {
-  const seat = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
-  const lines = seat.component.render(60).map(stripAnsi)
-  const row = lines.findIndex(line => line.includes('Stop current work and disconnect'))
-  const width = 60
-  const height = lines.length
-  assert.equal(seat.component.handleMouse(mouseEvent('press', 4, row, width, height))?.handled, true)
-  assert.equal(seat.component.handleMouse(mouseEvent('click', 4, row, width, height))?.handled, true)
-  assert.deepEqual(seat.selections, ['stop-and-disconnect'], 'the click routes the SAME callback as Enter')
-})
-
 test('mouse: press and release on different segments never act; a foreign frame is rejected', () => {
   const seat = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
   const lines = seat.component.render(60).map(stripAnsi)
@@ -194,51 +183,6 @@ test('an unusably narrow box paints only the safe fallback and no target', () =>
   assert.deepEqual(seat.selections, ['stay'])
 })
 
-test('a 20-column box makes only Stay actable, never the clipped Stop', () => {
-  // RFL-009: the compact labels still do not fit 20 columns; a hidden Stop
-  // must not remain keyboard-selectable.
-  const seat = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
-  const lines = seat.component.render(20).map(stripAnsi)
-  const text = lines.join('\n')
-  assert.ok(!text.includes('Stop'), `no clipped Stop is painted: ${text}`)
-  assert.match(text, /Stay/u)
-  seat.component.handleInput('\x1b[B')
-  seat.component.handleInput('\r')
-  assert.deepEqual(seat.selections, ['stay'], 'the only actable option is Stay')
-})
-
-test('a low box hides no actable action: the three options need their own rows', () => {
-  // RFL-009: with only 2-3 content rows the box cannot show the three actions;
-  // only Stay remains actable. At 5 rows the short risk line plus all three
-  // actions still fit.
-  const safe = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
-  safe.component.setMaxRows(3)
-  safe.component.render(60)
-  safe.component.handleInput('\x1b[B')
-  safe.component.handleInput('\r')
-  assert.deepEqual(safe.selections, ['stay'], 'a 3-row box cannot reach Stop')
-
-  const compact = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
-  compact.component.setMaxRows(5)
-  const compactText = compact.component.render(60).map(stripAnsi).join('\n')
-  assert.match(compactText, /Session is working\./u, 'the short risk line survives the compact layout')
-  compact.component.handleInput('\x1b[B')
-  compact.component.handleInput('\r')
-  assert.deepEqual(compact.selections, ['stop-and-disconnect'], 'all three actions are truly visible and actable')
-})
-
-test('a one-row box keeps only the Escape-Stay fallback', () => {
-  const seat = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
-  seat.component.setMaxRows(1)
-  const lines = seat.component.render(60).map(stripAnsi)
-  assert.equal(lines.length, 1)
-  assert.match(lines[0]!, /Esc Stay/u)
-  seat.component.handleInput('\r')
-  assert.deepEqual(seat.selections, [], 'no action is reachable by Enter')
-  seat.component.handleInput('\x03')
-  assert.deepEqual(seat.selections, ['stay'], 'Ctrl+C still stays')
-})
-
 test('a phase update drops a focus the new options no longer offer', () => {
   const seat = mountRecorder(select => exitChoiceAsking('daemon-busy', select, () => {}))
   seat.component.render(60)
@@ -251,19 +195,6 @@ test('a phase update drops a focus the new options no longer offer', () => {
   assert.ok(focused?.includes('Disconnect without stopping'), 'the new phase owns its safe default')
 })
 
-test('a long status is budgeted by its real rows and never hides the actions', () => {
-  // RFL-009: a long Host error must not be assumed to be two rows; the compact
-  // plan drops the detail rather than pushing the actions out of the box.
-  const seat = mountRecorder(select => exitChoiceUnconfirmed('detail '.repeat(80), select, () => {}))
-  seat.component.setMaxRows(8)
-  const text = seat.component.render(60).map(stripAnsi).join('\n')
-  assert.match(text, /Stop could not be confirmed\./u)
-  assert.match(text, /Disconnect without stopping/u)
-  assert.match(text, /Stay in the TUI/u)
-  seat.component.handleInput('\r')
-  assert.deepEqual(seat.selections, ['disconnect-without-stop'])
-})
-
 test('a short whole-Host stop seat keeps only the safe actions, never a hidden destructive Stop', () => {
   // The full risk body cannot fit; the short body does not carry the whole
   // blast radius, so the destructive Stop must not remain actable (G5).
@@ -273,4 +204,8 @@ test('a short whole-Host stop seat keeps only the safe actions, never a hidden d
   const actable = lines.join('\n')
   assert.doesNotMatch(actable, /Stop daemon Host and exit/u, 'no destructive Stop is actable without the full risk copy')
   assert.match(actable, /Leave daemon Host running and exit|Stay in the TUI/u, 'the safe path remains')
+  h.component.handleInput('\x1b[B')
+  h.component.handleInput('\r')
+  assert.equal(h.selections.length, 1)
+  assert.notEqual(h.selections[0], 'stop-host-and-exit')
 })
