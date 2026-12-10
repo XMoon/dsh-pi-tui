@@ -596,7 +596,7 @@ test('the parent Preparing projection and child viewer lifecycle rollover stay l
   // service, so they are UNAVAILABLE and must stay absent. The bounded child
   // transcript fold may not stand in (the same rule as `tokens` above); the
   // positive main/child routing path is covered by
-  // `test/app/status-display-subject.test.ts` and the PR-1 real-wire test.
+  // `test/app/status-display-subject.vitest.ts` and the PR-1 real-wire test.
   assert.equal(viewerUsage?.performance?.firstTokenMs, undefined,
     'without a child Host projection the child footer shows no first-token timing (never a fold stand-in)')
   assert.equal(viewerUsage?.performance?.tokensPerSec, undefined,

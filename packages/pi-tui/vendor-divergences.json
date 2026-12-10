@@ -6082,7 +6082,7 @@
     "packages/pi-tui/test/terminal.test.ts: stop() after an explicit clear writes no second clear (X059)",
     "test/app/tern-terminal.vitest.ts: the Tern progress state needs a wait phase AND a proven Agent-blocking wait",
     "test/app/terminal-progress-lifecycle.vitest.ts: the Tern waiting_input section (real Agent approval/question positives, parked attention, the /login local negative, the CONTINUED live->continued handover negative, the FIFO handover flips, owner fence, stop/$EDITOR/fullscreen restores), the terminalProgress on/off presentation gate (disable asserts one clear and suppresses active/paused writes, re-enable reprojects the current truth, acquisition while off asserts clear, the desired state keeps folding while suppressed) and the real-OSC disposal case pinned to Ghostty (heartbeat interval + teardown)",
-    "test/terminal-progress-settings.test.ts: the terminalProgress parser default/invalid fallbacks and the /settings row (default render, invalid fallback, immediate runtime setter, whole-document persistence, reopen)"
+    "test/app/terminal-progress-settings.vitest.ts: the terminalProgress parser default/invalid fallbacks and the /settings row (default render, invalid fallback, immediate runtime setter, whole-document persistence, reopen)"
    ],
    "upstream": {
     "equivalence": "NO",

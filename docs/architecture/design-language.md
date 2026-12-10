@@ -325,7 +325,7 @@ chrome rules budget of §6.2.
 
 ### 4.3 Glyph safety (EAW) — hard rule
 
-`test/domain/icons.test.ts` already rejects East-Asian-Width **ambiguous** glyphs, hard
+`test/domain/icons.vitest.ts` already rejects East-Asian-Width **ambiguous** glyphs, hard
 coded as `SAFE_EAW = {'neutral','narrow','halfwidth'}`, because VTE/WezTerm
 `cjk-ambiguous-width` paints ambiguous glyphs **two** cells while
 `visibleWidth()` measures them as one.
@@ -958,7 +958,7 @@ visual item, and an unrun screenshot must never be reported as PASS.
 
 Enforce only what is cheap and low-false-positive; the rest is review.
 
-1. **Chrome glyph width gate** (`test/domain/design-language.test.ts`): the canonical
+1. **Chrome glyph width gate** (`test/domain/design-language.vitest.ts`): the canonical
    chrome glyph inventory (§4.4) must be 1 cell under `visibleWidth()` *and* EAW
    neutral/narrow/halfwidth, one glyph must not carry two meanings, and the
    rejected per-status glyphs are pinned as data. This makes §4.3
@@ -982,7 +982,7 @@ Enforce only what is cheap and low-false-positive; the rest is review.
    chip never leaves its separator, an over-wide label is clipped with `…` instead
    of overflowing, and the chip survives every width from the 44-column floor up.
 
-Items 1–3 are enforced by `test/domain/design-language.test.ts` (item 1), the four frame
+Items 1–3 are enforced by `test/domain/design-language.vitest.ts` (item 1), the four frame
 invariants in `test/support/design-language-frames.ts` — called from BOTH visual
 suites — and the per-surface ladder matrix each of those suites walks over the
 frozen sizes above (items 2–3). The `Verified`/`Not saved` ink check lives in the
@@ -1173,7 +1173,7 @@ marqueeable title via `truncatePrimary`.
 Authority: `src/tui/components/marquee.ts` (`SelectedMarquee`, `marqueeStateAt`,
 `MARQUEE_STEP_MS`). Must-not: scroll the whole row, run a timer while nothing
 overflows, or add a fork divergence for the picker seam. Proof:
-`test/tui/marquee.test.ts`, `test/app/task-panel.test.ts`.
+`test/tui/marquee.vitest.ts`, `test/app/task-panel.test.ts`.
 
 ### 13.6 Visual assertion updates
 

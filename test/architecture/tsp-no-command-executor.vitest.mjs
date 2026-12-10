@@ -7,7 +7,7 @@
  * command runner, the dynamic item runtime or the ANSI composer). This is
  * the static half of the zero-execution witness; the runtime half (no
  * command output, no command string, no trust read on a hostile project
- * config) lives in test/app/tern-tsp-footer-config-direct.test.ts.
+ * config) lives in test/app/tern-tsp-footer-config-direct.vitest.ts.
  * @module @xmoon76/dsh-pi-tui/tsp-no-command-executor.test
  */
 
