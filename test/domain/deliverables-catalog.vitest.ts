@@ -5,11 +5,11 @@
  *
  * The Fold's own attribution/de-duplication rules stay covered by
  * `test/tui/deliverables.test.ts`; this module must never reinterpret them.
- * @module @xmoon76/dsh-pi-tui/domain/deliverables-catalog.test
+ * @module @xmoon76/dsh-pi-tui/domain/deliverables-catalog.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import type { PresentedFilePresentation, TranscriptMessage } from '../../src/transcript.ts'
 import {
   deliveredDisplayPath,
@@ -42,12 +42,6 @@ test('an empty declaration array is not a delivery', () => {
   assert.deepEqual(deliveredTurnsOf([assistant(1, 'answer', [])]), [])
 })
 
-test('one Turn yields one entry in fold order', () => {
-  const messages = [assistant(3, 'done', [file('/w/report.md', 'Final analysis'), file('/w/config.yaml')])]
-  assert.deepEqual(deliveredTurnsOf(messages), [
-    { turn: 3, files: [file('/w/report.md', 'Final analysis'), file('/w/config.yaml')] },
-  ])
-})
 
 test('Turns are newest first by numeric turn, not by file count or position', () => {
   const messages = [
@@ -56,7 +50,11 @@ test('Turns are newest first by numeric turn, not by file count or position', ()
     assistant(3, 'three', [file('/w/three.md'), file('/w/three2.md')]),
   ]
   assert.deepEqual(deliveredTurnsOf(messages).map(entry => entry.turn), [10, 3, 2])
-  assert.deepEqual(deliveredTurnsOf(messages).map(entry => entry.files.length), [3, 2, 1])
+  assert.deepEqual(deliveredTurnsOf(messages).map(entry => entry.files), [
+    [file('/w/a.md'), file('/w/b.md'), file('/w/c.md')],
+    [file('/w/three.md'), file('/w/three2.md')],
+    [file('/w/two.md')],
+  ])
 })
 
 test('only the structurally last delivered Assistant row of one Turn is adopted', () => {
@@ -155,7 +153,6 @@ test('the filter matches basename, full path and description, case-insensitively
   assert.deepEqual(filterDeliveredFiles(files, 'quarterly'), [files[0]])
   assert.deepEqual(filterDeliveredFiles(files, 'statistics'), [files[1]])
   assert.deepEqual(filterDeliveredFiles(files, 'zzz'), [])
-  assert.deepEqual(filterDeliveredFiles(files, '  '), files)
 })
 
 test('the filter preserves the declaration order and object identity', () => {

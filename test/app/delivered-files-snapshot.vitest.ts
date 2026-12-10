@@ -7,11 +7,11 @@
  * The fixtures use the REAL `TranscriptFolder` over real `deliverables/presented`
  * events, so the assertion chain is canonical event → fold → snapshot; nothing
  * pre-computes the expected `turns` for the snapshot.
- * @module @xmoon76/dsh-pi-tui/app/delivered-files-snapshot.test
+ * @module @xmoon76/dsh-pi-tui/app/delivered-files-snapshot.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import {
   deliveredFolder,
@@ -32,7 +32,7 @@ function surfaceFor(source: ReturnType<typeof deliveredSurfaceRouting>): Surface
   return surface
 }
 
-test('the snapshot derives every delivered Turn of the selected main subject', () => {
+test('the main subject snapshot derives all delivered Turns even with a bounded display window', () => {
   const folder = deliveredFolder([
     { turn: 1, files: [{ path: '/ws/a.md', description: 'first' }] },
     { turn: 2, files: ['/ws/b.md'] },
@@ -40,6 +40,8 @@ test('the snapshot derives every delivered Turn of the selected main subject', (
   ])
   const surface = surfaceFor(deliveredSurfaceRouting({ sessionId: () => 's1', mainFolder: () => folder }))
 
+  const boundedTurns = new Set(folder.messages({ maxTurns: 1 }).flatMap(message => 'turn' in message ? [message.turn] : []))
+  assert.deepEqual([...boundedTurns], [3], 'the display window contains only the newest Turn')
   const snapshot = surface.deliveredFilesSnapshot()
   assert.ok(snapshot !== undefined)
   assert.equal(snapshot.subjectKind, 'main')
@@ -52,23 +54,6 @@ test('the snapshot derives every delivered Turn of the selected main subject', (
   assert.equal(surface.isDeliveredFilesSnapshotCurrent(snapshot), true)
 })
 
-test('a bounded display window never truncates the delivered history', () => {
-  const folder = deliveredFolder([
-    { turn: 1, files: [{ path: '/ws/a.md', description: 'first' }] },
-    { turn: 2, files: ['/ws/b.md'] },
-    { turn: 3, files: [{ path: '/ws/docs/report.md', description: 'Final' }] },
-  ])
-  const surface = surfaceFor(deliveredSurfaceRouting({ sessionId: () => 's1', mainFolder: () => folder }))
-
-  // The DISPLAY window really is bounded: only the newest Turn survives.
-  const boundedTurns = new Set(folder.messages({ maxTurns: 1 }).flatMap(message => 'turn' in message ? [message.turn] : []))
-  assert.deepEqual([...boundedTurns], [3])
-
-  const snapshot = surface.deliveredFilesSnapshot()
-  assert.ok(snapshot !== undefined)
-  assert.deepEqual(snapshot.turns.map(turn => turn.turn), [3, 2, 1],
-    'the catalog comes from the full projection, never the bounded display window')
-})
 
 test('the viewed child is the subject, never the parent session', () => {
   const main = deliveredFolder([{ turn: 1, files: ['/ws/parent.md'] }])
