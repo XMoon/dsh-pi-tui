@@ -290,15 +290,38 @@ test('a stop releases the observation as a cancellation, never as an environment
     await new Promise<void>((resolve) => { setImmediate(resolve) })
     assert.equal(currentPalette, darkColors,
       'a released observation is a cancellation: its undefined never reads COLORFGBG')
+    const beforeRestart = h.writes.length
     h.app.start()
     await settle(h.vt)
-    h.vt.sendInput('\x1b]11;#111111\x07')
-    await settle(h.vt)
-    assert.equal(currentPalette, darkColors, 'the restarted surface re-samples and applies its real reply')
+    assert.equal(osc11Queries(h.writes.slice(beforeRestart)), 1, 'the restarted surface issues a fresh query')
+    h.vt.sendInput('\x1b]11;#F5F5F5\x07')
+    await waitForPalette(lightColors)
+    assert.equal(currentPalette, lightColors, 'the restarted surface applies its fresh real reply')
   } finally {
     if (previous === undefined) delete process.env.COLORFGBG
     else process.env.COLORFGBG = previous
   }
+})
+
+test('a resolved observation cannot apply its late palette after final disposal', async () => {
+  const h = mountThemeHarness()
+  h.boot()
+  h.vt.sendInput('\x1b]11;#111111\x07')
+  await waitForPalette(darkColors)
+  await settle(h.vt)
+  const before = h.writes.length
+  const pending = h.app.autoDetectTheme()
+  assert.equal(osc11Queries(h.writes.slice(before)), 1)
+  const applied: string[] = []
+  h.app.onThemeChanged(() => applied.push(h.app.currentTheme()))
+  h.vt.sendInput('\x1b]11;#F5F5F5\x07')
+  h.app.dispose()
+  const writes = h.writes.length
+  await pending
+  await settle(h.vt)
+  assert.equal(currentPalette, darkColors)
+  assert.deepEqual(applied, [])
+  assert.equal(h.writes.length, writes, 'the late result never paints the retired terminal')
 })
 
 test('an A→B→A hand-off cannot commit the observation resolved before it', async () => {
