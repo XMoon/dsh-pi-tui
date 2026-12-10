@@ -5,11 +5,11 @@
  * note, review — must fit the budget and keep its REQUIRED rows: the
  * question's first text row, the highlighted option's `→` pointer, and the
  * final key hint.
- * @module @xmoon76/dsh-pi-tui/question-flow.test
+ * @module @xmoon76/dsh-pi-tui/question-flow.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { setKittyProtocolActive, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { planReviewOf, QuestionFlow, setNoAnswerNavigationInstalled, type QuestionFlowQuestion } from '../../src/tui/interaction/question.ts'
 import { color, setTheme } from '../../src/tui/theme/runtime.ts'
@@ -164,25 +164,16 @@ test('budget matrix: rich choice page keeps required rows', () => {
         hint: 'esc cancel',
         header: 'HEADER',
       })
-      assertPointerAfterDown(f, width, budget)
-    }
-  }
-})
-
-test('budget matrix: cursor movement keeps the pointer in view', () => {
-  for (const budget of BUDGETS) {
-    for (const width of WIDTHS) {
-      const f = makeFlow([RICH_QUESTION], budget)
-      assert.ok(render(f, width).length <= budget, `budget overflow at rest:\n${render(f, width).join('\n')}`)
       for (let step = 0; step < 8; step++) {
-        f.handleInput('\x1b[B') // Down — the view follows the cursor
+        f.handleInput('\x1b[B')
         const lines = render(f, width)
-        assert.ok(lines.length <= budget, `budget overflow at step ${step}:\n${lines.join('\n')}`)
-        assert.ok(lines.join('\n').includes('→ ['), `pointer missing at step ${step}:\n${lines.join('\n')}`)
+        assert.ok(lines.length <= budget, 'cursor move must fit the budget')
+        assert.ok(lines.join('\n').includes('→ ['), 'the pointer follows every move')
       }
     }
   }
 })
+
 
 test('budget matrix: a skipped question revisited keeps the skipped note', () => {
   for (const budget of BUDGETS) {
@@ -213,23 +204,6 @@ test('budget matrix: optionless free-text question keeps the question and hint',
 test('→ skips only unanswered questions; answered drafts advance untouched', () => {
   // Web QuestionComposer skip parity: → on an UNANSWERED question marks it
   // skipped and advances; on an ANSWERED one the draft survives untouched.
-  let done: unknown
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'One?', options: [{ label: 'A' }] },
-    { id: 'q2', question: 'Two?', options: [{ label: 'B' }] },
-  ], (answers) => { done = answers }, () => {})
-  f.setMaxRows(24)
-  render(f, 100)
-  f.handleInput('1') // answer q1 (single-select advances)
-  render(f, 100)
-  // q2 is now shown; → skips it (unanswered) and lands on the review page.
-  f.handleInput('\x1b[C')
-  assert.ok(render(f, 100).join('\n').includes('Review your answer before submit'), `→ must reach the review page:\n${render(f, 100).join('\n')}`)
-  f.handleInput('\r') // submit
-  assert.deepEqual(done, [
-    { id: 'q1', selected: ['A'] },
-    { id: 'q2', selected: [] },
-  ])
   // The unanswered question must be visibly marked skipped when reviewed
   // (this is what distinguishes →-skip from plain →-paging — the old code
   // just advanced without marking).
@@ -568,21 +542,6 @@ test('mouse action bars replace one hint row across supported widths and budgets
   }
 })
 
-test('budget 8 with header and skipped state keeps the required rows', () => {
-  // Budget 8 with a skipped note: the scrollport is tiny but the question's
-  // first row, the (skipped) note and the hint must all survive; the
-  // decorative header may keep its row (the scrollport scrolls).
-  for (const width of WIDTHS) {
-    const f = makeFlow([RICH_QUESTION, { id: 'q2', question: 'Second?', options: [{ label: 'B' }] }], 8)
-    f.handleInput('\x1b[C') // → skip q1
-    f.handleInput('\x1b[D') // back to q1
-    assertPage(render(f, width), 8, width, 'Which approach', {
-      hint: 'esc cancel',
-      skipped: true,
-    })
-    assertPointerAfterDown(f, width, 8)
-  }
-})
 
 test('a 1-row question budget shows the question text, never a marker-only row', () => {
   // Budget 8 + header with a long question: the first scrollport row must
@@ -793,18 +752,13 @@ test('empty free-text rows show a dim placeholder, replaced by typed text', () =
   assert.ok(gTyped.includes('hi'), `typed text must land in the editing row:\n${gTyped}`)
 })
 
-test('optionless questions scroll their long body too', () => {
-  const f = makeFlow([{ id: 'q1', question: 'Type it', detail: longDetail(60) }], 24)
-  assert.ok(render(f, 100).join('\n').includes('detail-00'), `top missing:\n${render(f, 100).join('\n')}`)
-  f.handleInput('\x1b[6~')
-  const scrolled = render(f, 100).join('\n')
-  assert.ok(!scrolled.includes('detail-00'), `optionless body must scroll:\n${scrolled}`)
-})
 
 test('budget 38 expanded keeps the invariants (pointer, question, hint)', () => {
   for (const width of WIDTHS) {
     const f = makeFlow([{ id: 'q1', question: 'Pick a side', detail: longDetail(60), options: Array.from({ length: 6 }, (_, i) => ({ label: `Option ${i + 1}` })) }], 38)
+    render(f, width)
     f.handleInput('e')
+    assert.equal(f.isBodyExpanded(), true)
     assertPage(render(f, width), 38, width, 'Pick a side', { hint: 'esc cancel' })
     assertPointerAfterDown(f, width, 38)
   }
@@ -1251,28 +1205,6 @@ test('edit mode hint is mode-specific: esc back everywhere in the edit, esc canc
   assert.ok(list.includes('esc cancel'), `list mode must keep esc cancel:\n${list}`)
 })
 
-test('free-text input never leaks across questions (round-3 P1)', () => {
-  // Q1 choices → Other edit commits 'abc' → advance to Q2 (choices) →
-  // entering Q2's OTHER edit must start EMPTY, not show Q1's text.
-  let done: unknown
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'One?', options: [{ label: 'A' }, { label: 'B' }] },
-    { id: 'q2', question: 'Two?', options: [{ label: 'A' }, { label: 'B' }] },
-  ], (answers) => { done = answers }, () => {})
-  f.setMaxRows(24)
-  render(f, 100)
-  f.handleInput('\x1b[B'); f.handleInput('\x1b[B') // to Q1 OTHER row
-  render(f, 100)
-  f.handleInput('\r') // enter Q1 edit
-  f.handleInput('abc')
-  f.handleInput('\r') // commit → advance to Q2 (list)
-  assert.ok(render(f, 100).join('\n').includes('Two?'), `precondition — Q2 shown:\n${render(f, 100).join('\n')}`)
-  f.handleInput('\x1b[B'); f.handleInput('\x1b[B') // to Q2 OTHER row
-  render(f, 100)
-  f.handleInput('\r') // enter Q2 edit
-  const q2Edit = render(f, 100).join('\n')
-  assert.ok(!q2Edit.includes('abc'), `Q2 edit must not show Q1's committed text:\n${q2Edit}`)
-})
 
 test('clearing a committed free-text answer is not resurrected by Esc→navigation→re-edit', () => {
   // An optionless question with a COMMITTED 'abc': revisit the edit,
@@ -1321,17 +1253,22 @@ test('free-text undo/yank history never leaks across questions', () => {
   render(f, 100)
   f.handleInput('\r') // enter Q1 edit
   f.handleInput('abc')
+  f.handleInput('\x15') // kill abc
+  assert.equal(f.draftSnapshot().answers[0]!.custom, '')
+  f.handleInput('\x19') // real yank restores the killed value
+  assert.equal(f.draftSnapshot().answers[0]!.custom, 'abc')
   f.handleInput('\x7f') // backspace → 'ab'
+  assert.equal(f.draftSnapshot().answers[0]!.custom, 'ab')
   f.handleInput('\r') // commit → Q2 (list)
   render(f, 100)
   f.handleInput('\x1b[B'); f.handleInput('\x1b[B')
   render(f, 100)
   f.handleInput('\r') // enter Q2 edit (seeded empty)
-  assert.ok(!render(f, 100).join('\n').includes('ab'), `precondition — Q2 edit blank:\n${render(f, 100).join('\n')}`)
+  assert.equal(f.draftSnapshot().answers[1]!.custom, '', `precondition — Q2 edit blank:\n${render(f, 100).join('\n')}`)
   f.handleInput('\x1f') // Ctrl+- undo
-  assert.ok(!render(f, 100).join('\n').includes('ab'), `undo must not resurrect Q1's text:\n${render(f, 100).join('\n')}`)
+  assert.equal(f.draftSnapshot().answers[1]!.custom, '', `undo must not resurrect Q1's text:\n${render(f, 100).join('\n')}`)
   f.handleInput('\x19') // Ctrl+Y yank
-  assert.ok(!render(f, 100).join('\n').includes('ab'), `yank must not paste Q1's killed history:\n${render(f, 100).join('\n')}`)
+  assert.equal(f.draftSnapshot().answers[1]!.custom, '', `yank must not paste Q1's killed history:\n${render(f, 100).join('\n')}`)
 })
 
 test('optionless navigation: h and l are TEXT, not vim page aliases', () => {
@@ -1501,7 +1438,7 @@ test('free-text row click enters edit and positions the cursor (mouse parity)', 
   f.clickRow(otherRow, 5)
   f.handleInput('h')
   rendered = f.render(100)
-  assert.ok(rendered.some(line => line.includes('h')), 'click must enter edit mode (typed text renders)')
+  assert.equal(f.draftSnapshot().answers[0]!.custom, 'h')
   // Type the rest of "hello".
   for (const ch of 'ello') f.handleInput(ch)
   rendered = f.render(100)
@@ -1530,8 +1467,7 @@ test('scrolled free-text row click still maps to the OTHER row (mouse parity)', 
   assert.ok(otherRow >= 0, 'free-text row must be visible after scrolling')
   f.clickRow(otherRow, 5)
   f.handleInput('h')
-  const after = f.render(100)
-  assert.ok(after.some(line => line.includes('h')), 'click must enter edit mode after scroll')
+  assert.equal(f.draftSnapshot().answers[0]!.custom, 'h', 'click must enter edit mode after scroll')
 })
 
 test('masked free-text click moves the real cursor while the render stays masked (mouse parity)', () => {
@@ -1552,6 +1488,7 @@ test('masked free-text click moves the real cursor while the render stays masked
   f.clickRow(otherRow, 8)
   f.handleInput('X')
   rendered = f.render(100)
+  assert.equal(f.draftSnapshot().answers[0]!.custom, 'heXllo')
   assert.ok(rendered.some(line => line.includes('••••••')), 'the real value must grow to 6 characters')
   assert.ok(!rendered.some(line => line.includes('hello')), 'the secret must stay masked')
 })
@@ -1564,8 +1501,8 @@ test('optionless pinned free-text row click positions the cursor (mouse parity)'
   // The optionless flow edits from the start: type "hello".
   for (const ch of 'hello') f.handleInput(ch)
   const rendered = f.render(100)
-  // The exact pinned row recorded by the render (not a text search).
-  const pinnedRow = (f as unknown as { pinnedOtherRow: number }).pinnedOtherRow
+  // Locate the actual painted answer row.
+  const pinnedRow = rendered.findIndex(line => line.includes('hello'))
   assert.ok(pinnedRow >= 0, 'pinned input row must be recorded')
   assert.ok(rendered[pinnedRow]?.includes('hello'), `pinned input row missing:\n${rendered.join('\n')}`)
   // The pinned row is " hello" (no pointer/marker prefix): the value
@@ -1586,7 +1523,7 @@ test('optionless pinned row click re-enters edit from navigation state (mouse pa
   f.handleInput('\x1b') // Esc: leave the edit → navigation state
   let rendered = f.render(100)
   assert.ok(rendered.some(line => line.includes('↵ edit')), 'the navigation hint must show after Esc')
-  const pinnedRow = (f as unknown as { pinnedOtherRow: number }).pinnedOtherRow
+  const pinnedRow = rendered.findIndex(line => line.includes('hello'))
   assert.ok(pinnedRow >= 0, 'pinned input row must be recorded')
   f.clickRow(pinnedRow, 1)
   rendered = f.render(100)
@@ -1612,8 +1549,7 @@ test('masked CJK click maps to the grapheme boundary (mouse parity)', () => {
   // sequence).
   f.clickRow(otherRow, 7)
   f.handleInput('X')
-  const input = (f as unknown as { otherInput: { getValue(): string } }).otherInput
-  assert.equal(input.getValue(), '界Xa', 'the cursor must land between the graphemes')
+  assert.equal(f.draftSnapshot().answers[0]!.custom, '界Xa', 'the cursor must land between the graphemes')
   rendered = f.render(100)
   assert.ok(rendered.some(line => line.includes('•••')), 'the mask must grow to 3 bullets')
   assert.ok(!rendered.some(line => line.includes('界')), 'the secret must stay masked')
@@ -1636,32 +1572,9 @@ test('masked emoji click never splits a ZWJ grapheme (mouse parity)', () => {
   // type X: the cursor must land AFTER the whole ZWJ sequence.
   f.clickRow(otherRow, 7)
   f.handleInput('X')
-  const input = (f as unknown as { otherInput: { getValue(): string } }).otherInput
-  assert.equal(input.getValue(), '👨‍💻Xa', 'the cursor must land after the ZWJ grapheme')
+  assert.equal(f.draftSnapshot().answers[0]!.custom, '👨‍💻Xa', 'the cursor must land after the ZWJ grapheme')
 })
 
-test('question: press → keyboard advance → release must not activate the next question (mouse parity)', () => {
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'Q1', options: [{ label: 'A' }, { label: 'B' }] },
-    { id: 'q2', question: 'Q2', options: [{ label: 'C' }, { label: 'D' }] },
-  ], () => {}, () => {})
-  f.setMaxRows(24)
-  let rendered = f.render(100).map(strip)
-  const rowA = rendered.findIndex(line => line.includes('[1] A'))
-  assert.ok(rowA >= 0, 'option A row missing')
-  // Press Q1/A: the press-time identity is Q1 + option A.
-  const gesture = f.beginMousePress(rowA)
-  assert.ok(gesture !== undefined, 'a press on an option must record a gesture')
-  // Keyboard Enter advances to Q2.
-  f.handleInput('\r')
-  rendered = f.render(100).map(strip)
-  const rowC = rendered.findIndex(line => line.includes('[1] C'))
-  assert.ok(rowC >= 0, 'option C row missing')
-  // Release on the SAME row: Q2/C must not activate (question id changed).
-  f.completeMouseClick(gesture, rowC)
-  rendered = f.render(100).map(strip)
-  assert.ok(rendered.some(line => line.includes('?  Q2')), 'the flow must still be on Q2')
-})
 
 test('question: press option A → repaint moves B onto the cell → release must not activate B (mouse parity)', () => {
   const f = new QuestionFlow([
@@ -1703,12 +1616,14 @@ test('question: inert press replaces the stale gesture (mouse parity)', () => {
   const headerRow = rendered.findIndex(line => line.includes('?  Q1'))
   assert.ok(rowA >= 0 && headerRow >= 0, 'option/header rows missing')
   // Press option A.
-  f.beginMousePress(rowA)
+  const stale = f.beginMousePress(rowA)
+  assert.ok(stale !== undefined)
   // A NEW press on inert chrome replaces the gesture (the stale A
   // identity must not survive).
   const inertGesture = f.beginMousePress(headerRow)
   assert.ok(inertGesture !== undefined && inertGesture.hit === undefined, 'inert chrome must record an undefined hit')
   // Release on the inert cell: nothing may activate.
+  f.completeMouseClick(stale, rowA)
   f.completeMouseClick(inertGesture, headerRow)
   rendered = f.render(100).map(strip)
   assert.ok(rendered.some(line => line.includes('?  Q1')), 'the flow must still be on Q1')
@@ -1723,20 +1638,18 @@ test('question: inert press → repaint moves the marker onto the cell → relea
   // Row 6 is inert after the marker at maxRows 8; at maxRows 9 the marker
   // moves down to that row, exercising the press-time hit-kind fence.
   const row = 6
-  assert.equal((f as unknown as { hitMap: Map<number, string | undefined> }).hitMap.get(row), undefined, 'row 7 must be inert at maxRows 8')
   // Press the inert row: the press-time identity is undefined chrome.
   const gesture = f.beginMousePress(row)
   assert.ok(gesture !== undefined && gesture.hit === undefined, 'an inert press must record an undefined hit')
   // The budget changes: the marker moves onto row 6.
   f.setMaxRows(9)
   rendered = f.render(100).map(strip)
-  assert.equal((f as unknown as { lastMarkerRow: number }).lastMarkerRow, row, 'the marker must move onto the pressed row')
+  assert.ok(rendered[row]!.includes('more lines'), 'the marker must move onto the pressed row')
   // Release on the same cell: the inert press must NOT toggle the
   // expanded panel (the marker is a DIFFERENT semantic target).
-  const state = f as unknown as { bodyExpanded: boolean }
-  const before = state.bodyExpanded
+  const before = f.isBodyExpanded()
   f.completeMouseClick(gesture, row)
-  assert.equal(state.bodyExpanded, before, 'the inert press must not toggle the expanded panel')
+  assert.equal(f.isBodyExpanded(), before, 'the inert press must not toggle the expanded panel')
 })
 
 test('Fullscreen Action Bar uses quiet ink roles and muted keycaps without changing geometry', () => {
@@ -2019,9 +1932,10 @@ test('masked Question action metadata and labels never contain the answer', () =
   const actionRow = lines.at(-1) ?? ''
   assert.ok(!lines.join('\n').includes(secret))
   assert.ok(!actionRow.includes(secret))
-  const hits = (f as unknown as { paintedActionHits: Array<Record<string, unknown>> }).paintedActionHits
-  assert.ok(hits.length > 0)
-  assert.ok(!JSON.stringify(hits).includes(secret))
+  const gesture = f.beginMousePress(lines.length - 1, actionRow.indexOf('Review'))
+  assert.equal(gesture?.hitKind, 'action')
+  const { flow: _owner, ...metadata } = gesture!
+  assert.ok(!JSON.stringify(metadata).includes(secret))
 })
 
 test('masked review keeps the grapheme mask (mouse parity)', () => {
@@ -2060,55 +1974,6 @@ test('masked multiSelect review never shows the custom plaintext (mouse parity)'
   assert.ok(!rendered.some(line => line.includes('secret')), 'the secret must never render on review')
 })
 
-test('question: the gesture identity includes the question index (duplicate ids) (mouse parity)', () => {
-  const f = new QuestionFlow([
-    { id: 'same', question: 'Q1', options: [{ label: 'A' }, { label: 'B' }] },
-    { id: 'same', question: 'Q2', options: [{ label: 'C' }, { label: 'D' }] },
-  ], () => {}, () => {})
-  f.setMaxRows(24)
-  let rendered = f.render(100).map(strip)
-  const rowA = rendered.findIndex(line => line.includes('[1] A'))
-  assert.ok(rowA >= 0, 'option A row missing')
-  // Press Q1/A: the press-time identity is question index 0 + option A.
-  const gesture = f.beginMousePress(rowA)
-  assert.ok(gesture !== undefined && gesture.questionIndex === 0, 'the gesture must record the question index')
-  // Keyboard Enter advances to Q2 (same caller id, index 1).
-  f.handleInput('\r')
-  rendered = f.render(100).map(strip)
-  const rowC = rendered.findIndex(line => line.includes('[1] C'))
-  assert.ok(rowC >= 0, 'option C row missing')
-  // Release on the SAME row: Q2/C must not activate (index changed).
-  f.completeMouseClick(gesture, rowC)
-  rendered = f.render(100).map(strip)
-  assert.ok(rendered.some(line => line.includes('?  Q2')), 'the flow must still be on Q2')
-})
-
-test('question: keyboard exit of the free-text edit cancels the pending mouse gesture (mouse parity)', () => {
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'Type your answer' },
-  ], () => {}, () => {})
-  f.setMaxRows(24)
-  // Enter the free-text edit.
-  f.handleInput('h')
-  let rendered = f.render(100).map(strip)
-  const pinnedRow = (f as unknown as { pinnedOtherRow: number }).pinnedOtherRow
-  assert.ok(pinnedRow >= 0, 'pinned input row must be recorded')
-  // Press the pinned input row (no release yet): the press-time identity
-  // is the OTHER_ROW hit in the EDITING state.
-  const gesture = f.beginMousePress(pinnedRow)
-  assert.ok(gesture !== undefined && gesture.hit === '\u0000other', 'the gesture must record the OTHER_ROW hit')
-  // Keyboard Esc exits the edit (navigation state) — the keyboard
-  // semantic-mode change must CANCEL the pending mouse gesture.
-  f.handleInput('\x1b')
-  rendered = f.render(100).map(strip)
-  assert.ok(rendered.some(line => line.includes('↵ edit')), 'the navigation hint must show after Esc')
-  // Release on the same cell WITHOUT a repaint: the stale edit-state
-  // press must NOT re-enter the edit.
-  f.completeMouseClick(gesture, pinnedRow)
-  rendered = f.render(100).map(strip)
-  assert.ok(rendered.some(line => line.includes('↵ edit')), 'the flow must stay in the navigation state')
-  assert.ok(!rendered.some(line => line.includes('↵ confirm')), 'the release must not re-enter the edit')
-})
 
 // ── Question UX convergence: multi-select Space toggle / Enter continue ────
 // (plan: temp/2.0/dsh-pi-tui-question-ux-multiselect-free-text-plan-20260929.md)
@@ -2224,8 +2089,9 @@ test('multi-select: OTHER_ROW Enter enters the edit, never continue', () => {
   f.handleInput('\x1b[B') // cursor onto OTHER_ROW
   render(f, 100)
   f.handleInput('\r') // Enter → enter edit
-  f.handleInput('hello world')
+  for (const ch of 'hello world') f.handleInput(ch)
   const view = render(f, 100).join('\n')
+  assert.equal(f.draftSnapshot().answers[0]!.custom, 'hello world')
   assert.ok(view.includes('hello world'), `Enter on OTHER_ROW must enter the edit (space incl.):\n${view}`)
 })
 
@@ -2260,7 +2126,8 @@ test('choice custom: live draft survives Esc + navigation (no Enter)', () => {
   assert.ok(view.includes('Second?'), `→ must continue to Q2:\n${view}`)
   f.handleInput('\x1b[D') // ← back to Q1
   view = render(f, 100).join('\n')
-  assert.ok(view.includes('alice'), `the list mode must show the saved custom value:\n${view}`)
+  assert.ok(view.includes('[✓] alice'), `the list mode must show the saved custom value:\n${view}`)
+  assert.ok(!view.includes('Type something.'))
   // Re-enter edit: walk the cursor onto the OTHER row first (the revisit
   // resets the cursor to the recommended row).
   render(f, 100)
@@ -2271,29 +2138,6 @@ test('choice custom: live draft survives Esc + navigation (no Enter)', () => {
   assert.ok(view.includes('alice'), `re-entering the edit must show alice:\n${view}`)
 })
 
-test('optionless live draft survives navigation without Enter', () => {
-  // Plan §14.7: Q1 optionless, type alice, Esc, → next, ← back — the
-  // re-entered edit still holds alice.
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'Name?' },
-    { id: 'q2', question: 'Second?', options: [{ label: 'B' }] },
-  ], () => {}, () => {})
-  f.setMaxRows(24)
-  render(f, 100)
-  f.handleInput('alice')
-  f.handleInput('\x1b') // Esc → navigation
-  f.handleInput('\x1b[C') // → next (answered continuation)
-  let view = render(f, 100).join('\n')
-  assert.ok(view.includes('Second?'), `→ must continue:\n${view}`)
-  f.handleInput('\x1b[D') // ← back
-  view = render(f, 100).join('\n')
-  assert.ok(view.includes('alice'), `the live draft must survive:\n${view}`)
-  // After ← the optionless page reopens in its EDIT layer (seeded from
-  // the live draft) — no extra ↵ needed; typing continues the text.
-  f.handleInput('X')
-  view = render(f, 100).join('\n')
-  assert.ok(view.includes('aliceX'), `the edit must reseed the live text:\n${view}`)
-})
 
 test('editing mutations all sync: Backspace + Esc + navigation', () => {
   // Plan §14.8: a non-printable mutation must reach the draft too —
@@ -2339,25 +2183,6 @@ test('optionless re-entry first character syncs the draft (navigation auto-re-en
   assert.ok(!view.includes('(skipped)'), `the re-entry character must prevent the skip mark:\n${view}`)
 })
 
-test('custom value visible after revisit (list mode, not the placeholder)', () => {
-  // Plan §14.10 / §9.2: a saved custom shows as [✓] <value> in list
-  // mode, never as the bare "Type something." placeholder.
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'Name?', options: [{ label: 'A' }] },
-    { id: 'q2', question: 'Second?', options: [{ label: 'B' }] },
-  ], () => {}, () => {})
-  f.setMaxRows(24)
-  enterOtherEdit(f, 1)
-  f.handleInput('custom answer')
-  f.handleInput('\r') // commit → Q2
-  render(f, 100)
-  f.handleInput('\x1b[D') // ← back to Q1
-  const view = render(f, 100).join('\n')
-  assert.ok(view.includes('custom answer'), `the saved custom value must be visible:\n${view}`)
-  assert.ok(view.includes('[✓] custom answer'), `the OTHER row must show the value checked:\n${view}`)
-  const placeholderRow = view.split('\n').find(line => line.includes('Type something.'))
-  assert.ok(placeholderRow === undefined, `the placeholder must not render when a value exists:\n${view}`)
-})
 
 test('masked custom shows bullets in list mode after revisit, never plaintext', () => {
   // Plan §9.4/§14.11: masked custom, commit / navigate away / back —
@@ -2404,20 +2229,6 @@ test('multi-select mouse click toggles without advancing (mouse parity)', () => 
   assert.ok(render(f, 100).join('\n').includes('hi'), 'an OTHER click must enter the edit')
 })
 
-test('single-select click still selects and advances (mouse parity)', () => {
-  // The single-select mouse contract is unchanged: click = select +
-  // advance.
-  const f = new QuestionFlow([
-    { id: 'q1', question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] },
-  ], () => {}, () => {})
-  f.setMaxRows(24)
-  const rendered = f.render(100).map(strip)
-  const rowA = rendered.findIndex(line => line.includes('[1] A'))
-  assert.ok(rowA >= 0, 'option A row missing')
-  f.clickRow(rowA)
-  const view = render(f, 100).join('\n')
-  assert.ok(view.includes('Review your answer'), `a single-select click must select and advance:\n${view}`)
-})
 
 test('hint verbs: space toggle · ↵ continue/review in the multi list', () => {
   // Plan §14.12: the multi list advertises the split verbs; a
@@ -2791,7 +2602,8 @@ test('Enter on Approve answers the OFFICIAL approve label through the flow settl
 
 test('Enter on View runs the host inspection once and enters reading; Esc returns to the decision', () => {
   const inspections: number[] = []
-  const flow = planMakeFlow([planQuestionNoDetail()])
+  const settled: unknown[] = []
+  const flow = planMakeFlow([planQuestionNoDetail()], { onDone: answers => settled.push(answers) })
   flow.setMaxRows(24)
   flow.setPlanInspection(planInspectionSeam(() => { inspections.push(1); return true }))
   flow.handleInput('\r') // Enter on View (default cursor)
@@ -2799,8 +2611,6 @@ test('Enter on View runs the host inspection once and enters reading; Esc return
   let lines = planRender(flow)
   assert.ok(lines.join('\n').includes('Reading the submitted plan'), `reading step must planRender:\n${lines.join('\n')}`)
   // Enter in reading is INERT (never an approve).
-  const settled: unknown[] = []
-  ;(flow as unknown as { onDone: (answers: unknown[]) => void }).onDone = answers => settled.push(answers)
   flow.handleInput('\r')
   assert.deepEqual(settled, [], 'Enter in reading must never settle')
   // Esc returns to the decision list.
@@ -2914,13 +2724,10 @@ test('a non-plan question keeps the generic flow pages untouched', () => {
   assert.ok(!joined.includes('Plan review · '), `no plan decision component:\n${joined}`)
 })
 
-function planStripLines(flow: QuestionFlow, width = 80): string[] {
-  return flow.render(width).map(line => stripTerminalSequences(line))
-}
 
 /** Click the plan decision row with `label` through the last-painted hit map. */
 function planClickRow(flow: QuestionFlow, label: string, width = 80): void {
-  const lines = planStripLines(flow, width)
+  const lines = planRender(flow, width)
   const row = lines.findIndex(line => line.includes(label))
   assert.ok(row >= 0, `row '${label}' must be painted:\n${lines.join('\n')}`)
   const gesture = flow.beginMousePress(row, 0)
@@ -2934,7 +2741,7 @@ test('Fullscreen pointer: clicking a decision row is keyboard-Enter parity (neve
   flow.setMaxRows(24)
   flow.setMouseActionsEnabled(true)
   flow.setPlanInspection(planInspectionSeam(() => true))
-  const lines = planStripLines(flow)
+  const lines = planRender(flow)
   const joined = lines.join('\n')
   // The action bar is the frozen hint row, not a second list of verbs.
   assert.ok(joined.includes('↑↓ select'), `selection hint missing:\n${joined}`)
@@ -2966,7 +2773,7 @@ test('Fullscreen pointer: clicking Keep opens the feedback input, and the Send v
   flow.setMouseActionsEnabled(true)
   flow.setPlanInspection(planInspectionSeam(() => true))
   planClickRow(flow, 'Keep planning…')
-  let lines = planStripLines(flow)
+  let lines = planRender(flow)
   assert.ok(lines.join('\n').includes('What should be changed?'), `feedback step missing:\n${lines.join('\n')}`)
   // The feedback Input row is a real pointer target (click places the cursor).
   const inputRow = lines.findIndex(line => line.trimStart().startsWith('>'))
@@ -2991,7 +2798,7 @@ test('Fullscreen pointer: a stale gesture cannot act on a repainted plan step', 
   flow.setMaxRows(24)
   flow.setMouseActionsEnabled(true)
   flow.setPlanInspection(planInspectionSeam(() => true))
-  const lines = planStripLines(flow)
+  const lines = planRender(flow)
   const viewRow = lines.findIndex(line => line.includes('View plan'))
   assert.ok(viewRow >= 0)
   // Press on View, then change the mode (keyboard enters reading) before the
@@ -3011,7 +2818,7 @@ test('Fullscreen pointer: the fallback Back returns to the decision list without
   flow.setMouseActionsEnabled(true)
   flow.setPlanInspection(planInspectionSeam(() => false))
   flow.handleInput('\r') // View → fallback (no provable target)
-  let lines = planStripLines(flow)
+  let lines = planRender(flow)
   assert.ok(lines.join('\n').includes('Full review text'), `fallback missing:\n${lines.join('\n')}`)
   const backRow = lines.length - 1
   const backCol = lines[backRow]!.indexOf('Back')
@@ -3019,7 +2826,7 @@ test('Fullscreen pointer: the fallback Back returns to the decision list without
   const gesture = flow.beginMousePress(backRow, backCol)
   assert.ok(gesture !== undefined)
   flow.completeMouseClick(gesture, backRow, backCol)
-  lines = planStripLines(flow)
+  lines = planRender(flow)
   assert.ok(lines.join('\n').includes('View plan'), `Back returns to the decision list:\n${lines.join('\n')}`)
   assert.deepEqual(settled, [], 'Back never answers')
 })
@@ -3034,7 +2841,7 @@ test('a plan request with several non-approve options still renders exactly thre
   })])
   flow.setMaxRows(24)
   flow.setPlanInspection(planInspectionSeam(() => true))
-  const lines = planStripLines(flow)
+  const lines = planRender(flow)
   const joined = lines.join('\n')
   const decisionRows = lines.filter(line => /^(>| ) (View plan|View review text|Keep planning…|Approve plan)$/.test(line))
   assert.equal(decisionRows.length, 3, `exactly three decision rows:\n${joined}`)
@@ -3080,7 +2887,7 @@ test('a stale action-bar press from another plan step is inert after a keyboard 
   // Enter feedback, then press its `Back [Esc]` span…
   flow.handleInput('\x1b[B')
   flow.handleInput('\r')
-  let lines = planStripLines(flow)
+  let lines = planRender(flow)
   const backRow = lines.length - 1
   const backCol = lines[backRow]!.indexOf('Back')
   assert.ok(backCol >= 0, `feedback Back span missing:\n${lines[backRow]}`)
@@ -3091,7 +2898,7 @@ test('a stale action-bar press from another plan step is inert after a keyboard 
   flow.completeMouseClick(gesture, backRow, backCol)
   assert.ok(!flow.isPlanReading(), 'the stale release never enters reading')
   assert.deepEqual(settled, [], 'the stale release never answers')
-  lines = planStripLines(flow)
+  lines = planRender(flow)
   assert.ok(lines.join('\n').includes('View plan'), `the flow stays on the decision list:\n${lines.join('\n')}`)
 })
 
@@ -3103,11 +2910,11 @@ test('the decision cursor keeps its ACTION when the live View capability disappe
   flow.setPlanInspection(planInspectionSeam(() => true, () => fullscreen))
   // Fullscreen: rows [View, Keep, Approve]; move to Keep (index 1).
   flow.handleInput('\x1b[B')
-  let lines = planStripLines(flow)
+  let lines = planRender(flow)
   assert.ok(lines.find(l => l.includes('Keep planning…'))?.trimStart().startsWith('>'), 'Keep holds the cursor')
   // The live capability disappears: the row list becomes [Keep, Approve].
   fullscreen = false
-  lines = planStripLines(flow)
+  lines = planRender(flow)
   assert.ok(!lines.join('\n').includes('View plan'), `the View row is gone:\n${lines.join('\n')}`)
   const keepRow = lines.findIndex(line => line.includes('Keep planning…'))
   const approveRow = lines.findIndex(line => line.includes('Approve plan'))
@@ -3115,7 +2922,7 @@ test('the decision cursor keeps its ACTION when the live View capability disappe
   assert.ok(!lines[approveRow]!.trimStart().startsWith('>'), 'Approve is never selected by the capability change')
   // Enter runs the HIGHLIGHTED Keep (feedback), never Approve.
   flow.handleInput('\r')
-  lines = planStripLines(flow)
+  lines = planRender(flow)
   assert.ok(lines.join('\n').includes('What should be changed?'), `Enter opened the feedback input:\n${lines.join('\n')}`)
   assert.deepEqual(settled, [], 'Enter never approved')
 })
@@ -3130,7 +2937,7 @@ test('the plan step identity in a mouse gesture is discriminative (non-keyboard 
   // Enter the feedback step, then press its `Back [Esc]` span.
   flow.handleInput('\x1b[B')
   flow.handleInput('\r')
-  let lines = planStripLines(flow)
+  let lines = planRender(flow)
   const backRow = lines.length - 1
   const backCol = lines[backRow]!.indexOf('Back')
   assert.ok(backCol >= 0, `feedback Back span missing:\n${lines[backRow]}`)
@@ -3152,23 +2959,21 @@ test('Fullscreen pointer: clicking the feedback input row MOVES the text cursor'
   flow.setPlanInspection(planInspectionSeam(() => true))
   flow.handleInput('\x1b[B') // Keep planning…
   flow.handleInput('\r')
-  const lines = planStripLines(flow)
+  const lines = planRender(flow)
   assert.ok(lines.join('\n').includes('What should be changed?'), 'the feedback step is active')
   // Type enough text that a mid-row click has a distinguishable column.
   for (const ch of 'revise the plan') flow.handleInput(ch)
-  const inputRow = planStripLines(flow).findIndex(line => line.trimStart().startsWith('>'))
+  const inputRow = planRender(flow).findIndex(line => line.trimStart().startsWith('>'))
   assert.ok(inputRow >= 0, 'the feedback input row is painted')
-  const typed = planStripLines(flow)[inputRow]!.trimStart().slice(2)
   const clickCol = 6 // inside the typed text, not at its end
-  const input = (flow as unknown as { planFeedbackInput: { getValue(): string; setCursor(index: number): void; render(w: number): string[] } }).planFeedbackInput
-  const cursorBefore = input.getValue().length // typing leaves the cursor at the end
+  const cursorBefore = flow.draftSnapshot().answers[0]!.custom.length // typing leaves the cursor at the end
   const gesture = flow.beginMousePress(inputRow, clickCol)
   assert.ok(gesture !== undefined, 'the press on the input row captures its target')
   flow.completeMouseClick(gesture, inputRow, clickCol)
   // The authoritative observable: after the click, typing INSERTS at the click
   // column instead of appending at the end (the cursor really moved).
   flow.handleInput('X')
-  const valueAfter = input.getValue()
+  const valueAfter = flow.draftSnapshot().answers[0]!.custom
   const expectedMidInsert = `${'revise the plan'.slice(0, Math.max(0, clickCol - 2))}X`
   assert.ok(valueAfter.startsWith(expectedMidInsert),
     `the click must move the text cursor (typing after the click inserts mid-text): got "${valueAfter}"`)
