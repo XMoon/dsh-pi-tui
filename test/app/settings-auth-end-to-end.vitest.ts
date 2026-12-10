@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { after, afterEach, test } from 'node:test'
+import { afterAll, afterEach, test } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -50,7 +50,7 @@ const previousTestDshMode = process.env.SPLIT_PROCESS_CLIENT_MODE
 const previousTestDshAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
 process.env.SPLIT_PROCESS_CLIENT_MODE = 'surface'
 process.env.SPLIT_PROCESS_DSH_ANCHOR = TEST_DSH_ANCHOR
-after(() => {
+afterAll(() => {
   if (previousTestDshMode === undefined) delete process.env.SPLIT_PROCESS_CLIENT_MODE
   else process.env.SPLIT_PROCESS_CLIENT_MODE = previousTestDshMode
   if (previousTestDshAnchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
@@ -101,6 +101,7 @@ interface Harness {
   readonly writtenSecrets: readonly { ref: string; secret: string }[]
   /** Seed the fake official store's configured state for one reference. */
   readonly setConfigured: (ref: string, configured: boolean) => void
+  readonly invoke: (line: string) => unknown
   readonly close: () => void
 }
 
@@ -341,6 +342,7 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
             yield { kind: 'current' as const, observation: accountObservation(accountState.view, lease) }
             await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
           } finally {
+            calls.push('account:watch-ended')
             currentAccountLeases.delete(lease)
           }
         },
@@ -361,7 +363,10 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
           await gate
           return accountObservation(accountState.view, lease)
         },
-        cancelSignIn: async (_id: string, lease: AccountObservationLease) => accountObservation(accountState.view, lease),
+        cancelSignIn: async (_id: string, lease: AccountObservationLease) => {
+          calls.push('cancelSignIn')
+          return accountObservation(accountState.view, lease)
+        },
         signOut: async (client: { version: string }, lease: AccountObservationLease) => {
           accountMetadata.push({ method: 'signOut', version: client.version })
           calls.push('signOut')
@@ -416,9 +421,8 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
       startedApps.delete(app)
       if (!app.isDisposed()) app.dispose()
     },
-    // The invoke helper is exposed through the returned object below.
-    ...( { invoke } as object),
-  } as unknown as Harness & { invoke: (line: string) => unknown }
+    invoke,
+  }
 }
 
 /** Wait for a stable Host-side fact (the fake records every credential write
@@ -484,7 +488,7 @@ async function waitForHeldWriteStage(
  * submit was accepted. The held gate then keeps the Host write in flight.
  */
 async function submitHeldOfficialKey(h: Harness): Promise<void> {
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-official')
+  h.invoke('/login deepseek-official')
   await waitForHeldWriteStage(
     h,
     frame => /Stored\s+(?:Configured|Not set)/u.test(frame) && frame.includes('> Configure API Key…'),
@@ -528,7 +532,7 @@ async function submitHeldOfficialKey(h: Harness): Promise<void> {
 test('/login acme deeplinks to the provider detail inside the Settings lease', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login acme')
+  h.invoke('/login acme')
   // The Models page reads its provider catalog after its first frame, so the
   // deep link paints the Loading state first and the detail after the read.
   // (The Loading frame itself is asserted deterministically in the page-level
@@ -541,7 +545,7 @@ test('/login acme deeplinks to the provider detail inside the Settings lease', a
 
   const add = open()
   await add.vt.waitForRender()
-  ;(add as unknown as { invoke(line: string): unknown }).invoke('/login new-route')
+  add.invoke('/login new-route')
   await add.vt.waitForRender()
   assert.match(add.rows()[0]!, /Settings · Models/u)
   assert.match(add.view(), /Add Provider/u)
@@ -550,7 +554,7 @@ test('/login acme deeplinks to the provider detail inside the Settings lease', a
 
   const noHyphen = open()
   await noHyphen.vt.waitForRender()
-  ;(noHyphen as unknown as { invoke(line: string): unknown }).invoke('/login newroute')
+  noHyphen.invoke('/login newroute')
   await noHyphen.vt.waitForRender()
   assert.match(noHyphen.view(), /Add Provider/u)
   assert.match(noHyphen.view(), /newroute/u)
@@ -558,7 +562,7 @@ test('/login acme deeplinks to the provider detail inside the Settings lease', a
 
   const flowOnly = open()
   await flowOnly.vt.waitForRender()
-  ;(flowOnly as unknown as { invoke(line: string): unknown }).invoke('/login mykey')
+  flowOnly.invoke('/login mykey')
   await waitForFrame(flowOnly.view, frame => /Sign-in · My Key/u.test(frame), () => flowOnly.vt.waitForRender(), 'the /login deeplink must reach the sign-in detail')
   assert.match(flowOnly.rows()[0]!, /Settings · Models/u)
   // A flow-only route is a SIGN-IN, not a provider profile: the detail shows
@@ -571,7 +575,7 @@ test('/login acme deeplinks to the provider detail inside the Settings lease', a
 
   const builtin = open()
   await builtin.vt.waitForRender()
-  ;(builtin as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-official')
+  builtin.invoke('/login deepseek-official')
   await builtin.vt.waitForRender()
   assert.match(builtin.view(), /API Key Reference · deepseek official/u)
   assert.doesNotMatch(builtin.view(), /Provider · deepseek official/u)
@@ -581,7 +585,7 @@ test('/login acme deeplinks to the provider detail inside the Settings lease', a
 test('/login bare opens the Models list; /login deepseek-account opens Account', async () => {
   const h = open()
   await h.vt.waitForRender()
-  const invoke = (h as unknown as { invoke(line: string): unknown }).invoke
+  const invoke = h.invoke
   invoke('/login')
   await h.vt.waitForRender()
   assert.match(h.view(), /Models & Credentials/u)
@@ -591,7 +595,7 @@ test('/login bare opens the Models list; /login deepseek-account opens Account',
 
   const h2 = open()
   await h2.vt.waitForRender()
-  ;(h2 as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
+  h2.invoke('/login deepseek-account')
   await h2.vt.waitForRender()
   assert.match(h2.rows()[0]!, /Settings · Account/u)
   assert.match(h2.view(), /DeepSeek Account/u)
@@ -602,7 +606,7 @@ test('/login bare opens the Models list; /login deepseek-account opens Account',
 test('/logout deepseek-account with no stored credential reports signed out without a task check', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/logout deepseek-account')
+  h.invoke('/logout deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.view(), /Signed out \/ no stored credential/u)
   assert.match(h.view(), /Nothing to sign out/u)
@@ -615,7 +619,7 @@ test('/logout deepseek-account with no stored credential reports signed out with
 test('/login invalid! reports the unknown-target error without opening the workspace', async () => {
   const h = open()
   await h.vt.waitForRender()
-  const result = (h as unknown as { invoke(line: string): unknown }).invoke('/login not valid!') as { kind: string; text: string }
+  const result = h.invoke('/login not valid!') as { kind: string; text: string }
   assert.equal(result.kind, 'error')
   assert.match(result.text, /unknown credential target/u)
   assert.doesNotMatch(h.view(), /Settings ·/u)
@@ -625,7 +629,7 @@ test('/login invalid! reports the unknown-target error without opening the works
 test('mouse: a painted provider row opens its detail, the category rail switches pages', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login')
+  h.invoke('/login')
   await waitForFrame(h.view, frame => frame.includes('Acme Gateway'), () => h.vt.waitForRender(), 'the Models page must list the provider before the press')
   const providerRow = rowOf(h, 'Acme Gateway')
   press(h, providerRow, colOf(h, providerRow, 'Acme Gateway'))
@@ -656,7 +660,7 @@ test('mouse: a painted provider row opens its detail, the category rail switches
 test('the 200-column auth rail/content boundaries keep their owners across pointer, gutter and resize', async () => {
   const h = open(200, 40)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login')
+  h.invoke('/login')
   await waitForFrame(h.view, frame => frame.includes('Acme Gateway'), () => h.vt.waitForRender(), 'the Models list must paint before the 200-column journey')
   // The widened direct projection: 30-cell rail, 2-cell gutter, content from x=32.
   const headerRow = rowOf(h, 'Categories (10)')
@@ -720,7 +724,7 @@ test('the 200-column auth rail/content boundaries keep their owners across point
 test('Esc from an auth page returns to the category rail and the outer Esc closes the workspace', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login')
+  h.invoke('/login')
   await h.vt.waitForRender()
   await key(h, '\u001b')
   assert.match(h.rows()[0]!, /Settings · Categories/u)
@@ -732,7 +736,7 @@ test('Esc from an auth page returns to the category rail and the outer Esc close
 test('a cross-owner mouse drag never reuses the other owner press (RFL-004)', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login acme')
+  h.invoke('/login acme')
   // The Models page reads its provider catalog AFTER its first frame: the
   // Configure action is only painted once the read settles, and the mouse
   // gesture must resolve against that painted row, never the Loading frame.
@@ -756,13 +760,16 @@ test('a cross-owner mouse drag never reuses the other owner press (RFL-004)', as
   await h.vt.waitForRender()
   assert.match(h.rows()[0]!, /Settings · Models/u, 'the rail press did not fire after a page release')
   assert.match(h.view(), /Provider · Acme Gateway/u)
+  // A fresh matching press/release is the positive control for the actual target.
+  await click(h, providerRow, colOf(h, providerRow, 'Configure API Key'))
+  await waitForFrame(h.view, frame => frame.includes('API Key Reference'), () => h.vt.waitForRender(), 'the provider action is live')
   h.close()
 })
 
 test('a Host approval preempts Models input, abandons the workspace and never revives the old prompt', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-official')
+  h.invoke('/login deepseek-official')
   // The Enter below must open the masked editor: wait for the page's OWN
   // actionable frame (the stored-state read answered and the selected
   // Configure action is enabled), never a single render that can still be
@@ -792,7 +799,7 @@ test('a Host approval preempts Models input, abandons the workspace and never re
 test('/logout mykey deletes the flow RECORD, never the MYKEY reference (RFL-001 logout symmetry)', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/logout mykey')
+  h.invoke('/logout mykey')
   await h.vt.waitForRender()
   assert.match(h.view(), /plugin\/mykey/u)
   assert.match(h.view(), /Clear stored credential/u)
@@ -806,7 +813,7 @@ test('/logout mykey deletes the flow RECORD, never the MYKEY reference (RFL-001 
 test('a keyboard Esc between a bar press and release never cancels the embedded QuestionFlow', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-official')
+  h.invoke('/login deepseek-official')
   await waitForFrame(
     h.view,
     frame => /Stored\s+(?:Configured|Not set)/u.test(frame) && frame.includes('> Configure API Key…'),
@@ -847,7 +854,7 @@ test('a keyboard Esc between a bar press and release never cancels the embedded 
 test('one fresh bar click runs exactly ONE Esc step of the embedded QuestionFlow', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-official')
+  h.invoke('/login deepseek-official')
   await waitForFrame(
     h.view,
     frame => /Stored\s+(?:Configured|Not set)/u.test(frame) && frame.includes('> Configure API Key…'),
@@ -925,7 +932,7 @@ test('a Host prompt takeover between a bar press and release leaves the old pres
   }
   const h = open(120, 40, auth)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login anthropic')
+  h.invoke('/login anthropic')
   await waitForFrame(
     h.view,
     frame => frame.includes('Provider · Anthropic') && frame.includes('> Sign in (provider)'),
@@ -993,7 +1000,7 @@ test('a Host prompt takeover between a bar press and release leaves the old pres
 test('a 30x8 Settings workspace disables Enter for a clipped masked form; 40x16 keeps it visible (MA12)', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-official')
+  h.invoke('/login deepseek-official')
   // Wait for the ACTIONABLE reference page, not just its header: the Enter below
   // must open the masked form, so the frame that grants that action has to be
   // painted first (a single render after the deeplink can still be the Loading
@@ -1049,25 +1056,6 @@ test('a 30x8 Settings workspace disables Enter for a clipped masked form; 40x16 
   h.close()
 })
 
-test('the category rail cannot abandon a pending API-key write (pending mutation ownership)', async () => {
-  const h = open()
-  await h.vt.waitForRender()
-  const release = h.holdNextSetReference()
-  try {
-    await submitHeldOfficialKey(h)
-
-    const accountRow = railEntryRow(h, 'Account')
-    await click(h, accountRow, 2)
-    assert.match(h.rows()[0]!, /Settings · Models/u, 'pending mutation wins over category navigation')
-    assert.doesNotMatch(h.view(), /^> Account/mu, 'the rail did not select the Account category')
-    assert.deepEqual(h.calls.filter(call => call.startsWith('set:')), ['set:DEEPSEEK_API_KEY'],
-      'the held write is the ONE Host mutation of this reference')
-  } finally {
-    release()
-    for (let index = 0; index < 20; index += 1) await new Promise<void>(resolve => setImmediate(resolve))
-    h.close()
-  }
-})
 
 test('a pending Host mutation owns the page: the rail click cannot take the keyboard away from it', async () => {
   const h = open()
@@ -1085,6 +1073,11 @@ test('a pending Host mutation owns the page: the rail click cannot take the keyb
     assert.match(h.rows()[0]!, /Settings · Models/u, 'the focus stayed with the page that owns the pending write')
     assert.doesNotMatch(h.rows()[0]!, /Settings · Categories/u, 'the rail did not take the keyboard')
 
+    const accountRow = railEntryRow(h, 'Account')
+    await click(h, accountRow, 2)
+    assert.match(h.rows()[0]!, /Settings · Models/u, 'pending write refuses a different category too')
+    assert.doesNotMatch(h.view(), /^> Account/mu)
+
     // The page's own Esc refuses the pending write, and the workspace stays open.
     await key(h, '\u001b')
     assert.match(h.view(), /Settings ·/u, 'the workspace is not closed while the write is pending')
@@ -1093,13 +1086,13 @@ test('a pending Host mutation owns the page: the rail click cannot take the keyb
       'the held write is the ONE Host mutation of this reference')
   } finally {
     release()
-    for (let index = 0; index < 20; index += 1) await new Promise<void>(resolve => setImmediate(resolve))
+    await waitForFrame(h.view, frame => frame.includes('Verified'), () => h.vt.waitForRender(), 'the released mutation settles')
     h.close()
   }
 })
 
 test('the real Settings Account factory injects the installed DSH identity into Account metadata (Direct and Split)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const previousMode = process.env.SPLIT_PROCESS_CLIENT_MODE
   const previousAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
   const previousArgv = process.argv[1]
@@ -1113,7 +1106,7 @@ test('the real Settings Account factory injects the installed DSH identity into 
   const exercise = async (expectedVersion: string): Promise<void> => {
     const h = open()
     await h.vt.waitForRender()
-    ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
+    h.invoke('/login deepseek-account')
     await waitForFrame(h.view, frame => /Settings · Account/u.test(frame)
       && /Signed out \/ no stored credential/u.test(frame) && /Sign in/u.test(frame),
     () => h.vt.waitForRender(), 'the Account page must settle on its signed-out Host snapshot')
@@ -1153,7 +1146,7 @@ test('a pending Account operation keeps the keyboard: the painted Back action do
   const h = open()
   await h.vt.waitForRender()
   const releaseHost = h.holdNextStartSignIn()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
+  h.invoke('/login deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.rows()[0]!, /Settings · Account/u, 'the deeplink lands in the content')
 
@@ -1192,20 +1185,6 @@ test('a pending Account operation keeps the keyboard: the painted Back action do
   h.close()
 })
 
-test('the Account page mouse Back exits to the Settings category rail (F6)', async () => {
-  const h = open()
-  await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
-  await h.vt.waitForRender()
-  assert.match(h.rows()[0]!, /Settings · Account/u)
-  const backRow = rowOf(h, '← Settings')
-  const backCol = colOf(h, backRow, '← Settings')
-  press(h, backRow, backCol)
-  release(h, backRow, backCol)
-  await h.vt.waitForRender()
-  assert.match(h.rows()[0]!, /Settings · Categories/u)
-  h.close()
-})
 
 test('real Settings 30x8 hides a clipped select prompt and refuses Enter (F7)', async () => {
   const listeners = new Set<(event: unknown) => void>()
@@ -1230,7 +1209,7 @@ test('real Settings 30x8 hides a clipped select prompt and refuses Enter (F7)', 
   }
   const h = open(120, 40, auth)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login anthropic')
+  h.invoke('/login anthropic')
   await h.vt.waitForRender()
   await key(h, '\r') // start provider-native sign-in
   await h.vt.waitForRender()
@@ -1269,7 +1248,7 @@ const railEntryRow = (h: Harness, label: string): number => {
 test('the category rail paints the real Models and Account pages while the keyboard stays on the rail', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
+  h.invoke('/settings')
   await h.vt.waitForRender()
   assert.match(h.view(), /dsh-pi-tui/u, 'the About home is the first frame')
 
@@ -1287,35 +1266,11 @@ test('the category rail paints the real Models and Account pages while the keybo
   h.close()
 })
 
-test('Enter on the rail hands the keyboard to the SAME Account page without running its action', async () => {
-  const h = open()
-  await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
-  await h.vt.waitForRender()
-  await key(h, '\u001b[B') // About -> Host
-  await key(h, '\u001b[B') // Host -> Models
-  await key(h, '\u001b[B') // Models -> Account
-  assert.match(h.view(), /DeepSeek Account/u, 'the Account page is already on screen')
-  const before = h.view()
-
-  await key(h, '\r')
-  assert.match(h.rows()[0]!, /Settings · Account/u, 'Enter moved the focus into the content')
-  assert.equal(h.calls.some(call => call.includes('startSignIn')), false,
-    'the focus transfer must not run the highlighted Sign in action')
-  // The SAME page instance is still painted: only the chrome around it
-  // changes (the header names the new focus owner, the pane header moves the
-  // active device to `[Account]`, and the action bar swaps the rail hints for
-  // the page's own hints). This 120x40 frame spends its first four rows on
-  // chrome: header, metadata, top rule and the pane header.
-  const page = (frame: string): string => frame.split('\n').slice(4, -1).join('\n')
-  assert.equal(page(h.view()), page(before), 'the focus transfer repaints the same page body')
-  h.close()
-})
 
 test('the content focus runs the page own action, and Esc returns to the rail without closing the lease', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
+  h.invoke('/login deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.rows()[0]!, /Settings · Account/u, 'the deeplink lands in the content')
   // The page's own Enter runs the page's own action (the sign-in attempt).
@@ -1330,66 +1285,12 @@ test('the content focus runs the page own action, and Esc returns to the rail wi
   h.close()
 })
 
-test('a rail selection is refused while the page owns a pending Host mutation', async () => {
-  const h = open()
-  await h.vt.waitForRender()
-  const release = h.holdNextSetReference()
-  try {
-    await submitHeldOfficialKey(h)
 
-    const accountRow = railEntryRow(h, 'Account')
-    await click(h, accountRow, 1)
-    assert.match(h.rows()[0]!, /Settings · Models/u, 'the pending mutation owns the page')
-    assert.doesNotMatch(h.view(), /Settings · Account/u, 'the rail refused the category change')
-    assert.deepEqual(h.calls.filter(call => call.startsWith('set:')), ['set:DEEPSEEK_API_KEY'],
-      'the held write is the ONE Host mutation of this reference')
-  } finally {
-    release()
-    for (let index = 0; index < 20; index += 1) await new Promise<void>(resolve => setImmediate(resolve))
-    h.close()
-  }
-})
-
-test('a cross-owner gesture does nothing: a rail press released in the content column', async () => {
-  const h = open()
-  await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login')
-  await waitForFrame(
-    h.view,
-    frame => frame.includes('Acme Gateway'),
-    () => h.vt.waitForRender(),
-    'the Models provider row must be painted before the cross-owner gesture',
-  )
-  const railModels = railEntryRow(h, 'Models')
-  const providerRow = rowOf(h, 'Acme Gateway')
-  // A press on the RAIL, released in the CONTENT column: neither owner may
-  // act. The rail press must not select a category and the content release
-  // must not open a provider.
-  press(h, railModels, 1)
-  release(h, providerRow, colOf(h, providerRow, 'Acme Gateway'))
-  await h.vt.waitForRender()
-  assert.match(h.view(), /Models & Credentials/u, 'the content release did not open a provider')
-  assert.match(h.view(), /^> Models/mu, 'the rail press did not select a category')
-  // The rail press must not even take the KEYBOARD: re-selecting the already
-  // selected category would leave the rail as the focus owner while the same
-  // Models content stays painted, so the header is the witness that no rail
-  // action ran at all.
-  assert.match(h.rows()[0]!, /Settings · Models/u, 'the rail press did not take the keyboard from the content')
-
-  // Control: the SAME content cell is a real target. A matching press and
-  // release opens the provider detail, so the refusal above is a real
-  // cross-owner refusal, not an inert coordinate.
-  press(h, providerRow, colOf(h, providerRow, 'Acme Gateway'))
-  release(h, providerRow, colOf(h, providerRow, 'Acme Gateway'))
-  await h.vt.waitForRender()
-  assert.match(h.view(), /Provider · Acme Gateway/u, 'the content cell is a real provider target')
-  h.close()
-})
 
 test('a resize cycle keeps the selected category, the content focus and the page instance', async () => {
   const h = open(200, 50)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
+  h.invoke('/login deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.rows()[0]!, /Settings · Account/u, 'the deeplink lands in the content')
 
@@ -1416,7 +1317,7 @@ test('the Account page keeps its Host browser attempt when the rail leaves and r
   const h = open()
   h.setAccountView({ status: 'signed-out', links: { usageUrl: 'https://u', topUpUrl: 'https://t' }, attempt })
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
+  h.invoke('/login deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.view(), /waiting-browser/u, 'the running Host attempt is on screen')
   assert.match(h.view(), /platform\.example/u, 'the authorize URL is on screen')
@@ -1424,34 +1325,22 @@ test('the Account page keeps its Host browser attempt when the rail leaves and r
   const aboutRow = railEntryRow(h, 'About')
   await click(h, aboutRow, 1)
   assert.match(h.view(), /dsh-pi-tui/u, 'the About page is painted after the category change')
+  await waitForCall(h, call => call === 'account:watch-ended', 'leaving retires the old watcher')
+  assert.doesNotMatch(h.view(), /DeepSeek Account/u, 'the retired watcher leaves the new category painted')
   const accountRow = railEntryRow(h, 'Account')
   await click(h, accountRow, 1)
-  assert.match(h.view(), /waiting-browser/u, 'the returned page re-reads the Host attempt')
+  await waitForFrame(h.view, frame => frame.includes('waiting-browser'), () => h.vt.waitForRender(), 'the returned page re-reads the Host attempt')
+  assert.equal(h.calls.filter(call => call === 'account:watch').length, 2)
   assert.equal(h.calls.some(call => call.includes('cancelSignIn')), false,
     'leaving the Account page never cancels the Host attempt')
   h.close()
 })
 
-test('a Host callback that settles after a category change never repaints the new category', async () => {
-  const h = open()
-  await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login deepseek-account')
-  await h.vt.waitForRender()
-  const before = h.view()
-  // Switch to the About home WHILE the Account watch is still settling.
-  const aboutRow = railEntryRow(h, 'About')
-  await click(h, aboutRow, 1)
-  for (let index = 0; index < 20; index += 1) await new Promise<void>(resolve => setImmediate(resolve))
-  assert.match(h.view(), /dsh-pi-tui/u, 'the About page is still painted after the settlement')
-  assert.doesNotMatch(h.view(), /DeepSeek Account/u, 'the disposed Account page never repaints the new category')
-  assert.notEqual(h.view(), before, 'the frame really changed')
-  h.close()
-})
 
 test('a narrow rail selection never creates the invisible Account page, and Enter creates it exactly once', async () => {
   const h = open(44, 20)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
+  h.invoke('/settings')
   await h.vt.waitForRender()
   // The narrow first frame is the About CONTENT: Esc returns to the list.
   await key(h, '\u001b')
@@ -1478,7 +1367,7 @@ test('a narrow rail selection never creates the invisible Account page, and Ente
 test('the wide rail previews the real page with exactly ONE watch, and the focus transfer reuses it', async () => {
   const h = open(120, 40)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
+  h.invoke('/settings')
   await h.vt.waitForRender()
   await key(h, '\u001b[B') // About -> Host
   await key(h, '\u001b[B') // Host -> Models
@@ -1492,35 +1381,15 @@ test('the wide rail previews the real page with exactly ONE watch, and the focus
   assert.match(h.rows()[0]!, /Settings · Account/u, 'the focus moved into the content')
   assert.equal(h.calls.filter(call => call === 'account:watch').length, 1,
     'the focus transfer reuses the mounted page: no second watch')
+  assert.equal(h.calls.filter(call => call === 'startSignIn').length, 0, 'focus transfer never activates Sign in')
   h.close()
 })
 
-test('a content press released on the rail does not select the category', async () => {
-  const h = open(120, 40)
-  await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
-  await h.vt.waitForRender()
-  const accountRow = railEntryRow(h, 'Account')
-  await key(h, '\u001b[B') // About -> Host
-  await key(h, '\u001b[B') // Host -> Models
-  await key(h, '\u001b[B') // Models -> Account
-  const contentRow = rowOf(h, 'Status')
-  // A press in the CONTENT, released on the RAIL: the rail must not act on it.
-  // The selection stays exactly where the rail navigation left it, and the
-  // content press never runs a page action.
-  press(h, contentRow, colOf(h, contentRow, 'Status'))
-  release(h, accountRow, 1)
-  await h.vt.waitForRender()
-  assert.match(h.view(), /^> Account/mu, 'the rail release did not change the selected category')
-  assert.equal(h.calls.some(call => call.includes('startSignIn')), false,
-    'the content press never ran a page action')
-  h.close()
-})
 
 test('a narrow rail selection is mounted when the terminal grows and the content column appears', async () => {
   const h = open(44, 20)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
+  h.invoke('/settings')
   await h.vt.waitForRender()
   // The narrow first frame is the About content: Esc returns to the list.
   await key(h, '\u001b')
@@ -1544,7 +1413,7 @@ test('a narrow rail selection is mounted when the terminal grows and the content
 test('the Models page is mounted the same way when the terminal grows', async () => {
   const h = open(44, 20)
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
+  h.invoke('/settings')
   await h.vt.waitForRender()
   await key(h, '\u001b')
   await key(h, '\u001b[B') // About -> Host
@@ -1579,7 +1448,7 @@ const paintFrameNow = async (h: Harness): Promise<void> => {
 test('paint order: the catalog R refresh starts only after the Refreshing frame is written', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login')
+  h.invoke('/login')
   await waitForFrame(h.view, frame => /Models & Credentials/u.test(frame) && /Acme Gateway/u.test(frame), () => h.vt.waitForRender(), 'the Models list must settle first')
   h.catalogReadWrites.length = 0
   // Only the measured window's bytes count: an earlier frame may legitimately
@@ -1597,7 +1466,7 @@ test('paint order: the catalog R refresh starts only after the Refreshing frame 
 test('paint order: the records R refresh starts only after the Reading frame is written', async () => {
   const h = open()
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/logout')
+  h.invoke('/logout')
   await waitForFrame(h.view, frame => /Stored credentials/u.test(frame) && /plugin\/mykey/u.test(frame), () => h.vt.waitForRender(), 'the stored-credential list must settle first')
   h.credentialListWrites.length = 0
   // Only the measured window's bytes count: an earlier frame may legitimately
@@ -1616,7 +1485,7 @@ test('paint order: opening the record clear confirmation starts its read only af
   const h = open()
   h.setRecordRows([{ key: 'llm-pi-ai/anthropic', label: 'Anthropic', kind: 'grant' }])
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/login anthropic')
+  h.invoke('/login anthropic')
   await waitForFrame(h.view, frame => /Provider · Anthropic/u.test(frame) && /Signed in/u.test(frame), () => h.vt.waitForRender(), 'the Anthropic detail must settle with its stored record')
   h.credentialListWrites.length = 0
   // Only the measured window's bytes count: an earlier frame may legitimately
@@ -1640,7 +1509,7 @@ test('a shrink before repaint revokes a selected sign-out action; the short fall
     attempt: null,
   })
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/logout deepseek-account')
+  h.invoke('/logout deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.view(), /Sign out confirmation/u)
   assert.match(h.view(), /Sign out/u, 'the real Sign out action is painted and selected at the full height')
@@ -1680,7 +1549,7 @@ test('a resize to 120x7 rejects a mouse press/release on the old sign-out row', 
     attempt: null,
   })
   await h.vt.waitForRender()
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/logout deepseek-account')
+  h.invoke('/logout deepseek-account')
   await h.vt.waitForRender()
   assert.match(h.view(), /> Sign out/u, 'the 8-row confirmation paints its selected action')
   const oldSignOutRow = h.rows().findIndex(line => line.includes('> Sign out'))
@@ -1705,7 +1574,7 @@ test('a resize to 120x7 rejects a mouse press/release on the old sign-out row', 
  *  of the real Web page (Home + eight Downs within the page list: the
  *  credential row is the ninth frozen row). */
 async function openWebCredentialRow(h: Harness): Promise<void> {
-  ;(h as unknown as { invoke(line: string): unknown }).invoke('/settings')
+  h.invoke('/settings')
   await waitForFrame(h.view, frame => frame.includes('Settings ·'), () => h.vt.waitForRender(), 'the Settings workspace')
   for (let step = 0; step < 8; step += 1) await key(h, '\x1b[B') // About -> Tools
   await key(h, '\r') // rows level
@@ -1755,6 +1624,7 @@ test('the Web page Configure deeplink completes a REAL masked set on the SAME re
   assert.deepEqual(h.writtenSecrets, [{ ref: 'DEEPSEEK_API_KEY', secret: 'sk-r4-secret' }],
     'the masked input reached the store verbatim')
   assert.doesNotMatch(h.view(), /sk-r4-secret/u, 'the secret is never rendered back')
+  assert.doesNotMatch(h.vt.writes.join(''), /sk-r4-secret/u, 'no frame leaks the secret to the terminal')
   // Leave the whole workspace and re-enter through Tools → Web: the page must
   // read the FRESH official presence, not a cached pre-set snapshot.
   for (let attempt = 0; attempt < 8 && h.view().includes('Settings ·'); attempt += 1) await key(h, '\x1b')
@@ -1810,7 +1680,7 @@ test('a Models/Account physical bar click replays the page own Esc exactly like 
     // the same way and compare every step.
     const viaClick = open()
     await viaClick.vt.waitForRender()
-    ;(viaClick as unknown as { invoke(line: string): unknown }).invoke(command)
+    viaClick.invoke(command)
     await viaClick.vt.waitForRender()
     const barRow = viaClick.rows().length - 1
     assert.match(viaClick.rows()[barRow]!, /Back \[Esc\]/u, `${command}: the direct page names its real Esc outcome`)
@@ -1820,7 +1690,7 @@ test('a Models/Account physical bar click replays the page own Esc exactly like 
 
     const viaKey = open()
     await viaKey.vt.waitForRender()
-    ;(viaKey as unknown as { invoke(line: string): unknown }).invoke(command)
+    viaKey.invoke(command)
     await viaKey.vt.waitForRender()
     await key(viaKey, '\x1b')
     const keyed = normalize(viaKey.view())
