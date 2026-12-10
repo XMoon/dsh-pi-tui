@@ -103,6 +103,7 @@ interface Harness {
   /** The registered `/model` command's own read owner: how many directory
    * reads the real handler started. */
   readonly loads: () => readonly string[]
+  readonly modelOpens: () => number
   /** Whether the REAL `/model` registration is live (the release path's
    * availability fact). */
   readonly modelRegistered: () => boolean
@@ -570,6 +571,7 @@ async function startHarness(options: {
     app,
     commitStatus: (patch: Record<string, unknown>) => { surface.commitStatus(patch as never, {}, undefined) },
     loads: () => [...reads],
+    modelOpens: () => openCount,
     /** Whether the REAL `/model` registration is live (the release path's
      * availability fact). */
     modelRegistered: () => command.modelPickerAvailable(),
@@ -1030,7 +1032,7 @@ test('a same-geometry footer content change retires the release through the revi
   }
 })
 
-test('a second click while the picker is up opens no second panel', async () => {
+test('a blocked background click does not prevent reopening the dismissed model picker', async (t) => {
   const h = await startHarness()
   try {
     const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
@@ -1038,10 +1040,38 @@ test('a second click while the picker is up opens no second panel', async () => 
     click(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
     await h.vt.waitForRender()
+    assert.ok(screen(h.vt).includes('Models'), 'the first click opened the picker')
+    assert.equal(h.modelOpens(), 1)
     assert.equal(h.loads().length, 1)
-    click(h.vt, cell.x, cell.row)
+    // Keep the two input deliveries inside the same multi-click window,
+    // regardless of render scheduling. All rendering and input routing are real.
+    const blockedAt = Date.now()
+    const blockedClock = t.mock.method(Date, 'now', () => blockedAt)
+    try {
+      click(h.vt, cell.x, cell.row)
+    } finally {
+      blockedClock.mock.restore()
+    }
     await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'the modal picker owns the pointer; no second open ran')
     assert.equal(h.loads().length, 1, 'the modal picker owns the pointer; no second read ran')
+    h.vt.sendInput('\x1b')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.ok(!screen(h.vt).includes('Models'), 'Esc dismissed the picker')
+    const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.deepEqual(restored, cell, 'the same footer target is painted again')
+    const freshClock = t.mock.method(Date, 'now', () => blockedAt + 1)
+    try {
+      click(h.vt, cell.x, cell.row)
+    } finally {
+      freshClock.mock.restore()
+    }
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 2, 'the fresh click opens exactly one new picker')
+    assert.equal(h.loads().length, 2, 'the registered handler starts exactly one new read')
+    assert.ok(screen(h.vt).includes('Models'), 'the model picker is visible again')
   } finally {
     h.dispose()
   }
@@ -1147,6 +1177,50 @@ test('an approval seat and the passthrough search box block background footer cl
       'the search passthrough exception belongs to transcript inspection only')
   } finally {
     search.dispose()
+  }
+})
+
+test('Save Location blocks Footer navigation until the seat is restored', async () => {
+  const h = await startHarness({ jobs: [] })
+  try {
+    const model = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(model, 'the model placement is painted before Save Location')
+    press(h.vt, model.x, model.row)
+    const save = h.app.askSaveLocation(
+      { title: 'Save session archive', filename: 'session-export.zip', initialDirectory: './' },
+      {
+        resolveDirectory: () => '/tmp',
+        isDirectory: () => true,
+        targetExists: () => false,
+        complete: async () => null,
+      },
+    )
+    // The new owner is committed synchronously, before its first paint.
+    release(h.vt, model.x, model.row)
+    assert.equal(h.modelOpens(), 0, 'a Save owner taking the seat retires the pending navigation')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.ok(screen(h.vt).includes('session-export.zip'), 'Save Location owns the painted seat')
+    const blocked = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(blocked, 'the model placement remains visible behind Save Location')
+    click(h.vt, blocked.x, blocked.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 0, 'the painted Footer target cannot reach the model opener')
+    assert.equal(h.loads().length, 0, 'no directory read ran behind Save Location')
+    h.vt.sendInput('\x1b')
+    assert.deepEqual(await save, { kind: 'cancelled' }, 'Esc cancels the real Save Location prompt')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(restored, 'the model target is painted after restoring the seat')
+    click(h.vt, restored.x, restored.row)
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'the fresh click opens exactly one picker')
+    assert.equal(h.loads().length, 1, 'the registered command reads exactly once')
+    assert.ok(screen(h.vt).includes('Models'), 'the picker is visible after recovery')
+  } finally {
+    h.dispose()
   }
 })
 
