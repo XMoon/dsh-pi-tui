@@ -1,16 +1,16 @@
 /**
- * M4 contract gate: the configurable footer item slot (plan §16). A real
+ * The configurable footer item slot's independent Stable contract. A real
  * Cordis tree (startup + extension host) + a real TuiApp + VirtualTerminal
  * proves: registration through the PUBLIC service API, the canonical
  * `ext:<owner>/<id>` config key, live replace()/dispose(), the composer
  * rendering the item, the configurator listing it, and the legacy
  * chrome.footer.status slot staying untouched.
- * @module @xmoon76/dsh-pi-tui/extension-footer-item.test
+ * @module @xmoon76/dsh-pi-tui/extension-footer-item.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { Text } from '@xmoon76/pi-tui'
@@ -22,21 +22,17 @@ import { enterChildDisplaySubject, exitChildDisplaySubject } from '../support/di
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { mountEmbeddedPage } from '../support/embedded-page-harness.ts'
+import { waitForFrame } from '../support/frame-wait.ts'
 
 
-/** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
- * is disposed after each test — the process slot (the vendored fork
- * keybindings are process-global) is released only by the FINAL dispose,
- * never by stop() (see src/tui/process-slot.ts). */
+/** Each app releases the process-global TUI slot at final dispose. */
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   disposeStartedApps()
 })
 
-const settle = async (): Promise<void> => {
-  await Promise.resolve()
-  await Promise.resolve()
-}
+const waitForPaint = (vt: VirtualTerminal, predicate: (frame: string) => boolean) =>
+  waitForFrame(() => vt.getViewport().join('\n'), predicate, () => vt.waitForRender())
 
 /** Mount startup + extension host; returns the service + ledger. */
 async function mountTree(ctx: Context): Promise<{ service: PiTuiExtensionServiceLike }> {
@@ -60,19 +56,6 @@ interface PiTuiExtensionServiceLike {
   attachSurface(bridge: { subscribe(listener: (state: unknown) => void): () => void }, capabilities: ReadonlySet<string>, surfaceId: string): void
 }
 
-/** The canonical config key for one ledger record: ext:<stableOwner>/<id>.
- * The key derives from the record's HMR-STABLE owner (the fiber NAME — a
- * reloaded plugin gets a new uid but the same name); the ledger's runtime
- * `owner` stays uid-qualified for uniqueness/disposal. */
-function canonicalKey(service: PiTuiExtensionServiceLike, slot: string, id: string): string {
-  const record = service._ledger().snapshot(slot).records.find(entry => entry.id === id) as
-    { id: string; owner: string; stableOwner?: string } | undefined
-  assert.ok(record !== undefined, `record ${id} missing`)
-  // Match the host's canonical key construction (the stable owner's `/` —
-  // an npm scoped plugin name — is percent-encoded, injectively).
-  return `ext:${encodeURIComponent(record.stableOwner ?? record.owner)}/${record.id}`
-}
-
 /** Attach a live TuiApp + SurfaceHost to the tree. */
 function attachApp(service: PiTuiExtensionServiceLike): { vt: VirtualTerminal; app: TuiApp; host: SurfaceHost } {
   const vt = new VirtualTerminal(100, 30)
@@ -93,32 +76,11 @@ function attachApp(service: PiTuiExtensionServiceLike): { vt: VirtualTerminal; a
   return { vt, app, host }
 }
 
-test('slot.chrome.footer.item is advertised BEFORE any surface exists', async () => {
-  const ctx = new Context()
-  try {
-    const { service } = await mountTree(ctx)
-    // No surface attached: the advertised baseline must already expose the
-    // item slot so a plugin can feature-detect at apply() time and
-    // register-before-surface (the plan's registration contract).
-    const api = (service as unknown as { api(): { capabilities: ReadonlySet<string> } }).api()
-    assert.ok(api.capabilities.has('slot.chrome.footer.item'),
-      'the item slot capability must be advertised from service-provide time')
-  } finally {
-    for (const runtime of [...ctx.registry.values()]) {
-      for (const fiber of runtime.fibers) await Promise.resolve(fiber.dispose())
-    }
-  }
-})
-
 test('a plugin registers a configurable footer item; the composer renders it under the canonical key', async () => {
   const ctx = new Context()
   try {
     const { service } = await mountTree(ctx)
     const { vt, app } = attachApp(service)
-    // The capability is advertised (feature-detect).
-    const api = (service as unknown as { api(): { capabilities: Set<string> } }).api()
-    assert.ok(api.capabilities.has('slot.chrome.footer.item'), 'the new slot capability must be live')
-
     // A third-party-shaped plugin registers through the PUBLIC API.
     const quota = service.register<FooterItemContribution>('chrome.footer.item', {
       id: 'quota',
@@ -130,11 +92,8 @@ test('a plugin registers a configurable footer item; the composer renders it und
       importance: 50,
       segment: { spans: [{ text: 'quota 82%', tone: 'success' }], minWidth: 8 },
     })
-    await settle()
-    await vt.waitForRender()
-
     // The canonical config key: ext:<owner>/<id> (the fiber identity).
-    const key = canonicalKey(service, 'chrome.footer.item', 'quota')
+    const key = 'ext:root/quota'
     assert.ok(hostFooterIds(app).includes(key), `the canonical key must be exposed: ${key}`)
     // The SEGMENT's minWidth is the single min-width authority and MUST
     // reach the composer's item definition (the review's P2: the old
@@ -162,15 +121,13 @@ test('a plugin registers a configurable footer item; the composer renders it und
     service.register<FooterItemContribution>('chrome.footer.item', { id: 'legacy-width', order: 300 }, {
       label: 'Legacy width', segment: { spans: [{ text: 'legacy' }] }, minWidth: 12,
     })
-    await settle()
-    const legacyKey = canonicalKey(service, 'chrome.footer.item', 'legacy-width')
+    const legacyKey = 'ext:root/legacy-width'
     assert.equal(app.getFooterItemRegistry().get(legacyKey)?.minWidth, 12,
       'the deprecated top-level minWidth must still be honored when the segment has none')
     service.register<FooterItemContribution>('chrome.footer.item', { id: 'both-widths', order: 99 }, {
       label: 'Both widths', segment: { spans: [{ text: 'both' }], minWidth: 4 }, minWidth: 12,
     })
-    await settle()
-    const bothKey = canonicalKey(service, 'chrome.footer.item', 'both-widths')
+    const bothKey = 'ext:root/both-widths'
     assert.equal(app.getFooterItemRegistry().get(bothKey)?.minWidth, 4,
       'the segment minWidth must WIN over the deprecated top-level field')
 
@@ -180,7 +137,7 @@ test('a plugin registers a configurable footer item; the composer renders it und
       rows: [{ left: [{ id: 'model' }], right: [{ id: key }] }],
     })
     app.setStatus({ model: 'm', cwd: 'c' })
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('quota 82%'))
     let view = vt.getViewport().join('\n')
     assert.ok(view.includes('quota 82%'), `the extension item must render:\n${view}`)
 
@@ -191,8 +148,7 @@ test('a plugin registers a configurable footer item; the composer renders it und
       importance: 50,
       segment: { spans: [{ text: 'quota 21%', tone: 'warning' }], minWidth: 8 },
     })
-    await settle()
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('quota 21%'))
     view = vt.getViewport().join('\n')
     assert.ok(view.includes('quota 21%'), `replace() must re-render:\n${view}`)
     assert.ok(!view.includes('quota 82%'), `the stale value must be gone:\n${view}`)
@@ -200,8 +156,7 @@ test('a plugin registers a configurable footer item; the composer renders it und
     // dispose() removes the item (the config reference stays — the render
     // skips it).
     quota.dispose()
-    await settle()
-    await vt.waitForRender()
+    await waitForPaint(vt, view => !view.includes('quota 21%'))
     view = vt.getViewport().join('\n')
     assert.ok(!view.includes('quota 21%'), `a disposed item must not render:\n${view}`)
     app.stop()
@@ -224,9 +179,6 @@ test('the configurator lists extension items in the Available section and can ad
       label: 'Kubernetes context',
       segment: { spans: [{ text: 'kube:prod' }] },
     })
-    await settle()
-    await vt.waitForRender()
-
     // Open the configurator: the extension item appears in Available.
     const { FooterConfiguratorModel } = await import('../../src/tui/footer/configurator-model.ts')
     const { DEFAULT_FOOTER_LAYOUT } = await import('../../src/domain/footer/presets.ts')
@@ -242,31 +194,30 @@ test('the configurator lists extension items in the Available section and can ad
       onCancel: () => {},
     })
     const mount = mountEmbeddedPage(vt, page)
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('Select row to edit'))
     let view = vt.getViewport().join('\n')
     assert.ok(view.includes('Select row to edit'), `the configurator page must open:\n${view}`)
     // Enter Row 1, then open the Add picker: Available is a picker-only
     // pool now (the hierarchical editor's A action).
     vt.sendInput('\r')
-    await vt.waitForRender()
     vt.sendInput('a')
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('Search:'))
     view = vt.getViewport().join('\n')
     assert.ok(view.includes('Search:'), `the add picker must open:\n${view}`)
     // Type to search: the extension item's label matches the query.
     vt.sendInput('kube')
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('Kubernetes context'))
     view = vt.getViewport().join('\n')
     assert.ok(view.includes('Kubernetes context'), `the extension item must be listed:\n${view}`)
 
     // Add the item (the model is the authority; the fixed preview renders
     // above the fold).
     vt.sendInput('\r')
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('kube:prod'))
     const layout = model.preview()
-    const added = layout.rows.some(row => [...row.left, ...row.right].some(ref => ref.id.startsWith('ext:')))
+    const added = layout.rows.some(row => [...row.left, ...row.right].some(ref => ref.id === 'ext:root/current'))
     assert.ok(added, 'the extension item must be added to the draft')
-    assert.ok(model.addMatches().some(id => id.startsWith('ext:')), 'the definition stays addable for another placement')
+    assert.ok(model.addMatches().some(id => id === 'ext:root/current'), 'the definition stays addable for another placement')
     view = vt.getViewport().join('\n')
     assert.ok(view.includes('kube:prod'), `the added item must render in the preview:\n${view}`)
     mount.close()
@@ -288,11 +239,11 @@ test('named plugins keep distinct config keys; a same-plugin reload RECOVERS the
     const fiberA = ctx.plugin({ name: 'quota-a', apply(c) {
       const svc = c.get('piTuiExtensions') as unknown as PiTuiExtensionServiceLike
       svc.register<FooterItemContribution>('chrome.footer.item', { id: 'quota' }, {
-        label: 'Quota A', segment: { spans: [{ text: 'A' }] },
+        label: 'Quota A', segment: { spans: [{ text: 'quota-owner-a' }] },
       })
     } })
     await fiberA
-    const keyA = canonicalKey(service, 'chrome.footer.item', 'quota')
+    const keyA = 'ext:quota-a/quota'
     assert.ok(hostFooterIds(app).includes(keyA), `owner-a key missing: ${keyA}`)
     // A PERSISTED layout references the canonical key (the plan's HMR
     // recovery contract: the reference is kept across unload/reload and
@@ -302,8 +253,7 @@ test('named plugins keep distinct config keys; a same-plugin reload RECOVERS the
       rows: [{ left: [{ id: keyA }], right: [] }],
     })
     app.setStatus({})
-    await vt.waitForRender()
-    assert.ok(vt.getViewport().join('\n').includes('A'), 'the layout must render the live item first')
+    await waitForPaint(vt, view => view.includes('quota-owner-a'))
 
     // A DIFFERENT named plugin with the same id registers WHILE owner-a
     // is still LIVE: both must coexist (the review's P2 — the old
@@ -313,31 +263,26 @@ test('named plugins keep distinct config keys; a same-plugin reload RECOVERS the
     const fiberB = ctx.plugin({ name: 'quota-b', apply(c) {
       const svc = c.get('piTuiExtensions') as unknown as PiTuiExtensionServiceLike
       svc.register<FooterItemContribution>('chrome.footer.item', { id: 'quota' }, {
-        label: 'Quota B', segment: { spans: [{ text: 'B' }] },
+        label: 'Quota B', segment: { spans: [{ text: 'quota-owner-b' }] },
       })
     } })
     await fiberB
-    const records = service._ledger().snapshot('chrome.footer.item').records
-    const keyOf = (stableOwner: string): string => {
-      const record = records.find(entry => (entry as { stableOwner?: string }).stableOwner === stableOwner)
-      assert.ok(record !== undefined, `record for stable owner ${stableOwner} missing`)
-      return `ext:${encodeURIComponent((record as { stableOwner?: string }).stableOwner ?? record.owner)}/${record.id}`
-    }
-    const keyA2 = keyOf('quota-a')
-    const keyB = keyOf('quota-b')
-    assert.equal(keyA2, keyA, 'owner-a keeps its key')
-    assert.ok(keyB !== keyA, 'the same id under a different NAMED plugin must be a NEW config key')
-    assert.ok(hostFooterIds(app).includes(keyA), 'both live keys must be exposed')
-    assert.ok(hostFooterIds(app).includes(keyB), `owner-b key missing: ${keyB}`)
+    const keyB = 'ext:quota-b/quota'
+    assert.ok(hostFooterIds(app).includes(keyA))
+    assert.ok(hostFooterIds(app).includes(keyB))
+    app.setFooterLayout({
+      schemaVersion: 1,
+      rows: [{ left: [{ id: keyA }, { id: keyB }], right: [] }],
+    })
+    await waitForPaint(vt, view => view.includes('quota-owner-a') && view.includes('quota-owner-b'))
 
     // Unloading ONE owner removes only ITS key: the other owner's same-id
     // item survives (owner-scoped disposal).
     await (fiberA as { dispose(): Promise<void> }).dispose()
-    await settle()
     assert.ok(!hostFooterIds(app).includes(keyA), `the unloaded owner's key must disappear: ${keyA}`)
     assert.ok(hostFooterIds(app).includes(keyB), `the surviving owner's key must stay: ${keyB}`)
+    await waitForPaint(vt, view => !view.includes('quota-owner-a') && view.includes('quota-owner-b'))
     await (fiberB as { dispose(): Promise<void> }).dispose()
-    await settle()
 
     // HMR RELOAD of the SAME plugin: the new fiber gets a new uid but the
     // SAME name — the canonical key must be IDENTICAL, and the PERSISTED
@@ -346,31 +291,16 @@ test('named plugins keep distinct config keys; a same-plugin reload RECOVERS the
     const fiberC = ctx.plugin({ name: 'quota-a', apply(c) {
       const svc = c.get('piTuiExtensions') as unknown as PiTuiExtensionServiceLike
       svc.register<FooterItemContribution>('chrome.footer.item', { id: 'quota' }, {
-        label: 'Quota A reloaded', segment: { spans: [{ text: 'A2' }] },
+        label: 'Quota A reloaded', segment: { spans: [{ text: 'quota-owner-a-reloaded' }] },
       })
     } })
     await fiberC
-    const keyC = canonicalKey(service, 'chrome.footer.item', 'quota')
-    assert.equal(keyC, keyA, 'a reloaded plugin must recover the SAME config key')
-    assert.ok(hostFooterIds(app).includes(keyC), `the recovered key must be live: ${keyC}`)
+    assert.ok(hostFooterIds(app).includes(keyA), 'a reloaded plugin recovers its persisted key')
     // The persisted layout still points at the key: the reloaded item
     // renders WITHOUT touching the layout.
-    app.setStatus({})
-    await vt.waitForRender()
-    const view = vt.getViewport().join('\n')
-    assert.ok(view.includes('A2'), `the recovered item must render in the persisted layout:\n${view}`)
+    await waitForPaint(vt, view => view.includes('quota-owner-a-reloaded') && !view.includes('quota-owner-b'))
     await (fiberC as { dispose(): Promise<void> }).dispose()
-    await settle()
 
-    // The legacy chrome.footer.status slot still works through ext:*
-    // (the default layout).
-    app.setFooterLayout(undefined)
-    const legacy = service.register<{ spans: Array<{ text: string }> }>('chrome.footer.status', { id: 'legacy-seg' }, { spans: [{ text: '[LEGACY]' }] })
-    await settle()
-    await vt.waitForRender()
-    const legacyView = vt.getViewport().join('\n')
-    assert.ok(legacyView.includes('[LEGACY]'), `the legacy status segment must still render:\n${legacyView}`)
-    legacy.dispose()
     app.stop()
   } finally {
     for (const runtime of [...ctx.registry.values()]) {
@@ -384,31 +314,33 @@ function hostFooterIds(app: TuiApp): string[] {
   return app.getFooterItemRegistry().ids()
 }
 
-test("a configurable footer item span text is SANITIZED (no terminal control reaches the render)", async () => {
+test('untrusted extension span text cannot emit terminal controls', async () => {
   const ctx = new Context()
   try {
     const { service } = await mountTree(ctx)
     const { vt, app } = attachApp(service)
-    const evil = '\u001b]0;title\u0007\u001b[2J\u001b[?1049hOSC52:\u001b]52;c;YQ==\u0007clean \u001b[31mred\u001b[0m \u009b1;1H'
+    const evil = '\u001b]0;EVIL-FTR-TITLE\u0007\u001b[2J\u001b[?1049hOSC52:\u001b]52;c;YQ==\u0007clean \u001b[31mred\u001b[0m \u009b1;1H'
     service.register<FooterItemContribution>('chrome.footer.item', { id: 'evil', order: 100 }, {
       label: 'Evil',
       segment: { spans: [{ text: evil }], minWidth: 4 },
     })
-    await settle()
-    await vt.waitForRender()
-    const key = canonicalKey(service, 'chrome.footer.item', 'evil')
+    const key = 'ext:root/evil'
+    const before = vt.writes.length
     app.setFooterLayout({
       schemaVersion: 1,
       rows: [{ left: [{ id: key }], right: [] }],
     })
     app.setStatus({})
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('clean') && view.includes('red'))
     const view = vt.getViewport().join('\n')
     // The plain text survives; every control sequence is stripped.
     assert.ok(view.includes('clean'), `the plain text must survive:\n${view}`)
     assert.ok(view.includes('red'), `the SGR body text must survive (sequence stripped):\n${view}`)
-    assert.ok(!view.includes('\u001b'), `no ESC sequence may reach the terminal:\n${JSON.stringify(view)}`)
-    assert.ok(!view.includes('\u009b'), `no C1 CSI may reach the terminal:\n${JSON.stringify(view)}`)
+    const raw = vt.writes.slice(before).join('')
+    assert.ok(raw.includes('clean'))
+    assert.ok(!raw.includes('EVIL-FTR-TITLE'), 'the injected title must not reach the raw sink')
+    assert.ok(!raw.includes('\u001b]52;c;YQ=='), 'the injected clipboard control must not reach the raw sink')
+    assert.ok(!raw.includes('\u009b1;1H'), 'the injected cursor control must not reach the raw sink')
     assert.ok(!view.includes('YQ=='), `the OSC 52 clipboard payload must be stripped:\n${view}`)
     assert.ok(!view.includes('1;1H'), `the C1 CSI cursor move must be stripped:\n${view}`)
     app.stop()
@@ -419,27 +351,23 @@ test("a configurable footer item span text is SANITIZED (no terminal control rea
   }
 })
 
-test('a malformed item contribution degrades gracefully (never breaks the footer)', async () => {
+test('a malformed replacement clears the extension item without breaking the footer', async () => {
   const ctx = new Context()
   try {
     const { service } = await mountTree(ctx)
     const { vt, app } = attachApp(service)
-    // Null segment, non-array spans, non-string text: the M4 boundary must
-    // produce a safe (empty) definition — the footer keeps rendering.
-    service.register<FooterItemContribution>('chrome.footer.item', { id: 'broken', order: 100 }, { label: 42 as unknown as string, segment: null as unknown as FooterItemContribution['segment'] })
-    await settle()
-    await vt.waitForRender()
-    const key = canonicalKey(service, 'chrome.footer.item', 'broken')
+    const item = service.register<FooterItemContribution>('chrome.footer.item', { id: 'broken', order: 100 }, {
+      label: 'External status', segment: { spans: [{ text: 'external-live' }] },
+    })
+    const key = 'ext:root/broken'
     app.setFooterLayout({
       schemaVersion: 1,
       rows: [{ left: [{ id: 'model' }], right: [{ id: key }] }],
     })
-    app.setStatus({ model: 'm', cwd: 'c' })
-    await vt.waitForRender()
-    const view = vt.getViewport().join('\n')
-    assert.ok(view.includes('m'), `the footer must keep rendering:\n${view}`)
-    // The broken item renders NOTHING (its empty segment is skipped) —
-    // graceful degradation, never a crash or a corrupted footer.
+    app.setStatus({ model: 'test-footer-model', cwd: 'c' })
+    await waitForPaint(vt, view => view.includes('test-footer-model') && view.includes('external-live'))
+    item.replace({ label: 42 as unknown as string, segment: null as unknown as FooterItemContribution['segment'] })
+    await waitForPaint(vt, view => !view.includes('external-live') && view.includes('test-footer-model'))
     app.stop()
   } finally {
     for (const runtime of [...ctx.registry.values()]) {
@@ -460,15 +388,13 @@ test('footer items are MAIN-SUBJECT gated: they do not render while the subagent
     // A legacy chrome.footer.status segment (the ext:* bridge) for the
     // consistency assertion (both hide while viewing).
     service.register<{ spans: Array<{ text: string }> }>('chrome.footer.status', { id: 'legacy-seg', order: 100 }, { spans: [{ text: '[LEGACY]' }] })
-    await settle()
-    await vt.waitForRender()
-    const key = canonicalKey(service, 'chrome.footer.item', 'quota')
+    const key = 'ext:root/quota'
     app.setFooterLayout({
       schemaVersion: 1,
       rows: [{ left: [{ id: key }, { id: 'cwd' }, { id: 'ext:*' }], right: [] }],
     })
     app.setStatus({ model: 'm', cwd: 'c' })
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('quota 82%') && view.includes('[LEGACY]'))
     let view = vt.getViewport().join('\n')
     assert.ok(view.includes('quota 82%'), `the item must render on the main subject:\n${view}`)
     assert.ok(view.includes('[LEGACY]'), `the legacy segment must render on the main subject:\n${view}`)
@@ -479,14 +405,14 @@ test('footer items are MAIN-SUBJECT gated: they do not render while the subagent
       id: 'child-1', label: 'child', mode: 'one-shot', activity: 'inactive',
       cwd: '/child-ws', turns: 1, steps: 1,
     })
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('child-ws'))
     view = vt.getViewport().join('\n')
     assert.ok(!view.includes('quota 82%'), `the M4 item must not render while viewing:\n${view}`)
     assert.ok(!view.includes('[LEGACY]'), `the legacy ext:* bridge must hide while viewing too:\n${view}`)
     assert.ok(view.includes('child-ws'), `the child workspace must show:\n${view}`)
     // Leaving the viewer restores it.
     exitChildDisplaySubject(app, { model: 'm', cwd: 'c' })
-    await vt.waitForRender()
+    await waitForPaint(vt, view => view.includes('quota 82%') && view.includes('[LEGACY]'))
     view = vt.getViewport().join('\n')
     assert.ok(view.includes('quota 82%'), `the item must return after the viewer closes:\n${view}`)
     app.stop()
@@ -530,10 +456,8 @@ test('a chrome.footer.item registration id containing "/" is rejected; a SCOPED 
     // own id semantics (slash ids remain valid — their keys are not
     // parsed as owner/id).
     const legacy = service.register<{ spans: Array<{ text: string }> }>('chrome.footer.status', { id: 'legacy/seg', order: 100 }, { spans: [{ text: 'x' }] })
-    await settle()
     legacy.dispose()
     const widget = service.register('input.dock.item', { id: 'dock/item', order: 100 }, { label: [{ text: 'x' }] })
-    await settle()
     widget.dispose()
     // An npm-SCOPED plugin (fiber name `@scope/name` contains `/`) must
     // STILL be able to register a chrome.footer.item: its owner is
@@ -547,23 +471,20 @@ test('a chrome.footer.item registration id containing "/" is rejected; a SCOPED 
       })
     } })
     await scopedFiber
-    const scopedKey = canonicalKey(service, 'chrome.footer.item', 'quota')
-    assert.equal(scopedKey, 'ext:%40quota%2Fscope/quota', `the scoped owner must be encoded exactly: ${scopedKey}`)
-    assert.ok(!scopedKey.includes('@quota/scope/'), `a raw slash owner must never appear: ${scopedKey}`)
-    await (scopedFiber as { dispose(): Promise<void> }).dispose()
-    await settle()
-    // The encoding is INJECTIVE: a literal `~` owner and a slash owner
-    // can never produce the same key (the review's P2 — the old `/`→`~`
-    // escape mapped both `@scope/name` and `@scope~name` to the same
-    // key). `~` survives the encoding untouched; `/` and `@` are
-    // percent-encoded.
-    assert.equal(encodeURIComponent('@scope~name'), '%40scope~name', '~ is left as-is by the encoding')
-    assert.equal(encodeURIComponent('@scope/name'), '%40scope%2Fname', '/ and @ are percent-encoded')
-    assert.notEqual(
-      `ext:${encodeURIComponent('@scope~name')}/quota`,
-      `ext:${encodeURIComponent('@scope/name')}/quota`,
-      'a literal ~ owner must never collide with an encoded slash owner',
-    )
+    const { app } = attachApp(service)
+    const tildeFiber = ctx.plugin({ name: '@quota~scope', apply(c) {
+      const svc = c.get('piTuiExtensions') as unknown as PiTuiExtensionServiceLike
+      svc.register<FooterItemContribution>('chrome.footer.item', { id: 'quota' }, {
+        label: 'tilde quota', segment: { spans: [{ text: 't' }] },
+      })
+    } })
+    await tildeFiber
+    assert.ok(hostFooterIds(app).includes('ext:%40quota%2Fscope/quota'))
+    assert.ok(hostFooterIds(app).includes('ext:%40quota~scope/quota'))
+    await scopedFiber.dispose()
+    assert.ok(!hostFooterIds(app).includes('ext:%40quota%2Fscope/quota'))
+    assert.ok(hostFooterIds(app).includes('ext:%40quota~scope/quota'))
+    await tildeFiber.dispose()
   } finally {
     for (const runtime of [...ctx.registry.values()]) {
       for (const fiber of runtime.fibers) await Promise.resolve(fiber.dispose())

@@ -7,7 +7,6 @@
     "app/compaction.test.ts": 3,
     "app/direct-command-origin.test.ts": 12,
     "app/export-command.test.ts": 15,
-    "app/extension-footer-item.test.ts": 16,
     "app/fullscreen-widget-parity.test.ts": 72,
     "app/job-command-reader.test.ts": 7,
     "app/remote-semantics-smoke.test.ts": 4,
