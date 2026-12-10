@@ -32,6 +32,7 @@ import { parse as parseYaml } from 'yaml'
 import { DirectTuiSettings, type TuiConfigRefs } from '../../src/runtime/direct/tui-settings-direct.ts'
 import {
   migrateProfileTuiPreferences,
+  TuiPreferencesMigrationError,
   type ProfileConfigEditorLike,
 } from '../../src/app/config/profile-preferences-migration.ts'
 import {
@@ -245,7 +246,7 @@ test('a profile with no USER patch is an empty source and the canonical write cr
   assert.ok(report.status === 'absent' || report.status === 'migrated', `unexpected migration report ${JSON.stringify(report.status)}`)
   assert.equal(existsSync(plane.patchPath), true, 'the official edit creates the USER patch')
   const canonical = descriptorOf(plane.ctx)
-  assert.equal((canonical?.user as { legacySettingsMigrationVersion?: number } | undefined)?.legacySettingsMigrationVersion, 2)
+  assert.deepEqual(canonical?.user, { legacySettingsMigrationVersion: 2 }, 'defaults are never pinned')
   const cold = await bootPlane(life, root, {})
   const coldDescriptor = descriptorOf(cold.ctx)
   assert.equal((coldDescriptor?.user as { legacySettingsMigrationVersion?: number } | undefined)?.legacySettingsMigrationVersion, 2,
@@ -267,7 +268,9 @@ test('a same-id Loader row with a non-canonical package identity is refused befo
       resolvePreset: async () => {},
       diag: { warn: () => {}, info: () => {} },
     }),
-    /canonical preference authority/u,
+    (error: unknown) => error instanceof TuiPreferencesMigrationError
+      && error.code === 'TUI_PREFERENCES_MIGRATION_SOURCE'
+      && /canonical preference authority/u.test(error.message),
   )
   assert.equal(readFileSync(plane.patchPath, 'utf8'), before,
     'a wrong-package row must never receive the canonical migration write')
@@ -367,8 +370,8 @@ test('a conflicting legacy Direct/Split pair fails closed and never writes the c
   const plane = await bootPlane(life, root, {
     resetUserDocument: true,
     userRows: [
-      { id: 'tui-app', name: '@xmoon76/dsh-pi-tui', config: { theme: 'dark' } },
-      { id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime', config: { theme: 'light' } },
+      { id: 'tui-app', name: '@xmoon76/dsh-pi-tui', config: { theme: 'dark', footer: 'custom' } },
+      { id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime', config: { theme: 'light', footer: 'custom' } },
     ],
   })
   const bytes = readFileSync(plane.patchPath)
@@ -381,7 +384,9 @@ test('a conflicting legacy Direct/Split pair fails closed and never writes the c
       resolvePreset: async () => {},
       diag: { warn: () => {}, info: () => {} },
     }),
-    /legacy TUI preference sources disagree for: theme/u,
+    (error: unknown) => error instanceof TuiPreferencesMigrationError
+      && error.code === 'TUI_PREFERENCES_MIGRATION_CONFLICT'
+      && error.fields.length === 1 && error.fields[0] === 'theme',
   )
   assert.ok(readFileSync(plane.patchPath).equals(bytes),
     'the fail-closed conflict leaves both raw legacy sources untouched and writes no marker')
@@ -412,7 +417,9 @@ test('an unsafe !!js scalar in a legacy profile source is rejected, never evalua
       resolvePreset: async () => {},
       diag: { warn: () => {}, info: () => {} },
     }),
-    /carries a !!js expression/u,
+    (error: unknown) => error instanceof TuiPreferencesMigrationError
+      && error.code === 'TUI_PREFERENCES_MIGRATION_SOURCE'
+      && /carries a !!js expression/u.test(error.message),
   )
   assert.match(readFileSync(plane.patchPath, 'utf8'), /!!js env\.THEME/u,
     'the raw source is never rewritten')
