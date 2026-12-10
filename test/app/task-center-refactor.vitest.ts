@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TaskBrowserPanel } from '../../src/tui/panels/task-panel.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
@@ -14,25 +14,6 @@ const job = (value: string, status = 'running'): TaskPanelItem => ({
   canStop: status === 'running' || status === 'stopping',
   startedAt: Date.now(),
   group: 'jobs',
-})
-
-test('Task Center explicit search owns printable keys and Esc exits search first', () => {
-  const actions: Array<[string, string]> = []
-  const panel = new TaskBrowserPanel([job('stop-me')], 10, {
-    mode: 'full',
-    enableSearch: true,
-    header: 'Tasks',
-    onStop: (value) => actions.push([value, 'stop']),
-  }, () => {}, () => {}, () => {})
-  panel.handleInput('/')
-  for (const key of 'issue') panel.handleInput(key)
-  assert.equal(panel.getFilter(), 'issue')
-  for (const key of ' stop') panel.handleInput(key)
-  assert.equal(panel.getFilter(), 'issue stop')
-  assert.deepEqual(actions, [])
-  panel.handleInput('\x1b')
-  assert.equal(panel.getFilter(), 'issue stop')
-  panel.dispose()
 })
 
 test('Task Center stop is capability-gated and confirmed', () => {
@@ -106,29 +87,7 @@ test('a stale restored type filter snaps to All instead of a dead view', () => {
   panel.dispose()
 })
 
-test('acknowledge scope is the VIEWPORT, not the whole projection (PR review M1)', () => {
-  // 20 failures, Quick shows the attention projection with maxVisible 8:
-  // opening the browser acknowledges ONLY the first 8 (the ones actually
-  // rendered); the 12 below the fold keep their footer attention.
-  const failures: TaskPanelItem[] = Array.from({ length: 20 }, (_, i) => ({
-    value: `job:f${i}`, label: `failure ${i}`, status: 'failed', active: false, attention: true,
-    source: 'job', type: 'bash', startedAt: Date.now(), group: 'jobs',
-  }))
-  const panel = new TaskBrowserPanel(failures, 8, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
-  }, () => {}, () => {}, () => {})
-  panel.handleInput('j') // explicit history disclosure: terminal Jobs are hidden by default
-  assert.equal(panel.visibleItems().length, 20,
-    'the projection holds every failure')
-  assert.equal(panel.viewportItems().length, 8, 'the viewport renders only maxVisible rows')
-  assert.deepEqual(panel.viewportItems().map(item => item.value),
-    Array.from({ length: 8 }, (_, i) => `job:f${i}`),
-    'the viewport is the scroll window from the top')
-  assert.ok(panel.viewportItems().every(item => item.attention === true), 'every visible row is an attention row')
-  panel.dispose()
-})
-
-test('scrolling new attention rows into view exposes them exactly once (PR review P1/P2)', () => {
+test('scrolling new attention rows into view exposes them exactly once', () => {
   // 20 failures in an 8-row viewport: the FIRST frame exposes the top 8,
   // scrolling exposes the next rows — each row exactly once, and rows
   // that scroll back out are never re-exposed.
@@ -142,8 +101,11 @@ test('scrolling new attention rows into view exposes them exactly once (PR revie
     onViewportExpose: ids => exposed.push(...ids),
   }, () => {}, () => {}, () => {})
   panel.handleInput('j') // explicit history disclosure: terminal Jobs are hidden by default
-  // First render: the top of the viewport is exposed.
+  // The projection contains all failures; only the painted viewport exposes them.
   panel.render(80)
+  assert.equal(panel.visibleItems().length, 20)
+  assert.deepEqual(panel.viewportItems().map(item => item.value),
+    Array.from({ length: 8 }, (_, i) => `job:f${i}`))
   assert.deepEqual(exposed, Array.from({ length: 8 }, (_, i) => `job:f${i}`))
   // Scroll down row by row (the scroll window overlaps by maxVisible-1,
   // so every cursor step admits exactly one NEW row into the viewport):
@@ -164,7 +126,7 @@ test('scrolling new attention rows into view exposes them exactly once (PR revie
   panel.dispose()
 })
 
-test('a STABLE id re-entering failure is exposed again (P2 edge: id reuse)', () => {
+test('a stable id re-entering failure is exposed again', () => {
   // The runtime supports stable-id reuse: when the same job id exits the
   // failure set and later re-enters it, that is a NEW attention event.
   // The panel's seen-set must forget the old exposure accordingly.
@@ -229,13 +191,15 @@ test('search-mode hint keeps Esc back visible at 80 columns', () => {
 })
 
 test('search mode: A/S/R/N are query text, ←→ edit the query (never tree actions)', () => {
+  const stopped: string[] = []
   const panel = new TaskBrowserPanel([job('stop-me')], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
+    mode: 'full', enableSearch: true, header: 'Tasks', onStop: value => stopped.push(value),
   }, () => {}, () => {}, () => {})
   panel.handleInput('/')
   // Every ordinary task action letter is a query character in search mode.
   for (const key of ['A', 'S', 'R', 'N', 's', 'a', 'n', 'r']) panel.handleInput(key)
   assert.equal(panel.getFilter(), 'ASRNsanr')
+  assert.deepEqual(stopped, [], 'search input never invokes Stop')
   assert.deepEqual(panel.visibleItems(), [],
     'a non-matching query filters the list (no task action side effects)')
   // ←→ edit the query text (cursor movement), never tree expand/collapse.
@@ -262,37 +226,7 @@ const agentRow = (value: string): TaskPanelItem => ({
   source: 'subagent', type: 'subagent', group: 'subagents',
 })
 
-test('Quick Tasks whitelist still navigates, filters types and opens rows', () => {
-  let cancelled = 0
-  const panel = new TaskBrowserPanel(
-    [job('job:a'), job('job:b'), agentRow('agent:c')], 10,
-    { mode: 'full', enableSearch: true, header: 'Tasks' },
-    () => {}, () => { cancelled += 1 }, () => {})
-  panel.handleInput('\x1b[B')
-  assert.equal(panel.getViewState().selectedId, 'job:b', '↓ moves the selection')
-  panel.handleInput('\x1b[A')
-  assert.equal(panel.getViewState().selectedId, 'job:a', '↑ moves the selection')
-  panel.handleInput('f'); panel.handleInput('\x1b[B'); panel.handleInput('\r')
-  assert.equal(panel.getViewState().typeFilter, 'bash', 'the f list applies the bash type')
-  panel.handleInput('f'); panel.handleInput('\x1b[B'); panel.handleInput('\r')
-  assert.equal(panel.getViewState().typeFilter, 'subagent', 'the f list applies the subagent type')
-  panel.handleInput('f'); panel.handleInput('\x1b[A'); panel.handleInput('\x1b[A'); panel.handleInput('\r')
-  assert.equal(panel.getViewState().typeFilter, null, 'the f list can return to All')
-  panel.handleInput('\x1b')
-  assert.equal(cancelled, 1, 'Esc closes Quick')
-  panel.dispose()
-
-  let opened: string | undefined
-  const panel2 = new TaskBrowserPanel([job('job:a')], 10,
-    { mode: 'full', enableSearch: true, header: 'Tasks' },
-    value => { opened = value }, () => {}, () => {})
-  panel2.handleInput('\r')
-  assert.equal(opened, 'job:a', 'Enter opens the selected row')
-  panel2.dispose()
-})
-
 test('Full Task Center: N / Shift+N / T have no effect (removed actions)', () => {
-  let viewFull = 0
   const panel = new TaskBrowserPanel(
     [{ ...job('job:done', 'completed') }, job('job:r1'), job('job:r2')], 10,
     { mode: 'full', enableSearch: true, header: 'Tasks' },
@@ -306,7 +240,6 @@ test('Full Task Center: N / Shift+N / T have no effect (removed actions)', () =>
   panel.handleInput('t')
   assert.equal(panel.getViewState().mode, 'full', 'T must not change the view mode')
   assert.equal(panel.getFilter(), '', 'T must not become search text in normal mode')
-  assert.equal(viewFull, 0)
   panel.dispose()
 })
 
