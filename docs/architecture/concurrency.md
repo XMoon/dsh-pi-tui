@@ -1120,4 +1120,4 @@ the claim; a constructed app never touches the global keybindings.
 
 Authority: `src/tui/process-slot.ts` (`claimProcessTuiSlot`,
 `releaseProcessTuiSlot`) + `TuiApp.start/stop/dispose`.
-Proof: `test/tui/process-tui-slot.test.ts`.
+Proof: `test/tui/process-tui-slot.vitest.ts`.

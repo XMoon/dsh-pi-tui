@@ -20,7 +20,7 @@
     "app/auto-review.vitest.ts": 21,
     "app/bundle-boundaries.test.ts": 20,
     "app/settings-workspace-visual.test.ts": 3,
-    "app/surface-lifecycle.test.ts": 6,
+    "app/surface-lifecycle.test.ts": 5,
     "app/task-center-external-leaf.vitest.ts": 7,
     "app/task-quick-composition.test.ts": 1,
     "app/tern-tsp-interaction-runner.vitest.ts": 5,
