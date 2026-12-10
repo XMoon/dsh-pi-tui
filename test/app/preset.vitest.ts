@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { presetDisplayText } from '../../src/commands.ts'
-import { builtInGuide, GUIDE_SECTION_HEADS } from '../../src/tui/tsp/preset-guide-content.ts'
+import { builtInGuide } from '../../src/tui/tsp/preset-guide-content.ts'
 
 test('presetDisplayText maps the four shipped presets to fixed English copy', () => {
   // A shipped declaration publishes no name (the official built-in
@@ -33,7 +33,6 @@ test('builtInGuide carries the four shipped presets\u2019 official copy verbatim
   // Web dialog renders): `## Mode details` -> intro + explanation, `## How to use`
   // -> usage. Source: deepseek-ai/deepseek-harness@d743267388641bc76f17c45ce8b4c231aed1d32c
   // `packages/client/ui-agent-preset/src/client/guide-locales.ts` (`guideEn`).
-  const sectionHead = GUIDE_SECTION_HEADS
   const shipped = {
     standard: {
       intro: 'Choose Standard mode when starting a new task. Describe what you want to accomplish, point to the relevant files, and explain how to check the result.',
@@ -111,9 +110,9 @@ test('builtInGuide carries the four shipped presets\u2019 official copy verbatim
   for (const [id, copy] of Object.entries(shipped)) {
     const md = builtInGuide({ id, builtIn: true })
     const want = [
-      `## ${sectionHead.modeDetails}`,
+      '## Mode details',
       [copy.intro, copy.explanation].join('\n\n'),
-      `## ${sectionHead.howToUse}`,
+      '## How to use',
       copy.usage,
     ].join('\n\n')
     assert.equal(md, want, `${id}: the guide is the pinned upstream copy in the official order`)

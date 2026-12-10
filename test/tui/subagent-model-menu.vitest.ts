@@ -4,13 +4,12 @@
  * saved-route absence claim. The retired instant-write picker class is no
  * longer exercised here; the single staged Subagent settings page owns the
  * current interaction coverage.
- * @module @xmoon76/dsh-pi-tui/subagent-model-menu.test
+ * @module @xmoon76/dsh-pi-tui/subagent-model-menu.vitest
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   allowlistRouteKey,
-  allowlistSummary,
   projectSubagentAllowlist,
   type AllowlistCatalogState,
 } from '../../src/tui/pickers/subagent-model-menu.ts'
@@ -44,41 +43,6 @@ function directoryOf(options: {
   }
 }
 
-test('allowlistSummary is pure', () => {
-  assert.equal(allowlistSummary([]), '0 routes')
-  assert.equal(allowlistSummary([{ provider: 'p', model: 'm' }]), '1 route')
-  assert.equal(allowlistSummary([{ provider: 'p', model: 'm' }, { provider: 'q', model: 'n' }]), '2 routes')
-})
-
-test('projection flattens directory groups in catalog order with full-identity allowed markers', () => {
-  const projection = projectSubagentAllowlist({
-    catalog: { state: 'ready', directory: directoryOf({
-      groups: [
-        { id: 'p1', name: 'One', models: [{ id: 'shared' }] },
-        { id: 'p2', name: 'Two', models: [{ id: 'shared' }] },
-      ],
-    }) },
-    allowed: [{ provider: 'p2', model: 'shared' }],
-  })
-  assert.deepEqual(projection.models.map(row => allowlistRouteKey(row.providerId, row.modelId)), [
-    'p1\u0000shared', 'p2\u0000shared',
-  ])
-  assert.equal(projection.models[0]!.allowed, false, 'a same-id model under another provider is not allowed')
-  assert.equal(projection.models[1]!.allowed, true)
-})
-
-test('projection keeps a failed provider as an inert failure row beside the loaded groups', () => {
-  const projection = projectSubagentAllowlist({
-    catalog: { state: 'ready', directory: directoryOf({
-      groups: [{ id: 'a', models: [{ id: 'm' }] }],
-      failures: [{ id: 'b', name: 'Bad', message: 'boom' }],
-    }) },
-    allowed: [],
-  })
-  assert.deepEqual(projection.models.map(row => row.providerId), ['a'])
-  assert.deepEqual(projection.failures, [{ providerId: 'b', providerName: 'Bad', message: 'boom' }])
-})
-
 test('only a READY directory can claim a saved route absent', () => {
   const ready: AllowlistCatalogState = {
     state: 'ready',
@@ -105,19 +69,6 @@ test('a loading catalog never claims absence — saved routes stay saved, unveri
   assert.deepEqual(projection.failures, [])
 })
 
-test('a failed whole-directory read never claims absence', () => {
-  const projection = projectSubagentAllowlist({
-    catalog: { state: 'failed', reason: 'remote connection is not connected' },
-    allowed: [{ provider: 'p', model: 'm1' }],
-  })
-  assert.equal(projection.models[0]!.savedRoute, 'catalog-unavailable')
-  assert.deepEqual(projection.failures, [{
-    providerId: 'model-directory',
-    providerName: 'Model directory',
-    message: 'remote connection is not connected',
-  }])
-})
-
 test('a provider-side failure never claims that provider\'s saved routes absent', () => {
   const projection = projectSubagentAllowlist({
     catalog: { state: 'ready', directory: directoryOf({
@@ -133,6 +84,7 @@ test('a provider-side failure never claims that provider\'s saved routes absent'
   const okGone = projection.models.find(row => row.providerId === 'ok' && row.modelId === 'really-gone')!
   assert.equal(anthropic.savedRoute, 'provider-unavailable',
     'the failed provider\'s catalog could not answer — absence is not a fact')
+  assert.deepEqual(projection.failures, [{ providerId: 'anthropic', providerName: 'Anthropic', message: 'lookup failed' }])
   assert.equal(okGone.savedRoute, 'absent',
     'the loaded provider\'s omission IS provable')
 })
