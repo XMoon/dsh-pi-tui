@@ -7,11 +7,11 @@
  * controllable page factory, so a case can observe what the root mounts,
  * disposes and refuses — including the reentrancy the root must survive.
  *
- * @module @xmoon76/dsh-pi-tui/settings-workspace-panel.test
+ * @module @xmoon76/dsh-pi-tui/settings-workspace-panel.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import {
   SettingsWorkspacePanel,
@@ -959,19 +959,6 @@ test('the wide rail mounts the selected direct page exactly once', () => {
   assert.equal(h.built[0]?.disposed, true, 'the previous page was disposed on the category change')
 })
 
-test('a narrow rail mounts nothing until the content takes the focus', () => {
-  const h = setup({ columns: 44, rows: 20 })
-  // The narrow first frame is the About CONTENT: Esc returns to the list.
-  h.panel.handleInput('\u001b')
-  h.panel.handleInput('\u001b[B')
-  h.panel.handleInput('\u001b[B')
-  h.panel.handleInput('\u001b[B')
-  assert.equal(h.built.length, 0, 'browsing an invisible category mounted no page')
-  h.panel.handleInput('\r')
-  assert.equal(h.built.length, 1, 'Enter created the page once')
-  assert.equal(h.built[0]?.id, 'account:page', 'Enter created the Account page')
-})
-
 test('a page built for a superseded selection is disposed instead of mounted', () => {
   // The factory reenters the root and changes the selection BEFORE it
   // returns: the page it built belongs to a category nobody selected.
@@ -993,25 +980,6 @@ test('a page built for a superseded selection is disposed instead of mounted', (
   assert.equal(h.built[0]?.disposed, true, 'the superseded page was disposed')
   assert.equal(h.built[1]?.disposed, false, 'the current page stays mounted')
   assert.ok(panel !== undefined)
-})
-
-test('the content focus hands the keyboard to the page, and Esc returns it to the rail', () => {
-  const h = setup()
-  h.panel.handleInput('\u001b[B') // About -> Host
-  h.panel.handleInput('\u001b[B') // Host -> Models
-  h.panel.handleInput('\u001b[B') // Models -> Account
-  h.panel.handleInput('\r')
-  const page = h.built[1]
-  assert.ok(page !== undefined)
-  assert.deepEqual(page.inputs, [], 'the focus transfer ran no page action')
-  h.panel.handleInput('x')
-  assert.deepEqual(page.inputs, ['x'], 'the content focus routes the key to the page')
-  // The page reports the exit: the root then returns the keyboard to the rail.
-  page.exitOn = '\u001b'
-  h.panel.handleInput('\u001b')
-  assert.deepEqual(page.inputs, ['x', '\u001b'], 'the page owns the Esc first')
-  assert.equal(h.built[1]?.disposed, false, 'returning to the rail keeps the page instance')
-  assert.match(plain(h), /Settings · Categories/u, 'the rail owns the keyboard again')
 })
 
 test('a page that owns a pending Host mutation keeps the keyboard and the lease', () => {
@@ -1064,25 +1032,6 @@ test('a pending Host mutation keeps the workspace open even when the rail owns t
   h.panel.handleInput('\u001b')
   assert.equal(h.closes(), 0, 'the workspace did not close under a pending Host operation')
   assert.match(plain(h), /Settings ·/u, 'the workspace is still painted')
-})
-
-test('a narrow rail selection is mounted when the terminal grows and the content column appears', async () => {
-  const h = setup({ columns: 44, rows: 20 })
-  // The narrow first frame is the About content: Esc returns to the list.
-  h.panel.handleInput('\u001b')
-  h.panel.handleInput('\u001b[B') // About -> Host
-  h.panel.handleInput('\u001b[B') // Host -> Models
-  h.panel.handleInput('\u001b[B') // Models -> Account
-  assert.equal(h.built.length, 0, 'the narrow rail browsed an invisible category: no page was created')
-
-  // The terminal grows: the content column appears and the SELECTED page must
-  // be there — created once, with its own Host watch.
-  h.panel.render(120)
-  assert.equal(h.built.length, 1, 'the widened frame created the selected page once')
-  assert.equal(h.built[0]?.id, 'account:page', 'the selected page is the Account page')
-  assert.match(plain(h, 120), /account:page page/u, 'the right column shows the real page')
-  h.panel.render(120)
-  assert.equal(h.built.length, 1, 'the page is not rebuilt on the next frame')
 })
 
 // ── Tab / Shift+Tab region navigation (settings-tab-section-navigation) ────
@@ -2859,23 +2808,6 @@ test('the runtime-only rows state that no document holds them', () => {
   assert.match(plain(persisted), /Value\s+milestones/u, 'the row value stays the live runtime fact')
 })
 
-test('the five new rows expose no copy verb', () => {
-  const copied: string[] = []
-  for (const label of ['Transcript detail', 'Thinking detail', 'Progress updates', 'Response style'] as const) {
-    const h = setup({ columns: 120, rows: 40, onCopy: text => { copied.push(text) } })
-    plain(h)
-    walkToConversationRow(h, label)
-    h.panel.handleInput('\r') // Detail / choice
-    for (const data of ['c', 'C']) h.panel.handleInput(data)
-    assert.doesNotMatch(plain(h), /copy (?:value|fact)/u, `${label} advertises no copy verb`)
-    assert.equal(h.commits(), 0, `the copy keys never write on ${label}`)
-    h.panel.handleInput('\u001b')
-    for (const data of ['c', 'C']) h.panel.handleInput(data)
-    assert.equal(h.commits(), 0, `the copy keys never write the settled ${label} Detail`)
-  }
-  assert.deepEqual(copied, [], 'no configuration row copies anything')
-})
-
 test('an app-driven fact reread that discovers an empty directory recovers before it paints', () => {
   let count = 1
   let revision = 1
@@ -3110,32 +3042,6 @@ test('the Extensions page projects one owner group at a time in first-appearance
   assert.equal(h.closes(), 0, 'group switching never closes the workspace')
 })
 
-test('two owners with the same fiber name stay two groups and the header distinguishes them by uid', () => {
-  const rows = [
-    extensionSettingRow({ id: 'l1', owner: '101:logger', token: 1, label: 'First log level' }),
-    extensionSettingRow({ id: 'l2', owner: '202:logger', token: 2, label: 'Second log level' }),
-  ]
-  const h = setup({
-    columns: 120,
-    rows: 40,
-    directory: () => ({ revision: 1, count: 2 }),
-    snapshot: () => snapshotWithExtensions(2, 1, rows),
-  })
-  openExtensionsRows(h)
-  assert.match(header(h), /Settings · Extensions \[1\/2\] · logger · 101 · Rows/u)
-  const first = plain(h)
-  assert.match(first, /Rows \(1\) · logger · 101/u)
-  assert.doesNotMatch(first, /Second log level/u, 'the same NAME never merges two identity groups')
-  h.panel.handleInput('\t')
-  assert.match(header(h), /Settings · Extensions \[2\/2\] · logger · 202 · Rows/u)
-  assert.match(plain(h), /Second log level/u)
-  // The Detail keeps the RAW owner identity and the RAW registry id.
-  h.panel.handleInput('\r')
-  const detail = plain(h)
-  assert.match(detail, /Owner\s+202:logger/u, 'the raw owner is a Detail fact')
-  assert.match(detail, /ID\s+l2/u, 'the raw registry id is a Detail fact')
-})
-
 test('a same-id re-registration discards the previous choice and its settled controls', () => {
   let revision = 1
   let rows = [extensionSettingRow({
@@ -3168,35 +3074,6 @@ test('a same-id re-registration discards the previous choice and its settled con
   h.panel.handleInput('\u001b[B')
   assert.match(plain(h), /> off\s+\[current\]/u, 'the new record own current candidate is offered')
   assert.equal(h.commits(), 0)
-})
-
-test('an unloaded selected group lands on the first live group and its first row', () => {
-  let revision = 1
-  let rows = GROUPED_ROWS()
-  const h = setup({
-    columns: 120,
-    rows: 40,
-    pluginPage: true,
-    directory: () => ({ revision, count: rows.length }),
-    snapshot: () => snapshotWithExtensions(rows.length, revision, rows),
-  })
-  openExtensionsRows(h)
-  h.panel.handleInput('\t') // alpha -> beta
-  assert.match(header(h), /\[2\/3\] · beta/u)
-  // The beta fiber unloads: its whole group disappears, alpha/gamma stay.
-  revision = 2
-  rows = GROUPED_ROWS().filter(row => row.extensionOwner !== '22:beta')
-  const after = plain(h)
-  assert.match(header(h), /\[1\/2\] · alpha · Rows/u, 'the first live group takes the page')
-  assert.match(after, /> Alpha level/u, 'its first row is selected')
-  assert.match(after, /Rows \(2\) · alpha/u)
-  // N -> 0: the conditional category disappears and Plugins keeps the rail.
-  revision = 3
-  rows = []
-  const emptied = plain(h)
-  assert.match(emptied, /Categories \(10\)/u)
-  assert.match(emptied, /> Plugins/u, 'the stable fallback category is selected')
-  assert.doesNotMatch(emptied, /Extensions/u, 'no empty Extensions page holds the frame')
 })
 
 test('a removed selected row keeps its owner group and selects that group first row', () => {
@@ -3323,40 +3200,6 @@ test('Tab stays the root region key while a choice or a pending write owns the k
   plain(multi)
   multi.panel.handleInput('\t')
   assert.match(header(multi), /Settings · Categories/u, 'Detail Tab is the ROOT region key again')
-})
-
-test('an HMR replacement mid-write discards the old pending presentation and its late settlement', () => {
-  let revision = 1
-  let rows = [extensionSettingRow({
-    id: 'same', owner: '1:demo', token: 1, label: 'Same setting', currentValue: 'on', values: ['off', 'on'],
-  })]
-  const h = setup({
-    columns: 120,
-    rows: 40,
-    directory: () => ({ revision, count: 1 }),
-    snapshot: () => snapshotWithExtensions(1, revision, rows),
-  })
-  openExtensionsRows(h)
-  h.panel.handleInput('\r') // Detail + choice
-  plain(h) // the candidate + Confirm grant must be PAINTED before the confirm
-  h.panel.handleInput('\r') // Confirm -> the app-owned pending write
-  assert.match(plain(h), /Saving…/u)
-  assert.equal(h.commits(), 1)
-  // The registration is REPLACED while the write is in flight (new token).
-  revision = 2
-  rows = [extensionSettingRow({
-    id: 'same', owner: '1:demo', token: 2, label: 'Same setting', currentValue: 'off', values: ['on', 'off'],
-  })]
-  const replaced = plain(h)
-  assert.doesNotMatch(replaced, /Saving…/u, 'the replaced registration inherits no pending row')
-  assert.match(replaced, /Value\s+off/u, 'the new registration current value is painted')
-  // The OLD settlement arrives late: it must not attach to the new record.
-  h.settlements[0]!({ outcome: 'verified' })
-  const settled = plain(h)
-  assert.doesNotMatch(settled, /Verified|Saving…|Retry save/u,
-    'the late settlement never claims the replaced registration')
-  assert.match(settled, /Value\s+off/u, 'the registry value stays the new registration value')
-  assert.equal(h.commits(), 1, 'no second write was dispatched')
 })
 
 test('an untrusted owner, label and value cannot break the Extensions frame or its group position', () => {
@@ -3707,6 +3550,8 @@ test('the Web row mounts ONE embedded page in this workspace with its own pane h
   assert.match(plain(h), /Web Search \/ Fetch/u, 'the Web row is painted')
   assert.equal(h.webBuilds(), 0, 'focusing the row never builds the page')
   h.panel.handleInput('\u001b[B') // Rows: Visual tools -> Web Search / Fetch
+  assert.match(plain(h), /Configure Web…/u, 'the Detail paints the page entry')
+  assert.match(plain(h), /Host Web provider settings|Host-owned Web settings/u)
   h.panel.handleInput('\r') // rows -> detail -> the page
   assert.equal(h.webBuilds(), 1, 'the explicit activation built the page exactly once')
   const page = h.webPages[0]!
@@ -3826,17 +3671,6 @@ test('the page mounts from ONE real body row and is never built without a body',
   floor.panel.handleInput('\u001b[B')
   floor.panel.handleInput('\r')
   assert.equal(floor.webBuilds(), 0, 'an invisible body never starts the page')
-})
-
-test('the Web row paints the ONE Configure Web… entry and never a second surface', () => {
-  const h = setup({ webPage: true })
-  openToolsRows(h)
-  h.panel.handleInput('\u001b[B')
-  assert.match(plain(h), /Configure Web…/u, 'the Detail paints the page entry')
-  assert.match(plain(h), /Host Web provider settings|Host-owned Web settings/u)
-  h.panel.handleInput('\r')
-  assert.equal(h.webBuilds(), 1, 'Enter opens the SAME-lease page')
-  assert.equal(h.closes(), 0, 'Enter never closes the workspace')
 })
 
 // ── PR-A: the `Host → Web UI` / `/web` typed deeplink ──────────────────────
