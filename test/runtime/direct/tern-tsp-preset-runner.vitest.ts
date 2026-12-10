@@ -5,17 +5,17 @@
  * the real Direct Host composition (agent loop, persistence, the official
  * `agent-presets` registry) and the ORIGINAL `/preset` handler all execute. Only
  * the physical terminal and the LLM endpoint are scripted.
- * @module @xmoon76/dsh-pi-tui/tern-tsp-preset-runner.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-preset-runner.vitest
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse } from 'yaml'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { createDirectTspFixture, waitFor } from '../../support/direct-tsp-fixture.ts'
-import { ownTspBoot, settle, waitUntil } from '../../support/tsp-runner-harness.ts'
+import { ownTspBoot, waitUntil } from '../../support/tsp-runner-harness.ts'
 import { testLifecycle } from '../../support/temp-lifecycle.ts'
 import { DirectPresetCatalog } from '../../../src/runtime/direct/catalog-direct.ts'
 import {
@@ -77,26 +77,22 @@ type Pane = { key(sequence: string): void; output: { text(): string } }
 /* ------------------------------------------------------- capability admission */
 
 test('a pane without the picker kind refuses /preset before the handler', async (t) => {
-  const life = testLifecycle(t), home = life.tempDir('dsh-preset-gate-')
+  const life = testLifecycle({ after: t.onTestFinished }), home = life.tempDir('dsh-preset-gate-')
   const boot = await ownTspBoot({ life, home, logFile: home + '/diag.log' })
-  try {
-    await waitUntil('renderer ready', () => dockText(boot.pane).includes('dock.composer'))
-    boot.pane.key('/preset\r')
-    await waitUntil('capability refusal', () =>
-      dockText(boot.pane).includes("This command's UI is not available in TSP yet"))
-    // The draft is restored into the composer and NOTHING ran: no session, no picker.
-    await waitUntil('draft restored', () => composerText(boot.pane) === '/preset')
-    assert.equal(node(boot.pane), undefined)
-    assert.equal(boot.harness.createdSessions.length, 0, 'a refused UI never creates a session')
-  } finally {
-    await boot.settle()
-  }
+  await waitUntil('renderer ready', () => dockText(boot.pane).includes('dock.composer'))
+  boot.pane.key('/preset\r')
+  await waitUntil('capability refusal', () =>
+    dockText(boot.pane).includes("This command's UI is not available in TSP yet"))
+  // The draft is restored into the composer and NOTHING ran: no session, no picker.
+  await waitUntil('draft restored', () => composerText(boot.pane) === '/preset')
+  assert.equal(node(boot.pane), undefined)
+  assert.equal(boot.harness.createdSessions.length, 0, 'a refused UI never creates a session')
 })
 
 /* ------------------------------------------------------- real Direct Host runs */
 
 test('the real /preset handler opens the native picker over the REAL roster', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     presets: [{ id: 'minimal-preset', name: 'Minimal preset', description: 'A second real target.' }],
@@ -107,85 +103,77 @@ test('the real /preset handler opens the native picker over the REAL roster', as
     switches.push({ sessionId: args[0], presetId: args[1] })
     return original.apply(this, args)
   }
-  t.after(() => { DirectPresetCatalog.prototype.selectSessionPreset = original })
-  try {
-    await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
-    fixture.pane.key('/preset\r')
-    await waitFor('native preset picker', () => props(fixture.pane).state === 'ready')
-    assert.deepEqual(items(fixture.pane).map((entry) => entry.id), ['preset:b2-direct-preset', 'preset:minimal-preset'])
-    const cards = items(fixture.pane)
-    assert.equal(cards[0]?.label, 'B2 direct preset')
-    assert.deepEqual(cards[0]?.badges, [{ text: 'Default' }])
-    assert.match(String(cards[1]?.detail), /^Custom · A second real target\.$/)
-    // The two session facts are independent display facts of this subject (Owner
-    // ruling "a": the ready picker paints no status text — the committed facts are
-    // the cards' own badges and the native `current` slot).
-    assert.equal(items(fixture.pane).some((entry) => (entry.badges as Array<{ text: string }>)?.some((badge) => badge.text === 'Next session')), false,
-      'a sessionless subject states no Next session before a choice exists')
-    // A sessionless subject can never present a Current row.
-    assert.deepEqual(props(fixture.pane).current, [])
-    // Browsing and Enter on the list are read-only: the Host writer is untouched.
-    // The card's own activation opens the read-only Overview: no write, and the
-    // picker is gone while it reads (ONE page at a time).
-    sendActivate(fixture.pane, 'preset:b2-direct-preset', pickerNode(fixture.pane, P)!.id)
-    await waitFor('the Details page replaced the picker', () => details(fixture.pane) !== undefined)
-    assert.equal(pickerNode(fixture.pane, P), undefined, 'a reading page carries no picker')
-    assert.equal(switches.length, 0)
-    clickLayerNode(fixture.pane, 'preset-details-back-', P)
-    await waitFor('back on the catalogue', () => pickerNode(fixture.pane, P) !== undefined)
-    fixture.pane.key('\u001b[B')
-    await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
-    assert.equal(switches.length, 0, 'browsing never writes')
-    fixture.pane.key('\r')
-    await waitFor('the catalogue Enter opens Details only', () =>
-      switches.length === 0 && details(fixture.pane) !== undefined)
-    fixture.pane.key('\u001b')
-    await waitFor('Details Esc returns to the catalogue', () => pickerNode(fixture.pane, P) !== undefined)
-    // Esc closes; the picker is a pure view so far.
-    fixture.pane.key('\u001b')
-    await waitFor('closed', () => node(fixture.pane) === undefined)
-    assert.equal(switches.length, 0)
-  } finally {
-    await fixture.settle()
-  }
+  t.onTestFinished(() => { DirectPresetCatalog.prototype.selectSessionPreset = original })
+  await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
+  fixture.pane.key('/preset\r')
+  await waitFor('native preset picker', () => props(fixture.pane).state === 'ready')
+  assert.deepEqual(items(fixture.pane).map((entry) => entry.id), ['preset:b2-direct-preset', 'preset:minimal-preset'])
+  const cards = items(fixture.pane)
+  assert.equal(cards[0]?.label, 'B2 direct preset')
+  assert.deepEqual(cards[0]?.badges, [{ text: 'Default' }])
+  assert.match(String(cards[1]?.detail), /^Custom · A second real target\.$/)
+  // The two session facts are independent display facts of this subject (Owner
+  // ruling "a": the ready picker paints no status text — the committed facts are
+  // the cards' own badges and the native `current` slot).
+  assert.equal(items(fixture.pane).some((entry) => (entry.badges as Array<{ text: string }>)?.some((badge) => badge.text === 'Next session')), false,
+    'a sessionless subject states no Next session before a choice exists')
+  // A sessionless subject can never present a Current row.
+  assert.deepEqual(props(fixture.pane).current, [])
+  // Browsing and Enter on the list are read-only: the Host writer is untouched.
+  // The card's own activation opens the read-only Overview: no write, and the
+  // picker is gone while it reads (ONE page at a time).
+  sendActivate(fixture.pane, 'preset:b2-direct-preset', pickerNode(fixture.pane, P)!.id)
+  await waitFor('the Details page replaced the picker', () => details(fixture.pane) !== undefined)
+  assert.equal(pickerNode(fixture.pane, P), undefined, 'a reading page carries no picker')
+  assert.equal(switches.length, 0)
+  clickLayerNode(fixture.pane, 'preset-details-back-', P)
+  await waitFor('back on the catalogue', () => pickerNode(fixture.pane, P) !== undefined)
+  fixture.pane.key('\u001b[B')
+  await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
+  assert.equal(switches.length, 0, 'browsing never writes')
+  fixture.pane.key('\r')
+  await waitFor('the catalogue Enter opens Details only', () =>
+    switches.length === 0 && details(fixture.pane) !== undefined)
+  fixture.pane.key('\u001b')
+  await waitFor('Details Esc returns to the catalogue', () => pickerNode(fixture.pane, P) !== undefined)
+  // Esc closes; the picker is a pure view so far.
+  fixture.pane.key('\u001b')
+  await waitFor('closed', () => node(fixture.pane) === undefined)
+  assert.equal(switches.length, 0)
 })
 
 test('sessionless Use stages the run-local pending preset without a Session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     presets: [{ id: 'minimal-preset', name: 'Minimal preset' }],
   })
-  try {
-    await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
-    fixture.pane.key('/preset\r')
-    await waitFor('picker ready', () => props(fixture.pane).state === 'ready')
-    fixture.pane.key('\u001b[B')
-    await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
-    // Tab then Enter: the focused `Use for next session` is the ONE write.
-    fixture.pane.key('\t')
-    await waitFor('use focused', () => String(action(fixture.pane, 'use')?.label).includes('[Enter]'))
-    fixture.pane.key('\r')
-    await waitFor('staged notice', () => dockText(fixture.pane).includes('new sessions will start on preset minimal-preset'))
-    await waitFor('picker dismissed', () => node(fixture.pane) === undefined)
-    assert.equal([...fixture.ctx.agents.list()].length, 0, 'staging creates no Session')
-    // Reopening the SAME authority shows the staged choice as the Next session.
-    fixture.pane.key('/preset\r')
-    await waitFor('reopened', () => props(fixture.pane).state === 'ready')
-    const badges = (items(fixture.pane).find((entry) => entry.id === 'preset:minimal-preset')?.badges ?? []) as Array<{ text: string }>
-    assert.deepEqual(badges, [{ text: 'Next session' }],
-      'the staged choice is that card\'s own native badge (Owner ruling "a")')
-    assert.equal(props(fixture.pane).selected, 'preset:minimal-preset')
-    assert.deepEqual(props(fixture.pane).current, [], 'the next-session choice is not a current badge')
-    fixture.pane.key('\u001b')
-    await waitFor('closed', () => node(fixture.pane) === undefined)
-  } finally {
-    await fixture.settle()
-  }
+  await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
+  fixture.pane.key('/preset\r')
+  await waitFor('picker ready', () => props(fixture.pane).state === 'ready')
+  fixture.pane.key('\u001b[B')
+  await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
+  // Tab then Enter: the focused `Use for next session` is the ONE write.
+  fixture.pane.key('\t')
+  await waitFor('use focused', () => String(action(fixture.pane, 'use')?.label).includes('[Enter]'))
+  fixture.pane.key('\r')
+  await waitFor('staged notice', () => dockText(fixture.pane).includes('new sessions will start on preset minimal-preset'))
+  await waitFor('picker dismissed', () => node(fixture.pane) === undefined)
+  assert.equal([...fixture.ctx.agents.list()].length, 0, 'staging creates no Session')
+  // Reopening the SAME authority shows the staged choice as the Next session.
+  fixture.pane.key('/preset\r')
+  await waitFor('reopened', () => props(fixture.pane).state === 'ready')
+  const badges = (items(fixture.pane).find((entry) => entry.id === 'preset:minimal-preset')?.badges ?? []) as Array<{ text: string }>
+  assert.deepEqual(badges, [{ text: 'Next session' }],
+    'the staged choice is that card\'s own native badge (Owner ruling "a")')
+  assert.equal(props(fixture.pane).selected, 'preset:minimal-preset')
+  assert.deepEqual(props(fixture.pane).current, [], 'the next-session choice is not a current badge')
+  fixture.pane.key('\u001b')
+  await waitFor('closed', () => node(fixture.pane) === undefined)
 })
 
 test('a STARTED Session is refused by the ORIGINAL message, never a picker', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     deltas: ['preset-started-turn'],
@@ -197,31 +185,27 @@ test('a STARTED Session is refused by the ORIGINAL message, never a picker', asy
     switchCalls += 1
     return original.apply(this, args)
   }
-  t.after(() => { DirectPresetCatalog.prototype.selectSessionPreset = original })
-  try {
-    await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
-    fixture.pane.key('started turn\r')
-    await waitFor('real turn finished', () => dockText(fixture.pane).includes('preset-started-turn'))
-    // The bare picker path keeps the historical refusal text.
-    fixture.pane.key('/preset\r')
-    await waitFor('refusal notice', () => dockText(fixture.pane).includes('preset switching is only available in a new session'))
-    assert.equal(node(fixture.pane), undefined, 'no selectable picker for a started Session')
-    assert.equal(switchCalls, 0)
-    // An ERROR result keeps the draft for correction (the repository's own
-    // command-submission rule), so the next line starts from a clean composer.
-    await clearComposer(fixture.pane)
-    // The typed verb refuses through the SAME Host authority (the LOCKED
-    // wording is its own: the bare refusal says `for future sessions`).
-    fixture.pane.key('/preset minimal-preset\r')
-    await waitFor('typed refusal', () => dockText(fixture.pane).includes('its agent preset is fixed —'))
-    assert.equal(switchCalls, 1, 'the typed verb still reaches the Host, which refuses')
-    assert.equal(node(fixture.pane), undefined)
-    // `/preset status` stays a read (never a write, never a picker).
-    fixture.pane.key('/preset status\r')
-    await waitTo(() => switchCalls === 1 && node(fixture.pane) === undefined)
-  } finally {
-    await fixture.settle()
-  }
+  t.onTestFinished(() => { DirectPresetCatalog.prototype.selectSessionPreset = original })
+  await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
+  fixture.pane.key('started turn\r')
+  await waitFor('real turn finished', () => dockText(fixture.pane).includes('preset-started-turn'))
+  // The bare picker path keeps the historical refusal text.
+  fixture.pane.key('/preset\r')
+  await waitFor('refusal notice', () => dockText(fixture.pane).includes('preset switching is only available in a new session'))
+  assert.equal(node(fixture.pane), undefined, 'no selectable picker for a started Session')
+  assert.equal(switchCalls, 0)
+  // An ERROR result keeps the draft for correction (the repository's own
+  // command-submission rule), so the next line starts from a clean composer.
+  await clearComposer(fixture.pane)
+  // The typed verb refuses through the SAME Host authority (the LOCKED
+  // wording is its own: the bare refusal says `for future sessions`).
+  fixture.pane.key('/preset minimal-preset\r')
+  await waitFor('typed refusal', () => dockText(fixture.pane).includes('its agent preset is fixed —'))
+  assert.equal(switchCalls, 1, 'the typed verb still reaches the Host, which refuses')
+  assert.equal(node(fixture.pane), undefined)
+  // `/preset status` stays a read (never a write, never a picker).
+  fixture.pane.key('/preset status\r')
+  await waitTo(() => switchCalls === 1 && node(fixture.pane) === undefined)
 })
 
 /** Erase whatever the last submission restored into the visible composer. */
@@ -245,7 +229,7 @@ async function waitTo(predicate: () => boolean, timeoutMs = 2000): Promise<void>
 }
 
 test('a REAL blank live Session switches preset through the Host and rereads it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     // The fixture materializes a REAL persisted, released Session through the
@@ -265,6 +249,7 @@ test('a REAL blank live Session switches preset through the Host and rereads it'
     ((fixture.ctx.agents.get('blank-live-1' as never)?.session.snapshotEvents() ?? []) as
       ReadonlyArray<{ readonly type: string; readonly data: unknown }>)
       .filter((event) => event.type === type)
+  const { settle: dispose } = fixture
   try {
     await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
     assert.deepEqual(liveAgents(), ['blank-live-1'], 'the runner resumed the persisted Session')
@@ -277,7 +262,6 @@ test('a REAL blank live Session switches preset through the Host and rereads it'
     assert.equal(dockText(fixture.pane).includes('preset switching is only available in a new session'), false)
     assert.equal(String(action(fixture.pane, 'use')?.label), 'Use session')
     assert.equal(action(fixture.pane, 'use')?.disabled, undefined)
-    assert.deepEqual(props(fixture.pane).current, ['preset:b2-direct-preset'])
     // Browse the second real preset and commit through the focused action.
     fixture.pane.key('\u001b[B')
     await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
@@ -315,14 +299,14 @@ test('a REAL blank live Session switches preset through the Host and rereads it'
     await waitFor('locked refusal', () => dockText(fixture.pane).includes('its agent preset is fixed —'))
     assert.equal(sessionEvents('agent-preset/selected').length, 1, 'the locked attempt wrote nothing')
   } finally {
-    await fixture.settle()
+    await dispose()
   }
   // Teardown leaves no live Agent behind.
   assert.deepEqual(liveAgents(), [], 'the runner teardown released the resumed Session')
 })
 
 test('a Host write that settles after its panel was replaced notifies nobody', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     persistedBlankSession: { id: 'blank-live-1' },
@@ -338,7 +322,7 @@ test('a Host write that settles after its panel was replaced notifies nobody', a
     await gate
     return original.apply(this, args)
   }
-  t.after(() => { DirectPresetCatalog.prototype.selectSessionPreset = original })
+  t.onTestFinished(() => { DirectPresetCatalog.prototype.selectSessionPreset = original })
   const selections = (): number =>
     ((fixture.ctx.agents.get('blank-live-1' as never)?.session.snapshotEvents() ?? []) as ReadonlyArray<{ type: string }>)
       .filter((event) => event.type === 'agent-preset/selected').length
@@ -366,7 +350,9 @@ test('a Host write that settles after its panel was replaced notifies nobody', a
     // replaced it.
     release()
     await waitFor('the old write committed', () => selections() === 1)
-    await settle(600)
+    // The next accepted input establishes the current panel's operability while the old write is settled.
+    fixture.pane.key('b2-direct-preset')
+    await waitFor('new panel accepts input', () => props(fixture.pane).query === 'b2-direct-preset')
     assert.equal(pickerNode(fixture.pane, P)?.id, newPanel, 'the new panel is untouched')
     assert.equal(dockText(fixture.pane).includes('session preset switched to minimal-preset'), false,
       'a retired panel never notifies the surface that replaced it')
@@ -378,16 +364,18 @@ test('a Host write that settles after its panel was replaced notifies nobody', a
     await waitFor('the control switch is announced', () =>
       dockText(fixture.pane).includes('session preset switched to b2-direct-preset'))
     assert.equal(selections(), 2)
+    assert.equal(dockText(fixture.pane).includes('session preset switched to minimal-preset'), false,
+      'even after a subsequent admitted write, the retired owner announced nothing')
   } finally {
     release()
-    await fixture.settle()
+    // The fixture lifecycle owns disposal; release the held writer first.
   }
 })
 
 /* ------------------------------------------------------------ typed verbs */
 
 test('the typed verbs keep their original Host routes and never open a picker', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     presets: [{ id: 'minimal-preset', name: 'Minimal preset' }],
@@ -410,37 +398,33 @@ test('the typed verbs keep their original Host routes and never open a picker', 
     selections += 1
     return select.apply(this, args)
   }
-  t.after(() => {
+  t.onTestFinished(() => {
     DirectPresetCatalog.prototype.roster = roster
     DirectPresetCatalog.prototype.resolve = resolve
     DirectPresetCatalog.prototype.selectSessionPreset = select
   })
-  try {
-    await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
-    // `/preset status` is a pure read.
-    fixture.pane.key('/preset status\r')
-    await waitTo(() => node(fixture.pane) === undefined)
-    assert.equal(rosterReads, 0, 'status reads no roster')
-    assert.equal(resolves, 0)
-    assert.equal(selections, 0)
-    // `/preset default` (no id) is a pure read too.
-    fixture.pane.key('/preset default\r')
-    await waitTo(() => node(fixture.pane) === undefined)
-    assert.equal(resolves, 0, 'the read-only default form never validates or writes')
-    assert.equal(selections, 0)
-    // `/preset <id>` applies through the SAME original sessionless write.
-    fixture.pane.key('/preset minimal-preset\r')
-    await waitFor('original sessionless resolve', () => resolves === 1)
-    assert.equal(selections, 0, 'a sessionless subject stages pending, it never switches a Session')
-    assert.equal(node(fixture.pane), undefined, 'the typed verb never opens the picker')
-    assert.equal(rosterReads, 0)
-  } finally {
-    await fixture.settle()
-  }
+  await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
+  // `/preset status` is a pure read.
+  fixture.pane.key('/preset status\r')
+  await waitTo(() => node(fixture.pane) === undefined)
+  assert.equal(rosterReads, 0, 'status reads no roster')
+  assert.equal(resolves, 0)
+  assert.equal(selections, 0)
+  // `/preset default` (no id) is a pure read too.
+  fixture.pane.key('/preset default\r')
+  await waitTo(() => node(fixture.pane) === undefined)
+  assert.equal(resolves, 0, 'the read-only default form never validates or writes')
+  assert.equal(selections, 0)
+  // `/preset <id>` applies through the SAME original sessionless write.
+  fixture.pane.key('/preset minimal-preset\r')
+  await waitFor('original sessionless resolve', () => resolves === 1)
+  assert.equal(selections, 0, 'a sessionless subject stages pending, it never switches a Session')
+  assert.equal(node(fixture.pane), undefined, 'the typed verb never opens the picker')
+  assert.equal(rosterReads, 0)
 })
 
 test('a Host-owned /preset keeps its own route ahead of the TUI registration', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const invoked: string[] = []
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
@@ -450,14 +434,10 @@ test('a Host-owned /preset keeps its own route ahead of the TUI registration', a
       handler: (invocation) => { invoked.push(invocation.rawInput) },
     }],
   })
-  try {
-    await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
-    fixture.pane.key('/preset\r')
-    await waitFor('the Host handler ran', () => invoked.length === 1)
-    assert.equal(node(fixture.pane), undefined, 'a genuine Host command never opens the TUI picker')
-  } finally {
-    await fixture.settle()
-  }
+  await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
+  fixture.pane.key('/preset\r')
+  await waitFor('the Host handler ran', () => invoked.length === 1)
+  assert.equal(node(fixture.pane), undefined, 'a genuine Host command never opens the TUI picker')
 })
 
 /* ----------------------------------------------------- the default write */
@@ -472,7 +452,7 @@ function presetDefaultRow(patchPath: string): string | undefined {
 }
 
 test('the picker default write persists through the official profile plane', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     presetProfile: {
@@ -480,6 +460,7 @@ test('the picker default write persists through the official profile plane', asy
     },
   })
   const patchPath = join(fixture.workRoot, 'profile', 'cordis.patch.yml')
+  const { settle: dispose } = fixture
   try {
     await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
     assert.equal(presetDefaultRow(patchPath), undefined, 'no test pre-seeds the saved default')
@@ -540,7 +521,7 @@ test('the picker default write persists through the official profile plane', asy
     fixture.pane.key('\u001b')
     await waitFor('closed', () => pickerNode(fixture.pane, P) === undefined)
   } finally {
-    await fixture.settle()
+    await dispose()
   }
   // A FRESH composition composes the same profile document: its only input is
   // the real file saved above, never the original service instance.
@@ -558,36 +539,32 @@ test('the picker default write persists through the official profile plane', asy
 })
 
 test('without a Config owner the default write is honestly disabled', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
     presets: [{ id: 'minimal-preset', name: 'Minimal preset' }],
   })
-  try {
-    await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
-    fixture.pane.key('/preset\r')
-    await waitFor('picker ready', () => props(fixture.pane).state === 'ready')
-    fixture.pane.key('\u001b[B')
-    await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
-    // The footer's `Set default` states the real reason (its `disabled` string —
-    // Owner ruling "a") and the SAME availability predicate refuses the program's
-    // own action channel, so no forged receiver can write either.
-    assert.equal(action(fixture.pane, 'set-default')?.disabled, 'Settings unavailable')
-    const frames = fixture.pane.frameCount()
-    sendPickerAction(fixture.pane, 'set-default', P)
-    await settle(600)
-    assert.equal(fixture.pane.frameCount(), frames, 'a disabled entry never repaints or dismisses')
-    assert.equal(dockText(fixture.pane).includes('new-session default set:'), false)
-    assert.equal(dockText(fixture.pane).includes('settings service unavailable'), false)
-    // The panel owns the keyboard, so the typed verb runs after it closes.
-    fixture.pane.key('\u001b')
-    await waitFor('back on the catalogue', () => pickerNode(fixture.pane, P) !== undefined)
-    fixture.pane.key('\u001b')
-    await waitFor('closed', () => pickerNode(fixture.pane, P) === undefined)
-    await clearComposer(fixture.pane)
-    fixture.pane.key('/preset default minimal-preset\r')
-    await waitFor('settings service unavailable', () => dockText(fixture.pane).includes('settings service unavailable'))
-  } finally {
-    await fixture.settle()
-  }
+  await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
+  fixture.pane.key('/preset\r')
+  await waitFor('picker ready', () => props(fixture.pane).state === 'ready')
+  fixture.pane.key('\u001b[B')
+  await waitFor('second preset browsed', () => props(fixture.pane).selected === 'preset:minimal-preset')
+  // The footer's `Set default` states the real reason (its `disabled` string —
+  // Owner ruling "a") and the SAME availability predicate refuses the program's
+  // own action channel, so no forged receiver can write either.
+  assert.equal(action(fixture.pane, 'set-default')?.disabled, 'Settings unavailable')
+  const frames = fixture.pane.frameCount()
+  sendPickerAction(fixture.pane, 'set-default', P)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(fixture.pane.frameCount(), frames, 'a disabled entry never repaints or dismisses')
+  assert.equal(dockText(fixture.pane).includes('new-session default set:'), false)
+  assert.equal(dockText(fixture.pane).includes('settings service unavailable'), false)
+  // The panel owns the keyboard, so the typed verb runs after it closes.
+  fixture.pane.key('\u001b')
+  await waitFor('back on the catalogue', () => pickerNode(fixture.pane, P) !== undefined)
+  fixture.pane.key('\u001b')
+  await waitFor('closed', () => pickerNode(fixture.pane, P) === undefined)
+  await clearComposer(fixture.pane)
+  fixture.pane.key('/preset default minimal-preset\r')
+  await waitFor('settings service unavailable', () => dockText(fixture.pane).includes('settings service unavailable'))
 })

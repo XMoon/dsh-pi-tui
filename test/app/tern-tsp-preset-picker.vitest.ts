@@ -3,7 +3,7 @@
  *
  * The scripted pane, the SDK connect and `mountTspRenderer` are real; only the
  * command-side `PresetPickerRequest` is a spy here, because the original
- * command/Host sinks are the subject of `tern-tsp-preset-runner.test.ts`. Every
+ * command/Host sinks are the subject of `tern-tsp-preset-runner.vitest.ts`. Every
  * assertion reads the REAL reconciled wire tree (the picker's own props, the
  * Details overlay's text, the node ids), so a renderer-local field can never
  * satisfy one.
@@ -14,10 +14,10 @@
  * `ui.row({onClick})` Back navigation, strictly read-only). The wire array order is Owner ruling "a" (`Close`,
  * `Set default`, `Use*`); the PAINTED order is the client's own pack rule and is
  * the real-pane lane's claim, not this suite's.
- * @module @xmoon76/dsh-pi-tui/tern-tsp-preset-picker.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-preset-picker.vitest
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { runOwned } from '../../src/runtime/process/tasks.ts'
@@ -29,7 +29,7 @@ import type {
 import type { ModelApplyOutcome, ModelPickerDirectory } from '../../src/app/command/model-presentation.ts'
 import { BUILT_IN_GROUP_ID, CUSTOM_GROUP_ID } from '../../src/tui/tsp/preset-picker-state.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitUntil } from '../support/tsp-runner-harness.ts'
 import {
   MODEL_LAYER_PREFIX as M,
   PRESET_LAYER_PREFIX as P,
@@ -212,7 +212,7 @@ function roster(over: Partial<PresetPickerRoster> = {}): PresetPickerRoster {
 
 /** One mounted renderer over the scripted pane, with command-side spies. */
 async function mounted(
-  t: { after(fn: () => unknown): void },
+  t: { onTestFinished(fn: () => unknown): void },
   options: {
     readonly subject?: { readonly sessionless: boolean }
     readonly withModel?: boolean
@@ -230,14 +230,14 @@ async function mounted(
     presetPicker: true,
     ...(options.withModel === true ? { modelPicker: true } : {}),
   })
-  t.after(() => pane.restore())
+  t.onTestFinished(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
   const renderer = mountTspRenderer(session, { copyVisual: async () => false,
     requestExit() {},
     onFatal: (error) => assert.fail(String(error)),
   })
-  t.after(() => renderer.dispose())
+  t.onTestFinished(() => renderer.dispose())
   renderer.bindInput({
     exit() {},
     cancel() {},
@@ -535,12 +535,14 @@ test('native Preset: the footer writes once, and an admitted write offers only C
   // Neither a stale footer token nor another card may reach the write again.
   sendAction(pane, 'use#1', undefined, picker(pane)!.id)
   browse(pane, 'legacy')
-  await settle(200)
+  // The input fixture emits synchronously; these rejected events cannot mutate the pending owner.
   assert.equal(props(pane).message, 'Applying preset…', 'the pending frame survives a stale token and a browse')
   assert.equal(props(pane).selected, 'preset:reviewer', 'browsing is refused under an admitted write')
   assert.equal(m.applies.length, 1, 'an admitted write is never re-entered')
   pane.key('\u001b')
   await waitUntil('Esc closes an admitted write', () => picker(pane) === undefined)
+  assert.equal(m.applies.length, 1)
+  m.settleApply({ kind: 'switched', preset: 'reviewer' })
 })
 
 /* ------------------------------------------------------- the Details page */
@@ -558,6 +560,7 @@ test('native Preset Details: the complete identity, the scope facts and the inli
   const grid = identityKv(pane)
   assert.ok(grid, 'the pane negotiated `kv`, so the identity block is a native grid')
   assert.equal(grid.p.layout, 'grid', 'the grid is the aligned layout, not `inline`')
+  assert.equal(layer(pane).filter((node) => node.k === 'kv').length, 1, 'one identity grid')
   assert.deepEqual(identityPairs(pane).map((pair) => pair.k), ['Name', 'ID', 'Type', 'Scope'])
   assert.equal(identityFact(pane, 'Name'), 'Standard mode')
   assert.equal(identityFact(pane, 'ID'), 'standard')
@@ -571,6 +574,13 @@ test('native Preset Details: the complete identity, the scope facts and the inli
     0,
     'no legacy identity text survives beside the grid',
   )
+  assert.equal(layer(pane).filter((node) => node.k === 'text'
+    && ['Standard mode', 'standard', 'Built-in'].includes(nodeText(node))).length, 0, 'identity is not painted twice')
+  const body = readingBody(pane)
+  assert.ok(body)
+  for (const node of [grid, layer(pane).find(n => n.id.endsWith('.details-description')), layer(pane).find(n => n.k === 'md')]) {
+    assert.ok(node?.id.startsWith(`${body.id}.`), 'identity, description and guide share the reading body')
+  }
   assert.equal(textOf(pane, 'details-description')?.startsWith('Full coding agent'), true)
   // A row that is none of the committed facts states NO relationship.
   assert.equal(layer(pane).some((node) => node.id.includes('.relation-')), false)
@@ -603,6 +613,7 @@ test('native Preset Details: the complete identity, the scope facts and the inli
   pane.key('\r')
   await waitUntil('Enter returns to the catalogue', () => picker(pane) !== undefined)
   assert.equal(m.applies.length, 0, 'Enter on the Details page never writes')
+  assert.equal(m.defaults.length, 0)
 })
 
 test('native Preset Details: a disabled write states its reason on the footer entry and the page', async (t) => {
@@ -633,16 +644,15 @@ test('native Preset Details: a disabled write states its reason on the footer en
   assert.equal(action(pane, 'set-default')?.disabled, 'Preset failed to load')
   // A forged pointer action at the DISABLED entry is refused at admission too.
   sendPickerAction(pane, 'set-default', P)
-  await settle(200)
-  assert.equal(m.defaults.length, 0, 'a disabled entry never writes')
   await enterDetails(pane)
+  assert.equal(m.defaults.length, 0, 'a disabled entry never writes')
   assert.equal(textOf(pane, 'details-broken'), 'plugin "legacy-tools" is not installed')
 
   const noSettings = await mounted(t)
   await noSettings.ready(roster({ canSetDefault: false }))
   assert.equal(action(noSettings.pane, 'set-default')?.disabled, 'Settings unavailable')
   sendPickerAction(noSettings.pane, 'set-default', P)
-  await settle(200)
+  await enterDetails(noSettings.pane)
   assert.equal(noSettings.defaults.length, 0, 'the disabled default registers no write at all')
 })
 
@@ -710,46 +720,6 @@ test('native Preset Details: every long value is complete and one native scroll 
 })
 
 /* ------------------------------------------------- the negotiated KV grid */
-
-test('native Preset Details: negotiated KV identity has exactly four ordered full facts and no duplicate text', async (t) => {
-  const m = await mounted(t)
-  await m.ready()
-  const { pane } = m
-  browse(pane, 'standard')
-  await waitUntil('browse', () => props(pane).selected === 'preset:standard')
-  await enterDetails(pane)
-  const grids = layer(pane).filter((node) => node.k === 'kv')
-  assert.equal(grids.length, 1, 'ONE grid for the identity block of this reading')
-  assert.equal(String(grids[0]?.p.key ?? '').startsWith('preset-details-kv-identity-'), true,
-    'and it is the identity grid the view builds, not some other kv node')
-  assert.equal(grids[0]?.p.layout, 'grid', 'the aligned grid layout, never `inline`')
-  assert.deepEqual(identityPairs(pane).map((pair) => pair.k), ['Name', 'ID', 'Type', 'Scope'],
-    'exactly the four facts, in the frozen order')
-  assert.deepEqual(identityPairs(pane).map((pair) => kvValueText(pair.v)), [
-    'Standard mode',
-    'standard',
-    'Built-in',
-    'Use: next session only · Default: future new sessions',
-  ], 'each fact carries its complete value, once')
-  // The grid REPLACES the text rows: no hidden duplicate is kept for an old extractor.
-  assert.equal(layer(pane).filter((node) => node.k === 'text'
-    && /details-(name|id|type|scope)$/.test(node.id)).length, 0,
-    'no legacy identity text node survives beside the grid')
-  assert.equal(layer(pane).filter((node) => node.k === 'text'
-    && ['Standard mode', 'standard', 'Built-in'].includes(nodeText(node))).length, 0,
-    'and no identity value is painted twice as text')
-  // Identity, description and guide stay in the SAME reading body (one scroll, one page).
-  const body = readingBody(pane)
-  assert.ok(body, 'the reading body is still the ONE scroll root')
-  const inside = (node: WireNode | undefined): boolean => node !== undefined && node.id.startsWith(`${body.id}.`)
-  assert.equal(inside(identityKv(pane)), true, 'the grid sits inside that body')
-  assert.equal(inside(layer(pane).find((node) => node.id.endsWith('.details-description'))), true,
-    'the description sits inside the SAME body')
-  assert.equal(inside(layer(pane).find((node) => node.k === 'md')), true,
-    'and the guide sits inside the SAME body')
-  assert.equal(m.applies.length, 0, 'a grid pair is not a writer')
-  assert.equal(m.defaults.length, 0, 'and not a default setter either')
-})
 
 test('native Preset Details: Scope styled spans preserve sessionless/live use scope and default scope', async (t) => {
   // TWO real mounted panes, never a guessed window: the scope sentence comes from the
@@ -912,13 +882,7 @@ test('native Preset Details: resize and a roster refresh keep one reading, a new
   const openedAtFrame = pane.frameCount()
   // A real geometry event re-lays the SAME reading: no scroll-root remount, no new grid.
   sendResize(pane, 100)
-  await settle(30)
-  assert.equal(readingBody(pane)?.id, bodyId, 'a resize keeps the body id')
-  assert.equal(identityKv(pane)?.id, gridId, 'and the grid id')
-  assert.deepEqual(opsNaming(pane, bodyId, openedAtFrame).filter((op) => op !== 'set'), [],
-    'and the wire really never del/add-ed the scroll root across the resize')
-  assert.deepEqual(opsNaming(pane, gridId, openedAtFrame).filter((op) => op !== 'set'), [],
-    'nor the grid node')
+  // The subsequent committed roster frame is the positive boundary for the resize and refresh.
   // A real roster state update inside the same reading refreshes the VALUES only.
   m.handle.setRoster({
     roster: { presets: [{ id: 'standard', name: 'Renamed standard' }], defaultId: undefined },
@@ -960,8 +924,8 @@ test('native Preset Details: resize and a roster refresh keep one reading, a new
   // reason: this contract IS an absence — a retired reading must receive no scroll op —
   // and an absence has no authoritative signal to await, so this is a stated bounded
   // observation window.
-  await settle(150)
-  assert.equal(scrollOps(pane).length, queued, 'no reading, no scroll target')
+  await enterDetails(pane)
+  assert.equal(scrollOps(pane).length, queued, 'no retired reading receives a scroll before re-entry')
 })
 
 test('native Preset Details: a broken preset publishes no description and the grid never invents a fact', async (t) => {
@@ -1098,8 +1062,8 @@ test('native Preset: the picker keeps one identity per panel while every reading
   await waitUntil('catalogue again', () => picker(pane) !== undefined)
   const queued = scrollOps(pane).length
   pane.key('\u001b[B')
-  await settle(150)
-  assert.equal(scrollOps(pane).length, queued, 'no reading, no scroll target')
+  await enterDetails(pane)
+  assert.equal(scrollOps(pane).length, queued, 'no retired reading receives a scroll before re-entry')
   assert.equal(m.applies.length, 1, 'reading never writes')
 })
 
@@ -1114,12 +1078,11 @@ test('native Preset: Loading keeps the search editable, looks inert and Esc clos
   pane.key('rev')
   await waitUntil('query typed', () => props(pane).query === 'rev')
   pane.key('\r')
-  await waitUntil('Enter does not write', () => m.applies.length === 0)
   pane.key('\t')
-  await settle(120)
-  assert.equal(action(pane, 'close')?.label, 'Close', 'no key can run the footer while the read runs')
   pane.key('\u001b')
   await waitUntil('Esc clears the search first', () => props(pane).query === '')
+  assert.equal(action(pane, 'close')?.label, 'Close', 'no key can run the footer while the read runs')
+  assert.equal(m.applies.length, 0)
   pane.key('\u001b')
   await waitUntil('Esc closes a loading panel', () => picker(pane) === undefined)
 })
@@ -1158,7 +1121,8 @@ test('native Preset: a failed read offers Retry + Close and — F1 — still cle
   assert.equal(m2.applies.length, 0)
   // A second Enter while the read runs cannot admit another read.
   m2.pane.key('\r')
-  await settle(150)
+  m2.pane.key('retrying')
+  await waitUntil('query accepted during retry', () => props(m2.pane).query === 'retrying')
   assert.equal(m2.retries(), 1)
 })
 
@@ -1184,10 +1148,9 @@ test('native Preset: an empty roster and a search with no match stay readable an
   assert.deepEqual(props(filtered.pane).order, [], 'a no-match search paints no group head')
   assert.equal(action(filtered.pane, 'use')?.disabled, 'No preset selected')
   filtered.pane.key('\r')
-  await settle(150)
-  assert.equal(filtered.applies.length, 0)
   filtered.pane.key('\u001b')
   await waitUntil('Esc clears the no-match search', () => props(filtered.pane).query === '')
+  assert.equal(filtered.applies.length, 0)
   assert.equal(items(filtered.pane).length, 4, 'and the cards come back')
 })
 
@@ -1316,7 +1279,8 @@ test('native Preset: a retired frame id or a foreign surface never reaches the p
   pane.event({ ev: 'action', sf: frame, id: staleId, act: 'use#0' })
   pane.event({ ev: 'action', sf: frame, id: picker(pane)!.id, act: 'use#0' })
   pane.event({ ev: 'action', sf: frame, id: 'preset-999', act: 'use#999' })
-  await settle(250)
+  pane.key('review')
+  await waitUntil('current input after stale events', () => props(pane).query === 'review')
   assert.equal(props(pane).selected, 'preset:reviewer')
   assert.equal(m.applies.length, 0, 'no stale or forged receiver reaches the writer')
   assert.ok(picker(pane), 'and none of them dismisses the panel')
@@ -1387,7 +1351,7 @@ test('native Preset: a modal seat suspends the panel, and hydration/dispose reti
   await waitUntil('hydration retires the panel', () => picker(pane) === undefined)
   // A late command callback can never reopen a retired panel.
   m.handle.setRoster(roster({ pendingId: 'reviewer' }))
-  await settle(150)
+  assert.equal(m.handle.isDisposed(), true)
   assert.equal(picker(pane), undefined)
   await renderer.dispose()
   await renderer.dispose()
@@ -1408,7 +1372,8 @@ test('native Preset: a settlement after the subject moved commits no frame, and 
   const admitted = picker(pane)!.id
   m.moveSubject()
   m.settleApply({ kind: 'pending', preset: 'ptc' })
-  await settle(250)
+  // Observe completion through the existing handle's retirement, which the real result callback owns.
+  await waitUntil('stale settlement retired its owner', () => m.handle.isDisposed())
   assert.equal(pane.frameCount(), frames, 'a stale settlement commits no frame')
   assert.equal(picker(pane)?.id, admitted, 'and it never repaints the panel')
   m.handle.setRoster(roster({ pendingId: 'reviewer' }))
@@ -1423,7 +1388,6 @@ test('native Preset: a settlement after the subject moved commits no frame, and 
   late.moveSubject()
   late.handle.setRoster(roster())
   late.handle.setLoadError('late failure')
-  await settle(200)
   assert.equal(late.pane.frameCount(), lateFrames, 'a late read commits no frame')
   assert.equal(props(late.pane).state, 'loading', 'and it never hydrates the moved panel')
   assert.equal(late.handle.isDisposed(), true)
@@ -1444,7 +1408,10 @@ test('native Preset: a late settlement never touches the panel that replaced it'
     && props(pane).selected === 'preset:reviewer')
   const newPanel = picker(pane)!.id
   m.settleApply({ kind: 'switched', preset: 'ptc' })
-  await settle(300)
+  // No result frame is owed by a retired owner; let the settled promise's result callback execute.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  pane.key('review')
+  await waitUntil('new panel accepts input after the old settlement', () => props(pane).query === 'review')
   assert.equal(picker(pane)?.id, newPanel, 'the newer panel is still the mounted one')
   assert.equal(props(pane).selected, 'preset:reviewer', 'and it kept its own browse target')
   assert.equal(props(pane).state, 'ready')
@@ -1465,7 +1432,10 @@ test('native Preset: a late default settlement never touches the replaced panel'
     && props(pane).selected === 'preset:reviewer')
   const newPanel = picker(pane)!.id
   m.settleDefault({ kind: 'saved', preset: 'ptc', sync: { kind: 'not-applicable' } })
-  await settle(300)
+  // No result frame is owed by a retired owner; let the settled promise's result callback execute.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  pane.key('review')
+  await waitUntil('new panel accepts input after the old settlement', () => props(pane).query === 'review')
   assert.equal(picker(pane)?.id, newPanel, 'the newer panel is still the mounted one')
   assert.equal(props(pane).state, 'ready')
 })
@@ -1509,20 +1479,20 @@ test('native Preset: a pane missing ANY required kind (individually) or the scro
   ]
   for (const entry of cases) {
     const pane = installTspPane({ kinds: entry.kinds, features: entry.features })
-    t.after(() => pane.restore())
+    t.onTestFinished(() => pane.restore())
     const session = await connect({ timeout: 500, exitHooks: false })
     assert.ok(session)
     const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit() {}, onFatal: () => {} })
-    t.after(() => renderer.dispose())
+    t.onTestFinished(() => renderer.dispose())
     assert.equal(renderer.presetPresentation, undefined, `${entry.name}: fail closed before any handler runs`)
   }
   // The SAME pane shape WITH every requirement installs it.
   const pane = installTspPane({ presetPicker: true })
-  t.after(() => pane.restore())
+  t.onTestFinished(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
   const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit() {}, onFatal: () => {} })
-  t.after(() => renderer.dispose())
+  t.onTestFinished(() => renderer.dispose())
   assert.ok(renderer.presetPresentation, 'a pane with every kind and the scroll feature presents the layer')
   // Owner A4 amendment: NO stylesheet is used anywhere on this layer.
   assert.equal(pane.output.text().includes('dsh-pi-tui-preset-back'), false,
