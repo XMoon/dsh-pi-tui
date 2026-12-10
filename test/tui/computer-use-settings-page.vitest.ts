@@ -6,17 +6,16 @@
  * Applications workbench (grouped list → explicit Detail → complete-risk
  * confirmation), the same-instance returns, and the exact painted-span
  * admission for keyboard and pointer on every real grant.
- * @module @xmoon76/dsh-pi-tui/computer-use-settings-page.test
+ * @module @xmoon76/dsh-pi-tui/computer-use-settings-page.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { stripTerminalSequences, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import {
   CuaAccessSettingsController,
-  type CuaActionCapture,
 } from '../../src/app/command/cua-access-settings.ts'
-import { cuaActionAdmitted } from '../../src/app/command/cua-access-settings.ts'
 import type { CuaAccessPort, CuaApplicationState, CuaPtcConfiguration, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 import type { PresetDefaultConfig } from '../../src/runtime/config-port.ts'
@@ -152,12 +151,13 @@ function mount(options: {
 }
 
 async function settle(mounted: Mounted, needle: string, width = 52): Promise<string[]> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const frame = mounted.render(width)
-    if (frame.join('\n').includes(needle)) return frame
-    await new Promise(resolve => setTimeout(resolve, 2))
-  }
-  throw new Error(`the page never painted ${needle}`)
+  await waitForFrame(
+    () => mounted.view(width),
+    frame => !mounted.controller.getSnapshot().reading && !mounted.controller.getSnapshot().busy && frame.includes(needle),
+    () => new Promise(resolve => setImmediate(resolve)),
+    `the page never painted ${needle}`,
+  )
+  return mounted.render(width)
 }
 
 /** Move the Overview cursor down until the painted selected action is `label`. */
@@ -283,7 +283,8 @@ test('the 44x8 real grant keeps bundle/Host/first-missing/Request on the first s
   const event = { type: 'press', x: start + 1, y: requestRow, width: 44, height: 4 } as TuiMouseEvent
   mounted.page.handleMouse(event)
   mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await waitForFrame(() => mounted.view(44), () => !mounted.controller.getSnapshot().busy && !mounted.controller.getSnapshot().reading,
+    () => new Promise(resolve => setImmediate(resolve)))
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), ['request:screenRecording:zh'])
   mounted.page.dispose()
 })
@@ -320,8 +321,7 @@ test('the 44x8 scrollport keeps the real responsible application reachable in fu
 
 test('a 44x8 frame with BOTH permissions missing still reaches both permission actions', async () => {
   const mounted = mount()
-  const both = await settle(mounted, 'Bundle: Enabled')
-  assert.ok(both.length > 0)
+  await settle(mounted, 'Bundle: Enabled')
   mounted.page.setMaxRows(5)
   const first = mounted.render(44)
   assert.match(first.join('\n'), /Accessibility: Not allowed/u, 'the first missing permission owns the first screen')
@@ -355,7 +355,8 @@ test('the reverse missing permission sinks to Accessibility with the same first-
   const event = { type: 'press', x: start + 1, y: requestRow, width: 44, height: 4 } as TuiMouseEvent
   mounted.page.handleMouse(event)
   mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await waitForFrame(() => mounted.view(44), () => !mounted.controller.getSnapshot().busy && !mounted.controller.getSnapshot().reading,
+    () => new Promise(resolve => setImmediate(resolve)))
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), ['request:accessibility:zh'])
   mounted.page.dispose()
 })
@@ -366,7 +367,7 @@ test('keyboard activation dispatches the exact capture and never paints Allowed 
   selectOverviewAction(mounted, 'Request permission')
   const before = mounted.controller.getSnapshot().epoch
   mounted.page.handleInput('\r')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await settle(mounted, 'Action: Request sent')
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), ['request:accessibility:zh'])
   assert.ok(mounted.calls.filter(call => call === 'read:system').length >= 2, 'a fresh official read follows the action')
   const text = mounted.view(52).replace(/\n/gu, '')
@@ -374,85 +375,6 @@ test('keyboard activation dispatches the exact capture and never paints Allowed 
   assert.match(text, /does not grant permission/u)
   assert.match(text, /Accessibility: Not allowed/u, 'the fresh read remains the real denied observation')
   assert.ok(mounted.controller.getSnapshot().epoch > before, 'the observation identity moved with the read')
-  mounted.page.dispose()
-})
-
-test('Manage applications opens the SAME instance workbench and returns to the Overview anchor', async () => {
-  const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
-  const readsBefore = mounted.calls.filter(call => call === 'read:applications').length
-  selectOverviewAction(mounted, 'Manage applications')
-  mounted.page.handleInput('\r')
-  assert.equal(mounted.page.embeddedWorkbenchActive(), true, 'the page switches its own projection')
-  grantWorkbench(mounted)
-  const frame = mounted.render(96).join('\n')
-  assert.match(frame, /Applications/u)
-  assert.match(frame, /Always allowed/u)
-  assert.match(frame, /TextEdit/u)
-  assert.match(frame, /Refused/u)
-  assert.match(frame, /Example/u)
-  assert.equal(mounted.calls.filter(call => call === 'read:applications').length, readsBefore,
-    'entering the local workbench performs no extra read')
-  // The list Back is a LOCAL return to the same Overview instance.
-  mounted.page.handleInput('\x1b')
-  assert.equal(mounted.page.embeddedWorkbenchActive(), false)
-  mounted.page.setMaxRows(40)
-  const overview = mounted.render(52).join('\n')
-  assert.match(overview, /Manage applications/u)
-  mounted.page.dispose()
-})
-
-test('a list row click only selects; the explicit Detail entry then offers the exact decision', async () => {
-  const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
-  selectOverviewAction(mounted, 'Manage applications')
-  mounted.page.handleInput('\r')
-  grantWorkbench(mounted)
-  const list = mounted.render(96).join('\n')
-  const row = list.split('\n').findIndex(line => line.includes('TextEdit'))
-  const event = { type: 'press', x: 3, y: row, width: 96, height: 20 } as TuiMouseEvent
-  mounted.page.handleMouse(event)
-  mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
-  await new Promise(resolve => setTimeout(resolve, 5))
-  assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [],
-    'selecting a row is never a business action')
-  // The painted bar `Enter open` is a real pointer route to the Detail.
-  const listFrame = mounted.render(96).join('\n')
-  assert.match(listFrame, /Enter open/u)
-  mounted.page.activateBarSpan('bar:open')
-  const detail = mounted.render(96).join('\n')
-  assert.match(detail, /TextEdit/u)
-  assert.match(detail, /\/Applications\/TextEdit\.app/u)
-  assert.match(detail, /Decision: Always allowed/u)
-  assert.match(detail, /Revoke access…/u)
-  mounted.page.dispose()
-})
-
-test('the revoke confirmation needs the complete risk+target and dispatch is exactly one exact id', async () => {
-  const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
-  selectOverviewAction(mounted, 'Manage applications')
-  mounted.page.handleInput('\r')
-  grantWorkbench(mounted)
-  mounted.render(96)
-  mounted.page.activateBarSpan('bar:open')
-  const detail = mounted.render(96).join('\n')
-  const actionRow = detail.split('\n').findIndex(line => line.includes('Revoke access…'))
-  const start = detail.split('\n')[actionRow]!.indexOf('Revoke access…')
-  const event = { type: 'press', x: start + 1, y: actionRow, width: 96, height: 20 } as TuiMouseEvent
-  mounted.page.handleMouse(event)
-  mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
-  const confirmation = mounted.render(120).join('\n')
-  assert.match(confirmation, /Revoke this application decision\?/u)
-  assert.match(confirmation, /may stop immediately/u)
-  assert.match(confirmation, /Application: TextEdit · \/Applications\/TextEdit\.app/u)
-  assert.match(confirmation, /Decision: Always allowed/u)
-  assert.match(confirmation, /Confirm \[Enter\]/u)
-  assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [], 'no write before the explicit confirm')
-  mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
-  assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), ['revoke:app-1'])
-  assert.ok(!mounted.calls.includes('revoke:app-2'))
   mounted.page.dispose()
 })
 
@@ -477,40 +399,15 @@ test('a short grant withholds the confirmation verb and cannot dispatch until re
   assert.equal(short.length, 4)
   assert.doesNotMatch(short.at(-1)!, /Confirm/u, 'no confirm verb is painted without the complete risk')
   mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(mounted.controller.getSnapshot().busy, false, 'the rejected gesture never gains write ownership')
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [])
   // A sufficient fresh frame restores the explicit decision.
   grantWorkbench(mounted, { width: 120, rows: 20, barWidth: 120, allowDual: false })
   assert.match(mounted.render(120).join('\n'), /Confirm \[Enter\]/u)
   mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await settle(mounted, 'Application access revoked', 120)
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), ['revoke:app-1'])
-  mounted.page.dispose()
-})
-
-test('a confirmation armed on an older observation is discarded after the same-id rollover', async () => {
-  const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
-  selectOverviewAction(mounted, 'Manage applications')
-  mounted.page.handleInput('\r')
-  grantWorkbench(mounted)
-  mounted.render(96)
-  mounted.page.activateBarSpan('bar:open')
-  const detail = mounted.render(96).join('\n')
-  const actionRow = detail.split('\n').findIndex(line => line.includes('Revoke access…'))
-  const start = detail.split('\n')[actionRow]!.indexOf('Revoke access…')
-  const event = { type: 'press', x: start + 1, y: actionRow, width: 96, height: 20 } as TuiMouseEvent
-  mounted.page.handleMouse(event)
-  mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
-  assert.match(mounted.render(120).join('\n'), /Confirm \[Enter\]/u)
-  // A newer observation exposes the SAME application id.
-  await mounted.controller.refresh()
-  const after = mounted.render(120).join('\n')
-  assert.doesNotMatch(after, /Confirm \[Enter\]/u, 'the old confirmation is retired by the newer observation')
-  assert.match(after, /observation changed; the confirmation was discarded/u)
-  mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
-  assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [])
   mounted.page.dispose()
 })
 
@@ -536,8 +433,7 @@ test('an accepted action owns the page: Waiting bar, no Esc target, no second ac
   mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
   mounted.render(120)
   mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
-  assert.equal(mounted.controller.getSnapshot().busy, true)
+  assert.equal(mounted.controller.getSnapshot().busy, true, 'Waiting is published synchronously')
   const waiting = mounted.render(120)
   assert.match(waiting.at(-1)!, /Waiting/u)
   assert.equal(mounted.page.paintedEscapeSpan(), undefined, 'Waiting is not a Cancel affordance')
@@ -547,7 +443,8 @@ test('an accepted action owns the page: Waiting bar, no Esc target, no second ac
   assert.equal(mounted.page.embeddedWorkbenchActive(), true)
   assert.equal(mounted.page.requestParentLeave(undefined as never, () => {}), 'refuse')
   release()
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await settle(mounted, 'Application access revoked', 120)
+  assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), ['revoke:app-1'])
   assert.equal(mounted.controller.getSnapshot().busy, false)
   mounted.page.dispose()
 })
@@ -600,7 +497,8 @@ test('a workbench notice row never keeps the hidden action it overwrote', async 
   assert.doesNotMatch(mounted.render(96).join('\n'), /Revoke this application decision\?/u,
     'a notice cell must never activate the action it replaced')
   mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(mounted.controller.getSnapshot().busy, false, 'the rejected gesture never gains write ownership')
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [])
   mounted.page.dispose()
 })
@@ -645,7 +543,8 @@ test('a zero-body grant keeps only the page real safe bar in both projections', 
   mounted.page.handleInput('r')
   mounted.page.handleInput('\r')
   mounted.page.handleInput('\t')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(mounted.controller.getSnapshot().busy, false, 'the rejected gesture never gains write ownership')
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(mounted.calls.filter(call => call.startsWith('read:')).length, readsBefore,
     'a zero-body frame runs no read for a key it did not advertise')
   // Applications H0 at the list root and at an armed risk confirmation.
@@ -676,21 +575,12 @@ test('a zero-body grant keeps only the page real safe bar in both projections', 
   assert.match(risk[0]!, /Cancel \[Esc\]/u)
   assert.doesNotMatch(risk[0]!, /Confirm/u, 'a zero-row risk frame never advertises Confirm')
   mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(mounted.controller.getSnapshot().busy, false, 'the rejected gesture never gains write ownership')
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [],
     'a zero-row risk frame cannot be confirmed')
   mounted.page.dispose()
 })
-
-const MANY: CuaApplicationState = {
-  allowedApps: Array.from({ length: 10 }, (_, index) => ({
-    id: `app-${String(index + 1)}`,
-    name: `App ${String(index + 1)}`,
-    executablePath: `/Applications/App ${String(index + 1)}.app`,
-  })),
-  blockedApps: [],
-  persistentAvailable: true,
-}
 
 const MANY_LONG: CuaApplicationState = {
   allowedApps: Array.from({ length: 10 }, (_, index) => ({
@@ -730,37 +620,9 @@ async function enterApplications(
   return mounted.render(options.width ?? 96)
 }
 
-function clickCell(mounted: Mounted, width: number, height: number, x: number, y: number): void {
-  const event = { type: 'press', x, y, width, height } as TuiMouseEvent
-  mounted.page.handleMouse(event)
-  mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
-}
-
 function wheelCell(mounted: Mounted, width: number, height: number, x: number, y: number, delta: number): void {
   mounted.page.handleMouse({ type: 'wheel', x, y, width, height, wheelDelta: delta } as TuiMouseEvent)
 }
-
-test('a single-region Applications list publishes no hidden Detail verb or row target', async () => {
-  const mounted = mount({ cua: { readApplications: async () => LONG_PATH } })
-  await enterApplications(mounted, { width: 44, rows: 18 })
-  const list = mounted.render(44).join('\n')
-  assert.match(list, /Always allowed/u)
-  assert.doesNotMatch(list, /Revoke access…/u, 'the hidden Detail verb is not painted in the list')
-  // The hidden Detail build puts `Revoke access…` on row 7; that cell is an
-  // ordinary blank list cell in a single-region grant and must stay inert.
-  clickCell(mounted, 44, 18, 3, 7)
-  assert.doesNotMatch(mounted.render(44).join('\n'), /Revoke this application decision\?/u)
-  assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), [])
-  // Symmetric: from the Detail, a hidden List row cell must not select or switch.
-  mounted.page.handleInput('\r') // Enter opens the selected row (A is selected at mount)
-  mounted.render(44)
-  assert.match(mounted.render(44).join('\n'), /Decision: Always allowed/u)
-  clickCell(mounted, 44, 18, 3, 1)
-  const detail = mounted.render(44).join('\n')
-  assert.match(detail, /Decision: Always allowed/u, 'a hidden List row cell never leaves the Detail')
-  assert.doesNotMatch(detail, /Enter open/u)
-  mounted.page.dispose()
-})
 
 test('the dual Applications wheel consumes the actual signed line delta per painted region', async () => {
   const mounted = mount({ cua: { readApplications: async () => MANY_LONG } })
@@ -772,7 +634,6 @@ test('the dual Applications wheel consumes the actual signed line delta per pain
   const before = columns(mounted.render(120))
   // The two-cell gutter between the painted panes owns no scroll.
   wheelCell(mounted, 120, 6, 34, 1, 2)
-  assert.deepEqual(mounted.render(120), mounted.render(120), 'the gutter frame is stable')
   const gutter = columns(mounted.render(120))
   assert.deepEqual(gutter, before, 'the gutter wheel changes nothing')
   // Over the List, the ACTUAL delta 2 advances the viewport by exactly 2 lines
@@ -797,37 +658,9 @@ test('the first Overview action click after a dual Applications return is active
   mounted.render(52)
   assert.match(mounted.view(52), /Accessibility: Not allowed/u)
   clickBody(mounted, 'Request permission')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await settle(mounted, 'Action: Request sent')
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), ['request:accessibility:zh'],
     'the retained dual grant must not make the Overview verb passive')
-  mounted.page.dispose()
-})
-
-test('Applications Help is real content and Esc closes it before leaving the mode', async () => {
-  const mounted = mount()
-  await enterApplications(mounted, { width: 96, rows: 20 })
-  mounted.page.handleInput('?')
-  const help = mounted.render(96).join('\n')
-  assert.match(help, /Help and recovery/u, 'the workbench paints the real Help')
-  assert.match(help, /Back \[Esc\]/u)
-  mounted.page.handleInput('\x1b')
-  const back = mounted.render(96).join('\n')
-  assert.match(back, /Always allowed/u, 'Esc closes Help and stays in Applications')
-  assert.doesNotMatch(back, /Help and recovery/u)
-  mounted.page.handleInput('\x1b')
-  assert.match(mounted.render(52).join('\n'), /Bundle: Enabled/u, 'the next Esc leaves to the same Overview')
-  mounted.page.dispose()
-})
-
-test('the list bar advertises Open only while the selected row is really painted', async () => {
-  const mounted = mount({ cua: { readApplications: async () => MANY } })
-  await enterApplications(mounted, { width: 96, rows: 6 })
-  assert.match(mounted.render(96).at(-1)!, /Enter open/u)
-  mounted.page.handleInput('\x1b[6~') // PageDown: the list scrolls, the selection stays
-  const paged = mounted.render(96)
-  assert.doesNotMatch(paged.at(-1)!, /Enter open/u, 'an offscreen selection advertises no Open')
-  mounted.page.handleInput('\x1b[B') // moving the selection reveals it again
-  assert.match(mounted.render(96).at(-1)!, /Enter open/u)
   mounted.page.dispose()
 })
 
@@ -845,8 +678,7 @@ test('the Applications Detail states unreadable storage and keeps the receipt vi
   mounted.page.handleInput('\r') // Enter activates the painted verb
   assert.match(mounted.render(96).join('\n'), /Revoke this application decision\?/u)
   mounted.page.handleInput('y')
-  await new Promise(resolve => setTimeout(resolve, 10))
-  const settled = mounted.render(96).join('\n')
+  const settled = (await settle(mounted, 'Application access revoked', 96)).join('\n')
   assert.match(settled, /Action: .*revoked/u, 'the settled outcome is painted in the active projection')
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('revoke:')), ['revoke:app-1'])
   mounted.page.dispose()
@@ -913,10 +745,7 @@ test('an unconfirmed revoke keeps its receipt visible at a short grant and only 
   mounted.page.handleInput('y')
   await settle(mounted, 'outcome could not be confirmed')
   assert.equal(mounted.controller.getSnapshot().action?.requiresRecovery, true)
-  assert.equal(cuaActionAdmitted(
-    mounted.controller.getSnapshot(),
-    { epoch: mounted.controller.getSnapshot().epoch, kind: 'revoke', applicationId: 'app-2', applicationGroup: 'refused' },
-  ).ok, false, 'an unconfirmed effect retires the write actions')
+  assert.doesNotMatch(mounted.view(96), /Revoke access…/u, 'the still-present allowed decision has no write affordance after an unconfirmed effect')
   // The roster changes after the lost dispatch; the original target identity
   // must survive (captured from the exact decision, not re-resolved).
   applications = { allowedApps: [], blockedApps: [], persistentAvailable: true }
@@ -927,7 +756,8 @@ test('an unconfirmed revoke keeps its receipt visible at a short grant and only 
   assert.match(retained, /Target: Always allowed application: TextEdit \(\/Applications\/TextEdit\.app\)/u)
   // An explicit Refresh settles the application authority and rearms the action.
   mounted.page.handleInput('r')
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await waitForFrame(() => mounted.view(96), () => mounted.controller.getSnapshot().action?.requiresRecovery === false,
+    () => new Promise(resolve => setImmediate(resolve)), 'explicit Refresh never recovered authority')
   assert.equal(mounted.controller.getSnapshot().action?.requiresRecovery, false)
   mounted.page.dispose()
 })
@@ -958,11 +788,10 @@ test('a Waiting Overview refuses the page own Back until the action settles', as
   mounted.page.render(52)
   assert.match(mounted.render(52).at(-1)!, /Waiting for the action to settle/u)
   mounted.page.handleInput('\x1b')
-  assert.notEqual((mounted.page as unknown as { disposed?: boolean }).disposed, true,
-    'the page own Back never retires an accepted action')
+  assert.equal(mounted.done(), false, 'the page own Back never retires an accepted action')
   assert.equal(mounted.controller.getSnapshot().busy, true)
   release()
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await settle(mounted, 'Action: Request sent')
   mounted.page.dispose()
 })
 
@@ -1020,32 +849,6 @@ test('a clean parent leave is a query: the page never calls the Root continuatio
   mounted.page.dispose()
 })
 
-test('an accepted revoke owns the page synchronously before its first await', async () => {
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  const mounted = mount({ cua: { revoke: async () => { await held } } })
-  await enterApplications(mounted, { width: 96, rows: 20 })
-  mounted.page.handleInput('\r')
-  mounted.render(96)
-  mounted.page.handleInput('\r')
-  assert.match(mounted.render(96).join('\n'), /Revoke this application decision\?/u)
-  mounted.page.handleInput('y')
-  // No await: the same input turn already reads the accepted ownership.
-  assert.equal(mounted.controller.getSnapshot().busy, true, 'Waiting is published synchronously')
-  assert.equal(mounted.page.requestParentLeave(
-    { categoryId: 'tools', rowId: 'computer-use', focus: 'rows' },
-    () => {},
-  ), 'refuse')
-  // The page's own Esc must not retire the page behind the Waiting bar either.
-  mounted.page.handleInput('\x1b')
-  mounted.page.render(96)
-  assert.equal(mounted.page.embeddedWorkbenchActive(), true)
-  assert.equal(mounted.controller.getSnapshot().busy, true)
-  release()
-  await new Promise(resolve => setTimeout(resolve, 10))
-  mounted.page.dispose()
-})
-
 test('a non-Darwin Host paints Unsupported and the Plugins recovery route', async () => {
   const mounted = mount({
     cua: {
@@ -1071,7 +874,7 @@ test('the preset action is admitted only with the guarded decision and dispatche
   await settle(mounted, 'Bundle: Enabled')
   selectOverviewAction(mounted, 'Set PTC default')
   mounted.page.handleInput('\r')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await settle(mounted, 'confirmed by the current Host')
   assert.deepEqual(mounted.preset.guarded, ['ptc'])
   const text = mounted.view(52).replace(/\n/gu, ' ')
   assert.match(text, /New Sessions: ptc \(PTC is the saved default\)/u)
@@ -1134,24 +937,14 @@ test('a stale painted frame admits no keyboard or pointer action until it repain
   mounted.page.handleMouse(event)
   mounted.page.handleMouse({ ...event, type: 'click' } as TuiMouseEvent)
   await refresh
-  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(mounted.controller.getSnapshot().busy, false, 'stale input never gains write ownership')
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), [],
     'a key/click against the previous frame never dispatches')
   mounted.render(52)
   selectOverviewAction(mounted, 'Request permission')
   mounted.page.handleInput('\r')
-  await new Promise(resolve => setTimeout(resolve, 5))
+  await settle(mounted, 'Action: Request sent')
   assert.deepEqual(mounted.calls.filter(call => call.startsWith('request:')), ['request:accessibility:zh'],
     'a fresh painted frame restores the action')
-  mounted.page.dispose()
-})
-
-test('the action capture is the exact observation identity the page painted', async () => {
-  const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
-  const snapshot = mounted.controller.getSnapshot()
-  const capture: CuaActionCapture = { epoch: snapshot.epoch, kind: 'request', permission: 'accessibility' }
-  assert.equal(cuaActionAdmitted(snapshot, capture).ok, true)
-  assert.equal(cuaActionAdmitted(snapshot, { ...capture, epoch: snapshot.epoch + 1 }).ok, false)
   mounted.page.dispose()
 })

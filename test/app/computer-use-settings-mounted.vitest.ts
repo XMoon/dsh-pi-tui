@@ -14,11 +14,12 @@
  * confirms through real pointer cells with exact sinks and a same-authority
  * readback, and the rail Back returns to the SAME mounted instance.
  *
- * @module @xmoon76/dsh-pi-tui/computer-use-settings-mounted.test
+ * @module @xmoon76/dsh-pi-tui/computer-use-settings-mounted.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
@@ -317,20 +318,9 @@ function setup(options: {
   }
 }
 
-async function frames(vt: VirtualTerminal, count = 1): Promise<void> {
-  for (let frame = 0; frame < count; frame += 1) await vt.waitForRender()
-}
-
 async function press(vt: VirtualTerminal, data: string): Promise<void> {
   vt.sendInput(data)
   await vt.waitForRender()
-}
-
-async function flushOwnedTurns(): Promise<void> {
-  for (let round = 0; round < 4; round += 1) {
-    for (let tick = 0; tick < 10; tick += 1) await Promise.resolve()
-    await new Promise<void>(resolve => setImmediate(resolve))
-  }
 }
 
 function sgrMouse(h: Harness, kind: 'press' | 'release', col: number, row: number): void {
@@ -339,9 +329,7 @@ function sgrMouse(h: Harness, kind: 'press' | 'release', col: number, row: numbe
 
 async function sgrWheel(h: Harness, direction: 'up' | 'down', col: number, row: number): Promise<void> {
   h.vt.sendInput(`\x1b[<${direction === 'up' ? 64 : 65};${col + 1};${row + 1}M`)
-  await frames(h.vt)
-  await flushOwnedTurns()
-  await frames(h.vt)
+  await h.vt.waitForRender()
 }
 
 async function sgrClick(h: Harness, label: string, wordOffset = 0): Promise<void> {
@@ -351,64 +339,38 @@ async function sgrClick(h: Harness, label: string, wordOffset = 0): Promise<void
   const col = lines[row]!.indexOf(label) + wordOffset
   sgrMouse(h, 'press', col, row)
   sgrMouse(h, 'release', col, row)
-  await frames(h.vt, 2)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
 }
 
 /** Open the Settings workspace and the Computer Use row through REAL input. */
 async function openComputerUse(h: Harness): Promise<void> {
   h.invoke('settings')
-  await frames(h.vt)
-  await flushOwnedTurns()
+  await h.vt.waitForRender()
   await selectSettingsCategory(h.vt, 'Tools')
-  await frames(h.vt)
+  await h.vt.waitForRender()
   await press(h.vt, '\r')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   for (let step = 0; step < 12; step += 1) {
     if (/\S\s+> Computer Use\b/u.test(h.view())) break
     await press(h.vt, '\x1b[B')
   }
   assert.match(h.view(), /\S\s+> Computer Use\b/u, `the CUA row must own the Rows selection:\n${h.view()}`)
   await press(h.vt, '\r')
-  await frames(h.vt, 2)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
 }
 
-/** Wait until the REAL frame stops changing across two paint rounds, so the
- *  next SGR gesture is admitted against the settled frame (a click crossing a
- *  repaint is refused by the shared currentness rule). */
-async function waitForStableView(h: Harness, rounds = 20): Promise<string> {
-  let last = h.view()
-  for (let attempt = 0; attempt < rounds; attempt += 1) {
-    await frames(h.vt, 2)
-    await flushOwnedTurns()
-    const next = h.view()
-    if (next === last) return next
-    last = next
-  }
-  return last
-}
-
-async function waitForText(h: Harness, needle: string, attempts = 40): Promise<void> {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (h.view().includes(needle)) return
-    await frames(h.vt)
-    await flushOwnedTurns()
-  }
-  assert.fail(`the workspace never painted ${needle}:\n${h.view()}`)
+async function waitForText(h: Harness, needle: string): Promise<void> {
+  await waitForFrame(h.view, frame => frame.includes(needle), () => h.vt.waitForRender(), `the workspace never painted ${needle}`)
 }
 
 test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE Overview read', async () => {
   const h = setup({ columns: 120, rows: 40 })
   h.invoke('settings')
-  await frames(h.vt)
-  await flushOwnedTurns()
+  await h.vt.waitForRender()
   await selectSettingsCategory(h.vt, 'Tools')
-  await frames(h.vt)
+  await h.vt.waitForRender()
   await press(h.vt, '\r')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   for (let step = 0; step < 12; step += 1) {
     if (/\S\s+> Computer Use\b/u.test(h.view())) break
     await press(h.vt, '\x1b[B')
@@ -417,9 +379,7 @@ test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE O
   assert.equal(h.page(), undefined, 'selecting the row never mounts the page')
   assert.deepEqual(h.calls, [], 'selecting the row performs ZERO CUA IO')
   await press(h.vt, '\r')
-  await frames(h.vt, 2)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.notEqual(h.page(), undefined, 'the explicit Open mounts the real page')
   await waitForText(h, 'Bundle: Enabled')
   const text = h.view()
@@ -430,7 +390,7 @@ test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE O
   assert.deepEqual(h.calls.filter(call => call === 'read:system'), ['read:system'], 'exactly ONE initial system read')
   assert.deepEqual(h.requests, [])
   await press(h.vt, '\x1b')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), undefined, 'the page own Back retires the instance')
 })
 
@@ -449,19 +409,18 @@ test('the real 44x8 frame keeps the first missing permission and its exact Reque
   assert.match(h.view().replace(/\n/gu, ''), /does not grant permission/u, 'the receipt states the real effect')
   // The fresh observation stays the real denied permission (no optimistic paint).
   await press(h.vt, '\x1b[H')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Screen Recording: Not allowed/u)
 })
 
 test('a 44x8 pointer-only user walks Settings → Tools → Computer Use and requests the missing permission', async () => {
   const h = setup({ columns: 44, rows: 8 })
   h.invoke('settings')
-  await frames(h.vt)
-  await flushOwnedTurns()
+  await h.vt.waitForRender()
   // The narrow first frame is the About CONTENT: its painted Esc affordance is
   // the pointer route back to the rail (no keyboard step).
   await sgrClick(h, 'Back [Esc]')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   // The rail is a real wheel-scrollable list: scroll it by pointer until Tools
   // is painted, then select it with a click (focus stays on the rail).
   for (let step = 0; step < 20 && !/\bTools\b/u.test(h.view()); step += 1) {
@@ -469,29 +428,29 @@ test('a 44x8 pointer-only user walks Settings → Tools → Computer Use and req
   }
   assert.match(h.view(), /\bTools\b/u, `the rail never scrolled to Tools:\n${h.view()}`)
   await sgrClick(h, 'Tools')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   // The painted rail forward affordance is the pointer analogue of Enter/Right.
   await sgrClick(h, 'Right open')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   // The Rows list is wheel-scrollable too; the row click only selects.
   for (let step = 0; step < 20 && !/\S\s+Computer Use\b/u.test(h.view()); step += 1) {
     await sgrWheel(h, 'down', 1, 3)
   }
   assert.match(h.view(), /\S\s+Computer Use\b/u, `the Rows never scrolled to Computer Use:\n${h.view()}`)
   await sgrClick(h, 'Computer Use')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), undefined, 'the row click only selects')
   await sgrClick(h, 'Right open')
-  await frames(h.vt, 2)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.notEqual(h.page(), undefined, 'the painted Rows forward hint mounts the page')
   await waitForText(h, 'Screen Recording: Not allowed')
+  const before = h.page()
   await sgrClick(h, 'Request permission')
   await waitForText(h, 'Action: Request sent')
   assert.deepEqual(h.requests, ['screenRecording:en-US'])
+  assert.equal(h.page(), before, 'the action does not remount its tenant')
   await sgrClick(h, 'Back [Esc]')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), undefined, 'the painted Back retires the page')
 })
 
@@ -501,9 +460,7 @@ test('a zero-body Root frame paints only the safe CUA bar and starts no read', a
   await waitForText(h, 'Screen Recording: Not allowed')
   const readsBefore = h.calls.filter(call => call.startsWith('read:')).length
   h.vt.resize(44, 2)
-  await frames(h.vt)
-  await flushOwnedTurns()
-  await frames(h.vt)
+  await h.vt.waitForRender()
   const lines = h.view().split('\n').map(line => line.trimEnd())
   const bar = lines[lines.length - 1] ?? ''
   assert.match(bar, /Back \[Esc\]/u, 'the zero-body frame keeps the real Back')
@@ -513,9 +470,8 @@ test('a zero-body Root frame paints only the safe CUA bar and starts no read', a
   for (const col of [20, 30, 40]) {
     sgrMouse(h, 'press', col, lines.length - 1)
     sgrMouse(h, 'release', col, lines.length - 1)
-    await frames(h.vt)
-    await flushOwnedTurns()
-  }
+    await h.vt.waitForRender()
+    }
   // Keyboard: r / Enter / Tab are inert on the same frame.
   await press(h.vt, 'r')
   await press(h.vt, '\r')
@@ -527,9 +483,7 @@ test('a zero-body Root frame paints only the safe CUA bar and starts no read', a
   const page = h.page()
   assert.notEqual(page, undefined)
   h.vt.resize(44, 20)
-  await frames(h.vt)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), page, 'resizing back never remounts the page')
   assert.match(h.view(), /Screen Recording: Not allowed/u)
   assert.equal(h.calls.filter(call => call.startsWith('read:')).length, readsBefore,
@@ -542,7 +496,7 @@ test('the Applications workbench completes a real pointer select → open → co
   await waitForText(h, 'Manage applications')
   const readsBefore = h.calls.filter(call => call === 'read:applications').length
   await sgrClick(h, 'Manage applications')
-  await frames(h.vt, 3)
+  await h.vt.waitForRender()
   const workbench = h.view()
   assert.match(workbench, /Categories \(/u, 'the workbench keeps the REAL Categories rail')
   assert.match(workbench, /Always allowed/u)
@@ -561,17 +515,16 @@ test('the Applications workbench completes a real pointer select → open → co
   await press(h.vt, '\r')
   await waitForText(h, 'Revoke this application decision?')
   await press(h.vt, '\x1b')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   await waitForText(h, 'Revoke access…')
   await sgrClick(h, 'Revoke access…')
   await waitForText(h, 'Revoke this application decision?')
   assert.match(h.view(), /Application: TextEdit · \/Applications\/TextEdit\.app/u)
+  assert.match(h.view(), /may stop immediately/u, 'the complete destructive risk is visible before confirmation')
   assert.match(h.view(), /Confirm \[Enter\]/u)
   assert.deepEqual(h.revokes, [], 'the confirmation is a review, not a write')
   await sgrClick(h, 'Confirm [Enter]')
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
-  await frames(h.vt, 3)
+  await waitForText(h, 'Application access revoked')
   assert.deepEqual(h.revokes, ['app-1'], 'ONE exact application decision is revoked')
   assert.equal(h.applications().allowedApps.length, 0)
   // The authoritative post-write read removes the decision from the page, and
@@ -585,19 +538,19 @@ test('the Applications workbench completes a real pointer select → open → co
   await press(h.vt, '?')
   await waitForText(h, 'Help and recovery')
   await press(h.vt, '\x1b')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Help and recovery/u)
   assert.match(h.view(), /Enter open|Enter activate|Back \[Esc\]/u)
   // Finish the ladder: Detail -> List -> the SAME Overview instance.
   await press(h.vt, '\x1b')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Always allowed/u, 'the receipt page returns to the List')
   await press(h.vt, '\x1b')
-  await frames(h.vt, 3)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Bundle: Enabled/u, 'the local rail Back returns to the Overview')
   // The real page Back then retires THIS instance and returns to the Rows.
   await press(h.vt, '\x1b')
-  await frames(h.vt, 3)
+  await h.vt.waitForRender()
   assert.equal(h.page(), undefined, 'the real page Back exits the mounted instance')
 })
 
@@ -623,9 +576,7 @@ test('a narrow Applications list never activates the hidden Detail verb (real SG
     await press(h.vt, '\x1b[B')
   }
   await press(h.vt, '\r')
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   const list = h.view()
   assert.match(list, /Always allowed/u)
   assert.doesNotMatch(list, /Revoke access…/u, 'the hidden Detail verb is not painted')
@@ -634,8 +585,7 @@ test('a narrow Applications list never activates the hidden Detail verb (real SG
   // verb coordinate and must never write.
   sgrMouse(h, 'press', 3, 10)
   sgrMouse(h, 'release', 3, 10)
-  await frames(h.vt, 2)
-  await flushOwnedTurns()
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Revoke this application decision\?/u)
   assert.deepEqual(h.revokes, [])
   // The painted bar Open is the explicit route; the visible verb is then real.
@@ -645,14 +595,13 @@ test('a narrow Applications list never activates the hidden Detail verb (real SG
   // Symmetric: a hidden List row cell (page-local row 1) never acts from the Detail.
   sgrMouse(h, 'press', 3, 4)
   sgrMouse(h, 'release', 3, 4)
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Decision: Always allowed/u, 'the Detail keeps the seat')
   assert.doesNotMatch(h.view(), /Enter open/u)
   await sgrClick(h, 'Revoke access…')
   await waitForText(h, 'Revoke this application decision?')
   await sgrClick(h, 'Confirm [Enter]')
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
+  await waitForText(h, 'Application access revoked')
   assert.deepEqual(h.revokes, ['app-a'], 'the visible verb is the ONE write')
 })
 
@@ -672,11 +621,9 @@ test('the dual Applications wheel follows the painted region and the gutter stay
   await openComputerUse(h)
   await waitForText(h, 'Manage applications')
   await sgrClick(h, 'Manage applications')
-  await frames(h.vt, 3)
+  await h.vt.waitForRender()
   h.vt.resize(120, 12)
-  await frames(h.vt)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   const before = h.view()
   // The two-cell gutter between the painted panes owns no scroll.
   // Categories rail + 34-cell List => the page-local 2-cell gutter is at x=58..59.
@@ -685,25 +632,25 @@ test('the dual Applications wheel follows the painted region and the gutter stay
   // Over the List the List scrolls; the selected row may leave the viewport and
   // the Open hint must disappear with it.
   await sgrWheel(h, 'down', 30, 5)
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.notEqual(h.view(), before, 'the wheel over the List scrolls the List')
   // Keep scrolling the SAME region until the selected first row leaves the
   // painted viewport; the Open hint must disappear with it.
   for (let step = 0; step < 6 && /Enter open/u.test(h.view()); step += 1) {
     await sgrWheel(h, 'down', 30, 5)
-    await frames(h.vt, 2)
+    await h.vt.waitForRender()
   }
   assert.doesNotMatch(h.view(), /Enter open/u, 'an offscreen selection advertises no Open')
   for (let step = 0; step < 6 && !/> A\b/u.test(h.view()); step += 1) {
     await sgrWheel(h, 'up', 30, 5)
-    await frames(h.vt, 2)
+    await h.vt.waitForRender()
   }
   assert.match(h.view(), /Enter open/u, 'the restored visible selection advertises Open again')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   // Over the Detail the Detail scrolls (its long path exceeds the grant).
   const listFrame = h.view()
   await sgrWheel(h, 'down', 70, 5)
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.notEqual(h.view(), listFrame, 'the wheel over the Detail scrolls the Detail')
   assert.match(h.view(), /Categories \(/u, 'the workbench chrome stays painted')
 })
@@ -718,17 +665,22 @@ test('a pending accepted action paints Waiting with no cancel, then shows its re
   await waitForText(h, 'Waiting for the action to settle')
   assert.doesNotMatch(h.view(), /Back \[Esc\]/u, 'the accepted action paints no cancel')
   const page = h.page()
-  // The Waiting frame advertises no cancel at all.
-  assert.doesNotMatch(h.view(), /Back \[Esc\]/u)
+  await press(h.vt, '\x1b')
+  assert.equal(h.page(), page, 'Esc cannot retire an accepted action')
+  assert.match(h.view(), /Waiting for the action to settle/u)
   release()
-  await waitForText(h, 'Action: Request sent')
+  await waitForFrame(h.view, frame => frame.includes('Action: Request sent') && frame.includes('Back [Esc]'), () => h.vt.waitForRender(), 'the settled receipt must restore the real Back')
   assert.deepEqual(h.requests, ['screenRecording:en-US'], 'the first missing permission is the exact sink')
-  await frames(h.vt, 2)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), page, 'the settled page is still the SAME instance')
+  // The rejected Esc raised a notice. Esc dismisses that notice before
+  // the restored painted Back is used to leave the tenant.
+  assert.match(h.view(), /Notice: Waiting for the action to settle/u)
+  await press(h.vt, '\x1b')
+  await waitForFrame(h.view, frame => !frame.includes('Notice: Waiting'), () => h.vt.waitForRender())
+  assert.equal(h.page(), page, 'dismissal does not retire the tenant')
   await sgrClick(h, 'Back [Esc]')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), undefined, 'the real painted Back retires the page after settlement')
 })
 
@@ -746,14 +698,11 @@ test('an invalidated Overview risk retires before the next paint and the stale d
   h.invalidateObservation()
   // The page retires the invalidated confirmation in its observation
   // subscription; the next NATURALLY scheduled frame is a coherent Overview.
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Bundle: Enabled/u, 'the next frame is the Overview tenant')
   assert.doesNotMatch(h.view(), /Confirm \[Enter\]/u)
-  await waitForStableView(h)
   await press(h.vt, 'y')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.ok(!h.calls.includes('persist'), 'the stale risk performed no write')
   // A fresh control remains usable on the same page. The cursor still sits on
   // the invalidated PTC action, so return to the first action before moving.
@@ -772,30 +721,25 @@ test('an invalidated Applications risk retires before the next paint and a fresh
   await openComputerUse(h)
   await waitForText(h, 'Manage applications')
   await sgrClick(h, 'Manage applications')
-  await frames(h.vt, 3)
+  await h.vt.waitForRender()
   await sgrClick(h, 'TextEdit')
   await sgrClick(h, 'Enter open')
   await waitForText(h, 'Revoke access…')
   await sgrClick(h, 'Revoke access…')
   await waitForText(h, 'Revoke this application decision?')
   h.invalidateObservation()
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Always allowed/u, 'the next frame is the normal Applications projection')
   assert.doesNotMatch(h.view(), /Confirm \[Enter\]/u)
-  await waitForStableView(h)
   await press(h.vt, 'y')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.deepEqual(h.revokes, [], 'the stale Applications risk performed no write')
   // The SAME Detail page remains usable with the fresh observation.
   await waitForText(h, 'Revoke access…')
-  await waitForStableView(h)
   await press(h.vt, '\r')
   await waitForText(h, 'Revoke this application decision?')
   await press(h.vt, 'y')
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
+  await waitForText(h, 'Application access revoked')
   assert.deepEqual(h.revokes, ['app-1'], 'the fresh risk dispatches exactly once')
 })
 
@@ -806,19 +750,17 @@ test('the Applications rail Back returns to the SAME mounted Overview without a 
   const page = h.page()
   assert.notEqual(page, undefined)
   await sgrClick(h, 'Manage applications')
-  await frames(h.vt, 3)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Always allowed/u)
-  const readsAfterOpen = h.calls.filter(call => call === 'read:system').length
+  const readsAfterOpen = h.calls.filter(call => call.startsWith('read:')).length
   // The untouched child List yields to the REAL rail; the rail Esc is the
   // page's LOCAL return to the same Overview instance (no dispose/re-read).
   await press(h.vt, '\x1b[Z')
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   await press(h.vt, '\x1b')
-  await frames(h.vt, 3)
-  await flushOwnedTurns()
-  await frames(h.vt, 2)
+  await h.vt.waitForRender()
   assert.equal(h.page(), page, 'the SAME page instance kept the seat')
   assert.match(h.view(), /Bundle: Enabled/u, 'the Overview is painted again in this lease')
-  assert.equal(h.calls.filter(call => call === 'read:system').length, readsAfterOpen,
+  assert.equal(h.calls.filter(call => call.startsWith('read:')).length, readsAfterOpen,
     'the local return performs no extra Host read')
 })
