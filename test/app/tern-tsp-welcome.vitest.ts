@@ -7,7 +7,7 @@
  * carries (`SurfaceDisplaySeam.setTranscript`'s last argument), so the claim
  * here is the RENDERER's presentation and admission. The real
  * `SessionReader.blank` → repaint → Main chain is qualified in
- * `test/app/tern-tsp-live-projection.test.ts` (W05/W06/W07) and the registered
+ * `test/app/tern-tsp-surface-composition.vitest.ts` and the registered
  * `/sessions` → Browser → switch closure in
  * `test/runtime/direct/tern-tsp-welcome-commands.vitest.ts` (W10-W13/W16).
  *

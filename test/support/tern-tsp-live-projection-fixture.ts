@@ -729,10 +729,6 @@ export interface PreparingHarness {
    * can also explain.
    */
   readonly committedEligibilities: Array<'sessionless' | 'blank-session' | 'hidden' | undefined>
-  /** The ONE bounded display-window controller of the main subject. Exposed so
-   *  a case can re-select the window and prove the Welcome eligibility does not
-   *  read it (the eligibility reads the fold's OWN turn facts). */
-  readonly window: TranscriptWindowController
   /** Mount a viewed child as the display subject (the Welcome D W07 switch). */
   viewChild(): TranscriptFolder
   /** Leave the viewed child and return to the main subject. */
@@ -764,13 +760,6 @@ export async function mountPreparingHarness(welcome: {
   readonly sessionBlank?: (sessionId: string) => boolean | undefined
   /** Advertise `el` so the mounted renderer takes the styled Welcome path. */
   readonly nativeEl?: boolean
-  /**
-   * The bounded display window's turn count. The Welcome eligibility NEVER
-   * reads it (it reads the fold's OWN turn facts — the grouped index and the
-   * activity map), so a case can shrink the window under a longer history and
-   * prove the two are not the same fact.
-   */
-  readonly windowTurns?: number
 } = {}): Promise<PreparingHarness> {
   const tern = new ScriptedTern(welcome.nativeEl === true
     ? { ...PREPARING_HELLO, kinds: [...PREPARING_HELLO.kinds, 'el'] }
@@ -778,7 +767,7 @@ export async function mountPreparingHarness(welcome: {
   const { session } = await openTern(tern)
   const folder = new TranscriptFolder()
   const stats = new StatsFolder()
-  const controller = new TranscriptWindowController({ windowTurns: welcome.windowTurns ?? 20, stepTurns: 10 })
+  const controller = new TranscriptWindowController({ windowTurns: 20, stepTurns: 10 })
   const previews = new Map<string, StreamingToolPreview>()
   /** The live Agent registry: the identity the assistant stream carries. */
   const agents = new Map<string, object>()
@@ -923,7 +912,6 @@ export async function mountPreparingHarness(welcome: {
     surface,
     tern,
     previews,
-    window: controller,
     committedEligibilities,
     viewChild() {
       const child = new TranscriptFolder()
