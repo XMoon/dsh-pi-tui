@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
-import { stripTerminalSequences } from '@xmoon76/pi-tui'
+import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import type { HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
 import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
@@ -1058,4 +1058,55 @@ test('a real wheel between a Footer Cancel/Scope press and release is inert', as
   release(h.vt, freshFooter, freshCancelCol)
   await h.vt.waitForRender()
   assert.ok(!view(h.vt).includes('Input History'), 'a fresh Footer Cancel click still closes the seat')
+})
+
+
+test('History keeps the flush editor seat, query and selected result across resize and screen rebind', async () => {
+  const h = startApp([row('entry alpha', 1), row('entry beta', 2)], 120, 30)
+  h.app.setTranscript([{ kind: 'assistant', turn: 0, text: 'transcript marker above the seat' }])
+  await h.vt.waitForRender()
+  h.vt.sendInput('original draft')
+  h.vt.sendInput('\x12')
+  await waitFor(() => h.searches() === 1 && rowOf(h.vt, 'entry alpha') >= 0, 'initial history results')
+  const header = rowOf(h.vt, 'Input History')
+  assert.ok(rowOf(h.vt, 'transcript marker above the seat') >= 0)
+  assert.ok(header > rowOf(h.vt, 'transcript marker above the seat'))
+  assert.ok(rawView(h.vt)[header]?.startsWith(' Input History'))
+  assert.ok(view(h.vt).includes('Esc cancel'))
+
+  h.vt.sendInput('entry')
+  await waitFor(() => h.searches() === 2, 'the edited query')
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x1b[B')
+  await h.vt.waitForRender()
+  const assertSelection = (): void => {
+    const frame = rawView(h.vt)
+    assert.ok(view(h.vt).includes('Search: > entry'), view(h.vt))
+    assert.ok(frame.some(line => line.includes('entry beta') && line.startsWith('> ')), view(h.vt))
+    assert.equal(h.searches(), 2, 'presentation changes do not restart the query')
+  }
+  assertSelection()
+  h.vt.resize(50, 10)
+  await h.vt.waitForRender()
+  assertSelection()
+  assert.ok(view(h.vt).includes('Esc cancel'))
+  h.vt.resize(120, 40)
+  await h.vt.waitForRender()
+  assertSelection()
+  assert.ok(visibleWidth(rawView(h.vt)[rowOf(h.vt, 'Input History')]!.trimEnd()) > 80)
+  assert.ok(view(h.vt).includes('Current Directory'))
+  h.app.setFullscreen(true)
+  await h.vt.waitForRender()
+  assertSelection()
+  h.app.setFullscreen(false)
+  await h.vt.waitForRender()
+  assertSelection()
+
+  h.vt.sendInput('\r')
+  await h.vt.waitForRender()
+  assert.equal(h.app.getDraft(), 'entry beta')
+  assert.deepEqual(h.submitted, [])
+  h.vt.sendInput('!')
+  await h.vt.waitForRender()
+  assert.equal(h.app.getDraft(), 'entry beta!')
 })

@@ -697,3 +697,57 @@ test('a terminal observation parked by the external-editor suspend never queries
     else process.env.COLORFGBG = saved.COLORFGBG
   }
 })
+
+
+test('both physical Enter and programmatic submit admit image-only, not truly empty drafts', async () => {
+  let staged = false
+  const { vt, app, submitted } = startApp({ isImageDraft: () => staged })
+  await viewport(vt)
+  app.submitDraft('enter')
+  vt.sendInput('\r')
+  await viewport(vt)
+  assert.deepEqual(submitted, [])
+  staged = true
+  app.submitDraft('enter')
+  await viewport(vt)
+  assert.deepEqual(submitted, [''])
+  vt.sendInput('\r')
+  await viewport(vt)
+  assert.deepEqual(submitted, ['', ''])
+})
+
+test('legacy and Kitty Ctrl+V both reach clipboard admission without changing the draft', async () => {
+  let pasted = 0
+  const { vt, app, submitted } = startApp({ onClipboardPaste: () => { pasted += 1 } })
+  vt.sendInput('keep this')
+  vt.sendInput('\x16')
+  await viewport(vt)
+  assert.equal(pasted, 1)
+  assert.equal(app.getDraft(), 'keep this')
+  const { setKittyProtocolActive } = await import('@xmoon76/pi-tui')
+  setKittyProtocolActive(true)
+  try {
+    vt.sendInput('\x1b[118;5u')
+    await viewport(vt)
+    assert.equal(pasted, 2)
+    assert.equal(app.getDraft(), 'keep this')
+    assert.deepEqual(submitted, [])
+  } finally {
+    setKittyProtocolActive(false)
+  }
+})
+
+test('submitted multimodal placeholders never enter recall while plain text remains recallable', async () => {
+  const { vt, app, submitted } = startApp({ shouldRememberInput: text => !text.includes('[image #') })
+  vt.sendInput('plain prompt')
+  vt.sendInput('\r')
+  await viewport(vt)
+  vt.sendInput('分析 [image #1 (800×600)]')
+  vt.sendInput('\r')
+  await viewport(vt)
+  assert.deepEqual(submitted, ['plain prompt', '分析 [image #1 (800×600)]'])
+  vt.sendInput('\x1b[A')
+  await viewport(vt)
+  assert.equal(app.getDraft(), 'plain prompt')
+  assert.deepEqual([...app.getInputHistory()], ['plain prompt'])
+})
