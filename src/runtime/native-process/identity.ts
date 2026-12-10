@@ -162,7 +162,9 @@ export function readProcessStarttime(pid: number = process.pid): string | undefi
 
 function linuxReadFailure(error: unknown): KernelObservation {
   const code = (error as NodeJS.ErrnoException).code
-  if (code === 'ENOENT') return { kind: 'gone' }
+  // The stat path may disappear before open (ENOENT), or its process may be
+  // reaped after open but before read (ESRCH). Both prove that birth is gone.
+  if (code === 'ENOENT' || code === 'ESRCH') return { kind: 'gone' }
   if (code === 'EACCES' || code === 'EPERM') return { kind: 'unknown', code: 'ACCESS_DENIED' }
   return { kind: 'unknown', code: 'READ_FAILED' }
 }
