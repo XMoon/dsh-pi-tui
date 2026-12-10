@@ -1,5 +1,5 @@
 /**
- * M0 contract gate: the final surface lifetime boundary. A surface
+ * Remaining composition evidence for final surface teardown. A surface
  * GENERATION is created once and outlives every transient screen mode —
  * `start()`, `stop()`, fullscreen toggles and the external-editor
  * stop/start round-trip MUST NOT create a new generation; only a final
@@ -41,64 +41,8 @@ async function settle(): Promise<void> {
   await Promise.resolve()
 }
 
-test('the surface generation is stable across start/stop and fullscreen toggles', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  const initial = app.getSurfaceGeneration()
-  app.stop()
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  assert.equal(app.getSurfaceGeneration(), initial, 'stop/start must not bump the generation')
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  assert.equal(app.getSurfaceGeneration(), initial, 'fullscreen entry must not bump the generation')
-  app.setFullscreen(false)
-  await vt.waitForRender()
-  assert.equal(app.getSurfaceGeneration(), initial, 'fullscreen exit must not bump the generation')
-  app.stop()
-})
 
-test('the external-editor round-trip does not bump the surface generation', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  let calls = 0
-  const app: TuiApp = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    openExternalEditor: async (draft: string): Promise<string> => {
-      calls += 1
-      // The TUI is stopped while the editor is open (raw mode released).
-      assert.equal(app.isDisposed(), false)
-      return `${draft} edited`
-    },
-    runOwned: () => {},
-  })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  const initial = app.getSurfaceGeneration()
-  app.setDraft('hello')
-  await app.launchExternalEditor()
-  await vt.waitForRender()
-  assert.equal(calls, 1, 'the editor round-trip ran')
-  assert.equal(app.getSurfaceGeneration(), initial, 'the external-editor stop/start round-trip must not bump the generation')
-  assert.equal(app.getDraft(), 'hello edited')
-  app.stop()
-})
 
-test('dispose is idempotent and bumps the generation exactly once', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  const before = app.getSurfaceGeneration()
-  app.dispose()
-  assert.equal(app.isDisposed(), true)
-  assert.ok(app.getSurfaceGeneration() > before, 'dispose must bump the generation')
-  const after = app.getSurfaceGeneration()
-  app.dispose()
-  app.dispose()
-  assert.equal(app.getSurfaceGeneration(), after, 'dispose must be idempotent (one bump)')
-  assert.equal(app.isDisposed(), true)
-})
 
 test('stale surface calls are benign no-ops after disposal', async () => {
   const { vt, app } = startApp()
@@ -137,27 +81,6 @@ test('a notify after disposal arms no auto-clear timer', async () => {
   assert.equal(timer, undefined, 'a disposed surface must not arm the notify auto-clear timer')
 })
 
-test('a pending external-editor round-trip finishing after dispose restarts nothing', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  let release!: (text: string) => void
-  const gate = new Promise<string>(resolve => { release = resolve })
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    openExternalEditor: () => gate,
-    runOwned: () => {},
-  })
-  app.start()
-  startedApps.add(app)
-  const pending = app.launchExternalEditor()
-  app.dispose()
-  release('late edit')
-  await pending
-  assert.equal(app.isDisposed(), true)
-  // The restart must have been skipped: the surface is gone.
-  await settle()
-  assert.equal(app.isDisposed(), true)
-})
 
 test('an in-flight theme autodetect settling after dispose applies nothing', async () => {
   const vt = new VirtualTerminal(80, 24)
@@ -171,30 +94,7 @@ test('an in-flight theme autodetect settling after dispose applies nothing', asy
   await settle()
 })
 
-test('an open approval prompt and question flow settle on dispose (no dangling promises)', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  const approval = app.showApprovalPrompt({ toolName: 'read', reason: 'read a file' })
-  const questions = app.askQuestions([{ id: 'q1', question: 'proceed?' }])
-  app.dispose()
-  const outcomes = await Promise.allSettled([approval, questions])
-  assert.equal(outcomes[0]?.status, 'fulfilled', 'the approval prompt must settle on dispose')
-  assert.equal(outcomes[1]?.status, 'rejected', 'the question flow must settle rejected on dispose')
-})
 
-test('approval and question requests arriving AFTER dispose settle immediately (no hang)', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.dispose()
-  // The runner's approval/questions handlers can fire during exit teardown;
-  // neither may leave the caller's promise pending forever.
-  const approval = app.showApprovalPrompt({ toolName: 'read', reason: 'late ask' })
-  const questions = app.askQuestions([{ id: 'q1', question: 'late ask?' }])
-  const outcomes = await Promise.allSettled([approval, questions])
-  assert.equal(outcomes[0]?.status, 'fulfilled', 'a late approval prompt must settle cancelled')
-  assert.equal(outcomes[0]?.status === 'fulfilled' ? outcomes[0].value : '', 'cancelled')
-  assert.equal(outcomes[1]?.status, 'rejected', 'a late question flow must settle rejected')
-})
 
 test('dispose clears the transcript-search state (no stale handles)', async () => {
   const { vt, app } = startApp()
@@ -209,25 +109,6 @@ test('dispose clears the transcript-search state (no stale handles)', async () =
   await settle()
 })
 
-test('dispose settles EVERY queued approval exactly once (no skipped promises)', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  // 1 active + 4 queued: the drain loop must settle every promise — the
-  // round-2 regression (settleApproval splices while iterating the live
-  // queue, skipping every other queued prompt).
-  const prompts = Array.from({ length: 5 }, (_, index) =>
-    app.showApprovalPrompt({ toolName: 'read', reason: `ask ${index}` }))
-  const settled: string[] = []
-  const outcomes = prompts.map(prompt =>
-    prompt.then(outcome => { settled.push(outcome) }))
-  app.dispose()
-  const results = await Promise.allSettled(outcomes)
-  for (const result of results) {
-    assert.equal(result.status, 'fulfilled', 'every queued approval must settle')
-  }
-  assert.equal(settled.length, 5, 'exactly five approvals must resolve')
-  assert.ok(settled.every(outcome => outcome === 'cancelled'), 'every approval settles cancelled')
-})
 
 test('fullscreen toggles and transcript search are benign no-ops after dispose', async () => {
   const { vt, app } = startApp()
@@ -246,24 +127,6 @@ test('fullscreen toggles and transcript search are benign no-ops after dispose',
   await settle()
 })
 
-test('one final-dispose cleanup failure cannot skip later cleanup or the generation retirement', (t) => {
-  // Deliberately NOT started: no process TUI slot is claimed, so this
-  // fault-injected final teardown can never poison the shared process slot for
-  // later tests (the plan's Step 3 isolation rule).
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  const failure = new Error('stop failed')
-  t.mock.method(app, 'stop', () => { throw failure })
-  const before = app.getSurfaceGeneration()
-
-  assert.throws(() => app.dispose(), (error: unknown) => error === failure)
-  assert.equal(app.isDisposed(), true, 'the disposed latch is committed before the failing step')
-  assert.ok(app.getSurfaceGeneration() > before,
-    'the generation retirement still ran after the failing cleanup step')
-
-  app.dispose()
-  assert.ok(app.getSurfaceGeneration() > before, 'a second dispose is inert')
-})
 
 /**
  * M3-6 PR3 SurfaceRuntime aggregate continuation (SUPPORTING owner-level proof).
@@ -318,25 +181,6 @@ test('a throwing extension cleanup cannot strand the extension bridge detach', (
   assert.equal(detachCalls, 1, 'a second dispose is inert')
 })
 
-test('one throwing tracked keybinding-editor disposal cannot strand its siblings', () => {
-  // Not started: this exercises the final-dispose teardown without claiming the
-  // process slot, so the failing panel can never poison the shared slot (the
-  // same isolation rule as the final-dispose case above).
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  const disposed: string[] = []
-  const first = { dispose: () => { disposed.push('first'); throw new Error('first panel dispose failed') } } as never
-  const second = { dispose: () => { disposed.push('second') } } as never
-  app.trackKeybindingEditor(first)
-  app.trackKeybindingEditor(second)
-
-  assert.throws(() => app.dispose(), /first panel dispose failed/)
-  assert.deepEqual(disposed, ['first', 'second'],
-    'the later tracked panel was still disposed after the first threw')
-
-  app.dispose()
-  assert.deepEqual(disposed, ['first', 'second'], 'a second dispose is inert')
-})
 
 test('a terminal observation released by stop() is re-sampled by the restarted surface', async () => {
   const saved = {

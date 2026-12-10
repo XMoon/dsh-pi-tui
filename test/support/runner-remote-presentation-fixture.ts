@@ -1,6 +1,7 @@
 import { statSync } from 'node:fs'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import * as toolTodo from '@deepseek-ai/dsh-tool-todo'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
@@ -373,6 +374,27 @@ export async function mountRemoteRunner(
     aggregate: aggregateRef,
     dispose,
   }
+}
+
+export function hostEventTexts(
+  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>,
+  sessionId: string,
+  type: string,
+): string[] {
+  const session = host.ctx.sessions.get(SessionId(sessionId)) as unknown as {
+    snapshotEvents(): readonly { readonly type: string; readonly data?: unknown }[]
+  }
+  return session.snapshotEvents().filter(event => event.type === type).map(event => JSON.stringify(event.data ?? {}))
+}
+
+export function mountedEditor(fixture: RemoteRunnerFixture): {
+  setDraft(text: string): void
+  getDraft(): string
+  getInputHistory(): readonly string[]
+  submitDraft(request?: 'enter'): void
+  notifyTextForTest(): string
+} {
+  return fixture.runnerApp() as unknown as ReturnType<typeof mountedEditor>
 }
 
 /** Seed N short completed turns on a Host session (transcript rows). */

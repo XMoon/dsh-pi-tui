@@ -1566,7 +1566,7 @@ becomes a second authority over them or over the editor seat.
   physical retirement are the contract in §11.1 below, which extends — never
   replaces — this seam.
 
-Evidence: `test/domain/editor-seat-optional-tenant.test.ts` exercises the
+Evidence: `test/domain/editor-seat-optional-tenant.vitest.ts` exercises the
 seat ownership, live input, restoration, reentrancy and failure contracts above.
 The executable suite owns its case inventory.
 
@@ -1604,13 +1604,13 @@ second authority:
   same-id transport/binding replacement in the close window keeps the keyboard
   and writes no draft. The scope is released in a `finally` after the decision.
 
-Evidence: `test/app/history-seat-lifecycle.test.ts` (H3B-01…H3B-12: the real
+Evidence: `test/app/history-seat-lifecycle.vitest.ts` (H3B-01…H3B-12: the real
 `SessionScopeAuthority` + ownership core + `bindSessionRuntime` publication over
 a real `TuiApp`/`VirtualTerminal`, Question/Approval FIFO park/restore, A→B→A
 and same-id re-owner refusal, the failed/pre-commit switch, a deferred
 search/copy settling after a switch, and the reentrant accept), plus the
-existing `test/client/ctrl-r.test.ts`, `test/client/history-panel.test.ts`,
-`test/client/history-seat-mouse.test.ts` and `test/domain/editor-seat-optional-tenant.test.ts`
+existing `test/client/ctrl-r.vitest.ts`, `test/client/history-panel.vitest.ts`,
+`test/client/history-seat-mouse.vitest.ts` and `test/domain/editor-seat-optional-tenant.vitest.ts`
 suites.
 
 ## 12. The on-demand Task Quick accessory

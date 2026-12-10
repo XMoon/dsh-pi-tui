@@ -11,7 +11,6 @@ import { applyAssistantLiveInput } from '../../src/app/surface/session-presentat
 import { StatsFolder } from '../../src/domain/status/stats.ts'
 import { toolSummaryKeys } from '../../src/tui/transcript/tool-presentation.ts'
 import type { AssistantLiveInput } from '../../src/runtime/assistant-stream-port.ts'
-import type { ComposerSubmitRequest } from '../../src/tui-app.ts'
 import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-routing.ts'
 import type { TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import type { TaskSubagentEntry } from '../../src/runtime/task-read-port.ts'
@@ -36,7 +35,6 @@ import type { HistoryScopeSettlement } from '../../src/client/history/recall-sco
 import { historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { waitUntil } from './tsp-runner-harness.ts'
-import { createInputMemoryRecall, type InputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 
 const ENCODER = new TextEncoder()
 export const DECODER = new TextDecoder()
@@ -253,21 +251,11 @@ export async function mountTspHarness(options: {
   workflowScopedAgentsAvailable?: () => boolean
   /** Observe the same injected Client-local copy capability used by the renderer. */
   copyVisual?: (text: string) => Promise<boolean>
-  /** TSP I-A: the ONE application submit entry the real `pendingInputBinding`
-   *  forwards to (default: inert, exactly what every existing case assumes). */
-  onSubmit?: (text: string, request: ComposerSubmitRequest, scopeToken?: number) => void
-  /** TSP I-A: the composition's History-eligibility policy. Absent means the
-   *  events table declares NO predicate at all (the PiTui `?.() === false`
-   *  shape then accepts). */
-  shouldRememberInput?: (text: string) => boolean
   /** The ONE live display authority. When present, the SAME object goes to
    *  both `surface.start` and the production `mountTspRenderer`, exactly as the
    *  composition root wires it. Absent keeps the historical standalone mount
    *  (no renderer displayState) that every older case asserts. */
   displayState?: { preset: 'focus' | 'compact' | 'full' }
-  /** The Split Client root recall memory, exactly as the composition injects
-   *  it into the production renderer. */
-  inputRecall?: InputMemoryRecall
   /** Observe the production mount's authorized image-read port. */
   readImage?: (ref: ImageAttachmentRefLike, scope: unknown) => Promise<{ ref: unknown; data: Uint8Array }>
   imageScope?: unknown
@@ -387,7 +375,6 @@ export async function mountTspHarness(options: {
         },
         ...(options.onFatal === undefined ? {} : { onFatal: options.onFatal }),
         ...(options.displayState === undefined ? {} : { displayState: options.displayState }),
-        ...(options.inputRecall === undefined ? {} : { inputRecall: options.inputRecall }),
       })
       // TSP-7 PR-A: the status reader is bound BEFORE the image binding, like
       // the production mount — a renderer that fails its image bind still
@@ -423,13 +410,8 @@ export async function mountTspHarness(options: {
   }
   const startDeps: Parameters<SurfaceRuntime<SessionEvent>['start']>[0] = {
     events: {
-      // TSP I-A: the ONE application submit entry the real binding forwards to,
-      // plus the optional History-eligibility policy the composition owns.
-      onSubmit: (text, request, scopeToken) => { options.onSubmit?.(text, request, scopeToken) },
+      onSubmit: () => {},
       onExit: () => {},
-      ...(options.shouldRememberInput === undefined
-        ? {}
-        : { shouldRememberInput: options.shouldRememberInput }),
     },
     renderer,
     workspaceRoot: '/tmp',

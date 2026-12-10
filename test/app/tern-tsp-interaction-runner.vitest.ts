@@ -1846,7 +1846,7 @@ test('NATIVE chain: the real Tool approval settles the ORIGINAL approval sink', 
     // This chain's `lookupCallArgs` stand-in supplies NO arguments, so the
     // order proof here is the tool identity and the reason. The full
     // arguments-before-decision order is proven on the wire where the seat
-    // really receives them (`tern-tsp-interaction.test.ts`).
+    // really receives them (`tern-tsp-interaction.vitest.ts`).
     assert.ok(children.indexOf('tool-name') < children.indexOf('approval-tool')
       && children.indexOf('reason') < children.indexOf('approval-tool'),
       `every tool fact is rendered BEFORE the approval control: ${children.join(',')}`)

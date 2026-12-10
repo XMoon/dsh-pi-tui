@@ -696,7 +696,7 @@ test('a THROWING drop seam is a pre-publication failure — OLD owner/draft stan
   // implementation), the transaction is a PRE-publication failure —
   // OLD stays current, the NEW owner is released exactly once, the queued
   // recalls settle ABORTED (restorable) — and the TSP-side pure-state clear
-  // means the real renderer never throws here (the tern-tsp-submission
+  // means the real renderer never throws here (the tern-tsp-submission.vitest
   // suite pins the pure-state primitive itself).
   const h = harness()
   h.publishRetained('session-a')
