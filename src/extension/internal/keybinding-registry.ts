@@ -117,8 +117,8 @@ export const RESERVED_HOST_KEYS: readonly NormalizedKey[] = [
   { key: 'v', ctrl: true, alt: false, shift: false, super: false },     // Ctrl+V clipboard image intake
   // Ctrl+J is deliberately NOT reserved: legacy terminals send it as LF,
   // which the editor treats as Enter, so the chord was unreliable in
-  // practice — the task browser is reached via ↓ (empty editor) and
-  // `/tasks` instead. The LEGACY-COLLISION policy (shared with the config
+  // practice — Task Quick is reached via conditional ↓ at the prompt editor's
+  // last visual line; `/tasks` opens the full Task Center. The LEGACY-COLLISION policy (shared with the config
   // parser — isTerminalAmbiguousKeyId) rejects a plugin registration on it
   // anyway: on a legacy terminal the byte IS Enter, so the binding could
   // never fire through the router's normalized lookup (round-13 finding).

@@ -283,7 +283,7 @@ export function buildKeybindingEditorModel(
       conditionalDescription: conditional.length === 0
         ? undefined
         : definition.id === 'app.tasks.open'
-          ? 'when the editor is empty and tasks are active'
+          ? "at the prompt's last visual line, with active tasks"
           : 'when its context is active',
       diagnostics,
       searchFields: {

@@ -58,20 +58,42 @@ test('a partially applied terminal stop rolls back before another external edito
   assert.equal(app.getDraft(), 'edited!')
 })
 
-test('clipboard text preserves Unix trailing newlines and removes the PowerShell output terminator', async () => {
-  for (const [platform, env, command, args, output, expected] of [
-    ['darwin', {}, 'pbpaste', [], 'kept\n', 'kept\n'],
-    ['linux', { WAYLAND_DISPLAY: 'wayland-0' }, 'wl-paste', [], 'kept\n', 'kept\n'],
-    ['win32', {}, 'powershell', ['-NoProfile', '-Command', 'Get-Clipboard'], 'kept\r\n', 'kept'],
+test('clipboard text returns the raw helper payload without dropping trailing newlines', async () => {
+  for (const [platform, env, command, output] of [
+    ['darwin', {}, 'pbpaste', 'kept\n'],
+    ['linux', { WAYLAND_DISPLAY: 'wayland-0' }, 'wl-paste', 'kept\n'],
+    ['win32', {}, 'powershell', '保留\r\n'],
+    ['win32', {}, 'powershell', 'kept'],
+    ['win32', {}, 'powershell', 'kept\n'],
+    ['win32', {}, 'powershell', ''],
+    ['linux', { WSL_DISTRO_NAME: 'Debian' }, 'powershell.exe', 'first\n第二行\r\n\r\n'],
   ] as const) {
-    const calls: unknown[] = []
+    const calls: Array<[string, readonly string[]]> = []
     const result = await readClipboardText(async (command, args) => {
       calls.push([command, args])
       return { stdout: Buffer.from(output), stderr: Buffer.alloc(0), code: 0 }
     }, { platform, env, exists: () => true })
-    assert.deepEqual(calls, [[command, args]])
-    assert.equal(result, expected)
+    assert.equal(result, output, `${command} must preserve every byte of the returned text`)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]![0], command)
+    if (command.startsWith('powershell')) {
+      // The helper must read a single raw string and bypass line-oriented
+      // pipeline formatting. This is a scripted command boundary, not a
+      // native Windows clipboard execution.
+      const script = calls[0]![1].at(-1)!
+      assert.match(script, /Get-Clipboard\s+-Raw\b/)
+      assert.match(script, /OpenStandardOutput\(\)/)
+    } else {
+      assert.deepEqual(calls[0]![1], command === 'wl-paste' ? ['--no-newline'] : [])
+    }
   }
+})
+
+test('a failed PowerShell clipboard read does not paste partial output', async () => {
+  const result = await readClipboardText(async () => ({
+    stdout: Buffer.from('partial\n'), stderr: Buffer.from('clipboard error'), code: 1,
+  }), { platform: 'win32', env: {}, exists: () => true })
+  assert.equal(result, undefined)
 })
 
 // Same platform-policy seam already used by fullscreen-widget-parity;
