@@ -2315,3 +2315,61 @@ test('a draft that arrives between idle Ctrl+C presses is cleared, never exited 
     await harness.dispose()
   }
 })
+
+test('non-key SDK events reach no business action while no modal seat is up', async () => {
+  const tern = new ScriptedTern()
+  const session = await sdkConnect({ env: {}, input: tern.input, output: tern.output, exitHooks: false, timeout: 500 })
+  assert.ok(session !== null)
+  const calls = { submit: 0, steer: 0, cancel: 0, noteUserInput: 0, exits: 0 }
+  const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => { calls.exits += 1 } })
+  try {
+    renderer.bindInput({
+      exit: () => { calls.exits += 1 },
+      cancel: () => { calls.cancel += 1 },
+      submit: () => { calls.submit += 1 },
+      steer: () => { calls.steer += 1 },
+      pasteMedia: () => {},
+      pastedPath: () => {},
+      admitPastedPathDelivery: () => true, shouldRememberInput: () => true,
+      noteUserInput: () => { calls.noteUserInput += 1 },
+      listContinuedQuestions: () => [],
+      reopenContinuedQuestion: () => false,
+      openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true,
+    })
+    await waitUntil('first controlled editor frame', () => lastEditorProps(framesOf(tern.output.text())) !== undefined)
+    // INJECTED protocol events, not events this UI emits: the current TSP view
+    // declares no `actions` on any node, so its only natural pointer target is
+    // the composer (`ui.editor` -> a `focus` claim); `action`/`select`/
+    // `activate`/`change` are the official wire shapes a real Tern pane emits
+    // for nodes that DO declare them (the PR4-0 real-Tern probe), injected here
+    // to lock the ROUTER fact: with no modal seat up, none of them becomes an
+    // application action — this is the "rendered is not actionable" boundary.
+    for (const event of [
+      { ev: 'action', sf: 's1', id: 'dock.composer', act: 'click', mods: [] },
+      { ev: 'select', sf: 's1', id: 'main.some-list', item: 'main.some-list.0' },
+      { ev: 'activate', sf: 's1', id: 'main.some-list', item: 'main.some-list.0' },
+      { ev: 'change', sf: 's1', id: 'main.some-check', value: 'on', checked: true, name: 'x' },
+      { ev: 'focus', sf: 's1', id: 'dock.composer' },
+    ]) {
+      tern.input.type('\u001b_tsp;e;' + JSON.stringify(event) + '\u001b\\')
+    }
+    // reason: invalid SDK events intentionally produce no acknowledgement.
+    await settle()
+    assert.deepEqual(calls, { submit: 0, steer: 0, cancel: 0, noteUserInput: 0, exits: 0 },
+      'a non-modal native event never reaches submit/steer/cancel/exit/user-input')
+    assert.equal(renderer.composer.getDraft(), '', 'the draft is untouched by the events')
+    tern.input.type('q')
+    await waitUntil('ordinary key accepted', () => renderer.composer.getDraft() === 'q')
+    tern.input.type('\x04')
+    // reason: Ctrl+D with a nonempty draft is intentionally an inert gesture.
+    await settle()
+    assert.equal(renderer.composer.getDraft(), 'q')
+    assert.equal(calls.exits, 0)
+    tern.input.type('\r')
+    await waitUntil('legal submission after rejected events', () => calls.submit === 1)
+    assert.equal(renderer.composer.getDraft(), '')
+    assert.equal(calls.cancel, 0)
+  } finally {
+    await renderer.dispose()
+  }
+})

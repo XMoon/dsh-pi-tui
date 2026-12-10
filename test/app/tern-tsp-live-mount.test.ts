@@ -51,7 +51,7 @@ import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import { resolveTspNativeFooterConfig } from '../../src/domain/footer/tsp-native-config.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
-import { isQuitKey, mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
+import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { foldWireNodes, wireNodes } from '../support/tsp-picker-wire.ts'
 import { readTspBlobMessages, type ObservedTspBlob } from '../support/tsp-blob-wire.ts'
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
@@ -191,33 +191,6 @@ test('a fully negotiated HELLO declares the Task Center and STILL no Viewer', as
 })
 
 // ── The exit intent: B1 semantics (q is text; Ctrl+D exits only empty) ──────
-
-test('exit routes Ctrl+C and empty-draft Ctrl+D; a typed q is editor text', async () => {
-  assert.equal(isQuitKey({ name: 'q' }), false, 'the PR3-A bare q quit retired with the composer')
-  assert.equal(isQuitKey({ name: 'c', ctrl: true }), true)
-  assert.equal(isQuitKey({ name: 'd', ctrl: true }), false,
-    'Ctrl+D is not an unconditional quit — the composer reducer decides on the empty draft')
-  assert.equal(isQuitKey({ name: 'c', ctrl: false }), false, 'bare c is not quit')
-  assert.equal(isQuitKey({ name: 'enter' }), false)
-  assert.equal(isQuitKey({ name: 'escape' }), false)
-
-  const harness = await mountTspHarness()
-  try {
-    harness.tern.input.type('x')
-    await settle()
-    assert.equal(harness.exitRequested(), false, 'an ordinary key never requests exit')
-    harness.tern.input.type('q')
-    await settle()
-    assert.equal(harness.exitRequested(), false, 'a typed q is editor text now, not the quit intent')
-    // Ctrl+D with a NON-empty draft is an editor no-op, never a quit.
-    harness.tern.input.type('\x04')
-    await settle()
-    assert.equal(harness.exitRequested(), false, 'Ctrl+D with text in the composer does not exit')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
 
 // ── untrusted terminal output: the TSP dock never forwards raw controls ─────
 
@@ -521,51 +494,6 @@ test('a real SDK iterator failure routes the SAME error to the FATAL intent', as
 })
 
 // ── PR4-0 audit: a non-modal native event has NO business sink ──────────────
-
-test('non-key SDK events reach no business action while no modal seat is up', async () => {
-  const tern = new ScriptedTern()
-  const session = await openSession(tern)
-  const calls = { submit: 0, steer: 0, cancel: 0, noteUserInput: 0, exits: 0 }
-  const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => { calls.exits += 1 } })
-  try {
-    renderer.bindInput({
-      exit: () => { calls.exits += 1 },
-      cancel: () => { calls.cancel += 1 },
-      submit: () => { calls.submit += 1 },
-      steer: () => { calls.steer += 1 },
-      pasteMedia: () => {},
-      pastedPath: () => {},
-      admitPastedPathDelivery: () => true, shouldRememberInput: () => true,
-      noteUserInput: () => { calls.noteUserInput += 1 },
-      listContinuedQuestions: () => [],
-      reopenContinuedQuestion: () => false,
-      openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true,
-    })
-    await settle()
-    // INJECTED protocol events, not events this UI emits: the current TSP view
-    // declares no `actions` on any node, so its only natural pointer target is
-    // the composer (`ui.editor` -> a `focus` claim); `action`/`select`/
-    // `activate`/`change` are the official wire shapes a real Tern pane emits
-    // for nodes that DO declare them (the PR4-0 real-Tern probe), injected here
-    // to lock the ROUTER fact: with no modal seat up, none of them becomes an
-    // application action — this is the "rendered is not actionable" boundary.
-    for (const event of [
-      { ev: 'action', sf: 's1', id: 'dock.composer', act: 'click', mods: [] },
-      { ev: 'select', sf: 's1', id: 'main.some-list', item: 'main.some-list.0' },
-      { ev: 'activate', sf: 's1', id: 'main.some-list', item: 'main.some-list.0' },
-      { ev: 'change', sf: 's1', id: 'main.some-check', value: 'on', checked: true, name: 'x' },
-      { ev: 'focus', sf: 's1', id: 'dock.composer' },
-    ]) {
-      harnessFreeInput(tern, event)
-      await settle()
-    }
-    assert.deepEqual(calls, { submit: 0, steer: 0, cancel: 0, noteUserInput: 0, exits: 0 },
-      'a non-modal native event never reaches submit/steer/cancel/exit/user-input')
-    assert.equal(renderer.composer.getDraft(), '', 'the draft is untouched by the events')
-  } finally {
-    await renderer.dispose()
-  }
-})
 
 // ── A-15 (F3-002): a client protocol rejection is DIAGNOSED, nothing else ───
 //
