@@ -47,7 +47,6 @@
     "integration/native-subagents.vitest.ts": 1,
     "integration/request-time-zone.test.ts": 13,
     "integration/tern-tsp-controller-stale.test.ts": 2,
-    "integration/tern-tsp-direct-admission.test.ts": 28,
     "integration/tern-tsp-direct-application.test.ts": 5,
     "integration/tern-tsp-headless-commands.test.ts": 34,
     "integration/tern-tsp-runner-interactive.test.ts": 14,

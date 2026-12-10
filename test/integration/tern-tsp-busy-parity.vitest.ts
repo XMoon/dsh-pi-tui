@@ -14,11 +14,11 @@
  * renderer variable: the submission policy below the gesture is the
  * identical production path the TSP matrix drives.
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-busy-parity.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-busy-parity.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 /** Drain microtasks/timers until `ready` or the deadline (load-tolerant). */
 async function drainUntil(ready: () => boolean, timeoutMs: number): Promise<boolean> {
@@ -36,7 +36,7 @@ for (const busyEnter of ['queue', 'steer'] as const) {
   for (const gesture of ['enter', 'accelerated'] as const) {
     test(`a ${gesture === 'enter' ? 'plain Enter' : 'Ctrl+Enter'} into a RUNNING turn takes the ${gesture === 'enter' ? 'configured' : 'OPPOSITE'} busyEnter=${busyEnter}`, async (t) => {
       const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-      const life = testLifecycle(t)
+      const life = testLifecycle({ after: t.onTestFinished })
       const home = life.tempDir('b2-parity-pitui-')
       const previousHome = process.env.DSH_HOME
       process.env.DSH_HOME = home
@@ -65,27 +65,30 @@ for (const busyEnter of ['queue', 'steer'] as const) {
       }
       try {
         const fiber = await mountRunner(ctx, home, harness, {}, { busyEnter })
-        life.defer(() => { void fiber.dispose() })
+        life.defer(() => fiber.dispose())
         assert.ok(app !== undefined, 'the production runner mounted a TuiApp')
-        const editor = (app as unknown as { setDraft(text: string): void; submitDraft(request?: string): void; getDraft(): string })
+        const editor = app as { getDraft(): string }
         // Warm-up: the first submit ensures the deferred session + its live
         // agent (the same shape the TSP matrix's first prompt has).
-        editor.setDraft('warm up')
-        editor.submitDraft()
+        vt.sendInput('warm up')
+        assert.equal(await drainUntil(() => editor.getDraft() === 'warm up', 5_000), true)
+        vt.sendInput('\r')
         assert.equal(await drainUntil(() => harness.delivered.length === 1, 5_000), true,
           'the warm-up submission committed (the deferred session exists)')
         // The BUSY window: the live agent reports running, exactly the state
         // the TSP matrix's held model stream produces.
         for (const agent of harness.liveAgents()) agent.status = 'running'
         const text = `parity ${busyEnter} ${gesture}`
-        editor.setDraft(text)
-        editor.submitDraft(gesture)
+        vt.sendInput(text)
+        assert.equal(await drainUntil(() => editor.getDraft() === text, 5_000), true)
+        vt.sendInput(gesture === 'enter' ? '\r' : '\x1b[13;5u')
         assert.equal(await drainUntil(() => harness.delivered.length === 2, 5_000), true,
           'the busy submission delivered')
         const second = harness.delivered[1]!
         const expected: 'queue' | 'steer' = gesture === 'enter'
           ? busyEnter
           : busyEnter === 'queue' ? 'steer' : 'queue'
+        assert.ok(JSON.stringify(second).includes(text), 'the observed delivery is the actual busy draft')
         assert.equal(second.mode, expected,
           `PiTui ${gesture} into a running turn delivered as ${expected} (busyEnter=${busyEnter}) — the SAME delivery the TSP matrix observes`)
         assert.equal(harness.delivered.length, 2, 'exactly two writes total (one warm-up, one busy)')

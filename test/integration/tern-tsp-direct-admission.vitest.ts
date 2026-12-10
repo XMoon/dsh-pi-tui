@@ -8,13 +8,13 @@
  * leaves the input-history store untouched (with an accepted prompt as the
  * positive control for the same store).
  *
- * @module @xmoon76/dsh-pi-tui/tern-tsp-direct-admission.test
+ * @module @xmoon76/dsh-pi-tui/tern-tsp-direct-admission.vitest
  */
 
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { pickerNode, wireNodes, wireTextPerFrame } from '../support/tsp-picker-wire.ts'
 
@@ -35,7 +35,7 @@ function historyFiles(workRoot: string): string[] {
  */
 async function awaitComposer(fixture: DirectTspFixture, text: string): Promise<void> {
   await waitFor(`the composer to hold ${JSON.stringify(text)}`, () =>
-    latestComposerText(fixture.pane.output.text()) === text, 25_000)
+    composerText(fixture) === text, 25_000)
 }
 
 /**
@@ -53,60 +53,14 @@ function renderedLines(fixture: DirectTspFixture): string[] {
     .filter((text): text is string => typeof text === 'string' && text !== '')
 }
 
-/** The latest controlled editor text on the wire for `dock.composer`. */
-function latestComposerText(wire: string): string | undefined {
-  let text: string | undefined
-  let seen = false
-  for (const match of wire.matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    const frame = JSON.parse(match[1]!) as { ops: unknown[][] }
-    for (const op of frame.ops) {
-      if (op[0] === 'add') {
-        const node = op[4] as { c?: Array<{ id?: string; p?: { text?: string } }> } | undefined
-        const editor = node?.c?.find(child => child.id === 'dock.composer')
-        if (editor?.p?.text !== undefined) text = editor.p.text
-        seen = true
-      } else if (op[0] === 'set' && op[1] === 'dock.composer' && (op[2] as { text?: string }).text !== undefined) {
-        text = (op[2] as { text: string }).text
-      } else if (op[0] === 'text' && op[1] === 'dock.composer') {
-        text = op[2] === 'append' ? (text ?? '') + (op[3] as string) : (op[3] as string)
-      }
-    }
-  }
-  return seen ? text : undefined
+function composerText(fixture: DirectTspFixture): string | undefined {
+  const composer = wireNodes(fixture.pane).find(node => node.id === 'dock.composer')
+  return composer === undefined ? undefined : String(composer.p.text ?? '')
 }
-
-test('a GENUINE Host command with a TUI builtin name keeps its Host sink', async (t) => {
-  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const calls: string[] = []
-  // `/settings` is BOTH a TUI builtin (PiTui panel, refused on TSP) and, here, a
-  // genuine Host command. The authoritative catalog must win: the TSP builtin
-  // gate must not capture a Host-owned line, and the Host SINK must run.
-  const fixture = await createDirectTspFixture(life, {
-    hostCommands: [{
-      name: 'settings',
-      description: 'Host-owned settings',
-      definitionId: 'host-settings-def',
-      handler: (invocation) => { calls.push(invocation.rawInput); return { kind: 'success', text: 'host settings ran' } },
-    }],
-  })
-  try {
-    await waitForInputDelivery(fixture.pane)
-    fixture.pane.input.type('/settings')
-    await awaitComposer(fixture, '/settings')
-    fixture.pane.input.type('\r')
-    await waitFor('the Host command sink', () => calls.length > 0, 25_000)
-    assert.equal(calls.length, 1, 'the genuine Host command handler ran exactly once')
-    assert.ok(!fixture.pane.output.text().includes('not available in TSP'),
-      'a Host-owned /settings is NOT refused by the TSP builtin gate')
-  } finally {
-    await fixture.settle()
-  }
-})
 
 test('installed Session Browser capability never captures Host-owned command names', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const names = ['sessions', 'resume', 'search']
   const calls: string[] = []
   const fixture = await createDirectTspFixture(life, {
@@ -132,13 +86,14 @@ test('installed Session Browser capability never captures Host-owned command nam
     assert.ok(!fixture.pane.output.text().includes('not available in TSP'),
       'the native capability gate does not refuse Host-origin winners')
   } finally {
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
 
 test('/sessions without a negotiated Browser is refused and restores the draft', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { sessionBrowser: false })
   const sessions = fixture.ctx.get('sessions') as unknown as { list(): unknown[] }
   const sessionsBefore = sessions.list().length
@@ -146,13 +101,13 @@ test('/sessions without a negotiated Browser is refused and restores the draft',
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type('/sessions')
     await awaitComposer(fixture, '/sessions')
-    assert.equal(latestComposerText(fixture.pane.output.text()), '/sessions',
+    assert.equal(composerText(fixture), '/sessions',
       'the command draft is present before submission')
     fixture.pane.input.type('\r')
     await waitFor('the unsupported Session Browser refusal', () =>
       fixture.pane.output.text().includes('not available in TSP'), 25_000)
-    const wire = fixture.pane.output.text()
-    assert.equal(latestComposerText(wire), '/sessions',
+    await awaitComposer(fixture, '/sessions')
+    assert.equal(composerText(fixture), '/sessions',
       'the unsupported native command restores its original draft')
     assert.equal(pickerNode(fixture.pane, 'session-browser-'), undefined,
       'missing Browser capability never opens a native picker')
@@ -160,13 +115,14 @@ test('/sessions without a negotiated Browser is refused and restores the draft',
       'the refused command creates no Session')
     assert.equal(fixture.modelCalls(), 0, 'the refused command never reaches the model')
   } finally {
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
 
 test('a FAILING Host command rolls the draft back into the composer', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   let handlerCalls = 0
   const fixture = await createDirectTspFixture(life, {
     hostCommands: [{
@@ -186,7 +142,7 @@ test('a FAILING Host command rolls the draft back into the composer', async (t) 
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type('/failing')
     await awaitComposer(fixture, '/failing')
-    assert.equal(latestComposerText(fixture.pane.output.text()), '/failing')
+    assert.equal(composerText(fixture), '/failing')
     // NEGATIVE CONTROLS: the producer facts are all zero before the gesture —
     // so the post-gesture waits below can only be satisfied by the submit
     // actually dispatching (the round-3 fake-green: an input boundary that
@@ -207,23 +163,23 @@ test('a FAILING Host command rolls the draft back into the composer', async (t) 
     // internal to the submit gesture (the clear and a synchronous restore may
     // coalesce into one rendered frame), so the DISCRIMINATIVE state fact is
     // the restored-live-draft itself.
-    await waitFor('the draft rollback', () => latestComposerText(fixture.pane.output.text()) === '/failing', 25_000)
-    assert.equal(latestComposerText(fixture.pane.output.text()), '/failing',
+    await waitFor('the failed command result and restored draft', () => renderedLines(fixture).some(line => line.includes('the command failed on purpose')) && composerText(fixture) === '/failing', 25_000)
+    assert.equal(composerText(fixture), '/failing',
       'the failed command line is live draft content again')
     // STEP 3 — the refusal wrote NOTHING through the session writer and
     // started NO model turn (a failed Host command is never a prompt).
     assert.equal(recorder.calls(), 0, 'a failed Host command never writes a session prompt')
     assert.equal(fixture.modelCalls(), 0, 'a failed Host command never starts a model turn')
-    recorder.detach()
   } finally {
     recorder.detach()
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
 
 test('a refused `!` line writes NO input-history row (accepted prompt does)', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ok'] })
   try {
     await waitForInputDelivery(fixture.pane)
@@ -238,14 +194,15 @@ test('a refused `!` line writes NO input-history row (accepted prompt does)', as
     // The refusal RESTORED the line into the composer, so clear it first — an
     // appended prompt would otherwise submit `!echo hian accepted prompt` and
     // take the shell branch again (which is itself the rollback working).
-    assert.equal(latestComposerText(fixture.pane.output.text()), '!echo hi',
+    await awaitComposer(fixture, '!echo hi')
+    assert.equal(composerText(fixture), '!echo hi',
       'the refused line was restored into the composer')
     for (let index = 0; index < '!echo hi'.length; index += 1) fixture.pane.input.type('\x7f')
     // The composer being EMPTY is the completion signal for the backspaces:
     // a fixed settle only guessed how long the editor took to apply them.
     await waitFor('the composer to clear', () =>
-      latestComposerText(fixture.pane.output.text()) === '', 25_000)
-    assert.equal(latestComposerText(fixture.pane.output.text()), '', 'the composer is clear again')
+      composerText(fixture) === '', 25_000)
+    assert.equal(composerText(fixture), '', 'the composer is clear again')
     // POSITIVE CONTROL for the same store: an accepted prompt DOES persist a row,
     // so the empty result above is a real refusal, not a missing store.
     fixture.pane.input.type('an accepted prompt')
@@ -259,11 +216,12 @@ test('a refused `!` line writes NO input-history row (accepted prompt does)', as
       .filter(line => line !== '')
       .map(line => JSON.parse(line) as { content?: unknown })
     const contents = records.map(record => String(record.content ?? ''))
-    assert.ok(contents.some(content => content.includes('an accepted prompt')),
+    assert.ok(contents.some(content => content === 'an accepted prompt'),
       'the accepted prompt is in the history store')
     assert.ok(!contents.some(content => content === '!echo hi'),
       'the refused shell line is NOT in the history store as its own record')
   } finally {
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
@@ -278,7 +236,7 @@ for (const busyEnter of ['queue', 'steer'] as const) {
   for (const gesture of ['enter', 'accelerated'] as const) {
     test(`a ${gesture === 'enter' ? 'plain Enter' : 'Ctrl+Enter'} into a RUNNING turn takes the ${gesture === 'enter' ? 'configured' : 'OPPOSITE'} busyEnter=${busyEnter}`, async (t) => {
       const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-      const life = testLifecycle(t)
+      const life = testLifecycle({ after: t.onTestFinished })
       let releaseStream!: () => void
       const held = new Promise<void>(resolve => { releaseStream = resolve })
       const promptCalls: Array<{ readonly mode: 'queue' | 'steer'; readonly message: unknown; readonly outcome: { readonly kind: string } }> = []
@@ -341,6 +299,7 @@ for (const busyEnter of ['queue', 'steer'] as const) {
         // again. So the observation covers EVERY frame the window produced,
         // not only the last one, and the window keeps the bound the original
         // fixed wait had.
+        // reason: bounded negative observation of every frame while the model is held; no later duplicate or wrong-mode row has a positive completion signal.
         await directSettle(1_000)
         for (const state of wireTextPerFrame(fixture.pane)) {
           const rows = state.filter(line => line.includes('second prompt'))
@@ -376,11 +335,10 @@ for (const busyEnter of ['queue', 'steer'] as const) {
           `the second submission renders ${expected === 'queue' ? 'the queue row' : 'no queue row'}:\n${pendingRows.join('\n')}`)
         assert.equal(steeringMarkers, expected === 'steer' ? 1 : 0,
           `the second submission renders ${expected === 'steer' ? 'the steering row' : 'no steering row'}:\n${pendingRows.join('\n')}`)
-        releaseStream()
-        recorder.detach()
       } finally {
         releaseStream()
         recorder.detach()
+        // reason: fixture.settle() awaits owned resource cleanup, not a timer.
         await fixture.settle()
       }
     })
@@ -391,7 +349,7 @@ for (const busyEnter of ['queue', 'steer'] as const) {
 
 test('Esc during a RUNNING turn cancels the turn through the existing path (no exit)', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   let releaseStream!: () => void
   const held = new Promise<void>(resolve => { releaseStream = resolve })
   let exited = false
@@ -425,6 +383,7 @@ test('Esc during a RUNNING turn cancels the turn through the existing path (no e
       'the cancelled turn never delivered the held model output')
   } finally {
     releaseStream()
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
@@ -436,7 +395,7 @@ test('a FAILING session control cancel surfaces a renderer-neutral indeterminate
   // user-shell owner must settle it as `indeterminate` through the
   // RENDERER-NEUTRAL notice sink (the TSP dock seam) and the TUI must stay up.
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   let releaseStream!: () => void
   const held = new Promise<void>(resolve => { releaseStream = resolve })
   let exited = false
@@ -477,6 +436,7 @@ test('a FAILING session control cancel surfaces a renderer-neutral indeterminate
   } finally {
     restoreCancel?.()
     releaseStream()
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
@@ -485,7 +445,7 @@ test('a FAILING session control cancel surfaces a renderer-neutral indeterminate
 
 test('a registered extension contribution runs (never refused by the TSP builtin gate)', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const calls: string[] = []
   const fixture = await createDirectTspFixture(life, {
     sessionBrowser: true,
@@ -509,15 +469,16 @@ test('a registered extension contribution runs (never refused by the TSP builtin
     assert.equal(pickerNode(fixture.pane, 'session-browser-'), undefined,
       'the mounted Session Browser capability does not capture the extension route')
   } finally {
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
 
 // ── The advertised-miss path (a name the standing catalog promised) ─────────
 
-test('an advertised Skill that is gone at execution is consumed with an explicit error, never a plain message or a TSP refusal', async (t) => {
+test('a vanished advertised Skill reports its own error and restores the draft without a prompt', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // The GENUINE "advertised at submit, missing at execution" shape: the provider
   // still ADVERTISES the name to the composer (`list()`), while `get()` can no
   // longer resolve it once the Session is created. The TUI keeps its own wrapper
@@ -531,6 +492,7 @@ test('an advertised Skill that is gone at execution is consumed with an explicit
     deltas: ['UNUSED'],
     skills: [{ name: 'fixture-skill', description: 'A fixture skill', body: 'Do the fixture thing.', unresolved: true }],
   })
+  const recorder = fixture.recordPrompts(() => {})
   try {
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type('/fixture-skill')
@@ -540,18 +502,23 @@ test('an advertised Skill that is gone at execution is consumed with an explicit
       fixture.pane.output.text().includes('unknown skill'), 25_000)
     const wire = fixture.pane.output.text()
     assert.ok(wire.includes('fixture-skill'), 'the error names the submitted line')
+    await awaitComposer(fixture, '/fixture-skill')
+    assert.equal(recorder.calls(), 0)
+    assert.equal(fixture.modelCalls(), 0)
     assert.ok(!wire.includes('UNUSED'),
-      'the consumed line never reaches the model as a plain user message')
+      'the refused line never reaches the model as a plain user message')
     assert.ok(!wire.includes('not available in TSP'),
       'a vanished advertised Skill is never mislabelled as an unsupported TSP TUI builtin')
   } finally {
+    recorder.detach()
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })
 
 test('a resolvable Skill invocation keeps its agent-facing route while Browser capability is mounted', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // A real non-colliding Skill invocation exercises the production classifier
   // and command plane with the native Browser capability live.
   const fixture = await createDirectTspFixture(life, {
@@ -566,6 +533,7 @@ test('a resolvable Skill invocation keeps its agent-facing route while Browser c
     fixture.pane.input.type('\r')
     await waitFor('the skill invocation to reach the model', () =>
       fixture.pane.output.text().includes('skill turn ran'), 25_000)
+    assert.ok(fixture.modelCalls() > 0, 'a real model request served the skill')
     const wire = fixture.pane.output.text()
     assert.ok(!wire.includes('unknown skill'), 'the resolvable Skill must not fail')
     assert.ok(!wire.includes('is not available in the created session'),
@@ -574,6 +542,7 @@ test('a resolvable Skill invocation keeps its agent-facing route while Browser c
     assert.equal(pickerNode(fixture.pane, 'session-browser-'), undefined,
       'the Skill invocation does not open the Session Browser')
   } finally {
+    // reason: fixture.settle() awaits owned resource cleanup, not a timer.
     await fixture.settle()
   }
 })

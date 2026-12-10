@@ -295,7 +295,7 @@ test('clearActiveDraft is PURE STATE — no render IO, no throw surface', async 
  *    real JSONL row + the same-mount settlement are one run in
  *    `test/app/tern-tsp-live-mount.test.ts`, and the refused `!` line's
  *    business facts (no row, draft restored) are on the real Direct
- *    composition in `test/integration/tern-tsp-direct-admission.test.ts`.
+ *    composition in `test/integration/tern-tsp-direct-admission.vitest.ts`.
  *  - NOT COVERED: the token's effect on the recall SNAPSHOT ORDER is a kernel
  *    fact proven in `test/client/history-recall-scope.vitest.ts`; the controlled editor's actual recall is observed below, not physical-GUI qualification.
  */
@@ -434,7 +434,7 @@ test('a TSP `!` line reaches the application submit path but records no occurren
   // The recall-local half of N02 ONLY: a `!` line allocates no occurrence and
   // still reaches the existing submit entry. The refused shell's BUSINESS facts
   // (no JSONL row, draft restored, no Session) are qualified on the real Direct
-  // composition by `test/integration/tern-tsp-direct-admission.test.ts`, not
+  // composition by `test/integration/tern-tsp-direct-admission.vitest.ts`, not
   // here — this handler is a recorder, not the submission controller.
   const sent: Sent[] = []
   const harness = await mountPane(t, (text, _request, scopeToken) => {

@@ -3,7 +3,7 @@
  *
  * The predicate is the module under test here; its PRODUCTION consumer (the
  * `SubmissionController` admission) is exercised end-to-end on the real runner
- * in `tern-tsp-runner-interactive.test.ts` and `tern-tsp-direct-admission.test.ts`
+ * in `tern-tsp-runner-interactive.test.ts` and `tern-tsp-direct-admission.vitest.ts`
  * with Unknown-slash and Host-same-name controls. This file deliberately does NOT re-implement the
  * consumer's family guard: a helper that supplies the guard production lacks
  * would be green while production misroutes (the B2 review's F1).
