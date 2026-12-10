@@ -628,7 +628,7 @@ test('TuiApp: declined fallback isolates replacement input errors', async () => 
   app.reconcileEditorNow()
   await vt.waitForRender()
   assert.equal(app.seatEditorForTest().id, 'throwing-fallback')
-  assert.deepEqual(errors, [])
+  assert.equal(errors.length, 0)
   app.seatEditorForTest().setCursor('draft'.length)
   fail = true
   assert.doesNotThrow(() => vt.sendInput('a'))
