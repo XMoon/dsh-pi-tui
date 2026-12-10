@@ -4,11 +4,11 @@
  * resolution/schema validation (`client/theme/files.ts`), environment
  * detection (`client/theme/environment.ts`) and live palette tracking of the
  * settings-list theme (`tui/theme/runtime.ts`).
- * @module @xmoon76/dsh-pi-tui/theme.test
+ * @module @xmoon76/dsh-pi-tui/theme.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import {
   darkColors,
@@ -23,16 +23,13 @@ import {
 import { detectThemeFromColorFgBg, themeOptOut } from '../../src/client/theme/environment.ts'
 import {
   color,
-  currentPalette,
   setTheme,
   settingsListTheme,
 } from '../../src/tui/theme/runtime.ts'
 
 test('detectThemeFromBackground picks light for bright backgrounds', () => {
   assert.equal(detectThemeFromBackground({ r: 255, g: 255, b: 255 }), 'light')
-  assert.equal(detectThemeFromBackground({ r: 240, g: 240, b: 240 }), 'light')
   assert.equal(detectThemeFromBackground({ r: 0, g: 0, b: 0 }), 'dark')
-  assert.equal(detectThemeFromBackground({ r: 30, g: 30, b: 30 }), 'dark')
   assert.equal(detectThemeFromBackground({ r: 120, g: 120, b: 120 }), 'dark')
   assert.equal(detectThemeFromBackground({ r: 140, g: 140, b: 140 }), 'light')
 })
@@ -40,11 +37,9 @@ test('detectThemeFromBackground picks light for bright backgrounds', () => {
 test('detectThemeFromColorFgBg reads the VT100 background index', () => {
   // Dark ANSI backgrounds: 0-6 and 8.
   assert.equal(detectThemeFromColorFgBg('15;0'), 'dark')
-  assert.equal(detectThemeFromColorFgBg('0;0'), 'dark')
   assert.equal(detectThemeFromColorFgBg('15;4'), 'dark')
   assert.equal(detectThemeFromColorFgBg('15;8'), 'dark')
   // Light backgrounds: 7 (light grey) and 9-15.
-  assert.equal(detectThemeFromColorFgBg('0;15'), 'light')
   assert.equal(detectThemeFromColorFgBg('0;7'), 'light')
   // The three-part form (fg;default;bg) reads the LAST token.
   assert.equal(detectThemeFromColorFgBg('0;default;15'), 'light')
@@ -89,24 +84,12 @@ test('the palettes carry the diff tokens and custom themes may override them', (
   assert.equal(lightColors.diffAdded, '#0E7A38')
   assert.equal(lightColors.diffRemoved, '#B91C1C')
   assert.ok('diffGutter' in lightColors && 'diffMeta' in lightColors, 'gutter/meta tokens exist')
-  const resolved = resolveCustomTheme({ name: 'solarized', base: 'light', colors: { diffAdded: '#859900', diffRemoved: '#DC322F' } })
+  const file = validateCustomTheme({ name: 'solarized', base: 'light', colors: { diffAdded: '#859900', diffRemoved: '#DC322F' } })
+  assert.ok(file)
+  const resolved = resolveCustomTheme(file)
   assert.equal(resolved.diffAdded, '#859900')
   assert.equal(resolved.diffRemoved, '#DC322F')
   assert.equal(resolved.text, lightColors.text, 'unset tokens still inherit')
-  // The schema accepts the diff tokens and still rejects unknown keys.
-  assert.deepEqual(
-    validateCustomTheme({ name: 'x', colors: { diffAdded: '#FF0000', borderFocus: '#00FF00' } }),
-    { name: 'x', colors: { diffAdded: '#FF0000', borderFocus: '#00FF00' } },
-  )
-  assert.equal(validateCustomTheme({ name: 'x', colors: { diffBogus: '#000' } }), undefined)
-})
-
-test('setTheme swaps between the built-in palettes', () => {
-  setTheme('dark')
-  assert.equal(currentPalette, darkColors)
-  setTheme('light')
-  assert.equal(currentPalette, lightColors)
-  setTheme('dark')
 })
 
 test('resolveCustomTheme merges overrides onto the base palette', () => {

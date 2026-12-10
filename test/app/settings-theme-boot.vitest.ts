@@ -10,11 +10,11 @@
  * ONE OSC 11 observation, the real background wins, and a timeout retains a
  * previously confirmed background (a scheme-only terminal still follows its
  * report). Boot/settings/reload/hand-off share this ONE owner.
- * @module @xmoon76/dsh-pi-tui/settings-theme-boot.test
+ * @module @xmoon76/dsh-pi-tui/settings-theme-boot.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import type { Terminal } from '@xmoon76/pi-tui'
 import { createSettingsRuntime, type SettingsRuntimeDeps } from '../../src/app/surface/settings-runtime.ts'
 import { TuiApp, type OwnedRunner } from '../../src/tui-app.ts'
@@ -154,18 +154,12 @@ function osc11Queries(writes: readonly string[]): number {
   return writes.filter(data => data.includes('\x1b]11;?')).length
 }
 
-test('boot samples the terminal once and only toggles Mode 2031 tracking', async () => {
+test('Auto boot samples once, enables tracking, and live reports re-observe the real background', async () => {
   const h = mountThemeHarness()
   h.boot()
   assert.equal(osc11Queries(h.writes), 1, 'the boot detection is the single sample')
   const mode = h.writes.filter(data => data === '\x1b[?2031h' || data === '\x1b[?2031l')
   assert.deepEqual(mode, ['\x1b[?2031h'], 'tracking is enabled without sampling again')
-  await settle(h.vt)
-})
-
-test('a live light report re-queries the real dark background and keeps the dark palette', async () => {
-  const h = mountThemeHarness()
-  h.boot()
   h.vt.sendInput('\x1b]11;#111111\x07')
   await settle(h.vt)
   assert.equal(currentPalette, darkColors, 'precondition: the boot observation is dark')
@@ -203,9 +197,10 @@ test('a timeout after a confirmed background retains it instead of trusting a co
     assert.equal(currentPalette, darkColors, 'precondition: a confirmed dark background')
     h.vt.sendInput('\x1b[?997;2n') // contradicting hint, then a silent (timeout) observation
     await settle(h.vt)
-    // The renewed observation really has to time out before the retention claim
-    // is observable; 1 s covers the production 800 ms deadline plus slack.
-    await new Promise<void>((resolve) => { setTimeout(resolve, 1000) })
+    const queries = osc11Queries(h.writes)
+    // Join the actual in-flight observation; no extra sample or guessed delay.
+    await h.app.autoDetectTheme()
+    assert.equal(osc11Queries(h.writes), queries, 'the pending report observation is joined')
     assert.equal(currentPalette, darkColors,
       'an unconfirmed hint may never override a confirmed background after a timeout')
   } finally {
@@ -375,24 +370,18 @@ test('a synchronous theme observer selection wins over the outer transaction', a
     'the nested selection is newer and must own the final intent')
 })
 
-test('a manual persisted theme applies itself and neither queries nor tracks', async () => {
+test('a manual persisted theme applies itself and ignores live reports without querying or tracking', async () => {
   const h = mountThemeHarness({ theme: 'light' })
   h.boot()
   assert.equal(osc11Queries(h.writes), 0, 'a manual theme never samples the terminal')
   assert.deepEqual(h.writes.filter(data => data === '\x1b[?2031h' || data === '\x1b[?2031l'), [],
     'a manual theme does not subscribe to scheme reports')
   assert.equal(currentPalette, lightColors, 'the persisted palette is applied')
-  await settle(h.vt)
-})
-
-test('a live report under a manual selection changes nothing', async () => {
-  const h = mountThemeHarness({ theme: 'dark' })
-  h.boot()
   const before = h.writes.length
-  h.vt.sendInput('\x1b[?997;2n')
+  h.vt.sendInput('\x1b[?997;1n') // contradict the fixed light choice
   await settle(h.vt)
   assert.equal(osc11Queries(h.writes.slice(before)), 0, 'a fixed theme admits no observation')
-  assert.equal(currentPalette, darkColors, 'a fixed theme keeps its palette')
+  assert.equal(currentPalette, lightColors, 'a fixed theme keeps its palette')
 })
 
 test('display and fullscreen persist through the semantic settings port without Direct forms', async () => {
