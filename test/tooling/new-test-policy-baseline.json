@@ -30,7 +30,6 @@
     "app/tern-tsp-renderer-selection.test.ts": 4,
     "app/tern-tsp-session-browser-direct.vitest.ts": 4,
     "client/tui-app.test.ts": 2,
-    "domain/footer-command-item-runtime.test.ts": 3,
     "domain/runner-direct-working-directory.test.ts": 7,
     "domain/runner-session-navigation.vitest.ts": 62,
     "extension/extension-layout-budget.test.ts": 24,

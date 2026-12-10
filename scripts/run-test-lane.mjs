@@ -163,7 +163,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['tui/transcript-search-runner.test.ts', 10.3],
   ['integration/tern-tsp-remote-visual-result.test.ts', 10.3],
   ['app/tern-tsp-preset-picker.test.ts', 10.1],
-  ['domain/footer-command-item-runtime.test.ts', 10.1],
   ['client/sixel-image.test.ts', 9.5],
 ])
 
