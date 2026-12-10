@@ -217,7 +217,7 @@ async function waylandProbe(run: RunCommand): Promise<ClipboardReadResult> {
   const types = await runWithTimeout(run, 'wl-paste', ['--list-types'], 1500)
   const list = types.toString('utf8')
   if (!/[iI]mage\//.test(list)) {
-    const text = await runWithTimeout(run, 'wl-paste', [], 1500)
+    const text = await runWithTimeout(run, 'wl-paste', ['--no-newline'], 1500)
     return { kind: 'text', text: text.toString('utf8') }
   }
   let advertised = false
@@ -291,8 +291,18 @@ async function macosProbe(run: RunCommand): Promise<ClipboardReadResult> {
     if (outcome !== 'ok') {
       // No PNG and no TIFF on the clipboard: fall back to the plain-text
       // payload (an empty text is a genuinely empty clipboard).
-      const text = await run('osascript', ['-e', 'the clipboard as text'], { timeoutMs: 3000 })
-      return { kind: 'text', text: text.stdout.toString('utf8') }
+      // Write the AppKit string directly, bypassing osascript's result
+      // formatting. A pasteboard without a plain-text value is empty.
+      const script = [
+        'use framework "AppKit"',
+        "set clipboardText to current application's NSPasteboard's generalPasteboard()'s stringForType:(current application's NSPasteboardTypeString)",
+        'if clipboardText is missing value then return',
+        "set clipboardBytes to clipboardText's dataUsingEncoding:(current application's NSUTF8StringEncoding)",
+        "current application's NSFileHandle's fileHandleWithStandardOutput()'s writeData:clipboardBytes",
+        'return',
+      ].join('\n')
+      const text = await runWithTimeout(run, 'osascript', ['-e', script], 3000)
+      return { kind: 'text', text: text.toString('utf8') }
     }
     let bytes: Uint8Array
     try {
@@ -307,6 +317,15 @@ async function macosProbe(run: RunCommand): Promise<ClipboardReadResult> {
     rmSync(file, { force: true })
   }
 }
+
+// Both text-read routes use one raw PowerShell payload contract. Pipeline
+// formatting can split lines and append terminators indistinguishable from
+// actual clipboard content.
+const POWERSHELL_TEXT_ARGS = ['-NoProfile', '-Command', [
+  "$ErrorActionPreference = 'Stop'",
+  '$bytes = [System.Text.Encoding]::UTF8.GetBytes([string](Get-Clipboard -Raw))',
+  '[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)',
+].join('; ')]
 
 /** Windows / WSL: PowerShell clipboard → temp PNG. Under WSL the Linux
  * temp path is converted with `wslpath -w` first — PowerShell cannot
@@ -338,11 +357,9 @@ async function powershellProbe(run: RunCommand, wsl: boolean): Promise<Clipboard
     try {
       bytes = new Uint8Array(readFileSync(file))
     } catch {
-      // No image on the clipboard: read the plain-text payload. The
-      // SECOND PowerShell invocation must load System.Windows.Forms itself
-      // (each -Command process starts fresh — review finding 2). A non-zero
-      // exit is a read FAILURE, never an empty clipboard.
-      const text = await run('powershell.exe', ['-NoProfile', '-Command', 'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::GetText()'], { timeoutMs: 3000 })
+      // No image on the clipboard: read raw plain text. A non-zero exit
+      // is a read FAILURE, never an empty clipboard.
+      const text = await run('powershell.exe', POWERSHELL_TEXT_ARGS, { timeoutMs: 3000 })
       if (text.code !== 0) throw new ClipboardImageError(`powershell failed (exit ${text.code})`)
       return { kind: 'text', text: text.stdout.toString('utf8') }
     }
@@ -370,21 +387,13 @@ export async function readClipboardText(run: RunCommand, env: ClipboardEnvironme
     if (isTermux(env)) return { command: 'termux-clipboard-get', args: [] }
     if (env.platform === 'darwin') return { command: 'pbpaste', args: [] }
     if (env.platform === 'win32' || isWsl(env)) {
-      // Read one string and write UTF-8 bytes directly: PowerShell pipeline
-      // formatting can split lines and append terminators indistinguishable
-      // from real clipboard content.
-      const script = [
-        "$ErrorActionPreference = 'Stop'",
-        '$bytes = [System.Text.Encoding]::UTF8.GetBytes([string](Get-Clipboard -Raw))',
-        '[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)',
-      ].join('; ')
       return {
         command: isWsl(env) ? 'powershell.exe' : 'powershell',
-        args: ['-NoProfile', '-Command', script],
+        args: POWERSHELL_TEXT_ARGS,
       }
     }
     if (env.env.WAYLAND_DISPLAY !== undefined && env.exists('wl-paste')) {
-      return { command: 'wl-paste', args: [] }
+      return { command: 'wl-paste', args: ['--no-newline'] }
     }
     if (env.env.DISPLAY !== undefined && env.exists('xclip')) {
       return { command: 'xclip', args: ['-selection', 'clipboard', '-o'] }

@@ -115,8 +115,13 @@ test('Wayland: an advertised image/png returns the bytes with dimensions', async
 })
 
 test('Wayland: text-only clipboard returns the plain text payload', async () => {
-  const result = await readClipboardImage(waylandMock(undefined), envOf({ env: { WAYLAND_DISPLAY: 'wayland-0' } }))
-  assert.deepEqual(result, { kind: 'text', text: 'plain paste text' })
+  for (const text of ['中文', 'first\nsecond\n\n', '']) {
+    const run: RunCommand = async (_command, args) => ({
+      stdout: Buffer.from(args.includes('--list-types') ? 'text/plain' : args.includes('--no-newline') ? text : text + '\n'),
+      stderr: Buffer.alloc(0), code: 0,
+    })
+    assert.deepEqual(await readClipboardImage(run, envOf({ env: { WAYLAND_DISPLAY: 'wayland-0' } })), { kind: 'text', text })
+  }
 })
 
 test('an advertised image/png returns bytes; text-only returns text', async () => {
@@ -201,17 +206,16 @@ test('macOS: an ok probe without a readable temp PNG rejects instead of pasting 
   // The reviewer's probe: the script reports a written PNG but the temp file
   // is missing, so the confirmed image read failure must reject — never fall
   // back to an (empty) text payload.
-  let textProbeRan = false
-  const run = (async (_command: string, args: readonly string[]) => {
-    const script = args[1] ?? ''
-    if (script.includes('the clipboard as text')) textProbeRan = true
+  let calls = 0
+  const run = (async () => {
+    calls += 1
     return { stdout: Buffer.from('ok'), stderr: Buffer.alloc(0), code: 0 }
   }) as unknown as RunCommand
   await rejectsWith(
     readClipboardImage(run, envOf({ platform: 'darwin' })),
     'Failed to read the clipboard image from the temporary file.',
   )
-  assert.equal(textProbeRan, false, 'a confirmed image never degrades to the text fallback')
+  assert.equal(calls, 1, 'a confirmed image never degrades to the text fallback')
 })
 
 test('clipboardBackendOf names the platform backend', () => {
@@ -280,18 +284,18 @@ test('Wayland without wl-paste falls through to X11 xclip (review finding 4)', a
   assert.ok(calls.length >= 1 && calls.every(command => command === 'xclip'), 'only xclip ran after wl-paste was missing')
 })
 
-test('the PowerShell text fallback loads System.Windows.Forms itself (review finding 2)', async () => {
-  const commands: string[] = []
-  const run = (async (command: string, args: readonly string[]) => {
-    commands.push(args.join(' '))
-    if (args.some(arg => arg.includes('GetImage'))) return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
-    return { stdout: Buffer.from('clipboard text'), stderr: Buffer.alloc(0), code: 0 }
-  }) as unknown as RunCommand
-  const result = await readClipboardImage(run, envOf({ platform: 'win32' }))
-  assert.deepEqual(result, { kind: 'text', text: 'clipboard text' })
-  const fallback = commands.find(command => command.includes('GetText'))
-  assert.ok(fallback !== undefined, 'the text fallback ran')
-  assert.ok(fallback!.includes('Add-Type -AssemblyName System.Windows.Forms'), 'the fallback loads the assembly itself')
+test('PowerShell text fallback preserves Unicode and intentional trailing line breaks', async () => {
+  for (const env of [envOf({ platform: 'win32' }), envOf({ env: { WSL_DISTRO_NAME: 'Debian' } })]) {
+    for (const text of ['中文', 'first\r\n第二行\r\n\r\n', '']) {
+      const run: RunCommand = async (command, args) => {
+        if (command === 'wslpath') return { stdout: Buffer.from('C:\\temp\\clipboard.png'), stderr: Buffer.alloc(0), code: 0 }
+        const script = args.at(-1)!
+        const output = script.includes('GetImage') ? '' : script.includes('OpenStandardOutput()') && /Get-Clipboard\s+-Raw\b/.test(script) ? text : text + '\r\n'
+        return { stdout: Buffer.from(output), stderr: Buffer.alloc(0), code: 0 }
+      }
+      assert.deepEqual(await readClipboardImage(run, env), { kind: 'text', text })
+    }
+  }
 })
 
 // ── advertised images that cannot be decoded are errors, never empty text ──
@@ -417,27 +421,33 @@ test('macOS: a PNG pasteboard still reads directly; a TIFF-only pasteboard rejec
   }) as unknown as RunCommand
   await rejectsWith(readClipboardImage(tiffRun, envOf({ platform: 'darwin' })), UNSUPPORTED_FORMAT_MESSAGE)
   assert.equal(sentinelCalls.length, 1, 'a TIFF sentinel never triggers the plain-text fallback')
-
-  const noImageRun = (async (_command: string, args: readonly string[]) => {
-    const script = args[1] ?? ''
-    if (script.includes('the clipboard as text')) {
-      return { stdout: Buffer.from('real clipboard text'), stderr: Buffer.alloc(0), code: 0 }
-    }
-    return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
-  }) as unknown as RunCommand
-  assert.deepEqual(await readClipboardImage(noImageRun, envOf({ platform: 'darwin' })),
-    { kind: 'text', text: 'real clipboard text' },
-    'no PNG and no TIFF keeps the unchanged plain-text fallback')
 })
 
-test('Windows: a failing GetText fallback rejects instead of masquerading as an empty clipboard', async () => {
-  const run = (async (_command: string, args: readonly string[]) => {
-    if (args.some(arg => arg.includes('GetImage'))) {
-      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
+test('macOS: text-only fallback preserves Unicode and intentional trailing line breaks', async () => {
+  for (const text of ['中文', 'first\n第二行\r\n\n', '']) {
+    const run: RunCommand = async (_command, args) => {
+      const script = args.at(-1)!
+      const output = script.includes('dataForType:') ? '' : script.includes('fileHandleWithStandardOutput()') ? text : text + '\n'
+      return { stdout: Buffer.from(output), stderr: Buffer.alloc(0), code: 0 }
     }
-    return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 5 }
-  }) as unknown as RunCommand
-  await rejectsWith(readClipboardImage(run, envOf({ platform: 'win32' })), 'powershell failed (exit 5)')
+    assert.deepEqual(await readClipboardImage(run, envOf({ platform: 'darwin' })), { kind: 'text', text })
+  }
+})
+
+test('failed macOS and Windows text helpers reject rather than returning partial text', async () => {
+  for (const [platform, message] of [
+    ['win32', 'powershell failed (exit 5)'],
+    ['darwin', 'clipboard command failed: osascript (exit 5)'],
+  ] as const) {
+    const run: RunCommand = async (_command, args) => {
+      const script = args.at(-1)!
+      if (script.includes('GetImage') || script.includes('dataForType:')) {
+        return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
+      }
+      return { stdout: Buffer.from('partial'), stderr: Buffer.from('read failed'), code: 5 }
+    }
+    await rejectsWith(readClipboardImage(run, envOf({ platform })), message)
+  }
 
   // The unchanged empty-text success path stays a valid empty clipboard.
   const emptyRun = (async (_command: string, args: readonly string[]) => ({

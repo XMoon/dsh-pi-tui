@@ -84,7 +84,7 @@ test('clipboard text returns the raw helper payload without dropping trailing ne
       assert.match(script, /Get-Clipboard\s+-Raw\b/)
       assert.match(script, /OpenStandardOutput\(\)/)
     } else {
-      assert.deepEqual(calls[0]![1], [])
+      assert.deepEqual(calls[0]![1], command === 'wl-paste' ? ['--no-newline'] : [])
     }
   }
 })
