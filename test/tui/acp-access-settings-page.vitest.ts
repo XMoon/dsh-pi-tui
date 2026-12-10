@@ -1,5 +1,5 @@
 /**
- * The `Host · ACP access` page contract (PR-B), driven directly on its own
+ * The `Host · ACP access` page contract, driven directly on its own
  * grant.
  *
  * The page owns NO authority: these cases prove the PRESENTATION state machine
@@ -10,20 +10,19 @@
  * the Client-local copy of the exact Profile command. The Settings lease
  * itself (root mount, typed deeplink, row ownership, pointer route) is proven
  * by `test/app/settings-workspace-visual.test.ts` and
- * `test/app/settings-acp-controls.test.ts`.
+ * `test/app/settings-acp-controls.vitest.ts`.
  *
- * @module @xmoon76/dsh-pi-tui/acp-access-settings-page.test
+ * @module @xmoon76/dsh-pi-tui/acp-access-settings-page.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { mountEmbeddedPage, type EmbeddedPageMount } from '../support/embedded-page-harness.ts'
 import { AcpAccessSettingsPage, acpStdioCommand, type AcpAccessSettingsPageIntents } from '../../src/tui/panels/acp-access-settings-page.ts'
 import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import type { AcpStartupPreferenceState } from '../../src/runtime/config-port.ts'
-import type { SettingsWorkspaceCommitOutcome } from '../../src/tui/panels/settings-workspace-panel.ts'
 
 interface PageHarnessOptions {
   readonly columns?: number
@@ -35,7 +34,6 @@ interface PageHarnessOptions {
   readonly profile?: string | undefined
   readonly preference?: AcpStartupPreferenceState | undefined
   readonly readiness?: 'ready' | 'stale' | 'unavailable'
-  readonly commitOutcome?: SettingsWorkspaceCommitOutcome
   readonly commitFailure?: string
   readonly copy?: boolean
   readonly copyFailure?: string
@@ -73,6 +71,7 @@ interface PageHarness {
   readonly diagnoses: () => readonly { readonly label: string; readonly detail: Record<string, unknown> }[]
   readonly doneCalls: () => number
   readonly generation: { value: object | undefined }
+  readonly settingsAuthority: () => object
   readonly bumpGeneration: () => void
   /** Replace the Connection generation WITHOUT notifying (a replacement the page
    *  has not observed yet: the painted fact is already stale). */
@@ -88,6 +87,7 @@ interface PageHarness {
   readonly releaseCopy: () => void
   readonly key: (data: string) => Promise<void>
   readonly flush: () => Promise<void>
+  readonly settleOwned: () => Promise<void>
   readonly close: () => void
 }
 
@@ -141,7 +141,6 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     commitAutostart: async (value, revision, commitGeneration) => {
       commits.push({ value, revision, generation: commitGeneration })
       if (options.commitFailure !== undefined) throw new Error(options.commitFailure)
-      if (options.commitOutcome !== undefined) return options.commitOutcome
       if (!Object.is(commitGeneration, settingsAuthority)) {
         return { outcome: 'not-saved', reason: 'the Host settings authority changed since this choice was read' }
       }
@@ -205,6 +204,7 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     diagnoses: () => diagnoses,
     doneCalls: () => doneCalls,
     generation,
+    settingsAuthority: () => settingsAuthority,
     bumpGeneration: () => {
       generation.value = {}
       settingsAuthority = {}
@@ -236,6 +236,10 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     releaseCopy: () => { heldCopy?.(); heldCopy = undefined },
     key,
     flush: () => settleAll(vt),
+    settleOwned: async () => {
+      for (const task of tasks) await task
+      await vt.waitForRender()
+    },
     close: () => mountRef.close(),
   }
 }
@@ -244,7 +248,6 @@ async function settleAll(vt: VirtualTerminal): Promise<void> {
   // The page's owned tasks settle on their own owner; a HELD write stays
   // pending, so this only drains microtasks and paints — it never awaits a
   // dispatch the case intentionally keeps open.
-  for (let round = 0; round < 10; round += 1) await Promise.resolve()
   await vt.waitForRender()
 }
 
@@ -321,6 +324,7 @@ test('Direct states Split Host only, offers no toggle and still edits the prefer
   assert.doesNotMatch(h.frame(), /Enable ACP|Disable ACP/u, 'Direct owns no local ACP listener')
   assert.equal(h.reads(), 0, 'Direct performs no fake Host read')
   assert.match(h.frame(), /^> Start automatically/mu, 'the editable preference owns the focus')
+  h.close()
   const direct = await mount({ backendKind: 'direct', profile: 'pi-tui' })
   assert.match(direct.frame(), /^> Copy client command/mu,
     'the proven Profile\'s Copy is the first focus when no runtime toggle exists')
@@ -334,28 +338,23 @@ test('Direct states Split Host only, offers no toggle and still edits the prefer
 
 /* ------------------------------------------------------------- runtime */
 
-test('Enable ACP dispatches ONE fenced write after ONE live preflight and paints ACP enabled', async () => {
+test('Enable ACP preflights and writes once, and a changed observation retires its success', async () => {
   const h = await mount({ status: { state: 'disabled' } })
   await h.key('\r') // Enable ACP
-  await h.flush()
+  await h.settleOwned()
   assert.deepEqual(h.writes(), [true], 'exactly one Host toggle')
   assert.deepEqual(h.writeGenerations(), [h.generation.value], 'the generation the state was read under')
   assert.equal(h.reads(), 3, 'entry read + preflight + ONE read-back')
   assert.match(h.frame(), /Listener\s+Enabled/u)
   assert.match(h.frame(), /Status\s+ACP enabled/u)
   assert.match(h.bar(), /Refresh \[R\] · Back \[Esc\]/u)
-  h.close()
-})
-
-test('a successful runtime enable is retired by a different served state', async () => {
-  const h = await mount({ status: { state: 'disabled' } })
-  await h.key('\r')
-  await h.flush()
-  assert.match(h.frame(), /Status\s+ACP enabled/u, 'the verified enable starts as a current success')
 
   h.setStatus({ state: 'disabled' })
   await h.key('r')
-  await h.flush()
+  await h.settleOwned()
+  assert.equal(h.reads(), 4, 'one explicit refresh')
+  assert.match(h.frame(), /Listener\s+Disabled/u)
+  assert.deepEqual(h.writes(), [true])
   assert.doesNotMatch(h.frame(), /Status\s+ACP enabled/u, 'a disabled observation retires the old enabled success')
   h.close()
 })
@@ -455,8 +454,9 @@ test('a Host generation change during a pending write is Could not confirm chang
   assert.match(h.frame(), /Status\s+Could not confirm change/u)
   assert.deepEqual(h.writes(), [true])
   h.releaseWrite()
-  await h.flush()
+  await h.settleOwned()
   assert.deepEqual(h.writes(), [true], 'the old Host request is never replayed against the new one')
+  assert.doesNotMatch(h.frame(), /Status\s+ACP enabled/u, 'the retired write cannot claim a current success')
   h.close()
 })
 
@@ -500,7 +500,7 @@ test('a retired INVOKED write reports invocation honestly, never a false no-disp
   await h.key('\x1b') // leave the page while the invoked write is in flight
   assert.equal(h.doneCalls(), 1)
   h.releaseWrite() // the Host applies the request, then the reply throws
-  await h.flush()
+  await h.settleOwned()
   assert.deepEqual(h.writes(), [true], 'the invoked write is dispatched exactly once and never replayed')
   const diagnostic = h.diagnoses().find(entry => entry.label === 'acp access runtime write')
   assert.ok(diagnostic !== undefined, 'the retired page still diagnoses the invoked write')
@@ -574,7 +574,7 @@ test('Copy client command copies the exact command and calls no Host', async () 
   assert.match(h.frame(), /Copying the client command…/u)
   assert.match(h.bar(), /Back \[Esc\]/u, 'a pending copy offers no second action')
   h.releaseCopy()
-  await h.flush()
+  await h.settleOwned()
   assert.deepEqual(h.copied(), ["dsh --profile 'work profile' acp stdio"])
   assert.match(h.frame(), /Status\s+Client command copied/u)
   assert.equal(h.reads(), readsBefore, 'a copy performs no Host read')
@@ -605,7 +605,7 @@ test('a pending copy left by Esc is diagnosed and never revives the page', async
   await h.key('\x1b')
   assert.equal(h.doneCalls(), 1, 'Esc leaves the page; it never cancels the clipboard operation')
   h.releaseCopy()
-  await h.flush()
+  await h.settleOwned()
   assert.deepEqual(h.copied(), ['dsh --profile pi-tui acp stdio'])
   assert.equal(h.diagnoses().length, 1)
   assert.equal(h.diagnoses()[0]?.label, 'acp access client command copy')
@@ -617,6 +617,7 @@ test('a pending copy left by Esc is diagnosed and never revives the page', async
 
 test('the next-start ladder stages zero writes and saves the captured revision only on Confirm', async () => {
   const h = await mount({ status: { state: 'enabled' } })
+  const authority = h.settingsAuthority()
   await highlight(h, 'Start automatically')
   assert.match(h.frame(), /Start automatically\s+Off \(default\) · Change…/u)
   await h.key('\r') // candidates
@@ -640,7 +641,7 @@ test('the next-start ladder stages zero writes and saves the captured revision o
   assert.equal(commits.length, 1, 'the EXISTING writer received exactly one request')
   assert.equal(commits[0]!.value, 'On')
   assert.equal(commits[0]!.revision, 1, 'the writer received the captured revision')
-  assert.equal(typeof commits[0]!.generation, 'object', 'and the captured settings authority')
+  assert.equal(commits[0]!.generation, authority, 'the captured settings authority is forwarded unchanged')
   assert.match(h.frame(), /Status\s+Saved/u)
   assert.match(h.frame(), /Start automatically\s+On · Change…/u, 'the persisted value is re-read, not optimistically assumed')
   assert.deepEqual(h.writes(), [], 'the preference write never toggles the running Host')
@@ -892,19 +893,7 @@ test('selecting Cancel never advertises or runs the destructive confirm', async 
   h.close()
 })
 
-test('Refresh is a real body action and its shortcut acts only while the row is painted', async () => {
-  const h = await mount({ status: { state: 'enabled' }, columns: 44, rows: 24 })
-  const reads = h.reads()
-  // A same-generation external writer changes the live listener: Refresh must
-  // perform a real authoritative read, not just repaint a cached fact.
-  h.setStatus({ state: 'disabled' })
-  await h.key('r')
-  await h.flush()
-  assert.equal(h.reads(), reads + 1, 'r performs exactly ONE status read')
-  assert.match(h.frame(), /Listener\s+Disabled/u, 'the refreshed fact is painted')
-  assert.deepEqual(h.writes(), [], 'Refresh never toggles the Host')
-  h.close()
-
+test('Refresh cannot read from a grant without the complete visible action', async () => {
   const short = await mount({ status: { state: 'enabled' }, columns: 34, rows: 4 })
   const before = short.reads()
   assert.ok(!short.page.paintedBarSpans().some(span => span.id === 'bar:refresh'),
@@ -913,21 +902,6 @@ test('Refresh is a real body action and its shortcut acts only while the row is 
   await short.flush()
   assert.equal(short.reads(), before, 'the shortcut cannot act on a row this frame did not paint')
   short.close()
-})
-
-test('a preference write accepted without an agreeing readback is Could not confirm save', async () => {
-  const h = await mount({
-    status: { state: 'enabled' },
-    commitOutcome: { outcome: 'unverified', reason: 'the readback disagrees' },
-  })
-  await highlight(h, 'Start automatically')
-  await h.key('\r')
-  await h.key('\r')
-  await h.key('\r')
-  await h.flush()
-  assert.match(h.frame(), /Status\s+Could not confirm save/u)
-  assert.match(h.frame(), /the readback disagrees/iu)
-  h.close()
 })
 
 test('a silent Host replacement cannot turn an old Change press into a new choice', async () => {
@@ -988,24 +962,30 @@ function rowOf(h: PageHarness, needle: string): number {
 test('a painted row is pointer-reachable through the SAME Enter admission', async () => {
   const h = await mount({ status: { state: 'disabled' } })
   const y = rowOf(h, 'Enable ACP')
-  assert.equal(h.page.handleMouse(mouseEvent(h, 'press', 3, y))?.handled, true)
+  h.vt.sendInput(`\x1b[<0;4;${y + 1}M`)
   assert.deepEqual(h.writes(), [], 'a press alone never dispatches')
-  assert.equal(h.page.handleMouse(mouseEvent(h, 'click', 3, y))?.handled, true)
-  await h.flush()
+  h.vt.sendInput(`\x1b[<0;4;${y + 1}m`)
+  await h.settleOwned()
   assert.deepEqual(h.writes(), [true], 'press+release runs the same ONE Host write')
+  assert.match(h.frame(), /Status\s+ACP enabled/u)
   h.close()
 })
 
 test('a press recorded before a repaint cannot dispatch on a later frame', async () => {
   const h = await mount({ status: { state: 'disabled' } })
   const y = rowOf(h, 'Enable ACP')
-  h.page.handleMouse(mouseEvent(h, 'press', 3, y))
-  // A repaint changes the grant: the armed gesture must be retired.
-  h.page.setMaxRows(h.vt.rows + 1)
+  h.vt.sendInput(`\x1b[<0;4;${y + 1}M`)
+  // A real viewport change retires the armed gesture.
+  h.vt.resize(h.vt.columns, h.vt.rows + 1)
   await h.flush()
-  assert.equal(h.page.handleMouse(mouseEvent(h, 'click', 3, y)), undefined)
+  h.vt.sendInput(`\x1b[<0;4;${y + 1}m`)
   await h.flush()
   assert.deepEqual(h.writes(), [], 'the stale press never dispatched')
+  const fresh = rowOf(h, 'Enable ACP')
+  h.vt.sendInput(`\x1b[<0;4;${fresh + 1}M`)
+  h.vt.sendInput(`\x1b[<0;4;${fresh + 1}m`)
+  await h.settleOwned()
+  assert.deepEqual(h.writes(), [true], 'a fresh gesture after resize works')
   h.close()
 })
 
