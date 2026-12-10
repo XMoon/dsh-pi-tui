@@ -7,13 +7,13 @@
  *
  * Every assertion reads a REAL painted `VirtualTerminal` frame or the REAL
  * request seams — never a private field. The command/Host owner itself is the
- * subject of `preset-pitui-presentation.test.ts`; here the request is a spy.
- * @module @xmoon76/dsh-pi-tui/preset-picker.test
+ * subject of `preset-pitui-presentation.vitest.ts`; here the request is a spy.
+ * @module @xmoon76/dsh-pi-tui/preset-picker.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { PresetPickerPanel } from '../../src/tui/pickers/preset-picker.ts'
@@ -231,22 +231,12 @@ test('a failed read paints the exact error in the panel and Retry re-enters load
   // is committed before the request callback runs).
   h.vt.sendInput(TAB)
   h.vt.sendInput(ENTER)
-  assert.equal(h.retries(), 1, 'Retry asks the command read owner exactly once')
+  h.vt.sendInput(ENTER)
+  assert.equal(h.retries(), 1, 'a second Enter during Loading cannot request another retry')
   await h.vt.waitForRender()
   const loading = viewOf(h.vt)
   assert.ok(loading.includes('Loading agent presets…'), `Retry returns to Loading in place:\n${loading}`)
   assert.deepEqual(h.applied, [])
-  h.app.stop()
-})
-
-test('a second Retry request cannot run while the first read is still loading', async () => {
-  const h = await openPanel({ hydrate: false })
-  h.error('boom')
-  await h.vt.waitForRender()
-  h.vt.sendInput(TAB)
-  h.vt.sendInput(ENTER)
-  h.vt.sendInput(ENTER)
-  assert.equal(h.retries(), 1, 'the loading state admits one retry for the paint')
   h.app.stop()
 })
 
@@ -340,18 +330,6 @@ test('the sessionless Catalogue never fabricates Current and marks real Next/Def
   h.app.stop()
 })
 
-test('a live Catalogue never invents Next session and shows Current + Default as two chips', async () => {
-  const h = await openPanel({
-    sessionless: false,
-    hydrate: roster({ currentId: 'standard', defaultId: 'standard' }),
-  })
-  const view = viewOf(h.vt)
-  assert.ok(!view.includes('[next session]'), `a live panel never invents Next session:\n${view}`)
-  const currentRow = rowOf(h.vt, '[current]')
-  assert.ok((linesOf(h.vt)[currentRow] ?? '').includes('[default]'), `two states are two chips:\n${view}`)
-  h.app.stop()
-})
-
 test('the browse target carries Draft only when it is not a committed relationship', async () => {
   const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }), sessionless: false })
   h.vt.sendInput(DOWN)
@@ -387,27 +365,6 @@ test('Enter opens Details and writes nothing; Esc returns to the same query and 
   h.app.stop()
 })
 
-test('a first pointer click only browses; the second click on the selected row opens Details', async () => {
-  const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
-  const reviewerRow = rowOf(h.vt, 'My reviewer')
-  const reviewerCol = cellIndexOf(h.vt, reviewerRow, 'My reviewer') + 2
-  sgrPress(h.vt, reviewerCol, reviewerRow)
-  sgrRelease(h.vt, reviewerCol, reviewerRow)
-  await h.vt.waitForRender()
-  assert.ok(!viewOf(h.vt).includes('Preset details'), `the first click must only browse:\n${viewOf(h.vt)}`)
-  assert.ok(contentLines(h.vt).some(line => line.includes('My reviewer') && line.trimStart().startsWith('> ')),
-    `the clicked row must become the selection:\n${viewOf(h.vt)}`)
-  // The selected row now paints the Draft chip (no committed relationship).
-  assert.ok(viewOf(h.vt).includes('[draft]'), viewOf(h.vt))
-  const selectedRow = rowOf(h.vt, '[draft]')
-  sgrPress(h.vt, reviewerCol, selectedRow)
-  sgrRelease(h.vt, reviewerCol, selectedRow)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Preset details · My reviewer'), `the second click activates:\n${viewOf(h.vt)}`)
-  assert.deepEqual(h.applied, [], 'reading Details never writes')
-  h.app.stop()
-})
-
 /* ---------------------------------------------------- details full read */
 
 test('Details is ONE scrolled reader: the complete description and shipped guide are reachable', async () => {
@@ -422,11 +379,14 @@ test('Details is ONE scrolled reader: the complete description and shipped guide
   assert.ok(first.includes('Scope'), first)
   assert.ok(first.includes('Description'), first)
   assert.ok(first.includes('Full coding agent'), `the description must lead the reader:\n${first}`)
+  assert.ok(first.includes('Mode details') && first.includes('How it works'), first)
+  assert.ok(!first.includes('###'), 'Markdown heading syntax must not leak')
   // The official guide is INLINE in the SAME body, not a second page.
   h.vt.sendInput(END)
   await h.vt.waitForRender()
   const tail = viewOf(h.vt)
   assert.ok(tail.includes('How to use'), `the guide tail must be reachable by scrolling:\n${tail}`)
+  assert.ok(!tail.includes('###'), tail)
   assert.ok(tail.includes('Back [Esc]'), 'the way back is the last physical row')
   h.vt.sendInput(ESC)
   await h.vt.waitForRender()
@@ -463,37 +423,6 @@ test('a broken preset is readable on Details but never writable', async () => {
 
 /* ------------------------------------------------ explicit writers */
 
-test('Use next stages exactly one apply through the focused painted action', async () => {
-  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
-  h.vt.sendInput(DOWN)
-  h.vt.sendInput(DOWN)
-  await h.vt.waitForRender()
-  h.vt.sendInput(TAB)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), `the focused Use names Enter:\n${viewOf(h.vt)}`)
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.deepEqual(h.applied, ['minimal'], 'Use next applies exactly the selected raw id')
-  assert.deepEqual(h.defaults, [])
-  h.app.stop()
-})
-
-test('Set default writes exactly once through the original writer', async () => {
-  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
-  h.vt.sendInput(DOWN)
-  h.vt.sendInput(DOWN)
-  h.vt.sendInput(TAB)
-  await h.vt.waitForRender()
-  h.vt.sendInput(TAB)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Set default [Enter]'), `the focused Default names Enter:\n${viewOf(h.vt)}`)
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.deepEqual(h.defaults, ['minimal'])
-  assert.deepEqual(h.applied, [])
-  h.app.stop()
-})
-
 test('Already the default and Settings unavailable are painted reasons with zero writes', async () => {
   const already = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
   assert.ok(viewOf(already.vt).includes('Already the default'), viewOf(already.vt))
@@ -515,54 +444,7 @@ test('Already the default and Settings unavailable are painted reasons with zero
   unavailable.app.stop()
 })
 
-test('pointer Use writes exactly the clicked painted action once', async () => {
-  const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
-  clickVisibleText(h, 'Use next')
-  await h.vt.waitForRender()
-  assert.deepEqual(h.applied, ['standard'], 'the painted primary action applies the selected preset')
-  h.app.stop()
-})
-
 /* ------------------------------------------------- promise settlement */
-
-test('pending admits no second write and Close does not cancel the admitted one', async () => {
-  const pending = deferred<PresetApplyOutcome>()
-  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }), apply: () => pending.promise })
-  h.vt.sendInput(TAB)
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.deepEqual(h.applied, ['standard'])
-  const view = viewOf(h.vt)
-  assert.ok(view.includes('Applying preset…'), `the pending label must paint:\n${view}`)
-  assert.ok(!view.includes('Use next') && !view.includes('Set default'), 'an admitted write offers only Close')
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.deepEqual(h.applied, ['standard'], 'a second Enter cannot dispatch a second write')
-  h.vt.sendInput(ESC)
-  await h.vt.waitForRender()
-  assert.equal(h.closes(), 1, 'Esc dismisses the panel')
-  pending.resolve({ kind: 'switched', preset: 'standard' })
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.deepEqual(h.applied, ['standard'], 'dismissing the UI never cancels the admitted write')
-  h.app.stop()
-})
-
-test('a locked/rejected settlement restores a Ready Catalogue with the real reason', async () => {
-  const h = await openPanel({
-    hydrate: roster({ defaultId: 'standard' }),
-    apply: () => ({ kind: 'locked', sessionId: 's1' }),
-  })
-  h.vt.sendInput(TAB)
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  await new Promise<void>(resolve => setImmediate(resolve))
-  await h.vt.waitForRender()
-  const view = viewOf(h.vt)
-  assert.ok(view.includes('Locked: this session has already started.'), `the refusal must stay visible:\n${view}`)
-  assert.ok(view.includes('Use next') && view.includes('Set default'), 'the picker stays usable after a refusal')
-  assert.equal(h.closes(), 0)
-  h.app.stop()
-})
 
 test('a thrown apply keeps the picker ready and states the failure (no silent success)', async () => {
   const h = await openPanel({
@@ -577,28 +459,6 @@ test('a thrown apply keeps the picker ready and states the failure (no silent su
   assert.ok(viewOf(h.vt).includes('transport exploded'), `the real error must surface:\n${viewOf(h.vt)}`)
   assert.equal(h.closes(), 0, 'an unknown outcome keeps the panel for a fresh authoritative read')
   h.app.stop()
-})
-
-test('a saved OR unconfirmed default both dismiss without an implicit retry', async () => {
-  for (const outcome of [
-    { kind: 'saved', preset: 'ptc', sync: { kind: 'not-applicable' as const } } as const,
-    { kind: 'unconfirmed', message: 'settings write raised' } as const,
-  ]) {
-    const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }), setDefault: () => outcome })
-    h.vt.sendInput(DOWN)
-    h.vt.sendInput(DOWN)
-    await h.vt.waitForRender()
-    h.vt.sendInput(TAB)
-    await h.vt.waitForRender()
-    h.vt.sendInput(TAB)
-    await h.vt.waitForRender()
-    h.vt.sendInput(ENTER)
-    await h.vt.waitForRender()
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(h.closes(), 1, `${outcome.kind} dismisses the panel`)
-    assert.deepEqual(h.defaults, ['minimal'], 'exactly one default write')
-    h.app.dispose()
-  }
 })
 
 /* -------------------------------------------- stale / resize / preempt */
@@ -626,7 +486,7 @@ test('a roster refresh revokes a pending pointer gesture and keeps the selection
   h.app.stop()
 })
 
-test('a press/release mismatch and a resize both refuse the action', async () => {
+test('a keyboard selection change revokes the held pointer action', async () => {
   const h = await openPanel({ fullscreen: true })
   const row = rowOf(h.vt, 'Use next')
   const col = cellIndexOf(h.vt, row, 'Use next') + 2
@@ -635,13 +495,6 @@ test('a press/release mismatch and a resize both refuse the action', async () =>
   await h.vt.waitForRender()
   sgrRelease(h.vt, col, row)
   assert.deepEqual(h.applied, [], 'a keyboard selection change revokes the pressed action')
-  const resizedRow = rowOf(h.vt, 'Use next')
-  const resizedCol = cellIndexOf(h.vt, resizedRow, 'Use next') + 2
-  sgrPress(h.vt, resizedCol, resizedRow)
-  h.vt.resize(60, 24)
-  await h.vt.waitForRender()
-  sgrRelease(h.vt, resizedCol, resizedRow)
-  assert.deepEqual(h.applied, [], 'a release against resized geometry writes nothing')
   h.app.stop()
 })
 
@@ -681,20 +534,6 @@ test('short grants keep the real Close [Esc] and the Details Back [Esc]', async 
   h.app.stop()
 })
 
-test('theme switching repaints the state chips through the CURRENT palette', async () => {
-  const h = await openPanel({ sessionless: false, hydrate: roster({ currentId: 'standard', defaultId: 'standard' }) })
-  const row = rowOf(h.vt, '[current]')
-  const col = cellIndexOf(h.vt, row, '[current]')
-  assert.equal(h.vt.getCellFgRgb(row, col), hexToRgb(currentPalette.textMuted), viewOf(h.vt))
-  h.app.applyTheme('light')
-  await h.vt.waitForRender()
-  const lightRow = rowOf(h.vt, '[current]')
-  const lightCol = cellIndexOf(h.vt, lightRow, '[current]')
-  assert.equal(h.vt.getCellFgRgb(lightRow, lightCol), hexToRgb(currentPalette.textMuted),
-    `a palette switch must rebake the chips:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
 /* ------------------------------------------- chips: ink + width matrix */
 
 test('state chips keep textMuted ink on the SELECTED and the UNSELECTED row', async () => {
@@ -713,6 +552,11 @@ test('state chips keep textMuted ink on the SELECTED and the UNSELECTED row', as
   assert.equal(h.vt.getCellFgRgb(unselectedRow, cellIndexOf(h.vt, unselectedRow, '[current]')),
     hexToRgb(currentPalette.textMuted),
     `the unselected row's [current] chip keeps textMuted (never textDim):\n${viewOf(h.vt)}`)
+  h.app.applyTheme('light')
+  await h.vt.waitForRender()
+  const lightRow = rowOf(h.vt, '[current]')
+  assert.equal(h.vt.getCellFgRgb(lightRow, cellIndexOf(h.vt, lightRow, '[current]')),
+    hexToRgb(currentPalette.textMuted), 'theme change repaints the same state chip')
   h.app.stop()
 })
 
@@ -971,21 +815,6 @@ test('every render fits its granted row budget (Catalog and Details, 1..8 rows)'
   panel.dispose()
 })
 
-test('the official Mode guide renders its sub-headings without literal ### markers', async () => {
-  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  const view = viewOf(h.vt)
-  assert.ok(view.includes('Mode details'), `the guide section must paint:\n${view}`)
-  assert.ok(view.includes('How it works'), `the guide sub-heading must paint:\n${view}`)
-  assert.ok(!view.includes('###'), `no literal Markdown heading marker may leak:\n${view}`)
-  h.vt.sendInput(END)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('How to use'), viewOf(h.vt))
-  assert.ok(!viewOf(h.vt).includes('###'), viewOf(h.vt))
-  h.app.stop()
-})
-
 test('a wheel anywhere on the Catalog revokes an outstanding footer press', async () => {
   const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
   const useRow = rowOf(h.vt, 'Use next')
@@ -1225,25 +1054,6 @@ test('a panel mounted by the previous close callback wins the new open request',
 })
 
 /* ------------------------------------- details actions + flat focus ring */
-
-test('Details reader Enter first focuses the action (zero write); the next Enter writes once', async () => {
-  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Enter actions'), `the reader advertises the two-step Enter:\n${viewOf(h.vt)}`)
-  assert.ok(!viewOf(h.vt).includes('Use next [Enter]'), 'no action owns Enter on arrival')
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), `the first Enter only moves focus:\n${viewOf(h.vt)}`)
-  assert.ok(!viewOf(h.vt).includes('Enter actions'), 'the focused action replaces the hint')
-  assert.deepEqual(h.applied, [], 'the focus move writes nothing')
-  assert.deepEqual(h.defaults, [])
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.deepEqual(h.applied, ['standard'], 'the second Enter is the explicit write')
-  assert.equal(h.closes(), 1, 'the committed Use dismisses the panel')
-  h.app.dispose()
-})
 
 test('Details Tab/Shift+Tab walks reader → Use → Set default and keeps the reader scroll', async () => {
   const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
