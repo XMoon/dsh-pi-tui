@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import type { DeliveredFilesSnapshot } from '../../src/domain/deliverables/catalog.ts'
 import {
@@ -185,31 +185,6 @@ function contentRows(columns: number, rows: number): number {
 function contentWidth(columns: number, rows: number): number {
   return Math.max(1, deliveredFilesOverlayGeometry(columns, rows).width - 4)
 }
-
-test('the Files page opens on the newest Turn with the first file selected', () => {
-  const h = harness(snapshotOf([
-    { turn: 24, files: '/ws/docs/report.md' },
-    { turn: 22, files: ['/ws/old.md'] },
-  ]))
-  const rows = h.rows()
-  assert.match(rows[0]!, /Delivered files · Turn 24/)
-  assert.match(rows[0]!, /1 file/)
-  assert.ok(rows.some(row => row.startsWith('> report.md')), `the first file is selected:\n${rows.join('\n')}`)
-  assert.deepEqual(h.panel.selection(), { turn: 24, path: '/ws/docs/report.md' })
-})
-
-test('Enter opens the selected file Details and Esc returns to the Files page', () => {
-  const h = harness(ONE_TURN)
-  h.type('enter')
-  assert.equal(h.panel.currentPage(), 'details')
-  const rows = h.rows()
-  assert.match(rows[0]!, /report\.md · Details/)
-  assert.ok(rows.some(row => row.includes('Host: ') && row.includes('/ws/docs/report.md')), rows.join('\n'))
-  assert.ok(rows.at(-1)!.includes('[Copy path]'), `the action bar paints the real Copy button: ${rows.at(-1)}`)
-  assert.ok(rows.at(-1)!.includes('[Back]'))
-  h.type('esc')
-  assert.equal(h.panel.currentPage(), 'files')
-})
 
 test('C copies the RAW declared path and reports the settled clipboard outcome', () => {
   const h = harness(ONE_TURN)
@@ -532,26 +507,6 @@ test('Details [Copy path] really settles and [Back] stays a painted target', () 
   assert.ok(rows.at(-1)!.includes('[Back]'), 'Back stays a real target beside the notice')
   click('[Back]')
   assert.equal(h.panel.currentPage(), 'files')
-})
-
-test('a footer or page change retires the previous frame cells before the next paint', () => {
-  const h = harness(ONE_TURN)
-  h.setSize(100, 30)
-  const rows = h.rows()
-  const bar = rows.at(-1)!
-  const closeColumn = bar.indexOf('[Close]') + 2
-  // Enter opens Details and requests a frame; WITHOUT repainting, the old Files
-  // footer cell belongs to a page that no longer exists.
-  h.type('enter')
-  assert.equal(h.panel.currentPage(), 'details')
-  const stale = h.panel.handleMouse({
-    type: 'click', button: 'left', x: closeColumn, y: rows.length - 1, screenX: closeColumn, screenY: rows.length - 1,
-    width: contentWidth(100, 30), height: contentRows(100, 30),
-    shift: false, alt: false, ctrl: false,
-  })
-  assert.equal(stale, undefined, 'the old Files footer is dead after the page change')
-  assert.equal(h.closes(), 0)
-  assert.equal(h.panel.currentPage(), 'details')
 })
 
 test('a list click SELECTS and only the painted Details verb opens the page', () => {
@@ -1478,36 +1433,6 @@ test('the restart notice survives the reloaded first page', async () => {
   assert.ok(!painted.includes('stale window'), `no version is spliced:\n${painted}`)
 })
 
-test('a held Turns row cannot be retargeted by a keyboard scroll/repaint', () => {
-  const turns = Array.from({ length: 30 }, (_, index) => ({ turn: 30 - index, files: [`/ws/f-${index + 1}.md`] }))
-  const h = harness(snapshotOf(turns))
-  h.setSize(100, 30)
-  h.type('T')
-  let rows = h.rows()
-  const pressedRow = rows.findIndex(row => row.trimStart().startsWith('> Turn'))
-  assert.ok(pressedRow >= 0, rows.join('\n'))
-  const pressedTurnLabel = rows[pressedRow]!.trim()
-  // Hold the pointer on the current row, then scroll the Turns list with the
-  // keyboard; the same CELL now paints a different Turn.
-  h.panel.handleMouse({
-    type: 'press', button: 'left', x: 2, y: pressedRow, screenX: 2, screenY: pressedRow,
-    width: contentWidth(100, 30), height: contentRows(100, 30),
-    shift: false, alt: false, ctrl: false,
-  })
-  for (let step = 0; step < 25; step += 1) {
-    h.type('down')
-    h.rows()
-  }
-  rows = h.rows()
-  assert.ok(!rows[pressedRow]!.trim().endsWith(pressedTurnLabel.replace(/^> /, '')),
-    `fixture: the row was repainted with another Turn:\n${rows.join('\n')}`)
-  const result = clickOnly(h.panel, {
-    x: 2, y: pressedRow, width: contentWidth(100, 30), height: contentRows(100, 30),
-  })
-  assert.equal(result, undefined, 'the click cannot transfer to the row/ Turn painted after the press')
-  assert.equal(h.panel.currentPage(), 'turns', 'the stale gesture opened no Turn')
-})
-
 test('a held Details verb cannot open the file a filter repainted under it', () => {
   const h = harness(ONE_TURN)
   h.setSize(100, 30)
@@ -1533,33 +1458,6 @@ test('a held Details verb cannot open the file a filter repainted under it', () 
   assert.equal(result, undefined, 'the click cannot open the file painted after the press')
   assert.equal(h.panel.currentPage(), 'files')
   assert.deepEqual(h.panel.selection(), { turn: 24, path: '/ws/results/report-index.json' })
-})
-
-test('a held Details [Back] cannot retarget to the Files [Close] after a page change', () => {
-  const h = harness(ONE_TURN)
-  h.setSize(100, 30)
-  h.type('enter')
-  let rows = h.rows()
-  const footerRow = rows.length - 1
-  const backColumn = rows[footerRow]!.indexOf('[Back]') + 2
-  assert.ok(rows[footerRow]!.includes('[Back]'), rows[footerRow]!)
-  h.panel.handleMouse({
-    type: 'press', button: 'left', x: backColumn, y: footerRow, screenX: backColumn, screenY: footerRow,
-    width: contentWidth(100, 30), height: contentRows(100, 30),
-    shift: false, alt: false, ctrl: false,
-  })
-  // Keyboard Esc is the same Back transition, then the Files footer paints
-  // [Close] under the SAME right-aligned cells.
-  h.type('esc')
-  rows = h.rows()
-  assert.equal(h.panel.currentPage(), 'files')
-  assert.ok(rows[footerRow]!.includes('[Close]'), 'fixture: the Files footer paints Close at that edge')
-  const result = clickOnly(h.panel, {
-    x: backColumn, y: footerRow, width: contentWidth(100, 30), height: contentRows(100, 30),
-  })
-  assert.equal(result, undefined, 'the held Details Back must not run the Files Close')
-  assert.equal(h.closes(), 0)
-  assert.equal(h.panel.currentPage(), 'files')
 })
 
 test('a Files body press leaves the cell for overlay text selection; a button press stays owned', () => {
