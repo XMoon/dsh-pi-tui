@@ -427,7 +427,7 @@ the live server, identity, hard-off or revoke checks.
   `src/tui/graphics/kitty-terminal.ts`, `packages/pi-tui/src/layout.ts` +
   `packages/pi-tui/src/terminal-image.ts` (vendored divergence X067); proof:
   `packages/pi-tui/test/layout.test.ts` plus the real-Screen first-middle and
-  foreign-negative cases in `test/integration/kitty-tmux-screen.test.ts`.
+  foreign-negative cases in `test/integration/kitty-tmux-screen.vitest.ts`.
 - **Grid provenance is per row; content is never proof.** Every managed grid row
   carries its own zero-width private marker (`\x1b_pi:tmux-grid:v1…`); the anchor
   row carries it immediately AFTER its `a=p,U=1` command so the fork's anchor
@@ -446,16 +446,16 @@ the live server, identity, hard-off or revoke checks.
   Authority: `src/tui/graphics/tmux-image.ts`,
   `src/tui/graphics/kitty-terminal.ts`; proof: the per-row split, ALT-diff,
   plain-text and raw-byte regressions in
-  `test/integration/kitty-tmux-screen.test.ts`.
+  `test/integration/kitty-tmux-screen.vitest.ts`.
 - **No metadata shortcut.** The virtual component does not register the fork's
   Native placement metadata: its clipping is cell clipping by the real text
   layout, not a source-pixel crop of a cursor-positioned rectangle.
 
-Proof: `test/tui/tmux-kitty-admission.test.ts`,
-`test/tui/kitty-tmux-virtual.test.ts`,
-`test/integration/kitty-tmux-screen.test.ts`, plus the Native and virtual halves
-of `test/tui/kitty-graphics-owner.test.ts` and the geometry parity in
-`test/tui/kitty-native-protocol.test.ts`.
+Proof: `test/tui/tmux-kitty-admission.vitest.ts`,
+`test/tui/kitty-tmux-virtual.vitest.ts`,
+`test/integration/kitty-tmux-screen.vitest.ts`, plus the Native and virtual halves
+of `test/tui/kitty-graphics-owner.vitest.ts` and the geometry parity in
+`test/tui/kitty-native-protocol.vitest.ts`.
 
 ## SIXEL capability facts and the pixel gate
 
@@ -598,16 +598,16 @@ therefore have different authorities and must never be collapsed:
   `effectiveImageProtocol()` and gets `'sixel'` only while the owner can paint.
 
 Proof: `packages/pi-tui/test/terminal.test.ts` (passive DA1 observation),
-`test/tui/sixel-capability.test.ts` (production DA1 stream to verdict),
-`test/client/sixel-image.test.ts` (three-fact gating, trust registry, crop
+`test/tui/sixel-capability.vitest.ts` (production DA1 stream to verdict),
+`test/client/sixel-image.vitest.ts` (three-fact gating, trust registry, crop
 variants), `packages/pi-tui/test/tui-cell-size-input.test.ts` (the one cell-size
 parser), `packages/pi-tui/test/tui-sixel-main.test.ts` (X073 erase/paint order)
 and `packages/pi-tui/test/layout.test.ts` + `tui-alt-screen.test.ts` (X074 crop
 and paint order), plus the end-to-end chain in
-`test/integration/sixel-direct-screen.test.ts`. The native tmux SIXEL server/
+`test/integration/sixel-direct-screen.vitest.ts`. The native tmux SIXEL server/
 client evidence and the trusted-DCS write gate are guarded by
-`test/tui/tmux-sixel-admission.test.ts` and
-`test/integration/sixel-tmux-native-screen.test.ts`.
+`test/tui/tmux-sixel-admission.vitest.ts` and
+`test/integration/sixel-tmux-native-screen.vitest.ts`.
 
 ### Zellij native SIXEL is one negotiated pane handle
 
@@ -685,11 +685,11 @@ SIXEL owner; only one of them can ever become paintable.
   is driven by the independent Screen port, not by this construction-time
   protocol value.
 
-Proof: `test/tui/zellij-image.test.ts`,
-`test/tui/zellij-sixel-width.test.ts`,
-`test/integration/kitty-zellij-screen.test.ts`,
-`test/integration/sixel-zellij-native-screen.test.ts`,
-`test/client/sixel-image.test.ts`, plus the existing Direct SIXEL and native
+Proof: `test/tui/zellij-image.vitest.ts`,
+`test/tui/zellij-sixel-width.vitest.ts`,
+`test/integration/kitty-zellij-screen.vitest.ts`,
+`test/integration/sixel-zellij-native-screen.vitest.ts`,
+`test/client/sixel-image.vitest.ts`, plus the existing Direct SIXEL and native
 tmux SIXEL suites. Real Zellij GUI/outer-terminal pixels are qualified by the
 release protocol smoke, never by a repository-doc claim.
 
@@ -748,8 +748,8 @@ session identity there is no Host workspace to impersonate.
 The seam is `updateTerminalTitle({ sessionTitle, cwd: sessionCwdFact() })`; the
 cwd source is never re-chosen in the terminal adapter. Authority:
 `src/app/surface/status-runtime.ts`, `src/tui/terminal/title.ts`. Proof:
-`test/app/tern-terminal.test.ts` (fact/observable matrix) and
-`test/tui/terminal-title.test.ts` (connected OSC 0 proof).
+`test/app/tern-terminal.vitest.ts` (fact/observable matrix) and
+`test/tui/terminal-title.vitest.ts` (connected OSC 0 proof).
 
 ## Test matrix and repro
 
@@ -762,7 +762,7 @@ cwd source is never re-chosen in the terminal adapter. Authority:
 | sibling surfaces | `test/domain/approval.test.ts`, `test/app/plugin-manager-classify.vitest.ts`, `test/app/plugin-manager-install.vitest.ts`, `test/tui/model-picker.test.ts`, `test/integration/job-output-viewer.test.ts`, `test/app/session-picker-content-search.vitest.ts` | no fake hint row via CR, no OSC in chrome, LF/CRLF/TAB/OSC folded onto ONE row per single-line field |
 | builtin footer + welcome chrome | `test/domain/footer-display-safety.test.ts`, `test/domain/rendering.test.ts` | hostile cwd/model/branch/project/preset/version rendered through the REAL default footer and welcome card: one physical row each, no OSC/C1 at the TTY, raw workspace authority untouched |
 | TSP interaction labels | `test/app/tern-tsp-interaction.test.ts` | approval tool identity / question header / option labels carry no LF or control in their SDK props; question body/detail and option descriptions stay multi-line |
-| negative controls | `test/tui/footer-ansi-sanitize.test.ts`, `test/tui/terminal-title.test.ts`, `test/client/history-panel.test.ts` | the specialized contracts above still work |
+| negative controls | `test/tui/footer-ansi-sanitize.test.ts`, `test/tui/terminal-title.vitest.ts`, `test/client/history-panel.test.ts` | the specialized contracts above still work |
 
 Minimal reproduction:
 
@@ -796,7 +796,7 @@ Must-not: mutate the source `ContentBlock`s or an assistant/tool `textOf`; let
 search miss the image identity; let a loader-less host drop the image; treat the
 marker as a second persisted representation.
 
-Proof: `test/client/image-transcript.test.ts`, `test/client/folding.vitest.ts`,
+Proof: `test/client/image-transcript.vitest.ts`, `test/client/folding.vitest.ts`,
 `test/app/queue-notices.vitest.ts`.
 
 ## Surface-specific projection

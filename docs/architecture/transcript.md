@@ -1930,15 +1930,15 @@ the scope on click; re-read/patch an image through a second loader/cache;
 rebuild or scroll the transcript to open the viewer; paint the viewer as a
 horizontal overlay over image base lines; add hover/zoom/export affordances.
 
-Proof: `test/client/image-collapse.test.ts`,
-`test/client/kitty-thumbnail.test.ts`,
-`test/client/image-loader.test.ts`,
-`test/client/image-thumbnail.test.ts`,
-`test/client/image-transcript.test.ts`,
-`test/client/transcript-image-viewer.test.ts`,
-`test/client/transcript-image-viewer-tui.test.ts`,
-`test/client/image-6b-product-path.test.ts`,
-`test/app/view-image-command.test.ts`,
+Proof: `test/client/image-collapse.vitest.ts`,
+`test/client/kitty-thumbnail.vitest.ts`,
+`test/client/image-loader.vitest.ts`,
+`test/client/image-thumbnail.vitest.ts`,
+`test/client/image-transcript.vitest.ts`,
+`test/client/transcript-image-viewer.vitest.ts`,
+`test/client/transcript-image-viewer-tui.vitest.ts`,
+`test/client/image-6b-product-path.vitest.ts`,
+`test/app/view-image-command.vitest.ts`,
 `test/client/fullscreen-scroll-geometry-epoch.vitest.ts`.
 
 ## Display-order and read-grouping convergence

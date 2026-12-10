@@ -18,7 +18,6 @@
 
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { TestContext } from 'node:test'
 import { testLifecycle } from './temp-lifecycle.ts'
 
 /** One log line a fake invocation wrote. */
@@ -107,7 +106,7 @@ setTimeout(() => {
  * `fixture.env` for `createHerdrReporter` and reads invocations through the
  * same fixture.
  */
-export function createHerdrCliFixture(t: TestContext, options: HerdrCliFixtureOptions = {}): HerdrCliFixture {
+export function createHerdrCliFixture(t: Parameters<typeof testLifecycle>[0], options: HerdrCliFixtureOptions = {}): HerdrCliFixture {
   const life = testLifecycle(t)
   const root = life.tempDir('herdr-cli-')
   const logPath = join(root, 'invocations.jsonl')
