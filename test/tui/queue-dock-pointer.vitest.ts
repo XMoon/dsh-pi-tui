@@ -9,11 +9,11 @@
  * never retarget the gesture. PiTui enables terminal mouse reporting only on the
  * fullscreen alt screen; the regular main screen keeps keyboard-only access.
  *
- * @module @xmoon76/dsh-pi-tui/queue-dock-pointer.test
+ * @module @xmoon76/dsh-pi-tui/queue-dock-pointer.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { visibleWidth, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import { DockQueue, type DockQueueModel } from '../../src/tui/queue/dock-queue.ts'
 
@@ -98,7 +98,9 @@ test('a Host row click opens the manager with that exact occurrence id', () => {
   assert.ok(row > 0)
   const x = plain(lines[row]!).indexOf('run the whole suite')
   dock.handleMouse(pointer(row, x, width, 'press'))
+  assert.deepEqual(opens, [], 'press alone never activates')
   dock.handleMouse(pointer(row, x, width, 'release'))
+  assert.deepEqual(opens, [], 'release alone never activates')
   dock.handleMouse(pointer(row, x, width, 'click'))
   assert.deepEqual(opens, ['occ-2'], 'the Host occurrence id is the preselection hint')
 })
@@ -153,18 +155,6 @@ test('an empty queue paints nothing (no permanent chrome row)', () => {
 })
 
 
-test('the real press → release → click sequence activates exactly once', () => {
-  const { dock, opens } = harness(model())
-  const width = 80
-  const lines = dock.render(width)
-  const row = lines.findIndex(line => plain(line).includes('check the API compatibility'))
-  dock.handleMouse(pointer(row, 2, width, 'press'))
-  assert.deepEqual(opens, [], 'press alone never activates')
-  dock.handleMouse(pointer(row, 2, width, 'release'))
-  assert.deepEqual(opens, [], 'release alone never activates and never drops the press identity')
-  dock.handleMouse(pointer(row, 2, width, 'click'))
-  assert.deepEqual(opens, ['occ-1'], 'the synthesized click activates the pressed occurrence once')
-})
 
 
 test('Host control sequences in a queued row never reach the terminal', () => {

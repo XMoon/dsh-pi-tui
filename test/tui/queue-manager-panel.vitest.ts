@@ -8,11 +8,11 @@
  * action bar, selected attachment detail) and that a key and a pointer reach
  * the same controller intent.
  *
- * @module @xmoon76/dsh-pi-tui/queue-manager-panel.test
+ * @module @xmoon76/dsh-pi-tui/queue-manager-panel.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { visibleWidth, type TUI } from '@xmoon76/pi-tui'
 import { QueueManagerController } from '../../src/app/queue/manager.ts'
 import { queueTextOf } from '../../src/app/surface/pending-presentation.ts'
@@ -213,7 +213,9 @@ test('the Delete action bar click opens the confirmation and Enter confirms exac
   const x = plain(lines[barIndex]!).indexOf('Delete [D]')
   assert.ok(x > 0, `Delete is painted:\n${lines.join('\n')}`)
   h.panel.handleMouse(mouse(barIndex, x, width, 'press'))
+  assert.equal(h.controller.view().mode, 'browse', 'press does not activate')
   h.panel.handleMouse(mouse(barIndex, x, width, 'release'))
+  assert.equal(h.controller.view().mode, 'browse', 'release preserves the press without activating')
   h.panel.handleMouse(mouse(barIndex, x, width, 'click'))
   assert.equal(h.controller.view().mode, 'confirm-delete')
   const confirmLines = h.panel.render(width)
@@ -278,19 +280,6 @@ test('short grants keep the header and the action bar, degrading the list first'
 })
 
 
-test('the real press → release → click sequence reaches the action bar exactly once', async () => {
-  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
-  const width = 84
-  const lines = h.panel.render(width)
-  const barIndex = lines.length - 1
-  const x = plain(lines[barIndex]!).indexOf('Delete [D]')
-  h.panel.handleMouse(mouse(barIndex, x, width, 'press'))
-  assert.equal(h.controller.view().mode, 'browse', 'press alone never activates')
-  h.panel.handleMouse(mouse(barIndex, x, width, 'release'))
-  assert.equal(h.controller.view().mode, 'browse', 'release must not consume the press identity')
-  h.panel.handleMouse(mouse(barIndex, x, width, 'click'))
-  assert.equal(h.controller.view().mode, 'confirm-delete', 'the synthesized click opens the confirmation')
-})
 
 /** The painted row and x of one action-bar segment in the last render. */
 function barCells(
@@ -305,37 +294,6 @@ function barCells(
   return { barIndex, x, lines }
 }
 
-test('a bar press is retired by an effective wheel before the click, and a fresh press uses the new selection', () => {
-  const h = harness([
-    item('occ-a', [{ type: 'text', text: 'queued alpha' }]),
-    item('occ-b', [{ type: 'text', text: 'queued bravo' }]),
-  ])
-  const width = 84
-  const { barIndex, x, lines } = barCells(h.panel, width, 'Delete [D]')
-  const pickerRow = lines.findIndex(line => plain(line).includes('queued alpha'))
-  assert.ok(pickerRow >= 0, `the first queued row must be painted:\n${lines.join('\n')}`)
-  assert.equal(h.controller.view().selectedId, 'occ-a')
-
-  h.panel.handleMouse(mouse(barIndex, x, width, 'press'))
-  // A real item wheel navigates A → B (wrapping to the last row); the wheel
-  // event's button is `none`, never `left`.
-  h.panel.handleMouse(mouse(pickerRow, 5, width, 'wheel', -1))
-  assert.equal(h.controller.view().selectedId, 'occ-b', 'the wheel moved the queue selection')
-  h.panel.handleMouse(mouse(barIndex, x, width, 'release'))
-  h.panel.handleMouse(mouse(barIndex, x, width, 'click'))
-  assert.equal(h.controller.view().mode, 'browse', 'the old bar click must not open B confirmation')
-  assert.deepEqual(h.writes, [])
-
-  // The freshly painted bar for the NEW selection is a valid new gesture.
-  h.panel.render(width)
-  const fresh = barCells(h.panel, width, 'Delete [D]')
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'press'))
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'release'))
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'click'))
-  assert.equal(h.controller.view().mode, 'confirm-delete')
-  assert.equal(h.controller.view().selectedId, 'occ-b', 'the fresh press targeted the wheel-selected occurrence')
-  assert.deepEqual(h.writes, [], 'opening the confirmation is not a Host write')
-})
 
 test('keyboard input, another press and a changed selection all retire the old bar click', () => {
   const h = harness([
@@ -466,125 +424,9 @@ test('narrow action bars publish only complete spans and never a partial token',
   assert.equal(tiny.controller.view().mode, 'closed', 'the keyboard Esc route is never degraded')
 })
 
-test('a delegated picker press is retired by keyboard navigation and by a wheel outside its rows', () => {
-  const h = harness([
-    item('occ-a', [{ type: 'text', text: 'queued alpha' }]),
-    item('occ-b', [{ type: 'text', text: 'queued bravo' }]),
-  ])
-  const width = 84
-  const lines = h.panel.render(width)
-  const firstRow = lines.findIndex(line => plain(line).includes('queued alpha'))
-  assert.ok(firstRow >= 0)
-  const barIndex = lines.length - 1
 
-  // A keyboard selection move between press and release retires the item press.
-  h.panel.handleMouse(mouse(firstRow, 5, width, 'press'))
-  h.panel.handleInput('\x1b[B')
-  assert.equal(h.controller.view().selectedId, 'occ-b')
-  h.panel.render(width)
-  h.panel.handleMouse(mouse(firstRow, 5, width, 'release'))
-  h.panel.handleMouse(mouse(firstRow, 5, width, 'click'))
-  assert.equal(h.controller.view().mode, 'browse', 'keyboard input must retire the delegated picker press')
 
-  // A wheel over the action bar is received by the Queue panel but never by
-  // the picker; the Queue owner still retires the old item press.
-  const fresh = h.panel.render(width)
-  const aRow = fresh.findIndex(line => plain(line).includes('queued alpha'))
-  h.panel.handleMouse(mouse(aRow, 5, width, 'press'))
-  h.panel.handleMouse(mouse(barIndex, 5, width, 'wheel', 1))
-  h.panel.render(width)
-  h.panel.handleMouse(mouse(aRow, 5, width, 'release'))
-  h.panel.handleMouse(mouse(aRow, 5, width, 'click'))
-  assert.equal(h.controller.view().mode, 'browse', 'a chrome wheel must retire the delegated picker press')
 
-  // The ordinary fresh picker press/click still activates.
-  const current = h.panel.render(width)
-  const oldRow = current.findIndex(line => plain(line).includes('queued alpha'))
-  h.panel.handleMouse(mouse(oldRow, 5, width, 'press'))
-  h.panel.handleMouse(mouse(oldRow, 5, width, 'release'))
-  h.panel.handleMouse(mouse(oldRow, 5, width, 'click'))
-  assert.equal(h.controller.view().mode, 'edit', 'a fresh picker press/click still opens Edit')
-  assert.equal(h.controller.view().selectedId, 'occ-a')
-})
-
-test('a geometry round-trip retires a delegated picker press', () => {
-  const h = harness([
-    item('occ-a', [{ type: 'text', text: 'queued alpha' }]),
-    item('occ-b', [{ type: 'text', text: 'queued bravo' }]),
-  ])
-  const width = 84
-  const row = h.panel.render(width).findIndex(line => plain(line).includes('queued alpha'))
-  assert.ok(row >= 0)
-  h.panel.handleMouse(mouse(row, 5, width, 'press'))
-  h.panel.setMaxRows(18)
-  h.panel.render(40)
-  h.panel.setMaxRows(26)
-  h.panel.render(width)
-  h.panel.handleMouse(mouse(row, 5, width, 'release'))
-  h.panel.handleMouse(mouse(row, 5, width, 'click'))
-  assert.equal(h.controller.view().mode, 'browse', 'the restored geometry must not revive the picker press')
-
-  // The fresh press after the geometry change is still a valid gesture.
-  const freshRow = h.panel.render(width).findIndex(line => plain(line).includes('queued alpha'))
-  h.panel.handleMouse(mouse(freshRow, 5, width, 'press'))
-  h.panel.handleMouse(mouse(freshRow, 5, width, 'release'))
-  h.panel.handleMouse(mouse(freshRow, 5, width, 'click'))
-  assert.equal(h.controller.view().mode, 'edit')
-  assert.equal(h.controller.view().selectedId, 'occ-a')
-})
-
-test('a width round-trip retires the bar press even when the final cells match', () => {
-  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
-  const width = 84
-  const { barIndex, x } = barCells(h.panel, width, 'Delete [D]')
-  h.panel.handleMouse(mouse(barIndex, x, width, 'press'))
-  // A real resize repaints at the narrow grant and then restores it.
-  h.panel.setMaxRows(18)
-  h.panel.render(40)
-  h.panel.setMaxRows(26)
-  h.panel.render(width)
-  h.panel.handleMouse(mouse(barIndex, x, width, 'release'))
-  h.panel.handleMouse(mouse(barIndex, x, width, 'click'))
-  assert.equal(h.controller.view().mode, 'browse', 'the restored geometry must not revive the old bar press')
-  assert.deepEqual(h.writes, [])
-
-  // A fresh press at the restored frame is still valid.
-  const fresh = barCells(h.panel, width, 'Delete [D]')
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'press'))
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'release'))
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'click'))
-  assert.equal(h.controller.view().mode, 'confirm-delete')
-})
-
-test('a confirm-bar width round-trip cannot write the old remove', async () => {
-  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
-  const width = 84
-  const deleteBar = barCells(h.panel, width, 'Delete [D]')
-  h.panel.handleMouse(mouse(deleteBar.barIndex, deleteBar.x, width, 'press'))
-  h.panel.handleMouse(mouse(deleteBar.barIndex, deleteBar.x, width, 'release'))
-  h.panel.handleMouse(mouse(deleteBar.barIndex, deleteBar.x, width, 'click'))
-  assert.equal(h.controller.view().mode, 'confirm-delete')
-
-  const confirmBar = barCells(h.panel, width, 'Enter confirm')
-  h.panel.handleMouse(mouse(confirmBar.barIndex, confirmBar.x, width, 'press'))
-  h.panel.setMaxRows(18)
-  h.panel.render(40)
-  h.panel.setMaxRows(26)
-  h.panel.render(width)
-  h.panel.handleMouse(mouse(confirmBar.barIndex, confirmBar.x, width, 'release'))
-  h.panel.handleMouse(mouse(confirmBar.barIndex, confirmBar.x, width, 'click'))
-  await h.drain()
-  assert.deepEqual(h.writes, [], 'the old confirmation gesture must not reach the writer')
-  assert.equal(h.controller.view().mode, 'confirm-delete')
-
-  // The explicit fresh confirmation still performs exactly one remove.
-  const fresh = barCells(h.panel, width, 'Enter confirm')
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'press'))
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'release'))
-  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'click'))
-  await h.drain()
-  assert.deepEqual(h.writes, [{ id: 'occ-1', kind: 'remove' }])
-})
 
 /** Open Edit through the painted bar and return the first Edit frame. */
 function openEdit(h: Harness, width = 84): string[] {

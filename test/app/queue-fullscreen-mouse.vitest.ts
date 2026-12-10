@@ -15,11 +15,11 @@
  * painted viewport, so this is the L6 application-composition pointer path,
  * not a direct `QueuePanel.handleMouse` call.
  *
- * @module @xmoon76/dsh-pi-tui/app/queue-fullscreen-mouse.test
+ * @module @xmoon76/dsh-pi-tui/app/queue-fullscreen-mouse.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { TuiApp } from '../../src/tui-app.ts'
