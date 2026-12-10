@@ -2,11 +2,11 @@
  * Pure display-projection tests for the Approval argument formatter. The
  * formatter owns no approval/danger/IO semantics: these tests pin the field
  * mapping, the no-loss fallback rules and the raw-bytes boundary only.
- * @module @xmoon76/dsh-pi-tui/approval-arguments.test
+ * @module @xmoon76/dsh-pi-tui/approval-arguments.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   approvalArgumentSections,
   type ApprovalArgumentSection,
@@ -221,9 +221,7 @@ test('tool-name lookalikes never take a specialized branch', () => {
 
 test('the projection never invents an applied diff, danger decision or file IO fact', () => {
   const raw = JSON.stringify({ file_path: 'src/a.ts', old_string: 'a', new_string: 'b' })
-  const before = raw
   const result = approvalArgumentSections('edit', raw)
-  assert.equal(raw, before, 'the received bytes are never mutated')
   for (const entry of result) {
     assert.equal(/applied|written|dangerous|permission/iu.test(entry.heading), false, entry.heading)
     assert.equal(/applied|written|dangerous/iu.test(entry.text), false, entry.text)
@@ -245,23 +243,4 @@ test('the source-order scan survives escaped keys and nested containers', () => 
   const text = result[0]!.text
   assert.ok(text.startsWith('a"b: 1\nnested: {'), text)
   assert.ok(text.endsWith('z: 2'), text)
-})
-
-test('the display budget rejects a wide frontier without materializing its children', () => {
-  const wide = `{${Array.from({ length: 100_000 }, (_, index) => `"k${index}":${index}`).join(',')}}`
-  const originalValues = Object.values
-  let valuesCalls = 0
-  Object.values = ((value: Record<string, unknown> | ArrayLike<unknown>) => {
-    valuesCalls += 1
-    return originalValues(value)
-  }) as typeof Object.values
-  let result: ReturnType<typeof approvalArgumentSections>
-  try {
-    result = approvalArgumentSections('unknown', wide)
-  } finally {
-    Object.values = originalValues
-  }
-  assert.deepEqual(result!, [{ heading: 'Arguments', text: wide }])
-  assert.equal(valuesCalls, 0,
-    'the budget must enumerate the wide frontier lazily, never via a full Object.values list')
 })

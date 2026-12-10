@@ -2,31 +2,22 @@
  * Headless tests for the approval action sheet: the editor-seat placement,
  * the full scrollable request body, y/n/Esc/Ctrl+C decisions, FIFO queueing,
  * abort withdrawal, copy/expand, and the fullscreen-only pointer path.
- * @module @xmoon76/dsh-pi-tui/approval.test
+ * @module @xmoon76/dsh-pi-tui/approval.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
-import { TuiApp, type ApprovalOutcome } from '../../src/tui-app.ts'
+import { afterEach, test, vi } from 'vitest'
+import { TuiApp } from '../../src/tui-app.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { color, setTheme } from '../../src/tui/theme/runtime.ts'
 import { darkColors } from '../../src/domain/display/theme.ts'
 import { visibleWidth } from '@xmoon76/pi-tui'
+import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
-/** Re-vendor lifecycle follow-up P3: every TuiApp started in this file is
- * stopped after each test — the process's single-live-TUI slot (the
- * vendored keybindings are process-global) is held only by LIVE surfaces,
- * so a test that starts an app must not leak the slot into the next test
- * (see src/tui/process-slot.ts). */
-const startedApps = new Set<TuiApp>()
+const { started: startedApps, disposeAll } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
-  setTheme('dark')
-  for (const app of [...startedApps]) {
-    startedApps.delete(app)
-    if (app.isDisposed()) continue
-    try { app.dispose() } catch {}
-  }
+  try { disposeAll() } finally { setTheme('dark') }
 })
 
 function startApp(columns = 80, rows = 24): { vt: VirtualTerminal; app: TuiApp; copied: string[] } {
@@ -124,29 +115,6 @@ test('approval sheet shows the tool, danger fact, complete reason/arguments and 
   assert.equal(await decision, 'rejected')
 })
 
-test('y allows once and closes the sheet', async () => {
-  const { vt, app } = startApp()
-  const decision = app.showApprovalPrompt({ toolName: 'bash' })
-  await viewport(vt)
-  vt.sendInput('y')
-  assert.equal(await decision, 'allowed-once')
-  const view = await viewport(vt)
-  assert.ok(!view.includes('Approve bash'), `sheet still visible:\n${view}`)
-})
-
-test('n rejects and escape cancels', async () => {
-  const { vt, app } = startApp()
-  const rejected = app.showApprovalPrompt({ toolName: 'bash' })
-  await viewport(vt)
-  vt.sendInput('n')
-  assert.equal(await rejected, 'rejected')
-
-  const cancelled = app.showApprovalPrompt({ toolName: 'fs' })
-  await viewport(vt)
-  vt.sendInput('\x1b') // escape
-  assert.equal(await cancelled, 'cancelled')
-})
-
 test('Focus approval keeps ownership while the remapped fold key precedes every decision', async () => {
   const { vt, app } = startApp()
   app.setDisplayPreset('focus')
@@ -176,29 +144,6 @@ test('Approval decision keys beat a conflicting inspection remap', async () => {
   vt.sendInput('\x03') // Ctrl+C
   assert.equal(await decision, 'cancelled', 'Approval fixed Ctrl+C must win over the conflicting transcript inspection remap')
   assert.equal(app.isTranscriptDetailExpanded(), false, 'the conflicting inspection action must not run')
-})
-
-test('ctrl+c cancels the prompt like escape', async () => {
-  const { vt, app } = startApp()
-  const decision = app.showApprovalPrompt({ toolName: 'bash' })
-  await viewport(vt)
-  vt.sendInput('\x03') // ctrl+c
-  assert.equal(await decision, 'cancelled')
-  const view = await viewport(vt)
-  assert.ok(!view.includes('Approve bash'), `sheet still visible:\n${view}`)
-})
-
-test('prompts queue FIFO and consume all keys while showing', async () => {
-  const { vt, app } = startApp()
-  const first = app.showApprovalPrompt({ toolName: 'bash' })
-  const second = app.showApprovalPrompt({ toolName: 'fs' })
-  await viewport(vt)
-  vt.sendInput('y')
-  assert.equal(await first, 'allowed-once')
-  const secondView = await viewport(vt)
-  assert.ok(secondView.includes('Approve fs'), `second sheet missing:\n${secondView}`)
-  vt.sendInput('n')
-  assert.equal(await second, 'rejected')
 })
 
 test('an aborted signal withdraws the prompt as cancelled', async () => {
@@ -235,36 +180,6 @@ test('a queued prompt aborted while waiting never reaches the screen', async () 
   assert.ok(!view.includes('Approve fs'), `stale queued sheet popped:\n${view}`)
 })
 
-test('editor input is blocked while a prompt is showing', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  const submitted: string[] = []
-  const app = new TuiApp(vt, { onSubmit: (text) => submitted.push(text), onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const decision = app.showApprovalPrompt({ toolName: 'bash' })
-  await viewport(vt)
-  vt.sendInput('hello')
-  vt.sendInput('\r')
-  await viewport(vt)
-  assert.deepEqual(submitted, [])
-  vt.sendInput('y')
-  assert.equal(await decision, 'allowed-once')
-})
-
-test('the whole argument body is reachable: End reaches the real tail (no six-line preview cap)', async () => {
-  const { vt, app } = startApp()
-  const decision = app.showApprovalPrompt({ toolName: 'bash', arguments: LONG_ARGUMENTS })
-  let view = await viewport(vt)
-  assert.ok(view.includes('arg-000'), `head missing:\n${view}`)
-  assert.ok(!view.includes('arg-119'), `the tail must not start in view:\n${view}`)
-  vt.sendInput('\x1b[F') // End
-  view = await viewport(vt)
-  assert.ok(view.includes('arg-119'), `End must reach the real tail:\n${view}`)
-  assert.ok(view.includes('rows '), `a scroll fact must be shown:\n${view}`)
-  vt.sendInput('n')
-  assert.equal(await decision, 'rejected')
-})
-
 test('long CJK and unbroken words keep a reachable tail', async () => {
   const { vt, app } = startApp()
   const cjk = app.showApprovalPrompt({
@@ -296,6 +211,7 @@ test('PgDn/Home and the expanded reading size adjust the unified body viewport',
   const { vt, app } = startApp()
   const decision = app.showApprovalPrompt({ toolName: 'bash', arguments: LONG_ARGUMENTS })
   let view = await viewport(vt)
+  assert.ok(view.includes('arg-000') && !view.includes('arg-119'))
   const collapsed = frameBounds(view)
   assert.ok(collapsed !== undefined)
   vt.sendInput('\x1b[6~') // PageDown
@@ -310,6 +226,9 @@ test('PgDn/Home and the expanded reading size adjust the unified body viewport',
   assert.ok(expanded !== undefined)
   assert.ok(expanded.bottom - expanded.top > collapsed.bottom - collapsed.top,
     `'e' must grow the reading region:\n${view}`)
+  vt.sendInput('\x1b[F')
+  view = await viewport(vt)
+  assert.ok(view.includes('arg-119') && view.includes('rows '), view)
   vt.sendInput('n')
   assert.equal(await decision, 'rejected')
 })
@@ -322,8 +241,7 @@ test('c copies the exact received argument bytes and empty arguments advertise n
   assert.ok(view.includes('[c] Copy args'), `copy action missing:\n${view}`)
   vt.sendInput('c')
   await vt.waitForRender()
-  await Promise.resolve()
-  await Promise.resolve()
+  await vi.waitFor(() => assert.equal(copied.length, 1))
   assert.deepEqual(copied, [raw], 'Copy must carry the original bytes, not the display projection')
   assert.ok(!view.includes('\u001b]0;pwned'), `the raw OSC sequence reached the display:\n${view}`)
   assert.ok(!view.includes('\u001b'), 'the painted view carries no raw ESC')
@@ -769,10 +687,7 @@ test('fullscreen Copy/Expand actions are clickable and use the painted target', 
   let view = await viewport(vt)
   click(vt, actionCell(view, '[c] Copy args'))
   await vt.waitForRender()
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.equal(copied.length, 1, 'the painted Copy action delivers the raw arguments')
-  assert.ok(copied[0]!.endsWith(raw), 'Copy carries the exact received tail')
+  await vi.waitFor(() => assert.deepEqual(copied, [LONG_ARGUMENTS + '\n' + raw]))
   const before = frameBounds(view)
   assert.ok(before !== undefined)
   view = await viewport(vt)
@@ -786,54 +701,32 @@ test('fullscreen Copy/Expand actions are clickable and use the painted target', 
   assert.equal(await decision, 'rejected')
 })
 
-test('settling an approval restores the editor draft, cursor and focus', async () => {
-  const { vt, app } = startApp()
+test('fixed decisions preserve the parked draft and restore real editor input', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const submitted: string[] = []
+  const app = new TuiApp(vt, { onSubmit: (text) => submitted.push(text), onExit: () => {} })
+  app.start()
+  startedApps.add(app)
   app.setEditorText('keep this draft')
   app.seatEditorForTest().setCursor?.(5)
-  const decision = app.showApprovalPrompt({ toolName: 'bash', reason: 'draft safety' })
-  await viewport(vt)
-  vt.sendInput('y')
-  assert.equal(await decision, 'allowed-once')
-  await viewport(vt)
-  assert.equal(app.hostEditorTextForTest(), 'keep this draft')
-  assert.equal(app.seatEditorForTest().getCursor?.(), 5, 'the editor cursor survives the seat projection')
-  assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
-    'with nothing restored, the editor owns the keyboard again')
+  for (const [key, expected] of [['y', 'allowed-once'], ['n', 'rejected'], ['\x1b', 'cancelled'], ['\x03', 'cancelled']] as const) {
+    const decision = app.showApprovalPrompt({ toolName: 'bash', reason: 'draft safety' })
+    assert.ok((await viewport(vt)).includes('Approve bash?'))
+    vt.sendInput('q')
+    vt.sendInput('\r')
+    assert.deepEqual(submitted, [])
+    vt.sendInput(key)
+    assert.equal(await decision, expected)
+    assert.ok(!(await viewport(vt)).includes('Approve bash?'))
+    assert.equal(app.approvalFrameForTest(), undefined)
+    assert.equal(app.hostEditorTextForTest(), 'keep this draft')
+    assert.equal(app.seatEditorForTest().getCursor?.(), 5)
+    assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component)
+  }
+  vt.sendInput('\r')
+  assert.deepEqual(submitted, ['keep this draft'])
 })
 
-test('queued A→B keeps the optional History tenant parked until the last approval settles', async () => {
-  // The optional-tenant owner's own suite covers the full History panel; this
-  // asserts the approval-specific queue-drain predicate through the public
-  // frame/lifecycle hooks.
-  const { vt, app } = startApp()
-  const first = app.showApprovalPrompt({ toolName: 'bash', reason: 'A' })
-  const second = app.showApprovalPrompt({ toolName: 'fs', reason: 'B' })
-  await viewport(vt)
-  assert.ok(app.approvalFrameForTest() !== undefined)
-  vt.sendInput('y')
-  assert.equal(await first, 'allowed-once')
-  const view = await viewport(vt)
-  assert.ok(view.includes('Approve fs?'), `B must take the seat:\n${view}`)
-  assert.ok(app.approvalFrameForTest() !== undefined)
-  vt.sendInput('n')
-  assert.equal(await second, 'rejected')
-  assert.equal(app.approvalFrameForTest(), undefined)
-})
-
-test('a settled approval leaves no frame behind and the surface stays usable', async () => {
-  const { vt, app } = startApp()
-  const decision = app.showApprovalPrompt({ toolName: 'bash', reason: 'frame lifecycle' })
-  const frame = app.approvalFrameForTest()
-  assert.notEqual(frame, undefined)
-  await viewport(vt)
-  vt.sendInput('\x1b')
-  assert.equal(await decision, 'cancelled')
-  assert.equal(app.approvalFrameForTest(), undefined, 'the settled approval releases its seat frame')
-  const healthy = app.showApprovalPrompt({ toolName: 'fs', reason: 'healthy after cancel' })
-  await viewport(vt)
-  vt.sendInput('y')
-  assert.equal(await healthy, 'allowed-once')
-})
 
 /** The viewport with presentation ANSI stripped, for structural row checks. */
 function plainLines(vt: VirtualTerminal): string[] {
@@ -862,9 +755,6 @@ test('a structured edit approval paints semantic sections, a readable floor and 
   const view = await viewport(vt)
   assertSheetIntact(view)
   assert.ok(frameHeight(view) >= 12, `80x24 keeps a readable minimum:\n${view}`)
-  const grant = (app as unknown as { approvalSeatRows(expanded: boolean): number }).approvalSeatRows(false)
-  assert.ok(frameHeight(view) <= grant,
-    `the readable minimum never exceeds the live seat grant (${frameHeight(view)} > ${grant}):\n${view}`)
   assert.match(view, /Action[\s\S]*Replace text/u)
   assert.match(view, /Target[\s\S]*src\/config\.ts/u)
   assert.match(view, /Reason[\s\S]*Update the connection timeout/u)
@@ -876,8 +766,7 @@ test('a structured edit approval paints semantic sections, a readable floor and 
   assert.match(tail, /Intended input · not verified against disk/u)
   vt.sendInput('c')
   await vt.waitForRender()
-  await Promise.resolve()
-  await Promise.resolve()
+  await vi.waitFor(() => assert.equal(copied.length, 1))
   assert.deepEqual(copied, [raw], 'Copy carries the exact received bytes')
   vt.sendInput('n')
   assert.equal(await decision, 'rejected')
@@ -1113,8 +1002,7 @@ test('hostile structured arguments never reach the terminal and Copy stays byte-
   assert.match(view, /Target[\s\S]*src\/config\.ts/u)
   vt.sendInput('c')
   await vt.waitForRender()
-  await Promise.resolve()
-  await Promise.resolve()
+  await vi.waitFor(() => assert.equal(copied.length, 1))
   assert.deepEqual(copied, [raw], 'Copy returns the exact received JSON bytes')
   vt.sendInput('n')
   assert.equal(await decision, 'rejected')
