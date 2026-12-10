@@ -9,7 +9,7 @@
  * implementation and neither may re-derive it.
  *
  * The PiTui-visible half of the same rules (the editor ↑/↓ stack, the mirror,
- * the real submit entries) stays covered by `test/client/tui-app.test.ts`; the
+ * the real submit entries) stays covered by `test/client/pitui-composer-recall.vitest.ts`; the
  * renderer wiring by `test/tui/tern-tsp-submission.vitest.ts` and
  * `test/app/tern-tsp-live-mount.test.ts`. Nothing here re-implements the merge:
  * every expectation is the OUTCOME the public API must produce.
@@ -215,23 +215,25 @@ test('the recall reconcile visits a linear number of positions in the scope and 
     `the reconcile must stay linear: ${scope.reconcileStepsForTest()} positions visited`)
 })
 
-test('an evicted SKIP that settled after an evicted WRITE stays newer than that row', () => {
-  // The boundary is the settlement's own append count, not "behind the window":
-  // the covered window also carries rows whose WRITE the queue evicted.
+test('evicted skips retain their separate append boundaries', () => {
   const scope = createHistoryRecallScope()
   scope.reset(['anchor'], 'A', [undefined])
   scope.begin('B')
   const w = scope.rememberAccepted('w')
-  const s = scope.rememberAccepted('s')
-  settleToken(scope, w, 'B', 'written', 'w')     // w's row is appended first
-  settleToken(scope, s, 'B', 'skipped', 's')     // s settles AFTER that append
+  const s1 = scope.rememberAccepted('s1')
+  const w2 = scope.rememberAccepted('w2')
+  const s2 = scope.rememberAccepted('s2')
+  settleToken(scope, w, 'B', 'written', 'w')
+  settleToken(scope, s1, 'B', 'skipped', 's1')
+  settleToken(scope, w2, 'B', 'written', 'w2')
+  settleToken(scope, s2, 'B', 'skipped', 's2')
   for (let index = 0; index < 100; index += 1) {
     scope.settle({ owner: 'B', outcome: 'skipped', text: 'x' })
   }
 
-  scope.reset(['w'], 'B', ['w-' + String(w)])
-  assert.deepEqual(scope.snapshot(), ['s', 'w'],
-    'the later skip is newer than the evicted write row it settled after')
+  scope.reset(['w2', 'w'], 'B', ['w-' + String(w2), 'w-' + String(w)])
+  assert.deepEqual(scope.snapshot(), ['s2', 'w2', 's1', 'w'],
+    'each evicted skip stays at the append boundary of its own settlement')
 })
 
 test('a blank input is refused an occurrence and never enters the projection', () => {

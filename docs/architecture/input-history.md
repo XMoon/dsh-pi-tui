@@ -354,7 +354,7 @@ reverses the loaded entries before seeding. (The Daemon/Split Client reads its
 Session-scoped recall authority newest-first and never seeds from this file;
 see its section below.) The first `↑` must recall the MOST RECENT submission —
 this is pinned by `test/tui/input-experience.vitest.ts` ("seeded input history
-recalls entries with the up arrow"), `test/client/tui-app.test.ts` and the TSP
+recalls entries with the up arrow"), `test/client/pitui-composer-recall.vitest.ts` and the TSP
 composer tests.
 
 ### The two editors' ↑/↓ presentation
