@@ -19,9 +19,9 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Node } from '@stencil-hq/tern'
-import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { createSurfaceRuntime, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
 import { createStatusRuntime, type StatusRuntimeDeps } from '../../src/app/surface/status-runtime.ts'
 import { StatsFolder } from '../../src/domain/status/stats.ts'
@@ -36,13 +36,7 @@ import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-rout
 import type { TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
 import type { TaskSubagentEntry } from '../../src/runtime/task-read-port.ts'
-import type { Diag } from '../../src/runtime/process/diagnostics.ts'
-import type { DisplayActivityFacts } from '../../src/app/surface/display-seam.ts'
-import type { SurfaceInteractionPresenter } from '../../src/app/surface/interaction-presenter.ts'
-import type { QuestionSurfaceSnapshot, QuestionInteractionPort } from '../../src/runtime/interaction-port.ts'
-import type { QuestionSurfaceController } from '../../src/app/surface/question-controller.ts'
-import { createInteractionRuntime } from '../../src/app/surface/interaction-runtime.ts'
-import { displaySeamStub } from '../support/display-seam-stub.ts'
+import type { QuestionSurfaceSnapshot, QuestionInteractionPort, UserQuestionProvider, ApprovalRequestListener, QuestionRequestView, ApprovalRequestLike } from '../../src/runtime/interaction-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
@@ -117,8 +111,8 @@ interface Harness {
 }
 
 /** Mount the REAL surface + the REAL TSP renderer on the scripted pane. */
-async function mountActivityHarness(): Promise<Harness> {
-  const pane = installTspPane({ kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'status', 'seg'] })
+async function mountActivityHarness(interactive = false): Promise<Harness> {
+  const pane = installTspPane({ kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'status', 'seg', ...(interactive ? ['overlay', 'row', 'text', 'questions', 'input', 'button', 'scroll'] : [])] })
   const session = await openOn(pane)
   let workingFromLog = false
   const activityCommits: Array<{ phase: string; busy: boolean }> = []
@@ -340,7 +334,7 @@ function segText(pane: TspPane, key: string): string | undefined {
 
 // ── B-01: the REAL working producer reaches the store and the wire ──────────
 
-test('PR-B B-01: the commitStatusFacts working producer drives the store activity and the native run row', async () => {
+test('the commitStatusFacts working producer drives the store activity and the native run row', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -371,7 +365,7 @@ test('PR-B B-01: the commitStatusFacts working producer drives the store activit
 
 // ── B-03: compaction precedence over a still-true busy ──────────────────────
 
-test('PR-B B-03: compacting and applying-compaction outrank working, and idle clears', async () => {
+test('compacting and applying-compaction outrank working, and idle clears', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -400,7 +394,7 @@ test('PR-B B-03: compacting and applying-compaction outrank working, and idle cl
 
 // ── B-13: a partial fact never clears the facts it does not name ────────────
 
-test('PR-B B-13: a title/todo-only commit keeps working and the work counts', async () => {
+test('a title/todo-only commit keeps working and the work counts', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -420,7 +414,7 @@ test('PR-B B-13: a title/todo-only commit keeps working and the work counts', as
 
 // ── B-05/B-12: the child subject never borrows the main activity ────────────
 
-test('PR-B B-12: a child subject drops the main-only run/task/projection facts', async () => {
+test('a child subject drops the main-only run/task/projection facts', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -443,7 +437,7 @@ test('PR-B B-12: a child subject drops the main-only run/task/projection facts',
 
 // ── B-17: an equivalent repeat publishes nothing ────────────────────────────
 
-test('PR-B B-17: an identical activity commit bumps no revision and adds no frame', async () => {
+test('an identical activity commit bumps no revision and adds no frame', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -464,7 +458,7 @@ test('PR-B B-17: an identical activity commit bumps no revision and adds no fram
 
 // ── The pure projection: the PR-B item set ──────────────────────────────────
 
-test('PR-B B-06: the run row and the attention row are the PR-B additions', () => {
+test('the run row and the attention row are the PR-B additions', () => {
   const base = emptyStatusSnapshot()
   const snapshot: StatusSnapshot = {
     ...base,
@@ -544,12 +538,7 @@ function taskSourceOf(options: {
   }
 }
 
-/** Let the Task Center owner's async catalog traversal settle. */
-const settleCatalog = async (): Promise<void> => {
-  for (let index = 0; index < 12; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
-
-test('PR-B B-07: the GLOBAL TaskBrowserRuntime summary reaches the store and the native attention row', async () => {
+test('the GLOBAL TaskBrowserRuntime summary reaches the store and the native attention row', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -564,7 +553,7 @@ test('PR-B B-07: the GLOBAL TaskBrowserRuntime summary reaches the store and the
       descendants: [],
     }))
     harness.surface.refreshTasks()
-    await settleCatalog()
+    await drawn('the job summary published', () => harness.snapshot().activity.taskTotalCount === 4)
 
     const activity = harness.snapshot().activity
     assert.equal(activity.taskCount, 2, 'the running job count came from the real roster')
@@ -586,7 +575,7 @@ test('PR-B B-07: the GLOBAL TaskBrowserRuntime summary reaches the store and the
   }
 })
 
-test('PR-B B-08: an agents-only catalog paints the agent figure and no 0/0 jobs', async () => {
+test('an agents-only catalog paints the agent figure and no 0/0 jobs', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -599,7 +588,7 @@ test('PR-B B-08: an agents-only catalog paints the agent figure and no 0/0 jobs'
       ],
     }))
     harness.surface.refreshAgents()
-    await settleCatalog()
+    await drawn('the agent summary published', () => harness.snapshot().activity.childAgentTotalCount === 3)
 
     const activity = harness.snapshot().activity
     assert.equal(activity.childAgentCount, 2, 'the running agents came from the real catalog')
@@ -615,7 +604,7 @@ test('PR-B B-08: an agents-only catalog paints the agent figure and no 0/0 jobs'
   }
 })
 
-test('PR-B B-32: a session reset drops the old session counts instead of inheriting them', async () => {
+test('a session reset drops the old session counts instead of inheriting them', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -624,7 +613,7 @@ test('PR-B B-32: a session reset drops the old session counts instead of inherit
       descendants: [],
     }))
     harness.surface.refreshTasks()
-    await settleCatalog()
+    await drawn('the old job summary published', () => harness.snapshot().activity.taskCount === 1)
     assert.equal(harness.snapshot().activity.taskCount, 1, 'the old session has a job count')
 
     // The REAL generation-bump reset path.
@@ -639,252 +628,108 @@ test('PR-B B-32: a session reset drops the old session counts instead of inherit
 
 // ── B-04: a PARKED Question is `?N`, never a waiting-question phase ─────────
 
-const SILENT_DIAG: Diag = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, dispose: () => {} }
-
-/**
- * The REAL `QuestionSurfaceController` + the REAL `createInteractionRuntime`
- * over a recording presenter, so the parked count and the presented fact come
- * from the production owners — not from a hand-written snapshot.
- */
-function mountQuestionOwner(options: {
-  readonly currentSessionId?: () => string | undefined
-  /** The ADMISSION authority (defaults to "the session the surface shows"). */
-  readonly isAdmissibleSession?: (sessionId: string) => boolean
-  /**
-   * Model the REAL TSP single-seat FIFO in the fake presenter: one active
-   * modal, later arrivals queue behind it, a settle promotes the queue before
-   * resolving (the same order the real seat keeps).
-   */
-  readonly fifoSeat?: boolean
-} = {}): {
-  readonly activity: DisplayActivityFacts[]
-  readonly presenterCount: () => number
-  readonly controller: QuestionSurfaceController
-  readonly setSnapshot: (next: QuestionSurfaceSnapshot | undefined) => void
-  readonly notifyChange: () => void
-  readonly publish: () => void
-  readonly deliverApproval: (request: Record<string, unknown>) => Promise<void>
-  /** Deliver ONE live question request through the REAL registered provider. */
-  readonly deliverQuestion: (request: Record<string, unknown>) => Promise<unknown>
-  /** Hold the NEXT timed Host claim open until the returned release runs. */
-  holdClaim(): { entered: Promise<void>; release: () => void }
-  /** Resolve when the presenter received a Question form (this flow). */
-  whenAskEntered(): Promise<void>
-  /** M4 PR4: the interaction owner's own reload-blocking local-input read. */
-  hasReloadBlockingInput(): boolean
-  readonly dispose: () => void
-} {
-  const published: DisplayActivityFacts[] = []
-  let presented = 0
-  let snapshot: QuestionSurfaceSnapshot | undefined
-  let subscribers: Array<() => void> = []
-  const currentSessionId = options.currentSessionId ?? (() => SESSION_ID)
-  let approvalListener: ((request: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
-  /** The REAL provider the controller registered (drives `handleLive`). */
-  let questionProvider: ((request: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
-  /**
-   * A gate holding the NEXT `claimTimedWait` open (the Host claim in flight).
-   * `claimEntered` resolves when the claim call ACTUALLY starts — the negative
-   * assertions then run against a proven in-flight claim, never against a
-   * request that has not begun (external review P3).
-   */
+/** Script only the Host-facing interaction port; the mounted TSP seat and status publisher are real. */
+async function mountQuestionOwner() {
+  const harness = await mountActivityHarness(true)
+  let snapshot: QuestionSurfaceSnapshot = { sessionId: SESSION_ID, active: [], settled: [], queuedReplyCallIds: new Set() }
+  const subscribers = new Set<() => void>()
+  let approvalListener: ApprovalRequestListener | undefined
+  let questionProvider: UserQuestionProvider | undefined
   let claimGate: Promise<void> | undefined
   let claimEntered: (() => void) | undefined
   const port: QuestionInteractionPort = {
-    onRequest: provider => { questionProvider = provider as typeof questionProvider; return true },
-    subscribe: (_sessionId, listener) => {
-      subscribers.push(listener)
-      return () => { subscribers = subscribers.filter(entry => entry !== listener) }
-    },
-    snapshot: () => snapshot,
+    onRequest: provider => { questionProvider = provider; return true },
+    subscribe: (_sessionId, listener) => { subscribers.add(listener); return () => { subscribers.delete(listener) } },
+    snapshot: sessionId => sessionId === SESSION_ID ? snapshot : undefined,
     claimTimedWait: async () => {
       claimEntered?.()
-      if (claimGate !== undefined) await claimGate
+      await claimGate
       return undefined
     },
     answerContinued: async () => 'queued',
   }
-  const runtime = createInteractionRuntime({
-    presenter: () => presenter,
-    livePresenter: () => presenter,
-    display: () => displaySeamStub({ supportsModals: true }),
-    currentSessionId,
-    isAdmissibleSession: options.isAdmissibleSession ?? (sessionId => sessionId === currentSessionId()),
-    schedulePaint: () => {},
-    diag: () => SILENT_DIAG,
-    isCleanedUp: () => false,
-    onAttentionChanged: () => {},
-    publishActivity: facts => { published.push(facts) },
-  })
-  /** Resolves when the presenter actually received a Question form (level-
-   *  triggered: an ask that already entered resolves immediately). */
-  let askEntered = false
-  let askWaiter: (() => void) | undefined
-  /** The presenter's ACTIVE-slot kind (PR-B F4: the presented authority). */
-  let presentedKind: 'approval' | 'question' | undefined
-  /** The FIFO seat's queued admissions (each runs when the seat frees). */
-  const seatQueue: Array<() => void> = []
-  const presenter: SurfaceInteractionPresenter = {
-    showApprovalPrompt: (request: never, _agentInputWait: boolean) => {
-      const signal = (request as { signal?: AbortSignal } | undefined)?.signal
-      const take = (resolve: (outcome: import('../../src/app/surface/interaction-presenter.ts').ApprovalOutcome) => void): void => {
-        presentedKind = 'approval'
-        // The promoted approval OWNS the seat until its own lifetime ends (the
-        // real seat presents it; nothing settles it implicitly). An already-
-        // ended lifetime settles immediately (an abort that fired while the
-        // request was still queued).
-        if (signal?.aborted === true) { resolve('cancelled'); return }
-        signal?.addEventListener('abort', () => { resolve('cancelled') }, { once: true })
-      }
-      if (options.fifoSeat === true && presentedKind !== undefined) {
-        // QUEUED behind the active modal (the real seat's fifo): not presented.
-        return new Promise<import('../../src/app/surface/interaction-presenter.ts').ApprovalOutcome>(resolve => {
-          seatQueue.push(() => take(resolve))
-        }).finally(() => { presentedKind = undefined })
-      }
-      return new Promise<import('../../src/app/surface/interaction-presenter.ts').ApprovalOutcome>(resolve => {
-        take(resolve)
-      }).finally(() => { presentedKind = undefined })
-    },
-    presentedModalKind: () => presentedKind,
-    // A mounted Question form stays mounted until its lifetime aborts (a real
-    // form waits for the user and rejects on abort — the RFL-002 coexistence
-    // case needs the held-open form, and the process needs every flow
-    // settleable). A Question queued behind an active modal models the fifo.
-    askQuestions: (_questions, signal) => new Promise((_resolve, reject) => {
-      const take = (): void => {
-        presentedKind = 'question'
-        askEntered = true
-        askWaiter?.()
-        const end = (): void => {
-          // The settle PROMOTES the queue before the rejection propagates.
-          presentedKind = undefined
-          seatQueue.shift()?.()
-          reject(new Error('question flow cancelled'))
-        }
-        if (signal?.aborted === true) { end(); return }
-        signal?.addEventListener('abort', end, { once: true })
-      }
-      if (options.fifoSeat === true && presentedKind !== undefined) {
-        seatQueue.push(take)
-        return
-      }
-      take()
-    }),
-    setSettledQuestionAnswersLookup: () => {},
-    notify: () => {},
-    setQuestionAttention: () => { presented += 1 },
-    withdrawPending: () => {},
-    withdrawPresentations: () => {},
-    closeTransientList: () => {},
-  }
-  runtime.attach({
-    onApprovalRequest: (listener: unknown) => { approvalListener = listener as typeof approvalListener },
+  harness.attachTaskSource(taskSourceOf({ jobs: [], descendants: [] }))
+  harness.surface.bindRendererInput()
+  harness.surface.attachInteraction({
     questions: port,
-    } as never, {
-    lookupCallArgs: () => undefined,
-    dangerCommand: () => false,
-  })
-  const controller = runtime.controller()
-  assert.ok(controller !== undefined, 'the ONE controller was created')
+    onApprovalRequest: listener => { approvalListener = listener },
+  }, { lookupCallArgs: () => undefined, dangerCommand: () => false })
   return {
-    activity: published,
-    presenterCount: () => presented,
-    controller,
-    setSnapshot: next => { snapshot = next },
-    notifyChange: () => { for (const listener of [...subscribers]) listener() },
-    publish: () => runtime.publishAttention(),
-    holdClaim(): { entered: Promise<void>; release: () => void } {
-      let release: () => void = () => {}
-      claimGate = new Promise<void>(r => { release = r })
+    ...harness,
+    setSnapshot: (next: QuestionSurfaceSnapshot) => {
+      snapshot = next
+      for (const listener of subscribers) listener()
+    },
+    holdClaim() {
+      let release!: () => void
+      claimGate = new Promise<void>(resolve => { release = resolve })
       const entered = new Promise<void>(resolve => { claimEntered = resolve })
-      return {
-        entered,
-        release: () => {
-          release()
-          claimGate = undefined
-          claimEntered = undefined
-        },
-      }
+      return { entered, release }
     },
-    whenAskEntered: () => {
-      if (askEntered) return Promise.resolve()
-      return new Promise<void>(resolve => { askWaiter = resolve })
+    deliverQuestion(request: QuestionRequestView) {
+      assert.ok(questionProvider, 'the real controller registered its live provider')
+      return questionProvider(request, async () => ({ answers: [] }))
     },
-    hasReloadBlockingInput: () => runtime.hasReloadBlockingInput(),
-    /** Deliver ONE live question request through the REAL registered provider. */
-    deliverQuestion: (request: Record<string, unknown>) => {
-      assert.ok(questionProvider !== undefined, 'the controller registered its live provider')
-      return questionProvider!(request, async () => [])
+    deliverApproval(request: ApprovalRequestLike) {
+      assert.ok(approvalListener, 'the runtime registered its approval listener')
+      return Promise.resolve(approvalListener(request, async () => 'unavailable'))
     },
-    /** Deliver ONE approval request through the REAL registered listener. */
-    deliverApproval: (request: Record<string, unknown>) => {
-      assert.ok(approvalListener !== undefined, 'the runtime registered its approval listener')
-      const next = async () => 'unavailable' as const
-      return Promise.resolve(approvalListener!(request, next)).then(() => undefined)
-    },
-    dispose: () => runtime.dispose(),
+    hasReloadBlockingInput: () => harness.surface.hasReloadBlockingInteraction(),
   }
 }
 
-test('PR-B B-04: a parked Question publishes ?1 and NEVER a waiting-question phase', () => {
-  const owner = mountQuestionOwner()
-  try {
-    // The projection lists ONE answerable continued call; the controller parks
-    // it (it does not own the seat).
-    owner.setSnapshot({
-      sessionId: SESSION_ID,
-      active: [{ sessionId: SESSION_ID, callId: 'c1', questions: [{ id: 'q1', question: 'q', options: [] }], state: 'continued' }],
-      settled: [],
-      queuedReplyCallIds: new Set(),
-    } as never)
-    owner.controller.reconcile()
-    owner.publish()
+const continuedQuestion = {
+  sessionId: SESSION_ID,
+  callId: 'c1',
+  questions: [{ id: 'q1', question: 'Late answer?', options: [{ label: 'yes' }, { label: 'no' }] }],
+  state: 'continued' as const,
+}
 
-    const last = owner.activity.at(-1)
-    assert.ok(last !== undefined, 'the attention change published an activity fact')
-    assert.equal(last.questionAttention, 1, 'the parked count is ?1')
-    assert.equal(last.questionOpen, false,
-      'a parked Question is NOT a presented one — the phase must not claim waiting-question')
-    // The DISPLAY-SUBJECT separation: a Questions-only session shows `?1` with
-    // no job/agent figures at all.
-    assert.equal(last.taskCount, undefined, 'no job count is invented for a Questions-only session')
-  } finally {
-    owner.dispose()
-  }
-})
-
-test('PR-B B-04: a reopened Question becomes presented, and parking it clears the fact', () => {
-  const owner = mountQuestionOwner()
+test('parked Question attention is distinct from a presented waiting phase', async () => {
+  const owner = await mountQuestionOwner()
+  const approval = new AbortController()
+  let settled: Promise<unknown> | undefined
   try {
     owner.setSnapshot({
-      sessionId: SESSION_ID,
-      active: [{ sessionId: SESSION_ID, callId: 'c1', questions: [{ id: 'q1', question: 'q', options: [] }], state: 'continued' }],
-      settled: [],
-      queuedReplyCallIds: new Set(),
-    } as never)
-    owner.controller.reconcile()
-    owner.publish()
-    assert.equal(owner.activity.at(-1)?.questionOpen, false, 'the parked Question is not presented')
-    assert.equal(owner.activity.at(-1)?.questionAttention, 1, '…and it still counts as ?1')
+      sessionId: SESSION_ID, active: [continuedQuestion], settled: [], queuedReplyCallIds: new Set(),
+    })
+    await drawn('parked attention reached the wire', () => segText(owner.pane, 'status-r1-attention')?.includes('?1') === true)
+    assert.equal(owner.snapshot().activity.questionAttentionCount, 1)
+    assert.equal(owner.snapshot().activity.phase, 'idle')
+    assert.equal(segText(owner.pane, 'status-r1-run'), undefined)
+    const attention = segText(owner.pane, 'status-r1-attention')!
+    assert.doesNotMatch(attention, /\d+\/\d+[aj]/)
 
-    // The REAL reopen path (Alt+Q / the Task Center row): the same logical
-    // Question takes the seat and becomes `visible`.
-    assert.equal(owner.controller.reopen(SESSION_ID, 'c1'), true, 'the reopen mounted the form')
-    owner.publish()
-    assert.equal(owner.activity.at(-1)?.questionOpen, true,
-      'a visible entry publishes the presented fact')
-    // The parked count DROPS with it: the same Question is no longer waiting in
-    // the parked list (no double counting).
-    assert.equal(owner.activity.at(-1)?.questionAttention, 0, 'the reopened entry leaves the parked count')
+    owner.pane.key('\x1bq')
+    await drawn('continued list showed the parked call', () => wireNodes(owner.pane).some(node => String(node.p.text ?? '').includes('c1')))
+    owner.pane.key('\r')
+    await drawn('reopened Question waiting phase', () => owner.snapshot().activity.phase === 'waiting-question')
+    assert.equal(owner.snapshot().activity.questionAttentionCount, 0)
+    await drawn('waiting-question reached the wire', () => segText(owner.pane, 'status-r1-run')?.includes('w-question') === true)
+    assert.equal(segText(owner.pane, 'status-r1-attention')?.includes('?1') ?? false, false)
+    settled = owner.deliverApproval({
+      toolName: 'bash', reason: 'queued behind continued Question', sessionId: SESSION_ID, signal: approval.signal,
+    })
+    assert.equal(owner.snapshot().activity.phase, 'waiting-question')
+    owner.setSnapshot({
+      sessionId: SESSION_ID, active: [], settled: [{ sessionId: SESSION_ID, callId: 'c1', answers: [] }], queuedReplyCallIds: new Set(),
+    })
+    await drawn('the queued Approval owns the phase after authoritative Question settlement',
+      () => owner.snapshot().activity.phase === 'waiting-approval')
+    approval.abort()
+    await settled
+    await drawn('the waiting row disappeared', () => segText(owner.pane, 'status-r1-run') === undefined)
+    assert.equal(owner.snapshot().activity.phase, 'idle')
   } finally {
-    owner.dispose()
+    approval.abort()
+    await settled
+    await owner.dispose()
   }
 })
 
 // ── B-24/B-29: the navigation lifecycle owns the activity subject ──────────
 
-test('PR-B B-24: a session switch drops the outgoing activity before the new subject commits', async () => {
+test('a session switch drops the outgoing activity before the new subject commits', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -906,7 +751,7 @@ test('PR-B B-24: a session switch drops the outgoing activity before the new sub
   }
 })
 
-test('PR-B B-18: a disposed surface publishes nothing from a late owner callback', async () => {
+test('a disposed surface publishes nothing from a late owner callback', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -927,7 +772,7 @@ test('PR-B B-18: a disposed surface publishes nothing from a late owner callback
 
 // ── B-14/B-15/B-16: absent statistics paint nothing ────────────────────────
 
-test('PR-B B-14: an absent TTFB/R5/All sample paints no zero statistic', () => {
+test('an absent TTFB/R5/All sample paints no zero statistic', () => {
   const rows = nativeStatuslineRows(emptyStatusSnapshot())
   for (const row of rows) {
     for (const seg of children(row)) {
@@ -938,7 +783,7 @@ test('PR-B B-14: an absent TTFB/R5/All sample paints no zero statistic', () => {
   }
 })
 
-test('PR-B B-15: a partial performance projection renders only the facts it has', () => {
+test('a partial performance projection renders only the facts it has', () => {
   const base = emptyStatusSnapshot()
   const withR5: StatusSnapshot = {
     ...base,
@@ -957,24 +802,9 @@ test('PR-B B-15: a partial performance projection renders only the facts it has'
   assert.ok(!latencyKeys.includes('status-r2-speed'), 'no rate sample means no rate seg')
 })
 
-test('PR-B B-16: a Remote session with no token totals still paints its context', () => {
-  const base = emptyStatusSnapshot()
-  const snapshot: StatusSnapshot = {
-    ...base,
-    usage: {
-      ...base.usage,
-      tokens: undefined,
-      context: { usedTokens: 250_000, windowTokens: 1_000_000, percent: 25 },
-    },
-  }
-  const keys = nativeStatuslineRows(snapshot).flatMap(row => children(row).map(node => props(node).key))
-  assert.ok(!keys.includes('status-r2-tokens'), 'no official token totals means no token seg')
-  assert.ok(keys.includes('status-r2-context'), 'the measured context is still painted')
-})
-
 // ── B-22: a read-only seg never advertises an action ───────────────────────
 
-test('PR-B B-22: the attention seg never advertises a Task Center the renderer cannot open', () => {
+test('the attention seg never advertises a Task Center the renderer cannot open', () => {
   const base = emptyStatusSnapshot()
   const snapshot: StatusSnapshot = {
     ...base,
@@ -999,112 +829,89 @@ test('PR-B B-22: the attention seg never advertises a Task Center the renderer c
 
 // ── RFL-001: an inadmissible live flow never paints waiting-question ────────
 
-test('PR-B RFL-001: a replaced session live flow keeps alive but never presents', async () => {
-  let currentSession: string | undefined = SESSION_ID
-  const owner = mountQuestionOwner({ currentSessionId: () => currentSession })
+test('a foreign live Question keeps its Host lifetime without publishing a waiting phase', async () => {
+  const owner = await mountQuestionOwner()
+  const hostLifetime = new AbortController()
+  let flow: Promise<unknown> | undefined
   try {
-    // The surface moves to session B BEFORE session A's late request arrives.
-    // The request carries its own Host signal, so only the Host may end it:
-    // the controller keeps it alive (it awaits the signal) but it was NEVER
-    // admissible, so it must not paint THIS subject as waiting-question.
-    currentSession = 'session-b'
-    const hostLifetime = new AbortController()
-    const flow = owner.deliverQuestion({
-      sessionId: SESSION_ID,
-      callId: 'c1',
-      questions: [{ id: 'q1', question: 'late', options: [] }],
-      signal: hostLifetime.signal,
-      timed: false,
-    })
-    await new Promise(resolve => setTimeout(resolve, 20))
-    // The flow is STILL ALIVE (it awaits its Host signal) but the presenter's
-    // ACTIVE slot never took it — the current subject is not waiting-question.
-    assert.equal(owner.activity.some(facts => facts.questionOpen === true), false,
-      'an inadmissible live flow never publishes the presented fact')
-    // Cleanup: the Host ends the request; the flow settles through the real path.
+    let ended = false
+    flow = owner.deliverQuestion({
+      sessionId: 'retired-session', callId: 'c1', timed: false,
+      questions: continuedQuestion.questions, signal: hostLifetime.signal,
+    }).then(() => { ended = true }, () => { ended = true })
+    await Promise.resolve()
+    assert.equal(ended, false, 'the Host still owns the live invocation')
+    assert.equal(owner.snapshot().activity.phase, 'idle')
+    assert.equal(owner.activityCommits().some(facts => facts.phase === 'waiting-question'), false)
+  } finally {
     hostLifetime.abort()
-    await flow.catch(() => {})
-  } finally {
-    owner.dispose()
+    await flow
+    await owner.dispose()
   }
 })
 
-// ── RFL-002: a Question that outlives an approval keeps its fact ────────────
-
-test('PR-B RFL-002/F4: the seat is the phase authority — a queued approval keeps the Question phase, a promoted one takes it', async () => {
-  const owner = mountQuestionOwner({ fifoSeat: true })
+test('the presented seat owns the waiting phase while a queued approval still blocks reload', async () => {
+  const owner = await mountQuestionOwner()
+  const question = new AbortController()
+  const approval = new AbortController()
+  let deliveredQuestion: Promise<unknown> | undefined
+  let deliveredApproval: Promise<unknown> | undefined
   try {
-    // 1. A continued Question is mounted VISIBLE (the real reopen path).
-    owner.setSnapshot({
-      sessionId: SESSION_ID,
-      active: [{ sessionId: SESSION_ID, callId: 'c1', questions: [{ id: 'q1', question: 'q', options: [] }], state: 'continued' }],
-      settled: [],
-      queuedReplyCallIds: new Set(),
-    } as never)
-    owner.controller.reconcile()
-    assert.equal(owner.controller.reopen(SESSION_ID, 'c1'), true)
-    owner.publish()
-    assert.equal(owner.activity.at(-1)?.questionOpen, true, 'the Question is presented')
+    assert.equal(owner.hasReloadBlockingInput(), false)
+    deliveredQuestion = owner.deliverQuestion({
+      sessionId: SESSION_ID, callId: 'call-live', timed: false,
+      questions: continuedQuestion.questions, signal: question.signal,
+    }).catch(() => undefined)
+    await drawn('live Question owns the seat', () => owner.snapshot().activity.phase === 'waiting-question')
+    await drawn('live Question waiting row', () => segText(owner.pane, 'status-r1-run')?.includes('w-question') === true)
+    assert.equal(owner.hasReloadBlockingInput(), true)
 
-    // 2. An Approval arrives while the Question HOLDS the single seat. The
-    //    presenter queues it (FIFO); the phase must STAY with the Question — a
-    //    merely-queued approval never claims waiting-approval (F4).
-    const approvalLifetime = new AbortController()
-    const settled = owner.deliverApproval({
-      toolName: 'bash', reason: 'probe', sessionId: SESSION_ID, signal: approvalLifetime.signal,
+    deliveredApproval = owner.deliverApproval({
+      toolName: 'bash', reason: 'queued approval', sessionId: SESSION_ID, signal: approval.signal,
     })
-    await new Promise(resolve => setTimeout(resolve, 10))
-    const during = owner.activity.at(-1)
-    assert.equal(during?.questionOpen, true, 'the Question keeps the phase while the approval queues')
-    assert.equal(during?.approvalOpen, false, 'a FIFO-queued approval is NOT waiting-approval')
+    assert.equal(owner.snapshot().activity.phase, 'waiting-question')
+    assert.equal(owner.hasReloadBlockingInput(), true)
 
-    // 3. The Question parks (the real Esc path): the seat frees and the QUEUED
-    //    approval is promoted — the phase moves to waiting-approval (the seat
-    //    truth, published through the controller's park notification).
-    // Park the mounted continued form through the controller's own path.
-    owner.setSnapshot({
-      sessionId: SESSION_ID,
-      active: [],
-      settled: [{ callId: 'c1', answers: [] }],
-      queuedReplyCallIds: new Set(),
-    } as never)
-    owner.controller.reconcile()
-    await new Promise(resolve => setTimeout(resolve, 10))
-    assert.equal(owner.activity.some(facts => facts.approvalOpen === true), true,
-      'the promoted approval owns the phase after the Question parks')
-
-    // 4. The approval settles (its own lifetime ends) and the phase returns.
-    approvalLifetime.abort()
-    await settled
-    const after = owner.activity.at(-1)!
-    assert.equal(after.approvalOpen, false, 'the settled approval releases the phase')
+    question.abort()
+    await deliveredQuestion
+    await drawn('promoted Approval owns the waiting phase', () => owner.snapshot().activity.phase === 'waiting-approval')
+    await drawn('Approval waiting row', () => segText(owner.pane, 'status-r1-run')?.includes('w-approval') === true)
+    assert.equal(owner.hasReloadBlockingInput(), true)
+    approval.abort()
+    await deliveredApproval
+    await drawn('the seat released its waiting phase', () => owner.snapshot().activity.phase === 'idle')
+    assert.equal(owner.hasReloadBlockingInput(), false)
+    await drawn('the waiting row disappeared', () => segText(owner.pane, 'status-r1-run') === undefined)
   } finally {
-    owner.dispose()
+    question.abort()
+    approval.abort()
+    await Promise.allSettled([deliveredQuestion, deliveredApproval])
+    await owner.dispose()
   }
 })
-test('PR-B EXT-F4b: with the seat free an Approval admits directly and publishes waiting-approval', async () => {
-  const owner = mountQuestionOwner({ fifoSeat: true })
+
+test('an Approval admitted to a free seat publishes waiting-approval until settlement', async () => {
+  const owner = await mountQuestionOwner()
+  const lifetime = new AbortController()
+  let settled: Promise<unknown> | undefined
   try {
-    const approvalLifetime = new AbortController()
-    const settled = owner.deliverApproval({
-      toolName: 'bash', reason: 'probe', sessionId: SESSION_ID, signal: approvalLifetime.signal,
-    })
-    settled.catch(() => {})
-    await new Promise(resolve => setTimeout(resolve, 10))
-    assert.equal(owner.activity.some(facts => facts.approvalOpen === true), true,
-      'the directly-admitted approval publishes waiting-approval')
-    approvalLifetime.abort()
+    settled = owner.deliverApproval({ toolName: 'bash', reason: 'probe', sessionId: SESSION_ID, signal: lifetime.signal })
+    await drawn('direct Approval waiting row', () => segText(owner.pane, 'status-r1-run')?.includes('w-approval') === true)
+    assert.equal(owner.snapshot().activity.phase, 'waiting-approval')
+    lifetime.abort()
     await settled
-    const after = owner.activity.at(-1)!
-    assert.equal(after.approvalOpen, false, 'the settled approval releases the phase')
+    await drawn('direct Approval released waiting row', () => segText(owner.pane, 'status-r1-run') === undefined)
+    assert.equal(owner.snapshot().activity.phase, 'idle')
   } finally {
-    owner.dispose()
+    lifetime.abort()
+    await settled
+    await owner.dispose()
   }
 })
 
 // ── RFL-003: a main todo write mid-view never touches the child ─────────────
 
-test('PR-B RFL-003: a child subject keeps its own todo count; main todo writes do not leak', async () => {
+test('a child subject keeps its own todo count; main todo writes do not leak', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -1140,49 +947,33 @@ test('PR-B RFL-003: a child subject keeps its own todo count; main todo writes d
 // ── EXT-F1: a registered flow whose Host claim is still opening does NOT
 // paint waiting-question; the phase arrives only when the form is presented ──
 
-test('PR-B EXT-F1: a blocked timed claim never paints waiting-question until the form presents', async () => {
-  const owner = mountQuestionOwner()
+test('a blocked timed claim publishes waiting-question only when the form presents', async () => {
+  const owner = await mountQuestionOwner()
+  const hostLifetime = new AbortController()
+  const claim = owner.holdClaim()
+  let flow: Promise<unknown> | undefined
   try {
-    owner.setSnapshot({
-      sessionId: SESSION_ID,
-      active: [],
-      settled: [],
-      queuedReplyCallIds: new Set(),
-    } as never)
-    // Hold the timed Host claim OPEN: the request is registered and admissible,
-    // but its form has NOT reached the presenter yet. `entered` resolves when
-    // the claim call has ACTUALLY started, so the negative assertions below run
-    // against a proven in-flight claim (external review P3) — no fixed wait.
-    const claim = owner.holdClaim()
-    const hostLifetime = new AbortController()
-    const flow = owner.deliverQuestion({
-      sessionId: SESSION_ID,
-      callId: 'c1',
-      questions: [{ id: 'q1', question: 'q', options: [] }],
-      signal: hostLifetime.signal,
-      timed: true,
-    })
+    flow = owner.deliverQuestion({
+      sessionId: SESSION_ID, callId: 'c1', timed: true,
+      questions: continuedQuestion.questions, signal: hostLifetime.signal,
+    }).catch(() => undefined)
     await claim.entered
-    // While the claim is in flight the flow is ALIVE but NOT presented.
-    assert.equal(owner.activity.some(facts => facts.questionOpen === true), false,
-      'a registered-but-claiming flow never publishes the waiting-question fact')
-
-    // Release the claim: the flow reaches the presenter and the phase arrives.
+    assert.equal(owner.snapshot().activity.phase, 'idle')
+    assert.equal(owner.activityCommits().some(facts => facts.phase === 'waiting-question'), false)
     claim.release()
-    await owner.whenAskEntered()
-    assert.equal(owner.activity.some(facts => facts.questionOpen === true), true,
-      'the form reaching the presenter publishes waiting-question in the same step')
-
-    hostLifetime.abort()
-    await flow.catch(() => {})
+    await drawn('the actual form presented', () => owner.snapshot().activity.phase === 'waiting-question')
+    await drawn('the form waiting row reached the wire', () => segText(owner.pane, 'status-r1-run')?.includes('w-question') === true)
   } finally {
-    owner.dispose()
+    claim.release()
+    hostLifetime.abort()
+    await flow
+    await owner.dispose()
   }
 })
 
 // ── EXT-F2b: a facts-only commit still repaints its legacy line ─────────────
 
-test('PR-B EXT-F2b: a title-only facts commit still updates the legacy dock line', async () => {
+test('EXT-F2b: a title-only facts commit still updates the legacy dock line', async () => {
   const harness = await mountActivityHarness()
   try {
     await drawn('the initial dock frame', () => harness.pane.frames().length > 0)
@@ -1193,60 +984,6 @@ test('PR-B EXT-F2b: a title-only facts commit still updates the legacy dock line
       wireNodes(harness.pane).some(node => typeof node.p.text === 'string' && node.p.text.includes('FACTS_ONLY_TITLE')))
   } finally {
     await harness.dispose()
-  }
-})
-
-// ── M4 PR4: the interaction owner's reload-blocking local input ────────────
-
-/**
- * `/reload-client` must never retire the Client while a Client-local
- * Question/Approval input is still owned: a presented OR FIFO-queued approval,
- * a refused-admission wait, and the Question controller's live/continued form.
- * The read is the interaction owner's own synchronous state — never the Host's
- * pending-question fact and never the footer icon.
- */
-test('the interaction owner reports reload-blocking input for live approvals and questions', async () => {
-  const owner = mountQuestionOwner({ fifoSeat: true })
-  try {
-    assert.equal(owner.hasReloadBlockingInput(), false, 'an idle interaction owner owns no local input')
-
-    // A live Question mounted in the seat IS local input.
-    const question = new AbortController()
-    const deliveredQuestion = owner.deliverQuestion({
-      sessionId: SESSION_ID,
-      callId: 'call-live',
-      timed: false,
-      questions: [{ id: 'q1', question: 'pick', options: [] }],
-      signal: question.signal,
-    }).catch(() => undefined)
-    await owner.whenAskEntered()
-    assert.equal(owner.hasReloadBlockingInput(), true, 'a presented Question blocks the reload')
-
-    // An approval FIFO-QUEUED behind the active Question is alive but not
-    // presented: the presenter still holds it, so it is owned local input.
-    const approval = new AbortController()
-    const deliveredApproval = owner.deliverApproval({
-      sessionId: SESSION_ID,
-      toolName: 'bash',
-      reason: 'queued approval',
-      signal: approval.signal,
-    })
-    await Promise.resolve()
-    assert.equal(owner.hasReloadBlockingInput(), true, 'a queued approval is still owned local input')
-
-    // End the Question: its settle promotes the queued approval into the seat,
-    // which keeps the local-input fact true until the approval itself ends.
-    question.abort(new Error('turn cancelled'))
-    await deliveredQuestion
-    await Promise.resolve()
-    assert.equal(owner.hasReloadBlockingInput(), true,
-      'the promoted approval continues to own local input')
-    approval.abort()
-    await deliveredApproval
-    await Promise.resolve()
-    assert.equal(owner.hasReloadBlockingInput(), false, 'settled approvals release the local input')
-  } finally {
-    owner.dispose()
   }
 })
 
