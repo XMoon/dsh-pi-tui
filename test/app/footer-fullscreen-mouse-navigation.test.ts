@@ -1180,6 +1180,50 @@ test('an approval seat and the passthrough search box block background footer cl
   }
 })
 
+test('Save Location blocks Footer navigation until the seat is restored', async () => {
+  const h = await startHarness({ jobs: [] })
+  try {
+    const model = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(model, 'the model placement is painted before Save Location')
+    press(h.vt, model.x, model.row)
+    const save = h.app.askSaveLocation(
+      { title: 'Save session archive', filename: 'session-export.zip', initialDirectory: './' },
+      {
+        resolveDirectory: () => '/tmp',
+        isDirectory: () => true,
+        targetExists: () => false,
+        complete: async () => null,
+      },
+    )
+    // The new owner is committed synchronously, before its first paint.
+    release(h.vt, model.x, model.row)
+    assert.equal(h.modelOpens(), 0, 'a Save owner taking the seat retires the pending navigation')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.ok(screen(h.vt).includes('session-export.zip'), 'Save Location owns the painted seat')
+    const blocked = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(blocked, 'the model placement remains visible behind Save Location')
+    click(h.vt, blocked.x, blocked.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 0, 'the painted Footer target cannot reach the model opener')
+    assert.equal(h.loads().length, 0, 'no directory read ran behind Save Location')
+    h.vt.sendInput('\x1b')
+    assert.deepEqual(await save, { kind: 'cancelled' }, 'Esc cancels the real Save Location prompt')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(restored, 'the model target is painted after restoring the seat')
+    click(h.vt, restored.x, restored.row)
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'the fresh click opens exactly one picker')
+    assert.equal(h.loads().length, 1, 'the registered command reads exactly once')
+    assert.ok(screen(h.vt).includes('Models'), 'the picker is visible after recovery')
+  } finally {
+    h.dispose()
+  }
+})
+
 test('a synchronous recompose retires the release before the next repaint', async () => {
   const h = await startHarness()
   try {

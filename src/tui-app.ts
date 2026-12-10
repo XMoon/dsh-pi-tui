@@ -16447,7 +16447,7 @@ export class TuiApp {
     // The transcript-search box's passthrough exception belongs to transcript
     // inspection ONLY: any visible modal — search included — blocks footer
     // navigation, as does a non-capturing overlay actually painted here.
-    if (this.activeQuestions !== undefined || this.approvals.isActive()) return undefined
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return undefined
     if (this.overlayBroker.hasVisibleModalOverlay()) return undefined
     if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return undefined
     if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return undefined
@@ -16489,7 +16489,7 @@ export class TuiApp {
     if (painted.subjectKind !== 'main') return
     if (this.statusStore.snapshot().view.subject.kind !== 'main') return
     if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return
-    if (this.activeQuestions !== undefined || this.approvals.isActive()) return
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return
     if (this.overlayBroker.hasVisibleModalOverlay()) return
     if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return
     // The release must be the SAME cell of the SAME hit the press resolved.
