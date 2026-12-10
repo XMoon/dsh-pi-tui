@@ -4,12 +4,12 @@
  * host's input path — render/input/focus/blur/invalidate, hide/show,
  * fullscreen migration, surface dispose, and the capture ladder position
  * (after host capturing flows + reserved keys, before the editor).
- * @module @xmoon76/dsh-pi-tui/advanced-interactive.test
+ * @module @xmoon76/dsh-pi-tui/advanced-interactive.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { AdvancedInputRegistry } from '../../src/extension/internal/advanced-input.ts'
 import { normalizeInputEvent } from '../../src/extension/internal/input-events.ts'
 import type { AdvancedInputEvent, AdvancedInteractiveComponent } from '../../src/extension/advanced-types.ts'
@@ -157,6 +157,9 @@ test('interactive overlay: a throwing render/input callback is isolated (the hos
   lease.invalidate()
   await vt.waitForRender()
   lease.close()
+  vt.sendInput('q')
+  await vt.waitForRender()
+  assert.equal(app.seatTextForTest(), 'q')
   app.stop()
 })
 
@@ -781,30 +784,6 @@ test('a hidden middle overlay reparents to its graph owner across a question rou
   app.stop()
 })
 
-test('an advanced overlay blur() intent survives a fullscreen swap', async () => {
-  const { vt, app } = await appWithTasksTrigger()
-  const component = interactiveComponent({ text: () => 'advanced A' })
-  const a = app.showAdvancedInteractiveOverlay(component)
-  await vt.waitForRender()
-  assert.equal(a.focused, true)
-  a.blur()
-  await vt.waitForRender()
-  assert.equal(a.focused, false, 'blur() releases the keyboard')
-  assert.equal(app.focusSeatForTest(), 'editor')
-
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  app.setFullscreen(false)
-  await vt.waitForRender()
-
-  assert.equal(a.focused, false, 'the blur intent must survive the fullscreen remount')
-  assert.equal(app.focusSeatForTest(), 'editor')
-  assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
-    'physical focus stays with the editor after the remount')
-  a.close()
-  app.stop()
-})
-
 test('a fullscreen swap preserves a mixed-type stack (advanced below stable)', async () => {
   const { vt, app } = await appWithTasksTrigger()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
@@ -852,34 +831,6 @@ test('a fullscreen swap preserves a mixed-type stack (stable below advanced)', a
   assert.equal(b.focused, true)
   b.close()
   a.close()
-  app.stop()
-})
-
-test('a fullscreen swap keeps a nonCapturing HUD above a capturing overlay', async () => {
-  const { vt, app } = await appWithTasksTrigger()
-  const a = app.showAdvancedInteractiveOverlay(interactiveComponent({ text: () => 'advanced A' }))
-  await vt.waitForRender()
-  const hud = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'notice HUD' }] }, { nonCapturing: true })
-  await vt.waitForRender()
-  // The nonCapturing HUD neither hides nor unfocuses the capturing overlay.
-  assert.equal(app.overlayGraphState().handles, 2)
-  assert.equal(app.overlayGraphState().dependents, 0, 'a nonCapturing HUD never hides a capturing overlay')
-  assert.equal(a.focused, true, 'the capturing overlay owns the keyboard')
-
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  app.setFullscreen(false)
-  await vt.waitForRender()
-
-  // Re-mounting in global order (A before the HUD) preserves the pair; a
-  // type-grouped remount would mount the HUD first and let A hide it.
-  assert.equal(app.overlayGraphState().handles, 2, 'both overlays survive the swap')
-  assert.equal(app.overlayGraphState().dependents, 0, 'the HUD must NOT be hidden by the remount')
-  assert.equal(a.focused, true, 'A keeps the keyboard after the swap')
-  assert.equal(app.focusSeatForTest(), 'overlay')
-  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 1, 'the HUD lease survives')
-  a.close()
-  hud.close()
   app.stop()
 })
 
@@ -1005,32 +956,6 @@ test('an explicit focus() of a nonCapturing advanced overlay fences the editor',
   app.stop()
 })
 
-test('an approval rebuild across a fullscreen swap restores the overlay beneath it', async () => {
-  const { vt, app } = await appWithTasksTrigger()
-  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
-  const view = (): string => vt.getViewport().map(strip).join('\n')
-  const a = app.showAdvancedInteractiveOverlay(interactiveComponent({ text: () => 'advanced A' }))
-  await vt.waitForRender()
-  const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
-  await vt.waitForRender()
-  assert.ok(view().includes('bash'), `the approval must be visible:\n${view()}`)
-  assert.equal(a.focused, false, 'the approval owns the keyboard')
-
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  app.setFullscreen(false)
-  await vt.waitForRender()
-  assert.ok(view().includes('bash'), `the approval must survive the swap:\n${view()}`)
-
-  vt.sendInput('\x1b') // cancel the approval
-  await approval.catch(() => {})
-  await vt.waitForRender()
-  assert.ok(view().includes('advanced A'), `A must be restored:\n${view()}`)
-  assert.equal(a.focused, true, 'A reclaims the keyboard')
-  a.close()
-  app.stop()
-})
-
 test('a fullscreen swap keeps a nonCapturing HUD visually above the focused overlay', async () => {
   const { vt, app } = await appWithTasksTrigger()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
@@ -1049,6 +974,8 @@ test('a fullscreen swap keeps a nonCapturing HUD visually above the focused over
   await vt.waitForRender()
 
   assert.equal(a.focused, true, 'A keeps the keyboard')
+  assert.equal(app.overlayGraphState().handles, 2)
+  assert.equal(app.ownedExtensionOverlayLeasesForTest(), 1)
   assert.ok(view().includes('HHHHHHH'), `the HUD must remain visually on top after the swap:\n${view()}`)
   assert.ok(!view().includes('AAAAAAA'), `A must not jump to the visual front:\n${view()}`)
   assert.equal(app.overlayGraphState().dependents, 0)
@@ -1239,6 +1166,9 @@ test('an internal restore never fabricates focus transitions (question / save / 
     { focus: 1, blur: 1 },
     'a fullscreen swap must not fabricate a focus transition on a blurred overlay',
   )
+  assert.equal(fsOverlay.focused, false)
+  assert.equal(app.focusSeatForTest(), 'editor')
+  assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component)
   fsOverlay.close()
   app.stop()
 })
@@ -1256,6 +1186,7 @@ test('an approval-preserving fullscreen swap never fabricates focus transitions 
   assert.equal(component.blurCount, 1, 'the approval blurs A exactly once')
   assert.notEqual(app.approvalFrameForTest(), undefined, 'one live approval frame')
   const approvalFrame = app.approvalFrameForTest()
+  assert.ok(vt.getViewport().join('\n').includes('Approve bash?'))
 
   for (let i = 0; i < 2; i += 1) {
     app.setFullscreen(true)
@@ -1267,6 +1198,7 @@ test('an approval-preserving fullscreen swap never fabricates focus transitions 
       { focus: 1, blur: 1 },
       'an approval-preserving fullscreen swap must not fabricate focus transitions on A',
     )
+    assert.ok(vt.getViewport().join('\n').includes('Approve bash?'))
     assert.equal(app.approvalFrameForTest(), approvalFrame,
       'each swap re-projects the SAME seat frame, never rebuilds/accumulates it')
   }
@@ -1276,6 +1208,7 @@ test('an approval-preserving fullscreen swap never fabricates focus transitions 
   await vt.waitForRender()
   assert.equal(app.approvalFrameForTest(), undefined, 'settling the approval releases its frame')
   assert.equal(a.focused, true, 'A is restored after the approval is cancelled')
+  assert.ok(vt.getViewport().join('\n').includes('advanced A'))
   a.close()
   app.stop()
 })
