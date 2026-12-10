@@ -452,9 +452,9 @@ machines or Node versions.
 Surviving regression gates are structural:
 
 - structural work counters and ordered production call traces (for example
-  `test/app/transcript-history-extension.test.ts` asserts
+  `test/app/transcript-history-extension.vitest.ts` asserts
   `moveOlder → capture → repaint → restore:top`, not a threshold;
-  `test/client/fullscreen-scroll-geometry-epoch.test.ts` pins the row-map contract);
+  `test/client/fullscreen-scroll-geometry-epoch.vitest.ts` pins the row-map contract);
 - `DSH_TUI_SCROLL_PROFILE=1` emits one diagnostic line per coalesced scroll frame
   (latency, write, snapshot stages, bytes, rowsRW) — through the protected
   role log while an interactive terminal scope exists, otherwise stderr;

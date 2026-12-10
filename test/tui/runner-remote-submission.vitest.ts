@@ -447,7 +447,7 @@ test('shell (Remote): `!!` and `!` execute in the effective Host working directo
   await waitForViewport(fixture, 'the folded Remote `!!` output card', view =>
     view.includes('$ pwd; echo remote-shell-local-marker') && view.includes('[exit 0]'))
 
-  // The default card is folded (local-shell-card.test.ts owns that display
+  // The default card is folded (local-shell-card.vitest.ts owns that display
   // contract): the command output is reachable through the existing Ctrl+O
   // expansion, not through the folded header/outcome rows. The expanded body
   // renders the command row immediately followed by the captured stdout and

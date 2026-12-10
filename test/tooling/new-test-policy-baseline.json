@@ -37,8 +37,6 @@
     "app/tern-tsp-renderer-selection.test.ts": 4,
     "app/tern-tsp-session-browser-direct.vitest.ts": 4,
     "app/vim-fixture.test.ts": 1,
-    "app/workflow-ui.test.ts": 1,
-    "client/fullscreen-scroll-geometry-epoch.test.ts": 2,
     "client/history-panel.test.ts": 50,
     "client/image-collapse.test.ts": 1,
     "client/local-shell-sandbox.test.ts": 5,
@@ -47,10 +45,8 @@
     "domain/footer-command-item-runtime.test.ts": 3,
     "domain/footer-command-runner.test.ts": 6,
     "domain/footer-configurator-ui.test.ts": 17,
-    "domain/rendering.test.ts": 1,
     "domain/runner-direct-working-directory.test.ts": 7,
     "domain/runner-session-navigation.vitest.ts": 62,
-    "domain/transcript-search-split-rebind.test.ts": 2,
     "extension/extension-focus-seat.test.ts": 92,
     "extension/extension-layout-budget.test.ts": 24,
     "extension/keybinding-integration.test.ts": 1,
@@ -71,8 +67,6 @@
     "runtime/direct/tern-tsp-preset-runner.test.ts": 12,
     "runtime/direct/tern-tsp-session-browser-commands.vitest.ts": 3,
     "tooling/new-test-policy.vitest.mjs": 2,
-    "tui/activity-clock.test.ts": 2,
-    "tui/focus-anchor.test.ts": 1,
     "tui/model-picker.test.ts": 77,
     "tui/runner-remote-submission.vitest.ts": 1,
     "tui/runner-viewer-task-integration.vitest.ts": 134,
@@ -80,7 +74,6 @@
     "tui/terminal-title.test.ts": 2,
     "tui/tern-tsp-editor-input.test.ts": 43,
     "tui/tern-tsp-submission.test.ts": 47,
-    "tui/transcript-search-runner.test.ts": 5,
     "tui/viewer-subject-bar-fullscreen.test.ts": 1
   }
 }

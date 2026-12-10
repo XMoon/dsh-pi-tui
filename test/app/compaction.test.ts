@@ -53,14 +53,6 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-/** A structural compaction event (dsh-compaction is not a peer). */
-function compactionEvent(
-  type: 'compaction/start' | 'compaction/summary' | 'compaction/end',
-  data: Record<string, unknown>,
-): never {
-  return { type, seq: 1, time: 1, data } as never
-}
-
 function startApp(): { vt: VirtualTerminal; app: TuiApp } {
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -68,82 +60,6 @@ function startApp(): { vt: VirtualTerminal; app: TuiApp } {
   startedApps.add(app)
   return { vt, app }
 }
-
-test('the transcript folds compaction/start + summary + end into one card', () => {
-  const folder = new TranscriptFolder()
-  folder.apply([compactionEvent('compaction/start', { compactionId: 'c1', turn: null })])
-  let messages = folder.messages()
-  assert.equal(messages.length, 1)
-  const running = messages[0]!
-  assert.equal(running.kind, 'compaction')
-  if (running.kind !== 'compaction') return
-  assert.equal(running.running, true, 'the card starts in-progress')
-
-  folder.apply([compactionEvent('compaction/summary', {
-    compactionId: 'c1',
-    summary: [{ type: 'text', text: 'the summary body' }],
-    shadowedSeqs: [1, 2, 3],
-    shadowedTokenCount: 4200,
-  })])
-  messages = folder.messages()
-  const filled = messages[0]!
-  assert.equal(filled.kind, 'compaction')
-  if (filled.kind !== 'compaction') return
-  assert.equal(filled.text, 'the summary body')
-  assert.equal(filled.items, 3)
-  assert.equal(filled.tokens, 4200)
-
-  folder.apply([compactionEvent('compaction/end', { compactionId: 'c1', turn: null })])
-  messages = folder.messages()
-  const settled = messages[0]!
-  assert.equal(settled.kind, 'compaction')
-  if (settled.kind !== 'compaction') return
-  assert.equal(settled.running, false, 'the end settles the card')
-  assert.equal(settled.error, undefined)
-})
-
-test('a compaction/end with an error marks the card failed', () => {
-  const folder = new TranscriptFolder()
-  folder.apply([compactionEvent('compaction/start', { compactionId: 'c1', turn: null })])
-  folder.apply([compactionEvent('compaction/end', { compactionId: 'c1', turn: null, error: 'llm failed' })])
-  const card = folder.messages()[0]!
-  assert.equal(card.kind, 'compaction')
-  if (card.kind !== 'compaction') return
-  assert.equal(card.error, 'llm failed')
-})
-
-test('the compaction card renders title, counts and expandable body', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setTranscript([{
-    kind: 'compaction',
-    turn: 0,
-    text: 'the summary body',
-    items: 3,
-    tokens: 4200,
-  }])
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Context compacted'), `title missing:\n${view}`)
-  assert.ok(view.includes('Compacted 3 history items (~4200 tokens)'), `counts missing:\n${view}`)
-
-  // Expand (Ctrl+O) reveals the summary body.
-  vt.sendInput('\x0f')
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(view.includes('the summary body'), `expanded body missing:\n${view}`)
-  app.stop()
-})
-
-test('a failed compaction card renders the failure title', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setTranscript([{ kind: 'compaction', turn: 0, text: '', items: 0, tokens: 0, error: 'llm failed' }])
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Compaction failed'), `failure title missing:\n${view}`)
-  app.stop()
-})
 
 test('the working row shows "Working... · Compacting context…" while compacting', async () => {
   const { vt, app } = startApp()
@@ -285,29 +201,6 @@ test('foldCompactionEvent ignores unrelated events', () => {
   const state = { id: 'c1' as string | undefined }
   const folded = foldCompactionEvent(state, { type: 'turn/end', data: {} })
   assert.deepEqual(folded, { id: 'c1', active: false, clear: false, notify: undefined } satisfies CompactionFold)
-})
-
-test('a session/end-seed settles stale open compaction cards', () => {
-  const folder = new TranscriptFolder()
-  // The seed's unclosed compaction/start, then the seed boundary: the
-  // card must settle (never a forever-running "Compacting context…").
-  folder.apply([compactionEvent('compaction/start', { compactionId: 'c1', turn: null })])
-  folder.apply([{ type: 'session/end-seed', seq: 2, time: 1, data: {} } as never])
-  const card = folder.messages()[0]!
-  assert.equal(card.kind, 'compaction')
-  if (card.kind !== 'compaction') return
-  assert.equal(card.running, false, 'the seed-boundary must settle the stale card')
-  assert.equal(card.error, undefined, 'a stale start is not a failure')
-  // A compaction started AFTER the boundary stays live until its end.
-  const folder2 = new TranscriptFolder()
-  folder2.apply([compactionEvent('compaction/start', { compactionId: 'c1', turn: null })])
-  folder2.apply([{ type: 'session/end-seed', seq: 2, time: 1, data: {} } as never])
-  folder2.apply([compactionEvent('compaction/start', { compactionId: 'c2', turn: null })])
-  const live = folder2.messages()
-  assert.equal(live.length, 2, 'the live compaction adds its own card')
-  const second = live[1]!
-  assert.equal(second.kind, 'compaction')
-  if (second.kind === 'compaction') assert.equal(second.running, true)
 })
 
 test('a turn end while compacting keeps the working row and label live', async () => {
