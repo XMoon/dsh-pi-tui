@@ -270,6 +270,7 @@ test('the first real turn retires Welcome and its Resume entry opens the persist
     assert.equal(reads.listStarts.length, after, 'the retired CTA cannot list for the new subject')
     assert.deepEqual(opened, [target], 'one activation opens exactly the selected Direct session')
   } finally {
+    // reason: fixture-owned teardown drain releases the pane and fibers; not a fact observation.
     await fixture.settle()
   }
 })
