@@ -7488,6 +7488,14 @@ export class TuiApp {
       if (wasExitArmed && footerFramesWereCurrent && mouse !== undefined && !mouse.release && mouse.button === 0) {
         this.rebasePointerFrameAfterExitClear(mouse)
       }
+      // A newly admitted Footer navigation press is not a continuation of
+      // text selection. Retire the fork's previous click history BEFORE its
+      // viewport listener classifies the press (including a prior blocked
+      // background click behind a modal). The actual press/release callbacks
+      // still own the gesture and re-prove admission.
+      if (mouse !== undefined && !mouse.release && mouse.button === 0) {
+        this.resolveFooterPress(mouse.x, mouse.y)?.screen.resetTextSelection()
+      }
       return undefined
     }
     // FOCUS reports (CSI ? 1004 — ESC[I/ESC[O) are handled HOST-SIDE,
@@ -16417,31 +16425,36 @@ export class TuiApp {
    * truncated/dropped item, child-subject, command-mode, blocked owner) is
    * inert and never falls through to the transcript/todo ladder. */
   private beginFooterPress(x: number, y: number): boolean {
+    if (!this.isInertFooterClickCell(x, y)) return false
+    this.footerPressGesture = this.resolveFooterPress(x, y)
+    return true
+  }
+
+  /** Shared, read-only admission for the pre-viewport selection reset and
+   * the actual press callback. Only a current navigation target is eligible;
+   * neither a modal's own text nor ordinary transcript selection is reset. */
+  private resolveFooterPress(x: number, y: number): FooterPressGesture | undefined {
     const painted = this.footerPaintedProjection
-    if (painted === undefined) return false
-    if (this.fullscreen !== painted.screen || this.activeScreen !== painted.screen) return false
-    if (this.terminal.columns !== painted.columns || this.terminal.rows !== painted.termRows) return false
-    const inBox = y >= painted.top && y < painted.top + painted.height
-      && x >= painted.left && x < painted.left + painted.width
-    if (!inBox) return false
+    if (painted === undefined || !this.isInertFooterClickCell(x, y)) return undefined
     // A composition newer than the painted frame consumes the press without
     // starting a gesture: the press may never name a hit of a footer the
     // app has already replaced on its side.
     const pending = this.footerPendingProjection
-    if (pending === undefined || pending.revision !== painted.revision) return true
+    if (pending === undefined || pending.revision !== painted.revision) return undefined
     // Inside the painted footer box the press is CONSUMED even when no hit
     // applies: the footer is not a transcript surface.
-    if (painted.subjectKind !== 'main') return true
+    if (painted.subjectKind !== 'main') return undefined
     // The transcript-search box's passthrough exception belongs to transcript
     // inspection ONLY: any visible modal — search included — blocks footer
     // navigation, as does a non-capturing overlay actually painted here.
-    if (this.overlayBroker.hasVisibleModalOverlay()) return true
-    if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return true
-    if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return true
+    if (this.activeQuestions !== undefined || this.approvals.isActive()) return undefined
+    if (this.overlayBroker.hasVisibleModalOverlay()) return undefined
+    if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return undefined
+    if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return undefined
     const hit = painted.hits.find(candidate =>
       candidate.row === y && x >= candidate.startCol && x < candidate.endCol)
-    if (hit === undefined) return true
-    this.footerPressGesture = {
+    if (hit === undefined) return undefined
+    return {
       screen: painted.screen,
       compositionRevision: painted.revision,
       subjectKind: 'main',
@@ -16455,7 +16468,6 @@ export class TuiApp {
       columns: painted.columns,
       termRows: painted.termRows,
     }
-    return true
   }
 
   /** PR3: complete (or reject) the ONE footer press gesture. The gesture is

@@ -103,6 +103,7 @@ interface Harness {
   /** The registered `/model` command's own read owner: how many directory
    * reads the real handler started. */
   readonly loads: () => readonly string[]
+  readonly modelOpens: () => number
   /** Whether the REAL `/model` registration is live (the release path's
    * availability fact). */
   readonly modelRegistered: () => boolean
@@ -570,6 +571,7 @@ async function startHarness(options: {
     app,
     commitStatus: (patch: Record<string, unknown>) => { surface.commitStatus(patch as never, {}, undefined) },
     loads: () => [...reads],
+    modelOpens: () => openCount,
     /** Whether the REAL `/model` registration is live (the release path's
      * availability fact). */
     modelRegistered: () => command.modelPickerAvailable(),
@@ -1030,7 +1032,7 @@ test('a same-geometry footer content change retires the release through the revi
   }
 })
 
-test('a second click while the picker is up opens no second panel', async () => {
+test('a blocked background click does not prevent reopening the dismissed model picker', async (t) => {
   const h = await startHarness()
   try {
     const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
@@ -1038,10 +1040,38 @@ test('a second click while the picker is up opens no second panel', async () => 
     click(h.vt, cell.x, cell.row)
     await h.vt.waitForRender()
     await h.vt.waitForRender()
+    assert.ok(screen(h.vt).includes('Models'), 'the first click opened the picker')
+    assert.equal(h.modelOpens(), 1)
     assert.equal(h.loads().length, 1)
-    click(h.vt, cell.x, cell.row)
+    // Keep the two input deliveries inside the same multi-click window,
+    // regardless of render scheduling. All rendering and input routing are real.
+    const blockedAt = Date.now()
+    const blockedClock = t.mock.method(Date, 'now', () => blockedAt)
+    try {
+      click(h.vt, cell.x, cell.row)
+    } finally {
+      blockedClock.mock.restore()
+    }
     await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'the modal picker owns the pointer; no second open ran')
     assert.equal(h.loads().length, 1, 'the modal picker owns the pointer; no second read ran')
+    h.vt.sendInput('\x1b')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.ok(!screen(h.vt).includes('Models'), 'Esc dismissed the picker')
+    const restored = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.deepEqual(restored, cell, 'the same footer target is painted again')
+    const freshClock = t.mock.method(Date, 'now', () => blockedAt + 1)
+    try {
+      click(h.vt, cell.x, cell.row)
+    } finally {
+      freshClock.mock.restore()
+    }
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 2, 'the fresh click opens exactly one new picker')
+    assert.equal(h.loads().length, 2, 'the registered handler starts exactly one new read')
+    assert.ok(screen(h.vt).includes('Models'), 'the model picker is visible again')
   } finally {
     h.dispose()
   }
