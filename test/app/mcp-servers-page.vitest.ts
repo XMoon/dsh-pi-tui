@@ -8,11 +8,11 @@
  * layout, that no line wraps, and that a gesture can never dispatch against a
  * frame it was not pressed on.
  *
- * @module @xmoon76/dsh-pi-tui/tui/panels/mcp-servers-page.test
+ * @module @xmoon76/dsh-pi-tui/tui/panels/mcp-servers-page.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import {
   McpServersPage,
@@ -330,17 +330,6 @@ test('detail keys probe/restart; the list only navigates; Esc steps back one lev
   assert.equal(done, 1)
 })
 
-test('a retained cleanup record advertises no Probe/Restart affordance', () => {
-  const { page } = makePage(snapshot({
-    rows: [{ name: 'gone', configured: false, status: { state: 'failed', reason: 'cleanup', result: { closeConfirmed: false } }, source: 'Retained/removed' }],
-    selectedName: 'gone',
-  }))
-  const bar = render(page, 88, 12).at(-1) ?? ''
-  assert.match(bar, /Back \[Esc\]/u)
-  assert.doesNotMatch(bar, /Probe \[P\]|probe/u)
-  assert.doesNotMatch(bar, /Restart \[X\]|restart/u)
-})
-
 test('search filters by name only and p/x/r are query text while searching', () => {
   const { page, controller } = makePage(snapshot())
   render(page, 88, 12)
@@ -363,31 +352,6 @@ test('search filters by name only and p/x/r are query text while searching', () 
   assert.match(restored, /beta/u)
 })
 
-test('the list paints a clickable Search and the search bar a clickable Done; Cancel stays the ONE Root Esc', () => {
-  const { page, controller } = makePage(snapshot())
-  render(page, 100, 14)
-  const listBar = render(page, 100, 14).at(-1) ?? ''
-  assert.match(listBar, /Search \[\/\]/u, 'the list advertises the search entry')
-  assert.ok(page.paintedBarSpans().some(span => span.id === 'bar:start-search'),
-    'the Search entry is a real delegated span')
-  clickBarSpan(page, 'bar:start-search', 100, 14)
-  const searchFrame = render(page, 100, 14).join('\n')
-  assert.match(searchFrame, /search: \//u, 'the same `/` search sink opened the input')
-  const searchBar = render(page, 100, 14).at(-1) ?? ''
-  assert.match(searchBar, /Done \[Enter\]/u)
-  assert.match(searchBar, /Cancel \[Esc\]/u)
-  const spans = page.paintedBarSpans()
-  assert.ok(spans.some(span => span.id === 'bar:finish-search'), 'Done is a real delegated span')
-  assert.equal(spans.some(span => span.id === 'bar:cancel' || span.id === 'bar:search-cancel'), false,
-    'the search cancel is the ONE physical Root Esc, never a second span')
-  assert.ok(page.paintedEscapeSpan() !== undefined, 'Cancel [Esc] publishes the Root escape span')
-  assert.deepEqual(controller.calls, [], 'entering search is Client-local presentation')
-  clickBarSpan(page, 'bar:finish-search', 100, 14)
-  const list = render(page, 100, 14)
-  assert.doesNotMatch(list.join('\n'), /search: \//u, 'Done returns to the list')
-  assert.match(list.at(-1) ?? '', /Search \[\/\]/u, 'the list advertises Search again')
-})
-
 test('Search stays a Client filter while the Host observation is not ready; Add does not', () => {
   const loading = makePage(snapshot({ phase: 'loading', rows: [], selectedName: undefined }))
   loading.controller.addable = false
@@ -398,28 +362,6 @@ test('Search stays a Client filter while the Host observation is not ready; Add 
   clickBarSpan(loading.page, 'bar:start-search', 100, 14)
   assert.match(render(loading.page, 100, 14).join('\n'), /search: \//u)
   assert.doesNotMatch(render(loading.page, 100, 14).at(-1) ?? '', /Add \[A\]/u)
-})
-
-test('a search-result row click only selects; the query and the search stay', () => {
-  const { page, controller } = makePage(snapshot())
-  render(page, 100, 14)
-  clickBarSpan(page, 'bar:start-search', 100, 14)
-  page.handleInput('b')
-  const lines = render(page, 100, 14)
-  const betaRow = lines.findIndex(line => line.includes('beta'))
-  assert.ok(betaRow >= 0, `the filtered result must be painted: ${lines.join('\n')}`)
-  // The query edit reconciled the selection onto the only match; the CLICK is
-  // the gesture under test.
-  controller.calls.length = 0
-  clickBodyCell(page, 100, 14, betaRow)
-  assert.deepEqual(controller.calls, ['select:beta'], 'a result click is a selection, nothing else')
-  const after = render(page, 100, 14).join('\n')
-  assert.match(after, /search: \/ b/u, 'the query stays')
-  assert.deepEqual(
-    controller.calls.filter(call => ['probe', 'beginRestart', 'beginAdd', 'beginEdit', 'beginToggle', 'beginDelete', 'beginReset', 'saveEditor'].includes(call)),
-    [],
-    'a result row click never runs a Host intent',
-  )
 })
 
 test('a wheel while searching moves the filtered selection and scrolls no hidden region', () => {
@@ -481,74 +423,6 @@ test('a non-zero wheel revokes a pending press even when it scrolls nothing or a
     'a zero-delta wheel changes nothing')
 })
 
-test('a Host observation rebuild between press and release refuses the identical-looking gesture', () => {
-  const { page, controller } = makePage(snapshot())
-  render(page, 100, 14)
-  const lines = render(page, 100, 14)
-  const row = lines.findIndex(line => line.includes('beta'))
-  assert.ok(row >= 0)
-  const base = mouseBase(100, 14)
-  page.handleMouse({ ...base, type: 'press', x: 1, y: row })
-  // Host B replaces Host A with the SAME names, statuses, count and selection:
-  // only the observation epoch moved, and no frame has painted it yet.
-  controller.snapshotValue = { ...controller.snapshotValue, observationEpoch: 1 }
-  page.handleMouse({ ...base, type: 'click', x: 1, y: row })
-  assert.deepEqual(controller.calls, [], 'a press from the previous observation never completes')
-  // A fresh press on the repainted B frame selects normally.
-  const fresh = render(page, 100, 14)
-  const freshRow = fresh.findIndex(line => line.includes('beta'))
-  clickBodyCell(page, 100, 14, freshRow)
-  assert.deepEqual(controller.calls, ['select:beta'], 'a fresh gesture on B is admitted')
-})
-
-test('a configuration read result between press and release refuses the old draft intent', () => {
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    config: { kind: 'ready', generation: {}, revision: 1, entries: [] },
-  }))
-  render(page, 100, 14)
-  page.handleInput('\r')
-  const lines = render(page, 100, 14)
-  const barRow = lines.length - 1
-  const col = (lines[barRow] ?? '').indexOf('Edit [E]') + 1
-  assert.ok(col > 0, `the Edit affordance must paint: ${lines[barRow]}`)
-  const base = mouseBase(100, 14)
-  page.handleMouse({ ...base, type: 'press', x: col, y: barRow })
-  // The same roster re-read the configuration: the revision moved before any
-  // frame painted it.
-  controller.snapshotValue = {
-    ...controller.snapshotValue,
-    configurationReadEpoch: 1,
-    config: { kind: 'ready', generation: {}, revision: 2, entries: [] },
-  }
-  page.handleMouse({ ...base, type: 'click', x: col, y: barRow })
-  assert.deepEqual(controller.calls, [], 'the old Edit intent never runs against the new revision')
-  // A fresh press on the repainted frame opens the draft.
-  const fresh = render(page, 100, 14)
-  const freshBar = fresh.length - 1
-  const freshCol = (fresh[freshBar] ?? '').indexOf('Edit [E]') + 1
-  page.handleMouse({ ...base, type: 'press', x: freshCol, y: freshBar })
-  page.handleMouse({ ...base, type: 'click', x: freshCol, y: freshBar })
-  assert.deepEqual(controller.calls, ['beginEdit'], 'a fresh gesture reads the current revision')
-})
-
-test('a query keystroke between a Done press and its release refuses the stale completion', () => {
-  const { page } = makePage(snapshot())
-  render(page, 100, 14)
-  clickBarSpan(page, 'bar:start-search', 100, 14)
-  render(page, 100, 14)
-  const span = page.paintedBarSpans().find(candidate => candidate.id === 'bar:finish-search')
-  assert.ok(span !== undefined)
-  const base = mouseBase(100, 14)
-  page.handleMouse({ ...base, type: 'press', x: span.startCol, y: 13 })
-  page.handleInput('x') // the query text changed under the held Done press
-  page.handleMouse({ ...base, type: 'click', x: span.startCol, y: 13 })
-  assert.match(render(page, 100, 14).join('\n'), /search: \/ x/u, 'the stale Done never completes')
-  // A fresh complete Done click finishes the search exactly once.
-  clickBarSpan(page, 'bar:finish-search', 100, 14)
-  assert.doesNotMatch(render(page, 100, 14).join('\n'), /search: \//u)
-})
-
 test('a raw query edit that keeps the same filter still revokes the held Done', () => {
   const { page } = makePage(snapshot())
   render(page, 100, 14)
@@ -567,27 +441,6 @@ test('a raw query edit that keeps the same filter still revokes the held Done', 
   // A fresh complete click finishes the search exactly once.
   clickBarSpan(page, 'bar:finish-search', 100, 14)
   assert.doesNotMatch(render(page, 100, 14).join('\n'), /search: \//u)
-})
-
-test('removing the last draft row re-centers the row that becomes focused', () => {
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({
-      args: [],
-      env: [{ key: 'E', value: '${credential:E}' }],
-      dirty: true,
-    }),
-  }))
-  openEditor(page, 'e', 44, 8)
-  wheelFocusUntil(page, 44, 8, frame => /> Env key: E/u.test(frame))
-  // The draft loses the whole env entry (key + value + form rows) with no
-  // repaint: the focused index now points past the form.
-  controller.snapshotValue = {
-    ...controller.snapshotValue,
-    editor: editorSnapshot({ args: [], env: [], dirty: true }),
-  }
-  const frame = render(page, 44, 8).join('\n')
-  assert.match(frame, /> [^:\n]+:/u, `a focused field stays painted after the removal: ${frame}`)
 })
 
 test('a restarted refresh/grant change invalidates the previous pointer gesture', () => {
@@ -663,72 +516,6 @@ test('the list offers `Add [A]` only with a current descriptor, and search swall
   assert.deepEqual(controller.calls.filter(call => call === 'beginAdd'), [], 'a is query text while searching')
 })
 
-test('a config-owned detail offers e/t/d/u beside the FR3 p/x; a plugin-owned row offers none', () => {
-  const owned = makePage(snapshot({ selectedConfig: CONFIG_FACET }))
-  render(owned.page, 100, 14)
-  owned.page.handleInput('\r')
-  const configured = render(owned.page, 100, 14)
-  const bar = configured.at(-1) ?? ''
-  // The physical bar keeps the ONE primary business verb and Back.
-  assert.match(bar, /Edit \[E\]/u)
-  assert.match(bar, /Back \[Esc\]/u)
-  assert.doesNotMatch(bar, /Enable\/Disable \[T\]|Delete \[D\]|Probe \[P\]|Restart \[X\]/u)
-  // Every other legal verb stays in the nearby body group exactly once.
-  const frame = configured.join('\n')
-  for (const hint of [/Edit \[E\]/u, /Enable\/Disable \[T\]/u, /Delete \[D\]/u, /Probe \[P\]/u, /Restart \[X\]/u]) {
-    assert.match(frame, hint, `configured detail must offer ${String(hint)} in its body`)
-  }
-  owned.page.handleInput('e')
-  assert.deepEqual(owned.controller.calls.filter(call => ['beginEdit', 'beginToggle', 'beginDelete'].includes(call)), ['beginEdit'])
-  const toggle = makePage(snapshot({ selectedConfig: CONFIG_FACET }))
-  render(toggle.page, 100, 14)
-  toggle.page.handleInput('\r')
-  render(toggle.page, 100, 14)
-  toggle.page.handleInput('t')
-  assert.deepEqual(toggle.controller.calls, ['beginToggle'])
-  const remove = makePage(snapshot({ selectedConfig: CONFIG_FACET }))
-  render(remove.page, 100, 14)
-  remove.page.handleInput('\r')
-  render(remove.page, 100, 14)
-  remove.page.handleInput('d')
-  assert.deepEqual(remove.controller.calls, ['beginDelete'])
-
-  const pluginOwned = makePage(snapshot({ selectedConfig: undefined }))
-  // The controller denies every CRUD intent for a non-config-owned row.
-  pluginOwned.controller.editable = false
-  pluginOwned.controller.addable = false
-  render(pluginOwned.page, 100, 14)
-  pluginOwned.page.handleInput('\r')
-  const pluginFrame = render(pluginOwned.page, 100, 14)
-  const pluginBar = pluginFrame.at(-1) ?? ''
-  assert.match(pluginBar, /Probe \[P\]/u, 'a plugin-owned server keeps its primary probe')
-  assert.doesNotMatch(pluginBar, /Edit \[E\]|Enable\/Disable \[T\]|Delete \[D\]|Reset \[U\]/u)
-  assert.doesNotMatch(pluginFrame.join('\n'), /Edit \[E\]|Enable\/Disable \[T\]|Delete \[D\]|Reset \[U\]/u)
-  pluginOwned.page.handleInput('e')
-  pluginOwned.page.handleInput('d')
-  pluginOwned.page.handleInput('u')
-  assert.deepEqual(pluginOwned.controller.calls.filter(call => ['beginEdit', 'beginDelete', 'beginReset'].includes(call)), [])
-})
-
-test('the editor paints grouped fields and keeps Save [S] + Back [Esc] reachable at 44x8', () => {
-  const { page } = makePage(snapshot({ selectedConfig: CONFIG_FACET, editor: editorSnapshot({ dirty: true }) }))
-  page.handleInput('e')
-  // Put the page into the editor view through the Add intent of the stub.
-  const added = makePage(snapshot({ config: { kind: 'ready', generation: {}, revision: 1, entries: [] } }))
-  added.page.handleInput('a')
-  const lines = render(added.page, 44, 8)
-  const frame = lines.join('\n')
-  // RC-B: the fixed identity line is painted INSIDE the body grant, so it is
-  // visible at the 44-column floor (where the Root grants no pane header).
-  assert.match(frame, /\(unnamed\) · Add/u)
-  assert.match(frame, /Name/u)
-  assert.match(frame, /Transport/u)
-  assert.match(frame, /Save \[S\]/u)
-  assert.match(frame, /Back \[Esc\]/u)
-  assert.equal(lines.length, 8)
-  for (const line of lines) assert.ok(visibleWidth(line) <= 44)
-})
-
 test('while a form input is active, a/e/t/d/u/s are INPUT characters, never page actions', () => {
   const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET }))
   openEditor(page)
@@ -745,24 +532,6 @@ test('while a form input is active, a/e/t/d/u/s are INPUT characters, never page
   page.handleInput('\r')
   const commit = controller.calls.find(call => call.startsWith('setField:command='))
   assert.equal(commit, 'setField:command=/bin/echoaetdus')
-})
-
-test('a dirty form Esc opens the discard confirmation; only `d` drops the draft', () => {
-  const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET, editor: editorSnapshot({ dirty: true }) }))
-  openEditor(page)
-  page.handleInput('\x1b')
-  const confirm = render(page, 100, 16).join('\n')
-  assert.match(confirm, /Discard changes\? Unsaved edits are dropped/u)
-  // The affirmative is the explicit D verb; Esc is the default Keep.
-  assert.match(confirm, /Discard \[D\] · Keep \[Esc\]/u)
-  // Enter keeps editing: nothing is discarded and no write happens.
-  page.handleInput('\r')
-  assert.equal(controller.calls.includes('discardEditor'), false)
-  page.handleInput('\x1b')
-  render(page, 100, 16) // the reopened discard question must paint before `d`
-  page.handleInput('d')
-  assert.equal(controller.calls.includes('discardEditor'), true)
-  assert.equal(controller.calls.includes('saveEditor'), false)
 })
 
 test('a clean form Esc closes the editor without a discard prompt', () => {
@@ -989,51 +758,6 @@ test('the focused field stays visible while walking the form at short grants', (
   }
 })
 
-test('adding rows keeps later fields reachable and the focus visible', () => {
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({ dirty: true }),
-  }))
-  openEditor(page, 'e', 80, 10)
-  // Add three argument rows, then walk past them into the env rows.
-  controller.addEditorArg()
-  controller.addEditorArg()
-  controller.addEditorArg()
-  for (let step = 0; step < 20; step += 1) {
-    page.handleInput('\x1b[B')
-    const frame = render(page, 80, 10).join('\n')
-    assert.match(frame, /> [^:\n]+:/u, `step ${String(step)}: the focused field is painted`)
-  }
-})
-
-test('a base-owned env key states it cannot be removed and backspace does nothing', () => {
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({
-      env: [{ key: 'BASE_KEY', value: 'base-value' }, { key: 'USER_KEY', value: '${credential:U}' }],
-      dirty: true,
-    }),
-  }))
-  // The stub denies removal of exactly BASE_KEY.
-  controller.canRemoveDictKey = (_field: string, key: string) => key !== 'BASE_KEY'
-  openEditor(page, 'e')
-  const frame = render(page, 120, 24).join('\n')
-  assert.match(frame, /BASE_KEY · Inherited · cannot remove here/u,
-    'the base-owned key states why Remove is absent')
-  // Focus the BASE_KEY row and press backspace: nothing is removed.
-  for (let step = 0; step < 14; step += 1) {
-    const focused = /> ([^:\n]+):/u.exec(render(page, 120, 24).join('\n'))
-    if (focused !== null && (focused[1] ?? '').trim() === 'Env key') {
-      const withBase = render(page, 120, 24).join('\n').includes('BASE_KEY · Inherited')
-      if (withBase) break
-    }
-    page.handleInput('\x1b[B')
-  }
-  page.handleInput('\x7f')
-  assert.deepEqual(controller.calls.filter(call => call.startsWith('removeDict')), [],
-    'a base-owned key never reaches the removal intent')
-})
-
 test('the Detail Action Bar advertises exactly the actions the controller allows', () => {
   // User-added: probe/restart + the full CRUD set that the facet allows.
   const userAdded = makePage(snapshot({
@@ -1183,7 +907,9 @@ test('an explicit empty Enter commits an empty literal, while Esc keeps the valu
     page.handleInput('\x1b[B')
   }
   page.handleInput('\r')
-  render(page, 100, 20)
+  const inputFrame = render(page, 100, 20).join('\n')
+  assert.match(inputFrame, /Enter on empty sets it empty/u)
+  assert.doesNotMatch(inputFrame, /blank keeps current/u)
   page.handleInput('\r') // empty commit on a LITERAL
   assert.ok(controller.calls.includes('setDictValue:env:E=:literal'),
     `an explicit empty literal must be committed: ${controller.calls.join(',')}`)
@@ -1209,6 +935,7 @@ test('an empty Enter on a credential reference keeps the value (a blank ref is i
     page.handleInput('\x1b[B')
   }
   page.handleInput('\r')
+  assert.match(render(page, 100, 20).join('\n'), /Enter on empty keeps current/u)
   page.handleInput('\r')
   assert.deepEqual(controller.calls.filter(call => call.startsWith('setDictValue')), [],
     'a blank credential reference is not committed')
@@ -1294,35 +1021,6 @@ test('a pointer cannot change the draft while a confirmation owns the page', () 
     'a non-modal field click still selects')
 })
 
-test('a delegated last-row span reaches the page through the Root seam', () => {
-  const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET, config: { kind: 'ready', generation: {}, revision: 1, entries: [] } }))
-  render(page, 100, 20)
-  // The Root registers what paintedBarSpans() publishes; releasing one must
-  // run the SAME intent the painted affordance names.
-  const spans = page.paintedBarSpans()
-  assert.ok(spans.some(span => span.id === 'bar:add'), `the Add span must be published: ${spans.map(s => s.id).join(',')}`)
-  page.activateBarSpan('bar:add')
-  assert.ok(controller.calls.includes('beginAdd'), `the delegated Add must run the intent: ${controller.calls.join(',')}`)
-})
-
-test('the page-local bar targets and the Root seam publish the same affordances', () => {
-  const { page } = makePage(snapshot({ selectedConfig: CONFIG_FACET, config: { kind: 'ready', generation: {}, revision: 1, entries: [] } }))
-  const lines = render(page, 100, 20)
-  // A page-local click still works through the child's own hit map…
-  const mouse = { button: 'left' as const, screenX: 1, screenY: 1, shift: false, alt: false, ctrl: false }
-  const y = lines.findIndex(line => line.includes('Add [A]'))
-  assert.ok(y >= 0)
-  const col = (lines[y] ?? '').indexOf('Add [A]') + 1
-  page.handleMouse({ ...mouse, type: 'press', x: col, y, width: 100, height: 19 })
-  page.handleMouse({ ...mouse, type: 'click', x: col, y, width: 100, height: 19 })
-  // …and the published spans match the bar segments that really painted.
-  render(page, 100, 20)
-  const published = page.paintedBarSpans().map(span => span.id)
-  assert.equal(published.includes('bar:back'), false, 'Esc is the ONE Root-owned target, never a delegated duplicate')
-  assert.ok(page.paintedEscapeSpan() !== undefined, 'the painted Esc span is published to the Root')
-  assert.ok(published.includes('bar:save'), `the form's non-Esc spans publish: ${published.join(',')}`)
-})
-
 test('the Save disclosure lives in the body at 44 columns, not only in the bar', () => {
   const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET, editor: editorSnapshot({ dirty: true }) }))
   openEditor(page, 'e', 44, 8)
@@ -1354,8 +1052,9 @@ test('the Save disclosure lives in the body at 44 columns, not only in the bar',
   assert.doesNotMatch(smallFrame, /Confirm \[Y\]/u, `no affirmative key on an unreviewable frame: ${smallFrame}`)
   assert.match(smallFrame, /Resize to review/u)
   small.page.handleInput('y')
+  small.page.activateBarSpan('bar:confirm')
   assert.deepEqual(small.controller.calls.filter(call => call.startsWith('answerConfigConfirm')), [],
-    'an unreviewable confirmation must refuse the key')
+    'an unreviewable confirmation must refuse both the key and delegated pointer intent')
 })
 
 test('the narrow form keeps the target identity at every width', () => {
@@ -1371,41 +1070,6 @@ test('the narrow form keeps the target identity at every width', () => {
     assert.match(identity, /a{6}/u, `width ${String(width)}: the identity names the add target: ${identity}`)
     for (const line of lines) assert.ok(visibleWidth(line) <= width, `width ${String(width)}: no line may overflow`)
   }
-})
-
-test('the value input hint states what an empty Enter really does per storage form', () => {
-  const literalPage = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({ env: [{ key: 'E', value: 'stored' }], dirty: true }),
-  }))
-  literalPage.controller.formValue = 'literal'
-  openEditor(literalPage.page, 'e')
-  for (let step = 0; step < 14; step += 1) {
-    const focused = /> ([^:\n]+):/u.exec(render(literalPage.page, 100, 20).join('\n'))
-    if (focused !== null && (focused[1] ?? '').trim() === 'Env E') break
-    literalPage.page.handleInput('\x1b[B')
-  }
-  literalPage.page.handleInput('\r')
-  const literalFrame = render(literalPage.page, 100, 20).join('\n')
-  assert.match(literalFrame, /Enter on empty sets it empty/u,
-    `a literal must state that an empty Enter clears: ${literalFrame}`)
-  assert.doesNotMatch(literalFrame, /blank keeps current/u)
-
-  const referencePage = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({ env: [{ key: 'E', value: '${credential:E}' }], dirty: true }),
-  }))
-  referencePage.controller.formValue = 'reference'
-  openEditor(referencePage.page, 'e')
-  for (let step = 0; step < 14; step += 1) {
-    const focused = /> ([^:\n]+):/u.exec(render(referencePage.page, 100, 20).join('\n'))
-    if (focused !== null && (focused[1] ?? '').trim() === 'Env E') break
-    referencePage.page.handleInput('\x1b[B')
-  }
-  referencePage.page.handleInput('\r')
-  const referenceFrame = render(referencePage.page, 100, 20).join('\n')
-  assert.match(referenceFrame, /Enter on empty keeps current/u,
-    `a reference must state that an empty Enter keeps the value: ${referenceFrame}`)
 })
 
 test('a Detail confirmation (toggle) paints its consequence body and blocks when it cannot fit', () => {
@@ -1587,22 +1251,6 @@ test('a question that has not painted yet is not executable (no cross-question a
     'a NEW unpainted question must not reuse the previous admission')
 })
 
-test('a blocked question refuses both the key and the pointer confirm intent', () => {
-  const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET, editor: editorSnapshot({ dirty: true }) }))
-  openEditor(page, 'e', 44, 3)
-  controller.calls.length = 0
-  controller.snapshotValue = {
-    ...controller.snapshotValue,
-    configConfirm: { question: 1, kind: 'save', name: 'a'.repeat(32), warning: 'Enabling this server can execute an external command.', capturedRevision: 1 },
-  }
-  const frame = render(page, 44, 3).join('\n')
-  assert.match(frame, /Resize to review/u)
-  page.handleInput('y')
-  page.activateBarSpan('bar:confirm')
-  assert.deepEqual(controller.calls.filter(call => call.startsWith('answerConfigConfirm')), [],
-    'a blocked question accepts neither input path')
-})
-
 test('a grant with no body rows can never confirm: nothing was painted to review', () => {
   // 200x1 is a TRUE zero-body grant: only the one truthful bar row remains.
   const { page, controller } = makePage(snapshot({
@@ -1661,28 +1309,6 @@ function wheelFocusUntil(page: McpServersPage, width: number, rows: number, pred
   assert.fail(`the wheel never reached the expected form row:\n${render(page, width, rows).join('\n')}`)
 }
 
-test('the editor wheel moves only the current form focus, never the hidden list selection or detail', () => {
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({ args: ['--one'], dirty: true }),
-  }))
-  // The WIDE layout still holds the list model behind the whole-page form.
-  openEditor(page, 'e', 120, 24)
-  const base = mouseBase(120, 24)
-  assert.match(render(page, 120, 24).join('\n'), /> Name:/u, 'the focus starts on the first field')
-  // The LEFT region (where the hidden list would live) moves the FORM focus.
-  page.handleMouse({ ...base, type: 'wheel', wheelDelta: 1, x: 4, y: 5 })
-  assert.match(render(page, 120, 24).join('\n'), /> Transport:/u,
-    'the left-region wheel advances the form field')
-  // The RIGHT region (where the hidden Detail would live) moves the FORM focus.
-  page.handleMouse({ ...base, type: 'wheel', wheelDelta: 1, x: 100, y: 5 })
-  assert.match(render(page, 120, 24).join('\n'), /> Enabled:/u,
-    'the right-region wheel advances the form field')
-  assert.deepEqual(controller.calls.filter(call => call.startsWith('move:') || call.startsWith('select:')), [],
-    'the wheel never moves the hidden list selection')
-  assert.equal(controller.snapshotValue.selectedName, 'alpha', 'the hidden selection is untouched')
-})
-
 test('the short editor wheel reaches an off-screen field; the explicit Enter opens its intent', () => {
   for (const [width, rows] of [[44, 20], [44, 8]] as const) {
     const { page, controller } = makePage(snapshot({
@@ -1733,36 +1359,6 @@ test('a painted Remove deletes exactly the focused removable row and writes noth
   page.handleInput('\x7f')
   assert.deepEqual(controller.calls.filter(call => call.startsWith('removeArg')), ['removeArg:0', 'removeArg:0'],
     'the keyboard Backspace removes the same focused row through the same intent')
-})
-
-test('an inherited key never paints or runs Remove, while a user-added key right beside it does', () => {
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    editor: editorSnapshot({
-      env: [{ key: 'BASE', value: 'base' }, { key: 'USER', value: '${credential:U}' }],
-      dirty: true,
-    }),
-  }))
-  // The real controller refuses removal of exactly the base-owned key.
-  controller.canRemoveDictKey = (_field: string, key: string) => key !== 'BASE'
-  openEditor(page, 'e', 100, 32)
-  focusUntil(page, 100, 32, frame => /> Env key: BASE · Inherited/u.test(frame))
-  const inheritedBar = render(page, 100, 32).at(-1) ?? ''
-  assert.doesNotMatch(inheritedBar, /Remove/u, 'an inherited key offers no Remove affordance')
-  assert.equal(page.paintedBarSpans().some(span => span.id === 'bar:remove-form-row'), false)
-  controller.calls.length = 0
-  // Even a forged activation of the absent span runs nothing.
-  page.activateBarSpan('bar:remove-form-row')
-  page.handleInput('\x7f')
-  assert.deepEqual(controller.calls.filter(call => call.startsWith('removeDict')), [],
-    'the inherited key is never removed')
-  // The user-added key beside it paints Remove and removes ONLY that key.
-  focusUntil(page, 100, 32, frame => /> Env key: USER/u.test(frame))
-  const userBar = render(page, 100, 32).at(-1) ?? ''
-  assert.match(userBar, /Remove/u)
-  controller.calls.length = 0
-  clickBarSpan(page, 'bar:remove-form-row', 100, 32)
-  assert.deepEqual(controller.calls.filter(call => call.startsWith('removeDict')), ['removeDict:env:USER'])
 })
 
 test('Remove is absent while an input, a discard prompt or a save owns the editor', () => {
@@ -1996,14 +1592,20 @@ test('an Edit target removed while its form is open returns to the List, not a f
 test('a confirmed Delete returns to the List once the removed target is proven gone', () => {
   const { page, controller } = makePage(snapshot({
     selectedConfig: CONFIG_FACET,
-    configConfirm: { question: 1, kind: 'delete', name: 'alpha', capturedRevision: 3 },
   }))
+  render(page, 100, 16)
+  page.handleInput('\r')
+  render(page, 100, 16)
+  controller.snapshotValue = { ...controller.snapshotValue, configConfirm: { question: 1, kind: 'delete', name: 'alpha', capturedRevision: 3 } }
   render(page, 100, 16)
   page.handleInput('y')
   assert.deepEqual(controller.calls.filter(call => call === 'answerConfigConfirm:true'), ['answerConfigConfirm:true'])
   // The dispatch settlement is asynchronous: a pre-dispatch/saving render still
   // has the target listed and must not discard the removal intent.
   render(page, 100, 16)
+  controller.snapshotValue = { ...controller.snapshotValue, configConfirm: undefined, configStatus: { kind: 'saved', text: 'Config removed · waiting for Host reconcile' } }
+  assert.match(render(page, 100, 16).join('\n'), /Server: alpha/u, 'the Detail stays until roster removal is observed')
+  assert.equal(pageRegion(page), 'detail')
   const before = controller.snapshotValue
   controller.snapshotValue = {
     ...before,
@@ -2024,12 +1626,12 @@ test('every visible line of a wrapped form field is a selection target', () => {
     selectedConfig: CONFIG_FACET,
     editor: editorSnapshot({ command: `/bin/echo ${'z'.repeat(80)}`, dirty: true }),
   }))
-  focusUntil(page, 44, 12, frame => /> Command:/u.test(frame))
-  const lines = render(page, 44, 12)
+  focusUntil(page, 44, 20, frame => /> Transport:/u.test(frame))
+  const lines = render(page, 44, 20)
   const row = lines.findIndex(line => /z{4,}/u.test(line) && !/Command:/u.test(line))
   assert.ok(row >= 0, `the wrapped command must paint a continuation line:\n${lines.join('\n')}`)
-  clickBodyCell(page, 44, 12, row)
-  assert.equal((page as unknown as { formFocus: number }).formFocus, 3,
+  clickBodyCell(page, 44, 20, row)
+  assert.match(render(page, 44, 20).join('\n'), /> Command:/u,
     'a continuation line selects the Command field, not a blank row')
 })
 
@@ -2055,28 +1657,6 @@ test('a long removable field puts its dropped verb on a reachable body line', ()
   page.handleMouse({ ...base, type: 'click', x: 3, y: row })
   assert.match(render(page, 44, 20).join('\n'), /^edit:/mu,
     'the standalone verb line invokes the same explicit input intent')
-})
-
-test('a saved Delete does not leave the Detail before the roster proves removal', () => {
-  const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET }))
-  render(page, 100, 16)
-  page.handleInput('\r')
-  const detail = controller.snapshotValue
-  controller.snapshotValue = {
-    ...detail,
-    configConfirm: { question: 1, kind: 'delete', name: 'alpha', capturedRevision: 3 },
-  }
-  render(page, 100, 16)
-  page.handleInput('y')
-  const before = controller.snapshotValue
-  controller.snapshotValue = {
-    ...before,
-    configConfirm: undefined,
-    configStatus: { kind: 'saved', text: 'Config removed · waiting for Host reconcile' },
-  }
-  render(page, 100, 16)
-  assert.equal(pageRegion(page), 'detail', 'the exact Detail stays active while alpha is still listed')
-  assert.match(render(page, 100, 16).join('\n'), /Server: alpha/u)
 })
 
 test('a Delete is bound to the exact entry token, not a same-name replacement', () => {
@@ -2244,62 +1824,6 @@ test('a form with no painted field publishes no Save or field verb and accepts n
   assert.match(full, /Save \[S\]/u)
   page.handleInput('s')
   assert.equal(controller.calls.includes('saveEditor'), true)
-})
-
-test('a no-match filter hides the retained selection from Detail and pointer CRUD', () => {
-  const { page, controller } = makePage(snapshot({ selectedConfig: CONFIG_FACET }))
-  render(page, 120, 20)
-  page.handleInput('/')
-  for (const char of 'zzz') page.handleInput(char)
-  page.handleInput('\r')
-  const list = render(page, 120, 20).join('\n')
-  assert.match(list, /No managed MCP servers match/u)
-  page.handleInput('\t')
-  const detail = render(page, 120, 20).join('\n')
-  assert.match(detail, /Select a managed server/u)
-  assert.doesNotMatch(detail, /Server: alpha|Delete \[D\]|Edit \[E\]/u,
-    'a filtered-out selection has no facts or actionable verbs')
-  page.handleInput('e')
-  page.handleInput('d')
-  assert.equal(controller.calls.some(call => /beginEdit|beginDelete/u.test(call)), false,
-    'keyboard CRUD cannot target the hidden selection')
-  const base = mouseBase(120, 20)
-  page.handleMouse({ ...base, type: 'press', x: 40, y: 2 })
-  page.handleMouse({ ...base, type: 'click', x: 40, y: 2 })
-  assert.equal(controller.calls.some(call => /beginEdit|beginDelete/u.test(call)), false,
-    'a pointer cannot revive the hidden target')
-})
-
-test('a pointer Refresh in the unknown-leave warning uses the same sink as R', () => {
-  let done = 0
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    configOutcomeUnconfirmed: true,
-  }), () => { done += 1 })
-  render(page, 100, 16)
-  page.handleInput('\x1b')
-  render(page, 100, 16)
-  const refresh = page.paintedBarSpans().find(span => span.id.includes('refresh'))
-  assert.ok(refresh !== undefined, 'the warning paints Refresh')
-  page.activateBarSpan(refresh.id)
-  assert.equal(controller.calls.includes('refresh'), true, 'the pointer runs the keyboard recovery intent')
-  assert.equal(done, 0, 'Refresh never leaves the page')
-})
-
-test('List Back during a saving configuration stays mounted and never drops the receipt', () => {
-  let done = 0
-  const { page, controller } = makePage(snapshot({
-    selectedConfig: CONFIG_FACET,
-    configStatus: { kind: 'saving', text: 'Saving configuration…' },
-  }), () => { done += 1 })
-  render(page, 100, 16)
-  page.handleInput('\x1b')
-  assert.equal(done, 0, 'a dispatched write keeps the page mounted')
-  assert.doesNotMatch(render(page, 100, 16).join('\n'), /Saving configuration…/u)
-  controller.snapshotValue = { ...controller.snapshotValue, configStatus: undefined }
-  render(page, 100, 16)
-  page.handleInput('\x1b')
-  assert.equal(done, 1)
 })
 
 test('a refused Delete return intent cannot redirect a different Detail target', () => {

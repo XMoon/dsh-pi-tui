@@ -1555,6 +1555,10 @@ test('an inherited env key paints no Remove while the user-added key beside it r
   }
   assert.match(h.view(), /> Env key: BASE_KEY · Inherited/u)
   assert.doesNotMatch(h.view(), /Remove \[Backspace\]/u, 'the inherited key never offers Remove')
+  await press(h.vt, '\x7f')
+  assert.deepEqual(controller.snapshot().editor?.env.map(entry => entry.key), ['BASE_KEY', 'KEY_2'],
+    'the inherited key cannot be removed by keyboard either')
+  assert.deepEqual(h.settingsMutateCalls, [])
   // Walk to the user-added key: Remove paints and removes ONLY it.
   for (let step = 0; step < 20 && !/> Env key: KEY_2/u.test(h.view()); step += 1) {
     sgrWheel(h, 'down', 2, locateCell(h, 'Transport:').row)
