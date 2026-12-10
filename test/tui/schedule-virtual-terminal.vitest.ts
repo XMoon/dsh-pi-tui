@@ -14,11 +14,12 @@
  * Physical TTY (tmux) remains a separate qualification; this file is the
  * virtual-terminal screen-pipeline evidence only.
  *
- * @module @xmoon76/dsh-pi-tui/schedule-virtual-terminal.test
+ * @module @xmoon76/dsh-pi-tui/schedule-virtual-terminal.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { afterEach } from 'node:test'
+import { afterEach, test } from 'vitest'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import {
@@ -48,8 +49,11 @@ const SIZES: readonly Size[] = [
   { columns: 72, rows: 24 },
   { columns: 80, rows: 10 },
   { columns: 80, rows: 24 },
+  { columns: 100, rows: 30 },
   { columns: 100, rows: 40 },
+  { columns: 120, rows: 30 },
   { columns: 120, rows: 40 },
+  { columns: 160, rows: 50 },
   { columns: 200, rows: 50 },
 ]
 
@@ -259,6 +263,8 @@ test('real VirtualTerminal keeps guided Editor, RAW RRULE, conflict and Weekdays
       const cleanActionBar = frame.split('\n').at(-1) ?? ''
       assert.ok(compactNoticeFrame.includes(SCHEDULE_COPY.hostMatches), `${size.columns}×${size.rows}: Host already matches\n${frame}`)
       assert.ok(compactNoticeFrame.includes('Both changed: Title.'), `${size.columns}×${size.rows}: overlap is visible\n${frame}`)
+      assert.ok(cleanActionBar.includes('Ctrl+R reload'), `${size.columns}×${size.rows}: reload remains available`)
+      assert.ok(cleanActionBar.trimEnd().endsWith('Esc back'))
       assert.ok(!cleanActionBar.includes('Ctrl+S save'), `${size.columns}×${size.rows}: no no-op Save\n${cleanActionBar}`)
 
       current = workspace({
@@ -456,7 +462,7 @@ function createRecordingPort(
   }
 }
 
-function createController(port: SchedulePort, openDetail = true): ScheduleWorkspaceController {
+function createController(port: SchedulePort, openDetail = true) {
   const sessionReader: SessionReader = {
     list: async () => [],
     projectionBatch: async () => new Map(),
@@ -466,32 +472,33 @@ function createController(port: SchedulePort, openDetail = true): ScheduleWorksp
     turnOutline: () => undefined,
     sessionStatus: () => undefined,
   }
+  const owned: Promise<void>[] = []
   const controller = new ScheduleWorkspaceController({
     port,
     sessionReader,
-    runOwned: (_l, t) => { void t() },
+    runOwned: (_label, task) => { owned.push(task()) },
     captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
     closeWorkspace: () => {},
   })
   controller.open()
   if (openDetail) controller.dispatch({ kind: 'open-detail', id: 'task-a' })
-  return controller
+  const drainOwned = async () => { while (owned.length > 0) await owned.shift() }
+  return { controller, drainOwned }
 }
 
-async function waitForScheduleFrame(vt: VirtualTerminal, predicate: (frame: string) => boolean): Promise<string> {
-  for (let turn = 0; turn < 40; turn += 1) {
-    await new Promise<void>(resolve => setImmediate(resolve))
+async function waitForScheduleFrame(vt: VirtualTerminal, drainOwned: () => Promise<void>, predicate: (frame: string) => boolean): Promise<string> {
+  const view = () => vt.getViewport().map(stripTerminalSequences).join('\n')
+  await waitForFrame(view, predicate, async () => {
+    await drainOwned()
     await vt.waitForRender()
-    const frame = vt.getViewport().map(stripTerminalSequences).join('\n')
-    if (predicate(frame)) return frame
-  }
-  assert.fail(`the expected Schedule frame did not settle:\n${vt.getViewport().join('\n')}`)
+  })
+  return view()
 }
 
 test('real VirtualTerminal Run input follows Host execution authority before one admitted delivery', async () => {
   const running = { ...task({ id: 'task-a', title: 'Running task' }), executionActive: true } as unknown as ScheduleCatalogEntry
   const blockedPort = createRecordingPort([running])
-  const blockedController = createController(blockedPort)
+  const { controller: blockedController, drainOwned: drainBlocked } = createController(blockedPort)
   const blockedTerminal = new VirtualTerminal(100, 30)
   const blockedApp = new TuiApp(blockedTerminal, { onSubmit: () => {}, onExit: () => {} })
   blockedApp.start()
@@ -503,12 +510,13 @@ test('real VirtualTerminal Run input follows Host execution authority before one
   })
   const unsubscribeBlocked = blockedController.subscribe(() => blockedHandle.update(blockedController.snapshot()))
   try {
-    const runningFrame = await waitForScheduleFrame(blockedTerminal, frame =>
+    const runningFrame = await waitForScheduleFrame(blockedTerminal, drainBlocked, frame =>
       frame.includes('Schedule · Details') && frame.includes('In progress'))
     assert.ok(runningFrame.includes('In progress'))
     assert.ok(runningFrame.includes('Delivery is queued or running in its'))
     assert.ok(!runningFrame.includes('u run now'))
     blockedTerminal.sendInput('u')
+    await drainBlocked()
     await blockedTerminal.waitForRender()
     assert.equal(blockedController.snapshot().confirm, undefined)
     assert.equal(blockedPort.runCalls.length, 0, 'the real key route reaches Controller admission and performs no run write')
@@ -529,7 +537,7 @@ test('real VirtualTerminal Run input follows Host execution authority before one
       targetSessionId: 'session-target' as never,
     },
   })
-  const admittedController = createController(admittedPort)
+  const { controller: admittedController, drainOwned: drainAdmitted } = createController(admittedPort)
   const admittedTerminal = new VirtualTerminal(100, 30)
   const admittedApp = new TuiApp(admittedTerminal, { onSubmit: () => {}, onExit: () => {} })
   admittedApp.start()
@@ -541,12 +549,13 @@ test('real VirtualTerminal Run input follows Host execution authority before one
   })
   const unsubscribeAdmitted = admittedController.subscribe(() => admittedHandle.update(admittedController.snapshot()))
   try {
-    await waitForScheduleFrame(admittedTerminal, frame =>
+    await waitForScheduleFrame(admittedTerminal, drainAdmitted, frame =>
       frame.includes('Schedule · Details') && frame.includes('Runnable task'))
     admittedTerminal.sendInput('u')
     await admittedTerminal.waitForRender()
     assert.ok(admittedTerminal.getViewport().join('\n').includes('Confirm'))
     admittedTerminal.sendInput('y')
+    await drainAdmitted()
     await admittedController.whenIdle()
     await admittedTerminal.waitForRender()
     assert.deepEqual(admittedPort.runCalls, ['task-a'])
@@ -561,7 +570,7 @@ test('real VirtualTerminal Run input follows Host execution authority before one
 
 test('real Ctrl+G input reviews a Host conflict before one latest-revision edit', async () => {
   const port = createRecordingPort()
-  const controller = createController(port)
+  const { controller, drainOwned } = createController(port)
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -573,8 +582,10 @@ test('real Ctrl+G input reviews a Host conflict before one latest-revision edit'
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await vt.waitForRender()
     controller.dispatch({ kind: 'open-edit' })
+    await drainOwned()
     await vt.waitForRender()
     controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'Local title' })
     port.editReplies.push({ id: 'task-a' as never, code: 'schedule_conflict' })
@@ -583,15 +594,21 @@ test('real Ctrl+G input reviews a Host conflict before one latest-revision edit'
     assert.ok(beforeSave.includes('Edit task'))
     vt.sendInput('\x13')
     await controller.whenIdle()
+    await drainOwned()
     await vt.waitForRender()
     assert.equal(controller.snapshot().editorRecovery, 'conflict')
     assert.equal(port.edits.length, 1)
     const conflictFrame = vt.getViewport().map(stripTerminalSequences).join('\n')
     assert.ok(conflictFrame.includes('Ctrl+G review'))
     assert.ok(conflictFrame.includes('Save is blocked'))
+    vt.sendInput('\x13')
+    await drainOwned()
+    await vt.waitForRender()
+    assert.equal(port.edits.length, 1, 'a hidden Save cannot bypass the conflict lock')
 
     const viewsBeforeReview = port.views.length
     vt.sendInput('\x07')
+    await drainOwned()
     await vt.waitForRender()
     assert.equal(port.views.length, viewsBeforeReview + 1, 'the real Ctrl+G key performs the official read')
     assert.equal(controller.snapshot().editorRecovery, undefined)
@@ -600,6 +617,7 @@ test('real Ctrl+G input reviews a Host conflict before one latest-revision edit'
 
     vt.sendInput('\x13')
     await controller.whenIdle()
+    await drainOwned()
     await vt.waitForRender()
     assert.equal(port.edits.length, 2)
     assert.deepEqual(port.edits[1], {
@@ -617,7 +635,7 @@ test('real Ctrl+G input reviews a Host conflict before one latest-revision edit'
 
 test('real VirtualTerminal Weekdays multi-select reaches one Host create', async () => {
   const port = createRecordingPort()
-  const controller = createController(port, false)
+  const { controller, drainOwned } = createController(port, false)
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -630,10 +648,12 @@ test('real VirtualTerminal Weekdays multi-select reaches one Host create', async
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   const press = async (input: string): Promise<string> => {
     vt.sendInput(input)
+    await drainOwned()
     await vt.waitForRender()
     return vt.getViewport().map(stripTerminalSequences).join('\n')
   }
   try {
+    await drainOwned()
     await vt.waitForRender()
     await press('n')
     controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'Weekly task' })
@@ -658,6 +678,7 @@ test('real VirtualTerminal Weekdays multi-select reaches one Host create', async
     assert.equal(port.creates.length, 0, 'weekday toggle and chooser navigation do not write')
     await press('\x13')
     await controller.whenIdle()
+    await drainOwned()
     await vt.waitForRender()
     assert.equal(port.creates.length, 1)
     assert.deepEqual(port.creates[0]?.timing, {
@@ -673,7 +694,7 @@ test('real VirtualTerminal Weekdays multi-select reaches one Host create', async
 })
 test('real VirtualTerminal Tab input cycles full-catalog filters through the Controller at every planned width', async () => {
   const port = createRecordingPort()
-  const controller = createController(port, false)
+  const { controller, drainOwned } = createController(port, false)
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -687,6 +708,7 @@ test('real VirtualTerminal Tab input cycles full-catalog filters through the Con
   try {
     await controller.whenIdle()
     handle.update(controller.snapshot())
+    await drainOwned()
     await vt.waitForRender()
     const catalogCalls = port.catalogCalls
     const sizes: readonly Size[] = [
@@ -707,9 +729,11 @@ test('real VirtualTerminal Tab input cycles full-catalog filters through the Con
     ] as const
     for (const size of sizes) {
       vt.resize(size.columns, size.rows)
+      await drainOwned()
       await vt.waitForRender()
       for (const [input, filter, label, count, selectedId] of cases) {
         vt.sendInput(input)
+        await drainOwned()
         await vt.waitForRender()
         assert.equal(controller.snapshot().filter, filter, `${size.columns} columns`)
         const frame = vt.getViewport().map(stripTerminalSequences).join('\n')
@@ -734,7 +758,7 @@ test('real SGR wheel input scrolls only the pointed wide-pane through TuiApp', a
     ...(index === 0 ? { prompt: Array.from({ length: 100 }, (_, line) => `Preview line ${line}`).join('\n') } : {}),
   }))
   const port = createRecordingPort(rows)
-  const controller = createController(port, false)
+  const { controller, drainOwned } = createController(port, false)
   const vt = new VirtualTerminal(160, 50)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -748,6 +772,7 @@ test('real SGR wheel input scrolls only the pointed wide-pane through TuiApp', a
   try {
     await controller.whenIdle()
     handle.update(controller.snapshot())
+    await drainOwned()
     await vt.waitForRender()
     const catalogCalls = port.catalogCalls
     const leftWidth = Math.max(20, Math.floor((vt.columns - 2) * 0.4))
@@ -758,6 +783,7 @@ test('real SGR wheel input scrolls only the pointed wide-pane through TuiApp', a
     assert.ok(before.some(line => line.slice(leftWidth + 2).includes('Preview line 0')))
 
     vt.sendInput(`\x1b[<65;${leftWidth + 2 + 10 + 1};11M`)
+    await drainOwned()
     await vt.waitForRender()
     const rightScrolled = frame()
     assert.ok(rightScrolled.some(line => line.slice(0, leftWidth).includes('Task 0')),
@@ -766,6 +792,7 @@ test('real SGR wheel input scrolls only the pointed wide-pane through TuiApp', a
       'a right-pane wheel advances the read-only Detail preview')
 
     vt.sendInput('\x1b[<65;6;11M')
+    await drainOwned()
     await vt.waitForRender()
     const leftScrolled = frame()
     assert.ok(!leftScrolled.some(line => line.slice(0, leftWidth).includes('Task 0')),
@@ -786,7 +813,7 @@ test('a real SGR pointer gesture reaches the Host port through the real Controll
   // admission → REAL ScheduleWorkspaceController → SchedulePort stub. The
   // observed write is the port call, not an intent record.
   const port = createRecordingPort()
-  const controller = createController(port)
+  const { controller, drainOwned } = createController(port)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -796,28 +823,37 @@ test('a real SGR pointer gesture reaches the Host port through the real Controll
     dispatch: intent => controller.dispatch(intent),
     onClose: () => {},
   })
-  handle.update(controller.snapshot())
-  await vt.waitForRender()
-  const locate = (needle: string): { readonly row: number; readonly column: number } => {
-    const lines = vt.getViewport().map(line => stripTerminalSequences(line))
-    const row = lines.findIndex(line => line.includes(needle))
-    if (row < 0) throw new Error(`no painted row with ${needle}:\n${lines.join('\n')}`)
-    return { row, column: lines[row]!.indexOf(needle) + 2 }
+  const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
+  try {
+    handle.update(controller.snapshot())
+    await drainOwned()
+    await vt.waitForRender()
+    const locate = (needle: string): { readonly row: number; readonly column: number } => {
+      const lines = vt.getViewport().map(line => stripTerminalSequences(line))
+      const row = lines.findIndex(line => line.includes(needle))
+      if (row < 0) throw new Error(`no painted row with ${needle}:\n${lines.join('\n')}`)
+      return { row, column: lines[row]!.indexOf(needle) + 2 }
+    }
+    const press = (point: { readonly row: number; readonly column: number }): void => {
+      vt.sendInput(`\x1b[<0;${point.column + 1};${point.row + 1}M`)
+    }
+    const release = (point: { readonly row: number; readonly column: number }): void => {
+      vt.sendInput(`\x1b[<0;${point.column + 1};${point.row + 1}m`)
+    }
+    const pauseRow = locate('Space pause/resume')
+    press(pauseRow)
+    await drainOwned()
+    await vt.waitForRender()
+    release(pauseRow)
+    await drainOwned()
+    await vt.waitForRender()
+    assert.equal(port.edits.length, 1, 'exactly one Host pause write reached the port')
+    assert.equal(port.edits[0]?.id, 'task-a')
+  } finally {
+    unsubscribe()
+    app.dispose()
+    controller.dispose()
   }
-  const press = (point: { readonly row: number; readonly column: number }): void => {
-    vt.sendInput(`\x1b[<0;${point.column + 1};${point.row + 1}M`)
-  }
-  const release = (point: { readonly row: number; readonly column: number }): void => {
-    vt.sendInput(`\x1b[<0;${point.column + 1};${point.row + 1}m`)
-  }
-  const pauseRow = locate('Space pause/resume')
-  press(pauseRow)
-  await vt.waitForRender()
-  release(pauseRow)
-  await vt.waitForRender()
-  assert.equal(port.edits.length, 1, 'exactly one Host pause write reached the port')
-  assert.equal(port.edits[0]?.id, 'task-a')
-  app.dispose()
 })
 
 test('a real SGR pointer gesture through TuiApp commits, and a cross-subject one is refused', async () => {
@@ -912,7 +948,7 @@ const paintCell = (vt: VirtualTerminal, needle: string): { readonly row: number;
 
 test('an effective Help wheel refuses a stale close-help press', async () => {
   const port = createRecordingPort()
-  const controller = createController(port, false)
+  const { controller, drainOwned } = createController(port, false)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -924,6 +960,7 @@ test('an effective Help wheel refuses a stale close-help press', async () => {
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await controller.whenIdle()
     handle.update(controller.snapshot())
     await vt.waitForRender()
@@ -944,10 +981,8 @@ test('an effective Help wheel refuses a stale close-help press', async () => {
     assert.ok(paintRows(vt).some(line => line.includes('Esc close help')), 'the stale close-help press must not close the help page after an effective wheel')
     // Fresh control: the same cell still closes the page when pressed fresh.
     await controller.whenIdle()
-    for (let turn = 0; turn < 4; turn += 1) {
-      await new Promise<void>(resolve => setImmediate(resolve))
-      await vt.waitForRender()
-    }
+    await drainOwned()
+    await vt.waitForRender()
     const fresh = paintCell(vt, 'Esc close help')
     const freshCell = { row: fresh.row, column: fresh.column + 3 }
     wheelPress(vt, freshCell)
@@ -978,7 +1013,7 @@ test('an effective History wheel refuses a stale unselected-record press (select
     earlierRecordsPruned: false,
     records,
   } as unknown as Awaited<ReturnType<SchedulePort['history']>>)
-  const controller = createController(port, true)
+  const { controller, drainOwned } = createController(port, true)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -990,10 +1025,12 @@ test('an effective History wheel refuses a stale unselected-record press (select
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await controller.whenIdle()
     handle.update(controller.snapshot())
     await vt.waitForRender()
     vt.sendInput('h')
+    await drainOwned()
     await vt.waitForRender()
     assert.ok(paintRows(vt).some(line => line.includes('#2 Delivered')), 'precondition: the history page is painted')
     // Fresh selection: #2 gains the marker.
@@ -1027,7 +1064,7 @@ test('an effective History wheel refuses a stale unselected-record press (select
 test('an effective RAW Editor wheel refuses a stale Esc-back press', async () => {
   const longPrompt = Array.from({ length: 60 }, (_, line) => `editor proof line ${String(line).padStart(2, '0')}`).join('\n')
   const port = createRecordingPort([task({ id: 'task-a', title: 'Alpha report', prompt: longPrompt })])
-  const controller = createController(port, true)
+  const { controller, drainOwned } = createController(port, true)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -1039,10 +1076,12 @@ test('an effective RAW Editor wheel refuses a stale Esc-back press', async () =>
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await controller.whenIdle()
     handle.update(controller.snapshot())
     await vt.waitForRender()
     vt.sendInput('e')
+    await drainOwned()
     await vt.waitForRender()
     assert.ok(paintRows(vt).some(line => line.includes('Instruction')), 'precondition: the editor page is painted')
     // Focus the RAW Instruction field and put the caret in its middle so the
@@ -1075,10 +1114,8 @@ test('an effective RAW Editor wheel refuses a stale Esc-back press', async () =>
     assert.deepEqual(port.edits, [], 'the stale Esc-back press wrote nothing')
     // Fresh control: the same cell still leaves the page when pressed fresh.
     await controller.whenIdle()
-    for (let turn = 0; turn < 4; turn += 1) {
-      await new Promise<void>(resolve => setImmediate(resolve))
-      await vt.waitForRender()
-    }
+    await drainOwned()
+    await vt.waitForRender()
     const fresh = paintCell(vt, 'Esc back')
     const freshCell = { row: fresh.row, column: fresh.column + 3 }
     wheelPress(vt, freshCell)
@@ -1094,7 +1131,7 @@ test('an effective RAW Editor wheel refuses a stale Esc-back press', async () =>
 
 test('a same-turn press -> effective wheel -> release cannot commit the stale Help action', async () => {
   const port = createRecordingPort()
-  const controller = createController(port, false)
+  const { controller, drainOwned } = createController(port, false)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -1106,6 +1143,7 @@ test('a same-turn press -> effective wheel -> release cannot commit the stale He
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await controller.whenIdle()
     handle.update(controller.snapshot())
     await vt.waitForRender()
@@ -1131,10 +1169,8 @@ test('a same-turn press -> effective wheel -> release cannot commit the stale He
     assert.ok(paintRows(vt).some(line => line.includes('Esc close help')), 'a same-turn away-and-back wheel burst must not revive the stale press')
     // Fresh control: after everything settles, a fresh click still closes.
     await controller.whenIdle()
-    for (let turn = 0; turn < 4; turn += 1) {
-      await new Promise<void>(resolve => setImmediate(resolve))
-      await vt.waitForRender()
-    }
+    await drainOwned()
+    await vt.waitForRender()
     const fresh = paintCell(vt, 'Esc close help')
     const freshCell = { row: fresh.row, column: fresh.column + 3 }
     wheelPress(vt, freshCell)
@@ -1165,7 +1201,7 @@ test('a same-turn press -> effective wheel -> release cannot move the History se
     earlierRecordsPruned: false,
     records,
   } as unknown as Awaited<ReturnType<SchedulePort['history']>>)
-  const controller = createController(port, true)
+  const { controller, drainOwned } = createController(port, true)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -1177,10 +1213,12 @@ test('a same-turn press -> effective wheel -> release cannot move the History se
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await controller.whenIdle()
     handle.update(controller.snapshot())
     await vt.waitForRender()
     vt.sendInput('h')
+    await drainOwned()
     await vt.waitForRender()
     // Fresh selection: #2 gains the marker.
     const recordTwo = paintCell(vt, '#2 Delivered')
@@ -1199,10 +1237,8 @@ test('a same-turn press -> effective wheel -> release cannot move the History se
     assert.ok(!paintRows(vt).some(line => line.includes('> #1 Delivered')), 'the pressed unselected record must stay unselected')
     // Fresh control: a fresh click still selects.
     await controller.whenIdle()
-    for (let turn = 0; turn < 4; turn += 1) {
-      await new Promise<void>(resolve => setImmediate(resolve))
-      await vt.waitForRender()
-    }
+    await drainOwned()
+    await vt.waitForRender()
     const freshOne = paintCell(vt, '#1 Delivered')
     const freshCell = { row: freshOne.row, column: freshOne.column + 3 }
     wheelPress(vt, freshCell)
@@ -1219,7 +1255,7 @@ test('a same-turn press -> effective wheel -> release cannot move the History se
 test('a same-turn wheel retires the RAW Editor press when effective and keeps it when clamped', async () => {
   const longPrompt = Array.from({ length: 60 }, (_, line) => `editor proof line ${String(line).padStart(2, '0')}`).join('\n')
   const port = createRecordingPort([task({ id: 'task-a', title: 'Alpha report', prompt: longPrompt })])
-  const controller = createController(port, true)
+  const { controller, drainOwned } = createController(port, true)
   const vt = new VirtualTerminal(120, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -1231,10 +1267,12 @@ test('a same-turn wheel retires the RAW Editor press when effective and keeps it
   })
   const unsubscribe = controller.subscribe(() => handle.update(controller.snapshot()))
   try {
+    await drainOwned()
     await controller.whenIdle()
     handle.update(controller.snapshot())
     await vt.waitForRender()
     vt.sendInput('e')
+    await drainOwned()
     await vt.waitForRender()
     assert.ok(paintRows(vt).some(line => line.includes('Instruction')), 'precondition: the editor page is painted')
     // Effective leg: focus the RAW field and put the caret in the MIDDLE of

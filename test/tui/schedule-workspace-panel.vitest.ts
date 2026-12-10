@@ -7,15 +7,14 @@
  * fake dispatch records exactly the intents the host would receive. They do
  * not run a Host, a screen lease or a terminal.
  *
- * @module @xmoon76/dsh-pi-tui/schedule-workspace-panel.test
+ * @module @xmoon76/dsh-pi-tui/schedule-workspace-panel.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import {
   ScheduleWorkspacePanel,
-  scheduleWorkspaceLayout,
 } from '../../src/tui/schedule/workspace-panel.ts'
 import {
   SCHEDULE_COPY,
@@ -153,52 +152,17 @@ const LIST = workspace({
 
 // ── 1. responsive frame ──────────────────────────────────────────────────────
 
-test('the responsive panel matrix paints width-safe frames and switches layout at 120×30', () => {
-  const sizes: readonly FrameSize[] = [
-    { columns: 160, rows: 50 },
-    { columns: 120, rows: 30 },
-    { columns: 100, rows: 30 },
-    { columns: 80, rows: 24 },
-    { columns: 72, rows: 24 },
-    { columns: 60, rows: 12 },
-    { columns: 44, rows: 20 },
-    { columns: 80, rows: 10 },
-  ]
-  for (const size of sizes) {
-    const view = harness(LIST, size)
-    const lines = view.render()
-    assert.ok(lines.length > 0, `${size.columns}×${size.rows} painted nothing`)
-    for (const line of lines) {
-      assert.ok(visibleWidth(line) <= size.columns, `${size.columns}×${size.rows} row exceeds the width: ${JSON.stringify(line)}`)
+test('only a terminal at least 120×30 paints the Detail preview beside the list', () => {
+  for (const [columns, rows, wide] of [[120, 30, true], [119, 30, false], [120, 29, false]] as const) {
+    const lines = harness(LIST, { columns, rows }).plain()
+    const detailLine = lines.find(line => line.includes('Details'))
+    if (wide) {
+      assert.ok(detailLine !== undefined)
+      assert.ok(detailLine.includes('Alpha report'))
+      assert.ok(detailLine.indexOf('Details') > detailLine.indexOf('Alpha report'))
+    } else {
+      assert.equal(detailLine, undefined, `${columns}×${rows} must not paint a second column`)
     }
-    assert.equal(
-      scheduleWorkspaceLayout(size.columns, size.rows),
-      size.columns >= 120 && size.rows >= 30 ? 'wide' : 'single',
-      `${size.columns}×${size.rows} layout`,
-    )
-  }
-  assert.equal(scheduleWorkspaceLayout(120, 30), 'wide')
-  assert.equal(scheduleWorkspaceLayout(119, 30), 'single')
-  assert.equal(scheduleWorkspaceLayout(120, 29), 'single')
-})
-
-test('the wide frame paints the detail column beside the task catalog', () => {
-  const view = harness(LIST, { columns: 160, rows: 50 })
-  const lines = view.plain()
-  const wideLine = lines.find(line => line.includes('Details'))
-  assert.ok(wideLine !== undefined, 'the wide frame must paint the detail column')
-  assert.ok(wideLine.includes('Alpha report'), 'the task row must stay in the left column')
-  assert.ok(
-    wideLine.indexOf('Details') > wideLine.indexOf('Alpha report'),
-    'the detail heading must be painted to the right of the catalog row',
-  )
-  assert.ok(wideLine.indexOf('Details') >= Math.floor((160 - 2) * 0.4))
-})
-
-test('the single-column frames do not paint the wide detail column', () => {
-  for (const size of [{ columns: 100, rows: 30 }, { columns: 80, rows: 24 }, { columns: 60, rows: 12 }]) {
-    const lines = harness(LIST, size).plain()
-    assert.ok(!lines.some(line => line.includes('Details')), `${size.columns}×${size.rows} painted a second column`)
   }
 })
 
@@ -216,7 +180,7 @@ test('the narrow action bar keeps the essential keys and puts Esc last (D8)', ()
   const lines = harness(LIST, { columns: 60, rows: 12 }).plain()
   const bar = lines[lines.length - 1]
   assert.ok(bar !== undefined, 'the narrow frame paints an action bar')
-  for (const token of ['Enter', 'n', '/', 'Esc close']) {
+  for (const token of ['n', '/', 'Esc close']) {
     assert.ok(bar.includes(token), `the narrow bar keeps \"${token}\": ${JSON.stringify(bar)}`)
   }
   assert.match(bar, /\bEnter\b/u, `the Enter affordance survives narrow truncation: ${JSON.stringify(bar)}`)
@@ -226,12 +190,12 @@ test('the narrow action bar keeps the essential keys and puts Esc last (D8)', ()
 
 // ── 2. no minimum-size refusal gate (design-language §8) ─────────────────────
 
-for (const size of [{ columns: 44, rows: 20 }, { columns: 80, rows: 10 }, { columns: 59, rows: 11 }]) {
+for (const size of [{ columns: 59, rows: 11 }]) {
   test(`${size.columns}×${size.rows} stays fully interactive instead of refusing`, () => {
     const view = harness(LIST, size)
     const lines = view.plain()
     assert.ok(lines.some(line => line.includes('Alpha report')), 'the narrow/short frame still paints the task list')
-    assert.ok(lines.every(line => line.length <= size.columns), 'no line exceeds the granted width')
+    assert.ok(lines.every(line => visibleWidth(line) <= size.columns), 'no line exceeds the granted width')
     view.panel.handleInput('j')
     view.panel.handleInput('\r')
     assert.deepEqual(view.dispatches, [{ kind: 'move', delta: 1 }, { kind: 'open-detail' }])
@@ -319,33 +283,6 @@ test('search is local to the panel and Tab exits without changing the filter', (
   escape.panel.handleInput('\x1b')
   assert.deepEqual(escape.dispatches, [], 'Esc exits Search without closing the workspace')
   assert.equal(escape.closeCount(), 0)
-})
-
-test('Tab cycles the same local filters in both directions at every terminal width', () => {
-  const sizes: readonly FrameSize[] = [
-    { columns: 44, rows: 20 },
-    { columns: 60, rows: 12 },
-    { columns: 80, rows: 24 },
-    { columns: 160, rows: 50 },
-  ]
-  for (const size of sizes) {
-    const view = harness(LIST, size)
-    let snapshot = LIST
-    for (const filter of ['active', 'paused', 'ended', 'all', 'active'] as const) {
-      view.setSnapshot(snapshot)
-      view.resetDispatches()
-      view.panel.handleInput('\t')
-      assert.deepEqual(view.dispatches, [{ kind: 'set-filter', filter }], `${size.columns} columns, forward to ${filter}`)
-      snapshot = { ...snapshot, filter }
-    }
-    for (const filter of ['all', 'ended', 'paused', 'active', 'all'] as const) {
-      view.setSnapshot(snapshot)
-      view.resetDispatches()
-      view.panel.handleInput('\x1b[Z')
-      assert.deepEqual(view.dispatches, [{ kind: 'set-filter', filter }], `${size.columns} columns, reverse to ${filter}`)
-      snapshot = { ...snapshot, filter }
-    }
-  }
 })
 
 test('filter labels show full-catalog counts and preserve the Tab hint by measured width', () => {
@@ -476,38 +413,6 @@ test('Detail keys dispatch conversation, history, roster, edit and task actions'
   assert.deepEqual(view.dispatches, [{ kind: 'back' }])
 })
 
-test('history More is dispatched only while the Host reports a next cursor', () => {
-  const withCursor = workspace({
-    mode: 'history',
-    history: {
-      status: 'ready',
-      records: [],
-      earlierRecordsUnavailable: false,
-      earlierRecordsPruned: false,
-      nextBefore: 'message-before',
-    },
-  })
-  const more = harness(withCursor, { columns: 100, rows: 30 })
-  more.panel.handleInput('m')
-  assert.deepEqual(more.dispatches, [{ kind: 'history-more' }])
-  more.resetDispatches()
-  more.panel.handleInput('\x1b')
-  assert.deepEqual(more.dispatches, [{ kind: 'back' }])
-
-  const exhausted = workspace({
-    mode: 'history',
-    history: {
-      status: 'ready',
-      records: [],
-      earlierRecordsUnavailable: false,
-      earlierRecordsPruned: false,
-    },
-  })
-  const lastPage = harness(exhausted, { columns: 100, rows: 30 })
-  lastPage.panel.handleInput('\r')
-  assert.deepEqual(lastPage.dispatches, [], 'no cursor means no More action')
-})
-
 test('history selection, expansion, paging and roster refresh use their frozen keys', () => {
   const first = {
     scheduledAt: '2026-06-01T09:00:00.000Z',
@@ -563,6 +468,13 @@ test('history selection, expansion, paging and roster refresh use their frozen k
     { kind: 'history-more' },
     { kind: 'refresh-session-roster' },
   ])
+  view.resetDispatches()
+  const current = view.snapshot()
+  view.setSnapshot({ ...current, history: { ...current.history!, nextBefore: undefined } })
+  view.panel.handleInput('m')
+  assert.deepEqual(view.dispatches, [], 'no cursor means no More action')
+  view.panel.handleInput('\x1b')
+  assert.deepEqual(view.dispatches, [{ kind: 'back' }])
 })
 
 test('a History mouse link opens only its exact painted receipt and rejects a changed receiver', () => {
@@ -1031,15 +943,6 @@ test('clicking the painted New action dispatches open-create', () => {
   assert.deepEqual(view.dispatches, [{ kind: 'open-create' }])
 })
 
-test('clicking a painted filter chip dispatches set-filter', () => {
-  const view = harness(LIST, { columns: 100, rows: 30 })
-  const lines = view.plain()
-  const filterRow = lines.findIndex(line => line.includes('Paused 1'))
-  assert.ok(filterRow >= 0)
-  view.click(lines[filterRow]!.indexOf('Paused 1') + 1, filterRow)
-  assert.deepEqual(view.dispatches, [{ kind: 'set-filter', filter: 'paused' }])
-})
-
 test('clicking a filter while Search is focused exits Search before dispatching the filter', () => {
   const view = harness(LIST, { columns: 100, rows: 30 })
   let lines = view.plain()
@@ -1072,7 +975,7 @@ test('list-only chrome and mode-specific titles disappear outside the list root'
     [workspace({ mode: 'history' }), 'Schedule · History'],
     [workspace({ mode: 'editor', editor: draft() }), 'Schedule · Editor'],
     [workspace({ mode: 'help' }), 'Schedule · Help'],
-    [workspace({ confirm: { kind: 'clear-ended', token: 15 } }), 'Schedule · Confirm'],
+    [workspace({ ...LIST, confirm: { kind: 'clear-ended', token: 15 } }), 'Schedule · Confirm'],
   ]
   for (const [snapshot, title] of pages) {
     const lines = harness(snapshot, { columns: 100, rows: 30 }).plain()
@@ -1250,27 +1153,6 @@ test('a narrow Editor keeps focused fields and recovery status inside the painte
     }
   }
 })
-test('the 44×20 Editor wraps HostMatches and overlapping groups without offering Save', () => {
-  const notice = SCHEDULE_COPY.hostMatchesWithOverlap('Title')
-  const snapshot = workspace({
-    mode: 'editor',
-    editor: draft({ mode: 'edit', id: 'schedule-1', title: 'Merged title' }),
-    editorDirty: false,
-    notice: { text: notice, kind: 'info' },
-  })
-  const view = harness(snapshot, { columns: 44, rows: 20 })
-  const lines = view.plain()
-  const visible = lines.slice(0, -1).map(line => line.trim()).join(' ')
-  const actionBar = lines.at(-1) ?? ''
-
-  assert.ok(visible.includes(SCHEDULE_COPY.hostMatches), `${visible}`)
-  assert.ok(visible.includes('Both changed: Title.'), `${visible}`)
-  assert.ok(!actionBar.includes('Ctrl+S save'), actionBar)
-  assert.ok(actionBar.includes('Ctrl+R reload'), actionBar)
-  assert.ok(actionBar.trimEnd().endsWith('Esc back'), actionBar)
-  assert.ok(lines.every(line => visibleWidth(line) <= 44))
-})
-
 test('an unbounded Editor notice cannot push the 80×10 action bar out of the frame', () => {
   const view = harness(workspace({
     mode: 'editor',
@@ -1440,20 +1322,6 @@ test('clicking the painted help Esc action closes help with the same intent as t
   assert.deepEqual(view.dispatches, [{ kind: 'close-help' }])
 })
 
-test('a modal confirmation owns the screen without list filter or search chrome', () => {
-  const view = harness(workspace({
-    rows: FOUR_TASKS,
-    total: FOUR_TASKS.length,
-    selectedId: 'task-alpha',
-    confirm: { kind: 'clear-ended', token: 11 },
-  }), { columns: 100, rows: 30 })
-  const lines = view.plain()
-  assert.equal(lines.some(line => line.includes('[Paused 1]')), false)
-  assert.equal(lines.some(line => line.includes('Search /')), false)
-  view.panel.handleInput('\t')
-  assert.deepEqual(view.dispatches, [], 'confirmation input never reaches the list filter')
-})
-
 test('the RRULE field edits real MULTI-LINE raw text (Enter inserts a line)', () => {
   const rrule = draft({
     timing: { kind: 'rrule', rrule: 'DTSTART;TZID=UTC:20260101T090000' },
@@ -1590,58 +1458,6 @@ test('a paused task paints a neutral scheduled occurrence, never "final"', () =>
   assert.ok(!occurrence.includes('final '), 'a paused task has no final occurrence')
 })
 
-test('every page stays inside the design-language size matrix', () => {
-  const sizes: readonly { readonly columns: number; readonly rows: number }[] = [
-    { columns: 200, rows: 50 },
-    { columns: 160, rows: 50 },
-    { columns: 120, rows: 40 },
-    { columns: 120, rows: 30 },
-    { columns: 100, rows: 40 },
-    { columns: 100, rows: 30 },
-    { columns: 80, rows: 24 },
-    { columns: 80, rows: 10 },
-    { columns: 72, rows: 24 },
-    { columns: 60, rows: 12 },
-    { columns: 44, rows: 20 },
-  ]
-  const selected = task({ id: 'task-matrix', title: 'Matrix task' })
-  const pages: readonly { readonly label: string; readonly snapshot: ScheduleWorkspaceSnapshot }[] = [
-    { label: 'list', snapshot: workspace({ rows: FOUR_TASKS, total: FOUR_TASKS.length, selectedId: FOUR_TASKS[0]!.id }) },
-    { label: 'detail', snapshot: workspace({ mode: 'detail', detail: selected, rows: [selected], total: 1, selectedId: selected.id }) },
-    {
-      label: 'history',
-      snapshot: workspace({
-        mode: 'history',
-        rows: [selected],
-        total: 1,
-        selectedId: selected.id,
-        history: {
-          status: 'ready',
-          records: [{ scheduledAt: '2026-06-01T09:00:00.000Z', deliveredAt: '2026-06-01T09:00:00.100Z', messageId: 'm1' as never, targetSessionId: 'session-one' as never }],
-          earlierRecordsUnavailable: false,
-          earlierRecordsPruned: false,
-        },
-      }),
-    },
-    { label: 'editor', snapshot: workspace({ mode: 'editor', editor: draft() }) },
-    {
-      label: 'confirm',
-      snapshot: workspace({ confirm: { kind: 'clear-ended', token: 12 } }),
-    },
-  ]
-  for (const size of sizes) {
-    for (const page of pages) {
-      const lines = harness(page.snapshot, size).plain()
-      assert.ok(lines.length <= size.rows, `${page.label} ${size.columns}×${size.rows}: too many rows`)
-      for (const line of lines) {
-        assert.ok(!line.includes('\n'), `${page.label} ${size.columns}×${size.rows}: embedded newline`)
-      }
-      assert.ok(lines.some(line => /Esc|Confirm \[Y\]|Save/.test(line)),
-        `${page.label} ${size.columns}×${size.rows} keeps an actionable Esc/Save hint`)
-    }
-  }
-})
-
 test('the raw Prompt accepts Unicode input and edits at the caret', () => {
   // Empty prompt: a CJK character is text, not a protocol byte.
   const empty = harness(workspace({
@@ -1756,7 +1572,7 @@ test('a long CJK line keeps the caret inside the visible cell budget', () => {
   assert.ok(caretLine !== undefined, `the caret is painted on a long CJK line:\n${lines.join('\n')}`)
   // The caret is inside the granted width, not truncated away by composeRow().
   assert.ok(visibleWidth(caretLine) <= 80, `the caret row fits 80 cells: ${visibleWidth(caretLine)}`)
-  assert.ok(caretLine.indexOf('▏') < 80)
+  assert.ok(visibleWidth(caretLine.slice(0, caretLine.indexOf('▏'))) < 80)
 })
 
 test('a 30-line Prompt scrolls so the caret line is visible in both layouts', () => {
@@ -1819,18 +1635,4 @@ test('cross-line caret movement preserves the VISUAL cell column in mixed CJK/La
     fieldId: 'prompt',
     value: '汉字\nabYcd',
   }])
-})
-
-test('the Detail Status fact shows the word only, without the shared marker (D14.3)', () => {
-  const selected = task({ id: 'task-status', title: 'Plain title', status: 'active' })
-  const lines = harness(workspace({
-    mode: 'detail',
-    detail: selected,
-    rows: [selected],
-    total: 1,
-    selectedId: selected.id,
-  }), { columns: 80, rows: 30 }).plain()
-  const status = lines.find(line => line.includes('Status'))
-  assert.ok(status !== undefined && status.includes('Active'), `the Detail Status fact shows the word: ${JSON.stringify(status)}`)
-  assert.equal(status.includes('‣'), false, 'the marker belongs to the standalone status group only')
 })

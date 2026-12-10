@@ -1,7 +1,7 @@
 /** The list-only Schedule formatting preserves official timing facts. */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { ScheduleCatalogEntry, ScheduleRecord } from '../../src/runtime/schedule-port.ts'
 import {
   formatListOccurrence,
@@ -134,8 +134,6 @@ test('wall-clock repeat records use their official zone while fixed and custom r
   assert.equal(formatListOccurrence(every), 'Next 2026-06-01 09:00 UTC')
   assert.equal(formatListOccurrence(rrule), 'Next 2026-06-01 09:00 UTC')
   assert.equal(formatListRepeat(weekly), 'Weekly Mon–Fri')
-  assert.equal(formatListRepeat(cron), 'Cron')
-  assert.equal(formatListRepeat(rrule), 'Custom')
 })
 
 test('list repeat summaries stay compact across all seven official timing kinds', () => {
