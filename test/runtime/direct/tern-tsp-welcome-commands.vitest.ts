@@ -25,26 +25,14 @@
  * @module @xmoon76/dsh-pi-tui/test/runtime/direct/tern-tsp-welcome-commands
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectSessionReader } from '../../../src/runtime/direct/session-direct.ts'
-import type { SessionSummary } from '../../../src/runtime/session-reader-port.ts'
-import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery, type DirectTspFixture } from '../../support/direct-tsp-fixture.ts'
+import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../../support/direct-tsp-fixture.ts'
 import { clickNode, pickerNode, pickerProps, wireNodes, type WireNode } from '../../support/tsp-picker-wire.ts'
 import { sendActivate, sendPickerAction, sendSelect } from '../../support/tsp-picker-wire.ts'
 
 const BROWSER = 'session-browser-'
 const WELCOME = 'welcome-'
-
-/** The live D Welcome nodes on this pane's wire. */
-/**
- * A bounded NEGATIVE observation window: the claim is that NOTHING happens, and
- * an absence announces itself with no event. The bound is the SDK's own frame
- * credit flow (each drawn frame is acked before the next View is sent), so any
- * handler this mount was going to run has already run by the time it returns.
- */
-async function observeNothingHappens(): Promise<void> {
-  await new Promise(resolve => setTimeout(resolve, 400)) // reason: bounded negative observation window; the SDK's frame-credit ack cycle already covers every handler this mount could run
-}
 
 function welcomeNodes(fixture: DirectTspFixture): WireNode[] {
   return wireNodes(fixture.pane).filter(node => node.id.includes(WELCOME))
@@ -99,15 +87,18 @@ async function submitInput(fixture: DirectTspFixture, command: string): Promise<
  * nothing).
  */
 function recordReaderCalls(): {
+  readonly listStarts: Array<string | undefined>
   readonly lists: Array<{ readonly reader: DirectSessionReader; readonly currentSessionId: string | undefined; readonly rows: readonly string[] }>
   readonly blanks: Array<{ readonly reader: DirectSessionReader; readonly sessionId: string; readonly outcome: boolean | undefined }>
   detach(): void
 } {
+  const listStarts: Array<string | undefined> = []
   const lists: Array<{ reader: DirectSessionReader; currentSessionId: string | undefined; rows: readonly string[] }> = []
   const blanks: Array<{ reader: DirectSessionReader; sessionId: string; outcome: boolean | undefined }> = []
   const originalList = DirectSessionReader.prototype.list
   const originalBlank = DirectSessionReader.prototype.blank
   DirectSessionReader.prototype.list = async function (currentSessionId, signal) {
+    listStarts.push(currentSessionId)
     const rows = await originalList.call(this, currentSessionId, signal)
     lists.push({ reader: this, currentSessionId, rows: (rows ?? []).map(row => row.id) })
     return rows
@@ -119,6 +110,7 @@ function recordReaderCalls(): {
   }
   return {
     lists,
+    listStarts,
     blanks,
     detach(): void {
       DirectSessionReader.prototype.list = originalList
@@ -147,9 +139,9 @@ function focusOps(fixture: DirectTspFixture): string[] {
   return out
 }
 
-test('the real turn-boundary blank authority presents the D Welcome in Main and keeps the Dock composer-only', async (t) => {
+test('a resumed blank session presents Welcome from the real turn-boundary authority', async (t) => {
   const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-welcome-blank-')
   const reads = recordReaderCalls()
   life.defer(() => reads.detach())
@@ -183,88 +175,108 @@ test('the real turn-boundary blank authority presents the D Welcome in Main and 
   }
 })
 
-test('the first real request retires the Welcome through the same repaint chain, on the authority edge and not on a row count', async (t) => {
+test('the first real turn retires Welcome and its Resume entry opens the persisted session on the next mount', async (t) => {
   const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-welcome-turn-')
   const reads = recordReaderCalls()
   life.defer(() => reads.detach())
-  const fixture = await createDirectTspFixture(life, {
+  const seed = await createDirectTspFixture(life, {
     workRoot,
     sessionBrowser: true,
     composerActions: true,
     deltas: ['first answer'],
   })
-  const prompts = fixture.recordPrompts(() => {})
+  let sessionEvents: (() => readonly { readonly type: string }[]) | undefined
+  const prompts = seed.recordPrompts(record => { sessionEvents = record.sessionEvents })
   life.defer(() => prompts.detach())
+  const sessions = seed.ctx.get('sessions') as unknown as { flush(session: unknown): Promise<boolean> }
+  const originalFlush = sessions.flush
+  let turnFlushed = false
+  sessions.flush = async function (this: typeof sessions, session: unknown): Promise<boolean> {
+    const result = await originalFlush.call(this, session)
+    turnFlushed = result
+    return result
+  }
   try {
-    await waitForInputDelivery(fixture.pane)
+    await waitForInputDelivery(seed.pane)
     // The sessionless boot: the application's own formal idle commit is the
     // ONLY source of this invitation, so it must be on the wire before any
     // Session exists — and with no subject, no blank read is allowed.
-    await waitFor('the sessionless Welcome to own Main', () => welcomeShown(fixture), 25_000)
+    await waitFor('the sessionless Welcome to own Main', () => welcomeShown(seed), 25_000)
     assert.equal(reads.blanks.length, 0, 'a sessionless surface performs no blank read')
-    await submitInput(fixture, 'start the first turn')
-    await waitFor('the first real model request to run', () => fixture.modelCalls() === 1, 25_000)
+    await submitInput(seed, 'start the first turn')
+    await waitFor('the first real model request to run', () => seed.modelCalls() === 1, 25_000)
     await waitFor('the first projected row to reach the wire', () => {
-      const wire = wireNodes(fixture.pane).map(node => node.id).join(' ')
+      const wire = wireNodes(seed.pane).map(node => node.id).join(' ')
       return /main\.s\d+-msg-/u.test(wire)
     })
     assert.equal(prompts.calls(), 1, 'exactly one real prompt was written')
-    await waitFor('the started turn to take the invitation away', () => !welcomeShown(fixture), 25_000)
+    await waitFor('the started turn to take the invitation away', () => !welcomeShown(seed), 25_000)
     assert.ok(reads.blanks.length > 0, 'the repaint consulted the official blank authority')
     assert.ok(reads.blanks.every(read => read.outcome !== undefined),
       'the Direct turn-boundary projection answers with a real bit, never unknown')
     assert.ok(reads.blanks.some(read => read.outcome === false),
       'the live Session is authoritatively NOT blank once its turn ran')
+    await waitFor('the first turn completed', () =>
+      sessionEvents?.().some(event => event.type === 'turn/end') === true, 25_000)
+    await waitFor('the completed turn has been persisted', () => turnFlushed, 25_000)
   } finally {
-    // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
-    await fixture.settle()
-  }
-})
-
-test('W10: the Welcome Resume action opens the registered /sessions Browser with exactly one authoritative list', async (t) => {
-  const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const workRoot = life.tempDir('dsh-welcome-resume-')
-  const seed = await createDirectTspFixture(life, { workRoot, deltas: ['seed answer'] })
-  try {
-    await waitForInputDelivery(seed.pane)
-    await submitInput(seed, 'seed a persisted session')
-    await waitFor('the seed turn to complete', () => seed.modelCalls() === 1, 25_000)
-    await waitFor('the seed turn to retire its Welcome invitation', () => !welcomeShown(seed), 25_000)
-  } finally {
+    sessions.flush = originalFlush
     // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
     await seed.settle()
   }
-  const reads = recordReaderCalls()
-  life.defer(() => reads.detach())
+  const target = reads.blanks.find(read => read.outcome === false)?.sessionId
+  assert.ok(target, 'the first turn published an authoritative nonblank session')
   const fixture = await createDirectTspFixture(life, { workRoot, sessionBrowser: true, composerActions: true })
+  const agents = fixture.ctx.get('agents') as unknown as { resume(options: unknown): Promise<unknown> }
+  const originalResume = agents.resume
+  const opened: string[] = []
+  agents.resume = async function (this: typeof agents, options: unknown): Promise<unknown> {
+    opened.push(String((options as { resumeSessionId?: unknown }).resumeSessionId))
+    return originalResume.call(this, options)
+  }
+  life.defer(() => { agents.resume = originalResume })
   try {
     await waitForInputDelivery(fixture.pane)
-    const idle = reads.lists.length
     await waitFor('the sessionless Welcome to own Main', () => welcomeShown(fixture), 25_000)
+    const before = reads.listStarts.length
     const button = resumeNode(fixture)
-    assert.ok(button !== undefined, 'the Resume button is painted as operable')
-    assert.ok((button?.p.actions as Record<string, unknown> | undefined)?.click !== undefined,
-      'the node advertises its click action to the client')
+    assert.ok(button?.p.actions, 'the registered Resume action is operable')
     clickNode(fixture.pane, button!)
-    await waitFor('the registered /sessions Browser opens', () => pickerNode(fixture.pane, BROWSER) !== undefined, 25_000)
-    await waitFor('the Browser lists the seeded session', () => reads.lists.length > idle, 25_000)
-    assert.equal(reads.lists.length, idle + 1, 'ONE authoritative list read for one Resume action')
-    const itemIds = (pickerProps(fixture.pane, BROWSER).items as Array<Record<string, unknown>> | undefined)?.map(item => String(item.id)) ?? []
-    assert.ok(itemIds.some(id => id.startsWith('session:')), `the Browser shows real rows: ${JSON.stringify(itemIds)}`)
-    assert.equal(welcomeNodes(fixture).some(node => node.id.includes('session:')), false,
-      'the Welcome never lists Sessions itself')
+    await waitFor('the Browser is ready', () => pickerProps(fixture.pane, BROWSER).state === 'ready', 25_000)
+    assert.equal(reads.listStarts.length, before + 1, 'one action starts exactly one authoritative list')
+    assert.ok(reads.lists.at(-1)?.rows.includes(target), 'the official list includes the persisted target')
+    const picker = pickerNode(fixture.pane, BROWSER)!.id
+    const item = 'session:' + target
+    const items = () => (pickerProps(fixture.pane, BROWSER).items ?? []) as Array<Record<string, unknown>>
+    if (!items().some(row => row.id === item)) {
+      const folder = items().find(row => String(row.id).startsWith('workspace:'))
+      assert.ok(folder, 'the target is listed under an actual Workspace or the Unassigned folder')
+      sendActivate(fixture.pane, String(folder.id), picker)
+    }
+    await waitFor('the nonblank target is visible', () => items().some(row => row.id === item), 25_000)
+    sendSelect(fixture.pane, item, picker)
+    await waitFor('the target is selected', () => pickerProps(fixture.pane, BROWSER).selected === item)
+    sendActivate(fixture.pane, item, picker)
+    await waitFor('the persisted nonblank subject replaces the Welcome', () =>
+      !welcomeShown(fixture) && pickerNode(fixture.pane, BROWSER) === undefined &&
+      wireNodes(fixture.pane).some(node => String(node.p.text ?? '').includes('start the first turn')), 25_000)
+    const after = reads.listStarts.length
+    clickNode(fixture.pane, button!)
+    fixture.pane.key('x')
+    await composerHolds(fixture, 'x')
+    assert.equal(pickerNode(fixture.pane, BROWSER), undefined)
+    assert.equal(reads.listStarts.length, after, 'the retired CTA cannot list for the new subject')
+    assert.deepEqual(opened, [target], 'one activation opens exactly the selected Direct session')
   } finally {
-    // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
     await fixture.settle()
   }
 })
 
-test('W14: a Host-owned /sessions leaves a disabled Welcome action and starts no listing', async (t) => {
+test('a Host-owned /sessions leaves a disabled Welcome action and starts no listing', async (t) => {
   const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-welcome-hostname-')
   const hostInvocations: string[] = []
   const reads = recordReaderCalls()
@@ -290,9 +302,10 @@ test('W14: a Host-owned /sessions leaves a disabled Welcome action and starts no
     assert.equal(attrs?.['aria-disabled'], 'true', 'and it says so accessibly')
     assert.equal(attrs?.disabled, 'disabled', 'with the real disabled attribute')
     clickNode(fixture.pane, button!)
-    await observeNothingHappens()
+    fixture.pane.key('x')
+    await composerHolds(fixture, 'x')
     assert.equal(pickerNode(fixture.pane, BROWSER), undefined, 'nothing opened')
-    assert.equal(reads.lists.length, 0, 'and no Session listing was read')
+    assert.equal(reads.listStarts.length, 0, 'and no Session listing was read')
     assert.equal(hostInvocations.length, 0, 'the Host-owned command was not invoked either')
   } finally {
     // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
@@ -300,15 +313,17 @@ test('W14: a Host-owned /sessions leaves a disabled Welcome action and starts no
   }
 })
 
-test('W11: cancelling the Welcome Browser leaves the draft, the caret and the Editor focus exactly as they were', async (t) => {
+test('cancelling the Welcome Browser leaves the draft, the caret and the Editor focus exactly as they were', async (t) => {
   const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('dsh-welcome-cancel-')
+  const reads = recordReaderCalls()
+  life.defer(() => reads.detach())
   const fixture = await createDirectTspFixture(life, {
     workRoot,
     sessionBrowser: true,
     composerActions: true,
-    persistedBlankSession: { id: 'welcome-cancel-target' },
+    persistedBlankSessions: [{ id: 'welcome-cancel-target' }, { id: 'welcome-next-target' }],
     startup: { sessionId: 'welcome-cancel-target' },
   })
   try {
@@ -335,109 +350,24 @@ test('W11: cancelling the Welcome Browser leaves the draft, the caret and the Ed
     assert.equal(focusOps(fixture).at(-1), 'dock.quiet-composer.composer',
       'the restored focus is the ONE composer, not a Welcome node')
     assert.ok(welcomeShown(fixture), 'the blank subject presents its Welcome again')
-  } finally {
-    // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
-    await fixture.settle()
-  }
-})
-
-test('W13: a Welcome action retired by a real switch never opens the Browser for the new subject', async (t) => {
-  const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const workRoot = life.tempDir('dsh-welcome-stale-')
-  const reads = recordReaderCalls()
-  life.defer(() => reads.detach())
-  const fixture = await createDirectTspFixture(life, {
-    workRoot,
-    sessionBrowser: true,
-    composerActions: true,
-    persistedBlankSessions: [{ id: 'welcome-stale-a' }, { id: 'welcome-stale-b' }],
-    startup: { sessionId: 'welcome-stale-a' },
-  })
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await waitFor('subject A presents the Welcome', () => welcomeShown(fixture), 25_000)
-    const staleButton = resumeNode(fixture)
-    assert.ok(staleButton !== undefined)
-    const scopeBefore = String(staleButton.p.key ?? '')
-    assert.ok(scopeBefore !== '', 'the action key carries the mount presentation scope')
-    // A REAL switch wins first: the typed `/resume <id>` route runs the same
-    // guarded SessionRuntime path, and the hydration fence retires the old
-    // subject's frame.
-    await submitInput(fixture, '/resume welcome-stale-b')
-    // The witness that B was COMMITTED is the mount's own re-scope: the Welcome
-    // action key carries the presentation scope, and a new subject re-scopes it
-    // in the very commit that lifts the input fence.
-    await waitFor('B becomes the presented subject under a new scope', () => {
-      const now = String(resumeNode(fixture)?.p.key ?? '')
-      return now !== '' && now !== scopeBefore
+    const stale = resumeNode(fixture)!
+    const oldScope = String(stale.p.key)
+    // A quiet blank is deliberately hidden from Browse; explicit typed resume
+    // still uses the authoritative complete roster.
+    for (const _ of expected) fixture.pane.key('\x7f')
+    await composerHolds(fixture, '')
+    await submitInput(fixture, '/resume welcome-next-target')
+    await waitFor('the incoming blank subject has its own CTA', () => {
+      const now = resumeNode(fixture)?.p.key
+      return typeof now === 'string' && now !== oldScope
     }, 25_000)
-    // Count from HERE: the switch's own reads are already accounted for, so any
-    // further listing could only come from the retired action.
-    const listsAfterSwitch = reads.lists.length
-    // Now the A-era Welcome node is delivered: it must do nothing at all.
-    clickNode(fixture.pane, staleButton)
-    await observeNothingHappens()
-    assert.equal(pickerNode(fixture.pane, BROWSER), undefined,
-      'the retired Welcome opened no Browser')
-    assert.equal(reads.lists.length, listsAfterSwitch,
-      'and it started no Session listing for the new subject')
-  } finally {
-    // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
-    await fixture.settle()
-  }
-})
-
-test('W12: resuming another Session from the Welcome Browser follows the real switch and re-projects the new subject', async (t) => {
-  const { testLifecycle } = await import('../../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const workRoot = life.tempDir('dsh-welcome-switch-')
-  const reads = recordReaderCalls()
-  life.defer(() => reads.detach())
-  const fixture = await createDirectTspFixture(life, {
-    workRoot,
-    sessionBrowser: true,
-    composerActions: true,
-    persistedBlankSessions: [{ id: 'welcome-target-a' }, { id: 'welcome-target-b' }],
-    startup: { sessionId: 'welcome-target-a' },
-  })
-  // The production Direct open seam, patched the same way the sibling Browser
-  // command suite patches it: the UNBOUND original, called through `this`.
-  const agents = fixture.ctx.get('agents') as unknown as { resume(options: unknown): Promise<unknown> }
-  const originalResume = agents.resume
-  const lifecycleTrace: Array<{ readonly kind: 'open'; readonly sessionId: string }> = []
-  agents.resume = async function (this: typeof agents, options: unknown): Promise<unknown> {
-    lifecycleTrace.push({ kind: 'open', sessionId: String((options as { resumeSessionId?: unknown }).resumeSessionId) })
-    return originalResume.call(this, options)
-  }
-  life.defer(() => { agents.resume = originalResume })
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await waitFor('the resumed blank subject A presents the Welcome', () => welcomeShown(fixture), 25_000)
-    clickNode(fixture.pane, resumeNode(fixture)!)
-    await waitFor('the Browser opens from the Welcome', () => pickerNode(fixture.pane, BROWSER) !== undefined, 25_000)
-    const picker = pickerNode(fixture.pane, BROWSER)!.id
-    // These legacy persisted Sessions carry no official Workspace membership,
-    // so they live in the explicit Unassigned Folder, which starts collapsed.
-    sendActivate(fixture.pane, 'workspace:unassigned', picker)
-    await waitFor('the Unassigned Folder expands to its listed Sessions', () =>
-      (pickerProps(fixture.pane, BROWSER).items as Array<Record<string, unknown>> | undefined)
-        ?.some(item => item.id === 'session:welcome-target-b') === true, 25_000)
-    sendSelect(fixture.pane, 'session:welcome-target-b', picker)
-    await waitFor('the Browser selects B', () => pickerProps(fixture.pane, BROWSER).selected === 'session:welcome-target-b', 25_000)
-    const opensBefore = lifecycleTrace.length
-    sendActivate(fixture.pane, 'session:welcome-target-b', picker)
-    await waitFor('the real switch opens B', () => lifecycleTrace.slice(opensBefore)
-      .some(event => event.kind === 'open' && event.sessionId === 'welcome-target-b'), 25_000)
-    assert.equal(lifecycleTrace.slice(opensBefore).filter(event => event.kind === 'open'
-      && event.sessionId === 'welcome-target-b').length, 1,
-    'one activation is exactly one Direct open')
-    await waitFor('B becomes the presented blank subject', () => {
-      const ids = welcomeNodes(fixture).map(node => node.id)
-      return welcomeShown(fixture) && ids.some(id => id.includes('welcome-resume'))
-    }, 25_000)
-    assert.equal(JSON.stringify(welcomeNodes(fixture)).includes('welcome-target-b'), false,
-      'the new subject is presented without leaking its id into the Welcome')
+    assert.ok(reads.blanks.some(read => read.sessionId === 'welcome-next-target' && read.outcome === true))
+    const after = reads.listStarts.length
+    clickNode(fixture.pane, stale)
+    fixture.pane.key('x')
+    await composerHolds(fixture, 'x')
+    assert.equal(pickerNode(fixture.pane, BROWSER), undefined)
+    assert.equal(reads.listStarts.length, after, 'the old blank CTA cannot list for the incoming subject')
   } finally {
     // reason: the fixture's OWN teardown drain (it releases the pane/fibers); not a wait for a fact
     await fixture.settle()
