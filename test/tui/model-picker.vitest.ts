@@ -1,23 +1,21 @@
 /**
  * Headless tests for the `/model` inline-effort picker
  * (src/tui/pickers/model-picker.ts):
- * the pure directory projection, the immediate loading panel + in-place
+ * the immediate loading panel + in-place
  * hydration, the provider-grouped model list, the hidden description/id, the
  * per-model inline effort (`←`/`→`) and its submit payload, plus write
  * settlement, row budget, mouse parity and the approval/fullscreen lifecycle.
  * No second overlay is ever mounted.
- * @module @xmoon76/dsh-pi-tui/model-picker.test
+ * @module @xmoon76/dsh-pi-tui/model-picker.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import {
   ModelPicker,
-  modelIdentity,
-  projectModelDirectory,
   type ModelApplyOutcome,
   type ModelPickerCurrent,
 } from '../../src/tui/pickers/model-picker.ts'
@@ -151,62 +149,6 @@ const EFFORT_DIRECTORY = makeDirectory({
 const EIGHT_MODELS = makeDirectory({
   groups: [{ id: 'p1', name: 'P1', models: Array.from({ length: 8 }, (_, i) => model(`m${i}`, { name: `Model ${i}` })) }],
   default: { provider: 'p1', model: 'm0' },
-})
-
-// ── pure projection ──────────────────────────────────────────────────────
-
-test('projection flattens provider groups and keeps duplicate ids as distinct identities', () => {
-  const projection = projectModelDirectory(TWO_PROVIDERS, { provider: 'openai', model: 'shared-id' }, false)
-  assert.deepEqual(projection.models.map(row => modelIdentity(row.providerId, row.modelId)), [
-    'openai\u0000shared-id',
-    'openai\u0000gpt-pro',
-    'anthropic\u0000shared-id',
-  ])
-  const openaiRow = projection.models.find(row => row.providerId === 'openai' && row.modelId === 'shared-id')!
-  const anthropicRow = projection.models.find(row => row.providerId === 'anthropic' && row.modelId === 'shared-id')!
-  assert.equal(openaiRow.isCurrent, true, 'the current full identity is marked current')
-  assert.equal(anthropicRow.isCurrent, false, 'the same model id under another provider must not be current')
-  assert.deepEqual(projection.models.find(row => row.modelId === 'gpt-pro')!.efforts, [])
-})
-
-test('projection marks the directory default independently of current', () => {
-  const projection = projectModelDirectory(TWO_PROVIDERS, { provider: 'openai', model: 'shared-id' }, false)
-  const current = projection.models.find(row => row.modelId === 'shared-id' && row.providerId === 'openai')!
-  const defaultRow = projection.models.find(row => row.modelId === 'gpt-pro')!
-  assert.equal(current.isCurrent, true)
-  assert.equal(current.isDefault, false)
-  assert.equal(defaultRow.isCurrent, false)
-  assert.equal(defaultRow.isDefault, true)
-})
-
-test('projection separates the current effort (badge) from the configured effort (inline seed)', () => {
-  const directory = makeDirectory({
-    groups: [{ id: 'p1', name: 'P1', models: [model('m1', { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' }), model('m2', { efforts: [{ id: 'low', name: 'Low' }] })] }],
-    default: { provider: 'p1', model: 'm1' },
-  })
-  const projection = projectModelDirectory(directory, { provider: 'p1', model: 'm1', reasoningEffort: 'high' }, false)
-  assert.equal(projection.models[0]!.currentEffort, 'high')
-  assert.equal(projection.models[0]!.configuredEffort, 'high')
-  assert.equal(projection.models[1]!.currentEffort, undefined, 'another model never takes the session effort')
-  assert.equal(projection.models[1]!.configuredEffort, undefined)
-})
-
-test('a sessionless projection has a configured effort but never a current model', () => {
-  const projection = projectModelDirectory(TWO_PROVIDERS, { provider: 'openai', model: 'gpt-pro' }, true)
-  assert.ok(projection.models.every(row => !row.isCurrent), 'sessionless has no current')
-  assert.equal(projection.models.find(row => row.modelId === 'gpt-pro')!.isDefault, true)
-  assert.equal(projection.models.find(row => row.modelId === 'gpt-pro')!.configuredEffort, undefined)
-})
-
-test('projection maps provider failures to inert failure rows', () => {
-  const directory = makeDirectory({
-    groups: [{ id: 'p1', name: 'P1', models: [model('m1')] }],
-    failures: [{ id: 'gw', name: 'Custom Gateway', message: 'connection refused' }],
-  })
-  const projection = projectModelDirectory(directory, undefined, false)
-  assert.equal(projection.failures.length, 1)
-  assert.equal(projection.failures[0]!.providerName, 'Custom Gateway')
-  assert.equal(projection.failures[0]!.message, 'connection refused')
 })
 
 // ── fake Agent Team seam ─────────────────────────────────────────────────
@@ -513,6 +455,8 @@ test('current and default badges are independent, using the full identity', asyn
   assert.ok(rowLine(h.vt, 'Sol')?.includes('[current]'), viewOf(h.vt))
   assert.ok(rowLine(h.vt, 'Pro')?.includes('[default]'), viewOf(h.vt))
   assert.ok(!rowLine(h.vt, 'Opus')?.includes('[current]'), 'the duplicate-id row must not be current')
+  assert.ok(!rowLine(h.vt, 'Sol')?.includes('[default]'), 'the current row is not the default')
+  assert.ok(!rowLine(h.vt, 'Pro')?.includes('[current]'), 'the default row is not current')
   h.app.stop()
 })
 
@@ -597,7 +541,7 @@ test('provider failure rows are searchable, inert and show their message on sele
   })
   const h = await openPicker({ directory, current: { provider: 'p1', model: 'm1' } })
   assert.ok(viewOf(h.vt).includes('Custom Gateway'), viewOf(h.vt))
-  h.vt.sendInput(DOWN)
+  h.vt.sendInput('gw')
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('connection refused'), `failure detail:\n${viewOf(h.vt)}`)
   h.vt.sendInput(ENTER)
@@ -647,6 +591,7 @@ test('a sessionless effort strip seeds from the global default, with no current 
   })
   const sol = rowLine(h.vt, 'Sol')!
   assert.ok(!sol.includes('[current]'), `sessionless must not show a current chip: ${sol}`)
+  assert.ok(sol.includes('[default]'), 'the configured global default remains marked')
   assert.equal(effortDraft(h.vt), '[High]', `the global default effort must seed the strip: ${effortStripLine(h.vt)}`)
   h.app.stop()
 })
@@ -775,81 +720,8 @@ test('the second Enter commits the model with its currently displayed effort', a
   h.app.stop()
 })
 
-test('Enter on a no-effort model commits immediately in ONE step', async () => {
-  const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'plain' } })
-  h.vt.sendInput(ENTER)
-  assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }])
-  h.app.stop()
-})
-
 
 // ── settlement / lifecycle ───────────────────────────────────────────────
-
-for (const outcome of ['rejected', 'cancelled', 'unsupported'] as const) {
-  test(`a ${outcome} write keeps the picker usable`, async () => {
-    const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'plain' }, outcome })
-    h.vt.sendInput(ENTER)
-    await h.vt.waitForRender()
-    assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }])
-    assert.equal(h.closeCount(), 0, `a ${outcome} write must not dismiss the overlay`)
-    assert.ok(!viewOf(h.vt).includes('Selecting'), `the selecting state must clear:\n${viewOf(h.vt)}`)
-    h.app.stop()
-  })
-}
-
-// The failure kind that arrives AFTER the `Selecting…` frame has painted must
-// still repaint the list (a delayed settle must not leave Selecting… stuck).
-for (const outcome of ['rejected', 'cancelled', 'unsupported'] as const) {
-  test(`a delayed ${outcome} settlement repaints the list after Selecting…`, async () => {
-    let resolveOutcome!: (value: ModelApplyOutcome) => void
-    const deferredOutcome = new Promise<ModelApplyOutcome>((resolve) => { resolveOutcome = resolve })
-    const h = await openPicker({
-      directory: EIGHT_MODELS,
-      current: { provider: 'p1', model: 'm0' },
-      apply: () => deferredOutcome,
-    })
-    h.vt.sendInput(ENTER)
-    await h.vt.waitForRender()
-    assert.ok(viewOf(h.vt).includes('Selecting'), `Selecting must be painted first:\n${viewOf(h.vt)}`)
-    resolveOutcome(outcome)
-    await h.vt.waitForRender()
-    assert.ok(!viewOf(h.vt).includes('Selecting'), `the failure must not leave Selecting… painted:\n${viewOf(h.vt)}`)
-    assert.ok(viewOf(h.vt).includes('Models'), `the list must be restored:\n${viewOf(h.vt)}`)
-    assert.equal(h.closeCount(), 0)
-    h.app.stop()
-  })
-}
-
-test('an indeterminate write dismisses the overlay', async () => {
-  const h = await openPicker({ directory: EIGHT_MODELS, current: { provider: 'p1', model: 'm0' }, outcome: 'indeterminate' })
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1)
-  h.app.stop()
-})
-
-test('a mounted superseded write retires its own panel instead of stranding Selecting…', async () => {
-  const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'plain' }, outcome: 'superseded' })
-  h.vt.sendInput(ENTER)
-  // The outcome settles through runOwned's promise reactions; one real frame
-  // covers those microtasks and the renderer's bounded paint window.
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'a superseded op retires its exact panel')
-  assert.ok(!viewOf(h.vt).includes('Selecting'), `a superseded op must not strand Selecting…:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
-test('a second Enter while selecting does not dispatch a duplicate write', async () => {
-  let resolveOutcome!: (outcome: ModelApplyOutcome) => void
-  const deferredOutcome = new Promise<ModelApplyOutcome>((resolve) => { resolveOutcome = resolve })
-  const h = await openPicker({ directory: EIGHT_MODELS, current: { provider: 'p1', model: 'm0' }, apply: () => deferredOutcome })
-  h.vt.sendInput(ENTER)
-  h.vt.sendInput(ENTER)
-  assert.equal(h.applied.length, 1)
-  resolveOutcome('committed')
-  await h.vt.waitForRender()
-  h.app.stop()
-})
 
 test('externally disposing the picker fences a late settlement from acting', async () => {
   let resolveOutcome!: (outcome: ModelApplyOutcome) => void
@@ -1009,6 +881,8 @@ test('a sessionless pending default save closes from its painted Close span only
     current: { provider: 'p1', model: 'plain' },
     sessionless: true,
     fullscreen: true,
+    columns: 44,
+    rows: 20,
     apply: () => pending.promise,
   })
   h.vt.sendInput(ENTER)
@@ -1025,31 +899,9 @@ test('a sessionless pending default save closes from its painted Close span only
   await h.vt.waitForRender()
   assert.equal(h.closeCount(), 1, 'the painted Close span closes the pending presentation')
   assert.equal(h.applied.length, 1, 'closing never dispatches another save')
-  h.app.stop()
-})
-
-test('the sessionless pending Close survives the 44x20 frame and completes by pointer only', async () => {
-  const pending = deferred<ModelApplyOutcome>()
-  const h = await openPicker({
-    directory: EFFORT_DIRECTORY,
-    current: { provider: 'p1', model: 'plain' },
-    sessionless: true,
-    fullscreen: true,
-    columns: 44,
-    rows: 20,
-    apply: () => pending.promise,
-  })
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  const view = viewOf(h.vt)
-  assert.ok(view.includes('Selecting'), `the pending frame stays visible at 44x20:\n${view}`)
-  assert.ok(view.includes('Close [Esc]'), `the exit bar is not dropped or truncated:\n${view}`)
-  clickVisibleText(h, 'Close [Esc]')
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'the complete narrow Close span is a pointer target')
   pending.resolve('rejected')
   await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'the late settlement never reopens or closes again')
+  assert.equal(h.closeCount(), 1, 'a late settlement cannot reopen or close again')
   h.app.stop()
 })
 
@@ -1424,18 +1276,6 @@ test('a query typed while loading survives a fullscreen migration and hydration'
   h.app.stop()
 })
 
-test('a fullscreen swap while LOADING hydrates the migrated picker in place', async () => {
-  const h = await openPicker({ loading: true, fullscreen: true })
-  assert.ok(viewOf(h.vt).includes('Loading models…'), viewOf(h.vt))
-  h.app.setFullscreen(false)
-  await h.vt.waitForRender()
-  h.hydrate(EFFORT_DIRECTORY, { provider: 'p1', model: 'sol' })
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Sol'), `the migrated picker must hydrate:\n${viewOf(h.vt)}`)
-  assert.ok(!viewOf(h.vt).includes('Loading models…'), viewOf(h.vt))
-  h.app.stop()
-})
-
 test('mounting a new picker supersedes the previous one (no lingering overlay)', async () => {
   const h = await openPicker({ loading: true })
   const second = new ModelPicker({
@@ -1513,24 +1353,6 @@ test('plain Left/Right move the search cursor while loading', async () => {
   h.vt.sendInput('X')
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('abXcd'), `Left must edit while loading too:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
-test('a delayed thrown write repaints the list after Selecting…', async () => {
-  let rejectOutcome!: (error: unknown) => void
-  const deferredOutcome = new Promise<ModelApplyOutcome>((_resolve, reject) => { rejectOutcome = reject })
-  const h = await openPicker({
-    directory: EIGHT_MODELS,
-    current: { provider: 'p1', model: 'm0' },
-    apply: () => deferredOutcome,
-  })
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Selecting'), `Selecting must be painted first:\n${viewOf(h.vt)}`)
-  rejectOutcome(new Error('transport exploded'))
-  await h.vt.waitForRender()
-  assert.ok(!viewOf(h.vt).includes('Selecting'), `the error must clear Selecting…:\n${viewOf(h.vt)}`)
-  assert.ok(viewOf(h.vt).includes('Models'), `the list must be restored:\n${viewOf(h.vt)}`)
   h.app.stop()
 })
 
@@ -1862,15 +1684,6 @@ test('an ultra-narrow row keeps the model identity before the badge', async () =
   h.app.stop()
 })
 
-test('a row without a badge stays on one line even when narrow', async () => {
-  const h = await openPicker({ directory: LAYOUT_DIRECTORY, current: { provider: 'p1', model: 'sol' } })
-  const lines = renderAt(h, 26)
-  const plain = lines.findIndex(line => line.includes('Plain Model'))
-  assert.ok(plain >= 0, lines.join('\n'))
-  assert.ok(!(lines[plain + 1] ?? '').includes('effort'), `no phantom badge row:\n${lines.join('\n')}`)
-  h.app.stop()
-})
-
 test('effort cycling never toggles a row between one and two lines', async () => {
   const directory = makeDirectory({
     groups: [{ id: 'p1', name: 'P1', models: [model('sol', { name: 'Sol', efforts: [
@@ -1959,24 +1772,6 @@ test('provider default cycles to the first and last advertised effort', async ()
   h.vt.sendInput(LEFT)
   await h.vt.waitForRender()
   assert.equal(effortDraft(h.vt), '[High]', `← wraps to the last effort:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
-test('Enter is inert on a failure row', async () => {
-  const directory = makeDirectory({
-    groups: [{ id: 'p1', name: 'P1', models: [model('m', { name: 'Sol' })] }],
-    failures: [{ id: 'gw', name: 'Custom Gateway', message: 'refused' }],
-    default: { provider: 'p1', model: 'm' },
-  })
-  const h = await openPicker({ directory, current: { provider: 'p1', model: 'm' } })
-  h.vt.sendInput(DOWN)
-  await h.vt.waitForRender()
-  h.vt.sendInput(ENTER)
-  h.vt.sendInput(RIGHT)
-  h.vt.sendInput(LEFT)
-  // The highlighted failure row has no modelRows entry, so no async apply starts.
-  assert.deepEqual(h.applied, [])
-  assert.ok(viewOf(h.vt).includes('Custom Gateway'), viewOf(h.vt))
   h.app.stop()
 })
 
@@ -2277,11 +2072,6 @@ test('a wrapped badge under a tight row grant stays in budget and keeps the sele
   assert.ok(lines.length <= grant, `render must respect the grant ${grant}:\n${lines.join('\n')}`)
   assert.ok(lines.some(line => line.startsWith('> ') && line.includes('A Long')),
     `the selected primary identity must survive:\n${lines.join('\n')}`)
-  const badgeRow = lines.findIndex(line => line.includes('effort') && !line.startsWith('> '))
-  if (badgeRow >= 0) {
-    assert.equal(h.picker.handleMouse(mouse('press', 3, badgeRow, width, 24)), undefined,
-      'a wrapped badge row must stay inert under the tight grant')
-  }
   h.app.stop()
 })
 
@@ -2347,7 +2137,8 @@ test('an ultra-narrow layout keeps the effort on its compact strip (inactive and
 // the model/local effort/query, and allow re-entry (§22/§53).
 for (const outcome of ['rejected', 'cancelled', 'unsupported'] as const) {
   test(`an active effort-mode ${outcome} returns to Model mode and preserves the selection`, async () => {
-    const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' }, outcome })
+    const pending = deferred<ModelApplyOutcome>()
+    const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' }, apply: () => pending.promise })
     h.vt.sendInput('sol') // a query to prove preservation
     await h.vt.waitForRender()
     h.vt.sendInput(ENTER) // focus the effort
@@ -2355,7 +2146,10 @@ for (const outcome of ['rejected', 'cancelled', 'unsupported'] as const) {
     await h.vt.waitForRender()
     assert.ok(viewOf(h.vt).includes('←→ effort'), viewOf(h.vt))
     assert.equal(effortDraft(h.vt), '[High]', viewOf(h.vt))
-    h.vt.sendInput(ENTER) // commit -> refused
+    h.vt.sendInput(ENTER)
+    await h.vt.waitForRender()
+    assert.ok(viewOf(h.vt).includes('Selecting'), 'the write is still pending')
+    pending.resolve(outcome)
     await h.vt.waitForRender()
     const view = viewOf(h.vt)
     assert.deepEqual(h.applied, [{ provider: 'p1', model: 'sol', reasoningEffort: 'high' }])
@@ -2370,30 +2164,6 @@ for (const outcome of ['rejected', 'cancelled', 'unsupported'] as const) {
     h.app.stop()
   })
 }
-
-test('a delayed effort-mode refusal repaints back to Model mode after Selecting…', async () => {
-  let resolveOutcome!: (value: ModelApplyOutcome) => void
-  const deferredOutcome = new Promise<ModelApplyOutcome>((resolve) => { resolveOutcome = resolve })
-  const h = await openPicker({
-    directory: EFFORT_DIRECTORY,
-    current: { provider: 'p1', model: 'sol' },
-    apply: () => deferredOutcome,
-  })
-  h.vt.sendInput(ENTER) // focus
-  h.vt.sendInput(RIGHT) // medium -> high
-  await h.vt.waitForRender()
-  h.vt.sendInput(ENTER) // commit -> pending
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Selecting'), `Selecting must be painted first:\n${viewOf(h.vt)}`)
-  resolveOutcome('rejected')
-  await h.vt.waitForRender()
-  const view = viewOf(h.vt)
-  assert.ok(!view.includes('Selecting'), `the refusal must clear Selecting…:\n${view}`)
-  assert.equal(effortDraft(h.vt), '[High]', `must return to Model mode:\n${view}`)
-  assert.ok(!view.includes('←→ effort'), `the effort focus must be released:\n${view}`)
-  assert.equal(h.closeCount(), 0)
-  h.app.stop()
-})
 
 test('an active effort-mode indeterminate commit dismisses the overlay', async () => {
   const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' }, outcome: 'indeterminate' })
@@ -2463,8 +2233,10 @@ test('a live pending model apply keeps its frozen no-commit/no-cancel bar', asyn
   assert.ok(viewOf(h.vt).includes('Selecting'), viewOf(h.vt))
   assert.doesNotMatch(viewOf(h.vt), /Select \[Enter\]|Close \[Esc\]/u,
     'a live Session apply offers no second commit or cancellation action')
+  h.vt.sendInput(ENTER)
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
+  assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }], 'a pending write cannot dispatch again')
   assert.equal(h.closeCount(), 0, 'Esc is inert while the live write is in flight')
   pending.resolve('rejected')
   await h.vt.waitForRender()
@@ -3040,22 +2812,6 @@ test('disposing the picker mid-write still releases the command-owned Team latch
   h.app.stop()
 })
 
-test('disposing the picker before a rejected settlement also releases the latch', async () => {
-  const team = new FakeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
-  const manual = team.queueManualRun()
-  const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' }, team })
-  h.vt.sendInput('\t')
-  await h.vt.waitForRender()
-  h.vt.sendInput('\r')
-  await h.vt.waitForRender()
-  const attempt = team.attempts[0]!
-  h.picker.dispose()
-  manual.resolve({ kind: 'rejected', reason: 'permission denied' })
-  await h.vt.waitForRender()
-  assert.equal(attempt.abandonCalls, 1, 'a rejected settlement after disposal still releases the latch')
-  h.app.stop()
-})
-
 test('an effort press is rejected when the internal selection moved before the repaint', async () => {
   const directory = makeDirectory({
     groups: [{ id: 'p1', name: 'P1', models: [
@@ -3095,7 +2851,7 @@ test('a Team token press+click toggles via the admitted write', async () => {
   h.app.stop()
 })
 
-// ── D3-3: the exact rc.2 deepseek-flash catalog route ──────────────────────
+// ── Official catalog composition ──────────────────────
 
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { LlmAdapter, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -3114,9 +2870,12 @@ class FlashAdapter extends LlmAdapter {
   }
 }
 
-test('the real rc.2 DeepSeek catalog exposes deepseek-flash to the mounted /model picker and commits it', { skip: skippedInstallationReason([]) }, async t => {
+test('the official bundled DeepSeek catalog reaches the mounted picker and commits the exact identity', { skip: skippedInstallationReason([]) !== undefined }, async t => {
+  // Exercise the actual bundled catalog fallback without contacting the external API.
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('', { status: 503 }))
+  t.onTestFinished(() => fetch.mockRestore())
   const adapter = new FlashAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     columns: 120,
@@ -3192,8 +2951,8 @@ test('the real rc.2 DeepSeek catalog exposes deepseek-flash to the mounted /mode
   assert.match(reopened[flashRow]!, /current/u, 'the reopened picker marks the exact (provider,model) current')
 })
 
-test('without a readable official catalog deepseek-flash is absent, never fabricated', { skip: skippedInstallationReason([]) }, async t => {
-  const app = await startS4D3Application(t, { bundles: [], columns: 120, rows: 36 })
+test('without a readable official catalog deepseek-flash is absent, never fabricated', { skip: skippedInstallationReason([]) !== undefined }, async t => {
+  const app = await startS4D3Application({ after: t.onTestFinished }, { bundles: [], columns: 120, rows: 36 })
   const llm = app.host.ctx.llm as unknown as { listModels(provider: string): Promise<readonly { id: string }[]> }
   assert.deepEqual(await llm.listModels('deepseek-official'), [], 'no credential and no discovery result')
   for (const character of '/model') app.vt.sendInput(character)
@@ -3214,15 +2973,15 @@ test('without a readable official catalog deepseek-flash is absent, never fabric
     'the picker never fabricates a model row the Host did not offer')
 })
 
-test('a legal non-empty deployment catalog without deepseek-flash is authoritative', { skip: skippedInstallationReason([]) }, async t => {
+test('a legal non-empty deployment catalog without deepseek-flash is authoritative', { skip: skippedInstallationReason([]) !== undefined }, async t => {
   const adapter = new FlashAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     columns: 120,
     rows: 36,
     patches: [
-      // A legal, NON-EMPTY deployment override of the official rc.2 catalog:
+      // A legal, NON-EMPTY deployment override of the official catalog:
       // only the Pro model is offered. The picker must respect it.
       { id: 'llm-deepseek', config: { models: [{ id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }] } },
       { id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } },

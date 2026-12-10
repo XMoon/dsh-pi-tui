@@ -42,7 +42,6 @@
     "runtime/direct/projections-workflow.test.ts": 2,
     "runtime/direct/tern-tsp-session-browser-commands.vitest.ts": 3,
     "tooling/new-test-policy.vitest.mjs": 2,
-    "tui/model-picker.test.ts": 77,
     "tui/runner-remote-submission.vitest.ts": 1,
     "tui/runner-viewer-task-integration.vitest.ts": 134,
     "tui/tern-tsp-submission.test.ts": 1

@@ -158,7 +158,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['app/plugin-manager-workspace-navigation.test.ts', 11.1],
   ['tui/transcript-search-interaction.test.ts', 11.1],
   ['integration/kitty-tmux-product.test.ts', 11.1],
-  ['tui/model-picker.test.ts', 10.7],
   ['tui/transcript-search-runner.test.ts', 10.3],
   ['integration/tern-tsp-remote-visual-result.test.ts', 10.3],
   ['client/sixel-image.test.ts', 9.5],
