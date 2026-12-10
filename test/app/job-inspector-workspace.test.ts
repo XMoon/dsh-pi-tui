@@ -1693,33 +1693,6 @@ test('ordinary keys and host shortcuts are inert inside the workspace and never 
   app.stop()
 })
 
-// ── A-11: the legacy sibling path is untouched ──────────────────────────────
-
-test('the standalone output viewer stays the legacy overlay and never becomes a Job workspace', async () => {
-  const { vt, app } = startApp()
-  let closes = 0
-  const closer = app.openOutputViewer({
-    title: 'sign-in notice',
-    initial: 'legacy body',
-    refresh: () => 'legacy body',
-    onClose: () => { closes += 1 },
-  })
-  await vt.waitForRender()
-  assert.equal(app.overlayGraphState().handles, 1, 'the legacy viewer is still an overlay')
-  assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, false)
-  const painted = view(vt)
-  assert.match(painted, /sign-in notice/)
-  assert.match(painted, /legacy body/)
-  assert.ok(!/Retained preview · not full history/.test(painted), 'the legacy viewer keeps its own hint contract')
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.equal(closes, 1)
-  assert.equal(app.overlayGraphState().handles, 0)
-  closer()
-  assert.equal(closes, 1)
-  app.stop()
-})
-
 // ── A-12: failure propagation and re-entry ──────────────────────────────────
 
 test('a throwing workspace open releases the observation once, retires the viewer token and rethrows the real error', async () => {

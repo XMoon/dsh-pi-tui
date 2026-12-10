@@ -1,26 +1,27 @@
 /**
- * Selected-Job viewer tests (P1-B1): the viewer shell repaints the LATEST
- * detached snapshot supplied by the observation port (its refresh timer never
- * reads Host output), and closing it runs the single close path exactly once.
- * @module @xmoon76/dsh-pi-tui/job-output-viewer.test
+ * OutputViewer's live refresh, physical action admission and safe terminal
+ * projection. The standalone authorization notice still uses this overlay;
+ * selected Jobs use the separate Job Workspace.
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { startApp } from '../support/app-harness.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 
 const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
 const view = (vt: { getViewport(): string[] }): string => strip(vt.getViewport().join('\n'))
 
-test('the viewer repaints the latest local observation snapshot, never a Host read', async () => {
+test('the viewer repaints the latest supplied snapshot and closes exactly once', async () => {
   const { vt, app } = startApp(process.cwd())
   try {
     let snapshot = 'running — waiting for the retained-output stream'
+    let closes = 0
     const close = app.openOutputViewer({
       title: 'bash · job-1',
       initial: snapshot,
       refresh: () => snapshot,
+      onClose: () => { closes += 1 },
       intervalMs: 10,
     })
     await vt.waitForRender()
@@ -40,8 +41,13 @@ test('the viewer repaints the latest local observation snapshot, never a Host re
     const painted = view(vt)
     assert.match(painted, /completed/)
     assert.match(painted, /hello from the job/)
-    close()
+    assert.match(painted, /bash · job-1/)
+    vt.sendInput('\x1b')
     await vt.waitForRender()
+    assert.ok(!view(vt).includes('hello from the job'))
+    assert.equal(closes, 1)
+    close()
+    assert.equal(closes, 1)
   } finally {
     app.dispose()
   }
@@ -90,8 +96,8 @@ test('the fullscreen viewer bar runs Stop and Close through same-cell clicks wit
     // action: the release re-proves the live capability, never a cached bool.
     const revoked = press('Stop')
     canStop = false
-    await new Promise(resolve => setTimeout(resolve, 40))
-    await vt.waitForRender()
+    await waitForFrame(() => rows().join('\n'), frame => !frame.includes('Stop ['),
+      () => vt.waitForRender(), 'the revoked Stop affordance remained painted')
     release(revoked)
     await vt.waitForRender()
     assert.equal(stopped.length, 0, 'a revoke between press and release must refuse the Stop')
@@ -100,8 +106,8 @@ test('the fullscreen viewer bar runs Stop and Close through same-cell clicks wit
 
     // A same-cell Stop click runs the ORIGINAL tasks.stop sink exactly once.
     canStop = true
-    await new Promise(resolve => setTimeout(resolve, 40))
-    await vt.waitForRender()
+    await waitForFrame(() => rows().join('\n'), frame => frame.includes('Stop [S]'),
+      () => vt.waitForRender(), 'the restored Stop affordance did not paint')
     const stop = press('Stop')
     release(stop)
     await vt.waitForRender()
@@ -123,7 +129,7 @@ test('the fullscreen viewer bar runs Stop and Close through same-cell clicks wit
       initial: 'running',
       refresh: () => 'running',
       onStop: () => { stopped.push('regular-stop') },
-      canStop: () => true,
+      canStop: () => canStop,
       closeHint: 'back',
       onClose: () => { regularClosed += 1 },
       intervalMs: 10,
@@ -132,33 +138,73 @@ test('the fullscreen viewer bar runs Stop and Close through same-cell clicks wit
     const regularRows = rows()
     const legacyRow = regularRows.findIndex(line => line.includes('S stop · Esc back'))
     assert.ok(legacyRow >= 0, `the Regular surface keeps its historical hint:\n${regularRows.join('\n')}`)
+    assert.ok(!regularRows[legacyRow]!.includes('running'), 'the hint is distinct chrome')
     const legacyCol = regularRows[legacyRow]!.indexOf('S stop')
     vt.sendInput(`\x1b[<0;${legacyCol + 1};${legacyRow + 1}M`)
     vt.sendInput(`\x1b[<0;${legacyCol + 1};${legacyRow + 1}m`)
     await vt.waitForRender()
     assert.equal(regularClosed, 0, 'a Regular/Main viewer never gains an application mouse route')
     assert.ok(!stopped.includes('regular-stop'), 'the Regular surface never runs Stop through a click')
+    vt.sendInput('s')
+    assert.deepEqual(stopped, ['stop', 'regular-stop'])
+    canStop = false
+    await waitForFrame(() => rows().join('\n'), frame => !frame.includes('S stop'),
+      () => vt.waitForRender(), 'the Regular Stop hint remained after revocation')
+    vt.sendInput('s')
+    assert.deepEqual(stopped, ['stop', 'regular-stop'], 'the revoked keyboard action is inert')
+    vt.sendInput('\x1b')
+    await vt.waitForRender()
+    assert.equal(regularClosed, 1)
   } finally {
     app.dispose()
   }
 })
 
-test('Esc closes the viewer through the single close path', async () => {
+test('the viewer preserves its close hint within the real short terminal grant', async () => {
   const { vt, app } = startApp(process.cwd())
   try {
-    let closed = 0
+    const body = Array.from({ length: 200 }, (_, index) => `body line ${index}`).join('\n')
     app.openOutputViewer({
-      title: 'bash · job-2',
-      initial: 'running',
-      refresh: () => 'running',
-      closeHint: 'back',
-      intervalMs: 10,
-      onClose: () => { closed += 1 },
+      title: 'job detail', initial: body, refresh: () => body,
+      onStop: () => {}, canStop: () => true, closeHint: 'back',
+    })
+    for (const rows of [8, 6, 5, 4, 3, 2, 1]) {
+      vt.resize(80, rows)
+      await vt.waitForRender()
+      assert.equal(app.overlayGraphState().handles, 1)
+      const frame = view(vt)
+      if (rows === 1) assert.ok(frame.includes('╭'), 'one row grants only the border')
+      else assert.ok(frame.includes('Esc back'), `rows=${rows}: close hint must survive`)
+      assert.ok(!frame.includes('body line 199'), `rows=${rows}: the body is budgeted`)
+      if (rows >= 5) assert.ok(frame.includes('body line 0'), `rows=${rows}: body must start`)
+    }
+  } finally {
+    app.dispose()
+  }
+})
+
+test('a standalone authorization notice remains a close-only overlay', async () => {
+  const { vt, app } = startApp(process.cwd())
+  try {
+    let closes = 0
+    const close = app.openOutputViewer({
+      title: 'Sign in', initial: 'device code ABCD', refresh: () => 'device code ABCD',
+      onClose: () => { closes += 1 },
     })
     await vt.waitForRender()
+    assert.equal(app.overlayGraphState().handles, 1)
+    const frame = view(vt)
+    assert.match(frame, /Sign in/)
+    assert.match(frame, /device code ABCD/)
+    assert.match(frame, /Esc close/)
+    assert.ok(!frame.includes('stop'))
+    assert.ok(!frame.includes('Retained preview · not full history'))
     vt.sendInput('\x1b')
     await vt.waitForRender()
-    assert.equal(closed, 1)
+    assert.equal(app.overlayGraphState().handles, 0)
+    assert.equal(closes, 1)
+    close()
+    assert.equal(closes, 1)
   } finally {
     app.dispose()
   }
