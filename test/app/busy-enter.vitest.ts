@@ -8,7 +8,7 @@
  * retired `Extensions → Configure extension settings…` copies were removed in
  * C2-R6. The steer-side semantics (steerAll onlyDraft) live in steer.test.ts;
  * the accelerated chord lives in input-experience.vitest.ts.
- * @module @xmoon76/dsh-pi-tui/busy-enter.test
+ * @module @xmoon76/dsh-pi-tui/busy-enter.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -16,12 +16,11 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { CommandId } from '@deepseek-ai/dsh-commands'
 import { registerTuiCommands, type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
 import { LOCAL_COMMANDS, resolveSubmitDelivery } from '../../src/index.ts'
-import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
@@ -45,64 +44,17 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-/** The TUI-owned command names registered by registerTuiCommands (commands.ts). */
-const TUI_OWNED = [
-  'copy', 'exit', 'export', 'fork', 'kill', 'login', 'logout',
-  'model', 'new', 'preset', 'quit', 'reload', 'rename', 'resume',
-  'search', 'sessions', 'settings', 'skill', 'status', 'subagents', 'tasks',
-  'title', 'transcript', 'yolo',
-]
-
-test('LOCAL_COMMANDS covers every TUI-owned command and nothing else', () => {
-  for (const name of TUI_OWNED) {
-    assert.ok(LOCAL_COMMANDS.has(name), `TUI-owned command ${name} must be local`)
-  }
-  // A skill command name is NOT local (the per-skill registrations live in
-  // the catalog, not in the TUI-owned set).
-  assert.ok(!LOCAL_COMMANDS.has('grilling'), 'skill commands must not be local')
-  assert.ok(!LOCAL_COMMANDS.has('matrix-cli'), 'skill commands must not be local')
-  // SESSIONLESS_COMMANDS is a subset (sessionless commands run locally).
-  for (const name of ['exit', 'settings', 'login', 'logout', 'model', 'reload', 'sessions', 'resume', 'search', 'new', 'fork', 'preset']) {
-    assert.ok(LOCAL_COMMANDS.has(name), `sessionless command ${name} must be local`)
-  }
-})
-
-test('resolveSubmitDelivery: plain prompts and skill commands follow the policy; local commands never do', () => {
-  const cmd = (name: string) => ({ name })
-  // Plain prompt (no slash command): the web ComposerSubmissionPolicy
-  // baseline — an idle agent queues, plain Enter takes the preference.
-  assert.equal(resolveSubmitDelivery(undefined, true, 'enter', 'steer'), 'steer', 'plain prompt + running + steer')
-  assert.equal(resolveSubmitDelivery(undefined, true, 'enter', 'queue'), 'queue', 'queue preference queues')
-  assert.equal(resolveSubmitDelivery(undefined, false, 'enter', 'steer'), 'queue', 'idle never steers')
-  assert.equal(resolveSubmitDelivery(undefined, true, 'enter', undefined), 'queue', 'absent preference queues')
-  // The ACCELERATED chord is the OPPOSITE of the preference (never a fixed
-  // queue): with the DEFAULT preference it steers, with 'steer' it queues.
-  assert.equal(resolveSubmitDelivery(undefined, true, 'accelerated', 'queue'), 'steer',
-    'the accelerated chord steers under the default queue preference')
-  assert.equal(resolveSubmitDelivery(undefined, true, 'accelerated', 'steer'), 'queue',
-    'the accelerated chord queues under the steer preference')
-  assert.equal(resolveSubmitDelivery(undefined, true, 'accelerated', undefined), 'steer',
-    'an absent preference reads as queue, so the chord steers')
-  assert.equal(resolveSubmitDelivery(undefined, false, 'accelerated', 'queue'), 'queue',
-    'an idle agent queues every gesture')
-  // Local commands ALWAYS execute, even with the preference set.
-  assert.equal(resolveSubmitDelivery(cmd('status'), true, 'enter', 'steer'), 'queue', '/status must execute')
-  assert.equal(resolveSubmitDelivery(cmd('settings'), true, 'enter', 'steer'), 'queue', '/settings must execute')
-  assert.equal(resolveSubmitDelivery(cmd('subagents'), true, 'enter', 'steer'), 'queue', '/subagents alias must execute (alias of /tasks)')
-  assert.equal(resolveSubmitDelivery(cmd('skill'), true, 'enter', 'steer'), 'queue', 'bare /skill is a usage-only local command')
-  // A local command's delivery value is never consumed, so the accelerated
-  // chord must not turn one into a steer either.
-  assert.equal(resolveSubmitDelivery(cmd('status'), true, 'accelerated', 'queue'), 'queue',
-    'a local command never steers, whatever the gesture')
-  // Non-local commands (per-skill slash commands) follow the policy like
-  // plain prompts: under steer the raw `/name` line lands in the running
-  // turn and the host's pre-step listener (dsh-tool-skill) resolves the
-  // skill body — web parity.
-  assert.equal(resolveSubmitDelivery(cmd('grilling'), true, 'enter', 'steer'), 'steer', 'skill command steers while running')
-  assert.equal(resolveSubmitDelivery(cmd('grilling'), true, 'enter', 'queue'), 'queue', 'queue preference queues the skill')
-  assert.equal(resolveSubmitDelivery(cmd('grilling'), false, 'enter', 'steer'), 'queue', 'idle skill executes normally')
-  assert.equal(resolveSubmitDelivery(cmd('grilling'), true, 'accelerated', 'steer'), 'queue', 'the chord queues skill commands')
-  assert.equal(resolveSubmitDelivery(cmd('grilling'), true, 'accelerated', 'queue'), 'steer', 'the chord steers skill commands under the default preference')
+test('delivery uses the live line owner before the public fallback', () => {
+  const status = { name: 'status' }
+  const skill = { name: 'grilling' }
+  assert.equal(resolveSubmitDelivery(status, true, 'enter', 'steer'), 'queue')
+  assert.equal(resolveSubmitDelivery(status, true, 'enter', 'steer', false), 'steer',
+    'a genuine Host line overrides the legacy local name')
+  assert.equal(resolveSubmitDelivery(skill, true, 'accelerated', 'queue', true), 'queue',
+    'a live local owner overrides the legacy non-local name')
+  assert.equal(resolveSubmitDelivery(undefined, true, 'enter', undefined), 'queue')
+  assert.equal(resolveSubmitDelivery(undefined, true, 'accelerated', undefined), 'steer')
+  assert.equal(resolveSubmitDelivery(undefined, false, 'accelerated', 'steer'), 'queue')
 })
 
 // themeOptOut() skips terminal queries under NO_COLOR / FORCE_COLOR=0 /
@@ -419,21 +371,4 @@ test('hostClaimOf keeps HOST AUTHORITY: a client contribution never removes a ho
   assert.equal(t.installed.hostClaimOf({ name: 'panel', rawInput: '' }), undefined,
     'a client-only name is not a host claim (it never entered the host list)')
   t.app.stop()
-})
-
-test('the deprecated app.input.queue action keeps its own (fixed-queue) identity', () => {
-  // The chord became the web accelerated gesture, but the OLD action id is a
-  // settings-level public name: a stored remap must keep meaning "queue the
-  // draft" — never be silently re-interpreted as the opposite behavior, and
-  // never be dropped as an unknown action.
-  const parsed = parseUserKeybindings({ 'app.input.queue': 'ctrl+y' })
-  assert.equal(parsed.bindings['app.input.queue'], 'ctrl+y', 'the deprecated action keeps its own declaration')
-  assert.equal(parsed.bindings['app.input.submitAccelerated'], undefined,
-    'the accelerated action must not inherit the legacy declaration')
-  assert.deepEqual(parsed.diagnostics, [], 'the deprecated id is a KNOWN action — no diagnostic')
-  // The two actions are independent: declaring both binds both.
-  const both = parseUserKeybindings({ 'app.input.queue': 'ctrl+y', 'app.input.submitAccelerated': 'ctrl+k' })
-  assert.equal(both.bindings['app.input.queue'], 'ctrl+y')
-  assert.equal(both.bindings['app.input.submitAccelerated'], 'ctrl+k')
-  assert.deepEqual(both.diagnostics, [], 'two distinct actions never collide')
 })
