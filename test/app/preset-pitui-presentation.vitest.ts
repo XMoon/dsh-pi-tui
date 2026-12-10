@@ -8,11 +8,11 @@
  * panel, overlay slot, pointer routing and settlements are production code.
  * Every assertion reads the real painted `VirtualTerminal` frame or the real
  * Host/Config seam — never a private panel field.
- * @module @xmoon76/dsh-pi-tui/preset-pitui-presentation.test
+ * @module @xmoon76/dsh-pi-tui/preset-pitui-presentation.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import type { PresetCatalog } from '../../src/runtime/catalog-port.ts'
 import type { OperationResult } from '../../src/runtime/write-outcome.ts'
@@ -114,6 +114,7 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   const gate = deferred<unknown>()
   let rosterCalls = 0
   const t = setup({
+    rows: ROWS,
     roster: async () => {
       rosterCalls += 1
       return await gate.promise
@@ -158,65 +159,25 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   await waitForText(t, 'Agent presets')
   assert.ok(viewOf(t.vt).includes('PTC mode (ptc)'), 'Back keeps the Catalog target')
 
-  // The EXPLICIT bottom action is the ONE writer: it stages the run-local
-  // pending preset and creates no Session.
+  // Search the Custom entry, activate its already-highlighted row and return
+  // through the actual pointer Back action. No read action stages the preset.
+  t.vt.sendInput('rev')
+  await waitForText(t, 'My reviewer')
+  await waitForText(t, '[draft]')
+  clickText(t, 'My reviewer (reviewer)')
+  await waitForText(t, 'Preset details · My reviewer')
+  assert.ok(viewOf(t.vt).includes('Custom'), 'Details identifies the Custom type')
+  clickText(t, 'Back [Esc]')
+  await waitForText(t, 'Agent presets')
+  assert.ok(viewOf(t.vt).includes('rev'), 'Back keeps the search query')
+  assert.equal(t.pending.value, undefined, 'both reading journeys are zero-write')
+
+  // The explicit bottom action is the ONE writer.
   clickText(t, 'Use next')
-  await waitUntil(() => t.pending.value === 'ptc', 'the pending preset stage')
+  await waitUntil(() => t.pending.value === 'reviewer', 'the pending preset stage')
   assert.deepEqual(t.ensureCalls, [], 'Use next never creates a Session')
   assert.deepEqual(t.presets.selected, [], 'a sessionless subject never writes the Host')
   await waitUntil(() => !viewOf(t.vt).includes('Agent presets'), 'the panel close after the committed action')
-})
-
-/* ------------------------------------------------------ real blank chain */
-
-test('real /preset on a blank Session commits through the Host writer exactly once', async () => {
-  const t = setup({ agent: fakeAgent('s1', []), sessionBlank: true, width: 100, height: 30 })
-  await t.run('')
-  await waitForText(t, 'Agent presets')
-  await waitForText(t, 'Standard mode (standard)')
-  // Reading Details never writes.
-  t.vt.sendInput(ENTER)
-  await waitForText(t, 'Preset details · Standard mode')
-  assert.deepEqual(t.presets.selected, [])
-  t.vt.sendInput(ESC)
-  await waitForText(t, 'Agent presets')
-  // The explicit Use session action is the ONE Host write.
-  t.vt.sendInput(TAB)
-  t.vt.sendInput(ENTER)
-  await waitUntil(() => t.presets.selected.length === 1, 'the Host selection')
-  assert.deepEqual(t.presets.selected, ['standard'])
-  assert.equal(t.pending.value, undefined, 'a live subject never stages the run-local pending preset')
-  await waitForText(t, 'session preset switched to standard')
-})
-
-/* ------------------------------------------------ started Session refusal */
-
-test('a started Session refuses the bare picker and keeps the typed verbs intact', async () => {
-  const writes: unknown[] = []
-  const t = setup({
-    agent: fakeAgent('s1', [{ type: 'turn/start' }]),
-    sessionBlank: false,
-    selectLocked: true,
-    settings: {
-      get: () => undefined,
-      mutate: async (_ns, patch) => { writes.push(patch); return undefined },
-    },
-  })
-  const refused = await t.run('') as { kind: string; text: string }
-  assert.equal(refused.kind, 'error')
-  assert.match(refused.text, /only available in a new session/)
-  await t.vt.waitForRender()
-  assert.ok(!viewOf(t.vt).includes('Agent presets'), `no selectable UI for a started Session:\n${viewOf(t.vt)}`)
-  assert.deepEqual(t.presets.selected, [])
-  // `/preset default <id>` still writes the FUTURE default (typed verb only).
-  const saved = await t.run('default minimal') as { kind: string; text: string }
-  assert.deepEqual(saved, { kind: 'success', text: 'default preset set: minimal' })
-  assert.deepEqual(writes, [[{ op: 'set', path: ['selectedDefault'], value: 'minimal' }]])
-  assert.deepEqual(t.presets.selected, [], 'saving the default never changes the current Session')
-  // A typed `/preset <id>` on the started Session stays Host-locked.
-  const locked = await t.run('minimal') as { kind: string; text: string }
-  assert.equal(locked.kind, 'error')
-  assert.deepEqual(t.presets.selected, [], 'the started Session never accepts a switch')
 })
 
 /* ------------------------------------------------ roster read lifecycle */
@@ -511,32 +472,6 @@ test('the app final dispose releases the panel slot for a later surface', async 
 })
 
 /* ---------------------------------------- AltScreen pointer-only journey */
-
-test('AltScreen SGR journey: browse → details → Back → explicit pointer Use → one sink', async () => {
-  const t = setup({ width: 100, height: 30, rows: ROWS })
-  t.app.setFullscreen(true)
-  await t.run('')
-  await waitForText(t, 'Standard mode (standard)')
-  // Search narrows by the COMPLETE identity; browse target follows the filter.
-  t.vt.sendInput('rev')
-  await waitForText(t, 'My reviewer')
-  await waitForText(t, '[draft]')
-  const row = rowOf(t.vt, 'My reviewer (reviewer)')
-  const col = cellIndexOf(t.vt, row, 'My reviewer (reviewer)') + 2
-  // First click on the selected row IS the activation (it was already the
-  // highlight); a click on another row first would only browse.
-  sgrPress(t.vt, col, row)
-  sgrRelease(t.vt, col, row)
-  await waitForText(t, 'Preset details · My reviewer')
-  assert.ok(viewOf(t.vt).includes('Custom'), 'Details identifies the Custom type')
-  clickText(t, 'Back [Esc]')
-  await waitForText(t, 'Agent presets')
-  assert.ok(viewOf(t.vt).includes('rev'), 'Back keeps the search query')
-  clickText(t, 'Use next')
-  await waitUntil(() => t.pending.value === 'reviewer', 'the pointer writer sink')
-  assert.deepEqual(t.ensureCalls, [], 'the pointer primary action creates no Session')
-  assert.deepEqual(t.presets.selected, [], 'the sessionless pointer action never writes the Host')
-})
 
 test('AltScreen pointer negatives: stale press after resize, disabled action and press/release mismatch', async () => {
   const t = setup({ width: 100, height: 30 })

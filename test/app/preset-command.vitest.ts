@@ -3,7 +3,7 @@
  * (no session created before one exists), the blank-session recompose path,
  * the started-session refusal, the typed verbs and the English display copy.
  * (The two-page panel itself is the subject of `preset-picker.test.ts` and the
- * real owner+UI chain of `preset-pitui-presentation.test.ts`.)
+ * real owner+UI chain of `preset-pitui-presentation.vitest.ts`.)
  * @module @xmoon76/dsh-pi-tui/preset-command.test
  */
 
