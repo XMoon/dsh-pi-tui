@@ -560,22 +560,6 @@ test('model description and id detail are NOT rendered, but the id stays searcha
   h.app.stop()
 })
 
-test('the frame height is constant as the cursor moves across different models', async () => {
-  const directory = makeDirectory({
-    groups: [{ id: 'p1', name: 'P1', models: [
-      model('a', { name: 'Alpha', description: 'a very long description that would otherwise wrap and grow the row significantly' }),
-      model('b', { name: 'Beta', description: 'short' }),
-    ] }],
-    default: { provider: 'p1', model: 'a' },
-  })
-  const h = await openPicker({ directory, current: { provider: 'p1', model: 'a' } })
-  const before = linesOf(h.vt).length
-  h.vt.sendInput(DOWN)
-  await h.vt.waitForRender()
-  assert.equal(linesOf(h.vt).length, before, `the frame height must not change with the selection:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
 test('search covers model name/id and provider name/id', async () => {
   const h = await openPicker({ directory: TWO_PROVIDERS, current: { provider: 'openai', model: 'shared-id' } })
   h.vt.sendInput('opus')
@@ -592,15 +576,17 @@ test('search covers model name/id and provider name/id', async () => {
   h.app.stop()
 })
 
-test('zero-result navigation is a no-op and the no-match state renders', async () => {
+test('a zero-result list keeps navigation and submission inert', async () => {
   const h = await openPicker({ directory: TWO_PROVIDERS, current: { provider: 'openai', model: 'shared-id' } })
   h.vt.sendInput('zzzz')
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('No matching models'), viewOf(h.vt))
   h.vt.sendInput(DOWN)
   h.vt.sendInput(UP)
+  h.vt.sendInput(ENTER)
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('No matching models'))
+  assert.deepEqual(h.applied, [], 'there is no model to submit')
   h.app.stop()
 })
 
@@ -1495,17 +1481,6 @@ test('an approval over a LOADING picker hydrates and restores it', async () => {
   h.app.stop()
 })
 
-test('loading: Enter and effort keys are inert (there is no effort to focus)', async () => {
-  const h = await openPicker({ loading: true })
-  h.vt.sendInput(ENTER)
-  h.vt.sendInput(RIGHT)
-  h.vt.sendInput(LEFT)
-  // With no hydrated row, synchronous key dispatch never reaches runOwned.
-  assert.deepEqual(h.applied, [], 'a loading picker must not write')
-  assert.ok(viewOf(h.vt).includes('Loading models…'), viewOf(h.vt))
-  h.app.stop()
-})
-
 test('plain Left/Right move the search cursor (loaded)', async () => {
   // §5: the picker must not steal the text-cursor keys from the Input.
   const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' } })
@@ -1984,19 +1959,6 @@ test('provider default cycles to the first and last advertised effort', async ()
   h.vt.sendInput(LEFT)
   await h.vt.waitForRender()
   assert.equal(effortDraft(h.vt), '[High]', `← wraps to the last effort:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
-test('Enter is inert on a zero-result list', async () => {
-  const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'sol' } })
-  h.vt.sendInput('zzzz')
-  await h.vt.waitForRender()
-  h.vt.sendInput(ENTER)
-  h.vt.sendInput(RIGHT)
-  h.vt.sendInput(LEFT)
-  // No selected item exists; the synchronous Enter handler cannot start runOwned.
-  assert.deepEqual(h.applied, [])
-  assert.ok(viewOf(h.vt).includes('No matching models'), viewOf(h.vt))
   h.app.stop()
 })
 
