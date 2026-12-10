@@ -12,9 +12,10 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -866,8 +867,48 @@ test('a definite missing PID is dead, while unreadable or malformed proc data is
       (error: unknown) => error instanceof LocalScopeError && error.code === 'PROCESS_STARTTIME_UNAVAILABLE',
     )
     chmodSync(statPath, 0o600)
+    rmSync(statPath)
+    mkdirSync(statPath)
+    assert.throws(
+      () => inspectHostProcess(record, procRoot),
+      (error: unknown) => error instanceof LocalScopeError && error.code === 'PROCESS_STARTTIME_UNAVAILABLE',
+      'a genuine stat read failure is not evidence that the Host is gone',
+    )
   } finally {
     cleanup(value.root)
+  }
+})
+
+test('a reaped process whose stat entry was opened before exit is a dead Host candidate', { timeout: 10_000 }, async t => {
+  if (process.platform !== 'linux') t.skip('Linux /proc exit-race classification requires Linux')
+  const value = fixture(t)
+  const scope = scopeFor(value)
+  const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] })
+  const exited = once(child, 'exit', { signal: AbortSignal.timeout(5_000) })
+  let fd: number | undefined
+  try {
+    assert.ok(child.pid !== undefined)
+    fd = openSync(`/proc/${child.pid}/stat`, 'r')
+    const procRoot = join(value.root, 'fake-proc')
+    const pidDir = join(procRoot, String(child.pid))
+    mkdirSync(pidDir, { recursive: true })
+    const statPath = join(pidDir, 'stat')
+    // Reopen the old proc entry through its held fd, even after the process
+    // has been reaped. This produces the real kernel ESRCH without a race,
+    // a mocked read, or a new production test seam.
+    symlinkSync(`/proc/self/fd/${fd}`, statPath)
+    const before = parseProcessStat(readFileSync(statPath, 'utf8'))
+    assert.ok(before !== undefined)
+    const record = linuxRecordFor(scope, { hostPid: child.pid, hostStarttime: before.starttime })
+    assert.equal(inspectHostProcess(record, procRoot), 'alive')
+    assert.equal(child.kill('SIGKILL'), true)
+    await exited
+    assert.throws(() => readFileSync(statPath, 'utf8'), { code: 'ESRCH' })
+    assert.equal(inspectHostProcess(record, procRoot), 'dead')
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    await exited
   }
 })
 
