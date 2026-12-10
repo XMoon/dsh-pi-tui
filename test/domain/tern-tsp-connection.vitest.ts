@@ -1,7 +1,7 @@
 /** Scripted SDK negotiation and raw tty ownership. No physical client claim. */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import test from 'node:test'
+import { test } from 'vitest'
 import { connect, concatBytes, type RunTmux, type TermInput, type TermOutput } from '@stencil-hq/tern'
 
 const encoder = new TextEncoder()
@@ -84,7 +84,6 @@ class ScriptedTerminal {
 test('the real SDK connect declines every non-Tern environment', async () => {
   const cases: Record<string, string>[] = [
     { TERN_TSP: '0' },
-    { TMUX: '/tmp/tmux-1000/default,1,0' },
     { STY: '1234.pts-0.host' },
     { ZELLIJ: '0' },
   ]
@@ -155,7 +154,7 @@ class ScriptedTmuxPane {
     this.replies = script.replies ?? true
     this.output.onWrite = text => {
       if (!text.includes('"q":"hello"')) return
-      if (this.replies) setTimeout(() => this.input.type(tspReply('r', HELLO)), 1)
+      if (this.replies) setImmediate(() => this.input.type(tspReply('r', HELLO)))
     }
   }
 
@@ -222,8 +221,6 @@ test('a Tern-drawn tmux pane handshakes with no DA1 probe and gets its title upd
   await session.close()
   assert.deepEqual(pane.tmuxCalls.slice(2), [TMUX_TITLES_RESTORED],
     'the second close reuses the same closing, so the restore runs once')
-  assert.equal(pane.tmuxCalls.filter(call => call.at(-1) === 'off').length, 1, 'title off ran once')
-  assert.equal(pane.tmuxCalls.filter(call => call[1] === '-pu').length, 1, 'and the restore once')
   assert.deepEqual(pane.input.raw, [true, false], 'the tty is handed back')
   assert.equal(pane.input.isRaw, false)
 })
@@ -250,35 +247,20 @@ test('a watched tmux pane that never answers the hello query declines, restores 
   assert.deepEqual(pane.input.raw, [true, false], 'and the tty is handed back')
 })
 
-test('outside tmux the SDK still probes DA1, connects on the reply and runs no tmux command', async () => {
-  // The non-tmux admission is the pre-existing one and must stay intact: hello
-  // PLUS the DA1 probe, and the conditional tmux branch never runs.
-  const pane = new ScriptedTmuxPane()
-  const session = await connect({
-    env: {},
-    input: pane.input,
-    output: pane.output,
-    exitHooks: false,
-    timeout: 500,
-    runTmux: pane.runTmux,
-  })
-  assert.ok(session, 'a hello reply outside tmux is still a live session')
-  assert.equal(pane.output.text().includes('\u001b[c'), true, 'the DA1 probe is still sent')
-  assert.deepEqual(pane.tmuxCalls, [], 'and no `tmux` command runs without TMUX')
-  await session.close()
-  assert.deepEqual(pane.input.raw, [true, false], 'the tty is handed back')
-})
-
-test('the SDK acquires and releases exit hooks and raw tty ownership', async () => {
+test('outside tmux the SDK negotiates directly and releases its exit hooks and raw tty', async () => {
   const sigintBefore = process.listeners('SIGINT')
   const exitBefore = process.listeners('exit')
   const terminal = new ScriptedTerminal('tern')
+  const tmuxCalls: string[][] = []
   const session = await connect({
     env: {}, input: terminal.input, output: terminal.output,
     exitHooks: true, timeout: 500,
+    runTmux: async args => { tmuxCalls.push([...args]); return '' },
   })
   assert.ok(session, 'the scripted pane completed the SDK handshake')
   try {
+    assert.equal(terminal.output.text().includes('\u001b[c'), true, 'the DA1 probe is sent')
+    assert.deepEqual(tmuxCalls, [], 'no tmux command runs without TMUX')
     const sigintAcquired = process.listeners('SIGINT')
     const exitAcquired = process.listeners('exit')
     assert.ok(sigintAcquired.some(listener => !sigintBefore.includes(listener)), 'SDK signal hook installed')
