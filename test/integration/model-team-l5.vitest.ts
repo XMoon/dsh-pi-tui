@@ -6,11 +6,11 @@
  * painted back on the SAME surface. Also covers the independent OFF
  * confirmation seat for a Session that already recorded a model request.
  *
- * @module @xmoon76/dsh-pi-tui/model-team-l5.test
+ * @module @xmoon76/dsh-pi-tui/model-team-l5.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { startS4D3Application } from '../support/application-fixture.ts'
@@ -38,9 +38,9 @@ function teamOf(host: { ctx: { get(name: string): unknown } }): {
   return host.ctx.get('agentTeams') as { isEnabled(agent: Agent): boolean }
 }
 
-test('FR1 L5 Direct: the mounted /model Team row writes the real Host and reads back', { skip }, async t => {
+test('mounted /model Team writes the real Host and reads back', { skip: skip !== undefined }, async t => {
   const adapter = new L5Adapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,

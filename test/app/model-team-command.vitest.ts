@@ -5,11 +5,11 @@
  * routes the write through the SAME `withWriter` Session barrier and derives
  * the OFF-confirmation condition only from the official projection fact.
  *
- * @module @xmoon76/dsh-pi-tui/model-team-command.test
+ * @module @xmoon76/dsh-pi-tui/model-team-command.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TransitionInProgressError } from '../../src/app/session/operation-barrier.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
@@ -79,7 +79,8 @@ function openCommand(options: {
     captureSessionScope: () => scope,
     captureLiveSessionScope: () => liveScope,
     isSessionScopeCurrent: () => current,
-    withWriter: async (_scope: unknown, task: () => unknown) => {
+    withWriter: async (writerScope: unknown, task: () => unknown) => {
+      assert.equal(writerScope, liveScope, 'write uses the captured live scope')
       if (options.writerThrows !== undefined) throw options.writerThrows
       return await task()
     },
@@ -155,7 +156,7 @@ test('a recorded model request makes the OFF gesture require the confirmation se
   assert.deepEqual(team.setCalls, [{ sessionId: 's1', enabled: false }])
 })
 
-test('a stale or sessionless capture refuses without any Host write', async () => {
+test('a sessionless capture refuses without any Host write', async () => {
   const sessionless = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
   const sessionlessRequest = await openCommand({ team: sessionless, sessionId: undefined })
   assert.equal(sessionlessRequest.team!.read().kind, 'unavailable')
@@ -211,7 +212,7 @@ test('writer refusals are cancellations and an already-saved fresh read is not w
 })
 
 test('a second Team gesture is refused for the WHOLE admitted lifetime, including a Retry', async () => {
-  const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+  const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' }, { kind: 'rejected', reason: 'refused before dispatch' })
   const request = await openCommand({ team })
   const first = request.team!.begin()
   assert.equal(first.kind, 'admitted')
@@ -219,13 +220,14 @@ test('a second Team gesture is refused for the WHOLE admitted lifetime, includin
   if (first.kind !== 'admitted') return
   // The attempt is held for its LIFETIME: the first settlement does NOT release
   // the latch (a confirmation Retry reuses the same attempt).
-  assert.deepEqual(await first.attempt.run(), { kind: 'committed' })
+  assert.deepEqual(await first.attempt.run(), { kind: 'rejected', reason: 'refused before dispatch' })
   assert.deepEqual(team.setCalls, [{ sessionId: 's1', enabled: true }])
   const afterSettle = request.team!.begin()
   assert.equal(afterSettle.kind, 'refused', 'settlement alone keeps the admission')
   // Retry re-runs the SAME attempt while the latch is still held.
   team.outcome = { kind: 'committed' }
   assert.deepEqual(await first.attempt.run(), { kind: 'committed' })
+  assert.deepEqual(team.setCalls, [{ sessionId: 's1', enabled: true }, { sessionId: 's1', enabled: true }])
   // Only an explicit abandon (seat closed / gesture released) frees it.
   first.attempt.abandon?.()
   const freed = request.team!.begin()

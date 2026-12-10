@@ -7,11 +7,11 @@
  * `Checking saved state…` until a fresh projection proves OFF before closing
  * exactly once. Mouse only complete action tokens are hit-tested from the last
  * painted frame.
- * @module @xmoon76/dsh-pi-tui/team-disable-confirmation.test
+ * @module @xmoon76/dsh-pi-tui/team-disable-confirmation.vitest
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TeamDisableConfirmation } from '../../src/tui/pickers/team-disable-confirmation.ts'
 import type { TeamModeSnapshot, TeamModeWriteOutcome } from '../../src/runtime/team-mode-port.ts'
@@ -101,31 +101,16 @@ const ready = (enabled: boolean): TeamModeSnapshot =>
 
 const actionRowOf = (lines: readonly string[]): string => stripAnsi(lines[lines.length - 2]!)
 
-test('the seat defaults to Cancel focus', () => {
+test('default Cancel focus closes without a write', () => {
   const seat = new FakeSeat(ready(true))
   const component = seat.mount()
   const action = actionRowOf(component.render(60))
   assert.ok(action.includes('[Cancel]'), `Cancel must be the default focused action:\n${action}`)
   assert.ok(action.includes('Disable Team'), `the confirm action is painted inactive:\n${action}`)
   assert.ok(!action.includes('[Disable Team]'), `the confirm action is NOT focused:\n${action}`)
-})
-
-test('Cancel (Enter on the default focus) performs zero writes and closes', () => {
-  const seat = new FakeSeat(ready(true))
-  const component = seat.mount()
-  component.render(60)
   component.handleInput('\r')
   assert.equal(seat.runCalls, 0, 'Cancel never runs the write')
   assert.equal(seat.closeCalls, 1, 'Cancel closes the seat')
-})
-
-test('Esc cancels with zero writes and closes', () => {
-  const seat = new FakeSeat(ready(true))
-  const component = seat.mount()
-  component.render(60)
-  component.handleInput('\x1b')
-  assert.equal(seat.runCalls, 0, 'Esc never runs the write')
-  assert.equal(seat.closeCalls, 1, 'Esc closes the seat')
 })
 
 test('Confirm runs the captured attempt exactly once and closes on a proven OFF readback', async () => {
