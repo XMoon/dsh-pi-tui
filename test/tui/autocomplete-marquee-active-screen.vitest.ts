@@ -3,12 +3,12 @@
  * must render selected overflowing `@`, `/attach`, and `/image` paths through
  * the routed TUI, so a timer repaint reaches fullscreen's visible screen rather
  * than the stopped screen captured at editor construction time.
- * @module @xmoon76/dsh-pi-tui/autocomplete-marquee-active-screen.test
+ * @module @xmoon76/dsh-pi-tui/autocomplete-marquee-active-screen.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { startImageApp } from '../support/app-harness.ts'
@@ -183,7 +183,7 @@ async function startFullscreen(
   }
   const { vt, app } = surface
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -196,7 +196,7 @@ function marqueeDeadline(app: TuiApp): number {
 }
 
 test('fullscreen: selected @ file rows marquee on the active alt screen', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = marqueeFixture(life)
   const marqueeNow = { value: 0 }
   const { vt, app, screen } = await startFullscreen(life, root, 'image', marqueeNow)
@@ -219,7 +219,7 @@ test('fullscreen: selected @ file rows marquee on the active alt screen', async 
 })
 
 test('fullscreen: selected /attach rows marquee on the active alt screen', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = marqueeFixture(life)
   const marqueeNow = { value: 0 }
   const { vt, app, screen } = await startFullscreen(life, root, 'attach', marqueeNow)
@@ -239,7 +239,7 @@ test('fullscreen: selected /attach rows marquee on the active alt screen', async
 })
 
 test('fullscreen: selected /image rows marquee on the active alt screen', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = marqueeFixture(life)
   const marqueeNow = { value: 0 }
   const { vt, app, screen } = await startFullscreen(life, root, 'image', marqueeNow)
@@ -259,7 +259,7 @@ test('fullscreen: selected /image rows marquee on the active alt screen', async 
 })
 
 test('final app disposal disposes the host file-completion marquee', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = marqueeFixture(life)
   const marqueeNow = { value: 0 }
   const { vt, app, screen } = await startFullscreen(life, root, 'image', marqueeNow)

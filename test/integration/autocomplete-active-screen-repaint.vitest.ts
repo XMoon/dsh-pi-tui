@@ -15,12 +15,12 @@
  * therefore anchored on the RENDERED draft (`❯ @src/` — the trailing slash
  * only exists on a frame painted after the accept), which makes a stale
  * first-layer frame unable to satisfy the predicate.
- * @module @xmoon76/dsh-pi-tui/autocomplete-active-screen-repaint.test
+ * @module @xmoon76/dsh-pi-tui/autocomplete-active-screen-repaint.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
@@ -82,44 +82,13 @@ function childrenVisible(view: string): boolean {
 
 // ── @ mention: directory accept must repaint the children dropdown ──────────
 
-test('fullscreen: accepting an @ directory repaints the children dropdown on the alt screen', async (t) => {
-  const life = testLifecycle(t)
-  const { startApp } = await import('../support/app-harness.ts')
-  const root = dirFixture(life)
-  const { vt, app } = startApp(root)
-  startedApps.add(app)
-  life.defer(() => app.stop())
-  await vt.waitForRender()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  vt.sendInput('@src')
-  // The '@src'-query frame: full draft rendered AND the directory item
-  // visible (an intermediate '@s'/'@sr' frame fails the draft anchor).
-  await pollUntil(() => {
-    const view = vt.getViewport().join('\n')
-    return draftVisible(view, '@src') && view.includes('src/')
-  }, 'the first-level dropdown must be visible in fullscreen')
-  assert.equal(isAutocompleteActive(app), true, '@src must open the dropdown')
-  vt.sendInput('\t')
-  await pollUntil(() => app.seatTextForTest() === '@src/', 'Tab must accept the directory')
-  assert.equal(app.seatTextForTest(), '@src/', 'Tab must accept the directory')
-  // NO further keystrokes: the async children commit must repaint the
-  // fullscreen BY ITSELF. The draft anchor (❯ @src/) excludes the stale
-  // pre-accept frame, whose recursive matches also contain the children.
-  await pollUntil(() => {
-    const view = vt.getViewport().join('\n')
-    return draftVisible(view, '@src/') && childrenVisible(view)
-  }, 'the children dropdown must be VISIBLE on the fullscreen surface after accepting a directory')
-  assert.equal(isAutocompleteActive(app), true, 'the children dropdown stays active')
-})
-
 test('regular: accepting an @ directory repaints the children dropdown', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   vt.sendInput('@src')
   await pollUntil(() => {
@@ -135,12 +104,12 @@ test('regular: accepting an @ directory repaints the children dropdown', async (
 })
 
 test('fullscreen: Tab on the visible children dropdown accepts the highlighted child', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -154,6 +123,7 @@ test('fullscreen: Tab on the visible children dropdown accepts the highlighted c
     const view = vt.getViewport().join('\n')
     return draftVisible(view, '@src/') && childrenVisible(view)
   }, 'the children dropdown must be visible before Tab')
+  assert.equal(isAutocompleteActive(app), true)
   // The dropdown is VISIBLE: Tab accepts the highlighted item — never an
   // invisible state's default. The accepted draft must itself paint.
   vt.sendInput('\t')
@@ -165,12 +135,12 @@ test('fullscreen: Tab on the visible children dropdown accepts the highlighted c
 })
 
 test('fullscreen: a filter keystroke updates the visible dropdown without forced full redraws', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -194,12 +164,12 @@ test('fullscreen: a filter keystroke updates the visible dropdown without forced
 // ── /image path argument: same lifecycle through the other trigger ──────────
 
 test('fullscreen: accepting a /image directory repaints the children dropdown on the alt screen', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startImageApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startImageApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -218,12 +188,12 @@ test('fullscreen: accepting a /image directory repaints the children dropdown on
 })
 
 test('regular: accepting a /image directory repaints the children dropdown', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startImageApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startImageApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   vt.sendInput('/image src')
   await pollUntil(() => {
@@ -241,12 +211,12 @@ test('regular: accepting a /image directory repaints the children dropdown', asy
 // ── screen switches with a completion in flight ─────────────────────────────
 
 test('regular -> fullscreen while a completion is in flight: children repaint on the NEW active screen', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   // The request enters its 20ms debounce + async discovery HERE; the switch
   // happens synchronously in the same tick, long before the commit.
@@ -259,12 +229,12 @@ test('regular -> fullscreen while a completion is in flight: children repaint on
 })
 
 test('fullscreen -> regular while a completion is in flight: children repaint on the NEW active screen', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -279,12 +249,12 @@ test('fullscreen -> regular while a completion is in flight: children repaint on
 // ── the fast slash-command path must survive without the old microtask bridge
 
 test('fullscreen: async slash-command suggestions paint the fresh list', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startImageApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startImageApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -300,12 +270,12 @@ test('fullscreen: async slash-command suggestions paint the fresh list', async (
 })
 
 test('regular: async slash-command suggestions paint the fresh list', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startImageApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startImageApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   vt.sendInput('/im')
   await pollUntil(() => {
@@ -317,12 +287,12 @@ test('regular: async slash-command suggestions paint the fresh list', async (t) 
 // ── PR-4 R6: a stale autocomplete press cannot apply the pre-wheel item ─────
 
 test('fullscreen: a stale autocomplete press cannot apply the pre-wheel completion (X079)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { startApp } = await import('../support/app-harness.ts')
   const root = dirFixture(life)
   const { vt, app } = startApp(root)
   startedApps.add(app)
-  life.defer(() => app.stop())
+  life.defer(() => app.dispose())
   await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
