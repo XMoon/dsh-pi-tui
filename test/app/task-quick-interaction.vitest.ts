@@ -291,6 +291,9 @@ test('effective ↓ enters from the middle of the last visual line and preserves
   })
   await h.vt.waitForRender()
 
+  h.vt.sendInput('\n') // legacy Ctrl+J/LF must not enter Quick
+  await h.vt.waitForRender()
+  assert.equal(h.band().identity, -1)
   // Both lines fit the terminal width. Move the real caret left from the end
   // into the middle of the final visual line before exercising the Down route.
   const firstLine = 'first line of the draft is long enough to retain the caret column'

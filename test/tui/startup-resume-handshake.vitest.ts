@@ -19,7 +19,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import {
@@ -28,7 +28,6 @@ import {
   makeHarness,
   mountRunner,
   sessionEvents,
-  settle,
   type FakeSession,
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
@@ -49,7 +48,7 @@ async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 10
 }
 
 test('an exit during the TSP SDK handshake after a resume releases the renderer and retires the owner once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-prd-resume-handshake-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -96,7 +95,6 @@ test('an exit during the TSP SDK handshake after a resume releases the renderer 
   // The already-running teardown transaction completes against the inert
   // acquisition stage; it must release the acquired renderer, not mount it.
   await disposeContext(context)
-  await settle() // bounded microtask drain, not a wall-clock wait
 
   assert.equal(probe.apps.length, 0, 'the cancelled startup never starts a PiTui fallback')
   assert.equal(pane.closeFrames(), 1, 'the acquired SDK session is released exactly once')
@@ -110,7 +108,7 @@ test('an exit during the TSP SDK handshake after a resume releases the renderer 
 })
 
 test('an HMR unload during a held TSP handshake after a resume releases the renderer and retires the owner once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-prd-resume-handshake-hmr-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -154,15 +152,14 @@ test('an HMR unload during a held TSP handshake after a resume releases the rend
     await disposeContext(context)
     await fiber!.dispose()
   })().then(() => { disposalSettled = true })
-  // Negative observation window: the held handshake is the only unresolved
-  // acquisition; the settlement flag may not flip while the tty is held.
-  await new Promise<void>(resolve => setTimeout(resolve, 150)) // negative observation window
+  // The held handshake is the unresolved acquisition; the disposer may not
+  // settle while that exact acquisition is outstanding.
+  await Promise.resolve() // let the already-started disposer reach its held acquisition
   assert.equal(disposalSettled, false, 'the fiber disposer waits for the held handshake')
   assert.equal(pane.closeFrames(), 0, 'nothing is released before the handshake settles')
 
   pane.releaseHandshake()
   await disposal
-  await settle() // bounded microtask drain, not a wall-clock wait
 
   assert.equal(probe.apps.length, 0, 'the cancelled startup never starts a PiTui fallback')
   assert.equal(pane.closeFrames(), 1, 'the acquired SDK session is released exactly once')

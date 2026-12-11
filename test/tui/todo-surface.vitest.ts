@@ -194,3 +194,90 @@ test('hostile Todo content is safe in both the summary and the disclosed list', 
   assert.ok(!stream.includes('YXR0YWNr'))
   assert.ok(!stream.includes('\u009b'))
 })
+
+test('the fallback todo dock keeps the full safe summary and reveals more at wider widths', async () => {
+  const { vt, app } = startApp(80, 24)
+  await vt.waitForRender()
+  const content = `${'A'.repeat(50)}MARK-A${'B'.repeat(30)}MARK-B${'C'.repeat(30)}MARK-C${'D'.repeat(40)}END`
+  app.setTodoSummary([{ content, status: 'in_progress' }])
+  await vt.waitForRender()
+
+  const dockRows = (): string[] => vt.getViewport().filter(row => row.includes('☑'))
+  let line = dockRows()[0]
+  assert.ok(line !== undefined, `the todo dock row is missing:\n${vt.getViewport().join('\n')}`)
+  assert.ok(line.includes('MARK-A'), `the 80-column dock must show content past the old 40-char cut:\n${line}`)
+  assert.ok(!line.includes('MARK-B'), `the 80-column dock must still end at the live width:\n${line}`)
+  assert.ok(visibleWidth(line.trimEnd()) <= 80, `the dock row exceeded 80 cells:\n${line}`)
+
+  vt.resize(160, 24)
+  await vt.waitForRender()
+  line = dockRows()[0]!
+  assert.ok(line.includes('MARK-C'), `the 160-column terminal must reveal a farther tail:\n${line}`)
+  assert.ok(!line.includes('END'), `the 160-column dock still truncates its overflow:\n${line}`)
+  assert.ok(visibleWidth(line.trimEnd()) <= 160, `the dock row exceeded 160 cells:\n${line}`)
+
+  vt.resize(44, 24)
+  await vt.waitForRender()
+  line = dockRows()[0]!
+  assert.equal(dockRows().length, 1, `a narrow dock is exactly one physical row:\n${vt.getViewport().join('\n')}`)
+  assert.ok(line.includes('…'), `a narrow dock marks its truncation:\n${line}`)
+  assert.ok(visibleWidth(line.trimEnd()) <= 44, `the narrow dock exceeded 44 cells:\n${line}`)
+
+  vt.resize(160, 24)
+  await vt.waitForRender()
+  line = dockRows()[0]!
+  assert.ok(line.includes('MARK-C'), `widening again must recover the longer summary:\n${line}`)
+
+  // A tab/CR/LF-bearing, CJK+emoji summary folds onto ONE physical row.
+  app.setTodoSummary([{ content: '多行\t第一段\r\n第二段 🚀', status: 'in_progress' }])
+  await vt.waitForRender()
+  assert.equal(dockRows().length, 1, `a multiline summary must never become a second dock row:\n${vt.getViewport().join('\n')}`)
+  assert.ok(dockRows()[0]!.includes('第二段'), `the folded summary keeps its tail:\n${dockRows()[0]}`)
+  assert.ok(dockRows()[0]!.includes('🚀'), 'the emoji survives the single-row projection')
+
+  // Panel visibility and the empty/completed-only semantics stay unchanged.
+  app.toggleTodoPanel()
+  await vt.waitForRender()
+  assert.equal(dockRows().length, 0, 'an open todo panel hides the summary line')
+  app.toggleTodoPanel()
+  await vt.waitForRender()
+  assert.equal(dockRows().length, 1, 'closing the panel restores the summary line')
+  app.setTodoSummary([])
+  await vt.waitForRender()
+  assert.equal(dockRows().length, 0, 'an empty list paints no dock row')
+  app.setTodoSummary([
+    { content: 'done one', status: 'completed' },
+    { content: 'done two', status: 'completed' },
+  ])
+  await vt.waitForRender()
+  assert.ok(dockRows()[0]!.includes('2 todo done'), `completed-only keeps the count summary:\n${dockRows()[0]}`)
+  assert.ok(!dockRows()[0]!.includes('done one'), 'completed-only does not claim an active label')
+})
+
+test('the dock strip shows the todo summary only while non-empty; tasks live in the footer badge and goal on its own line', async () => {
+  const { vt, app } = startApp()
+  await vt.waitForRender()
+  let view = vt.getViewport().join('\n')
+  assert.ok(!view.includes('☑'), `empty dock must not render a todo line:\n${view}`)
+  // Everything present: goal (own line above the queue), todo summary, and
+  // the task count in the footer badge only.
+  app.setStatus({ goal: 'goal ● fix\r\nthe\tbuild' })
+  app.setTodoSummary([{ content: 'write tests', status: 'in_progress' }, { content: 'ship', status: 'pending' }])
+  app.setTasks([{ id: 'bash-1', label: 'audit repo', status: 'running', kind: 'bash' }])
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.equal(vt.getViewport().filter(row => row.includes('goal ●')).length, 1)
+  assert.match(view, /goal ● fix +the +build/, 'the single goal row keeps all words')
+  assert.ok(view.includes('☑  2 active · write tests'), `todo summary missing:\n${view}`)
+  // Task details are NOT in the dock anymore — only the footer badge count.
+  assert.ok(!view.includes('⏳  bash-1 · audit repo'), `task detail leaked into the dock:\n${view}`)
+  assert.ok(view.includes('[1 task running'), `footer task badge missing:\n${view}`)
+  // Lines drop out as their data clears.
+  app.setTasks([])
+  app.setTodoSummary([])
+  app.setStatus({ goal: undefined })
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.ok(!view.includes('☑'), `cleared todo line survived:\n${view}`)
+  assert.ok(!view.includes('goal ●'), `cleared goal line survived:\n${view}`)
+})

@@ -21,7 +21,7 @@
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import PluginManager, { type BundleInfo } from '@deepseek-ai/dsh-plugin-manager'
@@ -109,8 +109,8 @@ const SURFACE_HINTS: Readonly<Record<string, RegExp>> = {
   '@deepseek-ai/dsh-subagent-claude-code': /one-shot Claude Code subagent tool/u,
 }
 
-test('the real Host catalog paints the 13 verified B02–B14 boundaries through the mounted Plugin Manager', async t => {
-  const life = testLifecycle(t)
+test('the real Host catalog paints the 13 verified B02–B14 boundaries through the mounted Plugin Manager', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('s4-d3-boundaries-')
   const profileContext = seedProfile(workRoot)
   const ctx = new Context()
@@ -149,10 +149,6 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
     },
   )
   life.defer(() => { try { settings.close() } catch {} try { app.dispose() } catch {} controller.dispose() })
-  const settle = async (rounds = 10): Promise<void> => {
-    for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-    await vt.waitForRender()
-  }
   const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 60_000): Promise<void> => {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
@@ -162,8 +158,8 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
     }
     throw new Error(`timed out waiting for ${label}: ${plain(vt.getViewport())}`)
   }
-  await settle()
-  assert.match(plain(vt.getViewport()), /Settings · Plugins/u, 'the deep link uses the ONE Settings workspace')
+  await vt.waitForRender()
+  await waitFor(() => plain(vt.getViewport()).includes('Settings · Plugins'), 'the deep link uses the ONE Settings workspace')
 
   /** The DETAIL column of the embedded dual frame, whitespace-normalized. In a
    *  dual frame a plain row-wise flatten would interleave the List column with
@@ -195,7 +191,7 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
     vt.sendInput('/')
     for (const character of name) vt.sendInput(character)
     vt.sendInput('\r')
-    await settle()
+    await vt.waitForRender()
     assert.equal(panel.selectedCardValue(), `bundle:${name}`, `the explicit search selects ${name}`)
     vt.sendInput('\r')
     await waitFor(() => plain(vt.getViewport()).includes('Official DSH catalog entry'), `the ${name} Detail`)
@@ -205,12 +201,12 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
     let paintedUnion = detailFrame()
     for (let page = 0; page < 10 && !paintedUnion.includes('TUI surface'); page += 1) {
       vt.sendInput('\x1b[6~')
-      await settle()
+      await vt.waitForRender()
       paintedUnion += `\n${detailFrame()}`
     }
     for (let page = 0; page < 10 && !SURFACE_HINTS[name]!.test(paintedUnion); page += 1) {
       vt.sendInput('\x1b[6~')
-      await settle()
+      await vt.waitForRender()
       paintedUnion += `\n${detailFrame()}`
     }
     // The bounded copy is proven by a frame that REALLY painted it: the
@@ -222,7 +218,7 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
       // the copy, never the pane's final scroll position.
       for (let page = 0; page < 10 && !/no Continue\/Resume/u.test(paintedUnion); page += 1) {
         vt.sendInput('\x1b[6~')
-        await settle()
+        await vt.waitForRender()
         paintedUnion += `\n${detailFrame()}`
       }
       const external = paintedUnion
@@ -232,9 +228,7 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
       // really paints it (it must be reachable, never merely claimable).
       for (let page = 0; page < 10 && !paintedUnion.includes('Install…'); page += 1) {
         vt.sendInput('\x1b[6~')
-        // Fixed wait with a stated window: PgDn is throttled by the renderer, so
-        // the bounded loop needs one settle per page before re-reading the frame.
-        await settle()
+        await vt.waitForRender()
         paintedUnion += `\n${detailFrame()}`
       }
       assert.match(paintedUnion, /Install…/u, `${name} offers the official Install action`)
@@ -243,14 +237,13 @@ test('the real Host catalog paints the 13 verified B02–B14 boundaries through 
       assert.doesNotMatch(frame, /no Continue\/Resume/u, `${name} is not an external subagent`)
     }
     vt.sendInput('\x1b') // leave Details
-    await settle()
+    await vt.waitForRender()
   }
   assert.deepEqual(controller.model().cards.filter(card => card.section === 'experimental').map(card => card.name),
     [...EXPERIMENTAL_BUNDLE_IDS, ...RELEASE_ONLY_EXPERIMENTAL],
     'the real Host snapshot kept the frozen B02–B14 order and appended the release members')
 
-  // No phantom Team/Discover/mic/Inspector page action is present in the real
-  // catalog; the web-only rows expose only the official Install/Back actions.
+  // Catalog identity and section classification are independently covered by the mounted real Host read above.
   const snapshot = detachPluginManagerSnapshot({
     bundles: await service.listBundles() as BundleInfo[],
     plugins: [],
@@ -392,8 +385,8 @@ const RELEASE_FRAME_RISK_HINTS: Readonly<Record<typeof RELEASE_FRAME_NAMES[numbe
 
 const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
 
-test('the release Experimental members paint their real TUI surface and platform admission', async t => {
-  const life = testLifecycle(t)
+test('the release Experimental members paint their real TUI surface and platform admission', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('s4-d3-release-frame-')
   const profileContext = seedProfile(workRoot)
   const ctx = new Context()
@@ -404,7 +397,7 @@ test('the release Experimental members paint their real TUI surface and platform
   const service = ctx.get('pluginManager') as PluginManagerServiceLike
   const port = new DirectPluginManagerPort({ get: name => name === 'pluginManager' ? service : undefined, on: () => () => false })
   const mutations = countPluginMutations(service)
-  t.after(mutations.restore)
+  t.onTestFinished(mutations.restore)
 
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
@@ -432,10 +425,6 @@ test('the release Experimental members paint their real TUI surface and platform
     },
   )
   life.defer(() => { try { settings.close() } catch {} try { app.dispose() } catch {} controller.dispose() })
-  const renderFrame = async (rounds = 10): Promise<void> => {
-    for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-    await vt.waitForRender()
-  }
   const rawDetail = (): string => {
     const split = panel.contentLayout()
     const lines = vt.getViewport().map(line => plain([line]))
@@ -453,7 +442,7 @@ test('the release Experimental members paint their real TUI surface and platform
     }
     throw new Error(`timed out waiting for ${label}: ${plain(vt.getViewport())}`)
   }
-  await renderFrame()
+  await vt.waitForRender()
   await waitFor(() => controller.model().cards.length === OPTIONAL_BUNDLES.length + ON_DEMAND.length,
     'the real Host catalog read')
   await waitFor(() => {
@@ -472,7 +461,7 @@ test('the release Experimental members paint their real TUI surface and platform
     for (let page = 0; page < 12; page += 1) {
       const before = plain(vt.getViewport())
       vt.sendInput('\x1b[6~')
-      await renderFrame()
+      await vt.waitForRender()
       const after = plain(vt.getViewport())
       if (after === before) break
       defaultList += `\n${after}`
@@ -487,7 +476,7 @@ test('the release Experimental members paint their real TUI surface and platform
     vt.sendInput('/')
     for (const character of name) vt.sendInput(character)
     vt.sendInput('\r')
-    await renderFrame()
+    await vt.waitForRender()
     assert.equal(panel.selectedCardValue(), `bundle:${name}`, `the explicit search reveals ${name}`)
     vt.sendInput('\r')
     await waitFor(() => plain(vt.getViewport()).includes('Official DSH catalog entry'), `the ${name} Detail`)
@@ -499,7 +488,7 @@ test('the release Experimental members paint their real TUI surface and platform
     let painted = detailFrame()
     for (let page = 0; page < 20 && !/TUI surface/u.test(painted); page += 1) {
       vt.sendInput('\x1b[6~')
-      await renderFrame()
+      await vt.waitForRender()
       painted += `\n${detailFrame()}`
     }
     assert.match(painted, /TUI surface/u, `${name} paints its bounded TUI surface:\n${painted}`)
@@ -508,7 +497,7 @@ test('the release Experimental members paint their real TUI surface and platform
     // hint lives in the same surface paragraph and is asserted below.
     for (let page = 0; page < 20 && !RELEASE_FRAME_RISK_HINTS[name].test(painted); page += 1) {
       vt.sendInput('\x1b[6~')
-      await renderFrame()
+      await vt.waitForRender()
       painted += `\n${detailFrame()}`
     }
     assert.match(painted, RELEASE_FRAME_HINTS[name], `${name} paints its exact limit:\n${painted}`)
@@ -524,7 +513,7 @@ test('the release Experimental members paint their real TUI surface and platform
     // really paints the primary action this card offers.
     for (let page = 0; page < 40 && !/> (?:Enable|Install)…/u.test(painted); page += 1) {
       vt.sendInput('\x1b[6~')
-      await renderFrame()
+      await vt.waitForRender()
       painted += `\n${detailFrame()}`
     }
 
@@ -544,7 +533,7 @@ test('the release Experimental members paint their real TUI surface and platform
         // the refusal and writes neither the profile nor a Host mutation.
         const before = { ...mutations.counts }
         vt.sendInput('\r')
-        await renderFrame()
+        await vt.waitForRender()
         await waitFor(() => /cannot be enabled on the DSH Host platform/u.test(plain(vt.getViewport())),
           'the disabled Enable explanation')
         assert.deepEqual(mutations.counts, before, 'the refused Enable dispatches no Host mutation')
@@ -556,7 +545,7 @@ test('the release Experimental members paint their real TUI surface and platform
         `${name} paints no phantom Web/Relay/Forge action:\n${painted}`)
     }
     vt.sendInput('\x1b') // leave Details
-    await renderFrame()
+    await vt.waitForRender()
   }
   // Supplemental model-level control (NOT mounted-frame evidence): ONE
   // representative same-name official:false package. The Host fact keeps it
@@ -607,9 +596,9 @@ test('the release Experimental members paint their real TUI surface and platform
   }
 })
 
-test('the mounted TUI keeps base Team capability in the Tool/Activity views and the shared Task Center', { skip: skippedInstallationReason([]) }, async t => {
+test('the mounted TUI keeps base Team capability in the Tool/Activity views and the shared Task Center', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
   const adapter = new BoundaryAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     // rc.2 moved Team to the base layer: no optional bundle is mounted.
     bundles: [],
     presets: true,
@@ -755,18 +744,18 @@ test('the mounted TUI keeps base Team capability in the Tool/Activity views and 
   // The Host-generated id exists in NO tool argument; after expanding the
   // cards it is a result-exclusive painted fact, and `{"tasks"` is list-only.
   app.vt.sendInput('\x0f')
-  await app.settle()
+  await app.vt.waitForRender()
   await app.waitFor(() => app.view().includes(created.id!), 'the Host-generated Team task id in the painted Tool output')
   assert.ok(app.view().includes('"tasks"'), 'the list result (not just the create arguments) is painted')
   for (const character of '/tasks') app.vt.sendInput(character)
-  await app.settle()
+  await app.vt.waitForRender()
   app.vt.sendInput('\r')
   await app.waitFor(() => /Tasks · \[Work\]\s+Team/u.test(app.view()), 'the shared Task Center opens on Work with the integrated Team tab')
 })
 
-test('the real Auto preset and the shared Plugin Manager danger confirmation work in the mounted TUI', { skip: skippedInstallationReason([B03]) }, async t => {
+test('the real Auto preset and the shared Plugin Manager danger confirmation work in the mounted TUI', { skip: Boolean(skippedInstallationReason([B03])), timeout: 120_000 }, async t => {
   const adapter = new BoundaryAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
@@ -775,7 +764,7 @@ test('the real Auto preset and the shared Plugin Manager danger confirmation wor
   assert.equal((app.host.ctx.get('permissionPresets') as { names: readonly string[] }).names.includes('auto'), false,
     'Auto is absent while B03 is not mounted')
   const mutations = countPluginMutations(app.host.ctx.get('pluginManager'))
-  t.after(mutations.restore)
+  t.onTestFinished(mutations.restore)
   const enabled = await app.host.pluginManager.setBundleEnabled(B03, true) as { application: string }
   assert.equal(enabled.application, 'restart-required')
   assert.equal(mutations.counts.setBundleEnabled, 1, 'the pass-through counter observes the real enable mutation')
@@ -787,37 +776,37 @@ test('the real Auto preset and the shared Plugin Manager danger confirmation wor
   // The REAL current-application permission path: `/permission auto` applies
   // through the official preset service and the footer/projection follows.
   for (const character of '/permission auto') restarted.vt.sendInput(character)
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   restarted.vt.sendInput('\r')
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   const permission = restarted.host.ctx.get('permissionPresets') as { current(session: unknown): string | null }
   await restarted.waitFor(() => permission.current(agent.session) === 'auto', 'the real Auto preset selection')
   assert.match(restarted.view(), /\[auto\]/u, 'the footer/projection shows the selected Auto preset')
 
   // The same exact B03 card now carries the Owner-frozen danger consequence.
   for (const character of '/plugins') restarted.vt.sendInput(character)
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   restarted.vt.sendInput('\r')
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   if (restarted.view().includes('❯ /plugins')) {
     restarted.vt.sendInput('\r')
-    await restarted.settle()
+    await restarted.vt.waitForRender()
   }
   restarted.vt.sendInput('/')
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   for (const character of 'auto-review') restarted.vt.sendInput(character)
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   restarted.vt.sendInput('\r')
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   restarted.vt.sendInput('\r')
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   await restarted.waitFor(() => /Auto Review|auto-review/iu.test(restarted.view()), 'the exact B03 row')
   // Open Details and choose the shared Disable… action; the confirmation is
   // a PAGE whose default is Cancel. rc.1 paints the page title as
   // "Disable Auto Review?" (the same Owner warning block follows it).
   for (let step = 0; step < 4; step += 1) {
     restarted.vt.sendInput('\r') // reveal then dispatch the selected Disable… action
-    await restarted.settle()
+    await restarted.vt.waitForRender()
     if (/Disable Auto Review\?/u.test(restarted.view())) break
   }
   assert.match(restarted.view(), /Disable Auto Review\?/u,
@@ -826,7 +815,7 @@ test('the real Auto preset and the shared Plugin Manager danger confirmation wor
     /Disabling Auto Review can change existing Auto sessions to Full access/u)
   assert.match(restarted.view(), /> Cancel/u, 'the shared confirmation defaults to Cancel')
   restarted.vt.sendInput('\r') // activate the DEFAULT Cancel action
-  await restarted.settle()
+  await restarted.vt.waitForRender()
   await restarted.waitFor(() => !/Disable Auto Review\?/u.test(restarted.view()),
     'the default Cancel action closes the confirmation')
   const before = (await restarted.host.pluginManager.listBundles() as readonly { name: string; enabled: boolean }[])

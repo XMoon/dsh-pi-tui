@@ -1419,3 +1419,13 @@ test('a right-click paste that shrinks the Save Location frame re-derives the gr
   h.vt.sendInput('\x1b')
   await promptSettled
 })
+
+test('the regular widget row grant tracks height-only resize and recovers', async () => {
+  const { vt, host, ledger } = makeHarness(80, 16)
+  registerRows(ledger, 'input.widget.below', 'resize-widget', ['row one', 'row two', 'row three'])
+  for (const [height, count] of [[16, 3], [7, 1], [10, 2], [16, 3]] as const) {
+    vt.resize(80, height)
+    await vt.waitForRender()
+    assert.equal(host.widgetsBelowText().split('\n').filter(Boolean).length, count)
+  }
+})

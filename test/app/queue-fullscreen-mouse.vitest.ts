@@ -420,3 +420,18 @@ test('a vanished occurrence and a retired Session owner refuse the old click', a
   assert.equal(h.controller.view().mode, 'closed', 'the controller retired with its captured owner')
   assert.deepEqual(h.writes, [])
 })
+
+test('the painted fullscreen Dock row opens the manager at its exact occurrence', async () => {
+  const h = await startQueueHarness({ items: [item('occ-a', 'first queued message'), item('occ-b', 'second queued message')] })
+  h.app.setPendingInputPresentation({
+    queued: h.items.map(row => ({ id: row.id, text: queueTextOf(row.content as readonly ContentBlock[]), mode: 'followup' })),
+    tail: [], running: true,
+  })
+  await h.vt.waitForRender()
+  const target = h.cell('second queued message')
+  press(h.vt, target)
+  release(h.vt, target)
+  await h.vt.waitForRender()
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.controller.view().selectedId, 'occ-b')
+})

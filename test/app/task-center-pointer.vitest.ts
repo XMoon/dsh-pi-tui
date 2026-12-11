@@ -350,3 +350,137 @@ test('real Fullscreen failure attention stays pending until the expanded Job row
   assert.deepEqual(tasks.globalRows(), [], 'a reset drops the old roster/attention rows')
   app.stop()
 })
+
+test('task browser keeps the selected row and hint visible after a height shrink', async () => {
+  const vt = new VirtualTerminal(80, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  vt.resize(80, 30)
+  await vt.waitForRender()
+  app.openTaskBrowser(
+    Array.from({ length: 24 }, (_, index) => ({
+      value: `task-${index}`,
+      label: `task ${index}`,
+      status: 'running',
+      group: 'jobs',
+      // Real task rows carry detail lines under the main row; a tiny-grant
+      // fallback must keep the SELECTED MAIN row, not its detail tail.
+      detail: `detail line ${index}`,
+    })),
+    () => 'close',
+    () => {},
+    { mode: 'full', header: 'Tasks', maxVisible: 10, enableSearch: true, noMatchText: 'no matching tasks' },
+  )
+  await vt.waitForRender()
+  for (let index = 0; index < 17; index += 1) vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  vt.resize(80, 10)
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('task 17'), `selected task main row must remain visible after shrink:\n${view}`)
+  assert.ok(view.includes('Esc close'), `task hint must remain visible after shrink:\n${view}`)
+  vt.sendInput('/')
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes(' / search…'))
+  vt.resize(80, 8)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes('task 17'))
+  for (const key of 'zzzz') vt.sendInput(key)
+  await vt.waitForRender()
+  const empty = vt.getViewport().join('\n')
+  assert.ok(empty.includes('no matching tasks'))
+  assert.ok(empty.includes('Esc back'))
+  assert.ok(empty.includes('╰'))
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+})
+
+test('Quick Tasks: S then a single Esc returns to the editor (original regression)', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  app.setEditorText('draft')
+  await vt.waitForRender()
+  app.openTaskBrowser(
+    [{ value: 'job:1', label: 'bash · build', status: 'running', active: true, source: 'job', type: 'bash', canStop: true, startedAt: Date.now(), group: 'jobs' }],
+    () => 'close',
+    () => {},
+    { mode: 'full', header: 'Tasks', enableSearch: true, maxVisible: 8 },
+  )
+  await vt.waitForRender()
+  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
+  // B4-B: this surface is the FULL browser now — S arms the destructive
+  // chord (the Full contract; the retired Quick ignored it), Esc cancels the
+  // chord, and the SECOND Esc closes the browser back to the editor.
+  vt.sendInput('S')
+  await vt.waitForRender()
+  assert.ok(/confirm stop/iu.test(vt.getViewport().map(strip).join('\n')),
+    'S arms the stop chord (never confirms without Y)')
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.ok(!/confirm stop/iu.test(vt.getViewport().map(strip).join('\n')),
+    'Esc cancels the armed chord')
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.ok(!vt.getViewport().map(strip).join('\n').includes('Tasks [TRACKED]'),
+    'the second Esc closes the browser')
+  vt.sendInput('Z')
+  await vt.waitForRender()
+  assert.equal(app.seatTextForTest(), 'draftZ', 'the editor owns input again after Esc')
+  app.stop()
+})
+
+test('openTaskBrowser repaints a subagent row in place on runtime re-projection (running -> inactive)', async () => {
+  // The runner's agent/status path: the TaskBrowserRuntime re-projects
+  // the CACHED catalog from the Agent registry and commits through
+  // handle.setItems — the open browser must flip the SAME row's status
+  // word to inactive WITHOUT closing (plan §6.2 Case A), repainting the
+  // shared marker and semantic word together.
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  const handle = app.openTaskBrowser(
+    [{
+      value: 'agent:child-1',
+      label: 'subagent · research',
+      suffix: 'continuable',
+      status: 'running',
+      group: 'subagents',
+      treePrefix: '├─ ',
+      canStop: true,
+      type: 'subagent',
+    }],
+    () => 'close',
+    () => {},
+    { mode: 'full', header: 'tasks · subagents', enableSearch: true },
+  )
+  await vt.waitForRender()
+  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
+  let view = vt.getViewport().map(strip).join('\n')
+  assert.ok(view.includes('running'), `running row missing:\n${view}`)
+  assert.ok(view.includes('‣ Running'), `a running row must paint the shared marker and word:\n${view}`)
+  // The child's driver goes idle: the runtime-only commit re-projects
+  // the row (SAME value, new status) — this is exactly what the runner's
+  // commitRows hook does on agent/status.
+  handle.setItems([{
+    value: 'agent:child-1',
+    label: 'subagent · research',
+    suffix: 'continuable',
+    status: 'inactive',
+    group: 'subagents',
+    treePrefix: '├─ ',
+    canStop: false,
+    type: 'subagent',
+  }])
+  await vt.waitForRender()
+  view = vt.getViewport().map(strip).join('\n')
+  assert.ok(view.includes('inactive'), `the row must repaint to inactive in place:\n${view}`)
+  assert.ok(!view.includes('running'), `the old status word must be gone:\n${view}`)
+  assert.ok(view.includes('‣ Inactive'), `an idle row must paint the shared marker and word:\n${view}`)
+  assert.ok(!view.includes('‣ Running'), `the old status marker/word must be gone:\n${view}`)
+  assert.ok(view.includes('tasks · subagents'), `the browser must stay open:\n${view}`)
+  app.stop()
+})
