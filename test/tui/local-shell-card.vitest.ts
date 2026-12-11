@@ -529,3 +529,35 @@ test('a retained card records a failed Session submission without falsifying the
   assert.equal(app.removeLocalMessage(plain), true)
   app.stop()
 })
+
+test('a settled card updates by identity, never the newest card', async () => {
+  const { vt, app } = startApp()
+  // `!cmd1` running; its settle callback holds this reference.
+  const first = app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: 'cmd1', result: '', status: 'running',
+  })
+  // `!cmd2` starts before cmd1 settles (cmd1 was aborted/killed).
+  const second = app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: 'cmd2', result: '', status: 'running',
+  })
+  // cmd1's close event arrives late: it must touch only ITS card.
+  app.updateLocalMessage(first, {
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: 'cmd1', result: 'aborted', status: 'error',
+  })
+  const view = await viewport(vt)
+  assert.ok(view.includes('Shell cmd1 [error]') && view.includes('aborted'), view)
+  assert.ok(view.includes('Shell cmd2 [running]'), view)
+  app.clearSettledLocalMessages()
+  const remaining = await viewport(vt)
+  assert.ok(!remaining.includes('cmd1') && remaining.includes('Shell cmd2 [running]'), remaining)
+  app.updateLocalMessage(second, {
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: 'cmd2', result: '[exit 0]', status: 'ok',
+  })
+  assert.ok((await viewport(vt)).includes('Shell cmd2 [ok]'))
+  app.clearSettledLocalMessages()
+  assert.ok(!(await viewport(vt)).includes('cmd2'))
+})
