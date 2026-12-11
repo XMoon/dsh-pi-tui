@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { type GenerateOptions, type StreamChunk, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { TuiApp } from '../../src/tui-app.ts'
+import * as presentationOwner from '../../src/app/surface/session-presentation.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
@@ -43,10 +44,37 @@ test('live assistant transient output streams through the official eventSource i
   assert.equal(snapshot.durableEvents.some(event => event.type === 'assistant/message'), false)
 })
 
-test('the real boundary gesture extends the loaded official history through the mounted surface', { timeout: 120_000 }, async (t) => {
+test('paging reveals older official history without recovery measurement, while reconnect requests recovery measurement', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr2-gesture'
   const hostPreset = 'm3-4-pr2-preset'
+  // Observe the real composition handoff at its semantic consumer, not a
+  // rewritten request reducer. The consumer's own lifecycle suite proves
+  // how a changed measure boundary affects the status measurement.
+  const committed: Array<{ measure: boolean; proof: presentationOwner.RemoteWindowRehydrateOutcome['proof'] }> = []
+  let activeReconciles = 0
+  let concurrentReconcile = false
+  const createPresentation = presentationOwner.createSessionPresentation
+  const observer = vi.spyOn(presentationOwner, 'createSessionPresentation').mockImplementation(
+    <Event extends presentationOwner.SessionPresentationEvent>(deps: presentationOwner.SessionPresentationDeps<Event>) => {
+      const owner = createPresentation(deps)
+      const reconcile = owner.rehydrateFromWindow
+      owner.rehydrateFromWindow = async (sessionId, options) => {
+        if (sessionId !== mainId) return reconcile(sessionId, options)
+        activeReconciles += 1
+        if (activeReconciles > 1) concurrentReconcile = true
+        try {
+          const outcome = await reconcile(sessionId, options)
+          if (outcome !== undefined) committed.push({ measure: options?.measure !== false, proof: outcome.proof })
+          return outcome
+        } finally {
+          activeReconciles -= 1
+        }
+      }
+      return owner
+    },
+  )
+  life.defer(() => { observer.mockRestore() })
   const seedHost = await mountRemotePresentationHost(life, hostPreset)
   await seedHost.harness.create(SessionId(mainId), undefined, { cwd: seedHost.anchorDir })
   const session = seedHost.ctx.sessions.get(SessionId(mainId)) as unknown as {
@@ -85,6 +113,7 @@ test('the real boundary gesture extends the loaded official history through the 
   // extension actually changed what the surface can render.
   assert.equal(/gesture prompt 1(?!\d)/u.test(fixture.vt.getViewport().join('')), false,
     'the oldest turn must be absent before the boundary gesture (the window truncates)')
+  const beforePaging = committed.length
   const app = fixture.runnerApp() as unknown as {
     setFullscreen(on: boolean): void
     scrollToTop(options?: { disableFollow?: boolean }): void
@@ -116,6 +145,31 @@ test('the real boundary gesture extends the loaded official history through the 
     const text = fixture.vt.getViewport().join('\n')
     return /gesture (?:prompt|answer) 1(?!\d)/u.test(text)
   }, 15_000)
+  await waitFor('the official prepend committed through the real reconcile', () =>
+    committed.slice(beforePaging).some(entry => entry.proof.revision === after.revision), 15_000)
+  const page = committed.slice(beforePaging).filter(entry => entry.proof.revision === after.revision)
+  assert.ok(page.length > 0 && page.every(entry => !entry.measure), 'paging must commit without recovery measurement')
+
+  // A real Connection replacement, not a direct call to the request sink.
+  // Its fresh generation must reach the same consumer with recovery enabled.
+  const connection = fixture.aggregate.wire.client.connection
+  const oldGeneration = connection.generation.getSnapshot()
+  assert.ok(oldGeneration !== undefined)
+  const beforeRecovery = committed.length
+  connection.reconnect()
+  await waitFor('the official Connection generation changed', () => {
+    const generation = connection.generation.getSnapshot()
+    return generation !== undefined && generation !== oldGeneration
+  }, 20_000)
+  // A real durable publication on the replacement carrier exercises the
+  // retained ingress even when the reconnect itself has no new history.
+  seedTurns(session, 31, 31, 'recovered')
+  await waitFor('the replacement Connection window committed as recovery', () => {
+    const generation = connection.generation.getSnapshot()
+    return generation !== undefined && generation !== oldGeneration
+      && committed.slice(beforeRecovery).some(entry => entry.proof.generation === generation && entry.measure)
+  }, 20_000)
+  assert.equal(concurrentReconcile, false, 'paging and recovery use the same serialized reconcile owner')
 })
 
 test('an edit tool card renders from RAW durable call/result facts (no Host presenter)', { timeout: 120_000 }, async (t) => {

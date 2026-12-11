@@ -65,6 +65,8 @@ function makeHarness(options: {
   liveAgent?: () => StatusLiveAgent | undefined
   /** R10: the dynamic current Session id (default 'main', or undefined when sessionless). */
   currentSessionId?: () => string | undefined
+  measureContext?: (sessionId: string) => number | undefined
+  generation?: () => number
   /** R10: the resolved CLIENT working directory (default '/client'). */
   clientCwd?: string
   /** R10 (A6): share ONE StatusStore with a real TuiApp. */
@@ -114,9 +116,9 @@ function makeHarness(options: {
     // The harness exercises the DIRECT (Agent-less) status path; the main
     // subject's sections are asserted from the store, not from a live Agent.
     liveAgent: options.liveAgent ?? (() => undefined),
-    generation: () => 1,
+    generation: options.generation ?? (() => 1),
     currentSessionId: options.currentSessionId ?? (options.sessionless === true ? () => undefined : () => 'main'),
-    measureContext: () => 42,
+    measureContext: options.measureContext ?? (() => 42),
     sessionStatus: (sessionId: string) => statuses.get(sessionId),
     model: {
       selection: () => undefined,
@@ -181,6 +183,93 @@ function renderGitBranchFooter(snapshot: StatusSnapshot): string {
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   disposeStartedApps()
+})
+
+test('context pressure is measured on demand, never by a cheap refresh, and cannot cross Session identity', async () => {
+  let sessionId = 'a'
+  let value: number | undefined = 50
+  const reads: string[] = []
+  const h = makeHarness({
+    remote: true,
+    currentSessionId: () => sessionId,
+    measureContext: id => { reads.push(id); return value },
+  })
+  h.setStatus('a', { sessionId: 'a', context: { contextWindow: 1000 } })
+  h.setStatus('b', { sessionId: 'b', context: { contextWindow: 2000 } })
+  const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve))
+  try {
+    h.runtime.refresh()
+    h.runtime.scheduleInitialMeasurement('a')
+    h.runtime.refresh()
+    assert.deepEqual(reads, [])
+    await nextTurn()
+    assert.deepEqual(reads, ['a'])
+    assert.equal(h.store.snapshot().usage.context?.usedTokens, 50)
+    value = 100
+    h.runtime.refresh()
+    assert.deepEqual(reads, ['a'])
+    assert.equal(h.commits.at(-1)!.legacy.contextTokens, 50)
+    h.runtime.markContextDirty()
+    h.runtime.refreshContextMeasurement('step-start')
+    h.runtime.refreshContextMeasurement('step-start')
+    assert.deepEqual(reads, ['a', 'a'])
+    assert.equal(h.commits.at(-1)!.legacy.contextTokens, 100)
+    h.runtime.scheduleInitialMeasurement('a')
+    await nextTurn()
+    assert.deepEqual(reads, ['a', 'a'], 'already measured sessions skip deferred measurement')
+
+    sessionId = 'b'
+    value = undefined
+    h.runtime.refresh()
+    assert.equal(h.commits.at(-1)!.legacy.contextTokens, undefined)
+    assert.equal(h.commits.at(-1)!.legacy.contextWindow, undefined)
+    assert.equal(h.store.snapshot().usage.context, undefined)
+    h.runtime.scheduleInitialMeasurement('b')
+    await nextTurn()
+    assert.deepEqual(reads, ['a', 'a', 'b'])
+    assert.equal(h.store.snapshot().usage.context, undefined)
+    value = 120
+    h.runtime.scheduleInitialMeasurement('b')
+    await nextTurn()
+    assert.deepEqual(reads, ['a', 'a', 'b', 'b'], 'failed initial measurement remains retryable')
+    assert.equal(h.store.snapshot().usage.context?.usedTokens, 120)
+    value = undefined
+    assert.deepEqual(h.runtime.forceContextMeasurementResult(), { value: 120, observation: 'last-known' })
+    assert.equal(h.store.snapshot().usage.context?.usedTokens, 120)
+    assert.deepEqual(reads, ['a', 'a', 'b', 'b', 'b'])
+  } finally {
+    h.runtime.cancelDeferred()
+  }
+})
+
+test('deferred measurement rejects retired generations and sessions and can be cancelled', async () => {
+  let generation = 1
+  let sessionId = 'a'
+  const reads: string[] = []
+  const h = makeHarness({
+    remote: true,
+    generation: () => generation,
+    currentSessionId: () => sessionId,
+    measureContext: id => { reads.push(id); return 100 },
+  })
+  const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve))
+  try {
+    h.runtime.scheduleInitialMeasurement('a')
+    generation += 1
+    await nextTurn()
+    h.runtime.scheduleInitialMeasurement('a')
+    sessionId = 'b'
+    await nextTurn()
+    h.runtime.scheduleInitialMeasurement('b')
+    h.runtime.cancelDeferred()
+    await nextTurn()
+    assert.deepEqual(reads, [])
+    h.runtime.scheduleInitialMeasurement('b')
+    await nextTurn()
+    assert.deepEqual(reads, ['b'])
+  } finally {
+    h.runtime.cancelDeferred()
+  }
 })
 
 test('the main subject keeps the main view with the live session sections', () => {
